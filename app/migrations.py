@@ -1,0 +1,39 @@
+"""Additive, sequenced migrations. Legacy chunks remain usable for rollback."""
+def migrate(c):
+    c.execute('SELECT pg_advisory_xact_lock(1733,1)')
+    c.execute('CREATE TABLE IF NOT EXISTS schema_migrations(version int PRIMARY KEY,applied timestamptz NOT NULL DEFAULT now())')
+    done={r['version'] for r in c.execute('SELECT version FROM schema_migrations')}
+    if 1 not in done:
+        c.execute('''CREATE TABLE IF NOT EXISTS mcp_tokens(id uuid PRIMARY KEY,label text NOT NULL,token_hash text UNIQUE NOT NULL,note_ids uuid[] NOT NULL,scopes text[] NOT NULL,expires timestamptz NOT NULL,revoked boolean NOT NULL DEFAULT false,created timestamptz NOT NULL DEFAULT now())''')
+        c.execute('INSERT INTO schema_migrations(version) VALUES(1)')
+    if 2 not in done:
+        c.execute('''CREATE TABLE IF NOT EXISTS retrieval_chunks(
+          note_id uuid REFERENCES notes(id),part int,rev bigint NOT NULL,anchor text NOT NULL,
+          heading text NOT NULL,start_line int NOT NULL,end_line int NOT NULL,content text NOT NULL,
+          content_hash text NOT NULL,citation_id text NOT NULL UNIQUE,model_version text NOT NULL,
+          embedding vector(384) NOT NULL,PRIMARY KEY(note_id,part));
+          CREATE INDEX IF NOT EXISTS retrieval_text ON retrieval_chunks USING gin(content gin_trgm_ops);
+          CREATE INDEX IF NOT EXISTS retrieval_version ON retrieval_chunks(note_id,rev,model_version);''')
+        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL')
+        c.execute('INSERT INTO schema_migrations(version) VALUES(2)')
+    if 3 not in done:
+        c.execute('''ALTER TABLE notes ADD COLUMN IF NOT EXISTS source_id text NOT NULL DEFAULT 'local-wiki';
+          CREATE TABLE IF NOT EXISTS organization_settings(id int PRIMARY KEY CHECK(id=1),enabled boolean NOT NULL DEFAULT false,rev bigint NOT NULL DEFAULT 1);
+          INSERT INTO organization_settings(id) VALUES(1) ON CONFLICT DO NOTHING;
+          CREATE TABLE IF NOT EXISTS manual_annotations(note_id uuid PRIMARY KEY REFERENCES notes(id),tags text[] NOT NULL DEFAULT '{}',categories text[] NOT NULL DEFAULT '{}',related uuid[] NOT NULL DEFAULT '{}',suppressions jsonb NOT NULL DEFAULT '{}',rev bigint NOT NULL DEFAULT 1);
+          CREATE TABLE IF NOT EXISTS derived_annotations(note_id uuid PRIMARY KEY REFERENCES notes(id),source_rev bigint NOT NULL,policy_rev bigint NOT NULL,provider text NOT NULL,rule_version text NOT NULL,tags text[] NOT NULL,categories text[] NOT NULL);
+          CREATE TABLE IF NOT EXISTS derived_relations(source uuid REFERENCES notes(id),target uuid REFERENCES notes(id),source_rev bigint NOT NULL,target_rev bigint NOT NULL,policy_rev bigint NOT NULL,provider text NOT NULL,rule_version text NOT NULL,PRIMARY KEY(source,target));
+          CREATE TABLE IF NOT EXISTS source_egress(source_id text PRIMARY KEY,enabled boolean NOT NULL DEFAULT false,rev bigint NOT NULL DEFAULT 1);
+          INSERT INTO source_egress(source_id) VALUES('local-wiki') ON CONFLICT DO NOTHING;''')
+        c.execute('INSERT INTO schema_migrations(version) VALUES(3)')
+    if 4 not in done:
+        c.execute('''CREATE TABLE IF NOT EXISTS jev_settings(id int PRIMARY KEY CHECK(id=1),enabled boolean NOT NULL DEFAULT false,blocked boolean NOT NULL DEFAULT false,rev bigint NOT NULL DEFAULT 1);
+          INSERT INTO jev_settings(id) VALUES(1) ON CONFLICT DO NOTHING;
+          ALTER TABLE derived_annotations ADD COLUMN IF NOT EXISTS provenance jsonb NOT NULL DEFAULT '{}';
+          ALTER TABLE derived_relations ADD COLUMN IF NOT EXISTS provenance jsonb NOT NULL DEFAULT '{}';''')
+        c.execute('INSERT INTO schema_migrations(version) VALUES(4)')
+    if 5 not in done:
+        c.execute('''ALTER TABLE derived_annotations ADD COLUMN IF NOT EXISTS applied timestamptz NOT NULL DEFAULT now();
+          ALTER TABLE derived_relations ADD COLUMN IF NOT EXISTS applied timestamptz NOT NULL DEFAULT now();
+          ALTER TABLE manual_annotations ADD COLUMN IF NOT EXISTS updated timestamptz NOT NULL DEFAULT now();''')
+        c.execute('INSERT INTO schema_migrations(version) VALUES(5)')

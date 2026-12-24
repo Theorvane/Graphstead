@@ -1,0 +1,12 @@
+fastapi==0.168.4
+uvicorn==0.58.0
+psycopg[binary]==3.3.11
+neo4j==6.4.1
+boto3==1.45.8
+fastembed==0.10.0
+argon2-cffi==25.1.0
+markdown-it-py==4.4.0
+bleach==6.4.0
+python-multipart==0.0.37
+httpx==0.29.0
+mcp==1.30.0

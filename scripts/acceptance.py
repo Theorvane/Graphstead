@@ -1,0 +1,102 @@
+"""Run synthetic acceptance on a fresh local Docker project; never deploy.
+
+Requires the repository Python lock installed. --keep retains the isolated stack
+for browser verification; --cleanup takes its protected receipt path.
+"""
+import argparse, base64, json, os, pathlib, secrets, shutil, subprocess, sys, tempfile, time
+from argon2 import PasswordHasher
+import httpx
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+parser = argparse.ArgumentParser()
+parser.add_argument('--keep', action='store_true')
+parser.add_argument('--cleanup', type=pathlib.Path)
+parser.add_argument('--port', type=int, default=18436)
+args = parser.parse_args()
+# Reject remote contexts before any mutation, including cleanup.
+endpoint = subprocess.check_output(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], text=True).strip()
+if not endpoint.startswith('unix://'): raise SystemExit('Acceptance requires a local Unix-socket Docker context')
+
+def compose(receipt, *command, **kwargs):
+    return subprocess.run(['docker', 'compose', '-p', receipt['project'], '--project-directory', receipt['root'], '-f', str(pathlib.Path(receipt['root'])/'compose.yml'), *command], check=True, **kwargs)
+
+if args.cleanup:
+    receipt = json.loads(args.cleanup.read_text())
+    if not receipt['project'].startswith('graphstead-acceptance-') or pathlib.Path(receipt['root']).parent != pathlib.Path(tempfile.gettempdir()):
+        raise SystemExit('Not an acceptance receipt')
+    compose(receipt, 'down', '-v', '--remove-orphans')
+    shutil.rmtree(receipt['root'])
+    raise SystemExit(0)
+
+os.umask(0o077)
+directory = pathlib.Path(tempfile.mkdtemp(prefix='graphstead-acceptance--'))
+receipt = {'root': str(directory), 'project': 'graphstead-acceptance-'+secrets.token_hex(4), 'origin': f'https://127.0.0.1:{args.port}'}
+receipt_path = directory/'receipt.json'
+receipt_path.write_text(json.dumps(receipt))
+print('Acceptance receipt: '+str(receipt_path), flush=True)
+# Export only tracked paths from the current worktree, never Git objects, ignored
+# secrets, audit artifacts, owner access files, node_modules or Finder metadata.
+tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode().split('\0')
+for name in tracked:
+    source = ROOT/name
+    if not name or not source.is_file() or source.name.startswith('._'): continue
+    destination = directory/name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    parent = destination.parent
+    while parent != directory:
+        parent.chmod(0o755)  # source must be readable by the image's non-root user
+        parent = parent.parent
+    shutil.copyfile(source, destination)
+    destination.chmod(0o644 | (source.stat().st_mode & 0o111))
+
+password = secrets.token_urlsafe(30)
+revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+if subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], cwd=ROOT).returncode: revision += '-worktree'
+values = {'DB_PASSWORD': secrets.token_hex(32), 'GRAPH_PASSWORD': secrets.token_hex(32), 'S3_PASSWORD': secrets.token_hex(32), 'OWNER_USERNAME': 'owner', 'OWNER_PASSWORD_HASH_B64': base64.b64encode(PasswordHasher().hash(password).encode()).decode(), 'BIND_IP': '127.0.0.1', 'ORIGIN': receipt['origin'], 'SOURCE_REVISION': revision}
+(directory/'.env').write_text(''.join(f'{key}={value}\n' for key,value in values.items()))
+(directory/'secrets').mkdir(mode=0o700)
+access = {'username': 'owner', 'password': password, 'url': receipt['origin']}
+(directory/'secrets/owner-access.json').write_text(json.dumps(access))
+(directory/'secrets/s3.json').write_text(json.dumps({'identities':[{'name':'wiki','credentials':[{'accessKey':'wiki','secretKey':values['S3_PASSWORD']}],'actions':['Admin','Read','Write','List','Tagging']}]}))
+(directory/'secrets/s3.json').chmod(0o644)  # sandbox directory stays 0700; service UID can read mount
+compose_path = directory/'compose.yml'
+compose_path.write_text(compose_path.read_text().replace('${BIND_IP:?}:443:443', f'127.0.0.1:{args.port}:443'))
+nginx = directory/'nginx.conf'
+nginx.write_text(nginx.read_text().replace('proxy_set_header Host $host;', 'proxy_set_header Host $http_host;'))
+tls = directory/'secrets/tls'
+tls.mkdir(mode=0o700)
+# Dedicated fixture CA with complete extensions, including strict OpenSSL clients.
+(tls/'ca.conf').write_text('[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\nCN=Graphstead acceptance CA\n[ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid:always\n')
+(tls/'extensions').write_text('subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n')
+def openssl(*command):
+    subprocess.run(['openssl', *command], cwd=tls, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '2', '-config', 'ca.conf', '-keyout', 'ca.key', '-out', 'ca.crt')
+openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=Graphstead acceptance', '-keyout', 'server.key', '-out', 'server.csr')
+openssl('x509', '-req', '-in', 'server.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial', '-days', '2', '-extfile', 'extensions', '-out', 'server.crt')
+ca = directory/'secrets/tls/ca.crt'
+ca.chmod(0o644)  # public test CA must also be readable inside the app container
+output = ROOT/'test-results/acceptance'
+output.mkdir(parents=True, exist_ok=True)
+try:
+    compose(receipt, 'build')
+    compose(receipt, 'run', '--rm', '--no-deps', 'app', 'python', '-c', 'import app.main, app.worker')
+    compose(receipt, 'up', '-d')
+    with httpx.Client(verify=str(ca), timeout=5) as client:
+        for attempt in range(120):
+            try:
+                if client.get(receipt['origin']+'/api/notes').status_code == 401: break
+            except httpx.HTTPError: pass
+            time.sleep(2)
+        else: raise RuntimeError('Isolated API did not become ready')
+    compose(receipt, 'cp', str(ca), 'app:/tmp/wiki-ca.crt')
+    compose(receipt, 'cp', str(ROOT/'tests/stage_integration.py'), 'app:/tmp/stage_integration.py')
+    compose(receipt, 'exec', '-T', '-e', 'PYTHONPATH=/srv', 'app', 'python', '/tmp/stage_integration.py', input=json.dumps(access), text=True)
+    compose(receipt, 'cp', 'app:/tmp/stage-integration-report.json', str(output/'services-mcp.json'))
+    subprocess.run([sys.executable, str(ROOT/'tests/e2e.py')], env={**os.environ, 'WIKI_ACCESS':str(directory/'secrets/owner-access.json'), 'WIKI_CA':str(ca), 'WIKI_REPORT':str(output/'api-e2e.json')}, check=True)
+    print('Synthetic acceptance passed. Evidence: '+str(output), flush=True)
+finally:
+    if args.keep:
+        print('Retained isolated stack; cleanup: python scripts/acceptance.py --cleanup '+str(receipt_path), flush=True)
+    else:
+        compose(receipt, 'down', '-v', '--remove-orphans')
+        shutil.rmtree(directory)

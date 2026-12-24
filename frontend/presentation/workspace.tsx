@@ -1,0 +1,1748 @@
+import * as MD from "../domain/markdown";
+import type {
+  Annotations,
+  Backlink,
+  Citation,
+  ClientFactory,
+  EditorDocument,
+  Graph,
+  JevPolicy,
+  Note,
+  NoteSummary,
+  Policy,
+  Status,
+  WikiClient,
+} from "../contracts/wiki";
+import type { Update } from "../domain/editor-state";
+import { isComposing, errorMessage } from "./events";
+import React, { useEffect, useRef, useState, useReducer } from "react";
+import * as Dialog from "@radix-ui/react-dialog";
+import * as Toggle from "@radix-ui/react-toggle-group";
+import * as Menu from "@radix-ui/react-dropdown-menu";
+import * as Toolbar from "@radix-ui/react-toolbar";
+import * as Tabs from "@radix-ui/react-tabs";
+import * as Switch from "@radix-ui/react-switch";
+import { setNonce } from "get-nonce";
+setNonce(document.querySelector<HTMLMetaElement>("meta[name=style-nonce]")?.content || "");
+import { Blocks } from "./blocks";
+import { createWorkspaceService } from "../application/workspace-service";
+import { initialEditorState, editorReducer } from "../domain/editor-state";
+import { canClearDirty, emptyHistory, recordEdit } from "../domain/document";
+const T = {
+  brand: "Graphstead",
+  search: "위키 검색",
+  filter: "문서 이름으로 거르기",
+  new: "새 문서",
+  save: "저장",
+  saved: "저장됨",
+  dirty: "저장 안 됨",
+  saving: "저장 중",
+  conflict: "저장 멈춤",
+  block: "블록",
+  source: "소스",
+  split: "나란히",
+  preview: "미리보기",
+  connections: "연결",
+  toc: "목차",
+  automatic: "자동 정리",
+  local: "이 기기에서 자동 정리",
+  jev: "Jev 제안",
+  private: "이 원본의 비공개 내용 전송",
+  import: "가져오기",
+  export: "내보내기",
+  close: "닫기",
+  none: "아직 문서를 선택하지 않았습니다.",
+};
+function Icon({ name }: { name: string }) {
+  return <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon(name) }} />;
+}
+function Button({
+  icon,
+  label,
+  children,
+  className = "",
+  ...props
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & {
+  icon?: string;
+  label?: string;
+}) {
+  return (
+    <button
+      className={"btn " + className}
+      aria-label={label || undefined}
+      title={label || undefined}
+      {...props}
+    >
+      {icon && <Icon name={icon} />} {children}
+    </button>
+  );
+}
+function Segment({
+  value,
+  onChange,
+  label,
+  items,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  label: string;
+  items: [string, string, string?][];
+}) {
+  return (
+    <Toggle.Root
+      type="single"
+      className="seg"
+      value={value}
+      onValueChange={(v) => v && onChange(v)}
+      aria-label={label}
+    >
+      {items.map(([v, text, cls]) => (
+        <Toggle.Item key={v} value={v} className={cls || ""} aria-checked={value === v}>
+          {text}
+        </Toggle.Item>
+      ))}
+    </Toggle.Root>
+  );
+}
+function Modal({
+  open,
+  onOpenChange,
+  title,
+  className = "dlg",
+  children,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  title: string;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  const previous = useRef(false),
+    focus = useRef<HTMLElement | null>(null);
+  if (open && !previous.current) focus.current = document.activeElement as HTMLElement | null;
+  previous.current = open;
+  return (
+    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="radix-overlay" />
+        <Dialog.Content
+          className={"radix-content " + className}
+          onCloseAutoFocus={(e) => {
+            e.preventDefault();
+            focus.current?.focus();
+          }}
+        >
+          <Dialog.Title className="vh">{title}</Dialog.Title>
+          <Dialog.Description className="vh">{title} 패널. Escape로 닫습니다.</Dialog.Description>
+          {children}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+type FlowItem = { n: { id: string; title: string }; kind?: string };
+function Flow({
+  note,
+  data,
+  onOpen,
+  big = false,
+}: {
+  note: EditorDocument | null;
+  data: Graph;
+  onOpen: (id: string) => unknown;
+  big?: boolean;
+}) {
+  const root = useRef<HTMLDivElement>(null),
+    [paths, setPaths] = useState<{ d: string; kind: string }[]>([]);
+  const incoming = data.edges.filter((e) => e.target === note?.id),
+    outgoing = data.edges.filter((e) => e.source === note?.id);
+  useEffect(() => {
+    const el = root.current;
+    if (!el) return;
+    const draw = () => {
+      const base = el.getBoundingClientRect(),
+        center = el.querySelector(".lane.me .node");
+      if (!center) return;
+      const middle = center.getBoundingClientRect(),
+        vertical = getComputedStyle(el).flexDirection === "column";
+      setPaths(
+        [...el.querySelectorAll<HTMLElement>(".lane:not(.me) .node")].map((n) => {
+          const r = n.getBoundingClientRect(),
+            incoming = n.closest(".lane")?.classList.contains("in") ?? false;
+          const a = incoming ? r : middle,
+            b = incoming ? middle : r;
+          const x1 = (vertical ? a.left + a.width / 2 : a.right) - base.left,
+            y1 = (vertical ? a.bottom : a.top + a.height / 2) - base.top,
+            x2 = (vertical ? b.left + b.width / 2 : b.left) - base.left,
+            y2 = (vertical ? b.top : b.top + b.height / 2) - base.top;
+          return {
+            d: vertical
+              ? `M${x1},${y1} C${x1},${(y1 + y2) / 2} ${x2},${(y1 + y2) / 2} ${x2},${y2}`
+              : `M${x1},${y1} C${(x1 + x2) / 2},${y1} ${(x1 + x2) / 2},${y2} ${x2},${y2}`,
+            kind: (incoming ? "in" : "out") + (n.dataset.kind === "automatic" ? " auto" : ""),
+          };
+        }),
+      );
+    };
+    const observer = new ResizeObserver(draw);
+    observer.observe(el);
+    draw();
+    return () => observer.disconnect();
+  }, [data, note?.id, big]);
+  if (!note?.id) return <p className="none">문서를 저장하면 연결이 나타납니다.</p>;
+  const connected = (edges: Graph["edges"], endpoint: "source" | "target"): FlowItem[] =>
+    edges.flatMap((e) => {
+      const n = data.nodes.find((n) => n.id === e[endpoint]);
+      return n ? [{ n, kind: e.kind }] : [];
+    });
+  const lanes: [string, string, FlowItem[]][] = [
+    ["in", "들어온 링크", connected(incoming, "source")],
+    ["me", "현재 문서", [{ n: { id: note.id, title: note.title } }]],
+    ["out", "나간 링크", connected(outgoing, "target")],
+  ];
+  return (
+    <div
+      ref={root}
+      className={"flow " + (big ? "big" : "mini")}
+      aria-label="방향이 있는 연결 그래프"
+    >
+      <svg aria-hidden="true">
+        {paths.map((p, i) => (
+          <path key={i} d={p.d} className={p.kind} />
+        ))}
+      </svg>
+      {lanes.map(([lane, label, items]) => (
+        <div key={lane} className={"lane " + lane}>
+          {big && <h2>{label}</h2>}
+          {items.map(({ n, kind }, i) => (
+            <button
+              key={n.id + ":" + kind + ":" + i}
+              data-kind={kind}
+              className={
+                "node " + (lane === "me" ? "me" : "") + (kind === "automatic" ? " auto" : "")
+              }
+              onClick={() => onOpen(n.id)}
+              onKeyDown={(e) => {
+                if (isComposing(e)) return;
+                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                  e.preventDefault();
+                  const nodes = [
+                    ...(e.currentTarget
+                      .closest(".flow")
+                      ?.querySelectorAll<HTMLButtonElement>(".node") || []),
+                  ];
+                  nodes[
+                    (nodes.indexOf(e.currentTarget) +
+                      (e.key === "ArrowDown" ? 1 : nodes.length - 1)) %
+                      nodes.length
+                  ]?.focus();
+                }
+              }}
+            >
+              {kind === "automatic" && <Icon name="auto" />}
+              {n.title}
+            </button>
+          ))}
+          {!items.length && <p className="none">아직 없음</p>}
+        </div>
+      ))}
+    </div>
+  );
+}
+function Literal({ text, query, enabled }: { text: string; query: string; enabled?: boolean }) {
+  let i = enabled && query ? text.toLocaleLowerCase().indexOf(query.toLocaleLowerCase()) : -1;
+  return i < 0 ? (
+    text
+  ) : (
+    <>
+      {text.slice(0, i)}
+      <mark>{text.slice(i, i + query.length)}</mark>
+      {text.slice(i + query.length)}
+    </>
+  );
+}
+export function App({ createClient }: { createClient: ClientFactory }) {
+  const [editor, dispatch] = useReducer(editorReducer, initialEditorState),
+    { note, raw, dirty, conflict } = editor;
+  const setNote = (value: Update<EditorDocument | null>) => dispatch({ field: "note", value }),
+    setRawState = (value: Update<string>) => dispatch({ field: "raw", value }),
+    setDirty = (value: Update<boolean>) => dispatch({ field: "dirty", value }),
+    setConflict = (value: Update<boolean>) => dispatch({ field: "conflict", value });
+  const [csrf, setCsrf] = useState<string | null>(null),
+    [loginError, setLoginError] = useState(""),
+    [notes, setNotes] = useState<NoteSummary[]>([]),
+    [saving, setSaving] = useState(false),
+    [mode, setMode] = useState("block"),
+    [view, setView] = useState("doc"),
+    [preview, setPreview] = useState(""),
+    [graph, setGraph] = useState<Graph>({ nodes: [], edges: [] }),
+    [backlinks, setBacklinks] = useState<Backlink[]>([]),
+    [annotations, setAnnotations] = useState<Annotations | null>(null),
+    [policy, setPolicy] = useState<Policy>({ enabled: false, rev: 1 }),
+    [jev, setJev] = useState<JevPolicy | null>(null),
+    [status, setStatus] = useState<Status | null>(null),
+    [filter, setFilter] = useState(""),
+    [closedFolders, setClosedFolders] = useState(new Set<string>()),
+    [manualTags, setManualTags] = useState(""),
+    [manualCategory, setManualCategory] = useState(""),
+    [sideClosed, setSideClosed] = useState(false),
+    [contextClosed, setContextClosed] = useState(false),
+    [drawer, setDrawer] = useState(false),
+    [sheet, setSheet] = useState(false),
+    [searchOpen, setSearchOpen] = useState(false),
+    [settingsOpen, setSettingsOpen] = useState(false),
+    [query, setQuery] = useState(""),
+    [searchMode, setSearchMode] = useState("hybrid"),
+    [results, setResults] = useState<Citation[]>([]),
+    [citation, setCitation] = useState<Citation | null>(null),
+    [searchError, setSearchError] = useState(""),
+    [semantic, setSemantic] = useState(true),
+    [contextTab, setContextTab] = useState("links"),
+    [section, setSection] = useState(""),
+    [toast, setToast] = useState(""),
+    [theme, setTheme] = useState(
+      () =>
+        localStorage.getItem("wiki-theme") ||
+        (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light"),
+    );
+  const state = useRef<{
+      note: EditorDocument | null;
+      raw: string;
+      dirty: boolean;
+      mode: string;
+    }>({ note: null, raw: "", dirty: false, mode: "block" }),
+    source = useRef<HTMLTextAreaElement>(null),
+    timer = useRef<number | undefined>(undefined),
+    deepHandled = useRef(false),
+    jump = useRef<string | null>(null),
+    toastTimer = useRef<number | undefined>(undefined),
+    history = useRef(emptyHistory()),
+    csrfRef = useRef(csrf);
+  csrfRef.current = csrf;
+  state.current = { note, raw, dirty, mode };
+  function notify(text: string) {
+    setToast(text);
+    clearTimeout(toastTimer.current);
+    toastTimer.current = setTimeout(() => setToast(""), 6000);
+  }
+  const client = useRef<WikiClient | null>(null);
+  if (!client.current)
+    client.current = createClient({
+      getCsrf: () => csrfRef.current,
+      onUnauthorized: () => {
+        setCsrf(null);
+        setNote(null);
+        setRawState("");
+        setPreview("");
+      },
+      onSemantic: setSemantic,
+    });
+  const api = client.current;
+  const service = createWorkspaceService(api);
+  function safe<Args extends unknown[]>(fn: (...args: Args) => unknown) {
+    return (...args: Args) =>
+      Promise.resolve()
+        .then(() => fn(...args))
+        .catch((e) => notify(errorMessage(e)));
+  }
+  async function refresh() {
+    const { notes, status, policy, jev } = await service.refresh();
+    setNotes(notes);
+    setStatus(status);
+    setPolicy(policy);
+    setJev(jev);
+  }
+  useEffect(() => {
+    api("/session")
+      .then((s) => {
+        setCsrf(s.csrf);
+        csrfRef.current = s.csrf;
+        refresh();
+      })
+      .catch(() => {});
+    return () => {
+      clearTimeout(timer.current);
+      clearTimeout(toastTimer.current);
+    };
+  }, []);
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("wiki-theme", theme);
+  }, [theme]);
+  useEffect(() => {
+    if (!csrf) return;
+    const interval = setInterval(() => {
+      if (!document.hidden) {
+        api("/status")
+          .then(setStatus)
+          .catch(() => {});
+        if (state.current.note?.id) {
+          const id = state.current.note.id;
+          api<Annotations>("/notes/" + id + "/annotations")
+            .then(setAnnotations)
+            .catch(() => {});
+          api("/graph")
+            .then(setGraph)
+            .catch(() => {});
+          api<Backlink[]>("/backlinks/" + id)
+            .then(setBacklinks)
+            .catch(() => {});
+        }
+      }
+    }, 15000);
+    return () => clearInterval(interval);
+  }, [csrf]);
+  useEffect(() => {
+    if (!csrf || !note) return;
+    let disposed = false;
+    clearTimeout(timer.current);
+    timer.current = setTimeout(
+      () =>
+        api("/preview", { method: "POST", body: { body: raw } })
+          .then((r) => {
+            if (!disposed) setPreview(r.html);
+          })
+          .catch((e) => {
+            if (!disposed) notify(errorMessage(e));
+          }),
+      180,
+    );
+    return () => {
+      disposed = true;
+      clearTimeout(timer.current);
+    };
+  }, [raw, note?.id, csrf]);
+  useEffect(() => {
+    const handler = (e: BeforeUnloadEvent) => {
+      if (dirty) {
+        e.preventDefault();
+        e.returnValue = "";
+      }
+    };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [dirty]);
+  function setRaw(
+    next: string,
+    {
+      record = true,
+    }: {
+      record?: boolean;
+    } = {},
+  ) {
+    if (next === state.current.raw) return;
+    if (record) {
+      recordEdit(history.current, state.current.raw);
+    }
+    setRawState(next);
+    setDirty(true);
+    setConflict(false);
+  }
+  async function openNote(
+    id: string,
+    {
+      anchor,
+      revision,
+    }: {
+      anchor?: string | null;
+      revision?: number;
+    } = {},
+  ) {
+    const previousRaw = state.current.raw,
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    if (
+      (state.current.dirty || flushed !== previousRaw) &&
+      !confirm("저장하지 않은 편집을 버리고 이동할까요?")
+    )
+      return;
+    const n = await api<Note>("/notes/" + id);
+    if (n.id !== state.current.note?.id || n.body !== state.current.raw) setPreview("");
+    setNote(n);
+    setRawState(n.body);
+    setDirty(false);
+    setConflict(false);
+    history.current = emptyHistory();
+    setSection("");
+    setAnnotations(null);
+    setBacklinks([]);
+    setGraph({ nodes: [], edges: [] });
+    setView("doc");
+    setDrawer(false);
+    setSearchOpen(false);
+    setSheet(false);
+    const [g, b, a] = await Promise.all([
+      api("/graph"),
+      api<Backlink[]>("/backlinks/" + id),
+      api<Annotations>("/notes/" + id + "/annotations"),
+    ]);
+    setGraph(g);
+    setBacklinks(b);
+    setAnnotations(a);
+    if (revision && n.rev !== revision) notify("색인 뒤 수정됨 · 최신 문서를 열었습니다.");
+    if (anchor) {
+      jump.current = anchor;
+      setMode("preview");
+    } else
+      requestAnimationFrame(() =>
+        document.querySelectorAll("#main .scroll").forEach((n) => (n.scrollTop = 0)),
+      );
+    document.getElementById("main")?.focus();
+  }
+  async function save() {
+    const s = state.current,
+      flushed = window.wikiFlushBlock?.() ?? s.raw;
+    if (!s.note) return;
+    if (!s.note.title.trim()) throw new Error("문서 제목을 입력하세요.");
+    if (!s.dirty && s.note.id && flushed === s.raw) {
+      notify("이미 저장되어 있습니다.");
+      return;
+    }
+    setSaving(true);
+    try {
+      const sent = {
+        title: s.note.title,
+        body: flushed,
+        ...(s.note.id ? { rev: s.note.rev } : {}),
+      };
+      const saved = await service.save(s.note, flushed);
+      setNote((current) =>
+        current
+          ? {
+              ...current,
+              id: saved.id,
+              rev: saved.rev,
+              indexed: saved.indexed,
+              updated: saved.updated,
+              body: saved.body,
+            }
+          : current,
+      );
+      if (canClearDirty(state.current, sent)) setDirty(false);
+      setConflict(false);
+      await refresh();
+      setGraph(await api("/graph"));
+      setBacklinks(await api<Backlink[]>("/backlinks/" + saved.id));
+      setAnnotations(await api<Annotations>("/notes/" + saved.id + "/annotations"));
+      notify("저장되었습니다. 색인은 백그라운드에서 갱신됩니다.");
+    } catch (e) {
+      if (e instanceof Error && "status" in e && e.status === 409) setConflict(true);
+      throw e;
+    } finally {
+      setSaving(false);
+    }
+  }
+  function followLink(e: React.MouseEvent<HTMLElement>) {
+    const a = (e.target as HTMLElement).closest("a");
+    if (!a) return;
+    const u = new URL(a.href, location.href);
+    if (u.origin !== location.origin) return;
+    const title = u.searchParams.get("title");
+    if (title) {
+      e.preventDefault();
+      const target = notes.find((n) => n.title === title);
+      if (target) safe(() => openNote(target.id, { anchor: u.searchParams.get("anchor") }))();
+      else {
+        if (dirty && !confirm("저장하지 않은 편집을 버릴까요?")) return;
+        setPreview("");
+        setNote({ id: null, title, rev: 0, indexed: 0 });
+        setRawState("");
+        setDirty(true);
+        setView("doc");
+        setMode("block");
+        notify("없는 문서를 새로 준비했습니다. 저장하면 생성됩니다.");
+      }
+    }
+  }
+  function changeMode(value: string) {
+    window.wikiFlushBlock?.();
+    setMode(value);
+  }
+  function create() {
+    const previousRaw = state.current.raw,
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    if ((dirty || flushed !== previousRaw) && !confirm("저장하지 않은 편집을 버릴까요?")) return;
+    setPreview("");
+    setNote({ id: null, title: "", rev: 0, indexed: 0 });
+    setRawState("");
+    setDirty(false);
+    setConflict(false);
+    setAnnotations(null);
+    setBacklinks([]);
+    history.current = emptyHistory();
+    setView("doc");
+    setMode("block");
+    setDrawer(false);
+    setTimeout(() => document.getElementById("note-title")?.focus(), 0);
+  }
+  function undo(direction: "undo" | "redo") {
+    const other = direction === "undo" ? "redo" : "undo",
+      h = history.current;
+    if (!h[direction].length) return;
+    h[other].push(raw);
+    setRaw(h[direction].pop()!, { record: false });
+  }
+  function format(marker: string) {
+    if (mode === "block") {
+      notify("블록 편집기에서 텍스트를 선택하면 서식 도구가 나타납니다.");
+      return;
+    }
+    const t = source.current;
+    if (!t) return;
+    let v = t.value,
+      a = t.selectionStart,
+      b = t.selectionEnd,
+      next = v.slice(0, a) + marker + v.slice(a, b) + marker + v.slice(b);
+    setRaw(MD.applyLf(raw, next));
+    setTimeout(() => {
+      t.focus();
+      t.setSelectionRange(a + marker.length, b + marker.length);
+    }, 0);
+  }
+  async function runSearch() {
+    if (!query.trim()) {
+      setResults([]);
+      setSearchError("찾을 단어나 질문을 입력하세요.");
+      return;
+    }
+    setSearchError("");
+    try {
+      let r = await api<Citation[]>(
+        "/search?q=" + encodeURIComponent(query) + "&mode=" + searchMode,
+      );
+      setResults(r);
+      setCitation(r[0] || null);
+    } catch (e) {
+      setResults([]);
+      setCitation(null);
+      setSearchError(errorMessage(e));
+    }
+  }
+  async function toggleLocal(value: boolean) {
+    setPolicy(
+      await api("/organization/settings", {
+        method: "POST",
+        body: { enabled: value, rev: policy.rev },
+      }),
+    );
+    if (note?.id) setAnnotations(await api<Annotations>("/notes/" + note.id + "/annotations"));
+    notify(
+      value
+        ? "자동 정리를 켰습니다. 검토 대기 없이 백그라운드에서 반영합니다."
+        : "자동 정리를 껐습니다. 자동 정보는 숨겨지고 제거됩니다.",
+    );
+  }
+  async function undoDerived(kind: string, value: string) {
+    if (!note?.id || !annotations) return;
+    const m = annotations.manual,
+      s = {
+        ...m.suppressions,
+        [kind]: [...new Set([...(m.suppressions[kind] || []), value])],
+      };
+    setAnnotations(
+      await api<Annotations>("/notes/" + note.id + "/annotations", {
+        method: "PUT",
+        body: { ...m, suppressions: s },
+      }),
+    );
+    notify("실행 취소를 기억합니다. 재색인해도 다시 추가하지 않습니다.");
+  }
+  async function override(kind?: "tags" | "categories", value?: string) {
+    if (!note?.id || !annotations) return;
+    if (kind && value) {
+      setAnnotations(
+        await api<Annotations>("/notes/" + note.id + "/annotations", {
+          method: "PUT",
+          body: {
+            ...annotations.manual,
+            [kind]: [...new Set([...annotations.manual[kind], value])],
+          },
+        }),
+      );
+      notify("직접 정한 정보로 보존합니다.");
+      return;
+    }
+    if (!note?.id || !annotations) return;
+    let tags = prompt("직접 정할 태그를 쉼표로 구분하세요.", annotations.manual.tags.join(", "));
+    if (tags === null) return;
+    setAnnotations(
+      await api<Annotations>("/notes/" + note.id + "/annotations", {
+        method: "PUT",
+        body: {
+          ...annotations.manual,
+          tags: tags
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+      }),
+    );
+    notify("직접 정한 태그를 보존합니다.");
+  }
+  async function upload(file?: File) {
+    if (!file) return;
+    let fd = new FormData();
+    fd.append("file", file);
+    const r = await api("/import", { method: "POST", body: fd });
+    await refresh();
+    notify(r.created.length + "개 Markdown 문서를 가져왔습니다.");
+    if (r.created.length === 1) await openNote(r.created[0]);
+  }
+  useEffect(() => {
+    const key = (e: KeyboardEvent) => {
+      if (isComposing(e)) return;
+      if (!csrf) return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setSearchOpen(true);
+      }
+      if (mod && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        safe(save)();
+      }
+      if (mod && e.key.toLowerCase() === "e") {
+        e.preventDefault();
+        changeMode(mode === "block" ? "source" : "block");
+      }
+      if (
+        mod &&
+        e.key.toLowerCase() === "z" &&
+        (e.target as HTMLElement | null)?.tagName !== "INPUT" &&
+        !(e.target as HTMLElement | null)?.isContentEditable
+      ) {
+        e.preventDefault();
+        undo(e.shiftKey ? "redo" : "undo");
+      }
+      if (
+        mod &&
+        ["b", "i"].includes(e.key.toLowerCase()) &&
+        !(e.target as HTMLElement | null)?.isContentEditable
+      ) {
+        e.preventDefault();
+        format(e.key.toLowerCase() === "b" ? "**" : "*");
+      }
+      if (e.key === "F6") {
+        e.preventDefault();
+        const panes = ["side", "main", "context"]
+          .map((id) => document.getElementById(id))
+          .filter((n): n is HTMLElement => !!n && !!n.offsetWidth);
+        let i = panes.findIndex((p) => p.contains(document.activeElement));
+        panes[(i + (e.shiftKey ? panes.length - 1 : 1)) % panes.length]
+          ?.querySelector<HTMLElement>('button,input,[tabindex="0"]')
+          ?.focus();
+      }
+      if (searchOpen && e.altKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        setSearchMode((m) =>
+          m === "hybrid" ? "keyword" : m === "keyword" ? "semantic" : "hybrid",
+        );
+      }
+    };
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, [csrf, note, raw, dirty, mode, searchOpen, policy, annotations]);
+  useEffect(() => {
+    if (!csrf || deepHandled.current) return;
+    const params = new URLSearchParams(location.search);
+    let id = params.get("note"),
+      title = params.get("title");
+    if (title && !notes.length) return;
+    if (!id && title) id = notes.find((n) => n.title === title)?.id || null;
+    deepHandled.current = true;
+    if (id)
+      safe(() =>
+        openNote(id, {
+          anchor: params.get("anchor"),
+          revision: Number(params.get("rev")) || undefined,
+        }),
+      )();
+  }, [csrf, notes.length]);
+  useEffect(() => {
+    if (jump.current && mode === "preview") {
+      const target = document.getElementById(jump.current);
+      if (target) {
+        target.scrollIntoView({ block: "center" });
+        jump.current = null;
+      }
+    }
+  }, [preview, mode]);
+  useEffect(() => {
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const update = () =>
+      document.documentElement.style.setProperty(
+        "--keyboard-offset",
+        Math.max(0, innerHeight - vv.height - vv.offsetTop) + "px",
+      );
+    vv.addEventListener("resize", update);
+    update();
+    return () => vv.removeEventListener("resize", update);
+  }, []);
+  useEffect(() => {
+    if (settingsOpen) {
+      setManualTags(annotations?.manual.tags.join(", ") || "");
+      setManualCategory(annotations?.manual.categories.join(", ") || "");
+    }
+  }, [settingsOpen, annotations?.manual.rev]);
+  const blocks = MD.parse(raw),
+    headings = blocks.filter((b) => /^h\d/.test(b.type)),
+    shown = notes.filter((n) => n.title.toLocaleLowerCase().includes(filter.toLocaleLowerCase())),
+    path = (n: NoteSummary | EditorDocument) =>
+      n.notebook ||
+      (n.id === note?.id ? annotations?.manual.categories[0] : null) ||
+      (n.title.includes(": ") ? n.title.split(": ", 1)[0] : "문서");
+  function navigation() {
+    return (
+      <div className="nav">
+        <header>
+          <span>{T.brand}</span>
+          <Button
+            icon="menu"
+            label="사이드바 닫기"
+            className="icon"
+            onClick={() => {
+              setDrawer(false);
+              setSideClosed(!sideClosed);
+            }}
+          />
+        </header>
+        <button className="find" onClick={() => setSearchOpen(true)}>
+          <Icon name="search" />
+          {T.search}
+          <kbd>⌘K</kbd>
+        </button>
+        <div className="filter">
+          <input
+            type="search"
+            aria-label={T.filter}
+            placeholder={T.filter}
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+          <Button icon="plus" label={T.new} className="icon" onClick={create} />
+        </div>
+        <ul
+          className="tree"
+          role="tree"
+          aria-label="문서"
+          onKeyDown={(e) => {
+            if (isComposing(e)) return;
+            let items = [...e.currentTarget.querySelectorAll<HTMLElement>("[role=treeitem]")],
+              i = items.indexOf(document.activeElement as HTMLElement);
+            if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
+              e.preventDefault();
+              let next =
+                e.key === "Home"
+                  ? 0
+                  : e.key === "End"
+                    ? items.length - 1
+                    : Math.max(0, Math.min(items.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)));
+              items.forEach((n, j) => (n.tabIndex = j === next ? 0 : -1));
+              items[next]?.focus();
+            }
+          }}
+        >
+          {[...new Set(shown.map(path))].map((folder) => (
+            <li
+              role="treeitem"
+              aria-level={1}
+              aria-expanded={!!filter || !closedFolders.has(folder)}
+              tabIndex={0}
+              key={folder}
+              onKeyDown={(e) => {
+                if (e.target !== e.currentTarget || isComposing(e)) return;
+                if (["ArrowRight", "ArrowLeft", "Enter"].includes(e.key)) {
+                  e.preventDefault();
+                  setClosedFolders((previous) => {
+                    let next = new Set(previous);
+                    e.key === "ArrowRight"
+                      ? next.delete(folder)
+                      : e.key === "ArrowLeft"
+                        ? next.add(folder)
+                        : next.has(folder)
+                          ? next.delete(folder)
+                          : next.add(folder);
+                    return next;
+                  });
+                }
+              }}
+            >
+              <div
+                className="r"
+                onClick={() =>
+                  setClosedFolders((previous) => {
+                    let next = new Set(previous);
+                    next.has(folder) ? next.delete(folder) : next.add(folder);
+                    return next;
+                  })
+                }
+              >
+                <Icon name="chev" />
+                <Icon name="folder" />
+                <span>{folder}</span>
+                <span className="n">{shown.filter((n) => path(n) === folder).length}</span>
+              </div>
+              {(filter || !closedFolders.has(folder)) && (
+                <ul role="group">
+                  {shown
+                    .filter((n) => path(n) === folder)
+                    .map((n) => (
+                      <li
+                        className="doc"
+                        role="treeitem"
+                        aria-level={2}
+                        aria-current={note?.id === n.id ? "page" : undefined}
+                        tabIndex={-1}
+                        data-note-id={n.id}
+                        key={n.id}
+                        onClick={safe(() => openNote(n.id))}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !isComposing(e)) safe(() => openNote(n.id))();
+                        }}
+                      >
+                        <div className="r">
+                          <Icon name="note" />
+                          <span>{n.title}</span>
+                        </div>
+                      </li>
+                    ))}
+                </ul>
+              )}
+            </li>
+          ))}
+          {!shown.length && (
+            <li className="none">이름이 같은 문서가 없습니다. 본문은 위키 검색으로 찾으세요.</li>
+          )}
+        </ul>
+        <footer>
+          <Button icon="auto" className="org" onClick={() => setSettingsOpen(true)}>
+            <span>
+              {policy.enabled ? "자동 정리 중 · 이 기기" : "자동 정리 꺼짐"}
+              {status?.jobs.length ? " · 색인 대기 " + status.jobs.length : ""}
+            </span>
+          </Button>
+          <Button icon="import" onClick={() => document.getElementById("file")?.click()}>
+            {T.import}
+          </Button>
+          <a className="btn" href="/api/export">
+            <Icon name="export" />
+            {T.export}
+          </a>
+        </footer>
+      </div>
+    );
+  }
+  function context() {
+    return (
+      <div className="ctx">
+        <Tabs.Root value={contextTab} onValueChange={setContextTab}>
+          <header>
+            <Tabs.List className="tabs" aria-label="문서 정보">
+              <Tabs.Trigger value="links">
+                <Icon name="links" />
+                {T.connections}
+              </Tabs.Trigger>
+              <Tabs.Trigger value="toc">
+                <Icon name="toc" />
+                {T.toc}
+              </Tabs.Trigger>
+            </Tabs.List>
+            <Button
+              icon="x"
+              label="연결 패널 닫기"
+              className="icon"
+              onClick={() => {
+                setContextClosed(true);
+                setSheet(false);
+              }}
+            />
+          </header>
+          <Tabs.Content value="toc">
+            <ul className="toc">
+              {headings.map((b) => (
+                <li key={b.start}>
+                  <button
+                    onClick={() => {
+                      setMode("source");
+                      setSheet(false);
+                      setTimeout(() => {
+                        source.current?.focus();
+                        source.current?.setSelectionRange(b.start, b.end);
+                      }, 0);
+                    }}
+                  >
+                    {MD.plain(raw.slice(b.start, b.end))}
+                  </button>
+                </li>
+              ))}
+              {!headings.length && <li className="none">제목을 추가하면 목차가 생깁니다.</li>}
+            </ul>
+          </Tabs.Content>
+          <Tabs.Content value="links">
+            <Flow note={note} data={graph} onOpen={safe(openNote)} />
+            <Button
+              icon="open"
+              className="line full-width"
+              onClick={() => {
+                setView("graph");
+                setSheet(false);
+              }}
+            >
+              연결 그래프 크게 보기
+            </Button>
+            {annotations && (
+              <>
+                <h3>
+                  <Icon name="auto" />
+                  {T.automatic}
+                </h3>
+                <div className="tag-row">
+                  {annotations.manual.tags.map((t) => (
+                    <span className="tag" key={"manual" + t}>
+                      <Icon name="manual" />
+                      {t}
+                    </span>
+                  ))}
+                  {annotations.derived?.tags.map((t) => (
+                    <span className="tag auto" key={t}>
+                      <Icon name="device" />
+                      {t}
+                    </span>
+                  ))}
+                  {annotations.manual.categories.map((t) => (
+                    <span className="tag" key={t}>
+                      {t}
+                    </span>
+                  ))}
+                  {annotations.derived?.categories.map((t) => (
+                    <span className="tag auto" key={t}>
+                      {t}
+                    </span>
+                  ))}
+                </div>
+                {annotations.derived && (
+                  <p className="none">
+                    {annotations.derived.provider.includes("sanhouse")
+                      ? "Jev + 이 기기"
+                      : "이 기기"}{" "}
+                    · 문서 v{annotations.derived.source_rev} ·{" "}
+                    {new Date(annotations.derived.applied).toLocaleString()}
+                  </p>
+                )}
+                <Button icon="gear" onClick={() => setSettingsOpen(true)}>
+                  자동 정리와 직접 정하기
+                </Button>
+              </>
+            )}
+            <h3>
+              <Icon name="in" />
+              {section ? section + " 섹션 · " : ""}이 문서로 온 링크{" "}
+              <span className="n">{backlinks.length}</span>
+            </h3>
+            {backlinks.map((b) => (
+              <button
+                className="bl"
+                key={b.id}
+                onClick={safe(() => openNote(b.id, { anchor: b.anchor }))}
+              >
+                <b>{b.title}</b>
+                <span>{b.context || "관련 문서 연결"}</span>
+              </button>
+            ))}
+            {!backlinks.length && <p className="none">아직 이 문서를 가리키는 문서가 없습니다.</p>}
+          </Tabs.Content>
+        </Tabs.Root>
+      </div>
+    );
+  }
+  if (csrf === null)
+    return (
+      <main className="login-pane">
+        <h1>{T.brand}</h1>
+        <p>비공개 위키에 로그인하세요.</p>
+        <form
+          onSubmit={async (e) => {
+            e.preventDefault();
+            try {
+              const formElement = e.currentTarget;
+              const form = new FormData(formElement),
+                r = await api("/login", {
+                  method: "POST",
+                  body: {
+                    username: form.get("username"),
+                    password: form.get("password"),
+                  },
+                });
+              csrfRef.current = r.csrf;
+              setCsrf(r.csrf);
+              formElement.reset();
+              await refresh();
+            } catch (err) {
+              setLoginError(errorMessage(err));
+            }
+          }}
+        >
+          <label>
+            사용자 이름
+            <input name="username" autoComplete="username" defaultValue="owner" required />
+          </label>
+          <label>
+            비밀번호
+            <input name="password" type="password" autoComplete="current-password" required />
+          </label>
+          <Button className="pri" type="submit">
+            로그인
+          </Button>
+          <p role="alert">{loginError}</p>
+        </form>
+      </main>
+    );
+  const sourceEditor = (
+    <div className="srcwrap source-live">
+      <pre aria-hidden="true">{raw.replace(/\r\n?/g, "\n") || "\n"}</pre>
+      <textarea
+        ref={source}
+        aria-label="Markdown 원문"
+        spellCheck={false}
+        value={raw.replace(/\r\n?/g, "\n")}
+        onChange={(e) => setRaw(MD.applyLf(raw, e.target.value))}
+      />
+    </div>
+  );
+  return (
+    <>
+      <a className="skip" href="#main">
+        본문으로 건너뛰기
+      </a>
+      <div
+        id="app"
+        data-side={sideClosed ? "closed" : undefined}
+        data-context={contextClosed ? "closed" : undefined}
+      >
+        <aside id="side" aria-label="문서 탐색">
+          {navigation()}
+        </aside>
+        <main id="main" tabIndex={-1} onClick={followLink}>
+          <div className="top">
+            <Button
+              className="icon"
+              icon="menu"
+              label="문서 탐색 열기"
+              onClick={() =>
+                matchMedia("(max-width:699px)").matches
+                  ? setDrawer(true)
+                  : setSideClosed(!sideClosed)
+              }
+            />
+            <nav className="crumb" aria-label="문서 위치">
+              <Icon name="note" />
+              <span className="dir">{note ? path(note) : "문서"} ›</span>
+              {note ? (
+                <input
+                  id="note-title"
+                  aria-label="문서 제목"
+                  placeholder="문서 제목"
+                  value={note.title}
+                  onChange={(e) => {
+                    setNote({ ...note, title: e.target.value });
+                    setDirty(true);
+                  }}
+                />
+              ) : (
+                <b>시작하기</b>
+              )}
+            </nav>
+            <button className="save" onClick={safe(save)} aria-label="저장">
+              <Icon name={conflict ? "warn" : saving ? "clock" : dirty ? "manual" : "ok"} />
+              <span>{conflict ? T.conflict : saving ? T.saving : dirty ? T.dirty : T.saved}</span>
+            </button>
+            {note && view === "doc" && (
+              <Segment
+                value={mode}
+                onChange={changeMode}
+                label="편집 방식"
+                items={[
+                  ["block", T.block],
+                  ["source", T.source],
+                  ["split", T.split, "d-only"],
+                  ["preview", T.preview],
+                ]}
+              />
+            )}
+            <Button
+              className="icon m-only"
+              icon="search"
+              label={T.search}
+              onClick={() => setSearchOpen(true)}
+            />
+            <Button
+              className="icon"
+              icon="links"
+              label="연결 패널"
+              onClick={() =>
+                matchMedia("(max-width:1099px)").matches
+                  ? setSheet(true)
+                  : setContextClosed(!contextClosed)
+              }
+            />
+            <Menu.Root>
+              <Menu.Trigger className="btn icon" aria-label="문서 메뉴">
+                <Icon name="more" />
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Content className="pop">
+                  <Menu.Item
+                    className="it"
+                    onSelect={() => setTheme(theme === "dark" ? "light" : "dark")}
+                  >
+                    <Icon name={theme === "dark" ? "sun" : "moon"} />
+                    테마 바꾸기
+                  </Menu.Item>
+                  <Menu.Item className="it" onSelect={() => setSettingsOpen(true)}>
+                    <Icon name="gear" />
+                    설정
+                  </Menu.Item>
+                  <Menu.Item
+                    className="it"
+                    onSelect={safe(async () => {
+                      await api("/logout", { method: "POST" });
+                      setCsrf(null);
+                      setNote(null);
+                      setRawState("");
+                      setPreview("");
+                    })}
+                  >
+                    로그아웃
+                  </Menu.Item>
+                  {note?.id && (
+                    <Menu.Item
+                      className="it del"
+                      onSelect={safe(async () => {
+                        if (!confirm("문서를 삭제할까요?")) return;
+                        await api("/notes/" + note.id, {
+                          method: "DELETE",
+                          body: { rev: note.rev },
+                        });
+                        setNote(null);
+                        setRawState("");
+                        setDirty(false);
+                        await refresh();
+                      })}
+                    >
+                      문서 삭제
+                    </Menu.Item>
+                  )}
+                </Menu.Content>
+              </Menu.Portal>
+            </Menu.Root>
+          </div>
+          {conflict && note && (
+            <div className="banner" role="alert">
+              <p>다른 곳에서 이 문서가 바뀌었습니다. 내 편집은 이 화면에 그대로 있습니다.</p>
+              <Button
+                className="line"
+                onClick={() => {
+                  setNote({
+                    ...note,
+                    id: null,
+                    title: note.title + " 사본",
+                    rev: 0,
+                  });
+                  setConflict(false);
+                  setDirty(true);
+                }}
+              >
+                내 편집을 사본으로 저장
+              </Button>
+            </div>
+          )}
+          {note && view === "doc" && mode !== "preview" && (
+            <Toolbar.Root
+              className="tools"
+              aria-label="서식"
+              style={{ bottom: "var(--keyboard-offset,0px)" }}
+            >
+              <Toolbar.Button
+                className="btn icon"
+                aria-label="실행 취소"
+                onClick={() => undo("undo")}
+              >
+                <Icon name="undo" />
+              </Toolbar.Button>
+              <Toolbar.Button
+                className="btn icon"
+                aria-label="다시 실행"
+                onClick={() => undo("redo")}
+              >
+                <Icon name="redo" />
+              </Toolbar.Button>
+              <Toolbar.Separator className="sep" />
+              <Toolbar.Button
+                className="btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => format("**")}
+              >
+                굵게
+              </Toolbar.Button>
+              <Toolbar.Button
+                className="btn"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => format("*")}
+              >
+                기울임
+              </Toolbar.Button>
+              <Toolbar.Button
+                className="btn"
+                onClick={() => {
+                  setMode("source");
+                  setTimeout(() => {
+                    let t = source.current;
+                    if (!t) return;
+                    let a = t.selectionStart;
+                    setRaw(
+                      MD.applyLf(raw, t.value.slice(0, a) + "[[문서 제목]]" + t.value.slice(a)),
+                    );
+                    t.focus();
+                  }, 0);
+                }}
+              >
+                <Icon name="link" />
+                문서 링크
+              </Toolbar.Button>
+            </Toolbar.Root>
+          )}
+          {!note ? (
+            <div className="scroll">
+              <div className="page">
+                <h1>{T.none}</h1>
+                <p className="none">
+                  원래 노트는 자동으로 열지 않습니다. 검색하거나 새 Markdown 문서를 만드세요.
+                </p>
+                <Button className="pri" icon="plus" onClick={create}>
+                  새 문서
+                </Button>
+              </div>
+            </div>
+          ) : view === "graph" ? (
+            <div className="scroll">
+              <div className="gbar">
+                <h1>{note.title}의 연결</h1>
+                <Button className="line" onClick={() => setView("doc")}>
+                  문서로 돌아가기
+                </Button>
+              </div>
+              <Flow note={note} data={graph} onOpen={safe(openNote)} big />
+            </div>
+          ) : mode === "split" ? (
+            <div className="split">
+              <div className="scroll">
+                <div className="page">{sourceEditor}</div>
+              </div>
+              <div className="scroll">
+                <div className="page md preview" dangerouslySetInnerHTML={{ __html: preview }} />
+              </div>
+            </div>
+          ) : (
+            <div className="scroll">
+              <div className="page">
+                {mode === "block" ? (
+                  <Blocks
+                    key={note.id || "new"}
+                    documentKey={note.id || "new"}
+                    raw={raw}
+                    setRaw={setRaw}
+                    api={api}
+                    onSection={setSection}
+                  />
+                ) : mode === "source" ? (
+                  sourceEditor
+                ) : (
+                  <div className="md preview" dangerouslySetInnerHTML={{ __html: preview }} />
+                )}
+              </div>
+            </div>
+          )}
+          <div className="status">
+            <span>{new TextEncoder().encode(raw).length} bytes</span>
+            <span>{note?.id ? "문서 v" + note.rev : "새 문서"}</span>
+            <span>{status?.jobs.length ? "색인 대기 " + status.jobs.length : "색인 최신"}</span>
+            <span className="keep">Markdown 원문 보존</span>
+          </div>
+        </main>
+        <aside id="context" aria-label="이 문서의 연결">
+          {context()}
+        </aside>
+      </div>
+      <Modal open={drawer} onOpenChange={setDrawer} title="문서 탐색" className="drawer">
+        {navigation()}
+      </Modal>
+      <Modal open={sheet} onOpenChange={setSheet} title="이 문서의 연결" className="sheet">
+        {context()}
+      </Modal>
+      <Modal open={searchOpen} onOpenChange={setSearchOpen} title={T.search} className="search">
+        <div className="sr">
+          <form
+            className="q"
+            onSubmit={(e) => {
+              e.preventDefault();
+              safe(runSearch)();
+            }}
+          >
+            <Icon name="search" />
+            <input
+              aria-label={T.search}
+              placeholder="문서, 문장, 질문으로 찾기"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              autoFocus
+            />
+            <Button
+              className="icon"
+              icon="x"
+              label={T.close}
+              type="button"
+              onClick={() => setSearchOpen(false)}
+            />
+          </form>
+          <div className="opts">
+            <Segment
+              value={searchMode}
+              onChange={setSearchMode}
+              label="검색 방식"
+              items={[
+                ["hybrid", "통합"],
+                ["keyword", "단어"],
+                ["semantic", "의미"],
+              ]}
+            />
+            <Button className="line" onClick={safe(runSearch)}>
+              검색
+            </Button>
+          </div>
+          <p className="hint">
+            {searchError ||
+              (!semantic
+                ? "의미 색인이 오프라인입니다. 단어 검색을 계속합니다."
+                : "문서 · 섹션 · 버전이 모든 결과에 표시됩니다.")}
+          </p>
+          <div className="cols">
+            <div className="list" role="listbox" aria-label="검색 결과">
+              {results.map((r, i) => (
+                <div
+                  className="res"
+                  role="option"
+                  aria-selected={citation?.citation_id === r.citation_id}
+                  tabIndex={0}
+                  key={r.citation_id}
+                  onClick={() => setCitation(r)}
+                  onKeyDown={(e) => {
+                    if (isComposing(e)) return;
+                    if (e.key === "Enter")
+                      safe(() =>
+                        openNote(r.id, {
+                          anchor: r.anchor,
+                          revision: r.revision,
+                        }),
+                      )();
+                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      (
+                        e.currentTarget.parentElement?.children[
+                          Math.max(
+                            0,
+                            Math.min(results.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)),
+                          )
+                        ] as HTMLElement | undefined
+                      )?.focus();
+                    }
+                  }}
+                >
+                  <div className="h">
+                    <b>{r.title}</b>
+                    <i>{r.heading}</i>
+                    <div className="why">
+                      {r.retrieval?.includes("lexical") && <span className="kw">단어 일치</span>}
+                      {r.retrieval?.includes("vector") && <span className="se">뜻이 가까움</span>}
+                      {r.retrieval?.includes("graph_neighbor") && (
+                        <span className="se">연결 문서</span>
+                      )}
+                    </div>
+                  </div>
+                  <p>
+                    <Literal
+                      text={r.snippet}
+                      query={query}
+                      enabled={r.retrieval?.includes("lexical")}
+                    />
+                  </p>
+                  <div className="src">
+                    <span>#{r.anchor}</span>
+                    <span>색인 v{r.revision}</span>
+                    <span>
+                      L{r.start_line}–{r.end_line}
+                    </span>
+                  </div>
+                </div>
+              ))}
+              {query && !results.length && !searchError && (
+                <p className="none">결과가 없습니다. 더 짧은 단어나 다른 검색 방식을 시도하세요.</p>
+              )}
+            </div>
+            {citation && (
+              <aside className="cite">
+                <h3>
+                  {citation.title} <span className="n">v{citation.revision}</span>
+                </h3>
+                <p>#{citation.anchor}</p>
+                <blockquote>{citation.passage || citation.snippet}</blockquote>
+                <dl>
+                  <div>
+                    <dt>출처</dt>
+                    <dd>Markdown · {citation.heading}</dd>
+                  </div>
+                  <div>
+                    <dt>범위</dt>
+                    <dd>
+                      L{citation.start_line}–{citation.end_line}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>버전</dt>
+                    <dd>{citation.revision}</dd>
+                  </div>
+                </dl>
+                <div className="acts">
+                  <Button
+                    className="pri"
+                    onClick={safe(() =>
+                      openNote(citation.id, {
+                        anchor: citation.anchor,
+                        revision: citation.revision,
+                      }),
+                    )}
+                  >
+                    이 문단 열기
+                  </Button>
+                  <Button
+                    className="line"
+                    onClick={safe(async () => {
+                      await navigator.clipboard.writeText(
+                        "[[" + citation.title + "#" + citation.heading + "]]",
+                      );
+                      notify("출처 링크를 복사했습니다.");
+                    })}
+                  >
+                    출처 링크 복사
+                  </Button>
+                </div>
+              </aside>
+            )}
+          </div>
+        </div>
+      </Modal>
+      <Modal open={settingsOpen} onOpenChange={setSettingsOpen} title="자동 정리 설정">
+        <header>
+          <h2>자동 정리</h2>
+          <Button
+            className="icon"
+            icon="x"
+            label={T.close}
+            onClick={() => setSettingsOpen(false)}
+          />
+        </header>
+        <div className="set">
+          <Icon name="device" />
+          <div>
+            <b>{T.local}</b>
+            <p>
+              태그, 분류와 관련 문서를 자동으로 반영합니다. Markdown과 직접 만든 링크는 바꾸지
+              않습니다.
+            </p>
+          </div>
+          <Switch.Root
+            className="switch"
+            checked={policy.enabled}
+            aria-label={T.local}
+            onCheckedChange={safe(toggleLocal)}
+          />
+        </div>
+        <div className="set">
+          <Icon name="remote" />
+          <div>
+            <b>{T.jev}</b>
+            <p>
+              {jev?.configured
+                ? "확률은 보정되지 않았으며 적용 권한이 아닙니다."
+                : "사용할 수 없음 · 보호된 인증 파일과 검증된 응답 계약이 필요합니다. 로컬 기능은 계속 동작합니다."}
+            </p>
+          </div>
+          <Switch.Root
+            className="switch"
+            checked={!!jev?.enabled}
+            aria-label={T.jev}
+            disabled={!jev?.configured}
+            onCheckedChange={safe(async (enabled: boolean) => {
+              if (!jev) return;
+              setJev(
+                await api("/jev/settings", {
+                  method: "POST",
+                  body: { enabled, rev: jev.rev },
+                }),
+              );
+            })}
+          />
+        </div>
+        <div className="set sub">
+          <Icon name="lock" />
+          <div>
+            <b>{T.private}</b>
+            <p>이 위키 원본에만 명시적으로 허용합니다. 기본은 꺼짐이며 Jev를 끄면 함께 꺼집니다.</p>
+          </div>
+          <Switch.Root
+            className="switch"
+            checked={!!jev?.sources?.find((s) => s.source_id === "local-wiki")?.enabled}
+            disabled={!jev?.enabled || !jev?.configured}
+            aria-label={T.private}
+            onCheckedChange={safe(async (enabled) => {
+              if (
+                enabled &&
+                !confirm("이 위키의 문서 내용을 Jev로 전송하도록 명시적으로 허용할까요?")
+              )
+                return;
+              const src = jev?.sources.find((s) => s.source_id === "local-wiki");
+              if (!src) return;
+              setJev(
+                await api<JevPolicy>("/jev/sources/local-wiki", {
+                  method: "POST",
+                  body: {
+                    enabled,
+                    rev: src.rev,
+                    confirm: "ALLOW_SOURCE_EGRESS",
+                  },
+                }),
+              );
+            })}
+          />
+        </div>
+        <h3>이 문서의 자동 변경</h3>
+        {annotations?.derived && (
+          <>
+            <p className="none">
+              {annotations.derived.provider} ·{" "}
+              {new Date(annotations.derived.applied).toLocaleString()} · 규칙{" "}
+              {annotations.derived.rule_version}
+            </p>
+            {(
+              [
+                ["tags", annotations.derived.tags],
+                ["categories", annotations.derived.categories],
+              ] as ["tags" | "categories", string[]][]
+            ).flatMap(([kind, values]) =>
+              values.map((value) => (
+                <div className="log" key={kind + value}>
+                  <Icon name="auto" />
+                  <div>
+                    <b>{value}</b>
+                    <p>
+                      현재 Markdown의 태그 또는 문서 이름 신호 · 문서 v
+                      {annotations.derived?.source_rev}
+                    </p>
+                    <div className="acts">
+                      <Button onClick={safe(() => undoDerived(kind, value))}>실행 취소</Button>
+                      <Button onClick={safe(() => override(kind, value))}>직접 정하기</Button>
+                    </div>
+                  </div>
+                </div>
+              )),
+            )}
+            {annotations.related.map((r) => (
+              <div className="log" key={r.target}>
+                <Icon name="links" />
+                <div>
+                  <b>{notes.find((n) => n.id === r.target)?.title || "관련 문서"}</b>
+                  <p>{r.provider} · 서로 공유한 신호 · 자동 연결</p>
+                  <Button onClick={safe(() => undoDerived("related", r.target))}>실행 취소</Button>
+                </div>
+              </div>
+            ))}
+          </>
+        )}
+        {!annotations?.derived && (
+          <p className="none">자동 변경이 없습니다. 문서 저장 후 백그라운드에서 갱신됩니다.</p>
+        )}
+        {note?.id && annotations && (
+          <form
+            className="manual-fields"
+            onSubmit={safe(async (e: React.FormEvent<HTMLFormElement>) => {
+              e.preventDefault();
+              setAnnotations(
+                await api<Annotations>("/notes/" + note.id + "/annotations", {
+                  method: "PUT",
+                  body: {
+                    ...annotations.manual,
+                    tags: manualTags
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                    categories: manualCategory
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+                  },
+                }),
+              );
+              await refresh();
+              notify("직접 정한 태그와 분류를 보존합니다.");
+            })}
+          >
+            <h3>직접 정하기</h3>
+            <label>
+              태그
+              <input
+                className="field"
+                aria-label="직접 태그"
+                value={manualTags}
+                onChange={(e) => setManualTags(e.target.value)}
+              />
+            </label>
+            <label>
+              분류 · 문서함
+              <input
+                className="field"
+                aria-label="직접 분류"
+                value={manualCategory}
+                onChange={(e) => setManualCategory(e.target.value)}
+              />
+            </label>
+            <Button className="line" type="submit">
+              직접 설정 저장
+            </Button>
+          </form>
+        )}
+        <Button
+          className="line"
+          onClick={safe(async () => {
+            await api("/reindex", { method: "POST" });
+            notify("재색인을 요청했습니다.");
+          })}
+        >
+          재색인
+        </Button>
+      </Modal>
+      <input
+        id="file"
+        type="file"
+        accept=".md,.zip"
+        hidden
+        onChange={safe((e: React.ChangeEvent<HTMLInputElement>) => upload(e.target.files?.[0]))}
+      />
+      <div id="toast" role="status" aria-live="polite">
+        {toast && (
+          <div>
+            <span>{toast}</span>
+          </div>
+        )}
+      </div>
+    </>
+  );
+}

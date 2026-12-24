@@ -1,0 +1,41 @@
+/* Graphstead design tokens. Light neutrals use Catppuccin Latte and dark neutrals
+   use Catppuccin Mocha at 07d02aa110ef9eb7e7427afca5c73ba9cf7f8ebd (MIT).
+   White raised surfaces and black dark shadows are independently selected CSS standard colors.
+   Light shadows/scrim use Latte text RGB with project-defined opacity; semantic accents,
+   highlights and layout remain project-defined. Full mapping: THIRD_PARTY_NOTICES.md.
+   --out = links leaving this page, and actions. --in = links arriving, and semantic matches.
+   --mark = literal keyword matches only. */
+:root{
+  color-scheme:light;
+  --ground:#eff1f5; --surface:#e6e9ef; --raised:#ffffff; --hover:#dce0e8; --active:#ccd0da;
+  --ink:#4c4f69; --ink-2:#5c5f77; --line:#ccd0da; --line-control:#7c7f93;
+  --out:#1a56d0; --out-soft:#e4ecfd; --on-out:#ffffff;
+  --in:#1b6546; --in-soft:#e0f1e8;
+  --mark:#ffe08a; --danger:#b80d32; --danger-soft:#fbe6ea; --warn:#754800; --warn-soft:#fcefd4;
+  --shadow:0 1px 2px #4c4f691a,0 14px 36px #4c4f6929; --scrim:#4c4f6973;
+  --font:"Pretendard Variable",Pretendard,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",system-ui,sans-serif;
+  --mono:"SF Mono",ui-monospace,"D2Coding",Menlo,Consolas,"Apple SD Gothic Neo",monospace;
+  --t-meta:.75rem; --t-ui:.875rem; --t-body:1rem; --t-h3:1.125rem; --t-h2:1.375rem; --t-h1:2rem;
+  --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:48px;
+  --r-control:10px; --r-panel:18px;
+  --row:32px; --control:32px; --topbar:52px; --side:272px; --context:328px; --measure:44rem;
+  --fast:120ms; --ease:cubic-bezier(.2,.7,.2,1);
+  --ink-off:#7c7f93;
+  --focus:var(--out);
+  --r-mark:4px;
+  --r-tag:6px;
+  --r-card:14px;
+  --r-full:999px;
+}
+:root[data-theme=dark]{
+  color-scheme:dark;
+  --ground:#1e1e2e; --surface:#181825; --raised:#313244; --hover:#45475a; --active:#585b70;
+  --ink:#cdd6f4; --ink-2:#bac2de; --line:#585b70; --line-control:#9399b2;
+  --out:#93b6ff; --out-soft:#26324a; --on-out:#0d1a33;
+  --in:#83cfa6; --in-soft:#21382c;
+  --mark:#665212; --danger:#ffaaa2; --danger-soft:#46201d; --warn:#f3cb7c; --warn-soft:#3d3016;
+  --shadow:0 1px 2px #0008,0 14px 36px #000a; --scrim:#0009;
+  --ink-off:#9399b2;
+}
+@media (pointer:coarse),(max-width:699px){:root{--row:44px;--control:44px}}
+@media (prefers-reduced-motion:reduce){:root{--fast:0ms}}

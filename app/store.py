@@ -1,0 +1,54 @@
+import contextlib, uuid
+from .markdown import targets
+from .domain.titles import normalize, title_ok
+from .infra.storage import db, graph, s3, embed, vector, embedding_version, MODEL
+
+def links(body):
+    return targets(body)
+def initialize():
+    with db() as c:
+        c.execute('CREATE EXTENSION IF NOT EXISTS vector')
+        c.execute('CREATE EXTENSION IF NOT EXISTS pg_trgm')
+        c.execute('''CREATE TABLE IF NOT EXISTS notes(id uuid PRIMARY KEY,title text UNIQUE NOT NULL,body text NOT NULL,rev bigint NOT NULL DEFAULT 1,deleted boolean NOT NULL DEFAULT false,updated timestamptz NOT NULL DEFAULT now(),indexed bigint NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS versions(note_id uuid NOT NULL,rev bigint NOT NULL,title text NOT NULL,object_key text NOT NULL,deleted boolean NOT NULL,PRIMARY KEY(note_id,rev));
+        CREATE TABLE IF NOT EXISTS jobs(note_id uuid PRIMARY KEY REFERENCES notes(id),wanted bigint NOT NULL,attempts int NOT NULL DEFAULT 0,next_try timestamptz NOT NULL DEFAULT now(),error text);
+        CREATE TABLE IF NOT EXISTS chunks(note_id uuid REFERENCES notes(id),part int,embedding vector(384) NOT NULL,PRIMARY KEY(note_id,part));
+        CREATE TABLE IF NOT EXISTS sessions(token text PRIMARY KEY,csrf text NOT NULL,expires timestamptz NOT NULL);
+        CREATE TABLE IF NOT EXISTS attempts(ip text,at timestamptz NOT NULL DEFAULT now());
+        CREATE INDEX IF NOT EXISTS notes_trgm ON notes USING gin ((title || ' ' || body) gin_trgm_ops);''')
+        from .migrations import migrate
+        migrate(c)
+    client=s3()
+    try: client.head_bucket(Bucket='wiki')
+    except client.exceptions.ClientError: client.create_bucket(Bucket='wiki')
+    client.put_bucket_versioning(Bucket='wiki',VersioningConfiguration={'Status':'Enabled'})
+    with graph() as g:
+        g.execute_query('CREATE CONSTRAINT note_id IF NOT EXISTS FOR (n:Note) REQUIRE n.id IS UNIQUE')
+def save(title, body, note_id=None, expected=None, deleted=False, connection=None):
+    title=title_ok(title)
+    # Markdown is canonical source. Preserve Unicode composition and line endings.
+    if len(body.encode())>262144: raise ValueError('Note exceeds 256 KiB')
+    with (contextlib.nullcontext(connection) if connection is not None else db()) as c:
+        if note_id:
+            n=c.execute('SELECT * FROM notes WHERE id=%s FOR UPDATE',(note_id,)).fetchone()
+            if not n or n['deleted']: raise LookupError('Note not found')
+            if expected is None or int(expected)!=n['rev']: raise RuntimeError('Revision conflict; reload before saving')
+            rev=n['rev']+1
+        else:
+            note_id=str(uuid.uuid4()); rev=1
+        # Write immutable content first. A failed metadata commit can only leave
+        # an orphan object, never a metadata revision with missing content.
+        key=f'notes/{note_id}/{rev}-{uuid.uuid4()}.md'
+        s3().put_object(Bucket='wiki',Key=key,Body=body.encode(),ContentType='text/markdown; charset=utf-8')
+        if rev==1:
+            c.execute('INSERT INTO notes(id,title,body) VALUES(%s,%s,%s)',(note_id,title,body))
+        else:
+            c.execute('UPDATE notes SET title=%s,body=%s,rev=%s,deleted=%s,updated=now() WHERE id=%s',(title,body,rev,deleted,note_id))
+        c.execute('INSERT INTO versions VALUES(%s,%s,%s,%s,%s)',(note_id,rev,title,key,deleted))
+        c.execute('INSERT INTO jobs(note_id,wanted) VALUES(%s,%s) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL',(note_id,rev))
+        if c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
+            c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
+    return str(note_id)
+def reindex():
+    with db() as c:
+        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL')
