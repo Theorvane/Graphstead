@@ -21,9 +21,12 @@ export type LinkAction =
   | { kind: "title"; title: string; anchor: string | null }
   | { kind: "unavailable" };
 
-/** Classify a rendered link; null leaves external and in-page links to the browser. */
+/** Classify a rendered link; null leaves external and in-page links to the browser.
+ * Empty and fragment-only links must not be resolved: they would inherit the
+ * page's own ?note=, which app navigation leaves behind on an earlier note. */
 export function linkAction(href: string, base: string): LinkAction | null {
-  if (href === "#") return { kind: "unavailable" };
+  if (href === "" || href === "#") return { kind: "unavailable" };
+  if (href.startsWith("#")) return null;
   const url = new URL(href, base);
   if (url.origin !== new URL(base).origin) return null;
   const anchor = url.searchParams.get("anchor"),
@@ -49,4 +52,10 @@ export function accessFailure(error: unknown): boolean {
   return (
     error instanceof Error && "status" in error && [401, 403, 404].includes(Number(error.status))
   );
+}
+
+/** A 404 for another note says nothing about access to the open one. */
+export function losesContext(error: unknown, targetId: string, openId?: string | null): boolean {
+  if (!accessFailure(error)) return false;
+  return targetId === openId || (error as { status?: unknown }).status !== 404;
 }

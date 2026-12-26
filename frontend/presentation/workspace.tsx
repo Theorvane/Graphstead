@@ -1,5 +1,11 @@
 import * as MD from "../domain/markdown";
-import { accessFailure, citationLink, linkAction, unresolvedTitle } from "./note-navigation";
+import {
+  accessFailure,
+  citationLink,
+  linkAction,
+  losesContext,
+  unresolvedTitle,
+} from "./note-navigation";
 import type {
   Annotations,
   Backlink,
@@ -540,13 +546,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         );
       document.getElementById("main")?.focus();
     } catch (error) {
-      // An unavailable target says nothing about access to the open document.
-      const otherMissing =
-        error instanceof Error &&
-        "status" in error &&
-        error.status === 404 &&
-        id !== state.current.note?.id;
-      if (epoch === contextEpoch.current && accessFailure(error) && !otherMissing) clearContext();
+      if (epoch === contextEpoch.current && losesContext(error, id, state.current.note?.id))
+        clearContext();
       throw error;
     }
   }
@@ -571,13 +572,21 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       throw error;
     }
   }
+  function citationFailed(error: unknown, id: string) {
+    if (losesContext(error, id, state.current.note?.id)) clearContext();
+    else if (accessFailure(error)) {
+      // Drop only the unavailable note's cached passages.
+      setResults((items) => items.filter((item) => item.id !== id));
+      setCitation((item) => (item?.id === id ? null : item));
+    }
+  }
   async function chooseCitation(item: Citation) {
     const epoch = contextEpoch.current;
     try {
       const current = await api<Note>("/notes/" + item.id);
       if (epoch === contextEpoch.current) setCitation({ ...item, title: current.title });
     } catch (error) {
-      if (epoch === contextEpoch.current && accessFailure(error)) clearContext();
+      if (epoch === contextEpoch.current) citationFailed(error, item.id);
       throw error;
     }
   }
@@ -589,7 +598,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       await navigator.clipboard.writeText(citationLink({ ...item, title: current.title }));
       notify("출처 링크를 복사했습니다.");
     } catch (error) {
-      if (epoch === contextEpoch.current && accessFailure(error)) clearContext();
+      if (epoch === contextEpoch.current) citationFailed(error, item.id);
       throw error;
     }
   }
@@ -637,7 +646,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     }
   }
   function followLink(e: React.MouseEvent<HTMLElement>) {
-    const a = (e.target as HTMLElement).closest("a");
+    const a = (e.target as HTMLElement).closest("a[href]");
     if (!a) return;
     const action = linkAction(a.getAttribute("href") || "", location.href);
     if (!action) return;
