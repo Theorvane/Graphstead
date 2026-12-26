@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="Graphstead mark for dark backgrounds">
+  <path d="M30 64L64 30M30 98L98 30M64 98L98 64" stroke="#FFFFFF" stroke-width="14.8" stroke-linecap="round"/>
+  <circle cx="30" cy="30" r="7.75" fill="#FFFFFF"/>
+  <circle cx="98" cy="98" r="7.75" fill="#FF6A4D"/>
+</svg>
