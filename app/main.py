@@ -5,12 +5,15 @@ from argon2 import PasswordHasher
 from fastapi import FastAPI, Request, HTTPException, Depends, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from .domain.preview import render_preview
 from .application.notes import NoteService
 from . import read_service
 from .mcp_surface import mcp, surface, initialize_tokens
 from . import organization
 from . import jev
+from . import owner_setup
 from .access import AccessScope,PolicyBoundary,workspace,version
 from .domain.access import Principal
 from .workspace_migration import OWNER,DEFAULT,POLICY_LOCK
@@ -34,6 +37,7 @@ app.mount('/mcp',surface)
 app.mount('/static',StaticFiles(directory='app/static'),name='static')
 ph=PasswordHasher()
 ORIGIN=os.environ['ORIGIN']
+OWNER_HASH=owner_setup.environment_hash()
 
 def digest(token): return hashlib.sha256(token.encode()).hexdigest()
 def current(request:Request):
@@ -53,7 +57,7 @@ def write_guard(request:Request,session=Depends(current)):
 async def security(request,call_next):
     # Reject unknown hosts even when the app is reached on an internal network.
     if request.headers.get('host')!=ORIGIN.split('://',1)[1]:
-        return Response('Unknown host',status_code=400)
+        return Response('Unknown host',status_code=400,headers={'Cache-Control':'no-store'})
     request.state.style_nonce=secrets.token_urlsafe(24)
     response=await call_next(request)
     response.headers.update({
@@ -63,8 +67,19 @@ async def security(request,call_next):
         'Permissions-Policy':'camera=(),microphone=(),geolocation=()'})
     return response
 
+def credential_route(request):
+    return request.url.path == '/api/login' or request.url.path.startswith('/api/setup/')
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request,error):
+    # Framework errors include raw input/body by default. Never serialize or log
+    # those error objects on credential routes, even before route admission.
+    if credential_route(request):
+        return JSONResponse({'detail':'Invalid authentication request'},422)
+    return await request_validation_exception_handler(request,error)
+
 @app.exception_handler(ValueError)
-async def bad_value(r,e): return JSONResponse({'detail':str(e)},400)
+async def bad_value(r,e): return JSONResponse({'detail':'Invalid authentication request' if credential_route(r) else str(e)},400)
 @app.exception_handler(UnicodeDecodeError)
 async def invalid_encoding(r,e): return JSONResponse({'detail':'Import must be UTF-8 Markdown'},400)
 @app.exception_handler(LookupError)
@@ -81,16 +96,11 @@ def home(request:Request): return open('app/static/index.html').read().replace('
 def login(request:Request,body:dict):
     # JSON-only + exact Origin prevents login CSRF. No cross-origin policy.
     if request.headers.get('origin')!=ORIGIN: raise HTTPException(403,'Origin denied')
-    ip=request.headers.get('x-real-ip',request.client.host)
-    with db() as c:
-        c.execute("DELETE FROM attempts WHERE at<now()-interval '10 minutes'")
-        count=c.execute("SELECT count(*) AS n FROM attempts WHERE ip=%s",(ip,)).fetchone()['n']
-        if count>=10: raise HTTPException(429,'Try again after ten minutes')
-        c.execute('INSERT INTO attempts(ip) VALUES(%s)',(ip,))
+    owner_setup.throttle(request)
     with db() as c:
         user=c.execute('SELECT * FROM app_users WHERE username=%s AND NOT disabled',(str(body.get('username','')),)).fetchone()
     encoded=user['password_hash'] if user else None
-    if user and str(user['id'])==OWNER and encoded is None:encoded=base64.b64decode(os.environ['OWNER_PASSWORD_HASH_B64']).decode()
+    if user and str(user['id'])==OWNER and encoded is None:encoded=OWNER_HASH
     try: valid=bool(encoded) and ph.verify(encoded,str(body.get('password','')))
     except Exception: valid=False
     if not valid:
@@ -253,6 +263,7 @@ async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
 
 from .workspace_api import register_workspace_api
 register_workspace_api(app,current,write_guard,ph)
+owner_setup.register(app,ORIGIN,OWNER_HASH,digest,version)
 # Add last so the exposure lock surrounds security middleware's body iterator
 # and the actual outer ASGI send, not an internal middleware memory channel.
 app.add_middleware(PolicyBoundary)
