@@ -5,6 +5,8 @@ from argon2 import PasswordHasher
 from fastapi import FastAPI, Request, HTTPException, Depends, UploadFile, File
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
 from .domain.preview import render_preview
 from .application.notes import NoteService
 from . import read_service
@@ -65,8 +67,19 @@ async def security(request,call_next):
         'Permissions-Policy':'camera=(),microphone=(),geolocation=()'})
     return response
 
+def credential_route(request):
+    return request.url.path == '/api/login' or request.url.path.startswith('/api/setup/')
+
+@app.exception_handler(RequestValidationError)
+async def invalid_request(request,error):
+    # Framework errors include raw input/body by default. Never serialize or log
+    # those error objects on credential routes, even before route admission.
+    if credential_route(request):
+        return JSONResponse({'detail':'Invalid authentication request'},422)
+    return await request_validation_exception_handler(request,error)
+
 @app.exception_handler(ValueError)
-async def bad_value(r,e): return JSONResponse({'detail':str(e)},400)
+async def bad_value(r,e): return JSONResponse({'detail':'Invalid authentication request' if credential_route(r) else str(e)},400)
 @app.exception_handler(UnicodeDecodeError)
 async def invalid_encoding(r,e): return JSONResponse({'detail':'Import must be UTF-8 Markdown'},400)
 @app.exception_handler(LookupError)

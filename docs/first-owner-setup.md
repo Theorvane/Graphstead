@@ -41,6 +41,12 @@ not reopen setup. Database-backed accounts use their stored hash for login.
 Any stored non-NULL credential conservatively closes setup, including disabled
 or malformed credentials, so invalid credential data requires operator recovery.
 
+Environment validation checks canonical inner salt/hash Base64 and uses the
+existing Argon2 library to reject undecodable records before any ownership-state
+transition. Authentication/setup request validation returns fixed errors without
+raw JSON input, passwords or confirmation values, including malformed top-level
+or nested bodies rejected by the framework before route admission.
+
 Migration 8 adds the permanent latch and short-lived challenge table. Back up the
 database before upgrading. Do not downgrade or remove migration state to recover
 an account; restore a reviewed backup or use an explicit operator recovery plan.

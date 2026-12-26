@@ -6,6 +6,7 @@ import re
 import secrets
 
 from argon2 import PasswordHasher, extract_parameters, Type
+from argon2.exceptions import VerifyMismatchError
 from fastapi import HTTPException
 from fastapi.responses import JSONResponse
 
@@ -29,6 +30,19 @@ def environment_hash():
         params = extract_parameters(encoded)
         if params.type != Type.ID or params.salt_len != 16 or params.hash_len != 32:
             raise ValueError()
+        # PHC fields are unpadded Base64. Shape/length alone does not reject
+        # nonzero unused bits, which libargon2 rejects as an invalid encoding.
+        for field in encoded.split('$')[-2:]:
+            decoded = base64.b64decode(field + '=' * (-len(field) % 4), validate=True)
+            if base64.b64encode(decoded).decode().rstrip('=') != field:
+                raise ValueError()
+        # Use the established decoder/verifier after bounding the exact cost
+        # profile above. A password mismatch is the expected valid-record result;
+        # decoding/verification errors must stop startup before the latch changes.
+        try:
+            ph.verify(encoded, secrets.token_bytes(32))
+        except VerifyMismatchError:
+            pass
         return encoded
     except Exception:
         raise RuntimeError('Invalid owner password configuration') from None
@@ -101,7 +115,11 @@ def credentials(body):
         raise HTTPException(400, 'Username must contain 1–64 letters, numbers, dots, underscores or hyphens')
     if not isinstance(password, str) or not 16 <= len(password) <= 1024 or '\0' in password:
         raise HTTPException(400, 'Password must contain 16–1024 characters without NUL')
-    if not isinstance(confirmation, str) or not secrets.compare_digest(password.encode(), confirmation.encode()):
+    try:
+        matches = isinstance(confirmation, str) and secrets.compare_digest(password.encode(), confirmation.encode())
+    except UnicodeError:
+        raise HTTPException(400, 'Invalid password encoding') from None
+    if not matches:
         raise HTTPException(400, 'Passwords do not match')
     return username, password
 

@@ -5,6 +5,8 @@ Run only inside the unique local acceptance stack. Passwords stay in memory.
 import base64
 from concurrent.futures import ThreadPoolExecutor
 import json
+import io
+import logging
 import os
 import pathlib
 import secrets
@@ -27,7 +29,6 @@ def scenario(mode):
         return psycopg.connect(host=os.getenv('DB_HOST', 'db'), dbname=os.environ['SYNTHETIC_DATABASE'], user='wiki', password=os.environ['DB_PASSWORD'], row_factory=dict_row)
     db = storage.db = isolated_db
     from fastapi.testclient import TestClient
-    from app.main import app
     from app.workspace_migration import OWNER, POLICY_LOCK
     origin = os.environ['ORIGIN']
     password = secrets.token_urlsafe(24)
@@ -40,6 +41,41 @@ def scenario(mode):
 
     def client():
         return TestClient(app, base_url=origin, headers={'Origin': origin})
+
+    if mode == 'malformed-inner-state':
+        from app.store import initialize
+        from app.owner_setup import available
+        initialize()
+        valid = PasswordHasher().hash(secrets.token_urlsafe(24))
+        for index in (-2,-1):
+            fields = valid.split('$')
+            fields[index] = fields[index][:-1]+'B'
+            malformed = base64.b64encode('$'.join(fields).encode()).decode()
+            os.environ['OWNER_PASSWORD_HASH_B64'] = malformed
+            try:
+                initialize()
+                raise AssertionError('invalid configuration accepted')
+            except RuntimeError as error:
+                check('malformed_inner_rejected_before_initialize', str(error) == 'Invalid owner password configuration')
+            result = subprocess.run([sys.executable,'-c','import app.main'], env=os.environ, capture_output=True, text=True)
+            check('malformed_inner_startup_rejected_without_echo', result.returncode != 0 and 'Invalid owner password configuration' in result.stderr and malformed not in result.stderr)
+            os.environ.pop('OWNER_PASSWORD_HASH_B64')
+            with db() as c:
+                check('malformed_inner_never_closes_fresh_latch', available(c,None))
+        os.environ['OWNER_PASSWORD_HASH_B64'] = base64.b64encode(valid.encode()).decode()
+        initialize()
+        os.environ['OWNER_PASSWORD_HASH_B64'] = malformed
+        try:
+            initialize()
+            raise AssertionError('invalid initialized configuration accepted')
+        except RuntimeError:
+            pass
+        os.environ.pop('OWNER_PASSWORD_HASH_B64')
+        with db() as c:
+            check('malformed_config_never_reopens_existing_latch', not available(c,None))
+        return checks
+
+    from app.main import app
 
     if mode == 'legacy-failed-start':
         from unittest.mock import patch
@@ -81,6 +117,31 @@ def scenario(mode):
         check('challenge_cookie_security', challenge.status_code == 200 and all(x in challenge.headers['set-cookie'].lower() for x in ('secure', 'httponly', 'samesite=strict')))
         csrf = challenge.json()['csrf']
         headers = {'X-CSRF': csrf}
+        canary = secrets.token_urlsafe(30)
+        malformed_bodies = ([{'username':'owner','password':canary,'confirmation':canary}],
+                            canary, 7, True, None,
+                            {'username':{'nested':canary},'password':canary,'confirmation':canary},
+                            {'username':'owner','password':{'nested':canary},'confirmation':[canary]},
+                            {'password':canary,'unexpected':{'nested':canary}})
+        captured = io.StringIO()
+        handler = logging.StreamHandler(captured)
+        logging.getLogger().addHandler(handler)
+        try:
+            for path in ('/api/setup/owner','/api/login'):
+                for payload in malformed_bodies:
+                    response = browser.post(path, content=json.dumps(payload), headers={**headers,'Content-Type':'application/json'})
+                    check('malformed_auth_body_rejected_without_echo', 400 <= response.status_code < 500 and canary not in response.text and response.headers['cache-control'] == 'no-store')
+                for raw in ('{"password":"'+canary+'",', '{"confirmation":"'+canary+'" unexpected}'):
+                    response = browser.post(path, content=raw, headers={'Content-Type':'application/json','Origin':'https://evil.invalid'})
+                    check('json_parser_error_redacted_before_admission', response.status_code == 422 and response.json() == {'detail':'Invalid authentication request'} and canary not in response.text)
+                response = browser.post(path,json=[{'password':canary}],headers={'Origin':'https://evil.invalid'})
+                check('array_error_redacted_before_origin_csrf', response.status_code == 422 and canary not in response.text)
+            check('credential_canary_absent_from_validation_logs', canary not in captured.getvalue())
+        finally:
+            logging.getLogger().removeHandler(handler)
+        with db() as c:
+            check('malformed_body_no_account_or_session', c.execute('SELECT count(*) AS n FROM sessions').fetchone()['n'] == 0 and c.execute('SELECT count(*) AS n FROM app_users WHERE password_hash IS NOT NULL').fetchone()['n'] == 0)
+            c.execute('DELETE FROM attempts')
         check('bad_origin', browser.post('/api/setup/owner', json=body, headers={**headers, 'Origin': 'https://evil.invalid'}).status_code == 403)
         check('bad_host', browser.post('/api/setup/owner', json=body, headers={**headers, 'Host': 'evil.invalid'}).status_code == 400)
         check('missing_csrf', browser.post('/api/setup/owner', json=body).status_code == 403)
@@ -143,7 +204,7 @@ if len(sys.argv) > 1:
     print('SETUP_RESULT='+json.dumps(result))
 else:
     results = {}
-    for mode in ('fresh', 'legacy', 'legacy-failed-start'):
+    for mode in ('fresh', 'legacy', 'legacy-failed-start', 'malformed-inner-state'):
         schema = 'synthetic_setup_'+uuid.uuid4().hex
         with db() as c:
             c.autocommit = True
