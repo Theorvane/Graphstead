@@ -916,7 +916,23 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     return (
       <div className="nav">
         <header>
-          <span>{T.brand}</span>
+          <span className="brand">
+            <img
+              className="brand-mark brand-mark-light"
+              src="/static/brand-mark-light.svg"
+              width="32"
+              height="32"
+              alt=""
+            />
+            <img
+              className="brand-mark brand-mark-dark"
+              src="/static/brand-mark-dark.svg"
+              width="32"
+              height="32"
+              alt=""
+            />
+            {T.brand}
+          </span>
           <Button
             icon="menu"
             label="사이드바 닫기"
@@ -1180,7 +1196,25 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   if (csrf === null)
     return (
       <main className="login-pane">
-        <h1>{T.brand}</h1>
+        <h1>
+          <span className="brand">
+            <img
+              className="brand-mark brand-mark-light"
+              src="/static/brand-mark-light.svg"
+              width="32"
+              height="32"
+              alt=""
+            />
+            <img
+              className="brand-mark brand-mark-dark"
+              src="/static/brand-mark-dark.svg"
+              width="32"
+              height="32"
+              alt=""
+            />
+            {T.brand}
+          </span>
+        </h1>
         <p>비공개 위키에 로그인하세요.</p>
         <form
           onSubmit={async (e) => {

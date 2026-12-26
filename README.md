@@ -1,3 +1,5 @@
+<p align="center"><img src="app/static/brand-icon.svg" width="80" height="80" alt="Graphstead Diagonal Grid logo"></p>
+
 # Graphstead
 
 Graphstead is a self-hosted Markdown knowledge workspace for one owner, with
