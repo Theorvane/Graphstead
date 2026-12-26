@@ -221,6 +221,7 @@ export function Blocks({
   const dragged = useRef(false);
   rawRef.current = raw;
   const blocks = MD.parse(raw);
+  const rows = editingRows(blocks, selected === null ? null : range.current);
   useEffect(() => {
     const blank = MD.parse(raw).length === 0;
     range.current = blank ? { start: anchor, end: anchor, sourceOnly: false } : null;
@@ -323,42 +324,59 @@ export function Blocks({
         document.querySelector<HTMLElement>(`.blk[data-start="${start}"]`)?.focus();
     });
   }
+  function commandRows(b: MarkdownBlock) {
+    const index = rows.findIndex((row) => row.start === b.start);
+    // Flushing may change both the session length and every later row offset.
+    // Resolve the same displayed row again against the freshly serialized source.
+    if (reader.current) patch(reader.current());
+    return { index, current: editingRows(MD.parse(rawRef.current), range.current) };
+  }
   function move(b: MarkdownBlock, delta: number) {
-    const i = blocks.findIndex((x) => x.start === b.start);
-    // A newly inserted empty row is an editor anchor, not a stored source block.
+    const { index: i, current } = commandRows(b);
     if (i < 0) return;
-    const other = blocks[i + delta];
-    if (!other) return;
+    const row = current[i];
+    const other = current[i + delta];
+    // Empty editor anchors have no stored content to move.
+    if (!row || row.start === row.end || !other) return;
     range.current = null;
     select(null);
-    let a = delta < 0 ? other : b,
-      z = delta < 0 ? b : other;
-    setRaw(
-      raw.slice(0, a.start) +
-        raw.slice(z.start, z.end) +
-        raw.slice(a.end, z.start) +
-        raw.slice(a.start, a.end) +
-        raw.slice(z.end),
-    );
+    const source = rawRef.current;
+    const a = delta < 0 ? other : row,
+      z = delta < 0 ? row : other;
+    const next =
+      source.slice(0, a.start) +
+      source.slice(z.start, z.end) +
+      source.slice(a.end, z.start) +
+      source.slice(a.start, a.end) +
+      source.slice(z.end);
+    rawRef.current = next;
+    setRaw(next);
   }
   function remove(b: MarkdownBlock) {
+    const { index, current } = commandRows(b);
+    const row = current[index];
+    if (!row) return;
+    const source = rawRef.current;
     range.current = null;
     select(null);
-    setRaw(raw.slice(0, b.start) + raw.slice(b.end));
+    const next = source.slice(0, row.start) + source.slice(row.end);
+    rawRef.current = next;
+    setRaw(next);
   }
   function menuItems(b: MarkdownBlock, Item: typeof Menu.Item | typeof ContextMenu.Item) {
-    const index = blocks.findIndex((block) => block.start === b.start);
+    const index = rows.findIndex((block) => block.start === b.start);
+    const emptyRow = b.start === b.end;
     return (
       <>
         <Item className="it" onSelect={() => edit(b)}>
           편집
         </Item>
-        <Item className="it" disabled={index <= 0} onSelect={() => move(b, -1)}>
+        <Item className="it" disabled={emptyRow || index <= 0} onSelect={() => move(b, -1)}>
           위로 이동
         </Item>
         <Item
           className="it"
-          disabled={index < 0 || index === blocks.length - 1}
+          disabled={emptyRow || index < 0 || index === rows.length - 1}
           onSelect={() => move(b, 1)}
         >
           아래로 이동
@@ -391,7 +409,7 @@ export function Blocks({
         if (event.target === event.currentTarget && !dragged.current && !hasSelection()) insert();
       }}
     >
-      {editingRows(blocks, selected === null ? null : range.current).map((b, i) => {
+      {rows.map((b, i) => {
         const editing = selected === b.start,
           slice = raw.slice(b.start, editing ? (range.current?.end ?? b.end) : b.end),
           sourceOnly = editing ? range.current?.sourceOnly : !supported(b, raw);

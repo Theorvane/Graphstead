@@ -92,6 +92,35 @@ try {
   click('button[type="submit"]'); wait("#app");
   act("viewport", "--width", "1440", "--height", "900", "--scale", "1");
 
+  for (const width of [1440, 390]) {
+    act("viewport", "--width", String(width), "--height", "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
+    const before = "\ufeffBefore Cafe\u0301 한국어.";
+    const after = "[[Synthetic target|별]]\r\n";
+    const gap = "\r\n\r\n";
+    const active = "Alpha\n\nBeta";
+    for (const [label, expected] of [
+      ["블록 삭제", before + gap + gap + after],
+      ["위로 이동", "\ufeff" + active + gap + before.slice(1) + gap + after],
+      ["아래로 이동", before + gap + after.slice(0, -2) + gap + active + "\r\n"],
+    ]) {
+      const id = await open(before + gap + "Original." + gap + after, "Multiparagraph row");
+      click('.blk[data-t="p"]:nth-child(2) [data-block-body]'); wait('[contenteditable="true"]');
+      act("focus", "--selector", '[contenteditable="true"]'); key("Meta+A");
+      type("Alpha"); key("Enter"); type("Beta");
+      check(`${width}px Enter creates two paragraphs in one active row`, read('document.querySelectorAll(".blk.edit [contenteditable=true] p").length') === 2);
+      click('.blk.edit .kind');
+      click(`[role="menuitem"]${label === "블록 삭제" ? ".del" : ""}:nth-child(${label === "블록 삭제" ? 4 : label === "위로 이동" ? 2 : 3})`);
+      check(`${width}px ${label} exits active session`, read('document.querySelectorAll(".blk.edit").length') === 0);
+      check(`${width}px ${label} saves whole row and exact neighbors`, (await save(id)).body === expected);
+      act("reload"); wait("#blocks");
+      click('[aria-label="편집 방식"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
+      check(`${width}px ${label} reload/source bytes are lossless`, read('document.querySelector(\'textarea[aria-label="Markdown 원문"]\').value') === expected);
+      click('[aria-label="편집 방식"] button:first-child'); wait("#blocks");
+    }
+    check(`${width}px document has no horizontal overflow`, read("document.documentElement.scrollWidth<=innerWidth"));
+  }
+  if (!process.env.GRAPHSTEAD_MULTIPARAGRAPH_ONLY) {
+  act("viewport", "--width", "1440", "--height", "900", "--scale", "1");
   let id = await open("");
   click('[contenteditable="true"]'); type("Continuous typing 한국어");
   check("empty direct body retains continuous typing", editorText() === "Continuous typing 한국어");
@@ -172,6 +201,7 @@ try {
   key("Escape"); key("Meta+A"); type("Mobile 한국어");
   check("narrow mobile direct typing persists", (await save(id)).body === "Mobile 한국어");
   check("narrow mobile has no horizontal overflow", read("document.documentElement.scrollWidth<=innerWidth"));
+  }
   report.passed = true;
 } catch (error) {
   if (page) { try { report.failureEditor = read('document.querySelector(\'[contenteditable="true"]\')?.outerHTML || document.querySelector("#blocks")?.textContent || document.querySelector("[role=alert]")?.textContent'); } catch { /* failed browser context */ } }

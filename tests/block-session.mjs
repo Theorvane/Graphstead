@@ -50,6 +50,7 @@ test("a multi-block active slice has one editor and preserves its neighbors", ()
     editingRows(blocks, { start: 8, end: 22, sourceOnly: false }).map((row) => row.start),
     [0, 8, 24],
   );
+  assert.equal(editingRows(blocks, { start: 8, end: 22, sourceOnly: false })[1].end, 22);
 });
 
 test("pending insertions preserve bytes until input and remove their separator when cleared", () => {

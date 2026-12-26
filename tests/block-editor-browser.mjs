@@ -73,7 +73,7 @@ try {
     const key = await page.evaluate(value => window.loadNote(value), raw);
     await page.waitForFunction(key => window.testKey === key, key);
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    if (raw.trim()) await page.waitForFunction(value => document.querySelector("[data-block-body] p")?.textContent.includes(value.split("\n")[0]), raw);
+    if (raw.trim()) await page.waitForFunction(() => [...document.querySelectorAll("[data-block-body]")].some(node => node.textContent && node.textContent !== "…"));
     else await editor.waitFor();
   }
   async function blankClick() {
@@ -204,6 +204,38 @@ try {
     }, fallback);
     await body.first().click(); await focusedEditor();
     check(`caret activation works with ${fallback ? "position fallback" : "no point API"}`, await editor.count() === 1);
+  }
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const lossless of [false, true]) {
+      const before = lossless ? "\ufeffBefore Cafe\u0301 한국어." : "Before.";
+      const after = lossless ? "[[Synthetic target|별]]\r\n" : "After.";
+      const gap = lossless ? "\r\n\r\n" : "\n\n";
+      const active = "Alpha\n\nBeta";
+      for (const [command, expected] of [
+        ["블록 삭제", before + gap + gap + after],
+        ["위로 이동", (lossless ? "\ufeff" : "") + active + gap + before.replace(/^\ufeff/, "") + gap + after],
+        ["아래로 이동", before + gap + after.replace(/\r\n$/, "") + gap + active + (lossless ? "\r\n" : "")],
+      ]) {
+        await load(before + gap + "Original." + gap + after);
+        await page.locator('.blk:not([data-t="raw"]) [data-block-body]').nth(1).click(); await focusedEditor();
+        await page.keyboard.press("ControlOrMeta+a");
+        await page.keyboard.type("Alpha");
+        await page.keyboard.press("Enter");
+        await page.keyboard.type("Beta");
+        await page.waitForFunction(() => window.testRaw.includes("Alpha\n\nBeta"));
+        await page.locator(".blk.edit .kind").click();
+        await page.getByRole("menuitem", { name: command, exact: true }).click();
+        check(`${width}px active multiparagraph ${command}, lossless=${lossless}`, await source() === expected && await editor.count() === 0);
+      }
+    }
+    await load("Original.");
+    await body.first().click(); await focusedEditor();
+    await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.type("Alpha");
+    await page.keyboard.press("Enter"); await page.keyboard.type("Beta");
+    await page.locator(".blk.edit .kind").click();
+    check(`${width}px active last row cannot move into its internal paragraph`, await page.getByRole("menuitem", { name: "아래로 이동", exact: true }).getAttribute("aria-disabled") === "true");
+    await page.keyboard.press("Escape");
   }
   console.log(`Browser regressions: ${checks} passed, 0 failed`);
 } finally {

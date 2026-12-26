@@ -20,7 +20,9 @@ export function emptyAnchor(raw: string): number {
 /** Keep the active editor row mounted even when its Markdown parses as empty. */
 export function editingRows(blocks: MarkdownBlock[], active: BlockRange | null): MarkdownBlock[] {
   if (!active) return blocks;
-  const rows = blocks.filter((block) => block.start <= active.start || block.start >= active.end);
+  const rows = blocks
+    .filter((block) => block.start <= active.start || block.start >= active.end)
+    .map((block) => (block.start === active.start ? { ...block, end: active.end } : block));
   if (!rows.some((block) => block.start === active.start)) {
     rows.push({ type: "p", start: active.start, end: active.end, line: 0 });
   }
