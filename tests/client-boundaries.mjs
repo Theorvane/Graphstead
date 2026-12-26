@@ -51,6 +51,15 @@ test('application works through a replacement client without browser state', asy
   assert.deepEqual(Object.keys(await service.refresh()), ['notes', 'status', 'policy', 'jev']);
 });
 
+test('members without instance settings access can still load the workspace', async () => {
+  const service = status => createWorkspaceService(async path => {
+    if (path.endsWith('/settings')) throw new ApiError('denied', status);
+    return [];
+  });
+  assert.deepEqual(await service(403).refresh(), {notes: [], status: [], policy: {enabled: false, rev: 1}, jev: null});
+  await assert.rejects(service(503).refresh(), error => error.status === 503);
+});
+
 test('canonical document state preserves bytes and concurrent edit dirtiness', () => {
   const raw = '\ufeff# Cafe\u0301\r\n\r\nuntouched\r\n';
   assert.equal(replaceSlice(raw, 1, 2, '##'), '\ufeff## Cafe\u0301\r\n\r\nuntouched\r\n');

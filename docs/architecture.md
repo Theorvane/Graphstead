@@ -5,7 +5,7 @@ are stored as separate S3-compatible objects. Durable jobs update pgvector chunk
 and Neo4j links; index retries do not replace canonical bytes. Optimistic revision
 checks prevent lost updates. Tombstones retain revision lineage.
 
-Single-owner authentication uses Argon2id and random session tokens stored as
+Authentication uses Argon2id and random session tokens stored as
 digests, with Secure/HttpOnly/SameSite cookies. Mutations require Origin and CSRF
 checks. Markdown disables raw HTML and sanitizes rendered output; the preview
 does not fetch external images. Imports are bounded UTF-8 Markdown/flat ZIP,
@@ -15,6 +15,31 @@ Web/API, scoped read-only MCP, search, sections and graph use common server read
 semantics. Authorization happens before ranking and exposure. External
 classification is optional and default-off; no provider credentials are bundled.
 Desktop design is a future boundary proposal, not shipped Electron packaging.
+
+## Workspace access
+
+Access is denied by default. Every read resolves live membership, group and note
+grants; a role alone does not open a restricted note, except that workspace owners
+can read all notes in their own workspace. Restrictions intersect down the parent
+chain, so a child grant cannot reopen a restricted parent. Editors may write the
+notes they can read; viewers are read-only.
+
+Requests select a workspace with the `X-Workspace-ID` header and otherwise use the
+default workspace. The web client always uses the default one. Workspace owners use
+`/api/workspace/*` for members and groups, and `/api/notes/{id}/permissions` for
+restrictions. New accounts receive a generated `member-…` login name. Automatic
+organization and external classification settings are instance-wide and remain with
+the original owner; additional workspaces do not inherit classification consent.
+
+API and MCP responses are buffered and rechecked against a policy version before
+they are sent. A change during a request returns `409 Access changed; retry request`.
+Bytes already sent cannot be recalled.
+
+Note identity is its UUID, so titles may repeat. `[[Title]]` resolves only when
+exactly one visible note matches; `[[id:UUID|Label]]` is always exact. Missing,
+hidden and ambiguous titles look the same in previews. Following an unresolved title
+in the web client prepares a new unsaved note, unless a visible note already has
+that title. An unresolved ID opens nothing.
 
 Dependency versions and container digests are pinned, not assurances of current
 security. Review advisories and image licenses before deployment. This source

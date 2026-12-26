@@ -1,5 +1,13 @@
 import type { WikiClient, WorkspaceService, Note } from "../contracts/wiki";
 
+/** Instance-wide settings belong to the instance owner; other members get none. */
+function unlessForbidden<T>(fallback: T) {
+  return (error: unknown): T => {
+    if (error instanceof Error && "status" in error && error.status === 403) return fallback;
+    throw error;
+  };
+}
+
 /** Platform-independent use cases. The injected client owns transport/auth. */
 export function createWorkspaceService(client: WikiClient): WorkspaceService {
   return {
@@ -7,8 +15,8 @@ export function createWorkspaceService(client: WikiClient): WorkspaceService {
       const [notes, status, policy, jev] = await Promise.all([
         client("/notes"),
         client("/status"),
-        client("/organization/settings"),
-        client("/jev/settings"),
+        client("/organization/settings").catch(unlessForbidden({ enabled: false, rev: 1 })),
+        client("/jev/settings").catch(unlessForbidden(null)),
       ]);
       return { notes, status, policy, jev };
     },

@@ -37,3 +37,11 @@ def migrate(c):
           ALTER TABLE derived_relations ADD COLUMN IF NOT EXISTS applied timestamptz NOT NULL DEFAULT now();
           ALTER TABLE manual_annotations ADD COLUMN IF NOT EXISTS updated timestamptz NOT NULL DEFAULT now();''')
         c.execute('INSERT INTO schema_migrations(version) VALUES(5)')
+    if 6 not in done:
+        from .workspace_migration import migrate_workspaces
+        migrate_workspaces(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(6)')
+    if 7 not in done:
+        from .workspace_migration import migrate_note_identity
+        migrate_note_identity(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(7)')

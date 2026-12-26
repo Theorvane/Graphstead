@@ -26,7 +26,7 @@ def set_settings(enabled,expected):
         if not c.execute('UPDATE organization_settings SET enabled=%s,rev=rev+1 WHERE id=1 AND rev=%s RETURNING rev',(enabled,expected)).fetchone():raise HTTPException(409,'Organization settings changed')
         c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL')
     return settings()
-def manual_update(nid,body):
+def manual_update(nid,body,scope=None):
     nid=str(UUID(nid));tags=labels(body.get('tags',[]));categories=labels(body.get('categories',[]));related=[str(UUID(x)) for x in body.get('related',[])]
     if len(related)>10 or len(set(related))!=len(related) or nid in related:raise ValueError('Invalid related-note set')
     suppress=body.get('suppressions',{})
@@ -35,6 +35,12 @@ def manual_update(nid,body):
     if len(suppress.get('related',[]))>20:raise ValueError('Too many suppressions')
     suppress['related']=[str(UUID(x)) for x in suppress.get('related',[])]
     with db() as c:
+        if scope is not None:
+            from .workspace_migration import POLICY_LOCK
+            c.execute('SELECT pg_advisory_xact_lock(%s)',(POLICY_LOCK,))
+            scope.authenticate(c)
+            scope.require(nid,'write',c)
+            for target in related+suppress['related']:scope.require(target,'read',c)
         n=c.execute('SELECT rev FROM notes WHERE id=%s AND NOT deleted FOR UPDATE',(nid,)).fetchone()
         if not n:raise HTTPException(404,'Note not found')
         previous=c.execute('SELECT rev FROM manual_annotations WHERE note_id=%s FOR UPDATE',(nid,)).fetchone()
@@ -43,8 +49,11 @@ def manual_update(nid,body):
         c.execute('INSERT INTO manual_annotations(note_id,tags,categories,related,suppressions) VALUES(%s,%s,%s,%s::uuid[],%s::jsonb) ON CONFLICT(note_id) DO UPDATE SET tags=excluded.tags,categories=excluded.categories,related=excluded.related,suppressions=excluded.suppressions,rev=manual_annotations.rev+1,updated=now()',(nid,tags,categories,related,json.dumps(suppress)))
         # Related inference can be affected on peers too; all canonical bytes stay intact.
         c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL')
-    return annotations(nid)
+    return annotations(nid,scope)
 def annotations(nid,allowed=None):
+    from .read_service import read_note
+    read_note(nid,allowed)
+    if hasattr(allowed,'ids'):allowed=allowed.ids()
     with db() as c:
         n=c.execute('SELECT rev FROM notes WHERE id=%s AND NOT deleted',(nid,)).fetchone()
         if not n:raise HTTPException(404,'Note not found')
@@ -69,7 +78,7 @@ def reconcile(c,note):
         tags=[x for x in tags if x not in manual['tags'] and x not in supp.get('tags',[])]
         categories=[] if manual['categories'] else [x for x in categories if x not in supp.get('categories',[])]
         # Candidate labels use current Markdown signals; no provider or network call.
-        peers=c.execute('SELECT id,rev,title,body,source_id FROM notes WHERE NOT deleted AND id<>%s ORDER BY id LIMIT 1000',(nid,)).fetchall()
+        peers=c.execute('SELECT id,rev,title,body,source_id FROM notes WHERE NOT deleted AND id<>%s AND workspace_id=%s ORDER BY id LIMIT 1000',(nid,note['workspace_id'])).fetchall()
         suggestion=jev.proposals(c,note,peers)
         provider='local_rules';provenance={'rule':RULE,'source_rev':note['rev'],'policy_rev':policy['rev'],'manual_rev':manual['rev']}
         if suggestion:

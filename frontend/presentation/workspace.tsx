@@ -1,4 +1,11 @@
 import * as MD from "../domain/markdown";
+import {
+  accessFailure,
+  citationLink,
+  linkAction,
+  losesContext,
+  unresolvedTitle,
+} from "./note-navigation";
 import type {
   Annotations,
   Backlink,
@@ -218,6 +225,7 @@ function Flow({
             <button
               key={n.id + ":" + kind + ":" + i}
               data-kind={kind}
+              data-note-id={n.id}
               className={
                 "node " + (lane === "me" ? "me" : "") + (kind === "automatic" ? " auto" : "")
               }
@@ -317,7 +325,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     jump = useRef<string | null>(null),
     toastTimer = useRef<number | undefined>(undefined),
     history = useRef(emptyHistory()),
-    csrfRef = useRef(csrf);
+    csrfRef = useRef(csrf),
+    contextEpoch = useRef(0),
+    clearEpoch = useRef(0),
+    searchSequence = useRef(0);
   csrfRef.current = csrf;
   state.current = { note, raw, dirty, mode };
   function notify(text: string) {
@@ -331,9 +342,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       getCsrf: () => csrfRef.current,
       onUnauthorized: () => {
         setCsrf(null);
-        setNote(null);
-        setRawState("");
-        setPreview("");
+        clearContext();
       },
       onSemantic: setSemantic,
     });
@@ -345,8 +354,36 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         .then(() => fn(...args))
         .catch((e) => notify(errorMessage(e)));
   }
+  function clearContext() {
+    contextEpoch.current++;
+    clearEpoch.current++;
+    searchSequence.current++;
+    state.current = { note: null, raw: "", dirty: false, mode: "block" };
+    setNote(null);
+    setRawState("");
+    setDirty(false);
+    setConflict(false);
+    setPreview("");
+    setNotes([]);
+    setResults([]);
+    setCitation(null);
+    setGraph({ nodes: [], edges: [] });
+    setBacklinks([]);
+    setAnnotations(null);
+    setStatus(null);
+    setPolicy({ enabled: false, rev: 1 });
+    setJev(null);
+    setSection("");
+    setMode("block");
+    setView("doc");
+    jump.current = null;
+    history.current = emptyHistory();
+  }
   async function refresh() {
+    // Navigation must not discard the shared list; only a cleared context may.
+    const epoch = clearEpoch.current;
     const { notes, status, policy, jev } = await service.refresh();
+    if (epoch !== clearEpoch.current) return;
     setNotes(notes);
     setStatus(status);
     setPolicy(policy);
@@ -371,36 +408,54 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }, [theme]);
   useEffect(() => {
     if (!csrf) return;
-    const interval = setInterval(() => {
-      if (!document.hidden) {
-        api("/status")
-          .then(setStatus)
-          .catch(() => {});
-        if (state.current.note?.id) {
-          const id = state.current.note.id;
-          api<Annotations>("/notes/" + id + "/annotations")
-            .then(setAnnotations)
-            .catch(() => {});
-          api("/graph")
-            .then(setGraph)
-            .catch(() => {});
-          api<Backlink[]>("/backlinks/" + id)
-            .then(setBacklinks)
-            .catch(() => {});
+    const validate = async () => {
+      if (document.hidden) return;
+      const epoch = contextEpoch.current;
+      const id = state.current.note?.id;
+      try {
+        const [status, notes] = await Promise.all([api("/status"), api("/notes")]);
+        const detail = id
+          ? await Promise.all([
+              api<Note>("/notes/" + id),
+              api("/graph"),
+              api<Backlink[]>("/backlinks/" + id),
+              api<Annotations>("/notes/" + id + "/annotations"),
+            ])
+          : null;
+        if (epoch !== contextEpoch.current) return;
+        setStatus(status);
+        setNotes(notes);
+        const visible = new Set(notes.map((item) => item.id));
+        setResults((items) => items.filter((item) => visible.has(item.id)));
+        setCitation((item) => (item && visible.has(item.id) ? item : null));
+        if (detail) {
+          setGraph(detail[1]);
+          setBacklinks(detail[2]);
+          setAnnotations(detail[3]);
         }
+      } catch (error) {
+        if (epoch === contextEpoch.current && accessFailure(error)) clearContext();
       }
-    }, 15000);
-    return () => clearInterval(interval);
+    };
+    const interval = setInterval(validate, 15000);
+    window.addEventListener("focus", validate);
+    document.addEventListener("visibilitychange", validate);
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener("focus", validate);
+      document.removeEventListener("visibilitychange", validate);
+    };
   }, [csrf]);
   useEffect(() => {
     if (!csrf || !note) return;
     let disposed = false;
+    const epoch = clearEpoch.current;
     clearTimeout(timer.current);
     timer.current = setTimeout(
       () =>
         api("/preview", { method: "POST", body: { body: raw } })
           .then((r) => {
-            if (!disposed) setPreview(r.html);
+            if (!disposed && epoch === clearEpoch.current) setPreview(r.html);
           })
           .catch((e) => {
             if (!disposed) notify(errorMessage(e));
@@ -455,38 +510,97 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       !confirm("저장하지 않은 편집을 버리고 이동할까요?")
     )
       return;
-    const n = await api<Note>("/notes/" + id);
-    if (n.id !== state.current.note?.id || n.body !== state.current.raw) setPreview("");
-    setNote(n);
-    setRawState(n.body);
-    setDirty(false);
-    setConflict(false);
-    history.current = emptyHistory();
-    setSection("");
-    setAnnotations(null);
-    setBacklinks([]);
-    setGraph({ nodes: [], edges: [] });
-    setView("doc");
-    setDrawer(false);
-    setSearchOpen(false);
-    setSheet(false);
-    const [g, b, a] = await Promise.all([
-      api("/graph"),
-      api<Backlink[]>("/backlinks/" + id),
-      api<Annotations>("/notes/" + id + "/annotations"),
-    ]);
-    setGraph(g);
-    setBacklinks(b);
-    setAnnotations(a);
-    if (revision && n.rev !== revision) notify("색인 뒤 수정됨 · 최신 문서를 열었습니다.");
-    if (anchor) {
-      jump.current = anchor;
-      setMode("preview");
-    } else
-      requestAnimationFrame(() =>
-        document.querySelectorAll("#main .scroll").forEach((n) => (n.scrollTop = 0)),
+    const epoch = ++contextEpoch.current;
+    try {
+      const [n, g, b, a] = await Promise.all([
+        api<Note>("/notes/" + id),
+        api("/graph"),
+        api<Backlink[]>("/backlinks/" + id),
+        api<Annotations>("/notes/" + id + "/annotations"),
+      ]);
+      if (epoch !== contextEpoch.current) return;
+      // An unchanged document does not rerun the preview effect.
+      if (n.id !== state.current.note?.id || n.body !== state.current.raw) setPreview("");
+      setNote(n);
+      setRawState(n.body);
+      setDirty(false);
+      setConflict(false);
+      history.current = emptyHistory();
+      setSection("");
+      setAnnotations(a);
+      setBacklinks(b);
+      setGraph(g);
+      setResults([]);
+      setCitation(null);
+      setView("doc");
+      setDrawer(false);
+      setSearchOpen(false);
+      setSheet(false);
+      if (revision && n.rev !== revision) notify("색인 뒤 수정됨 · 최신 문서를 열었습니다.");
+      if (anchor) {
+        jump.current = anchor;
+        setMode("preview");
+      } else
+        requestAnimationFrame(() =>
+          document.querySelectorAll("#main .scroll").forEach((n) => (n.scrollTop = 0)),
+        );
+      document.getElementById("main")?.focus();
+    } catch (error) {
+      if (epoch === contextEpoch.current && losesContext(error, id, state.current.note?.id))
+        clearContext();
+      throw error;
+    }
+  }
+  async function resolveLink(target: string, anchor: string | null, canCreate = false) {
+    const epoch = contextEpoch.current;
+    try {
+      const resolved = await api<{ id: string | null }>(
+        "/resolve-note?target=" + encodeURIComponent(target),
       );
-    document.getElementById("main")?.focus();
+      if (epoch !== contextEpoch.current) return;
+      if (!resolved.id) {
+        const reason = unresolvedTitle(target, notes);
+        if (reason === "ambiguous")
+          notify("제목이 같은 문서가 있어 열 수 없습니다. 목록에서 선택하세요.");
+        else if (reason === "unavailable" || !canCreate) notify("문서를 열 수 없습니다.");
+        else if (startNote(target)) notify("없는 문서를 새로 준비했습니다. 저장하면 생성됩니다.");
+        return;
+      }
+      await openNote(resolved.id, { anchor });
+    } catch (error) {
+      if (epoch === contextEpoch.current && accessFailure(error)) clearContext();
+      throw error;
+    }
+  }
+  function citationFailed(error: unknown, id: string) {
+    if (losesContext(error, id, state.current.note?.id)) clearContext();
+    else if (accessFailure(error)) {
+      // Drop only the unavailable note's cached passages.
+      setResults((items) => items.filter((item) => item.id !== id));
+      setCitation((item) => (item?.id === id ? null : item));
+    }
+  }
+  async function chooseCitation(item: Citation) {
+    const epoch = contextEpoch.current;
+    try {
+      const current = await api<Note>("/notes/" + item.id);
+      if (epoch === contextEpoch.current) setCitation({ ...item, title: current.title });
+    } catch (error) {
+      if (epoch === contextEpoch.current) citationFailed(error, item.id);
+      throw error;
+    }
+  }
+  async function copyCitation(item: Citation) {
+    const epoch = contextEpoch.current;
+    try {
+      const current = await api<Note>("/notes/" + item.id);
+      if (epoch !== contextEpoch.current) return;
+      await navigator.clipboard.writeText(citationLink({ ...item, title: current.title }));
+      notify("출처 링크를 복사했습니다.");
+    } catch (error) {
+      if (epoch === contextEpoch.current) citationFailed(error, item.id);
+      throw error;
+    }
   }
   async function save() {
     const s = state.current,
@@ -532,47 +646,50 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     }
   }
   function followLink(e: React.MouseEvent<HTMLElement>) {
-    const a = (e.target as HTMLElement).closest("a");
+    const a = (e.target as HTMLElement).closest("a[href]");
     if (!a) return;
-    const u = new URL(a.href, location.href);
-    if (u.origin !== location.origin) return;
-    const title = u.searchParams.get("title");
-    if (title) {
-      e.preventDefault();
-      const target = notes.find((n) => n.title === title);
-      if (target) safe(() => openNote(target.id, { anchor: u.searchParams.get("anchor") }))();
-      else {
-        if (dirty && !confirm("저장하지 않은 편집을 버릴까요?")) return;
-        setPreview("");
-        setNote({ id: null, title, rev: 0, indexed: 0 });
-        setRawState("");
-        setDirty(true);
-        setView("doc");
-        setMode("block");
-        notify("없는 문서를 새로 준비했습니다. 저장하면 생성됩니다.");
-      }
-    }
+    const action = linkAction(a.getAttribute("href") || "", location.href);
+    if (!action) return;
+    e.preventDefault();
+    if (action.kind === "unavailable") notify("문서를 열 수 없습니다.");
+    else
+      safe(() =>
+        action.kind === "note"
+          ? openNote(action.id, { anchor: action.anchor })
+          : resolveLink(action.title, action.anchor, true),
+      )();
   }
   function changeMode(value: string) {
     window.wikiFlushBlock?.();
     setMode(value);
   }
-  function create() {
+  /** Replace the editor with an unsaved note; false when the user keeps edits. */
+  function startNote(title: string) {
     const previousRaw = state.current.raw,
       flushed = window.wikiFlushBlock?.() ?? previousRaw;
-    if ((dirty || flushed !== previousRaw) && !confirm("저장하지 않은 편집을 버릴까요?")) return;
+    if (
+      (state.current.dirty || flushed !== previousRaw) &&
+      !confirm("저장하지 않은 편집을 버릴까요?")
+    )
+      return false;
+    contextEpoch.current++;
     setPreview("");
-    setNote({ id: null, title: "", rev: 0, indexed: 0 });
+    setNote({ id: null, title, rev: 0, indexed: 0 });
     setRawState("");
-    setDirty(false);
+    setDirty(!!title);
     setConflict(false);
     setAnnotations(null);
     setBacklinks([]);
+    setGraph({ nodes: [], edges: [] });
     history.current = emptyHistory();
     setView("doc");
     setMode("block");
     setDrawer(false);
     setTimeout(() => document.getElementById("note-title")?.focus(), 0);
+    return true;
+  }
+  function create() {
+    startNote("");
   }
   function undo(direction: "undo" | "redo") {
     const other = direction === "undo" ? "redo" : "undo",
@@ -605,13 +722,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       return;
     }
     setSearchError("");
+    const epoch = contextEpoch.current,
+      sequence = ++searchSequence.current;
     try {
       let r = await api<Citation[]>(
         "/search?q=" + encodeURIComponent(query) + "&mode=" + searchMode,
       );
+      if (epoch !== contextEpoch.current || sequence !== searchSequence.current) return;
       setResults(r);
       setCitation(r[0] || null);
     } catch (e) {
+      if (epoch !== contextEpoch.current || sequence !== searchSequence.current) return;
+      if (accessFailure(e)) clearContext();
       setResults([]);
       setCitation(null);
       setSearchError(errorMessage(e));
@@ -746,8 +868,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const params = new URLSearchParams(location.search);
     let id = params.get("note"),
       title = params.get("title");
-    if (title && !notes.length) return;
-    if (!id && title) id = notes.find((n) => n.title === title)?.id || null;
     deepHandled.current = true;
     if (id)
       safe(() =>
@@ -756,7 +876,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           revision: Number(params.get("rev")) || undefined,
         }),
       )();
-  }, [csrf, notes.length]);
+    else if (title) safe(() => resolveLink(title, params.get("anchor")))();
+  }, [csrf]);
   useEffect(() => {
     if (jump.current && mode === "preview") {
       const target = document.getElementById(jump.current);
@@ -1042,6 +1163,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             {backlinks.map((b) => (
               <button
                 className="bl"
+                data-note-id={b.id}
                 key={b.id}
                 onClick={safe(() => openNote(b.id, { anchor: b.anchor }))}
               >
@@ -1430,11 +1552,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               {results.map((r, i) => (
                 <div
                   className="res"
+                  data-note-id={r.id}
                   role="option"
                   aria-selected={citation?.citation_id === r.citation_id}
                   tabIndex={0}
                   key={r.citation_id}
-                  onClick={() => setCitation(r)}
+                  onClick={safe(() => chooseCitation(r))}
                   onKeyDown={(e) => {
                     if (isComposing(e)) return;
                     if (e.key === "Enter")
@@ -1523,15 +1646,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   >
                     이 문단 열기
                   </Button>
-                  <Button
-                    className="line"
-                    onClick={safe(async () => {
-                      await navigator.clipboard.writeText(
-                        "[[" + citation.title + "#" + citation.heading + "]]",
-                      );
-                      notify("출처 링크를 복사했습니다.");
-                    })}
-                  >
+                  <Button className="line" onClick={safe(() => copyCitation(citation))}>
                     출처 링크 복사
                   </Button>
                 </div>

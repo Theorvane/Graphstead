@@ -11,6 +11,10 @@ from . import read_service
 from .mcp_surface import mcp, surface, initialize_tokens
 from . import organization
 from . import jev
+from .access import AccessScope,PolicyBoundary,workspace,version
+from .domain.access import Principal
+from .workspace_migration import OWNER,DEFAULT,POLICY_LOCK
+from .workspace_api import mutation
 from psycopg.errors import UniqueViolation
 from .store import db, graph, initialize, save, reindex, embed, vector, normalize, s3
 
@@ -35,8 +39,10 @@ def digest(token): return hashlib.sha256(token.encode()).hexdigest()
 def current(request:Request):
     token=request.cookies.get('__Host-wiki','')
     with db() as c:
-        row=c.execute('SELECT * FROM sessions WHERE token=%s AND expires>now()',(digest(token),)).fetchone()
+        row=c.execute('SELECT s.* FROM sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token=%s AND s.expires>now() AND NOT u.disabled',(digest(token),)).fetchone()
     if not row: raise HTTPException(401,'Login required')
+    row['scope']=AccessScope(Principal(str(row['user_id']),workspace(request.headers.get('x-workspace-id'))),state=request.scope.setdefault('state',{}))
+    request.state.auth_session=row['token']
     return row
 def write_guard(request:Request,session=Depends(current)):
     if request.headers.get('origin')!=ORIGIN or not secrets.compare_digest(request.headers.get('x-csrf',''),session['csrf']):
@@ -81,14 +87,20 @@ def login(request:Request,body:dict):
         count=c.execute("SELECT count(*) AS n FROM attempts WHERE ip=%s",(ip,)).fetchone()['n']
         if count>=10: raise HTTPException(429,'Try again after ten minutes')
         c.execute('INSERT INTO attempts(ip) VALUES(%s)',(ip,))
-    try: valid=ph.verify(base64.b64decode(os.environ['OWNER_PASSWORD_HASH_B64']).decode(),str(body.get('password','')))
+    with db() as c:
+        user=c.execute('SELECT * FROM app_users WHERE username=%s AND NOT disabled',(str(body.get('username','')),)).fetchone()
+    encoded=user['password_hash'] if user else None
+    if user and str(user['id'])==OWNER and encoded is None:encoded=base64.b64decode(os.environ['OWNER_PASSWORD_HASH_B64']).decode()
+    try: valid=bool(encoded) and ph.verify(encoded,str(body.get('password','')))
     except Exception: valid=False
-    if not valid or body.get('username')!=os.environ.get('OWNER_USERNAME','owner'):
+    if not valid:
         raise HTTPException(401,'Invalid login')
     token=secrets.token_urlsafe(32); csrf=secrets.token_urlsafe(32)
     with db() as c:
         c.execute('DELETE FROM sessions WHERE expires<now()')
-        c.execute("INSERT INTO sessions VALUES(%s,%s,now()+interval '12 hours')",(digest(token),csrf))
+        c.execute("INSERT INTO sessions(token,csrf,expires,user_id) VALUES(%s,%s,now()+interval '12 hours',%s)",(digest(token),csrf,user['id']))
+        request.state.policy_version=version(c)
+        request.state.auth_session=digest(token)
     res=JSONResponse({'csrf':csrf})
     res.set_cookie('__Host-wiki',token,secure=True,httponly=True,samesite='strict',max_age=43200,path='/')
     return res
@@ -96,31 +108,39 @@ def login(request:Request,body:dict):
 @app.get('/api/session')
 def session(row=Depends(current)): return {'csrf':row['csrf']}
 @app.post('/api/logout')
-def logout(row=Depends(write_guard)):
-    with db() as c: c.execute('DELETE FROM sessions WHERE token=%s',(row['token'],))
+def logout(request:Request,row=Depends(write_guard)):
+    with db() as c:
+        c.execute('DELETE FROM sessions WHERE token=%s',(row['token'],))
+        row['scope'].stamp(c)
+        request.state.auth_session=None
     r=JSONResponse({'ok':True}); r.delete_cookie('__Host-wiki',path='/',secure=True,httponly=True,samesite='strict'); return r
 
 note_service=NoteService(save,read_service.read_note)
 
 @app.get('/api/notes')
 def notes(row=Depends(current)):
+    suffix,params=read_service.allowed_sql(row['scope'],'n.id')
     with db() as c:
-        return c.execute("SELECT n.id,n.title,n.rev,n.indexed,n.updated,CASE WHEN cardinality(m.categories)>0 THEN m.categories[1] WHEN position(': ' in n.title)>0 THEN split_part(n.title,': ',1) ELSE '문서' END AS notebook FROM notes n LEFT JOIN manual_annotations m ON m.note_id=n.id WHERE NOT n.deleted ORDER BY n.title LIMIT 5000").fetchall()
+        return c.execute("SELECT n.id,n.title,n.rev,n.indexed,n.updated,n.workspace_id,n.parent_id,n.restricted,CASE WHEN cardinality(m.categories)>0 THEN m.categories[1] WHEN position(': ' in n.title)>0 THEN split_part(n.title,': ',1) ELSE '문서' END AS notebook FROM notes n LEFT JOIN manual_annotations m ON m.note_id=n.id WHERE NOT n.deleted"+suffix+" ORDER BY n.title LIMIT 5000",params).fetchall()
 @app.get('/api/notes/{nid}')
 def note(nid:str,row=Depends(current)):
-    return read_service.read_note(nid)
+    n=read_service.read_note(nid,row['scope'])
+    if n['parent_id'] and str(n['parent_id']) not in row['scope'].ids():n['parent_id']=None
+    return n
 @app.post('/api/notes')
 def create(body:dict,row=Depends(write_guard)):
-    return note_service.create(body)
+    return {'id':save(str(body.get('title','')),str(body.get('body','')),scope=row['scope'],parent_id=body.get('parent_id'))}
 @app.put('/api/notes/{nid}')
 def update(nid:str,body:dict,row=Depends(write_guard)):
-    return note_service.update(nid,body)
+    return {'id':save(str(body.get('title','')),str(body.get('body','')),nid,body.get('rev'),scope=row['scope'])}
 @app.delete('/api/notes/{nid}')
 def delete(nid:str,body:dict,row=Depends(write_guard)):
-    return note_service.delete(nid,body)
+    n=read_service.read_note(nid,row['scope'])
+    save(n['title'],n['body'],nid,body.get('rev'),deleted=True,scope=row['scope'])
+    return {'ok':True}
 @app.post('/api/preview')
 def preview(body:dict,row=Depends(write_guard)):
-    return render_preview(body)
+    return render_preview(body,lambda target:read_service.resolve_note(target,row['scope']))
 @app.post('/api/preview-blocks')
 def preview_blocks(body:dict,row=Depends(write_guard)):
     blocks=body.get('blocks',[])
@@ -128,46 +148,75 @@ def preview_blocks(body:dict,row=Depends(write_guard)):
     return {'html':[preview({'body':b},row)['html'] for b in blocks]}
 @app.get('/api/graph')
 def graph_view(row=Depends(current)):
-    return read_service.graph_data()
+    return read_service.graph_data(row['scope'])
 @app.get('/api/backlinks/{nid}')
 def backlinks(nid:str,row=Depends(current)):
-    return read_service.backlinks(nid)
+    return read_service.backlinks(nid,row['scope'])
 @app.get('/api/search')
 def search(response:Response,q:str='',mode:str='keyword',row=Depends(current)):
-    result=read_service.search_notes(q,mode)
+    result=read_service.search_notes(q,mode,row['scope'])
     response.headers['X-Semantic-Available']='true' if result.semantic_available else 'false'
     return result
 
+@app.get('/api/resolve-note')
+def resolve_note(target:str='',row=Depends(current)):
+    if not target or len(target)>252:raise ValueError('Bounded link target required')
+    return {'id':read_service.resolve_note(target,row['scope'])}
+
 @app.get('/api/organization/settings')
-def organization_settings(row=Depends(current)):return organization.settings()
+def organization_settings(row=Depends(current)):
+    global_owner(row)
+    return organization.settings()
 @app.post('/api/organization/settings')
 def organization_enable(body:dict,row=Depends(write_guard)):
-    return organization.set_settings(body.get('enabled'),body.get('rev'))
+    global_owner(row)
+    with mutation(row['scope']):return organization.set_settings(body.get('enabled'),body.get('rev'))
 @app.get('/api/notes/{nid}/annotations')
-def note_annotations(nid:str,row=Depends(current)):return organization.annotations(nid)
+def note_annotations(nid:str,row=Depends(current)):return organization.annotations(nid,row['scope'])
 @app.put('/api/notes/{nid}/annotations')
-def note_annotations_update(nid:str,body:dict,row=Depends(write_guard)):return organization.manual_update(nid,body)
+def note_annotations_update(nid:str,body:dict,row=Depends(write_guard)):return organization.manual_update(nid,body,row['scope'])
 @app.get('/api/jev/settings')
-def jev_status(row=Depends(current)):return jev.status()
+def jev_status(row=Depends(current)):
+    global_owner(row)
+    return jev.status()
 @app.post('/api/jev/settings')
-def jev_settings(body:dict,row=Depends(write_guard)):return jev.settings(body)
+def jev_settings(body:dict,row=Depends(write_guard)):
+    global_owner(row)
+    with mutation(row['scope']):return jev.settings(body)
 @app.post('/api/jev/sources/{source_id}')
-def jev_source(source_id:str,body:dict,row=Depends(write_guard)):return jev.consent(source_id,body)
+def jev_source(source_id:str,body:dict,row=Depends(write_guard)):
+    global_owner(row)
+    with mutation(row['scope']):return jev.consent(source_id,body)
+
+def global_owner(row):
+    if row['scope'].principal.user_id!=OWNER or row['scope'].principal.workspace_id!=DEFAULT:raise HTTPException(403,'Legacy owner required')
+    row['scope'].admin()
 
 @app.get('/api/status')
 def status(row=Depends(current)):
+    ids=row['scope'].ids()
     with db() as c:
-        jobs=c.execute('SELECT note_id,wanted,attempts,error,next_try FROM jobs ORDER BY next_try LIMIT 100').fetchall()
-        n=c.execute('SELECT count(*) AS total,count(*) FILTER(WHERE indexed=rev) AS indexed FROM notes WHERE NOT deleted').fetchone()
+        jobs=c.execute('SELECT note_id,wanted,attempts,error,next_try FROM jobs WHERE note_id=ANY(%s::uuid[]) ORDER BY next_try LIMIT 100',(ids,)).fetchall()
+        n=c.execute('SELECT count(*) AS total,count(*) FILTER(WHERE indexed=rev) AS indexed FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[])',(ids,)).fetchone()
     return {**n,'jobs':jobs,'embedding':'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (local CPU)','revision':os.getenv('SOURCE_REVISION','development')}
 @app.post('/api/reindex')
-def rebuild(row=Depends(write_guard)): reindex(); return {'ok':True}
+def rebuild(row=Depends(write_guard)):
+    with mutation(row['scope'],False) as c:
+        row['scope'].can_create(c)
+        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE id=ANY(%s::uuid[]) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL',(row['scope'].ids(c,'write'),))
+    return {'ok':True}
 @app.get('/api/export')
 def export(row=Depends(current)):
-    with db() as c: ns=c.execute('SELECT title,body FROM notes WHERE NOT deleted ORDER BY title').fetchall()
+    with db() as c: ns=c.execute('SELECT id,title,body FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[]) ORDER BY title,id',(row['scope'].ids(),)).fetchall()
+    from collections import Counter
+    counts=Counter(n['title'] for n in ns)
+    names=[n['title']+(' -- '+str(n['id']) if counts[n['title']]>1 else '')+'.md' for n in ns]
+    # A literal user title may itself imitate a generated filename. In that case
+    # suffix every authorized entry; unique UUID endings cannot collide.
+    if len(set(names))!=len(names):names=[n['title']+' -- '+str(n['id'])+'.md' for n in ns]
     buf=io.BytesIO()
     with zipfile.ZipFile(buf,'w',zipfile.ZIP_DEFLATED) as z:
-        for n in ns: z.writestr(n['title']+'.md',n['body'])
+        for n,filename in zip(ns,names):z.writestr(filename,n['body'])
     return Response(buf.getvalue(),media_type='application/zip',headers={'Content-Disposition':'attachment; filename="wiki-markdown.zip"'})
 @app.post('/api/import')
 async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
@@ -196,9 +245,14 @@ async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
     names=[title_ok(t) for t,b in docs]
     if not docs or len(set(names))!=len(names): raise ValueError('Empty import or duplicate titles')
     if any(len(b.encode())>262144 for t,b in docs): raise ValueError('Note exceeds 256 KiB')
-    # Preflight all collisions; import never overwrites an existing note.
+    # Import always appends fresh UUIDs. Display titles never identify a write
+    # target, and neither visible nor hidden title collisions are queried.
     with db() as c:
-        if c.execute('SELECT 1 FROM notes WHERE title=ANY(%s)',(names,)).fetchone(): raise HTTPException(409,'Import title already exists')
-    with db() as c:
-        ids=[save(t,b,connection=c) for t,b in docs]
+        ids=[save(t,b,connection=c,scope=row['scope']) for t,b in docs]
     return {'created':ids}
+
+from .workspace_api import register_workspace_api
+register_workspace_api(app,current,write_guard,ph)
+# Add last so the exposure lock surrounds security middleware's body iterator
+# and the actual outer ASGI send, not an internal middleware memory channel.
+app.add_middleware(PolicyBoundary)

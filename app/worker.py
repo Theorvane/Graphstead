@@ -36,11 +36,11 @@ def tick():
                         if note['deleted']:
                             tx.run('MATCH (n:Note {id:$id}) DETACH DELETE n',id=nid).consume()
                         else:
-                            tx.run('MERGE (n:Note {id:$id}) SET n.title=$title,n.targets=$targets,n.rev=$rev',id=nid,title=note['title'],targets=links(note['body']),rev=note['rev']).consume()
+                            tx.run('MERGE (n:Note {id:$id}) SET n.title=$title,n.targets=$targets,n.rev=$rev,n.workspace_id=$workspace',id=nid,title=note['title'],targets=links(note['body']),rev=note['rev'],workspace=str(note['workspace_id'])).consume()
                         # Reconcile by title, including new target creation,
                         # renames and deletion. Bounded initial home Wiki scale.
                         tx.run('MATCH ()-[r:LINKS]->() DELETE r').consume()
-                        tx.run('MATCH (a:Note),(b:Note) WHERE b.title IN a.targets MERGE (a)-[:LINKS]->(b)').consume()
+                        tx.run("MATCH (a:Note),(b:Note) WHERE a.workspace_id=b.workspace_id AND (b.title IN a.targets OR 'id:'+b.id IN a.targets) MERGE (a)-[:LINKS]->(b)").consume()
                     with g.session() as s: s.execute_write(update)
                 reconcile(c,note)
                 c.execute('UPDATE notes SET indexed=rev WHERE id=%s',(nid,))

@@ -12,6 +12,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument('--keep', action='store_true')
 parser.add_argument('--cleanup', type=pathlib.Path)
 parser.add_argument('--port', type=int, default=18436)
+parser.add_argument('--workspace-access', action='store_true', help='Also run the synthetic workspace isolation and revocation suite')
 args = parser.parse_args()
 # Reject remote contexts before any mutation, including cleanup.
 endpoint = subprocess.check_output(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], text=True).strip()
@@ -93,6 +94,10 @@ try:
     compose(receipt, 'exec', '-T', '-e', 'PYTHONPATH=/srv', 'app', 'python', '/tmp/stage_integration.py', input=json.dumps(access), text=True)
     compose(receipt, 'cp', 'app:/tmp/stage-integration-report.json', str(output/'services-mcp.json'))
     subprocess.run([sys.executable, str(ROOT/'tests/e2e.py')], env={**os.environ, 'WIKI_ACCESS':str(directory/'secrets/owner-access.json'), 'WIKI_CA':str(ca), 'WIKI_REPORT':str(output/'api-e2e.json')}, check=True)
+    if args.workspace_access:
+        compose(receipt, 'cp', str(ROOT/'tests/workspace_access.py'), 'app:/tmp/workspace_access.py')
+        compose(receipt, 'exec', '-T', '-e', 'PYTHONPATH=/srv', 'app', 'python', '/tmp/workspace_access.py', input=json.dumps(access), text=True)
+        compose(receipt, 'cp', 'app:/tmp/workspace-access-report.json', str(output/'workspace-access.json'))
     print('Synthetic acceptance passed. Evidence: '+str(output), flush=True)
 finally:
     if args.keep:
