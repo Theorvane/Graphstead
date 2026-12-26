@@ -236,6 +236,49 @@ try {
     await page.locator(".blk.edit .kind").click();
     check(`${width}px active last row cannot move into its internal paragraph`, await page.getByRole("menuitem", { name: "아래로 이동", exact: true }).getAttribute("aria-disabled") === "true");
     await page.keyboard.press("Escape");
+    for (const ending of ["", "\n", "\n\n", "\n\n\n\n", "\r\n", "\r\n\r\n"]) {
+      for (const added of ["Added", "Alpha\n\nBeta"]) {
+        const eol = ending.startsWith("\r") ? "\r\n" : "\n";
+        const prefix = "Before." + eol.repeat(2);
+        await load(prefix + "Existing." + ending);
+        await page.locator(".addblk").click(); await focusedEditor();
+        for (const [index, paragraph] of added.split("\n\n").entries()) {
+          if (index) await page.keyboard.press("Enter");
+          await page.keyboard.type(paragraph);
+        }
+        const gap = ending.endsWith(eol.repeat(2)) ? ending : eol.repeat(2);
+        await page.locator(".blk.edit .kind").click();
+        await page.getByRole("menuitem", { name: "위로 이동", exact: true }).click();
+        const moved = prefix + added + gap + "Existing.";
+        check(`${width}px pending insertion moves up with a separate seam ${JSON.stringify(ending)} ${added}`, await source() === moved);
+        // Once the session closes, each parsed paragraph is an ordinary row.
+        // Move Existing up, then down, across the EOF seam without losing bytes.
+        await page.locator(".blk .kind").last().click();
+        await page.getByRole("menuitem", { name: "위로 이동", exact: true }).click();
+        await page.locator(".blk .kind").nth(added.includes("Beta") ? 2 : 1).click();
+        await page.getByRole("menuitem", { name: "아래로 이동", exact: true }).click();
+        check(`${width}px EOF seam roundtrip preserves bytes ${JSON.stringify(ending)} ${added}`, await source() === moved);
+      }
+    }
+    await load("Existing.");
+    await page.locator(".addblk").click(); await focusedEditor(); await page.keyboard.type("Added");
+    await page.locator(".blk.edit .kind").click();
+    await page.getByRole("menuitem", { name: "위로 이동", exact: true }).click();
+    check(`${width}px reviewer pending EOF repro`, await source() === "Added\n\nExisting.");
+    for (const ending of ["", "\n", "\n\n", "\r\n"]) {
+      for (const command of ["아래로 이동", "블록 삭제"]) {
+        const eol = ending.startsWith("\r") ? "\r\n" : "\n";
+        const prefix = "\ufeffBefore 한국어." + eol.repeat(2);
+        const original = prefix + "Existing." + ending;
+        await load(original);
+        await page.locator(".addblk").click(); await focusedEditor();
+        await page.keyboard.type("Alpha"); await page.keyboard.press("Enter"); await page.keyboard.type("Beta");
+        await page.locator(command === "블록 삭제" ? ".blk.edit .kind" : ".blk .kind").nth(command === "블록 삭제" ? 0 : 1).click();
+        await page.getByRole("menuitem", { name: command, exact: true }).click();
+        const expected = command === "블록 삭제" ? original : prefix + "Alpha\n\nBeta" + eol.repeat(2) + "Existing.";
+        check(`${width}px ${command} across pending EOF preserves neighbors ${JSON.stringify(ending)}`, await source() === expected);
+      }
+    }
   }
   console.log(`Browser regressions: ${checks} passed, 0 failed`);
 } finally {

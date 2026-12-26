@@ -118,6 +118,26 @@ try {
       check(`${width}px ${label} reload/source bytes are lossless`, (await api("GET", "/notes/" + id)).body === expected && read('document.querySelector(\'textarea[aria-label="Markdown 원문"]\').value') === expected.replaceAll("\r\n", "\n"));
       click('[aria-label="편집 방식"] button:first-child'); wait("#blocks");
     }
+    for (const [original, added, neighborDown, expected] of [
+      ["Existing.", "Added", false, "Added\n\nExisting."],
+      ["\ufeffBefore 한국어.\r\n\r\nExisting.\r\n", "Alpha\n\nBeta", true, "\ufeffBefore 한국어.\r\n\r\nAlpha\n\nBeta\r\n\r\nExisting."],
+      ["Before.\n\nExisting.\n\n", "Added", false, "Before.\n\nAdded\n\nExisting."],
+    ]) {
+      const id = await open(original, "Pending insertion seam");
+      click(".addblk"); wait('[contenteditable="true"]');
+      act("focus", "--selector", '[contenteditable="true"]');
+      for (const [index, paragraph] of added.split("\n\n").entries()) {
+        if (index) key("Enter");
+        type(paragraph);
+      }
+      click(neighborDown ? ".blk:nth-child(2) .kind" : ".blk.edit .kind");
+      click(`[role="menuitem"]:nth-child(${neighborDown ? 3 : 2})`);
+      check(`${width}px pending EOF seam save ${JSON.stringify(original)}`, (await save(id)).body === expected);
+      act("reload"); wait("#blocks");
+      click('[aria-label="편집 방식"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
+      check(`${width}px pending EOF seam reload/source`, (await api("GET", "/notes/" + id)).body === expected && read('document.querySelector(\'textarea[aria-label="Markdown 원문"]\').value') === expected.replaceAll("\r\n", "\n"));
+      click('[aria-label="편집 방식"] button:first-child'); wait("#blocks");
+    }
     check(`${width}px document has no horizontal overflow`, read("document.documentElement.scrollWidth<=innerWidth"));
   }
   if (!process.env.GRAPHSTEAD_MULTIPARAGRAPH_ONLY) {

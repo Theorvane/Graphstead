@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { editingRows, emptyAnchor, insertionText } from "../frontend/presentation/block-session.ts";
+import { editingRows, movementRows, emptyAnchor, insertionText } from "../frontend/presentation/block-session.ts";
 import { isComposing } from "../frontend/presentation/events.ts";
 import * as MD from "../frontend/domain/markdown.ts";
 import { replaceSlice } from "../frontend/domain/document.ts";
@@ -61,5 +61,20 @@ test("pending insertions preserve bytes until input and remove their separator w
     const inserted = replaceSlice(raw, start, start, insertionText("Added 한국어", separator));
     assert.equal(inserted, raw + separator + "Added 한국어");
     assert.equal(replaceSlice(inserted, start, inserted.length, insertionText("", separator)), raw);
+  }
+});
+
+test("pending insertion movement leaves its generated separator at the seam", () => {
+  for (const ending of ["", "\n", "\n\n", "\r\n", "\r\n\r\n"]) {
+    const original = "Existing." + ending;
+    const eol = MD.eol(original);
+    const separator = original.endsWith(eol.repeat(2)) ? "" : original.endsWith(eol) ? eol : eol.repeat(2);
+    const raw = original + separator + "Alpha\n\nBeta";
+    const active = { start: original.length, end: raw.length, separator, sourceOnly: false };
+    const [first, last] = movementRows(MD.parse(raw), active);
+    assert.equal(raw.slice(last.start, last.end), "Alpha\n\nBeta");
+    assert.equal(raw.slice(first.end, last.start), ending + separator);
+    assert.equal(editingRows(MD.parse(raw), active)[1].start, original.length);
+    assert.equal(raw.slice(0, active.start), original);
   }
 });

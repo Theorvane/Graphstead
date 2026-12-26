@@ -4,7 +4,13 @@ import type { WikiClient } from "../contracts/wiki";
 import { isComposing } from "./events";
 import React, { useEffect, useRef, useState } from "react";
 import { replaceSlice } from "../domain/document";
-import { editingRows, emptyAnchor, insertionText, type BlockRange } from "./block-session";
+import {
+  editingRows,
+  movementRows,
+  emptyAnchor,
+  insertionText,
+  type BlockRange,
+} from "./block-session";
 import { Crepe } from "@milkdown/crepe";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as ContextMenu from "@radix-ui/react-context-menu";
@@ -324,15 +330,18 @@ export function Blocks({
         document.querySelector<HTMLElement>(`.blk[data-start="${start}"]`)?.focus();
     });
   }
-  function commandRows(b: MarkdownBlock) {
+  function commandRows(b: MarkdownBlock, moving = false) {
     const index = rows.findIndex((row) => row.start === b.start);
     // Flushing may change both the session length and every later row offset.
     // Resolve the same displayed row again against the freshly serialized source.
     if (reader.current) patch(reader.current());
-    return { index, current: editingRows(MD.parse(rawRef.current), range.current) };
+    return {
+      index,
+      current: (moving ? movementRows : editingRows)(MD.parse(rawRef.current), range.current),
+    };
   }
   function move(b: MarkdownBlock, delta: number) {
-    const { index: i, current } = commandRows(b);
+    const { index: i, current } = commandRows(b, true);
     if (i < 0) return;
     const row = current[i];
     const other = current[i + delta];

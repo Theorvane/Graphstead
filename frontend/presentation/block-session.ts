@@ -28,3 +28,14 @@ export function editingRows(blocks: MarkdownBlock[], active: BlockRange | null):
   }
   return rows.sort((a, b) => a.start - b.start);
 }
+
+/** An insertion's leading separator is a seam, not movable row content.
+ * Keep the full range for editing/deletion so clearing an insertion restores bytes.
+ */
+export function movementRows(blocks: MarkdownBlock[], active: BlockRange | null): MarkdownBlock[] {
+  return editingRows(blocks, active).map((row) =>
+    active && row.start === active.start && active.end > active.start
+      ? { ...row, start: row.start + (active.separator?.length || 0) }
+      : row,
+  );
+}
