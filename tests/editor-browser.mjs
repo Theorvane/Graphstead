@@ -114,7 +114,8 @@ try {
       check(`${width}px ${label} saves whole row and exact neighbors`, (await save(id)).body === expected);
       act("reload"); wait("#blocks");
       click('[aria-label="편집 방식"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
-      check(`${width}px ${label} reload/source bytes are lossless`, read('document.querySelector(\'textarea[aria-label="Markdown 원문"]\').value') === expected);
+      // HTML textarea.value normalizes CRLF; the API remains the byte authority.
+      check(`${width}px ${label} reload/source bytes are lossless`, (await api("GET", "/notes/" + id)).body === expected && read('document.querySelector(\'textarea[aria-label="Markdown 원문"]\').value') === expected.replaceAll("\r\n", "\n"));
       click('[aria-label="편집 방식"] button:first-child'); wait("#blocks");
     }
     check(`${width}px document has no horizontal overflow`, read("document.documentElement.scrollWidth<=innerWidth"));
