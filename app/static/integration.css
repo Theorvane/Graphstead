@@ -8,3 +8,10 @@
 
 /* Radix owns the fixed Popper wrapper; content participates in its sizing. */
 .pop{position:relative;max-width:min(360px,calc(100vw - 16px));width:max-content}
+
+/* Empty documents expose the real editor; blank body clicks can append a block. */
+#blocks{min-height:min(55vh,480px);cursor:text}
+#blocks.empty-document .editor{min-height:min(45vh,360px)}
+.blk .milkdown-slash-menu{max-width:min(360px,calc(100vw - 32px));z-index:30}
+.blk .milkdown-slash-menu .menu-groups{max-height:min(40dvh,320px);overflow:auto}
+@media(max-width:699px){#blocks.empty-document .editor{min-height:35dvh}}

@@ -1,0 +1,80 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { editingRows, movementRows, emptyAnchor, insertionText } from "../frontend/presentation/block-session.ts";
+import { isComposing } from "../frontend/presentation/events.ts";
+import * as MD from "../frontend/domain/markdown.ts";
+import { replaceSlice } from "../frontend/domain/document.ts";
+
+test("empty active editor remains anchored through deletion and first input", () => {
+  const active = { start: 8, end: 8, sourceOnly: false };
+  const rows = editingRows([{ type: "h1", start: 0, end: 6, line: 0 }], active);
+  assert.equal(rows[1].start, 8);
+  assert.equal(editingRows([], { ...active, start: 0, end: 0 })[0].start, 0);
+});
+
+test("source neighbors survive expansion, deletion and Unicode/CRLF edits", () => {
+  const prefix = "\ufeff---\r\nlabel: synthetic\r\n---\r\n\r\n";
+  const original = "Existing paragraph.";
+  const suffix = "\r\n\r\n[[Synthetic target|별]]\r\n";
+  const raw = prefix + original + suffix;
+  const start = prefix.length;
+  const next = MD.applyLf(original, "# 제목\n\n- [ ] 확인");
+  const result = replaceSlice(raw, start, start + original.length, next);
+  assert.equal(result.slice(0, start), prefix);
+  assert.equal(result.slice(start + next.length), suffix);
+  assert.deepEqual(
+    editingRows(MD.parse(result), { start, end: start + next.length, sourceOnly: false })
+      .filter((block) => block.start >= start && block.start < start + next.length)
+      .map((block) => block.start),
+    [start],
+  );
+});
+
+test("composition and Korean 229 commit keys bypass block shortcuts", () => {
+  assert.equal(isComposing({ isComposing: true, keyCode: 13 }), true);
+  assert.equal(isComposing({ nativeEvent: { isComposing: false, keyCode: 229 } }), true);
+  assert.equal(isComposing({ isComposing: false, keyCode: 13 }), false);
+});
+
+test("blank BOM/whitespace source stays outside the new editing range", () => {
+  const raw = "\ufeff  \r\n\r\n";
+  const start = emptyAnchor(raw);
+  const next = replaceSlice(raw, start, start, "Hello");
+  assert.equal(next, "\ufeffHello  \r\n\r\n");
+  assert.equal(editingRows(MD.parse(next), {start, end: start + 5, sourceOnly: false}).length, 1);
+});
+
+test("a multi-block active slice has one editor and preserves its neighbors", () => {
+  const blocks = [0, 8, 15, 24].map((start) => ({ type: "p", start, end: start + 5, line: 0 }));
+  assert.deepEqual(
+    editingRows(blocks, { start: 8, end: 22, sourceOnly: false }).map((row) => row.start),
+    [0, 8, 24],
+  );
+  assert.equal(editingRows(blocks, { start: 8, end: 22, sourceOnly: false })[1].end, 22);
+});
+
+test("pending insertions preserve bytes until input and remove their separator when cleared", () => {
+  for (const raw of ["Existing", "Existing\r\n", "Existing\n\n"]) {
+    const start = raw.length;
+    const separator = MD.eol(raw).repeat(2);
+    assert.equal(replaceSlice(raw, start, start, insertionText("", separator)), raw);
+    const inserted = replaceSlice(raw, start, start, insertionText("Added 한국어", separator));
+    assert.equal(inserted, raw + separator + "Added 한국어");
+    assert.equal(replaceSlice(inserted, start, inserted.length, insertionText("", separator)), raw);
+  }
+});
+
+test("pending insertion movement leaves its generated separator at the seam", () => {
+  for (const ending of ["", "\n", "\n\n", "\r\n", "\r\n\r\n"]) {
+    const original = "Existing." + ending;
+    const eol = MD.eol(original);
+    const separator = original.endsWith(eol.repeat(2)) ? "" : original.endsWith(eol) ? eol : eol.repeat(2);
+    const raw = original + separator + "Alpha\n\nBeta";
+    const active = { start: original.length, end: raw.length, separator, sourceOnly: false };
+    const [first, last] = movementRows(MD.parse(raw), active);
+    assert.equal(raw.slice(last.start, last.end), "Alpha\n\nBeta");
+    assert.equal(raw.slice(first.end, last.start), ending + separator);
+    assert.equal(editingRows(MD.parse(raw), active)[1].start, original.length);
+    assert.equal(raw.slice(0, active.start), original);
+  }
+});
