@@ -15,3 +15,27 @@
 .blk .milkdown-slash-menu{max-width:min(360px,calc(100vw - 32px));z-index:30}
 .blk .milkdown-slash-menu .menu-groups{max-height:min(40dvh,320px);overflow:auto}
 @media(max-width:699px){#blocks.empty-document .editor{min-height:35dvh}}
+
+/* Override the complete Crepe frame palette, including floating editor UI. */
+.blk .milkdown{
+  --crepe-color-surface-low:var(--ground);
+  --crepe-color-on-surface-variant:var(--ink-2);
+  --crepe-color-secondary:var(--out-soft);
+  --crepe-color-on-secondary:var(--tv-accent-soft-fg);
+  --crepe-color-inverse:var(--ink);
+  --crepe-color-on-inverse:var(--surface);
+  --crepe-color-inline-code:var(--tv-accent-soft-fg);
+  --crepe-color-error:var(--danger);
+  --crepe-color-hover:var(--hover);
+  --crepe-color-selected:var(--out-soft);
+  --crepe-color-inline-area:var(--hover);
+  --crepe-font-default:var(--font);
+  --crepe-font-title:var(--font);
+  --crepe-font-code:var(--mono);
+  --crepe-shadow-1:var(--shadow);
+  --crepe-shadow-2:var(--shadow);
+}
+.blk .milkdown-slash-menu .menu-group h6{color:var(--ink-2)}
+.blk .milkdown-slash-menu li:is(.active,.selected){color:var(--tv-accent-soft-fg);box-shadow:inset 3px 0 var(--out)}
+.blk .milkdown-slash-menu li:is(.active,.selected) svg{color:var(--tv-accent-soft-fg);fill:currentColor}
+.blk .milkdown a:hover{color:var(--out-hover)}

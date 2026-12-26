@@ -53,3 +53,16 @@ dialog{border:0;padding:0;color:inherit;background:var(--ground);box-shadow:var(
 .node .ic{width:14px;height:14px;vertical-align:-2px;margin-right:4px}.lane .node.auto{border-style:dotted;border-width:1.5px;background:var(--raised);border-color:var(--ink-2)}
 .dlg{width:min(560px,calc(100vw - 32px));max-height:min(720px,calc(100dvh - 48px));margin:auto;border-radius:var(--r-panel);background:var(--raised);padding:0 var(--s5) var(--s5);overflow:auto}.dlg header{position:sticky;top:0;background:inherit;display:flex;align-items:center;justify-content:space-between;height:60px;z-index:1}.dlg h2{margin:0;font-size:var(--t-h3)}.dlg h3{font-size:var(--t-ui);margin:var(--s4) 0 0;padding-top:var(--s4);border-top:1px solid var(--line)}
 .tabs button:focus-visible{border-radius:var(--r-tag)}
+
+/* Signal Orange states; disabled actions retain their neutral treatment. */
+.btn.pri:not(:disabled):not([aria-disabled=true]):hover{background:var(--out-hover)}
+.btn.pri:not(:disabled):not([aria-disabled=true]):active{background:var(--out-hover)}
+.btn.pri:is(:disabled,[aria-disabled=true]){background:var(--hover);color:var(--ink-off)}
+.btn.pri:focus-visible{outline-color:var(--ink);box-shadow:0 0 0 2px var(--surface)}
+.tree [aria-current=page]>.r{background:var(--out-soft);color:var(--out);box-shadow:inset 3px 0 var(--out)}
+.tree [aria-current=page]>.r:hover{color:var(--out-hover)}
+.bl:hover,.bl:focus-visible{background:var(--out-soft);box-shadow:inset 0 0 0 1px var(--out)}
+.tag:not(.kw,.se,.warn,.auto){background:var(--tv-accent-soft);color:var(--tv-accent-soft-fg)}
+.pop .it:is(:focus-visible,[aria-selected=true]),.it[data-highlighted]{box-shadow:inset 3px 0 var(--out)}
+.switch::after{background:var(--on-out)}
+#toast .btn:focus-visible{outline-color:var(--surface)}
