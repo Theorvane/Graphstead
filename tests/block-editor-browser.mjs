@@ -61,6 +61,13 @@ try {
   const editor = page.locator('[contenteditable="true"]');
   const body = page.locator("[data-block-body] p");
   const source = () => page.evaluate(() => window.testRaw);
+  async function focusedEditor() {
+    await editor.waitFor();
+    await page.waitForFunction(() => {
+      const node = document.querySelector('[contenteditable="true"]');
+      return node && (node === document.activeElement || node.contains(document.activeElement));
+    });
+  }
   const check = (name, condition) => { assert.ok(condition, name); checks++; console.log(`PASS ${name}`); };
   async function load(raw) {
     const key = await page.evaluate(value => window.loadNote(value), raw);
@@ -72,6 +79,7 @@ try {
   async function blankClick() {
     const rect = await page.locator("#blocks").boundingBox();
     await page.mouse.click(rect.x + rect.width - 10, rect.y + rect.height - 10);
+    await focusedEditor();
   }
   async function selectAcross(first, last) {
     const points = await page.evaluate(([first, last]) => {
@@ -92,12 +100,12 @@ try {
   }
 
   await load("First paragraph.\n\nSecond paragraph.");
-  await body.first().click(); await editor.waitFor();
+  await body.first().click(); await focusedEditor();
   await page.keyboard.press("Escape");
   await editor.waitFor({ state: "detached" });
   check("Escape exits the editor despite ProseMirror preventDefault", await editor.count() === 0);
 
-  await body.first().click(); await editor.waitFor();
+  await body.first().click(); await focusedEditor();
   await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.type("/heading");
   await page.locator(".milkdown-slash-menu").waitFor({ state: "visible" });
   await page.keyboard.press("Escape");
@@ -131,7 +139,7 @@ try {
   check("drag ending in blank body preserves selection and source", await page.evaluate(() => !window.getSelection().isCollapsed) && await source() === "First paragraph.\n\nSecond paragraph." && await editor.count() === 0);
 
   await load("First paragraph.");
-  await blankClick(); await editor.waitFor();
+  await blankClick(); await focusedEditor();
   for (let i = 0; i < 3; i++) await blankClick();
   check("repeated blank clicks preserve bytes and reuse one editor", await source() === "First paragraph." && await editor.count() === 1);
   await page.keyboard.type("Added");
@@ -141,21 +149,46 @@ try {
   await page.waitForFunction(() => window.testRaw === "First paragraph.");
   check("clearing pending insertion removes its separator", await source() === "First paragraph.");
   await page.keyboard.press("Escape");
-  await blankClick(); await editor.waitFor();
+  await blankClick(); await focusedEditor();
   check("abandoning and reopening an empty insertion preserves bytes", await source() === "First paragraph.");
 
   await load("First paragraph.\n\n");
-  await page.locator(".addblk").click(); await editor.waitFor();
+  await page.locator(".addblk").click(); await focusedEditor();
   await page.keyboard.type("Added");
   await page.waitForFunction(() => window.testRaw === "First paragraph.\n\nAdded");
   check("insertion reuses existing trailing separators", await source() === "First paragraph.\n\nAdded");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.activeElement?.matches('.blk[data-start="18"]'));
+  check("Escape returns focus to the inserted block after its separator", await page.evaluate(() => document.activeElement?.getAttribute("data-start") === "18"));
+
+  await load("First paragraph.\n\nMiddle paragraph.\n\nLast paragraph.");
+  await body.nth(1).click(); await focusedEditor();
+  await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.press("Backspace");
+  await page.waitForFunction(() => !window.testRaw.includes("Middle"));
+  await page.locator(".addblk").click(); await focusedEditor();
+  await page.keyboard.type("Appended");
+  await page.waitForFunction(() => window.testRaw.endsWith("Last paragraph.\n\nAppended"));
+  check("add block appends after clearing a middle block", (await source()).endsWith("Last paragraph.\n\nAppended"));
+
+  for (const drift of [6, 10]) {
+    await load("First paragraph.");
+    await body.first().evaluate((node, drift) => {
+      const rect = node.getBoundingClientRect();
+      const init = { bubbles: true, pointerId: 1, pointerType: "touch", clientX: rect.x + 10, clientY: rect.y + 5 };
+      node.dispatchEvent(new PointerEvent("pointerdown", init));
+      node.dispatchEvent(new PointerEvent("pointerup", { ...init, clientX: init.clientX + drift }));
+      node.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: init.clientX + drift, clientY: init.clientY }));
+    }, drift);
+    await focusedEditor();
+    check(`touch tap drifting ${drift}px opens the block`, await editor.count() === 1);
+  }
 
   await load(""); await blankClick();
   check("blank click focuses the existing empty-document editor", await editor.evaluate(node => node === document.activeElement));
 
   await load("\ufeff  \r\n\r\n");
   await blankClick(); await page.keyboard.press("Escape");
-  await blankClick(); await editor.waitFor(); await page.keyboard.type("Blank");
+  await blankClick(); await focusedEditor(); await page.keyboard.type("Blank");
   await page.waitForFunction(() => window.testRaw === "\ufeffBlank  \r\n\r\n");
   check("reopening a blank document preserves BOM and whitespace anchors", await source() === "\ufeffBlank  \r\n\r\n");
 
@@ -169,7 +202,7 @@ try {
         return range && { offsetNode: range.startContainer, offset: range.startOffset };
       } : undefined;
     }, fallback);
-    await body.first().click(); await editor.waitFor();
+    await body.first().click(); await focusedEditor();
     check(`caret activation works with ${fallback ? "position fallback" : "no point API"}`, await editor.count() === 1);
   }
   console.log(`Browser regressions: ${checks} passed, 0 failed`);

@@ -224,7 +224,8 @@ export function Blocks({
   useEffect(() => {
     const blank = MD.parse(raw).length === 0;
     range.current = blank ? { start: anchor, end: anchor, sourceOnly: false } : null;
-    activation.current = { requested: false, offset: null };
+    activation.current.requested = false;
+    activation.current.offset = null;
     select(blank ? anchor : null);
     setHtml([]);
   }, [documentKey]);
@@ -288,7 +289,12 @@ export function Blocks({
   }
   function insert() {
     if (reader.current) patch(reader.current());
-    if (range.current && range.current.start === range.current.end) {
+    if (
+      range.current &&
+      range.current.start === range.current.end &&
+      (range.current.separator !== undefined ||
+        MD.parse(rawRef.current.slice(range.current.end)).length === 0)
+    ) {
       activation.current.requested = true;
       document
         .querySelector<HTMLElement>('#blocks [contenteditable="true"], #blocks textarea')
@@ -307,12 +313,15 @@ export function Blocks({
   }
   function finish() {
     if (reader.current) patch(reader.current());
-    const start = range.current?.start;
+    const start = range.current
+      ? range.current.start + (range.current.separator?.length || 0)
+      : undefined;
     range.current = null;
     select(null);
-    requestAnimationFrame(() =>
-      document.querySelector<HTMLElement>(`.blk[data-start="${start}"]`)?.focus(),
-    );
+    requestAnimationFrame(() => {
+      if (!range.current)
+        document.querySelector<HTMLElement>(`.blk[data-start="${start}"]`)?.focus();
+    });
   }
   function move(b: MarkdownBlock, delta: number) {
     const i = blocks.findIndex((x) => x.start === b.start);
@@ -373,7 +382,9 @@ export function Blocks({
       onPointerUpCapture={(event) => {
         const start = pointer.current;
         dragged.current =
-          !!start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4;
+          event.pointerType === "mouse" &&
+          !!start &&
+          Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4;
         pointer.current = null;
       }}
       onClick={(event) => {
