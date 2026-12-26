@@ -4,6 +4,7 @@ import type { WikiClient } from "../contracts/wiki";
 import { isComposing } from "./events";
 import React, { useEffect, useRef, useState } from "react";
 import { replaceSlice } from "../domain/document";
+import { editingRows, emptyAnchor, type BlockRange } from "./block-session";
 import { Crepe } from "@milkdown/crepe";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as ContextMenu from "@radix-ui/react-context-menu";
@@ -41,20 +42,34 @@ function SliceEditor({
   onChange,
   onDone,
   onReady,
+  activation,
 }: {
   slice: string;
   onChange: (value: string) => void;
   onDone: () => void;
   onReady: (reader: (() => string) | null) => void;
+  activation: { requested: boolean; offset: number | null };
 }) {
   const root = useRef<HTMLDivElement>(null),
     change = useRef(onChange),
     initial = useRef(slice);
+  const composing = useRef(false);
   change.current = onChange;
   useEffect(() => {
     if (!root.current) return;
     let disposed = false,
       ready = false;
+    // Crepe's slash menu listens on window capture. Register first so composition
+    // navigation/commit keys cannot be mistaken for menu commands.
+    const guardComposition = (event: KeyboardEvent) => {
+      if (
+        root.current?.contains(event.target as Node) &&
+        (composing.current || isComposing(event)) &&
+        ["Enter", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)
+      )
+        event.stopImmediatePropagation();
+    };
+    window.addEventListener("keydown", guardComposition, true);
     const instance = new Crepe({
       root: root.current,
       defaultValue: initial.current,
@@ -88,19 +103,30 @@ function SliceEditor({
       ready = true;
       if (!disposed) {
         onReady(read);
-        root.current?.querySelector<HTMLElement>("[contenteditable]")?.focus();
+        const editor = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+        if (editor && activation.requested) {
+          editor.focus();
+          if (activation.offset !== null) placeCaret(editor, activation.offset);
+        }
       }
     });
     return () => {
       disposed = true;
       onReady(null);
+      window.removeEventListener("keydown", guardComposition, true);
       instance.destroy();
     };
   }, []);
   return (
     <div
+      onCompositionStartCapture={() => {
+        composing.current = true;
+      }}
+      onCompositionEndCapture={() => {
+        composing.current = false;
+      }}
       onKeyDown={(e) => {
-        if (isComposing(e)) return;
+        if (composing.current || isComposing(e) || e.defaultPrevented) return;
         if (e.key === "Escape") {
           e.preventDefault();
           onDone();
@@ -113,6 +139,32 @@ function SliceEditor({
       </p>
     </div>
   );
+}
+
+function placeCaret(editor: HTMLElement, offset: number) {
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode(),
+    remaining = offset;
+  while (node) {
+    if (remaining <= (node.textContent?.length || 0)) {
+      const selection = window.getSelection();
+      selection?.setBaseAndExtent(node, remaining, node, remaining);
+      return;
+    }
+    remaining -= node.textContent?.length || 0;
+    node = walker.nextNode();
+  }
+}
+
+function clickedOffset(event: React.MouseEvent<HTMLElement>): number | null {
+  const body = event.currentTarget.querySelector("[data-block-body]");
+  const text = body?.querySelector("pre") || body;
+  const point = document.caretRangeFromPoint(event.clientX, event.clientY);
+  if (!text || !point || !text.contains(point.startContainer)) return null;
+  const before = document.createRange();
+  before.selectNodeContents(text);
+  before.setEnd(point.startContainer, point.startOffset);
+  return before.toString().length;
 }
 export function Blocks({
   raw,
@@ -127,20 +179,26 @@ export function Blocks({
   documentKey: string;
   onSection?: (value: string) => void;
 }) {
-  const [selected, select] = useState<number | null>(null),
-    [html, setHtml] = useState<string[]>([]),
-    [draft, setDraft] = useState(false);
+  const empty = MD.parse(raw).length === 0;
+  const anchor = emptyAnchor(raw);
+  const [selected, select] = useState<number | null>(() => (empty ? anchor : null)),
+    [html, setHtml] = useState<string[]>([]);
   const rawRef = useRef(raw),
-    range = useRef<{
-      start: number;
-      end: number;
-    } | null>(null),
+    range = useRef<BlockRange | null>(
+      empty ? { start: anchor, end: anchor, sourceOnly: false } : null,
+    ),
+    activation = useRef<{ requested: boolean; offset: number | null }>({
+      requested: false,
+      offset: null,
+    }),
     reader = useRef<(() => string) | null>(null);
   rawRef.current = raw;
   const blocks = MD.parse(raw);
   useEffect(() => {
-    select(null);
-    setDraft(false);
+    const blank = MD.parse(raw).length === 0;
+    range.current = blank ? { start: anchor, end: anchor, sourceOnly: false } : null;
+    activation.current = { requested: false, offset: null };
+    select(blank ? anchor : null);
     setHtml([]);
   }, [documentKey]);
   useEffect(() => {
@@ -182,17 +240,49 @@ export function Blocks({
       if (window.wikiFlushBlock === flush) delete window.wikiFlushBlock;
     };
   }, []);
-  function edit(b: MarkdownBlock) {
-    select(b.start);
-    range.current = { start: b.start, end: b.end };
+  function edit(b: MarkdownBlock, offset: number | null = null) {
+    if (selected === b.start) {
+      activation.current.requested = true;
+      document.querySelector<HTMLElement>('#blocks [contenteditable="true"]')?.focus();
+      return;
+    }
+    const previous = range.current ? { ...range.current } : null;
+    const before = rawRef.current;
+    if (reader.current) patch(reader.current());
+    const delta = previous && b.start >= previous.end ? rawRef.current.length - before.length : 0;
+    const start = b.start + delta,
+      end = b.end + delta;
+    range.current = { start, end, sourceOnly: !supported({ ...b, start, end }, rawRef.current) };
+    activation.current = { requested: true, offset };
+    select(start);
     const preceding = blocks.filter((x) => x.start <= b.start && /^h/.test(x.type)).at(-1);
     onSection?.(preceding ? MD.plain(raw.slice(preceding.start, preceding.end)) : "");
   }
-  function move(b: MarkdownBlock, delta: number) {
+  function insert() {
+    if (reader.current) patch(reader.current());
+    const next = rawRef.current + (rawRef.current ? MD.eol(rawRef.current).repeat(2) : "");
+    rawRef.current = next;
+    if (next !== raw) setRaw(next);
+    range.current = { start: next.length, end: next.length, sourceOnly: false };
+    activation.current = { requested: true, offset: null };
+    select(next.length);
+  }
+  function finish() {
+    if (reader.current) patch(reader.current());
+    const start = range.current?.start;
+    range.current = null;
     select(null);
-    let i = blocks.findIndex((x) => x.start === b.start),
-      other = blocks[i + delta];
+    requestAnimationFrame(() =>
+      document.querySelector<HTMLElement>(`.blk[data-start="${start}"]`)?.focus(),
+    );
+  }
+  function move(b: MarkdownBlock, delta: number) {
+    const i = blocks.findIndex((x) => x.start === b.start);
+    // A newly inserted empty row is an editor anchor, not a stored source block.
+    if (i < 0) return;
+    const other = blocks[i + delta];
     if (!other) return;
+    select(null);
     let a = delta < 0 ? other : b,
       z = delta < 0 ? b : other;
     setRaw(
@@ -208,15 +298,20 @@ export function Blocks({
     setRaw(raw.slice(0, b.start) + raw.slice(b.end));
   }
   function menuItems(b: MarkdownBlock, Item: typeof Menu.Item | typeof ContextMenu.Item) {
+    const index = blocks.findIndex((block) => block.start === b.start);
     return (
       <>
         <Item className="it" onSelect={() => edit(b)}>
           편집
         </Item>
-        <Item className="it" disabled={b === blocks[0]} onSelect={() => move(b, -1)}>
+        <Item className="it" disabled={index <= 0} onSelect={() => move(b, -1)}>
           위로 이동
         </Item>
-        <Item className="it" disabled={b === blocks.at(-1)} onSelect={() => move(b, 1)}>
+        <Item
+          className="it"
+          disabled={index < 0 || index === blocks.length - 1}
+          onSelect={() => move(b, 1)}
+        >
           아래로 이동
         </Item>
         <Item className="it del" onSelect={() => remove(b)}>
@@ -226,13 +321,19 @@ export function Blocks({
     );
   }
   return (
-    <div className="md" id="blocks" role="list" aria-label="문서 블록">
-      {blocks.map((b, i) => {
-        if (selected !== null && b.start > selected && b.start < (range.current?.end ?? -1))
-          return null;
-        const slice = raw.slice(b.start, b.end),
-          sourceOnly = !supported(b, raw),
-          editing = selected === b.start;
+    <div
+      className={"md" + (empty ? " empty-document" : "")}
+      id="blocks"
+      role="list"
+      aria-label="문서 블록"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) insert();
+      }}
+    >
+      {editingRows(blocks, selected === null ? null : range.current).map((b, i) => {
+        const editing = selected === b.start,
+          slice = raw.slice(b.start, editing ? (range.current?.end ?? b.end) : b.end),
+          sourceOnly = editing ? range.current?.sourceOnly : !supported(b, raw);
         return (
           <ContextMenu.Root key={documentKey + ":" + b.start}>
             <ContextMenu.Trigger asChild>
@@ -242,7 +343,15 @@ export function Blocks({
                 role="listitem"
                 tabIndex={0}
                 data-start={b.start}
-                onDoubleClick={() => edit(b)}
+                onClick={(event) => {
+                  if (
+                    (event.target as Element).closest(
+                      'button,a,input,textarea,[contenteditable="true"]',
+                    )
+                  )
+                    return;
+                  edit(b, clickedOffset(event));
+                }}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget || isComposing(e)) return;
                   if (e.key === "Enter") {
@@ -279,7 +388,16 @@ export function Blocks({
                       value={slice}
                       onChange={(e) => patch(MD.applyLf(slice, e.target.value))}
                       onKeyDown={(e) => {
-                        if (e.key === "Escape" && !isComposing(e)) select(null);
+                        if (e.key === "Escape" && !isComposing(e)) finish();
+                      }}
+                      onFocus={(event) => {
+                        if (activation.current.offset !== null) {
+                          event.currentTarget.setSelectionRange(
+                            activation.current.offset,
+                            activation.current.offset,
+                          );
+                          activation.current.offset = null;
+                        }
                       }}
                       autoFocus
                     />
@@ -288,16 +406,20 @@ export function Blocks({
                       slice={slice}
                       onReady={(read) => (reader.current = read)}
                       onChange={patch}
-                      onDone={() => select(null)}
+                      onDone={finish}
+                      activation={activation.current}
                     />
                   )
                 ) : sourceOnly ? (
-                  <div className="raw">
+                  <div className="raw" data-block-body>
                     <span>원문 그대로 보존</span>
                     <pre>{slice}</pre>
                   </div>
                 ) : (
-                  <div dangerouslySetInnerHTML={{ __html: html[i] || "<p>…</p>" }} />
+                  <div
+                    data-block-body
+                    dangerouslySetInnerHTML={{ __html: html[blocks.indexOf(b)] || "<p>…</p>" }}
+                  />
                 )}
               </div>
             </ContextMenu.Trigger>
@@ -309,32 +431,9 @@ export function Blocks({
           </ContextMenu.Root>
         );
       })}
-      {draft ? (
-        <textarea
-          aria-label="새 블록"
-          placeholder="새 블록을 입력하세요"
-          autoFocus
-          onChange={(e) => {
-            if (e.target.value) {
-              setRaw(raw + (raw ? MD.eol(raw).repeat(2) : "") + e.target.value);
-              setDraft(false);
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") setDraft(false);
-          }}
-        />
-      ) : (
-        <button
-          className="btn addblk"
-          onClick={() => {
-            select(null);
-            setDraft(true);
-          }}
-        >
-          ＋ 블록 추가
-        </button>
-      )}
+      <button className="btn addblk" onClick={insert}>
+        ＋ 블록 추가
+      </button>
     </div>
   );
 }
