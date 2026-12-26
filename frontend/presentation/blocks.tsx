@@ -4,7 +4,7 @@ import type { WikiClient } from "../contracts/wiki";
 import { isComposing } from "./events";
 import React, { useEffect, useRef, useState } from "react";
 import { replaceSlice } from "../domain/document";
-import { editingRows, emptyAnchor, type BlockRange } from "./block-session";
+import { editingRows, emptyAnchor, insertionText, type BlockRange } from "./block-session";
 import { Crepe } from "@milkdown/crepe";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as ContextMenu from "@radix-ui/react-context-menu";
@@ -54,6 +54,7 @@ function SliceEditor({
     change = useRef(onChange),
     initial = useRef(slice);
   const composing = useRef(false);
+  const escapeInMenu = useRef(false);
   change.current = onChange;
   useEffect(() => {
     if (!root.current) return;
@@ -62,6 +63,16 @@ function SliceEditor({
     // Crepe's slash menu listens on window capture. Register first so composition
     // navigation/commit keys cannot be mistaken for menu commands.
     const guardComposition = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        escapeInMenu.current = [
+          ...(root.current?.querySelectorAll<HTMLElement>(".milkdown-slash-menu") || []),
+        ].some(
+          (menu) =>
+            menu.getClientRects().length > 0 &&
+            getComputedStyle(menu).visibility !== "hidden" &&
+            getComputedStyle(menu).display !== "none",
+        );
+      }
       if (
         root.current?.contains(event.target as Node) &&
         (composing.current || isComposing(event)) &&
@@ -126,8 +137,9 @@ function SliceEditor({
         composing.current = false;
       }}
       onKeyDown={(e) => {
-        if (composing.current || isComposing(e) || e.defaultPrevented) return;
+        if (composing.current || isComposing(e)) return;
         if (e.key === "Escape") {
+          if (escapeInMenu.current) return;
           e.preventDefault();
           onDone();
         }
@@ -159,12 +171,25 @@ function placeCaret(editor: HTMLElement, offset: number) {
 function clickedOffset(event: React.MouseEvent<HTMLElement>): number | null {
   const body = event.currentTarget.querySelector("[data-block-body]");
   const text = body?.querySelector("pre") || body;
-  const point = document.caretRangeFromPoint(event.clientX, event.clientY);
-  if (!text || !point || !text.contains(point.startContainer)) return null;
+  const caretDocument = document as Document & {
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+  };
+  const point = document.caretRangeFromPoint?.(event.clientX, event.clientY);
+  const position = !point
+    ? caretDocument.caretPositionFromPoint?.(event.clientX, event.clientY)
+    : null;
+  const node = point?.startContainer || position?.offsetNode;
+  const offset = point?.startOffset ?? position?.offset;
+  if (!text || !node || offset === undefined || !text.contains(node)) return null;
   const before = document.createRange();
   before.selectNodeContents(text);
-  before.setEnd(point.startContainer, point.startOffset);
+  before.setEnd(node, offset);
   return before.toString().length;
+}
+
+function hasSelection(): boolean {
+  const selection = window.getSelection();
+  return !!selection && !selection.isCollapsed;
 }
 export function Blocks({
   raw,
@@ -192,6 +217,8 @@ export function Blocks({
       offset: null,
     }),
     reader = useRef<(() => string) | null>(null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  const dragged = useRef(false);
   rawRef.current = raw;
   const blocks = MD.parse(raw);
   useEffect(() => {
@@ -225,8 +252,9 @@ export function Blocks({
   function patch(text: string) {
     const r = range.current;
     if (!r) return rawRef.current;
-    const next = replaceSlice(rawRef.current, r.start, r.end, text);
-    r.end = r.start + text.length;
+    const replacement = insertionText(text, r.separator);
+    const next = replaceSlice(rawRef.current, r.start, r.end, replacement);
+    r.end = r.start + replacement.length;
     if (next !== rawRef.current) {
       rawRef.current = next;
       setRaw(next);
@@ -260,12 +288,22 @@ export function Blocks({
   }
   function insert() {
     if (reader.current) patch(reader.current());
-    const next = rawRef.current + (rawRef.current ? MD.eol(rawRef.current).repeat(2) : "");
-    rawRef.current = next;
-    if (next !== raw) setRaw(next);
-    range.current = { start: next.length, end: next.length, sourceOnly: false };
+    if (range.current && range.current.start === range.current.end) {
+      activation.current.requested = true;
+      document
+        .querySelector<HTMLElement>('#blocks [contenteditable="true"], #blocks textarea')
+        ?.focus();
+      return;
+    }
+    const source = rawRef.current;
+    const eol = MD.eol(source);
+    const blank = MD.parse(source).length === 0;
+    const start = blank ? emptyAnchor(source) : source.length;
+    const separator =
+      blank || source.endsWith(eol.repeat(2)) ? "" : source.endsWith(eol) ? eol : eol.repeat(2);
+    range.current = { start, end: start, sourceOnly: false, separator };
     activation.current = { requested: true, offset: null };
-    select(next.length);
+    select(start);
   }
   function finish() {
     if (reader.current) patch(reader.current());
@@ -282,6 +320,7 @@ export function Blocks({
     if (i < 0) return;
     const other = blocks[i + delta];
     if (!other) return;
+    range.current = null;
     select(null);
     let a = delta < 0 ? other : b,
       z = delta < 0 ? b : other;
@@ -294,6 +333,7 @@ export function Blocks({
     );
   }
   function remove(b: MarkdownBlock) {
+    range.current = null;
     select(null);
     setRaw(raw.slice(0, b.start) + raw.slice(b.end));
   }
@@ -326,8 +366,18 @@ export function Blocks({
       id="blocks"
       role="list"
       aria-label="문서 블록"
+      onPointerDownCapture={(event) => {
+        pointer.current = { x: event.clientX, y: event.clientY };
+        dragged.current = false;
+      }}
+      onPointerUpCapture={(event) => {
+        const start = pointer.current;
+        dragged.current =
+          !!start && Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4;
+        pointer.current = null;
+      }}
       onClick={(event) => {
-        if (event.target === event.currentTarget) insert();
+        if (event.target === event.currentTarget && !dragged.current && !hasSelection()) insert();
       }}
     >
       {editingRows(blocks, selected === null ? null : range.current).map((b, i) => {
@@ -345,6 +395,9 @@ export function Blocks({
                 data-start={b.start}
                 onClick={(event) => {
                   if (
+                    !event.currentTarget.contains(event.target as Node) ||
+                    dragged.current ||
+                    hasSelection() ||
                     (event.target as Element).closest(
                       'button,a,input,textarea,[contenteditable="true"]',
                     )

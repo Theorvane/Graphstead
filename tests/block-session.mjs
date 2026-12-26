@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { editingRows, emptyAnchor } from "../frontend/presentation/block-session.ts";
+import { editingRows, emptyAnchor, insertionText } from "../frontend/presentation/block-session.ts";
 import { isComposing } from "../frontend/presentation/events.ts";
 import * as MD from "../frontend/domain/markdown.ts";
 import { replaceSlice } from "../frontend/domain/document.ts";
@@ -50,4 +50,15 @@ test("a multi-block active slice has one editor and preserves its neighbors", ()
     editingRows(blocks, { start: 8, end: 22, sourceOnly: false }).map((row) => row.start),
     [0, 8, 24],
   );
+});
+
+test("pending insertions preserve bytes until input and remove their separator when cleared", () => {
+  for (const raw of ["Existing", "Existing\r\n", "Existing\n\n"]) {
+    const start = raw.length;
+    const separator = MD.eol(raw).repeat(2);
+    assert.equal(replaceSlice(raw, start, start, insertionText("", separator)), raw);
+    const inserted = replaceSlice(raw, start, start, insertionText("Added 한국어", separator));
+    assert.equal(inserted, raw + separator + "Added 한국어");
+    assert.equal(replaceSlice(inserted, start, inserted.length, insertionText("", separator)), raw);
+  }
 });

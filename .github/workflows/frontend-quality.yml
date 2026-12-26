@@ -33,3 +33,4 @@ jobs:
       - run: node ../scripts/check-boundaries.mjs
       - run: node --test ../tests/boundary-enforcement.mjs
       - run: node ../tests/markdown_roundtrip.mjs
+      - run: node --test ../tests/block-session.mjs

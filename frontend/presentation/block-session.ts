@@ -4,6 +4,12 @@ export interface BlockRange {
   start: number;
   end: number;
   sourceOnly: boolean;
+  separator?: string;
+}
+
+/** A pending insertion changes no source bytes until it contains text. */
+export function insertionText(text: string, separator = ""): string {
+  return text ? separator + text : "";
 }
 
 /** Insert before blank source bytes, but after a BOM, without normalizing either. */

@@ -1,0 +1,179 @@
+/** Isolated UI regressions, without claiming real-service persistence coverage.
+ * Install playwright externally, then set GRAPHSTEAD_PLAYWRIGHT_MODULE to its entry
+ * and GRAPHSTEAD_CHROMIUM to a local Chromium executable before running this file.
+ */
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+
+const require = createRequire(new URL("../frontend/package.json", import.meta.url));
+const { build } = require("esbuild");
+const { chromium } = await import(process.env.GRAPHSTEAD_PLAYWRIGHT_MODULE || "playwright");
+const frontend = fileURLToPath(new URL("../frontend/", import.meta.url));
+const bundle = await build({
+  stdin: {
+    contents: `
+      import React, { useState } from "react";
+      import { createRoot } from "react-dom/client";
+      import { Blocks } from "./presentation/blocks";
+      import "../app/static/integration.css";
+      function App() {
+        const [raw, setRaw] = useState(""), [key, setKey] = useState(0);
+        window.testRaw = raw;
+        window.testKey = key;
+        window.loadNote = value => { setRaw(value); setKey(key + 1); return key + 1; };
+        const escape = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
+        const api = async (_, options) => ({ html: options.body.blocks.map(value => "<p>" + escape(value) + "</p>") });
+        return <Blocks key={key} raw={raw} setRaw={setRaw} api={api} documentKey={String(key)} />;
+      }
+      createRoot(document.getElementById("app")).render(<App />);
+    `,
+    resolveDir: frontend,
+    loader: "tsx",
+  },
+  bundle: true,
+  write: false,
+  outdir: "/bundle",
+  entryNames: "editor",
+  loader: { ".woff2": "dataurl", ".woff": "dataurl", ".ttf": "dataurl" },
+});
+const assets = new Map(bundle.outputFiles.map(file => [file.path.split("/").at(-1), file.contents]));
+const server = createServer((request, response) => {
+  const name = request.url.slice(1);
+  if (!name) {
+    response.setHeader("Content-Type", "text/html; charset=utf-8");
+    response.end('<link rel="stylesheet" href="/editor.css"><div id="app"></div><script src="/editor.js"></script>');
+  } else if (assets.has(name)) {
+    response.setHeader("Content-Type", name.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8");
+    response.end(assets.get(name));
+  } else response.writeHead(404).end();
+});
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+let browser;
+let checks = 0;
+try {
+  browser = await chromium.launch({ headless: true, executablePath: process.env.GRAPHSTEAD_CHROMIUM });
+  const page = await browser.newPage();
+  page.on("pageerror", error => console.error(error.message));
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+  await page.waitForFunction(() => typeof window.loadNote === "function");
+  const editor = page.locator('[contenteditable="true"]');
+  const body = page.locator("[data-block-body] p");
+  const source = () => page.evaluate(() => window.testRaw);
+  const check = (name, condition) => { assert.ok(condition, name); checks++; console.log(`PASS ${name}`); };
+  async function load(raw) {
+    const key = await page.evaluate(value => window.loadNote(value), raw);
+    await page.waitForFunction(key => window.testKey === key, key);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    if (raw.trim()) await page.waitForFunction(value => document.querySelector("[data-block-body] p")?.textContent.includes(value.split("\n")[0]), raw);
+    else await editor.waitFor();
+  }
+  async function blankClick() {
+    const rect = await page.locator("#blocks").boundingBox();
+    await page.mouse.click(rect.x + rect.width - 10, rect.y + rect.height - 10);
+  }
+  async function selectAcross(first, last) {
+    const points = await page.evaluate(([first, last]) => {
+      const nodes = document.querySelectorAll("[data-block-body] p");
+      function point(index, offset) {
+        const range = document.createRange();
+        range.setStart(nodes[index].firstChild, offset); range.collapse(true);
+        const rect = range.getBoundingClientRect();
+        return { x: rect.x, y: rect.y + rect.height / 2 };
+      }
+      return [point(first, 1), point(last, 8)];
+    }, [first, last]);
+    await page.mouse.move(points[0].x, points[0].y);
+    await page.mouse.down();
+    await page.mouse.move(points[1].x, points[1].y, { steps: 12 });
+    await page.waitForFunction(() => !window.getSelection().isCollapsed);
+    await page.mouse.up();
+  }
+
+  await load("First paragraph.\n\nSecond paragraph.");
+  await body.first().click(); await editor.waitFor();
+  await page.keyboard.press("Escape");
+  await editor.waitFor({ state: "detached" });
+  check("Escape exits the editor despite ProseMirror preventDefault", await editor.count() === 0);
+
+  await body.first().click(); await editor.waitFor();
+  await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.type("/heading");
+  await page.locator(".milkdown-slash-menu").waitFor({ state: "visible" });
+  await page.keyboard.press("Escape");
+  check("first Escape cancels slash menu and preserves editor", await editor.count() === 1);
+  await page.keyboard.press("Escape"); await editor.waitFor({ state: "detached" });
+  check("next Escape exits after slash cancellation", await editor.count() === 0);
+
+  await load("First paragraph.\n\nSecond paragraph.");
+  await page.getByRole("button", { name: "본문 블록 메뉴" }).first().click();
+  await page.getByRole("menuitem", { name: "블록 삭제" }).click();
+  check("menu delete does not activate a stale slice", await editor.count() === 0 && !(await source()).includes("First"));
+  await load("First paragraph.\n\nSecond paragraph.");
+  await page.getByRole("button", { name: "본문 블록 메뉴" }).first().click();
+  await page.getByRole("menuitem", { name: "아래로 이동" }).click();
+  check("menu move does not activate a stale slice", await editor.count() === 0 && (await source()).startsWith("Second paragraph."));
+
+  for (const last of [0, 1]) {
+    const raw = "First paragraph.\n\nSecond paragraph.";
+    await load(raw); await selectAcross(0, last);
+    check(`drag selection across ${last + 1} blocks remains selected`, await page.evaluate(() => !window.getSelection().isCollapsed));
+    check(`drag selection across ${last + 1} blocks preserves source and preview`, await source() === raw && await editor.count() === 0);
+  }
+
+  await load("First paragraph.\n\nSecond paragraph.");
+  const start = await body.first().boundingBox();
+  const blank = await page.locator("#blocks").boundingBox();
+  await page.mouse.move(start.x + 10, start.y + start.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(blank.x + blank.width - 10, blank.y + blank.height - 10, { steps: 12 });
+  await page.mouse.up();
+  check("drag ending in blank body preserves selection and source", await page.evaluate(() => !window.getSelection().isCollapsed) && await source() === "First paragraph.\n\nSecond paragraph." && await editor.count() === 0);
+
+  await load("First paragraph.");
+  await blankClick(); await editor.waitFor();
+  for (let i = 0; i < 3; i++) await blankClick();
+  check("repeated blank clicks preserve bytes and reuse one editor", await source() === "First paragraph." && await editor.count() === 1);
+  await page.keyboard.type("Added");
+  await page.waitForFunction(() => window.testRaw === "First paragraph.\n\nAdded");
+  check("first input inserts exactly one separator", await source() === "First paragraph.\n\nAdded");
+  await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.press("Backspace");
+  await page.waitForFunction(() => window.testRaw === "First paragraph.");
+  check("clearing pending insertion removes its separator", await source() === "First paragraph.");
+  await page.keyboard.press("Escape");
+  await blankClick(); await editor.waitFor();
+  check("abandoning and reopening an empty insertion preserves bytes", await source() === "First paragraph.");
+
+  await load("First paragraph.\n\n");
+  await page.locator(".addblk").click(); await editor.waitFor();
+  await page.keyboard.type("Added");
+  await page.waitForFunction(() => window.testRaw === "First paragraph.\n\nAdded");
+  check("insertion reuses existing trailing separators", await source() === "First paragraph.\n\nAdded");
+
+  await load(""); await blankClick();
+  check("blank click focuses the existing empty-document editor", await editor.evaluate(node => node === document.activeElement));
+
+  await load("\ufeff  \r\n\r\n");
+  await blankClick(); await page.keyboard.press("Escape");
+  await blankClick(); await editor.waitFor(); await page.keyboard.type("Blank");
+  await page.waitForFunction(() => window.testRaw === "\ufeffBlank  \r\n\r\n");
+  check("reopening a blank document preserves BOM and whitespace anchors", await source() === "\ufeffBlank  \r\n\r\n");
+
+  for (const fallback of [true, false]) {
+    await load("First paragraph.");
+    await page.evaluate(fallback => {
+      window.savedRangeFromPoint ??= document.caretRangeFromPoint.bind(document);
+      document.caretRangeFromPoint = undefined;
+      document.caretPositionFromPoint = fallback ? (x, y) => {
+        const range = window.savedRangeFromPoint(x, y);
+        return range && { offsetNode: range.startContainer, offset: range.startOffset };
+      } : undefined;
+    }, fallback);
+    await body.first().click(); await editor.waitFor();
+    check(`caret activation works with ${fallback ? "position fallback" : "no point API"}`, await editor.count() === 1);
+  }
+  console.log(`Browser regressions: ${checks} passed, 0 failed`);
+} finally {
+  await browser?.close();
+  await new Promise(resolve => server.close(resolve));
+}
