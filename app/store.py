@@ -24,11 +24,19 @@ def initialize():
     client.put_bucket_versioning(Bucket='wiki',VersioningConfiguration={'Status':'Enabled'})
     with graph() as g:
         g.execute_query('CREATE CONSTRAINT note_id IF NOT EXISTS FOR (n:Note) REQUIRE n.id IS UNIQUE')
-def save(title, body, note_id=None, expected=None, deleted=False, connection=None):
+def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None):
     title=title_ok(title)
     # Markdown is canonical source. Preserve Unicode composition and line endings.
     if len(body.encode())>262144: raise ValueError('Note exceeds 256 KiB')
     with (contextlib.nullcontext(connection) if connection is not None else db()) as c:
+        if scope is not None:
+            from .workspace_migration import POLICY_LOCK
+            c.execute('SELECT pg_advisory_xact_lock(%s)',(POLICY_LOCK,))
+            scope.authenticate(c)
+            if note_id:scope.require(note_id,'write',c)
+            else:
+                scope.can_create(c)
+                if parent_id:scope.require(parent_id,'write',c)
         if note_id:
             n=c.execute('SELECT * FROM notes WHERE id=%s FOR UPDATE',(note_id,)).fetchone()
             if not n or n['deleted']: raise LookupError('Note not found')
@@ -41,13 +49,21 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
         key=f'notes/{note_id}/{rev}-{uuid.uuid4()}.md'
         s3().put_object(Bucket='wiki',Key=key,Body=body.encode(),ContentType='text/markdown; charset=utf-8')
         if rev==1:
-            c.execute('INSERT INTO notes(id,title,body) VALUES(%s,%s,%s)',(note_id,title,body))
+            if scope is not None:
+                from .workspace_migration import DEFAULT
+                # New workspaces must not inherit legacy local-wiki egress
+                # consent. No source_egress row is created for this source;
+                # supported workspace-owned consent is a later explicit gate.
+                source_id='local-wiki' if scope.principal.workspace_id==DEFAULT else 'workspace:'+scope.principal.workspace_id
+                c.execute('INSERT INTO notes(id,title,body,workspace_id,parent_id,source_id) VALUES(%s,%s,%s,%s,%s,%s)',(note_id,title,body,scope.principal.workspace_id,parent_id,source_id))
+            else:c.execute('INSERT INTO notes(id,title,body) VALUES(%s,%s,%s)',(note_id,title,body))
         else:
             c.execute('UPDATE notes SET title=%s,body=%s,rev=%s,deleted=%s,updated=now() WHERE id=%s',(title,body,rev,deleted,note_id))
         c.execute('INSERT INTO versions VALUES(%s,%s,%s,%s,%s)',(note_id,rev,title,key,deleted))
         c.execute('INSERT INTO jobs(note_id,wanted) VALUES(%s,%s) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL',(note_id,rev))
         if c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
             c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
+        if scope is not None:scope.stamp(c)
     return str(note_id)
 def reindex():
     with db() as c:

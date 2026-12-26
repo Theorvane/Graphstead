@@ -1,13 +1,33 @@
 # Graphstead
 
-Graphstead is a self-hosted, single-owner Markdown knowledge workspace. React,
-Radix and Milkdown provide the editor; FastAPI, PostgreSQL/pgvector, Neo4j and an
-S3-compatible object store preserve canonical notes and derived retrieval state.
+Graphstead is a self-hosted Markdown knowledge workspace for one owner, with
+optional private access for invited members. React, Radix and Milkdown provide the
+editor; FastAPI, PostgreSQL/pgvector, Neo4j and an S3-compatible object store
+preserve canonical notes and derived retrieval state.
 
 The server is canonical. The workspace preserves Markdown bytes, optimistic
 revisions, durable indexing jobs, linked-note navigation and scoped read-only MCP.
 Optional external classification stays disabled until explicitly configured and
 consented to. This source snapshot contains no note corpus or deployment secrets.
+
+## Private workspace access
+
+A fresh or upgraded instance has one private workspace with one owner; nothing is
+shared until that owner adds members. Members are `owner`, `editor` or `viewer`,
+and notes can be restricted to users or groups. A restriction on a parent note
+always applies to its children. There is no public signup or public sharing.
+
+Search, graph, backlinks, exports and MCP only use notes the caller can currently
+read, filtered before ranking. Revocation applies to the next response. Members,
+groups, note permissions and additional workspaces are managed through the API;
+the web UI has no management screens or workspace switcher and shows the default
+workspace. See [architecture](docs/architecture.md#workspace-access).
+
+**Before upgrading an existing instance, back up the database.** Migrations 6 and 7
+run automatically at startup and are forward-only; see
+[operations](docs/operations.md#upgrading-to-workspace-access).
+
+## Development
 
 Use Node 22, Python 3.12 and local Docker Compose. Start with
 [development](docs/development.md), then run `make setup`, `make check`,

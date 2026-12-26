@@ -6,7 +6,7 @@
   "scripts": {
     "build": "npm run build:editor && npm run build:markdown",
     "check": "tsc -p tsconfig.json",
-    "test": "node --test ../tests/client-boundaries.mjs",
+    "test": "node --test ../tests/client-boundaries.mjs ../tests/note-navigation.mjs",
     "build:editor": "esbuild workspace.tsx --bundle --format=esm --minify --outdir=dist --entry-names=editor --loader:.woff2=file --loader:.woff=file --loader:.ttf=file",
     "build:markdown": "esbuild adapters/web/markdown-global.ts --bundle --format=iife --minify --outfile=dist/source-map.js",
     "format": "biome format --write .",
