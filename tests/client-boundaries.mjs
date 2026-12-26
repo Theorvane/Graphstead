@@ -24,6 +24,9 @@ test('HTTP adapter preserves CSRF, JSON, multipart and search metadata', async (
   assert.equal(calls[1].headers['Content-Type'], undefined);
   assert.equal(calls[1].headers['X-CSRF'], csrf);
   await client('/search?q=synthetic'); assert.deepEqual(semantic, [false]);
+  csrf = null;
+  await client('/setup/owner', {method: 'POST', headers: {'X-CSRF': 'synthetic-setup-challenge'}, body: {}});
+  assert.equal(calls.at(-1).headers['X-CSRF'], 'synthetic-setup-challenge');
 });
 
 test('401 clears session and 409 remains an actionable conflict', async () => {
