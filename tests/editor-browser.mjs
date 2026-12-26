@@ -9,6 +9,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import https from "node:https";
 import { once } from "node:events";
 import { join } from "node:path";
+import { randomBytes } from "node:crypto";
 
 const receipt = JSON.parse(readFileSync(process.env.GRAPHSTEAD_ACCEPTANCE_RECEIPT, "utf8"));
 const origin = new URL(receipt.origin);
@@ -88,12 +89,35 @@ try {
   profile = command(["tab", "profile", "create", "--label", "Editor issue acceptance", "--scope", "isolated"]).profile.id;
   page = command(["tab", "create", "--url", proxy, "--profile", profile]).browserPageId;
   act("snapshot", "--interactive");
+  if (process.env.GRAPHSTEAD_RECONCILIATION) {
+    check("login includes both exact theme brand assets", read('[...document.querySelectorAll(".login-pane .brand img")].map(n=>n.getAttribute("src")).join(",")') === "/static/brand-mark-light.svg,/static/brand-mark-dark.svg");
+    check("favicon points to the Diagonal Grid asset", read('document.querySelector(\'link[rel="icon"][type="image/svg+xml"]\')?.getAttribute("href")') === "/static/favicon.svg");
+  }
   command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], access.password);
   click('button[type="submit"]'); wait("#app");
   act("viewport", "--width", "1440", "--height", "900", "--scale", "1");
 
   for (const width of [1440, 390]) {
     act("viewport", "--width", String(width), "--height", "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
+    if (process.env.GRAPHSTEAD_RECONCILIATION) {
+      await open("Brand theme acceptance.", "Brand acceptance");
+      for (let i = 0; i < 2; i++) {
+        click('button[aria-label="문서 메뉴"]'); click('[role="menuitem"]:first-child');
+        check(`${width}px theme selects its matching brand asset`, read('(()=>{const dark=document.documentElement.dataset.theme==="dark";const expected=dark?".brand-mark-dark":".brand-mark-light";const other=dark?".brand-mark-light":".brand-mark-dark";return [...document.querySelectorAll(expected)].every(n=>getComputedStyle(n).display!=="none"&&n.complete&&n.naturalWidth>0)&&[...document.querySelectorAll(other)].every(n=>getComputedStyle(n).display==="none")})()'));
+      }
+      if (width === 390) {
+        click('button[aria-label="문서 탐색 열기"]');
+        check("390px drawer exposes the themed Graphstead brand", read('[...document.querySelectorAll(".brand img")].some(n=>n.getBoundingClientRect().width>0&&getComputedStyle(n).display!=="none")'));
+        key("Escape");
+      }
+      const target = await open("# Stable target\n\nNavigation marker.", "Stable target");
+      await open(`[[id:${target}#stable-target|Open stable target]]`, "Stable source");
+      click('[aria-label="편집 방식"] button:nth-child(4)');
+      wait(`a[href*="note=${target}"]`); click(`a[href*="note=${target}"]`);
+      wait("#stable-target");
+      check(`${width}px branded workspace follows stable note ID and anchor`, read('document.querySelector(\'input[aria-label="문서 제목"]\')?.value.startsWith("Stable target")') && read('document.querySelector("#stable-target")?.textContent') === "Stable target");
+      click('[aria-label="편집 방식"] button:first-child'); wait("#blocks");
+    }
     const before = "\ufeffBefore Cafe\u0301 한국어.";
     const after = "[[Synthetic target|별]]\r\n";
     const gap = "\r\n\r\n";
@@ -222,6 +246,24 @@ try {
   key("Escape"); key("Meta+A"); type("Mobile 한국어");
   check("narrow mobile direct typing persists", (await save(id)).body === "Mobile 한국어");
   check("narrow mobile has no horizontal overflow", read("document.documentElement.scrollWidth<=innerWidth"));
+  }
+  if (process.env.GRAPHSTEAD_RECONCILIATION) {
+    const visible = await open("Member visible marker.", "Member visible");
+    const hidden = await open("Owner-only marker.", "Owner restricted");
+    await api("PUT", `/notes/${hidden}/permissions`, { restricted: true, parent_id: null, grants: [] });
+    const password = randomBytes(24).toString("base64url");
+    const member = await api("POST", "/workspace/users", { username: "Synthetic reconciliation member", password, role: "editor" });
+    click('button[aria-label="문서 메뉴"]'); click('[role="menuitem"]:nth-child(3)'); wait('input[name="password"]');
+    command(["fill", "--page", page, "--selector", 'input[name="username"]', "--value-stdin"], member.username);
+    command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], password);
+    click('button[type="submit"]'); wait("#app");
+    for (const width of [1440, 390]) {
+      act("viewport", "--width", String(width), "--height", "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
+      act("goto", "--url", `${proxy}/?note=${visible}`); wait("#blocks"); act("wait", "--text", "Member visible marker.");
+      check(`${width}px invited editor loads branded default workspace`, read('document.querySelector("#blocks").textContent.includes("Member visible marker.")') && read('document.querySelectorAll(".brand img").length') >= 2);
+      const accessResult = JSON.parse(evaluate(`(async()=>{const restricted=await fetch("/api/notes/${hidden}");const settings=await fetch("/api/workspace/members");return JSON.stringify({restricted:restricted.status,settings:settings.status})})()`));
+      check(`${width}px member cannot read restricted note or owner administration`, accessResult.restricted === 404 && accessResult.settings === 403);
+    }
   }
   report.passed = true;
 } catch (error) {
