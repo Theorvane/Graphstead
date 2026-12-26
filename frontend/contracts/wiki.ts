@@ -132,7 +132,7 @@ export interface WorkspaceService {
     notes: NoteSummary[];
     status: Status;
     policy: Policy;
-    jev: JevPolicy;
+    jev: JevPolicy | null;
   }>;
   save(
     note: Pick<Note, "title"> & { id?: string | null; rev?: number },

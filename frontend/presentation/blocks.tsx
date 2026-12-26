@@ -4,6 +4,13 @@ import type { WikiClient } from "../contracts/wiki";
 import { isComposing } from "./events";
 import React, { useEffect, useRef, useState } from "react";
 import { replaceSlice } from "../domain/document";
+import {
+  editingRows,
+  movementRows,
+  emptyAnchor,
+  insertionText,
+  type BlockRange,
+} from "./block-session";
 import { Crepe } from "@milkdown/crepe";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as ContextMenu from "@radix-ui/react-context-menu";
@@ -41,20 +48,45 @@ function SliceEditor({
   onChange,
   onDone,
   onReady,
+  activation,
 }: {
   slice: string;
   onChange: (value: string) => void;
   onDone: () => void;
   onReady: (reader: (() => string) | null) => void;
+  activation: { requested: boolean; offset: number | null };
 }) {
   const root = useRef<HTMLDivElement>(null),
     change = useRef(onChange),
     initial = useRef(slice);
+  const composing = useRef(false);
+  const escapeInMenu = useRef(false);
   change.current = onChange;
   useEffect(() => {
     if (!root.current) return;
     let disposed = false,
       ready = false;
+    // Crepe's slash menu listens on window capture. Register first so composition
+    // navigation/commit keys cannot be mistaken for menu commands.
+    const guardComposition = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        escapeInMenu.current = [
+          ...(root.current?.querySelectorAll<HTMLElement>(".milkdown-slash-menu") || []),
+        ].some(
+          (menu) =>
+            menu.getClientRects().length > 0 &&
+            getComputedStyle(menu).visibility !== "hidden" &&
+            getComputedStyle(menu).display !== "none",
+        );
+      }
+      if (
+        root.current?.contains(event.target as Node) &&
+        (composing.current || isComposing(event)) &&
+        ["Enter", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)
+      )
+        event.stopImmediatePropagation();
+    };
+    window.addEventListener("keydown", guardComposition, true);
     const instance = new Crepe({
       root: root.current,
       defaultValue: initial.current,
@@ -88,20 +120,32 @@ function SliceEditor({
       ready = true;
       if (!disposed) {
         onReady(read);
-        root.current?.querySelector<HTMLElement>("[contenteditable]")?.focus();
+        const editor = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+        if (editor && activation.requested) {
+          editor.focus();
+          if (activation.offset !== null) placeCaret(editor, activation.offset);
+        }
       }
     });
     return () => {
       disposed = true;
       onReady(null);
+      window.removeEventListener("keydown", guardComposition, true);
       instance.destroy();
     };
   }, []);
   return (
     <div
+      onCompositionStartCapture={() => {
+        composing.current = true;
+      }}
+      onCompositionEndCapture={() => {
+        composing.current = false;
+      }}
       onKeyDown={(e) => {
-        if (isComposing(e)) return;
+        if (composing.current || isComposing(e)) return;
         if (e.key === "Escape") {
+          if (escapeInMenu.current) return;
           e.preventDefault();
           onDone();
         }
@@ -113,6 +157,45 @@ function SliceEditor({
       </p>
     </div>
   );
+}
+
+function placeCaret(editor: HTMLElement, offset: number) {
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode(),
+    remaining = offset;
+  while (node) {
+    if (remaining <= (node.textContent?.length || 0)) {
+      const selection = window.getSelection();
+      selection?.setBaseAndExtent(node, remaining, node, remaining);
+      return;
+    }
+    remaining -= node.textContent?.length || 0;
+    node = walker.nextNode();
+  }
+}
+
+function clickedOffset(event: React.MouseEvent<HTMLElement>): number | null {
+  const body = event.currentTarget.querySelector("[data-block-body]");
+  const text = body?.querySelector("pre") || body;
+  const caretDocument = document as Document & {
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+  };
+  const point = document.caretRangeFromPoint?.(event.clientX, event.clientY);
+  const position = !point
+    ? caretDocument.caretPositionFromPoint?.(event.clientX, event.clientY)
+    : null;
+  const node = point?.startContainer || position?.offsetNode;
+  const offset = point?.startOffset ?? position?.offset;
+  if (!text || !node || offset === undefined || !text.contains(node)) return null;
+  const before = document.createRange();
+  before.selectNodeContents(text);
+  before.setEnd(node, offset);
+  return before.toString().length;
+}
+
+function hasSelection(): boolean {
+  const selection = window.getSelection();
+  return !!selection && !selection.isCollapsed;
 }
 export function Blocks({
   raw,
@@ -127,20 +210,30 @@ export function Blocks({
   documentKey: string;
   onSection?: (value: string) => void;
 }) {
-  const [selected, select] = useState<number | null>(null),
-    [html, setHtml] = useState<string[]>([]),
-    [draft, setDraft] = useState(false);
+  const empty = MD.parse(raw).length === 0;
+  const anchor = emptyAnchor(raw);
+  const [selected, select] = useState<number | null>(() => (empty ? anchor : null)),
+    [html, setHtml] = useState<string[]>([]);
   const rawRef = useRef(raw),
-    range = useRef<{
-      start: number;
-      end: number;
-    } | null>(null),
+    range = useRef<BlockRange | null>(
+      empty ? { start: anchor, end: anchor, sourceOnly: false } : null,
+    ),
+    activation = useRef<{ requested: boolean; offset: number | null }>({
+      requested: false,
+      offset: null,
+    }),
     reader = useRef<(() => string) | null>(null);
+  const pointer = useRef<{ x: number; y: number } | null>(null);
+  const dragged = useRef(false);
   rawRef.current = raw;
   const blocks = MD.parse(raw);
+  const rows = editingRows(blocks, selected === null ? null : range.current);
   useEffect(() => {
-    select(null);
-    setDraft(false);
+    const blank = MD.parse(raw).length === 0;
+    range.current = blank ? { start: anchor, end: anchor, sourceOnly: false } : null;
+    activation.current.requested = false;
+    activation.current.offset = null;
+    select(blank ? anchor : null);
     setHtml([]);
   }, [documentKey]);
   useEffect(() => {
@@ -167,8 +260,9 @@ export function Blocks({
   function patch(text: string) {
     const r = range.current;
     if (!r) return rawRef.current;
-    const next = replaceSlice(rawRef.current, r.start, r.end, text);
-    r.end = r.start + text.length;
+    const replacement = insertionText(text, r.separator);
+    const next = replaceSlice(rawRef.current, r.start, r.end, replacement);
+    r.end = r.start + replacement.length;
     if (next !== rawRef.current) {
       rawRef.current = next;
       setRaw(next);
@@ -182,41 +276,118 @@ export function Blocks({
       if (window.wikiFlushBlock === flush) delete window.wikiFlushBlock;
     };
   }, []);
-  function edit(b: MarkdownBlock) {
-    select(b.start);
-    range.current = { start: b.start, end: b.end };
+  function edit(b: MarkdownBlock, offset: number | null = null) {
+    if (selected === b.start) {
+      activation.current.requested = true;
+      document.querySelector<HTMLElement>('#blocks [contenteditable="true"]')?.focus();
+      return;
+    }
+    const previous = range.current ? { ...range.current } : null;
+    const before = rawRef.current;
+    if (reader.current) patch(reader.current());
+    const delta = previous && b.start >= previous.end ? rawRef.current.length - before.length : 0;
+    const start = b.start + delta,
+      end = b.end + delta;
+    range.current = { start, end, sourceOnly: !supported({ ...b, start, end }, rawRef.current) };
+    activation.current = { requested: true, offset };
+    select(start);
     const preceding = blocks.filter((x) => x.start <= b.start && /^h/.test(x.type)).at(-1);
     onSection?.(preceding ? MD.plain(raw.slice(preceding.start, preceding.end)) : "");
   }
-  function move(b: MarkdownBlock, delta: number) {
+  function insert() {
+    if (reader.current) patch(reader.current());
+    if (
+      range.current &&
+      range.current.start === range.current.end &&
+      (range.current.separator !== undefined ||
+        MD.parse(rawRef.current.slice(range.current.end)).length === 0)
+    ) {
+      activation.current.requested = true;
+      document
+        .querySelector<HTMLElement>('#blocks [contenteditable="true"], #blocks textarea')
+        ?.focus();
+      return;
+    }
+    const source = rawRef.current;
+    const eol = MD.eol(source);
+    const blank = MD.parse(source).length === 0;
+    const start = blank ? emptyAnchor(source) : source.length;
+    const separator =
+      blank || source.endsWith(eol.repeat(2)) ? "" : source.endsWith(eol) ? eol : eol.repeat(2);
+    range.current = { start, end: start, sourceOnly: false, separator };
+    activation.current = { requested: true, offset: null };
+    select(start);
+  }
+  function finish() {
+    if (reader.current) patch(reader.current());
+    const start = range.current
+      ? range.current.start + (range.current.separator?.length || 0)
+      : undefined;
+    range.current = null;
     select(null);
-    let i = blocks.findIndex((x) => x.start === b.start),
-      other = blocks[i + delta];
-    if (!other) return;
-    let a = delta < 0 ? other : b,
-      z = delta < 0 ? b : other;
-    setRaw(
-      raw.slice(0, a.start) +
-        raw.slice(z.start, z.end) +
-        raw.slice(a.end, z.start) +
-        raw.slice(a.start, a.end) +
-        raw.slice(z.end),
-    );
+    requestAnimationFrame(() => {
+      if (!range.current)
+        document.querySelector<HTMLElement>(`.blk[data-start="${start}"]`)?.focus();
+    });
+  }
+  function commandRows(b: MarkdownBlock, moving = false) {
+    const index = rows.findIndex((row) => row.start === b.start);
+    // Flushing may change both the session length and every later row offset.
+    // Resolve the same displayed row again against the freshly serialized source.
+    if (reader.current) patch(reader.current());
+    return {
+      index,
+      current: (moving ? movementRows : editingRows)(MD.parse(rawRef.current), range.current),
+    };
+  }
+  function move(b: MarkdownBlock, delta: number) {
+    const { index: i, current } = commandRows(b, true);
+    if (i < 0) return;
+    const row = current[i];
+    const other = current[i + delta];
+    // Empty editor anchors have no stored content to move.
+    if (!row || row.start === row.end || !other) return;
+    range.current = null;
+    select(null);
+    const source = rawRef.current;
+    const a = delta < 0 ? other : row,
+      z = delta < 0 ? row : other;
+    const next =
+      source.slice(0, a.start) +
+      source.slice(z.start, z.end) +
+      source.slice(a.end, z.start) +
+      source.slice(a.start, a.end) +
+      source.slice(z.end);
+    rawRef.current = next;
+    setRaw(next);
   }
   function remove(b: MarkdownBlock) {
+    const { index, current } = commandRows(b);
+    const row = current[index];
+    if (!row) return;
+    const source = rawRef.current;
+    range.current = null;
     select(null);
-    setRaw(raw.slice(0, b.start) + raw.slice(b.end));
+    const next = source.slice(0, row.start) + source.slice(row.end);
+    rawRef.current = next;
+    setRaw(next);
   }
   function menuItems(b: MarkdownBlock, Item: typeof Menu.Item | typeof ContextMenu.Item) {
+    const index = rows.findIndex((block) => block.start === b.start);
+    const emptyRow = b.start === b.end;
     return (
       <>
         <Item className="it" onSelect={() => edit(b)}>
           편집
         </Item>
-        <Item className="it" disabled={b === blocks[0]} onSelect={() => move(b, -1)}>
+        <Item className="it" disabled={emptyRow || index <= 0} onSelect={() => move(b, -1)}>
           위로 이동
         </Item>
-        <Item className="it" disabled={b === blocks.at(-1)} onSelect={() => move(b, 1)}>
+        <Item
+          className="it"
+          disabled={emptyRow || index < 0 || index === rows.length - 1}
+          onSelect={() => move(b, 1)}
+        >
           아래로 이동
         </Item>
         <Item className="it del" onSelect={() => remove(b)}>
@@ -226,13 +397,31 @@ export function Blocks({
     );
   }
   return (
-    <div className="md" id="blocks" role="list" aria-label="문서 블록">
-      {blocks.map((b, i) => {
-        if (selected !== null && b.start > selected && b.start < (range.current?.end ?? -1))
-          return null;
-        const slice = raw.slice(b.start, b.end),
-          sourceOnly = !supported(b, raw),
-          editing = selected === b.start;
+    <div
+      className={"md" + (empty ? " empty-document" : "")}
+      id="blocks"
+      role="list"
+      aria-label="문서 블록"
+      onPointerDownCapture={(event) => {
+        pointer.current = { x: event.clientX, y: event.clientY };
+        dragged.current = false;
+      }}
+      onPointerUpCapture={(event) => {
+        const start = pointer.current;
+        dragged.current =
+          event.pointerType === "mouse" &&
+          !!start &&
+          Math.hypot(event.clientX - start.x, event.clientY - start.y) > 4;
+        pointer.current = null;
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget && !dragged.current && !hasSelection()) insert();
+      }}
+    >
+      {rows.map((b, i) => {
+        const editing = selected === b.start,
+          slice = raw.slice(b.start, editing ? (range.current?.end ?? b.end) : b.end),
+          sourceOnly = editing ? range.current?.sourceOnly : !supported(b, raw);
         return (
           <ContextMenu.Root key={documentKey + ":" + b.start}>
             <ContextMenu.Trigger asChild>
@@ -242,7 +431,18 @@ export function Blocks({
                 role="listitem"
                 tabIndex={0}
                 data-start={b.start}
-                onDoubleClick={() => edit(b)}
+                onClick={(event) => {
+                  if (
+                    !event.currentTarget.contains(event.target as Node) ||
+                    dragged.current ||
+                    hasSelection() ||
+                    (event.target as Element).closest(
+                      'button,a,input,textarea,[contenteditable="true"]',
+                    )
+                  )
+                    return;
+                  edit(b, clickedOffset(event));
+                }}
                 onKeyDown={(e) => {
                   if (e.target !== e.currentTarget || isComposing(e)) return;
                   if (e.key === "Enter") {
@@ -279,7 +479,16 @@ export function Blocks({
                       value={slice}
                       onChange={(e) => patch(MD.applyLf(slice, e.target.value))}
                       onKeyDown={(e) => {
-                        if (e.key === "Escape" && !isComposing(e)) select(null);
+                        if (e.key === "Escape" && !isComposing(e)) finish();
+                      }}
+                      onFocus={(event) => {
+                        if (activation.current.offset !== null) {
+                          event.currentTarget.setSelectionRange(
+                            activation.current.offset,
+                            activation.current.offset,
+                          );
+                          activation.current.offset = null;
+                        }
                       }}
                       autoFocus
                     />
@@ -288,16 +497,20 @@ export function Blocks({
                       slice={slice}
                       onReady={(read) => (reader.current = read)}
                       onChange={patch}
-                      onDone={() => select(null)}
+                      onDone={finish}
+                      activation={activation.current}
                     />
                   )
                 ) : sourceOnly ? (
-                  <div className="raw">
+                  <div className="raw" data-block-body>
                     <span>원문 그대로 보존</span>
                     <pre>{slice}</pre>
                   </div>
                 ) : (
-                  <div dangerouslySetInnerHTML={{ __html: html[i] || "<p>…</p>" }} />
+                  <div
+                    data-block-body
+                    dangerouslySetInnerHTML={{ __html: html[blocks.indexOf(b)] || "<p>…</p>" }}
+                  />
                 )}
               </div>
             </ContextMenu.Trigger>
@@ -309,32 +522,9 @@ export function Blocks({
           </ContextMenu.Root>
         );
       })}
-      {draft ? (
-        <textarea
-          aria-label="새 블록"
-          placeholder="새 블록을 입력하세요"
-          autoFocus
-          onChange={(e) => {
-            if (e.target.value) {
-              setRaw(raw + (raw ? MD.eol(raw).repeat(2) : "") + e.target.value);
-              setDraft(false);
-            }
-          }}
-          onKeyDown={(e) => {
-            if (e.key === "Escape") setDraft(false);
-          }}
-        />
-      ) : (
-        <button
-          className="btn addblk"
-          onClick={() => {
-            select(null);
-            setDraft(true);
-          }}
-        >
-          ＋ 블록 추가
-        </button>
-      )}
+      <button className="btn addblk" onClick={insert}>
+        ＋ 블록 추가
+      </button>
     </div>
   );
 }

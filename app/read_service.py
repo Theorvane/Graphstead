@@ -5,8 +5,35 @@ from .store import db,graph,normalize,embed,vector,embedding_version
 import re
 from urllib.parse import quote
 
+def resolve_target(target,notes):
+    """Exactly one visible live workspace candidate; ambiguity discloses nothing."""
+    if target.startswith('id:'):
+        try:nid=str(UUID(target[3:]))
+        except ValueError:return None
+        return nid if nid in notes else None
+    matches=[nid for nid,note in notes.items() if note['title']==target]
+    return matches[0] if len(matches)==1 else None
+
+def visible_notes(c,ids):
+    suffix,params=allowed_sql(ids)
+    return {str(n['id']):n for n in c.execute('SELECT id,title,body,rev,workspace_id FROM notes WHERE NOT deleted'+suffix,params)}
+
+def scoped_wikilinks(notes):
+    from .markdown import targets
+    edges=[]
+    for source,note in notes.items():
+        peers={nid:n for nid,n in notes.items() if n['workspace_id']==note['workspace_id']}
+        for target in targets(note['body']):
+            resolved=resolve_target(target,peers)
+            if resolved:edges.append({'source':source,'target':resolved,'kind':'wikilink'})
+    return edges
+
+def resolve_note(target,ids):
+    with db() as c:return resolve_target(target,visible_notes(c,ids))
+
 def allowed_sql(ids,column='id'):
-    if ids is None:return '',[]
+    if hasattr(ids,'ids'):ids=ids.ids()
+    if ids is None:ids=[]
     return ' AND '+column+'=ANY(%s::uuid[])',[list(ids)]
 def read_note(nid,ids=None):
     nid=str(UUID(str(nid)))
@@ -14,15 +41,18 @@ def read_note(nid,ids=None):
     with db() as c:
         n=c.execute('SELECT * FROM notes WHERE id=%s AND NOT deleted'+suffix,[nid]+params).fetchone()
     if not n:raise HTTPException(404,'Note not found or outside permitted scope')
+    if hasattr(ids,'require'):ids.require(nid)
     return n
 def graph_data(ids=None):
     with graph() as g:
-        ns,_,_=g.execute_query('MATCH (n:Note) RETURN n.id AS id,n.title AS title LIMIT 5000')
-        es,_,_=g.execute_query('MATCH (a:Note)-[:LINKS]->(b:Note) RETURN a.id AS source,b.id AS target,a.rev AS source_rev,b.rev AS target_rev LIMIT 20000')
-        extras,_,_=g.execute_query('MATCH (a:Note)-[r:RELATED|MANUAL_RELATED]->(b:Note) RETURN a.id AS source,b.id AS target,type(r) AS kind,r.policy_rev AS policy_rev,r.manual_rev AS manual_rev LIMIT 20000')
+        visible=ids.ids() if hasattr(ids,'ids') else list(ids or [])
+        ns,_,_=g.execute_query('MATCH (n:Note) WHERE n.id IN $ids RETURN n.id AS id,n.title AS title LIMIT 5000',ids=visible)
+        es,_,_=g.execute_query('MATCH (a:Note)-[:LINKS]->(b:Note) WHERE a.id IN $ids AND b.id IN $ids RETURN a.id AS source,b.id AS target,a.rev AS source_rev,b.rev AS target_rev LIMIT 20000',ids=visible)
+        extras,_,_=g.execute_query('MATCH (a:Note)-[r:RELATED|MANUAL_RELATED]->(b:Note) WHERE a.id IN $ids AND b.id IN $ids RETURN a.id AS source,b.id AS target,type(r) AS kind,r.policy_rev AS policy_rev,r.manual_rev AS manual_rev LIMIT 20000',ids=visible)
     suffix,params=allowed_sql(ids)
     with db() as c:
-        live={str(n['id']):n['rev'] for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted'+suffix,params)}
+        canonical=visible_notes(c,ids)
+        live={nid:n['rev'] for nid,n in canonical.items()}
         manual={str(m['note_id']):m for m in c.execute('SELECT note_id,related,suppressions,rev FROM manual_annotations WHERE note_id=ANY(%s::uuid[])',(list(live),))}
         policy=c.execute('SELECT enabled,rev FROM organization_settings WHERE id=1').fetchone()
         derived=c.execute('SELECT * FROM derived_relations WHERE source=ANY(%s::uuid[]) AND target=ANY(%s::uuid[]) AND policy_rev=%s',(list(live),list(live),policy['rev'])).fetchall() if policy['enabled'] else []
@@ -30,15 +60,16 @@ def graph_data(ids=None):
     for d in derived:
         source,target=str(d['source']),str(d['target']);sm=manual.get(source,{});tm=manual.get(target,{})
         if live[source]==d['source_rev'] and live[target]==d['target_rev'] and d['provenance'].get('manual_rev',0)==sm.get('rev',0) and d['provenance'].get('target_manual_rev',0)==tm.get('rev',0) and target not in sm.get('suppressions',{}).get('related',[]):valid[(source,target)]=d
-    edges=[{'source':e['source'],'target':e['target'],'kind':'wikilink'} for e in es if live.get(e['source'])==e['source_rev'] and live.get(e['target'])==e['target_rev']]
+    indexed={(e['source'],e['target']) for e in es if live.get(e['source'])==e['source_rev'] and live.get(e['target'])==e['target_rev']}
+    edges=[edge for edge in scoped_wikilinks(canonical) if (edge['source'],edge['target']) in indexed]
     for e in extras:
         a,b=e['source'],e['target']
         if a not in live or b not in live:continue
         if e['kind']=='RELATED' and (a,b) in valid and e['policy_rev']==policy['rev']:edges.append({'source':a,'target':b,'kind':'automatic','provenance':valid[(a,b)]['provenance']})
         if e['kind']=='MANUAL_RELATED' and e['manual_rev']==manual.get(a,{}).get('rev') and b in {str(x) for x in manual.get(a,{}).get('related',[])}:edges.append({'source':a,'target':b,'kind':'manual_related'})
-    return {'nodes':[dict(n) for n in ns if n['id'] in live],'edges':edges}
+    return {'nodes':[{'id':n['id'],'title':canonical[n['id']]['title']} for n in ns if n['id'] in live],'edges':edges}
 def backlinks(nid,ids=None):
-    target=read_note(nid,ids)
+    read_note(nid,ids)
     data=graph_data(ids);sources={e['source'] for e in data['edges'] if e['target']==str(nid)}
     result=[]
     from .markdown import md
@@ -49,12 +80,14 @@ def backlinks(nid,ids=None):
         for block in md.parse(source['body']):
             if block.type=='inline':
                 for token in block.children or []:
-                    if token.meta.get('wiki_target')==target['title']:
+                    if token.meta.get('wiki_target') and resolve_note(token.meta['wiki_target'],ids)==str(nid):
                         result.append(dict(n,context=block.content[:220],anchor=heading,revision=source['rev'],kind='wikilink'));found=True;break
                 if found:break
             if block.type=='heading_open':pass
             if block.type=='inline' and re.match(r'^#{1,6}\s',source['body'].splitlines()[block.map[0]] if block.map else ''):heading=slug(block.content)
-        if not found and any(e['source']==n['id'] and e['target']==str(nid) and e['kind']!='wikilink' for e in data['edges']):result.append(dict(n,context='',revision=source['rev'],kind='related'))
+        if not found:
+            kind='wikilink' if any(e['source']==n['id'] and e['target']==str(nid) and e['kind']=='wikilink' for e in data['edges']) else 'related'
+            result.append(dict(n,context='',revision=source['rev'],kind=kind))
     return result
 def baseline_search(q,mode='keyword',ids=None):
     q=normalize(q)
@@ -113,8 +146,9 @@ def search_notes(q,mode='keyword',ids=None,expand=True):
             lsuffix,lparams=allowed_sql(ids)
             live=[{'id':str(n['id']),'rev':n['rev']} for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted'+lsuffix,lparams)]
             try:
+                resolved=scoped_wikilinks(visible_notes(c,ids))
                 with graph() as g:
-                    ns,_,_=g.execute_query('MATCH (a:Note)-[:LINKS]-(b:Note) WHERE any(s IN $seeds WHERE a.id=s.id AND a.rev=s.rev) AND any(v IN $live WHERE b.id=v.id AND b.rev=v.rev) RETURN DISTINCT b.id AS id LIMIT 20',seeds=seeds,live=live)
+                    ns,_,_=g.execute_query('MATCH (a:Note)-[:LINKS]-(b:Note) WHERE any(s IN $seeds WHERE a.id=s.id AND a.rev=s.rev) AND any(v IN $live WHERE b.id=v.id AND b.rev=v.rev) AND any(e IN $resolved WHERE (e.source=a.id AND e.target=b.id) OR (e.source=b.id AND e.target=a.id)) RETURN DISTINCT b.id AS id LIMIT 20',seeds=seeds,live=live,resolved=resolved)
                 # A neighbor may already be a dense/lexical seed. Its actual
                 # one-hop graph evidence still contributes a bounded rerank bonus.
                 neighbors=[n['id'] for n in ns]
@@ -139,6 +173,6 @@ def search_notes(q,mode='keyword',ids=None,expand=True):
         result.append({'id':nid,'title':r['title'],'score':hit['score'],'snippet':content[start:start+420],'passage':content,
             'revision':r['rev'],'anchor':r['anchor'],'heading':r['heading'],'start_line':r['start_line'],'end_line':r['end_line'],
             'citation_id':r['citation_id'],'content_hash':r['content_hash'],'model_version':r['model_version'],'retrieval':hit['methods'],
-            'url':'/?note='+nid+'&rev='+str(r['rev'])+'&anchor='+quote(r['anchor'])})
+            'url':'/?'+('workspace='+ids.principal.workspace_id+'&' if hasattr(ids,'principal') else '')+'note='+nid+'&rev='+str(r['rev'])+'&anchor='+quote(r['anchor'])})
         if len(result)==20:break
     return result

@@ -11,8 +11,9 @@ setup:
 check:
 	npm run check --prefix $(FRONTEND_TOOLS)
 	GRAPHSTEAD_FRONTEND_TOOLS=$(abspath $(FRONTEND_TOOLS)) node scripts/check-boundaries.mjs
-	GRAPHSTEAD_FRONTEND_TOOLS=$(abspath $(FRONTEND_TOOLS)) node --test tests/client-boundaries.mjs tests/boundary-enforcement.mjs
+	GRAPHSTEAD_FRONTEND_TOOLS=$(abspath $(FRONTEND_TOOLS)) node --test tests/client-boundaries.mjs tests/note-navigation.mjs tests/boundary-enforcement.mjs
 	node tests/markdown_roundtrip.mjs
+	node --test tests/block-session.mjs
 	$(PYTHON) -m unittest discover -s tests -p 'test_*.py' -v
 	$(PYTHON) -m compileall -q -x '/\._' app scripts tests
 	git diff --check

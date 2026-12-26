@@ -39,7 +39,7 @@ try:
     for title,body in zip(titles,bodies): ids.append(req('POST','notes',json={'title':title,'body':body}).json()['id'])
     check('create and exact Markdown read',req('GET','notes/'+ids[0]).json()['body']==bodies[0])
     p=req('POST','preview',json={'body':'# Preview\n<script>alert(1)</script>\n[bad](javascript:alert(1))\n<img src=x onerror=alert(1)>\n[['+titles[1]+']]'}).json()['html']
-    check('preview sanitized with wikilink','<script>' not in p and '<img' not in p and 'href="javascript:' not in p and '/?title=' in p and '<h1 id="preview">' in p)
+    check('preview sanitized with scoped ID wikilink','<script>' not in p and '<img' not in p and 'href="javascript:' not in p and '/?note='+ids[1] in p and '<h1 id="preview">' in p)
     p=req('POST','preview',json={'body':'`[[code only]]`\n\n```\n[[not a link]]\n```'}).json()['html']
     check('code is excluded from wikilinks','/?title=' not in p and '[[code only]]' in p and '[[not a link]]' in p)
     wait_index()
@@ -71,7 +71,9 @@ try:
     bad=io.BytesIO()
     with zipfile.ZipFile(bad,'w') as z:z.writestr('../escape.md','bad')
     check('archive traversal denied',c.post('/api/import',files={'file':('bad.zip',bad.getvalue(),'application/zip')}).status_code==400)
-    check('duplicate import denied',c.post('/api/import',files={'file':('repeat.zip',buf.getvalue(),'application/zip')}).status_code==409)
+    repeated=req('POST','import',files={'file':('repeat.zip',buf.getvalue(),'application/zip')}).json()['created']
+    ids.extend(repeated)
+    check('duplicate display title import gets new identity',len(repeated)==1 and repeated[0]!=ids[3])
     req('POST','reindex'); wait_index()
     check('full reindex recovery',any(n['id']==ids[3] for n in req('GET','backlinks/'+ids[1]).json()))
     n=req('GET','notes/'+ids[1]).json();req('DELETE','notes/'+ids[1],json={'rev':n['rev']})

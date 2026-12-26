@@ -35,6 +35,9 @@ directory. It does not create commits. Run:
 .venv/bin/python scripts/acceptance.py
 ```
 
+Add `--workspace-access` to also run `tests/workspace_access.py`, which covers
+workspace isolation, note restrictions, revocation races and migration round trips.
+
 The harness requires a local Unix-socket Docker context. It creates a unique
 `graphstead-acceptance-*` Compose project, empty volumes, random disposable owner/service
 credentials, and an isolated CA. TLS binds **127.0.0.1:18436** only (`--port` selects
