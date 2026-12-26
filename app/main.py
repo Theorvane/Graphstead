@@ -24,7 +24,7 @@ async def lifespan(app):
     # Startup waits for all stores, including Neo4j, without exposing errors.
     for _ in range(90):
         try:
-            initialize(); initialize_tokens(); owner_setup.initialize_setup(OWNER_HASH); break
+            initialize(); initialize_tokens(); break
         except Exception: time.sleep(2)
     else: raise RuntimeError('Storage initialization failed')
     async with mcp.session_manager.run():

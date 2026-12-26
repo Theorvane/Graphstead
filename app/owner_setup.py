@@ -1,5 +1,6 @@
 """One-time owner enrollment. No credentials leave process memory or PostgreSQL."""
 import base64
+import contextlib
 import os
 import re
 import secrets
@@ -64,8 +65,8 @@ def migrate_owner_setup(c):
     """)
 
 
-def initialize_setup(encoded):
-    with db() as c:
+def initialize_setup(encoded, connection=None):
+    with (contextlib.nullcontext(connection) if connection is not None else db()) as c:
         c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
         if encoded is not None:
             c.execute('UPDATE owner_setup SET closed=true WHERE id=1 AND NOT closed')
@@ -144,7 +145,7 @@ def register(app, origin, encoded, digest, version):
         with db() as c:
             if not available(c, encoded):
                 raise HTTPException(409, 'Owner setup is closed. Sign in with your existing account.')
-            if not c.execute('SELECT 1 FROM setup_challenges WHERE token=%s AND csrf=%s AND expires>now()', (token, csrf)).fetchone():
+            if not c.execute('SELECT 1 FROM setup_challenges WHERE token=%s AND csrf=%s AND expires>clock_timestamp()', (token, csrf)).fetchone():
                 raise HTTPException(403, 'CSRF validation failed')
         username, password = credentials(body)
         password_hash = ph.hash(password)
@@ -153,7 +154,7 @@ def register(app, origin, encoded, digest, version):
             c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
             if not available(c, encoded):
                 raise HTTPException(409, 'Owner setup is closed. Sign in with your existing account.')
-            if not c.execute('DELETE FROM setup_challenges WHERE token=%s AND csrf=%s AND expires>now() RETURNING token', (token, csrf)).fetchone():
+            if not c.execute('DELETE FROM setup_challenges WHERE token=%s AND csrf=%s AND expires>clock_timestamp() RETURNING token', (token, csrf)).fetchone():
                 raise HTTPException(403, 'CSRF validation failed')
             if c.execute('SELECT 1 FROM app_users WHERE username=%s AND id<>%s', (username, OWNER)).fetchone():
                 raise HTTPException(409, 'Username unavailable')

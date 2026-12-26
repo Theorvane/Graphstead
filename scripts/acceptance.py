@@ -13,6 +13,7 @@ parser.add_argument('--keep', action='store_true')
 parser.add_argument('--cleanup', type=pathlib.Path)
 parser.add_argument('--port', type=int, default=18436)
 parser.add_argument('--workspace-access', action='store_true', help='Also run the synthetic workspace isolation and revocation suite')
+parser.add_argument('--owner-setup', action='store_true', help='Also run first-owner setup in isolated real-store databases')
 args = parser.parse_args()
 # Reject remote contexts before any mutation, including cleanup.
 endpoint = subprocess.check_output(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], text=True).strip()
@@ -98,6 +99,10 @@ try:
         compose(receipt, 'cp', str(ROOT/'tests/workspace_access.py'), 'app:/tmp/workspace_access.py')
         compose(receipt, 'exec', '-T', '-e', 'PYTHONPATH=/srv', 'app', 'python', '/tmp/workspace_access.py', input=json.dumps(access), text=True)
         compose(receipt, 'cp', 'app:/tmp/workspace-access-report.json', str(output/'workspace-access.json'))
+    if args.owner_setup:
+        compose(receipt, 'cp', str(ROOT/'tests/owner_setup_acceptance.py'), 'app:/tmp/owner_setup_acceptance.py')
+        compose(receipt, 'exec', '-T', '-e', 'PYTHONPATH=/srv', 'app', 'python', '/tmp/owner_setup_acceptance.py')
+        compose(receipt, 'cp', 'app:/tmp/owner-setup-report.json', str(output/'owner-setup.json'))
     print('Synthetic acceptance passed. Evidence: '+str(output), flush=True)
 finally:
     if args.keep:

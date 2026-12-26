@@ -112,7 +112,10 @@ export interface WikiClient {
   (path: "/status", options?: ClientOptions): Promise<Status>;
   (path: "/organization/settings", options?: ClientOptions): Promise<Policy>;
   (path: "/jev/settings", options?: ClientOptions): Promise<JevPolicy>;
-  (path: "/session" | "/login" | "/setup/bootstrap" | "/setup/owner", options?: ClientOptions): Promise<{ csrf: string }>;
+  (
+    path: "/session" | "/login" | "/setup/bootstrap" | "/setup/owner",
+    options?: ClientOptions,
+  ): Promise<{ csrf: string }>;
   (path: "/setup/status", options?: ClientOptions): Promise<{ enabled: boolean }>;
   (path: "/logout" | "/reindex", options?: ClientOptions): Promise<{ ok: boolean }>;
   (path: "/graph", options?: ClientOptions): Promise<Graph>;

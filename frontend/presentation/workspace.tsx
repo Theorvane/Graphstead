@@ -1220,22 +1220,36 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             {T.brand}
           </span>
         </h1>
-        <p>{setupEnabled ? "첫 소유자 계정을 만드세요." : setupEnabled === false ? "비공개 위키에 로그인하세요." : "계정 상태를 확인하고 있습니다."}</p>
-        {setupEnabled && <p>이 계정은 비공개 워크스페이스의 소유자가 됩니다. 계정 생성 후 초기 설정은 영구적으로 닫히며 추가 가입은 제공되지 않습니다.</p>}
-        {setupEnabled !== null && <form
-          onSubmit={async (e) => {
-            e.preventDefault();
-            if (authBusy) return;
-            setAuthBusy(true);
-            setLoginError("");
-            const formElement = e.currentTarget;
-            try {
-              const form = new FormData(formElement);
-              if (setupEnabled && form.get("password") !== form.get("confirmation")) {
-                throw new Error("비밀번호가 일치하지 않습니다.");
-              }
-              const challenge = setupEnabled ? await api("/setup/bootstrap", { method: "POST" }) : null;
-              const r = await api(setupEnabled ? "/setup/owner" : "/login", {
+        <p>
+          {setupEnabled
+            ? "첫 소유자 계정을 만드세요."
+            : setupEnabled === false
+              ? "비공개 위키에 로그인하세요."
+              : "계정 상태를 확인하고 있습니다."}
+        </p>
+        {setupEnabled && (
+          <p>
+            이 계정은 비공개 워크스페이스의 소유자가 됩니다. 계정 생성 후 초기 설정은 영구적으로
+            닫히며 추가 가입은 제공되지 않습니다.
+          </p>
+        )}
+        {setupEnabled !== null && (
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              if (authBusy) return;
+              setAuthBusy(true);
+              setLoginError("");
+              const formElement = e.currentTarget;
+              try {
+                const form = new FormData(formElement);
+                if (setupEnabled && form.get("password") !== form.get("confirmation")) {
+                  throw new Error("비밀번호가 일치하지 않습니다.");
+                }
+                const challenge = setupEnabled
+                  ? await api("/setup/bootstrap", { method: "POST" })
+                  : null;
+                const r = await api(setupEnabled ? "/setup/owner" : "/login", {
                   method: "POST",
                   headers: challenge ? { "X-CSRF": challenge.csrf } : {},
                   body: {
@@ -1244,33 +1258,63 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     ...(setupEnabled ? { confirmation: form.get("confirmation") } : {}),
                   },
                 });
-              csrfRef.current = r.csrf;
-              setSetupEnabled(false);
-              setCsrf(r.csrf);
-              formElement.reset();
-              await refresh();
-            } catch (err) {
-              formElement.reset();
-              setLoginError(errorMessage(err));
-              api("/setup/status").then((s) => setSetupEnabled(s.enabled)).catch(() => setSetupEnabled(null));
-            } finally {
-              setAuthBusy(false);
-            }
-          }}
-        >
-          <label>
-            사용자 이름
-            <input name="username" autoComplete="username" defaultValue="owner" maxLength={setupEnabled ? 64 : undefined} pattern={setupEnabled ? "[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}" : undefined} required />
-          </label>
-          <label>
-            비밀번호
-            <input name="password" type="password" autoComplete={setupEnabled ? "new-password" : "current-password"} minLength={setupEnabled ? 16 : undefined} maxLength={setupEnabled ? 1024 : undefined} required />
-          </label>
-          {setupEnabled && <label>비밀번호 확인<input name="confirmation" type="password" autoComplete="new-password" minLength={16} maxLength={1024} required /><small>16자 이상 입력하세요.</small></label>}
-          <Button className="pri" type="submit" disabled={authBusy}>
-            {authBusy ? "처리 중…" : setupEnabled ? "소유자 계정 만들기" : "로그인"}
-          </Button>
-        </form>}
+                csrfRef.current = r.csrf;
+                setSetupEnabled(false);
+                setCsrf(r.csrf);
+                formElement.reset();
+                await refresh();
+              } catch (err) {
+                formElement.reset();
+                setLoginError(errorMessage(err));
+                api("/setup/status")
+                  .then((s) => setSetupEnabled(s.enabled))
+                  .catch(() => setSetupEnabled(null));
+              } finally {
+                setAuthBusy(false);
+              }
+            }}
+          >
+            <label>
+              사용자 이름
+              <input
+                name="username"
+                autoComplete="username"
+                defaultValue="owner"
+                maxLength={setupEnabled ? 64 : undefined}
+                pattern={setupEnabled ? "[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}" : undefined}
+                required
+              />
+            </label>
+            <label>
+              비밀번호
+              <input
+                name="password"
+                type="password"
+                autoComplete={setupEnabled ? "new-password" : "current-password"}
+                minLength={setupEnabled ? 16 : undefined}
+                maxLength={setupEnabled ? 1024 : undefined}
+                required
+              />
+            </label>
+            {setupEnabled && (
+              <label>
+                비밀번호 확인
+                <input
+                  name="confirmation"
+                  type="password"
+                  autoComplete="new-password"
+                  minLength={16}
+                  maxLength={1024}
+                  required
+                />
+                <small>16자 이상 입력하세요.</small>
+              </label>
+            )}
+            <Button className="pri" type="submit" disabled={authBusy}>
+              {authBusy ? "처리 중…" : setupEnabled ? "소유자 계정 만들기" : "로그인"}
+            </Button>
+          </form>
+        )}
         <p role="alert">{loginError}</p>
       </main>
     );

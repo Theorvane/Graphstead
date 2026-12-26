@@ -6,6 +6,8 @@ from .infra.storage import db, graph, s3, embed, vector, embedding_version, MODE
 def links(body):
     return targets(body)
 def initialize():
+    from .owner_setup import environment_hash, initialize_setup
+    owner_hash=environment_hash()
     with db() as c:
         c.execute('CREATE EXTENSION IF NOT EXISTS vector')
         c.execute('CREATE EXTENSION IF NOT EXISTS pg_trgm')
@@ -18,6 +20,9 @@ def initialize():
         CREATE INDEX IF NOT EXISTS notes_trgm ON notes USING gin ((title || ' ' || body) gin_trgm_ops);''')
         from .migrations import migrate
         migrate(c)
+        # Record ownership in the migration transaction, before optional stores
+        # can fail startup. A retry without env credentials cannot reopen setup.
+        initialize_setup(owner_hash,c)
     client=s3()
     try: client.head_bucket(Bucket='wiki')
     except client.exceptions.ClientError: client.create_bucket(Bucket='wiki')
