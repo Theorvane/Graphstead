@@ -45,3 +45,7 @@ def migrate(c):
         from .workspace_migration import migrate_note_identity
         migrate_note_identity(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(7)')
+    if 8 not in done:
+        from .owner_setup import migrate_owner_setup
+        migrate_owner_setup(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(8)')

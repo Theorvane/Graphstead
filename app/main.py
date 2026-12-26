@@ -11,6 +11,7 @@ from . import read_service
 from .mcp_surface import mcp, surface, initialize_tokens
 from . import organization
 from . import jev
+from . import owner_setup
 from .access import AccessScope,PolicyBoundary,workspace,version
 from .domain.access import Principal
 from .workspace_migration import OWNER,DEFAULT,POLICY_LOCK
@@ -23,7 +24,7 @@ async def lifespan(app):
     # Startup waits for all stores, including Neo4j, without exposing errors.
     for _ in range(90):
         try:
-            initialize(); initialize_tokens(); break
+            initialize(); initialize_tokens(); owner_setup.initialize_setup(OWNER_HASH); break
         except Exception: time.sleep(2)
     else: raise RuntimeError('Storage initialization failed')
     async with mcp.session_manager.run():
@@ -34,6 +35,7 @@ app.mount('/mcp',surface)
 app.mount('/static',StaticFiles(directory='app/static'),name='static')
 ph=PasswordHasher()
 ORIGIN=os.environ['ORIGIN']
+OWNER_HASH=owner_setup.environment_hash()
 
 def digest(token): return hashlib.sha256(token.encode()).hexdigest()
 def current(request:Request):
@@ -53,7 +55,7 @@ def write_guard(request:Request,session=Depends(current)):
 async def security(request,call_next):
     # Reject unknown hosts even when the app is reached on an internal network.
     if request.headers.get('host')!=ORIGIN.split('://',1)[1]:
-        return Response('Unknown host',status_code=400)
+        return Response('Unknown host',status_code=400,headers={'Cache-Control':'no-store'})
     request.state.style_nonce=secrets.token_urlsafe(24)
     response=await call_next(request)
     response.headers.update({
@@ -81,16 +83,11 @@ def home(request:Request): return open('app/static/index.html').read().replace('
 def login(request:Request,body:dict):
     # JSON-only + exact Origin prevents login CSRF. No cross-origin policy.
     if request.headers.get('origin')!=ORIGIN: raise HTTPException(403,'Origin denied')
-    ip=request.headers.get('x-real-ip',request.client.host)
-    with db() as c:
-        c.execute("DELETE FROM attempts WHERE at<now()-interval '10 minutes'")
-        count=c.execute("SELECT count(*) AS n FROM attempts WHERE ip=%s",(ip,)).fetchone()['n']
-        if count>=10: raise HTTPException(429,'Try again after ten minutes')
-        c.execute('INSERT INTO attempts(ip) VALUES(%s)',(ip,))
+    owner_setup.throttle(request)
     with db() as c:
         user=c.execute('SELECT * FROM app_users WHERE username=%s AND NOT disabled',(str(body.get('username','')),)).fetchone()
     encoded=user['password_hash'] if user else None
-    if user and str(user['id'])==OWNER and encoded is None:encoded=base64.b64decode(os.environ['OWNER_PASSWORD_HASH_B64']).decode()
+    if user and str(user['id'])==OWNER and encoded is None:encoded=OWNER_HASH
     try: valid=bool(encoded) and ph.verify(encoded,str(body.get('password','')))
     except Exception: valid=False
     if not valid:
@@ -253,6 +250,7 @@ async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
 
 from .workspace_api import register_workspace_api
 register_workspace_api(app,current,write_guard,ph)
+owner_setup.register(app,ORIGIN,OWNER_HASH,digest,version)
 # Add last so the exposure lock surrounds security middleware's body iterator
 # and the actual outer ASGI send, not an internal middleware memory channel.
 app.add_middleware(PolicyBoundary)

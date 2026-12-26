@@ -22,7 +22,7 @@ export function createHttpClient({
     const headers: Record<string, string> = { ...options.headers };
     let body = options.body;
     if (options.method && options.method !== "GET") {
-      headers["X-CSRF"] = getCsrf() || "";
+      headers["X-CSRF"] ??= getCsrf() || "";
       if (!(body instanceof FormData)) {
         headers["Content-Type"] = "application/json";
         body = JSON.stringify(body || {});
