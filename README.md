@@ -12,7 +12,7 @@
   <a href="docs/architecture.md#workspace-access"><img src="https://img.shields.io/badge/access-private_by_default-141416" alt="Private by default"></a>
 </p>
 
-<!-- HERO_IMAGE -->
+![Graphstead block editor with the Diagonal Grid mark, note library and connection panel](docs/assets/readme/workspace-editor.png)
 
 ## Overview
 
@@ -41,7 +41,43 @@ Screenshots show the implemented web app with a disposable synthetic library.
 The English notes and example identities are demonstration content, not a real
 workspace. Some interface labels are currently Korean.
 
-<!-- SHOWCASE_IMAGES -->
+<details>
+<summary><strong>Connected preview, wiki links and backlinks</strong></summary>
+
+Read the rendered note while keeping its incoming and outgoing context nearby.
+
+![Light-theme note preview with wiki links, a connection graph and backlinks](docs/assets/readme/connected-preview.png)
+</details>
+
+<details>
+<summary><strong>Search with section-level evidence</strong></summary>
+
+Hybrid results show matching passages, section anchors, revisions and source
+ranges. Open the passage or copy a stable citation link.
+
+![Hybrid search for canonical storage with a selected section and citation details](docs/assets/readme/search-citations.png)
+</details>
+
+<details>
+<summary><strong>A private workspace for invited members</strong></summary>
+
+An invited editor reads the demonstration handbook and permitted library. The
+owner-only planning note is absent from this member's sidebar. This is the actual
+reading workspace, **not a member-administration screen**: membership and note
+permissions are currently managed through the API.
+
+![Invited member reading a team handbook in the default private workspace](docs/assets/readme/member-workspace.png)
+</details>
+
+<details>
+<summary><strong>Reading on a narrow screen</strong></summary>
+
+The same handbook at a 390px viewport.
+
+<img src="docs/assets/readme/mobile-reading.png" width="390" alt="Mobile-width handbook preview with linked notes and private-collaboration guidance">
+</details>
+
+[Capture provenance and scope](docs/assets/readme/capture-notes.md).
 
 ## Quickstart
 
