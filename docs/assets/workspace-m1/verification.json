@@ -1,7 +1,7 @@
 {
-  "application_source_sha": "1de3bff6730121d4d29fa2e8cccec006dd5c5435",
+  "application_source_sha": "b470bc538f3f24d807671dcde8cd853b071ca60d",
   "shell_browser": {
-    "head": "1de3bff6730121d4d29fa2e8cccec006dd5c5435",
+    "head": "b470bc538f3f24d807671dcde8cd853b071ca60d",
     "checks": [
       "only loopback fixture targeted",
       "English synthetic demo loaded",
@@ -14,10 +14,19 @@
       "desktop sidebar reopens",
       "pin uses existing visible UUID",
       "pinned group collapses",
+      "parent IDs render an actual nested page level",
+      "parent page collapses its own children",
+      "parent page keyboard expansion enters its child",
+      "child ArrowLeft focuses its actual parent",
+      "filter retains matching child with its visible parent",
+      "child breadcrumb includes its visible parent page",
+      "disabled subpage plus cannot navigate or create a page",
       "notebook group collapses",
       "keyboard notebook expand remains available",
       "search dismissal restores trigger focus",
       "inspector opens without navigation",
+      "edit title returns from graph view to the document",
+      "edit title from graph focuses the real title field",
       "unsupported access action is honest and disabled",
       "title edit marks the current page dirty",
       "dirty navigation requires confirmation",
@@ -119,6 +128,7 @@
       "390px dark: loaded original brand asset",
       "new page shows the genuine empty editor and prompt",
       "new page focuses its title",
+      "new unsaved page reports Draft rather than Saved",
       "pins are session-view memory and do not survive reload"
     ],
     "contrast": [
@@ -773,8 +783,163 @@
     ],
     "pass": true
   },
+  "additional_actual_state_contrast": {
+    "source_revision": "b470bc538f3f24d807671dcde8cd853b071ca60d",
+    "method": [
+      "Existing contrastState function, trusted Orca focus/theme/drawer actions on actual parent disclosure controls",
+      "Existing contrastState function on actual dirty-save and authenticated manual-tag states through trusted Orca input/theme actions"
+    ],
+    "results": [
+      {
+        "label": "1440px light parent disclosure focus",
+        "selector": "#side .doc[aria-current=page] .page-expander",
+        "foreground": "rgb(234, 28, 111)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 3.89,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px light parent disclosure icon",
+        "selector": "#side .doc[aria-current=page] .page-expander .ic",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 6.03,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px dark parent disclosure focus",
+        "selector": "#side .doc[aria-current=page] .page-expander",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 5.6,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px dark parent disclosure icon",
+        "selector": "#side .doc[aria-current=page] .page-expander .ic",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 6.39,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px light parent disclosure focus",
+        "selector": ".drawer .doc[aria-current=page] .page-expander",
+        "foreground": "rgb(234, 28, 111)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 3.89,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px light parent disclosure icon",
+        "selector": ".drawer .doc[aria-current=page] .page-expander .ic",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 6.03,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px dark parent disclosure focus",
+        "selector": ".drawer .doc[aria-current=page] .page-expander",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 5.6,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px dark parent disclosure icon",
+        "selector": ".drawer .doc[aria-current=page] .page-expander .ic",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 6.39,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px light actual dirty save pill",
+        "selector": ".save",
+        "foreground": "rgb(154, 74, 6)",
+        "background": "rgb(254, 246, 231)",
+        "ratio": 5.83,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light actual manual tag",
+        "selector": ".page-metadata .tag",
+        "foreground": "rgb(176, 15, 80)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 6.29,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark actual dirty save pill",
+        "selector": ".save",
+        "foreground": "rgb(251, 191, 36)",
+        "background": "rgb(61, 48, 22)",
+        "ratio": 7.7,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark actual manual tag",
+        "selector": ".page-metadata .tag",
+        "foreground": "rgb(255, 138, 184)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 7.96,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light actual dirty save pill",
+        "selector": ".save",
+        "foreground": "rgb(154, 74, 6)",
+        "background": "rgb(254, 246, 231)",
+        "ratio": 5.83,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light actual manual tag",
+        "selector": ".page-metadata .tag",
+        "foreground": "rgb(176, 15, 80)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 6.29,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark actual dirty save pill",
+        "selector": ".save",
+        "foreground": "rgb(251, 191, 36)",
+        "background": "rgb(61, 48, 22)",
+        "ratio": 7.7,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark actual manual tag",
+        "selector": ".page-metadata .tag",
+        "foreground": "rgb(255, 138, 184)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 7.96,
+        "minimum": 4.5,
+        "pass": true
+      }
+    ],
+    "body_unchanged": true,
+    "pass": true
+  },
   "editor_browser": {
-    "source_revision": "1de3bff6730121d4d29fa2e8cccec006dd5c5435",
+    "source_revision": "b470bc538f3f24d807671dcde8cd853b071ca60d",
     "passed": true,
     "checks": [
       "login includes both exact theme brand assets",
@@ -2154,11 +2319,11 @@
     ]
   },
   "local_checks": {
-    "setup": "Python 3.12 and Node 22 exact locks installed",
+    "setup": "Python 3.12 and Node 22 exact locks installed; no dependency or lock changes",
     "biome": "format:check, lint and check:biome passed",
     "make_check": {
       "passed": true,
-      "boundary_client_navigation_tests": 12,
+      "boundary_client_navigation_hierarchy_tests": 18,
       "block_session_tests": 7,
       "python_tests": 21,
       "lossless_fixtures": 7
@@ -2169,5 +2334,5 @@
       "production_docker_image": true
     }
   },
-  "scope": "Synthetic loopback data only; no remote system, real note, provider, merge or deployment"
+  "scope": "Synthetic loopback data only; no remote system, real note, provider, approval, merge or deployment"
 }
