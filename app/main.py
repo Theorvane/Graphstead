@@ -14,6 +14,11 @@ from .mcp_surface import mcp, surface, initialize_tokens
 from . import organization
 from . import jev
 from . import owner_setup
+from . import auth_settings
+from . import share_links
+from . import plugins_api
+from . import agent_api
+from . import databases_api
 from . import knowledge_service
 from .access import AccessScope,PolicyBoundary,workspace,version
 from .domain.access import Principal
@@ -44,9 +49,20 @@ def digest(token): return hashlib.sha256(token.encode()).hexdigest()
 def current(request:Request):
     token=request.cookies.get('__Host-wiki','')
     with db() as c:
-        row=c.execute('SELECT s.* FROM sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token=%s AND s.expires>now() AND NOT u.disabled',(digest(token),)).fetchone()
-    if not row: raise HTTPException(401,'Login required')
-    row['scope']=AccessScope(Principal(str(row['user_id']),workspace(request.headers.get('x-workspace-id'))),state=request.scope.setdefault('state',{}))
+        row=c.execute('SELECT s.*, u.username, u.display_name FROM sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token=%s AND s.expires>now() AND NOT u.disabled',(digest(token),)).fetchone()
+        if not row: raise HTTPException(401,'Login required')
+        header_wid=request.headers.get('x-workspace-id')
+        if header_wid:
+            wid=workspace(header_wid)
+        else:
+            mem=c.execute('''SELECT workspace_id FROM workspace_members WHERE user_id=%s
+              ORDER BY (workspace_id=%s) DESC, (role='owner') DESC, workspace_id LIMIT 1''',
+              (row['user_id'],DEFAULT)).fetchone()
+            wid=str(mem['workspace_id']) if mem else DEFAULT
+        role_row=c.execute('SELECT role FROM workspace_members WHERE workspace_id=%s AND user_id=%s',(wid,row['user_id'])).fetchone()
+    row['workspace_id']=wid
+    row['role']=role_row['role'] if role_row else None
+    row['scope']=AccessScope(Principal(str(row['user_id']),wid),state=request.scope.setdefault('state',{}))
     request.state.auth_session=row['token']
     return row
 def write_guard(request:Request,session=Depends(current)):
@@ -69,7 +85,7 @@ async def security(request,call_next):
     return response
 
 def credential_route(request):
-    return request.url.path == '/api/login' or request.url.path.startswith('/api/setup/')
+    return request.url.path in ('/api/login','/api/signup') or request.url.path.startswith('/api/setup/')
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request,error):
@@ -93,6 +109,10 @@ async def duplicate(r,e): return JSONResponse({'detail':'Title already exists'},
 @app.get('/',response_class=HTMLResponse)
 def home(request:Request): return open('app/static/index.html').read().replace('__STYLE_NONCE__',request.state.style_nonce)
 
+@app.get('/s/{token}',response_class=HTMLResponse)
+def shared_page_shell(token:str,request:Request):
+    return open('app/static/index.html').read().replace('__STYLE_NONCE__',request.state.style_nonce)
+
 @app.post('/api/login')
 def login(request:Request,body:dict):
     # JSON-only + exact Origin prevents login CSRF. No cross-origin policy.
@@ -110,14 +130,27 @@ def login(request:Request,body:dict):
     with db() as c:
         c.execute('DELETE FROM sessions WHERE expires<now()')
         c.execute("INSERT INTO sessions(token,csrf,expires,user_id) VALUES(%s,%s,now()+interval '12 hours',%s)",(digest(token),csrf,user['id']))
+        mem=c.execute('''SELECT workspace_id,role FROM workspace_members WHERE user_id=%s
+          ORDER BY (workspace_id=%s) DESC, (role='owner') DESC, workspace_id LIMIT 1''',(user['id'],DEFAULT)).fetchone()
         request.state.policy_version=version(c)
         request.state.auth_session=digest(token)
-    res=JSONResponse({'csrf':csrf})
+    res=JSONResponse({
+        'csrf':csrf,
+        'user':{'id':str(user['id']),'username':user['username'],'display_name':user['display_name'],'is_admin':str(user['id'])==OWNER},
+        'workspace_id':str(mem['workspace_id']) if mem else DEFAULT,
+        'role':mem['role'] if mem else None,
+    })
     res.set_cookie('__Host-wiki',token,secure=True,httponly=True,samesite='strict',max_age=43200,path='/')
     return res
 
 @app.get('/api/session')
-def session(row=Depends(current)): return {'csrf':row['csrf']}
+def session(row=Depends(current)):
+    return {
+        'csrf':row['csrf'],
+        'user':{'id':str(row['user_id']),'username':row['username'],'display_name':row['display_name'],'is_admin':str(row['user_id'])==OWNER},
+        'workspace_id':row['workspace_id'],
+        'role':row['role'],
+    }
 @app.post('/api/logout')
 def logout(request:Request,row=Depends(write_guard)):
     with db() as c:
@@ -132,7 +165,7 @@ note_service=NoteService(save,read_service.read_note)
 def notes(row=Depends(current)):
     suffix,params=read_service.allowed_sql(row['scope'],'n.id')
     with db() as c:
-        return c.execute("SELECT n.id,n.title,n.rev,n.indexed,n.updated,n.workspace_id,n.parent_id,n.restricted,CASE WHEN cardinality(m.categories)>0 THEN m.categories[1] WHEN position(': ' in n.title)>0 THEN split_part(n.title,': ',1) ELSE '문서' END AS notebook FROM notes n LEFT JOIN manual_annotations m ON m.note_id=n.id WHERE NOT n.deleted"+suffix+" ORDER BY n.title LIMIT 5000",params).fetchall()
+        return c.execute("SELECT n.id,n.title,n.rev,n.indexed,n.updated,n.workspace_id,n.parent_id,n.restricted,n.icon,n.cover,CASE WHEN cardinality(m.categories)>0 THEN m.categories[1] WHEN position(': ' in n.title)>0 THEN split_part(n.title,': ',1) ELSE '문서' END AS notebook FROM notes n LEFT JOIN manual_annotations m ON m.note_id=n.id WHERE NOT n.deleted AND n.workspace_id=%s"+suffix+" ORDER BY n.title LIMIT 5000",[row['scope'].principal.workspace_id]+params).fetchall()
 @app.get('/api/notes/{nid}')
 def note(nid:str,row=Depends(current)):
     n=read_service.read_note(nid,row['scope'])
@@ -147,8 +180,50 @@ def update(nid:str,body:dict,row=Depends(write_guard)):
 @app.delete('/api/notes/{nid}')
 def delete(nid:str,body:dict,row=Depends(write_guard)):
     n=read_service.read_note(nid,row['scope'])
+    if str(n['workspace_id'])!=row['scope'].principal.workspace_id:
+        raise HTTPException(403,'Only workspace members may delete this note')
     save(n['title'],n['body'],nid,body.get('rev'),deleted=True,scope=row['scope'])
     return {'ok':True}
+
+@app.put('/api/notes/{nid}/meta')
+def update_note_meta(nid:str,body:dict,row=Depends(write_guard)):
+    scope=row['scope']
+    icon=body.get('icon')
+    cover=body.get('cover')
+    if icon is not None and (not isinstance(icon,str) or len(icon)>16):
+        raise ValueError('Invalid icon')
+    if cover is not None and (not isinstance(cover,str) or len(cover)>64):
+        raise ValueError('Invalid cover')
+    with mutation(scope,False) as c:
+        nid=scope.require(nid,'write',c)
+        cur=c.execute('SELECT icon,cover FROM notes WHERE id=%s AND NOT deleted',(nid,)).fetchone()
+        if not cur: raise LookupError('Note not found')
+        next_icon=cur['icon'] if icon is None else icon
+        next_cover=cur['cover'] if cover is None else cover
+        c.execute('UPDATE notes SET icon=%s,cover=%s WHERE id=%s',(next_icon,next_cover,nid))
+    return {'id':nid,'icon':next_icon,'cover':next_cover}
+
+@app.post('/api/notes/{nid}/duplicate')
+def duplicate_note(nid:str,body:dict,row=Depends(write_guard)):
+    scope=row['scope']
+    source=read_service.read_note(nid,scope)
+    suffix=str(body.get('suffix',' (Copy)') if isinstance(body,dict) else ' (Copy)')[:24]
+    base_title=source['title']
+    parent_id=str(source['parent_id']) if source.get('parent_id') and str(source['workspace_id'])==scope.principal.workspace_id else None
+    new_id=None
+    for attempt in range(1,20):
+        candidate=(base_title+suffix if attempt==1 else f'{base_title}{suffix} {attempt}')[:200]
+        try:
+            new_id=save(candidate,source['body'],scope=scope,parent_id=parent_id)
+            break
+        except UniqueViolation:
+            continue
+    if not new_id:
+        raise RuntimeError('Could not choose a unique copy title')
+    if source.get('icon') or source.get('cover'):
+        with mutation(scope,False) as c:
+            c.execute('UPDATE notes SET icon=%s,cover=%s WHERE id=%s',(source.get('icon',''),source.get('cover',''),new_id))
+    return {'id':new_id}
 @app.post('/api/preview')
 def preview(body:dict,row=Depends(write_guard)):
     return render_preview(body,lambda target:read_service.resolve_note(target,row['scope']))
@@ -272,7 +347,12 @@ async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
 
 from .workspace_api import register_workspace_api
 register_workspace_api(app,current,write_guard,ph)
+share_links.register_share_links(app,ORIGIN,current,write_guard)
+plugins_api.register_plugins_api(app,current,write_guard)
+agent_api.register_agent_api(app,current,write_guard)
+databases_api.register_databases_api(app,current,write_guard)
 owner_setup.register(app,ORIGIN,OWNER_HASH,digest,version)
+auth_settings.register_signup(app,ORIGIN,OWNER_HASH,ph,digest,version)
 # Add last so the exposure lock surrounds security middleware's body iterator
 # and the actual outer ASGI send, not an internal middleware memory channel.
 app.add_middleware(PolicyBoundary)

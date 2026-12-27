@@ -20,7 +20,7 @@ export function inspectSource(name, text, core = false) {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
       const target = node.moduleSpecifier.text;
       if (core) assert.ok(target.startsWith('../contracts/') || target.startsWith('../domain/') || target.startsWith('./'), `${name}: core dependency ${target}`);
-      else assert.ok(target.startsWith('.') || /^(react(?:-dom)?(?:\/.*)?|@radix-ui\/.*|@milkdown\/.*|get-nonce)$/.test(target), `${name}: renderer dependency ${target}`);
+      else assert.ok(target.startsWith('.') || /^(react(?:-dom)?(?:\/.*)?|@radix-ui\/.*|@milkdown\/.*|get-nonce|i18next|react-i18next)$/.test(target), `${name}: renderer dependency ${target}`);
       assert.ok(!/app\/|infra\/|secrets|node:|electron|dotenv/.test(target), `${name}: privileged dependency ${target}`);
     }
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) assert.fail(`${name}: dynamic imports need explicit review`);

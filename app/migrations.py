@@ -57,3 +57,29 @@ def migrate(c):
         from .knowledge_migration import migrate as migrate_knowledge
         migrate_knowledge(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(10)')
+    if 11 not in done:
+        from .auth_settings import migrate_auth_and_sharing
+        migrate_auth_and_sharing(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(11)')
+    if 12 not in done:
+        c.execute("""
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS icon text NOT NULL DEFAULT '';
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS cover text NOT NULL DEFAULT '';
+        """)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(12)')
+    if 13 not in done:
+        from .share_links import migrate_share_links
+        migrate_share_links(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(13)')
+    if 14 not in done:
+        from .plugins_api import migrate_plugins
+        migrate_plugins(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(14)')
+    if 15 not in done:
+        from .agent_api import migrate_agent_settings
+        migrate_agent_settings(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(15)')
+    if 16 not in done:
+        from .databases_api import migrate_databases
+        migrate_databases(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(16)')

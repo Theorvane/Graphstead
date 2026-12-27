@@ -26,7 +26,7 @@ export function createWorkspaceService(client: WikiClient): WorkspaceService {
         body: {
           title: note.title,
           body,
-          ...(note.id ? { rev: note.rev } : {}),
+          ...(note.id ? { rev: note.rev } : note.parent_id ? { parent_id: note.parent_id } : {}),
         },
       });
       return client<Note>("/notes/" + result.id);

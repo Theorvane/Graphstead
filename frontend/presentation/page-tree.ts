@@ -91,3 +91,28 @@ export function pageRows(
   }
   return rows;
 }
+
+/** Return true when moving `noteId` under `targetParentId` (or root when null) is acyclic and changes parent. */
+export function canReparent(
+  notes: readonly NoteSummary[],
+  noteId: string,
+  targetParentId: string | null,
+): boolean {
+  if (!noteId || noteId === targetParentId) return false;
+  const byId = new Map(notes.map((n) => [n.id, n]));
+  const current = byId.get(noteId);
+  if (!current) return false;
+  const currentParent =
+    current.parent_id && byId.has(current.parent_id) ? current.parent_id : null;
+  if (currentParent === targetParentId) return false;
+  if (targetParentId === null) return true;
+  if (!byId.has(targetParentId)) return false;
+  const seen = new Set<string>();
+  let cursor: string | null = targetParentId;
+  while (cursor && !seen.has(cursor)) {
+    if (cursor === noteId) return false;
+    seen.add(cursor);
+    cursor = byId.get(cursor)?.parent_id ?? null;
+  }
+  return true;
+}
