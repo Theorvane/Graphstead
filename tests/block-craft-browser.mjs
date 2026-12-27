@@ -215,6 +215,7 @@ try {
         const tokens=read('[...document.querySelectorAll(".cm-line")].flatMap((line,i)=>[...line.children].map((n,j)=>".cm-line:nth-child("+(i+1)+") > span:nth-child("+(j+1)+")"))');
         for(const selector of tokens) measure(selector);
         check(`${width} ${theme} comment syntax is visibly highlighted`, read('[...document.querySelectorAll(".cm-line span")].some(n=>n.textContent.includes("observation") && getComputedStyle(n).fontStyle==="italic")'));
+        check(`${width} ${theme} code content and tools are inside the visible scroll area`, read('(()=>{const area=document.querySelector(".scroll").getBoundingClientRect();return [".cm-content",".milkdown-code-block .tools"].every(selector=>{const r=document.querySelector(selector).getBoundingClientRect();return r.top>=area.top && r.bottom<=area.bottom && r.left>=0 && r.right<=innerWidth})})()'));
         report.captures.push({width,theme,surface:"code",capture:act("screenshot")});
         key("Escape");
       }

@@ -432,6 +432,16 @@ try {
     await page.waitForFunction(() => window.testRaw.includes("X"));
     assert.equal(await source(), codeSource.replace("const point", "const Xpoint"), `${width}px preview click code-local caret/source`);
     check(`${width}px preview click restores code-local caret and exact source neighbors`, true);
+    await load("Paragraph above code.\n\n".repeat(8) + code);
+    await page.locator('.blk[data-t="code"]').press("Enter");
+    await page.locator(".cm-content").waitFor();
+    await page.waitForFunction(() => {
+      return [".cm-content", ".milkdown-code-block .tools"].every(selector => {
+        const rect = document.querySelector(selector)?.getBoundingClientRect();
+        return rect && rect.top >= 0 && rect.bottom <= innerHeight;
+      });
+    });
+    check(`${width}px keyboard code activation scrolls its content and tools into view`, true);
     await load("- [ ] A task"); await page.locator(".blk").first().press("Enter");
     await page.locator(".list-item .label-wrapper").click();
     await page.waitForFunction(() => /\[[xX]\]/.test(window.testRaw));

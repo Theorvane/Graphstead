@@ -251,7 +251,9 @@ function SliceEditor({
               const length = view.state.doc.firstChild?.content.size ?? 0;
               const anchor = 1 + Math.max(0, Math.min(activation.offset ?? 0, length));
               view.dispatch(
-                view.state.tr.setSelection(TextSelection.create(view.state.doc, anchor)),
+                view.state.tr
+                  .setSelection(TextSelection.create(view.state.doc, anchor))
+                  .scrollIntoView(),
               );
               view.focus();
             });
