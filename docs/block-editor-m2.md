@@ -1,6 +1,6 @@
 # M2 block editor
 
-Issue [#32](https://github.com/Theorvane/Graphstead/issues/32), draft PR [#33](https://github.com/Theorvane/Graphstead/pull/33). Initial fetched base: `784e7fd73233219b369884f0f89cf24c40972be2` (merged M1 #23). Synchronized fetched docs #28 at `4f290b42fe580e92652df4395a48582507607efc`. M1's compatible 12-character owner policy remains unchanged; the squash merge need not retain main's commit ancestry. Frontend-only scope, no C1/C2 protocol changes.
+Issue [#32](https://github.com/Theorvane/Graphstead/issues/32), draft PR [#33](https://github.com/Theorvane/Graphstead/pull/33). Initial fetched base: `784e7fd73233219b369884f0f89cf24c40972be2` (merged M1 #23). Synchronized fetched docs #28 at `4f290b42fe580e92652df4395a48582507607efc`. M1's compatible 12-character owner policy remains unchanged; the squash merge need not retain main's commit ancestry. Synchronized merged C1 #26 from fetched `dev` at `b8e70674b64cd74b635814a6624cd1deba90c220` without conflicts. C1 remains default-off; this feature adds no C1/C2 protocol changes.
 
 ## Architecture and compatibility plan
 
@@ -38,4 +38,8 @@ Reviewed current official [Crepe guide](https://milkdown.dev/docs/guide/using-cr
 
 ## Verification
 
-Final implementation checks, after captures, CI and independent review evidence pending. Baseline real-service/API/workspace-access/owner-setup acceptance and four before captures passed at `299549d2a31068ec8764611d9f66d5114bbe8674`. Owned baseline project `graphstead-acceptance-f997911c` was receipt-cleaned: zero owned containers, volumes and networks; fixture browser profile/tab and bridge closed. Final acceptance has a coordinator reservation but has not started. No existing or live system is accessed.
+Integrated source at `f3bb0eb3deb7111c2020825857f5049b7f006deb` passed setup, strict/Biome/boundary/Markdown/unit checks and the local image build. Fresh integrated browser/service acceptance, final captures, pull-request CI and independent review remain pending. No backend or shared acceptance-harness changes belong to the M2 diff against synchronized dev.
+
+Historical evidence is not integrated-head proof: baseline acceptance and four before captures passed at `299549d2a31068ec8764611d9f66d5114bbe8674`; real services/API/access/setup (250 checks), editor browser (83 checks), and the four-size/theme visual matrix passed at `4fa8b6e76740331dbb54976d1f94fce147148134`. Those provisional after captures are withheld pending fresh integrated acceptance. Later table/checklist saves preserved exact surrounding source, but the code-caret case was blocked before note creation by a database advisory-lock wait in the retained fixture. The holder was idle in transaction; its complete session/query correlation was not captured before the eventual HTTP 504. The lock remains unresolved, and unchanged backend bytes do not rule out a backend defect. A bounded request timeout now records redacted read-only database wait diagnostics if this recurs.
+
+All owned retained stacks were receipt-cleaned with zero remaining owned containers, volumes and networks; browser tabs/profiles and bridges were closed. The latest project was `graphstead-acceptance-d45631f1`. Its slot was explicitly released to the coordinator for A1. Fresh M2 runtime acceptance waits for the next coordinator grant; no existing or live system is accessed.
