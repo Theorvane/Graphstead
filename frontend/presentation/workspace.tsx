@@ -593,7 +593,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     if (
       active !== document.body &&
       active !== pending.button &&
-      active !== source.current &&
       active !== document.querySelector('[aria-label="Toggle knowledge inspector"]')
     )
       return;

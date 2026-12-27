@@ -1,6 +1,8 @@
 /** M3 synthetic browser acceptance against a disposable local acceptance receipt.
  * Set GRAPHSTEAD_BROWSER_CLI to the browser automation CLI (tab, eval, click commands).
- * Run: GRAPHSTEAD_ACCEPTANCE_RECEIPT=/protected/temp/receipt.json node tests/editor-browser.mjs
+ * Also set GRAPHSTEAD_PLAYWRIGHT_MODULE and GRAPHSTEAD_CHROMIUM as for the isolated
+ * browser suite: focused-document keyboard contrast uses a native Chromium context.
+ * Run: GRAPHSTEAD_ACCEPTANCE_RECEIPT=/protected/temp/receipt.json node tests/workspace-m3-browser.mjs
  * Only loopback TLS fixtures are accepted. No production fixtures or OS IME are used.
  */
 import assert from "node:assert/strict";
@@ -91,6 +93,7 @@ function contrastProbe(selector, kind) {
 report.contrast=[];
 function contrast(selector,kind='text'){const result=read(`(${contrastProbe.toString()})(${JSON.stringify(selector)},${JSON.stringify(kind)})`);report.contrast.push(result);check(`${selector} ${kind} contrast ≥ ${result.minimum}:1`,result.pass);}
 const output="test-results/m3-search/real";
+let nativeBrowser;
 mkdirSync(output,{recursive:true});
 report.captures=[];
 async function create(title,body) {const note=await api('POST','/notes',{title,body});created.push(note.id);return note.id;}
@@ -104,7 +107,44 @@ function capture(width,theme,surface) {report.captures.push({width,theme,surface
 function bounds(selector,width,height) {
   return read(`(()=>{const r=document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect();return !!r&&r.left>=-1&&r.right<=${width}+1&&r.top>=-1&&r.bottom<=${height}+1})()`);
 }
+async function nativeFocus(width,theme,filter,noteId) {
+  const context=await nativeBrowser.newContext({viewport:{width,height:width===390?844:900},deviceScaleFactor:1});
+  try{
+    // Reuse this controller's legitimately issued owner session; no extra login.
+    await context.addCookies([{name:'wiki-editor',value:cookie.slice(cookie.indexOf('=')+1),url:proxy,httpOnly:true,sameSite:'Strict'}]);
+    await context.addInitScript(theme=>localStorage.setItem('wiki-theme',theme),theme);
+    const nativePage=await context.newPage();await nativePage.goto(proxy);await nativePage.locator('#app').waitFor();
+    await nativePage.keyboard.press('Control+k');await nativePage.locator('.q input').fill(filter);
+    await nativePage.evaluate(()=>document.addEventListener('keydown',function capture(event){if(event.key==='Tab'){window.__m3TrustedTab=event.isTrusted;document.removeEventListener('keydown',capture,true)}},true));
+    await nativePage.keyboard.press('Tab');await nativePage.keyboard.press('Tab');
+    const focus=await nativePage.locator('.command-scope button[aria-pressed=true]').evaluate(button=>({documentFocused:document.hasFocus(),active:button===document.activeElement,focusVisible:button.matches(':focus-visible'),keyboardTrusted:window.__m3TrustedTab}));
+    (report.keyboardFocus??=[]).push({width,theme,...focus});
+    check(`${width} ${theme} native focused-document Tab reaches the scope button`,focus.documentFocused&&focus.active&&focus.focusVisible&&focus.keyboardTrusted===true);
+    const sample=await nativePage.evaluate(`(${contrastProbe.toString()})('.command-scope button[aria-pressed=true]','focus')`);
+    report.contrast.push({...sample,width,theme,surface:'native-keyboard'});check(`${width} ${theme} native keyboard focus contrast ≥3:1`,sample.pass);
+    const path=output+`/${width}-${theme}-keyboard-focus.png`;await nativePage.screenshot({path});report.captures.push({width,theme,surface:'keyboard-focus',capture:{path,format:'png',native:true}});
+    const selectedId=await nativePage.locator('.quick-page[aria-selected=true]').getAttribute('data-note-id');
+    await nativePage.locator('.q input').focus();await nativePage.keyboard.press('Enter');await nativePage.locator('#blocks').waitFor();
+    check(`${width} ${theme} native keyboard opens the actual stable note`,selectedId===noteId&&await nativePage.locator('#note-title').inputValue()===filter);
+    await nativePage.getByRole('button',{name:'Toggle knowledge inspector'}).click();
+    const inspector=width===390?'.sheet .ctx':'#context .ctx';
+    const summary=inspector+' .knowledge-section:nth-of-type(2) summary';await nativePage.locator(summary).waitFor();
+    await nativePage.evaluate(()=>{window.__m3TrustedInspectorTab=null;document.addEventListener('keydown',function capture(event){if(event.key==='Tab'){window.__m3TrustedInspectorTab=event.isTrusted;document.removeEventListener('keydown',capture,true)}},true)});
+    if(width===1440)await nativePage.keyboard.press('F6');
+    for(let step=0;step<12;step++){
+      if(await nativePage.locator(summary).evaluate(n=>n===document.activeElement))break;
+      await nativePage.keyboard.press('Tab');
+    }
+    const inspectorFocus=await nativePage.locator(summary).evaluate(n=>({documentFocused:document.hasFocus(),active:n===document.activeElement,focusVisible:n.matches(':focus-visible'),keyboardTrusted:window.__m3TrustedInspectorTab}));
+    (report.keyboardFocus??=[]).push({width,theme,surface:'inspector',...inspectorFocus});
+    check(`${width} ${theme} focused-document Tab reaches inspector disclosure`,inspectorFocus.documentFocused&&inspectorFocus.active&&inspectorFocus.focusVisible&&inspectorFocus.keyboardTrusted===true);
+    const inspectorSample=await nativePage.evaluate(`(${contrastProbe.toString()})(${JSON.stringify(summary)},'focus')`);
+    report.contrast.push({...inspectorSample,width,theme,surface:'native-keyboard'});check(`${width} ${theme} native inspector focus contrast ≥3:1`,inspectorSample.pass);
+  }finally{await context.close();}
+}
 try {
+  const {chromium}=await import(process.env.GRAPHSTEAD_PLAYWRIGHT_MODULE||'playwright');
+  nativeBrowser=await chromium.launch({headless:true,executablePath:process.env.GRAPHSTEAD_CHROMIUM});
   csrf=(await api('POST','/login',{username:access.username,password:access.password})).csrf;
   report.sourceRevision=(await api('GET','/status')).revision;
   report.testedHead=spawnSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).stdout.trim();
@@ -143,7 +183,8 @@ try {
     check(`${width} ${theme} quick switch has a live stable ID`,read(`document.querySelectorAll('.quick-page').length`)===1);
     check(`${width} ${theme} quick dialog fits viewport`,bounds('.search',width,height));capture(width,theme,'quick');
     contrast('.command-scope button[aria-pressed=true]');contrast('.command-scope button[aria-pressed=false]');contrast('.quick-page[aria-selected=true] b');contrast('.command-state');
-    act('focus','--selector','.command-scope button[aria-pressed=true]');contrast('.command-scope button[aria-pressed=true]','focus');act('focus','--selector','.search .q input');
+    await nativeFocus(width,theme,'M3 field journal '+suffix,alpha);
+    act('focus','--selector','.search .q input');
     key('Enter');wait('#blocks');act('wait','--fn',`document.querySelector('#note-title')?.value===${JSON.stringify('M3 field journal '+suffix)}`);
     click('[aria-label="Toggle knowledge inspector"]');
     const ctx=width===390?'.sheet .ctx':'#context .ctx';wait(ctx+' .tabs');click(ctx+' .tabs [role="tab"]:first-child');wait(ctx+' summary');
@@ -153,7 +194,7 @@ try {
     // The outgoing disclosure is the second native section after the graph.
     act('focus','--selector',summary);key('Enter');
     check(`${width} ${theme} outgoing keyboard collapse works`,read(`!document.querySelector(${JSON.stringify(summary)})?.parentElement.open`));key('Space');
-    contrast(summary);contrast(summary,'focus');
+    contrast(summary);
     capture(width,theme,'inspector');
     click(ctx+' .tabs [role="tab"]:last-child');
     const toc=ctx+' .toc button';wait(toc);click(toc);
@@ -193,6 +234,7 @@ try {
   report.passed=true;
 }catch(error){report.passed=false;report.failures.push(error.message);throw error;}
 finally{
+  if(nativeBrowser)await nativeBrowser.close();
   for(const id of created){try{const note=await api('GET','/notes/'+id);await api('DELETE','/notes/'+id,{rev:note.rev});}catch{/* own disposable fixtures only */}}
   try{await api('POST','/logout');}catch{}
   if(page){try{command(['tab','close','--page',page]);}catch{}}

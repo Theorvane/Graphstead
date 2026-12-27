@@ -4,6 +4,7 @@ import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { readFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 const require = createRequire(new URL("../frontend/package.json", import.meta.url));
 const { build } = require("esbuild");
 const { chromium } = await import(process.env.GRAPHSTEAD_PLAYWRIGHT_MODULE || "playwright");
@@ -46,6 +47,8 @@ const server = createServer((request, response) => {
 await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
 let browser, checks = 0;
 const check = (name, value) => { assert.ok(value, name); checks++; console.log("PASS " + name); };
+const luminance=color=>color.match(/[\d.]+/g).slice(0,3).map(Number).map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((sum,v,i)=>sum+v*[.2126,.7152,.0722][i],0);
+const contrast=(a,b)=>{const x=luminance(a),y=luminance(b);return(Math.max(x,y)+.05)/(Math.min(x,y)+.05)};
 try {
   browser = await chromium.launch({ headless: true, executablePath: process.env.GRAPHSTEAD_CHROMIUM });
   const page = await browser.newPage(); page.setDefaultTimeout(10000);
@@ -116,6 +119,15 @@ try {
     await input.press('Alt+End');const bounds=await page.locator('.search').boundingBox();
     check(`${width} ${theme} dialog fits viewport`,bounds.x>=0&&bounds.x+bounds.width<=width+1&&bounds.y>=0&&bounds.y+bounds.height<=(width===390?844:900)+1);
     check(`${width} ${theme} selection never scrolls underlying page`,await page.evaluate(()=>scrollY===0));
+    const target=page.getByRole('button',{name:'Quick switch',exact:true});
+    await input.focus();await page.evaluate(()=>document.addEventListener('keydown',function capture(e){if(e.key==='Tab'){window.fixture.trustedTab=e.isTrusted;document.removeEventListener('keydown',capture,true)}},true));
+    await page.keyboard.press('Tab');await page.keyboard.press('Tab');
+    const focus=await target.evaluate(n=>({documentFocused:document.hasFocus(),trusted:window.fixture.trustedTab,active:n===document.activeElement,visible:n.matches(':focus-visible'),outline:getComputedStyle(n).outlineStyle,width:getComputedStyle(n).outlineWidth,color:getComputedStyle(n).outlineColor,background:getComputedStyle(n).backgroundColor}));
+    check(`${width} ${theme} actual focused-document Tab has a visible outline`,focus.documentFocused&&focus.trusted&&focus.active&&focus.visible&&focus.outline!=='none'&&parseFloat(focus.width)>=2);
+    check(`${width} ${theme} focus outline contrast is at least3:1`,contrast(focus.color,focus.background)>=3);
+    const control=await page.addStyleTag({content:'.command-search button:focus-visible{outline:none!important}'});
+    check(`${width} ${theme} negative control detects a missing outline`,await target.evaluate(n=>getComputedStyle(n).outlineStyle==='none'));
+    await control.evaluate(n=>n.remove());check(`${width} ${theme} removing negative control restores outline`,await target.evaluate(n=>getComputedStyle(n).outlineStyle!=='none'));
     mkdirSync('test-results/m3-search/isolated',{recursive:true});await page.screenshot({path:`test-results/m3-search/isolated/${width}-${theme}-quick.png`});
     await content();await submit();await resolve();await options.first().waitFor();await options.first().click();await page.locator('.cite').waitFor();
     await page.screenshot({path:`test-results/m3-search/isolated/${width}-${theme}-content.png`});
@@ -137,6 +149,14 @@ try {
   await page.keyboard.press('Control+k');await input.waitFor();await page.evaluate(()=>{window.fixture.pendingTocFrame();window.fixture.restoreFrame();});
   check('pending desktop TOC frame cannot override a newer dialog focus',await input.evaluate(n=>n===document.activeElement));
   await page.keyboard.press('Escape');await page.locator('.search').waitFor({state:'hidden'});await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
+  await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
+  await page.evaluate(()=>{const original=requestAnimationFrame;window.fixture.restoreFrame=()=>window.requestAnimationFrame=original;window.requestAnimationFrame=callback=>{if(callback.name==='focusTocSelection'){window.fixture.pendingTocFrame=callback;return 123;}return original(callback);}});
+  await page.locator('#context .toc button').last().click();
+  await page.locator('.source-live textarea').fill('User selected caret stays here. '.repeat(4));await page.locator('.source-live textarea').press('Home');
+  const userCaret=await page.locator('.source-live textarea').evaluate(n=>({start:n.selectionStart,end:n.selectionEnd,value:n.value}));
+  await page.evaluate(()=>{window.fixture.pendingTocFrame();window.fixture.restoreFrame();});
+  check('pending TOC frame preserves a newer source edit and caret',await page.locator('.source-live textarea').evaluate((n,expected)=>n.selectionStart===expected.start&&n.selectionEnd===expected.end&&n.value===expected.value,userCaret));
+  await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
   await page.locator('.source-live textarea').fill('Unsaved 한국어 Café');await page.evaluate(()=>{window.confirm=()=>false});
   await page.keyboard.press('Meta+k');await input.waitFor();await input.fill('Beta');await input.press('Enter');
   check('actual quick switch preserves dirty-note cancellation',await page.locator('.source-live textarea').inputValue()==='Unsaved 한국어 Café'&&await page.locator('.search').isVisible());
@@ -146,5 +166,5 @@ try {
   await page.keyboard.press('Escape');await page.locator('.search').waitFor({state:'hidden'});
   await page.waitForFunction(()=>document.querySelector('.source-live textarea')===document.activeElement);
   check('Escape returns focus into the prior editor',await page.locator('.source-live textarea').evaluate(n=>n===document.activeElement));
-  check('no script errors',failures.length===0);writeFileSync('test-results/m3-search/isolated/report.json',JSON.stringify({checks,passed:true,api:'injected; not real persistence',ime:'composition-event simulation; not OS IME',failures},null,2));console.log(`Command search regressions: ${checks} passed`);
+  check('no script errors',failures.length===0);writeFileSync('test-results/m3-search/isolated/report.json',JSON.stringify({testedHead:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),checks,passed:true,api:'injected; not real persistence',ime:'composition-event simulation; not OS IME',failures},null,2));console.log(`Command search regressions: ${checks} passed`);
 } finally { if(browser)await browser.close();await new Promise(resolve=>server.close(resolve)); }
