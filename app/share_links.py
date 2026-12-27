@@ -414,6 +414,9 @@ def register_share_links(app, origin: str, current, write_guard):
             if not link:
                 raise HTTPException(404, 'Invite link not found or expired')
 
+            if c.execute('SELECT 1 FROM blocked_invite_recipients WHERE link_id=%s AND user_id=%s',
+                         (link['id'], uid)).fetchone():
+                raise HTTPException(403, 'Ask the owner for a new invitation')
             wid = str(link['workspace_id'])
             if link['scope_type'] == 'workspace':
                 existing = c.execute(

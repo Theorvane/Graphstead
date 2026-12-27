@@ -222,6 +222,7 @@ async def _completion(base, headers, payload):
     url = httpx.URL(base + '/chat/completions')
     host = url.host
     extensions = {}
+    targets = [url]
     async with asyncio.timeout(65):
         if host not in {'localhost', '127.0.0.1', 'host.docker.internal', '::1'}:
             addresses = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
@@ -230,19 +231,28 @@ async def _completion(base, headers, payload):
             # Connect to the validated IP while preserving HTTP Host and TLS identity.
             headers['Host'] = url.raw_host.decode('ascii')
             extensions['sni_hostname'] = headers['Host']
-            url = url.copy_with(host=addresses[0][4][0])
+            targets = [url.copy_with(host=ip) for ip in dict.fromkeys(row[4][0] for row in addresses)]
         headers['Accept-Encoding'] = 'identity'
         async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=8), trust_env=False) as client:
-            async with client.stream('POST', url, headers=headers, json=payload, extensions=extensions) as res:
-                if res.status_code != 200:
-                    raise ModelFailure({401: 'auth', 403: 'auth', 404: 'model', 429: 'quota',
-                                        400: 'request', 422: 'request'}.get(res.status_code, 'provider'))
-                content = bytearray()
-                async for part in res.aiter_raw():
-                    if len(content) + len(part) > 2_097_152:
-                        raise ModelFailure('format')
-                    content.extend(part)
-                return json.loads(content)['choices'][0]['message']['content']
+            for index, target in enumerate(targets):
+                try:
+                    async with client.stream('POST', target, headers=headers, json=payload, extensions=extensions) as res:
+                        if res.status_code != 200:
+                            raise ModelFailure({401: 'auth', 403: 'auth', 404: 'model', 429: 'quota',
+                                                400: 'request', 422: 'request'}.get(res.status_code, 'provider'))
+                        content = bytearray()
+                        async for part in res.aiter_raw():
+                            if len(content) + len(part) > 2_097_152:
+                                raise ModelFailure('format')
+                            content.extend(part)
+                        choice = json.loads(content)['choices'][0]
+                        if choice.get('finish_reason') not in (None, 'stop'):
+                            raise ModelFailure('incomplete')
+                        return choice['message']['content']
+                except (httpx.ConnectError, httpx.ConnectTimeout):
+                    # Only retry connection establishment, never a submitted request.
+                    if index == len(targets) - 1:
+                        raise
 
 
 def _local_ids(scope, c):

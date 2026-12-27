@@ -188,8 +188,10 @@ export function DatabaseView({
         body: patch.properties ? { ...patch, expected_properties: database.properties } : patch,
       });
       await onReload(database.id, detail.page);
+      return true;
     } catch (e) {
       onNotify(formatErr(e));
+      return false;
     }
   }
 
@@ -271,7 +273,7 @@ export function DatabaseView({
         .filter(Boolean)
         .map((value, idx) => ({ value, color: OPTION_COLORS[idx % OPTION_COLORS.length] }));
     }
-    await saveDbPatch({ properties: [...database.properties, nextProp] });
+    if (!(await saveDbPatch({ properties: [...database.properties, nextProp] }))) return;
     setNewPropName("");
     setNewPropOptions("");
     setAddingProp(false);

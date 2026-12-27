@@ -98,6 +98,23 @@ class OAuthTest(unittest.TestCase):
             fetch.assert_not_called()
         self.assertFalse(auth.Session(self.path).status()['connected'])
 
+    def test_quota_event_and_incomplete_response(self):
+        with self.assertRaises(auth.UsageLimit):
+            auth.stream_text([b'data: {"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}'])
+        with self.assertRaises(ValueError):
+            auth.stream_text([b'data: {"type":"response.output_text.delta","delta":"partial"}',
+                              b'data: {"type":"response.incomplete"}'])
+
+    def test_plan_access_errors_preserve_credentials(self):
+        self.session.accept(dict(self.session.data, client_id='example'), self.tokens)
+        for status, code, reason in [(403,'subscription_sharing_user_not_eligible','ineligible'),
+                                     (503,'subscription_sharing_usage_unavailable','unavailable')]:
+            body = io.BytesIO(json.dumps({'error':{'code':code}}).encode())
+            error = auth.HTTPError('https://example.invalid',status,'unavailable',{},body)
+            with patch.object(self.session, '_infer', side_effect=error):
+                self.assertEqual(self.session.infer('prompt','sample'), {'error':reason})
+                self.assertTrue(self.session.status()['connected'])
+
     def test_disconnect(self):
         self.session.accept(dict(self.session.data, client_id='example'), self.tokens)
         discovery = io.BytesIO(b'{"revocation_endpoint":"https://auth.openai.com/api/accounts/oauth/revoke"}')

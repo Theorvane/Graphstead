@@ -103,3 +103,38 @@ def migrate(c):
           CREATE TABLE workspace_plugin_initialization(workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE);
           INSERT INTO workspace_plugin_initialization SELECT DISTINCT workspace_id FROM workspace_plugins;''')
         c.execute('INSERT INTO schema_migrations(version) VALUES(19)')
+    if 20 not in done:
+        # Remember the exact invite IDs already issued at removal or demotion.
+        # A reset creates a fresh ID. Other recipients can still use the old link.
+        c.execute("""
+          CREATE TABLE blocked_invite_recipients(
+            link_id uuid REFERENCES share_links(id) ON DELETE CASCADE,
+            user_id uuid REFERENCES app_users(id) ON DELETE CASCADE,
+            PRIMARY KEY(link_id,user_id)
+          );
+          CREATE FUNCTION block_previous_invites() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            IF TG_OP='UPDATE' THEN
+              IF NEW.role=OLD.role OR NEW.role='owner' OR OLD.role='viewer' THEN
+                RETURN NULL;
+              END IF;
+            END IF;
+            IF TG_TABLE_NAME='workspace_members' THEN
+              INSERT INTO blocked_invite_recipients
+                SELECT id,OLD.user_id FROM share_links WHERE workspace_id=OLD.workspace_id
+                  AND access_mode='invite' AND NOT revoked
+                ON CONFLICT DO NOTHING;
+            ELSE
+              INSERT INTO blocked_invite_recipients
+                SELECT id,OLD.user_id FROM share_links WHERE note_id=OLD.note_id
+                  AND access_mode='invite' AND NOT revoked
+                ON CONFLICT DO NOTHING;
+            END IF;
+            RETURN NULL;
+          END $$;
+          CREATE TRIGGER block_old_workspace_invites AFTER DELETE OR UPDATE OF role ON workspace_members
+            FOR EACH ROW EXECUTE FUNCTION block_previous_invites();
+          CREATE TRIGGER block_old_page_invites AFTER DELETE OR UPDATE OF role ON note_shares
+            FOR EACH ROW EXECUTE FUNCTION block_previous_invites();
+          INSERT INTO schema_migrations(version) VALUES(20);
+        """)

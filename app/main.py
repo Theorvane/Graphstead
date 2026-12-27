@@ -194,9 +194,9 @@ def update_note_meta(nid:str,body:dict,row=Depends(write_guard)):
     scope=row['scope']
     icon=body.get('icon')
     cover=body.get('cover')
-    if icon is not None and (not isinstance(icon,str) or len(icon)>16):
+    if icon is not None and (not isinstance(icon,str) or '\x00' in icon or len(icon)>16):
         raise ValueError('Invalid icon')
-    if cover is not None and (not isinstance(cover,str) or len(cover)>64):
+    if cover is not None and (not isinstance(cover,str) or '\x00' in cover or len(cover)>64):
         raise ValueError('Invalid cover')
     with mutation(scope,False) as c:
         nid=scope.require(nid,'write',c)

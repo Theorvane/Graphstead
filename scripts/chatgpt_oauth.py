@@ -57,6 +57,22 @@ def validate(raw, client_id, nonce):
     return claims['sub']
 
 
+class UsageLimit(Exception):
+    pass
+
+
+def usage_failure(code):
+    if code in ('subscription_sharing_usage_limit_exceeded', 'rate_limit_exceeded',
+                'usage_limit_reached', 'insufficient_quota'):
+        return 'quota'
+    if code in ('subscription_sharing_user_not_eligible', 'chatpass_v2_scope_not_authorized',
+                'chatpass_v2_invalid_authorization_context'):
+        return 'ineligible'
+    if code in ('subscription_sharing_usage_unavailable', 'subscription_sharing_user_unavailable'):
+        return 'unavailable'
+    return None
+
+
 def stream_text(response):
     deadline = time.monotonic() + 75
     chunks = []
@@ -72,11 +88,17 @@ def stream_text(response):
         if kind == 'response.output_text.delta':
             chunks.append(event['delta'])
         elif kind == 'response.completed':
+            if event.get('response', {}).get('status', 'completed') != 'completed':
+                break
             text = ''.join(chunks).strip()
             if text:
                 return text
             break
         elif kind in ('error', 'response.failed', 'response.incomplete'):
+            error = event.get('error') or (event.get('response') or {}).get('error') or event
+            reason = usage_failure(error.get('code'))
+            if reason:
+                raise UsageLimit(reason)
             break
     raise ValueError('incomplete')
 
@@ -270,10 +292,19 @@ class Session:
                 if not self.refresh():
                     return {'error': 'login'}
                 return self._infer(system, user)
+        except UsageLimit as exc:
+            return {'error': str(exc)}
         except HTTPError as exc:
             if exc.code == 401:
                 self.error = 'expired'
                 return {'error': 'login'}
+            if exc.code in (403,503):
+                try:
+                    body = json.loads(exc.read(32768))
+                    reason = usage_failure((body.get('error') or body).get('code'))
+                except (AttributeError, ValueError):
+                    reason = None
+                return {'error': reason or ('auth' if exc.code == 403 else 'unavailable')}
             if exc.code == 429:
                 return {'error': 'quota'}
             raise

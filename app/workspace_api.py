@@ -15,7 +15,7 @@ def identifier(value):return str(uuid.UUID(str(value)))
 
 
 def name(value):
-    if not isinstance(value,str) or not value.strip() or len(value)>100:raise ValueError('Name requires 1–100 characters')
+    if not isinstance(value,str) or not value.strip() or '\x00' in value or len(value)>100:raise ValueError('Name requires 1–100 characters')
     return value.strip()
 
 
@@ -153,21 +153,18 @@ def register_workspace_api(app,current,write_guard,ph):
               FROM note_shares s JOIN app_users u ON u.id=s.user_id
               WHERE s.note_id=%s AND NOT u.disabled ORDER BY u.username''',(nid,)).fetchall()
 
-    @app.post('/api/notes/{nid}/shares')
-    def note_share_upsert(nid:str,body:dict,row=Depends(write_guard)):
-        nid=identifier(nid);scope=row['scope']
-        username=name(body.get('username'))
-        role=body.get('role','viewer')
+    @app.put('/api/notes/{nid}/shares/{uid}')
+    def update_note_share(nid:str,uid:str,body:dict,row=Depends(write_guard)):
+        nid=identifier(nid);uid=identifier(uid);scope=row['scope']
+        role=body.get('role')
         if role not in {'viewer','editor'}:raise ValueError('Share role must be viewer or editor')
         with mutation(scope) as c:
-            note=c.execute('SELECT workspace_id FROM notes WHERE id=%s AND NOT deleted',(nid,)).fetchone()
-            if not note or str(note['workspace_id'])!=scope.principal.workspace_id:raise HTTPException(404,'Note not found')
-            target=c.execute('SELECT id,username,display_name FROM app_users WHERE lower(username)=lower(%s) AND NOT disabled',(username,)).fetchone()
-            if not target:raise HTTPException(404,'User not found')
-            uid=str(target['id'])
-            c.execute('''INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,%s,%s)
-              ON CONFLICT(note_id,user_id) DO UPDATE SET role=excluded.role''',(nid,uid,role,scope.principal.user_id))
-        return {'id':uid,'username':target['username'],'display_name':target['display_name'],'role':role}
+            existing=c.execute('''UPDATE note_shares AS s SET role=%s FROM notes AS n
+              WHERE s.user_id=%s AND s.note_id=%s AND n.id=s.note_id
+                AND n.workspace_id=%s AND NOT n.deleted RETURNING s.user_id''',
+              (role,uid,nid,scope.principal.workspace_id)).fetchone()
+            if not existing:raise HTTPException(404,'Share not found')
+        return {'id':uid,'role':role}
 
     @app.delete('/api/notes/{nid}/shares/{uid}')
     def note_share_delete(nid:str,uid:str,row=Depends(write_guard)):

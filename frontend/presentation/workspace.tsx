@@ -1529,12 +1529,23 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setAgentTrigger((prev) => ({ seq: (prev?.seq || 0) + 1, action, prompt: promptText }));
   }
 
-  async function openDatabase(dbId: string, page = 1) {
+  const dbRequest = useRef(0);
+  const currentDb = useRef<string | null>(null);
+  currentDb.current = view === "database" ? (activeDatabase?.database.id ?? null) : null;
+
+  async function openDatabase(dbId: string, page = 1, reload = false) {
+    if (reload && currentDb.current !== dbId) return;
+    const request = ++dbRequest.current;
+    const epoch = contextEpoch.current;
     const detail = await api<DatabaseDetail>(`/databases/${dbId}?page=${page}`);
+    if (epoch !== contextEpoch.current || request !== dbRequest.current) return;
+    if (reload && currentDb.current !== dbId) return;
     setActiveDatabase(detail);
     setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));
-    setView("database");
-    setDrawer(false);
+    if (!reload) {
+      setView("database");
+      setDrawer(false);
+    }
   }
 
   async function createNewDatabase(payload: {
@@ -3684,7 +3695,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   api={api}
                   detail={activeDatabase}
                   canEdit={canEditWorkspace}
-                  onReload={openDatabase}
+                  onReload={(id, page) => openDatabase(id, page, true)}
                   onDeleteDatabase={removeDatabase}
                   onOpenRowPage={async (nid) => {
                     await refresh();

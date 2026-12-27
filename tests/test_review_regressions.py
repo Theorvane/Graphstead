@@ -153,3 +153,56 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
             with self.assertRaises(HTTPException) as rejected:
                 asyncio.run(self.routes['run_agent']({'scope':'chat'},self.owner))
             self.assertEqual(rejected.exception.status_code,429)
+
+    def check_old_invitation(self, page, remove):
+        def invite(reset=False):
+            body = {'role':'editor', 'access_mode':'invite', 'reset':reset}
+            if page:
+                return self.routes['create_note_share_link'](self.nid,body,self.owner)['token']
+            return self.routes['create_workspace_share_link'](body,self.owner)['token']
+
+        accept = self.routes['accept_share_invite']
+        token = invite()
+        self.assertEqual(accept(token,self.other)['role'],'editor')
+        if not page:
+            self.routes['set_member'](self.uid,{'role':None if remove else 'viewer'},self.owner)
+        elif remove:
+            self.routes['note_share_delete'](self.nid,self.uid,self.owner)
+        else:
+            self.routes['update_note_share'](self.nid,self.uid,{'role':'viewer'},self.owner)
+        with self.assertRaises(HTTPException) as denied:
+            accept(token,self.other)
+        self.assertEqual(denied.exception.status_code,403)
+        with self.db() as c:
+            if page:
+                current=c.execute('SELECT role FROM note_shares WHERE note_id=%s AND user_id=%s',
+                                  (self.nid,self.uid)).fetchone()
+            else:
+                current=c.execute('SELECT role FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                                  (DEFAULT,self.uid)).fetchone()
+            self.assertEqual(current,None if remove else {'role':'viewer'})
+            recipient=str(uuid.uuid4())
+            c.execute("INSERT INTO app_users(id,username) VALUES(%s,'recipient')",(recipient,))
+        self.assertEqual(accept(token,{'scope':AccessScope(Principal(recipient,DEFAULT))})['role'],'editor')
+        self.assertEqual(accept(invite(reset=True),self.other)['role'],'editor')
+
+    def test_workspace_removal_blocks_prior_invite(self):
+        self.check_old_invitation(False, True)
+
+    def test_workspace_demotion_blocks_prior_invite(self):
+        self.check_old_invitation(False, False)
+
+    def test_page_removal_blocks_prior_invite(self):
+        self.check_old_invitation(True, True)
+
+    def test_page_demotion_blocks_prior_invite(self):
+        self.check_old_invitation(True, False)
+
+    def test_invalid_text_rejected_before_writes(self):
+        for obj in [{'icon':'x\0'}, {'values':{'property':['a\0']}}, {'name':'a\0'}, {'description':'b\0'}]:
+            with self.assertRaises(ValueError):
+                databases_api.reject_nul(obj)
+        with self.assertRaises(ValueError):
+            workspace_api.name('name\0')
+        with self.assertRaises(ValueError):
+            self.main.save('Test','bad\0',scope=self.scope)

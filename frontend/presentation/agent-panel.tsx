@@ -468,17 +468,22 @@ export function AgentPanel({
           const res = msg.response;
           if (!res) return null;
           const isOpen = expandedSteps.has(msg.id);
+          const fallback = res.steps.find((step) => step.tool === "llm_fallback");
+          const failureLabels: Record<string, string> = {
+            quota: t("agent.testQuota"),
+            incomplete: t("agent.incomplete"),
+            ineligible: t("agent.ineligible"),
+            unavailable: t("agent.unavailable"),
+          };
           return (
             <div key={msg.id} className="agent-msg-assistant">
               <div className="chat-byline">
                 <Icon name="spark" />
                 Graphstead <time>{msg.createdAt}</time>
               </div>
-              {res.steps.some((step) => step.tool === "llm_fallback") && (
+              {fallback && (
                 <p className="agent-warning" role="status">
-                  {res.steps.some((step) => step.tool === "llm_fallback" && step.detail === "quota")
-                    ? t("agent.testQuota")
-                    : t("agent.fallbackNotice")}
+                  {failureLabels[fallback.detail || ""] || t("agent.fallbackNotice")}
                 </p>
               )}
               {res.steps.length > 0 && (
@@ -912,6 +917,9 @@ export function AgentSettingsSection({
             login: t("agent.codexLogin"),
             auth: t("agent.testAuth"),
             quota: t("agent.testQuota"),
+            incomplete: t("agent.incomplete"),
+            ineligible: t("agent.ineligible"),
+            unavailable: t("agent.unavailable"),
             model: t("agent.testModel"),
             request: t("agent.testModel"),
             network: t("agent.testNetwork"),

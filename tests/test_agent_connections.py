@@ -29,7 +29,8 @@ class Provider(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         reply = 'ORBIT-42' if payload['model'] == 'fixture-model' else 'wrong answer'
-        self.wfile.write(json.dumps({'choices': [{'message': {'content': reply}}]}).encode())
+        reason = 'length' if payload['model'] == 'partial' else 'stop'
+        self.wfile.write(json.dumps({'choices': [{'message': {'content': reply},'finish_reason':reason}]}).encode())
 
 
 class ConnectionTests(unittest.TestCase):
@@ -62,6 +63,7 @@ class ConnectionTests(unittest.TestCase):
                     self.assertTrue(agent._probe(cfg)['ok'])
                     self.assertEqual(len(server.last['messages']), 2)
                     self.assertNotIn('fixture', str(server.last['messages']))
+                    self.assertEqual(agent._probe({**cfg, 'model': 'partial'})['error'], 'incomplete')
                     self.assertEqual(agent._probe({**cfg, 'model': 'bad'})['error'], 'mismatch')
                     self.assertEqual(agent._probe({**cfg, 'api_key': ''}), {'ok': False, 'error': 'auth'})
             finally:

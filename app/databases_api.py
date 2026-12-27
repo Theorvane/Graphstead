@@ -139,6 +139,19 @@ def migrate_databases(c):
     """)
 
 
+def reject_nul(value):
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            pending.extend(item.keys())
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, str) and '\x00' in item:
+            raise ValueError('Invalid character in database input')
+
+
 def validate_properties(props) -> list[dict]:
     if not isinstance(props, list) or len(props) > 30:
         raise ValueError('Properties must be a list of at most 30 fields')
@@ -261,6 +274,7 @@ def register_databases_api(app, current, write_guard):
 
     @app.post('/api/databases')
     def create_database(body: dict, row=Depends(write_guard)):
+        reject_nul(body)
         if not isinstance(body, dict):
             raise ValueError('Invalid database payload')
         scope = row['scope']
@@ -323,6 +337,7 @@ def register_databases_api(app, current, write_guard):
 
     @app.put('/api/databases/{db_id}')
     def update_database(db_id: str, body: dict, row=Depends(write_guard)):
+        reject_nul(body)
         did = identifier(db_id)
         if not isinstance(body, dict):
             raise ValueError('Invalid database update payload')
@@ -371,13 +386,12 @@ def register_databases_api(app, current, write_guard):
 
     @app.post('/api/databases/{db_id}/rows')
     def create_row(db_id: str, body: dict, row=Depends(write_guard)):
+        reject_nul(body)
         did = identifier(db_id)
         if not isinstance(body, dict):
             raise ValueError('Invalid row payload')
         scope = row['scope']
         wid = scope.principal.workspace_id
-        if '\x00' in str(body.get('title', '')):
-            raise ValueError('Invalid row title')
         title = str(body.get('title', '') or '').strip()[:200] or '제목 없음'
         icon = str(body.get('icon', '') or '')[:16]
         cover = str(body.get('cover', '') or '')[:64]
@@ -403,6 +417,7 @@ def register_databases_api(app, current, write_guard):
 
     @app.put('/api/databases/{db_id}/rows/{row_id}')
     def update_row(db_id: str, row_id: str, body: dict, row=Depends(write_guard)):
+        reject_nul(body)
         did = identifier(db_id)
         rid = identifier(row_id)
         if not isinstance(body, dict):
@@ -424,8 +439,6 @@ def register_databases_api(app, current, write_guard):
             if not cur:
                 raise HTTPException(404, 'Row not found')
             props = drow['properties'] if isinstance(drow['properties'], list) else []
-            if '\x00' in str(body.get('title','')):
-                raise ValueError('Invalid row title')
             next_title = cur['title'] if 'title' not in body else (str(body['title'] or '').strip()[:200] or cur['title'])
             next_icon = cur['icon'] if 'icon' not in body else str(body['icon'] or '')[:16]
             next_cover = cur['cover'] if 'cover' not in body else str(body['cover'] or '')[:64]

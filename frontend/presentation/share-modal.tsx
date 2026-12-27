@@ -50,8 +50,6 @@ export function SharePanel({
   const [grantedUsers, setGrantedUsers] = useState<Set<string>>(new Set());
   const [links, setLinks] = useState<ShareLink[]>([]);
 
-  const [inviteUsername, setInviteUsername] = useState("");
-  const [inviteRole, setInviteRole] = useState<"viewer" | "editor" | "owner">("editor");
   const [busy, setBusy] = useState(false);
 
   const isWsOwner = workspaceRole === "owner";
@@ -130,36 +128,6 @@ export function SharePanel({
     void loadAll();
   }, [note?.id, workspaceRole, scope]);
 
-  useEffect(() => {
-    if (scope === "note" && inviteRole === "owner") {
-      setInviteRole("editor");
-    }
-  }, [scope]);
-
-  async function submitInvite(e: React.FormEvent) {
-    e.preventDefault();
-    if (!inviteUsername.trim() || busy || !canManage) return;
-    setBusy(true);
-    try {
-      if (scope === "note" && note?.id) {
-        await api(`/notes/${note.id}/shares`, {
-          method: "POST",
-          body: {
-            username: inviteUsername.trim(),
-            role: inviteRole === "viewer" ? "viewer" : "editor",
-          },
-        });
-      }
-      setInviteUsername("");
-      await loadAll();
-      onNotify(t("share.sharedSuccess"));
-    } catch (err) {
-      onNotify(formatErr(err));
-    } finally {
-      setBusy(false);
-    }
-  }
-
   async function changeWorkspaceRole(uid: string, role: "owner" | "editor" | "viewer" | null) {
     setBusy(true);
     try {
@@ -181,9 +149,9 @@ export function SharePanel({
         await api(`/notes/${note.id}/shares/${share.id}`, { method: "DELETE" });
         onNotify(t("share.removedSuccess"));
       } else {
-        await api(`/notes/${note.id}/shares`, {
-          method: "POST",
-          body: { username: share.username, role },
+        await api(`/notes/${note.id}/shares/${share.id}`, {
+          method: "PUT",
+          body: { role },
         });
         onNotify(t("share.sharedSuccess"));
       }
@@ -366,29 +334,6 @@ export function SharePanel({
             <p className="share-desc">{t("share.memberAccessNotice")}</p>
           ) : (
             <>
-              {scope === "note" && (
-                <form className="share-invite-bar" onSubmit={submitInvite}>
-                  <input
-                    className="field"
-                    placeholder={t("share.usernamePlaceholder")}
-                    value={inviteUsername}
-                    onChange={(e) => setInviteUsername(e.target.value)}
-                    required
-                  />
-                  <select
-                    className="field role-select"
-                    value={inviteRole}
-                    onChange={(e) => setInviteRole(e.target.value as "viewer" | "editor" | "owner")}
-                  >
-                    <option value="editor">{t("roles.editor")}</option>
-                    <option value="viewer">{t("roles.viewer")}</option>
-                  </select>
-                  <button className="btn pri" type="submit" disabled={busy}>
-                    {t("share.addMember")}
-                  </button>
-                </form>
-              )}
-
               <ul className="share-list">
                 {scope === "workspace"
                   ? members.map((m) => (
