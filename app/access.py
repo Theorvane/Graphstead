@@ -45,40 +45,63 @@ class AccessScope:
             with db() as c:
                 return self.ids(c, action)
         c=connection;p=self.principal
-        member=c.execute('''SELECT m.role FROM workspace_members m JOIN app_users u ON u.id=m.user_id
-          WHERE m.workspace_id=%s AND m.user_id=%s AND NOT u.disabled''',(p.workspace_id,p.user_id)).fetchone()
-        if not member:return []
+        user=c.execute('SELECT 1 FROM app_users WHERE id=%s AND NOT disabled',(p.user_id,)).fetchone()
+        if not user:return []
+        member=c.execute('''SELECT m.role FROM workspace_members m
+          WHERE m.workspace_id=%s AND m.user_id=%s''',(p.workspace_id,p.user_id)).fetchone()
         token=None
         if p.token_id:
-            token=c.execute('''SELECT note_ids,scopes FROM mcp_tokens WHERE id=%s AND issuer_id=%s
+            token=c.execute('''SELECT note_ids,scopes,scope_type FROM mcp_tokens WHERE id=%s AND issuer_id=%s
               AND workspace_id=%s AND NOT revoked AND expires>now()''',(p.token_id,p.user_id,p.workspace_id)).fetchone()
             if not token or self.permission not in token['scopes'] or action!='read':return []
-        groups={str(r['group_id']) for r in c.execute('SELECT group_id FROM group_members WHERE workspace_id=%s AND user_id=%s',(p.workspace_id,p.user_id))}
-        notes={str(r['id']):r for r in c.execute('SELECT id,parent_id,restricted,deleted FROM notes WHERE workspace_id=%s',(p.workspace_id,))}
-        grants={}
-        for r in c.execute('SELECT g.* FROM note_grants g JOIN notes n ON n.id=g.note_id WHERE n.workspace_id=%s',(p.workspace_id,)):
-            grants.setdefault(str(r['note_id']),set()).add((r['subject_kind'],str(r['subject_id'])))
-        result=[];allowlist={str(n) for n in token['note_ids']} if token else None
-        for nid,note in notes.items():
-            if note['deleted'] or (allowlist is not None and nid not in allowlist):continue
-            if member['role']=='owner' and permits('owner',p.user_id,groups,[],action):
-                result.append(nid)
-                continue
-            chain=[];seen=set();node=note
-            while node:
-                key=str(node['id'])
-                if key in seen or node['deleted']:break
-                seen.add(key);chain.append({'restricted':node['restricted'],'subjects':grants.get(key,set())})
-                if node['parent_id'] is None:
-                    if permits(member['role'],p.user_id,groups,chain,action):result.append(nid)
-                    break
-                node=notes.get(str(node['parent_id']))
-        return result
+        allowlist=None
+        if token and token['scope_type']=='notes':
+            allowlist={str(n) for n in token['note_ids']}
+        result=set()
+        if member:
+            groups={str(r['group_id']) for r in c.execute('SELECT group_id FROM group_members WHERE workspace_id=%s AND user_id=%s',(p.workspace_id,p.user_id))}
+            notes={str(r['id']):r for r in c.execute('SELECT id,parent_id,restricted,deleted FROM notes WHERE workspace_id=%s',(p.workspace_id,))}
+            grants={}
+            for r in c.execute('SELECT g.* FROM note_grants g JOIN notes n ON n.id=g.note_id WHERE n.workspace_id=%s',(p.workspace_id,)):
+                grants.setdefault(str(r['note_id']),set()).add((r['subject_kind'],str(r['subject_id'])))
+            for nid,note in notes.items():
+                if note['deleted'] or (allowlist is not None and nid not in allowlist):continue
+                if member['role']=='owner' and permits('owner',p.user_id,groups,[],action):
+                    result.add(nid)
+                    continue
+                chain=[];seen=set();node=note
+                while node:
+                    key=str(node['id'])
+                    if key in seen or node['deleted']:break
+                    seen.add(key);chain.append({'restricted':node['restricted'],'subjects':grants.get(key,set())})
+                    if node['parent_id'] is None:
+                        if permits(member['role'],p.user_id,groups,chain,action):result.add(nid)
+                        break
+                    node=notes.get(str(node['parent_id']))
+        # Direct note-level shares (viewer -> read, editor -> read + write).
+        # Workspace-scoped MCP tokens remain strictly bounded to token.workspace_id.
+        if action in ('read','write'):
+            share_rows=c.execute('''SELECT s.note_id, s.role, n.workspace_id FROM note_shares s
+              JOIN notes n ON n.id=s.note_id
+              WHERE s.user_id=%s AND NOT n.deleted''',(p.user_id,)).fetchall()
+            for s in share_rows:
+                nid=str(s['note_id'])
+                if action=='write' and s['role']!='editor':continue
+                if token and token['scope_type']=='workspace' and str(s['workspace_id'])!=p.workspace_id:continue
+                if allowlist is not None and nid not in allowlist:continue
+                result.add(nid)
+        return sorted(result)
 
     def require(self, nid, action='read', connection=None):
         nid=str(UUID(str(nid)))
         if nid not in self.ids(connection,action):raise HTTPException(404,'Note not found or outside permitted scope')
         return nid
+
+    def member(self, c):
+        self.authenticate(c)
+        if not c.execute('SELECT 1 FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                         (self.principal.workspace_id,self.principal.user_id)).fetchone():
+            raise HTTPException(403,'Workspace membership required')
 
     def admin(self, connection=None):
         if connection is None:
@@ -122,7 +145,14 @@ class PolicyBoundary:
             try:
                 c.execute("SET LOCAL lock_timeout='30s'")
                 c.execute('SELECT pg_advisory_xact_lock_shared(%s)',(POLICY_LOCK,))
-                if state.get('policy_version')!=version(c):return c,409,'Access changed; retry request'
+                if state.get('policy_version')!=version(c):
+                    check = state.get('agent_check')
+                    if check is None:
+                        return c,409,'Access changed; retry request'
+                    try:
+                        check(c)
+                    except HTTPException as exc:
+                        return c,exc.status_code,exc.detail
                 if state.get('auth_session') and not c.execute('SELECT 1 FROM sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token=%s AND s.expires>clock_timestamp() AND NOT u.disabled',(state['auth_session'],)).fetchone():return c,401,'Login required'
                 if state.get('auth_token') and not c.execute('SELECT 1 FROM mcp_tokens t JOIN app_users u ON u.id=t.issuer_id JOIN workspace_members m ON m.workspace_id=t.workspace_id AND m.user_id=t.issuer_id WHERE t.id=%s AND NOT t.revoked AND t.expires>clock_timestamp() AND NOT u.disabled',(state['auth_token'],)).fetchone():return c,401,'MCP permission denied'
                 return c,None,None

@@ -40,6 +40,92 @@ export function movementRows(blocks: MarkdownBlock[], active: BlockRange | null)
   );
 }
 
+export interface DocumentSegment {
+  id: string;
+  kind: "rich" | "raw";
+  start: number;
+  end: number;
+  separator?: string;
+  pending?: boolean;
+  blockType?: string;
+}
+
+/** Group adjacent rich-editable Markdown blocks into contiguous Notion-like canvases
+ * while isolating unsupported slices (frontmatter, wikilinks, raw HTML) to exact byte ranges.
+ */
+export function buildSegments(
+  raw: string,
+  blocks: MarkdownBlock[],
+  isSupported: (block: MarkdownBlock, source: string) => boolean,
+  eol = "\n",
+): DocumentSegment[] {
+  if (!blocks.length) {
+    const anchor = emptyAnchor(raw);
+    return [{ id: "seg-0", kind: "rich", start: anchor, end: anchor, pending: true }];
+  }
+  const segments: DocumentSegment[] = [];
+  for (const block of blocks) {
+    if (isSupported(block, raw)) {
+      const prev = segments.at(-1);
+      if (prev && prev.kind === "rich" && !prev.pending) {
+        prev.end = block.end;
+      } else {
+        segments.push({
+          id: `seg-${segments.length}`,
+          kind: "rich",
+          start: block.start,
+          end: block.end,
+        });
+      }
+    } else {
+      segments.push({
+        id: `seg-${segments.length}`,
+        kind: "raw",
+        start: block.start,
+        end: block.end,
+        blockType: block.type,
+      });
+    }
+  }
+  // Ensure the user can always continue writing naturally below a trailing raw/frontmatter block.
+  if (segments.at(-1)?.kind === "raw") {
+    const separator = raw.endsWith(eol.repeat(2)) ? "" : raw.endsWith(eol) ? eol : eol.repeat(2);
+    segments.push({
+      id: `seg-${segments.length}`,
+      kind: "rich",
+      start: raw.length,
+      end: raw.length,
+      separator,
+      pending: true,
+    });
+  }
+  return segments;
+}
+
+/** Update the edited segment's end offset and shift all following segments by delta. */
+export function shiftSegmentsAfterEdit(
+  segments: DocumentSegment[],
+  index: number,
+  replacementLength: number,
+): DocumentSegment[] {
+  const target = segments[index];
+  if (!target) return segments;
+  const delta = replacementLength - (target.end - target.start);
+  return segments.map((seg, i) => {
+    if (i === index) {
+      return {
+        ...seg,
+        end: seg.start + replacementLength,
+        pending: replacementLength === 0 && seg.pending,
+      };
+    }
+    if (i > index) {
+      return { ...seg, start: seg.start + delta, end: seg.end + delta };
+    }
+    return seg;
+  });
+}
+
 /** Move entire displayed rows; source seams stay in their original slots. */
 export function reorderRows(raw: string, rows: MarkdownBlock[], from: number, to: number): string {
   if (from === to || from < 0 || to < 0 || from >= rows.length || to >= rows.length) return raw;

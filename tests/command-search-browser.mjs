@@ -12,7 +12,7 @@ const bundle = await build({ stdin: { resolveDir: fileURLToPath(new URL("../fron
 import React,{useState} from 'react';import {createRoot} from 'react-dom/client';
 import * as Dialog from '@radix-ui/react-dialog';
 import {CommandSearch} from './presentation/command-search';import {KnowledgeSection} from './presentation/knowledge-section';import {App as Workspace} from './presentation/workspace';
-import '../app/static/tokens.css';import '../app/static/components.css';import '../app/static/workspace.css';import '../app/static/integration.css';import '../app/static/workspace-shell.css';
+
 const notes=[{id:'alpha',title:'Alpha Café 한국어',rev:1,indexed:1,body:'\\ufeff# Alpha\\r\\n\\r\\nCafe\\u0301 [[Beta]]\\r\\n\\r\\n## Later\\r\\n',updated:'2026-12-27'},{id:'beta',title:'Beta [literal]',rev:2,indexed:2,body:'Beta source.',updated:'2026-12-27'},{id:'gamma',title:'<script>inert</script>',rev:1,indexed:1,body:'Inert source.',updated:'2026-12-27'}];
 const pending=[];window.fixture={notes,pending,calls:[],opened:[],copied:[],denied:[],semantic:true};
 Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>window.fixture.copied.push(value)}});
@@ -21,26 +21,28 @@ const api=(path,options)=>{window.fixture.calls.push({path,method:options?.metho
  if(path.startsWith('/search?'))return new Promise((resolve,reject)=>pending.push({path,resolve,reject}));
  if(path==='/notes')return Promise.resolve(window.fixture.notes);
  if(path==='/status')return Promise.resolve({total:3,indexed:3,jobs:[],embedding:'synthetic',revision:'isolated'});
- if(path==='/session')return Promise.resolve({csrf:'synthetic'});if(path==='/setup/status')return Promise.resolve({enabled:false});
+ if(path==='/session')return Promise.resolve({csrf:'synthetic',user:{id:'fixture-user',username:'fixture',display_name:'Synthetic owner',is_admin:true},workspace_id:'fixture-workspace',role:'owner'});if(path==='/workspaces')return Promise.resolve([{id:'fixture-workspace',name:'Synthetic workspace',role:'owner'}]);if(['/shared-notes','/databases'].includes(path))return Promise.resolve([]);if(path==='/plugins/installed')return Promise.resolve([{id:'obsidian-tag-explorer',enabled:true,settings:{}},{id:'rag-prompt-pack',enabled:true,settings:{}}]);if(path==='/agent/settings')return Promise.resolve({enabled:false,base_url:'',model:'',has_api_key:false});if(path==='/setup/status')return Promise.resolve({enabled:false});
  if(path==='/organization/settings')return Promise.resolve({enabled:false,rev:1});if(path==='/jev/settings')return Promise.resolve({enabled:false,rev:1,configured:false,sources:[]});
  if(path==='/graph')return Promise.resolve({nodes:window.fixture.notes.map(({id,title})=>({id,title})),edges:[{source:'alpha',target:'beta',kind:'wikilink'},{source:'alpha',target:'hidden',kind:'wikilink'}]});
  if(path.startsWith('/backlinks/'))return Promise.resolve([{id:'beta',title:'Beta [literal]',revision:2,kind:'wikilink',context:'Synthetic backlink'}]);
- if(path.endsWith('/annotations'))return Promise.resolve({manual:{rev:1,tags:[],categories:[],related:[],suppressions:{}},derived:null,related:[]});
+ if(path.endsWith('/annotations'))return Promise.resolve({manual:{rev:1,tags:['FixtureTag'],categories:[],related:[],suppressions:{}},derived:null,related:[]});
  if(path==='/preview')return Promise.resolve({html:'<p>Synthetic preview</p>'});if(path==='/preview-blocks')return Promise.resolve({html:options.body.blocks.map(()=>'<p>Synthetic preview</p>')});
- if(path.startsWith('/notes/')){const id=path.slice(7);if(window.fixture.denied.includes(id))return Promise.reject(Object.assign(Error('Unavailable'),{status:404}));if(window.fixture.holdNote)return new Promise((resolve,reject)=>pending.push({path,resolve,reject}));return Promise.resolve(window.fixture.notes.find(n=>n.id===id));}
+ if(path.startsWith('/notes/')){const id=path.slice(7);if(window.fixture.denied.includes(id))return Promise.reject(Object.assign(Error('Unavailable'),{status:window.fixture.deniedStatus||404}));if(window.fixture.holdNote)return new Promise((resolve,reject)=>pending.push({path,resolve,reject}));return Promise.resolve(window.fixture.notes.find(n=>n.id===id));}
  return Promise.reject(Error('Unexpected fixture route '+path));};
-function Fixture(){const[open,setOpen]=useState(true),[visible,setVisible]=useState(notes),[key,setKey]=useState(0);window.fixture.setVisible=setVisible;window.fixture.remount=()=>{setKey(x=>x+1);setOpen(true)};
+function Fixture(){const[open,setOpen]=useState(true),[visible,setVisible]=useState(notes),[key,setKey]=useState(0),[language,setLanguage]=useState('ko'),[seed,setSeed]=useState(),[rag,setRag]=useState(false);window.fixture.setVisible=setVisible;window.fixture.remount=(options={})=>{setLanguage(options.language||'ko');setSeed(options.seed);setRag(Boolean(options.rag));setKey(x=>x+1);setOpen(true)};
  return <><button id="trigger" onClick={()=>setOpen(true)}>Open search</button><div id="underlying" style={{height:1800}}>Underlying content</div>
  <Dialog.Root open={open} onOpenChange={setOpen}><Dialog.Portal><Dialog.Overlay className="radix-overlay"/><Dialog.Content className="radix-content search" lang="ko"><Dialog.Title className="vh">Search</Dialog.Title><Dialog.Description className="vh">Synthetic search fixture</Dialog.Description>
- <CommandSearch key={key} api={api} notes={visible} onOpen={async(id,options)=>{if(window.fixture.denied.includes(id))throw Object.assign(Error('Unavailable'),{status:404});window.fixture.opened.push({id,options})}} onClose={()=>setOpen(false)} onAccessDenied={()=>window.fixture.accessDenied=true} onCopied={message=>window.fixture.message=message} searchIcon={<span/>} closeIcon={<span>×</span>}/>
+ <CommandSearch key={key} api={api} notes={visible} language={language} seed={seed} enableRagCopy={rag} getContextKey={()=>window.fixture.contextKey||'workspace:alpha:0'} revalidateContext={async()=>{window.fixture.contextChecks=(window.fixture.contextChecks||0)+1;return !window.fixture.contextDenied}} onOpen={async(id,options)=>{if(window.fixture.denied.includes(id))throw Object.assign(Error('Unavailable'),{status:404});window.fixture.opened.push({id,options})}} onClose={()=>setOpen(false)} onAccessDenied={()=>window.fixture.accessDenied=true} onCopied={message=>window.fixture.message=message} searchIcon={<span/>} closeIcon={<span>×</span>}/>
  </Dialog.Content></Dialog.Portal></Dialog.Root><KnowledgeSection title="Outgoing" count={1}><button>Visible target</button></KnowledgeSection></>}
 createRoot(document.getElementById('root')).render(location.pathname==='/workspace'?<Workspace createClient={()=>api}/>:<Fixture/>);
 ` }, bundle: true, write: false, outdir: "/bundle", entryNames: "editor", loader: { ".woff2": "dataurl", ".woff": "dataurl", ".ttf": "dataurl" } });
 const assets = new Map(bundle.outputFiles.map(f => [f.path.split("/").at(-1), f.contents]));
 assets.set("design-icons.js", readFileSync(new URL("../app/static/design-icons.js", import.meta.url)));
+for(const name of ["tokens.css","components.css","workspace.css","integration.css","workspace-shell.css"])assets.set(name,readFileSync(new URL("../app/static/"+name,import.meta.url)));
+for(const name of ["vendor/theorvane/src/styles.css","vendor/theorvane/tokens/tokens.css","vendor/theorvane/themes/theorvane.css"])assets.set(name,readFileSync(new URL("../app/static/"+name,import.meta.url)));
 const server = createServer((request, response) => {
-  const name = request.url.slice(1);
-  if (!name || name === "workspace") { response.setHeader("Content-Type", "text/html; charset=utf-8"); response.end('<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/editor.css"><div id="root"></div><script src="/design-icons.js"></script><script src="/editor.js"></script>'); }
+  const name = new URL(request.url,'http://127.0.0.1').pathname.slice(1);
+  if (!name || name === "workspace") { response.setHeader("Content-Type", "text/html; charset=utf-8"); response.end('<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/tokens.css"><link rel="stylesheet" href="/components.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/editor.css"><link rel="stylesheet" href="/integration.css"><link rel="stylesheet" href="/workspace-shell.css"><div id="root"></div><script src="/design-icons.js"></script><script src="/editor.js"></script>'); }
   else if (assets.has(name)) { response.setHeader("Content-Type", name.endsWith("css") ? "text/css" : "text/javascript"); response.end(assets.get(name)); }
   else response.writeHead(404).end();
 });
@@ -56,7 +58,7 @@ try {
   const origin = `http://127.0.0.1:${server.address().port}`;
   const input = page.locator('.q input'), options = page.locator('[role=option]');
   async function reset() { await page.goto(origin); await input.waitFor(); await input.focus(); }
-  async function content(query='question') { await page.getByRole('button',{name:'Search content',exact:true}).click(); await input.fill(query); }
+  async function content(query='question') { await page.getByRole('button',{name:'본문 검색',exact:true}).click(); await input.fill(query); }
   async function submit() { await input.press('Enter'); await page.waitForFunction(()=>window.fixture.pending.length>0); }
   async function resolve(index=0,ids=['alpha']) { await page.evaluate(({index,ids})=>window.fixture.pending[index].resolve(ids.map(id=>window.fixture.citation(id))),{index,ids}); }
   await reset();
@@ -113,13 +115,44 @@ try {
   await reset();await page.evaluate(()=>window.fixture.setVisible(window.fixture.notes.filter(n=>n.id!=='alpha')));await content();await submit();await resolve();await options.first().waitFor();
   check('authorized server search is not limited by bounded navigation list',await options.first().getAttribute('data-note-id')==='alpha');
   await reset();await content();await submit();await input.press('Escape');await page.locator('.search').waitFor({state:'hidden'});await page.locator('#trigger').click();await input.waitFor();await resolve();
-  check('closed search cannot seed a later dialog',await page.getByRole('button',{name:'Quick switch',exact:true}).getAttribute('aria-pressed')==='true'&&await page.locator('.cite').count()===0);
+  check('closed search cannot seed a later dialog',await page.getByRole('button',{name:'빠른 이동',exact:true}).getAttribute('aria-pressed')==='true'&&await page.locator('.cite').count()===0);
+  // PR48 search composition: locale, seeded requests and fresh authorized RAG copy.
+  for(const language of ["en","ko"]){
+    await reset();await page.evaluate(language=>window.fixture.remount({language,rag:true,seed:{query:"Synthetic",mode:"keyword",scope:"content"}}),language);
+    await page.waitForFunction(()=>document.querySelector(".q input")?.value==="Synthetic");
+    check(`${language} seeded request waits for an explicit user search`,await page.evaluate(()=>window.fixture.pending.length===0));
+    await submit();await page.evaluate(()=>{const item=window.fixture.citation();item.retrieval=["lexical","vector","graph_neighbor"];window.fixture.pending[0].resolve([item])});await options.first().waitFor();
+    check(`${language} lexical highlight and retrieval badges survive composition`,await options.first().locator("mark").textContent()==="Synthetic"&&await options.first().locator(".why span").count()>=3);
+    await page.locator(".command-rag-copy").click();await page.waitForFunction(()=>window.fixture.pending.length===2);
+    await page.evaluate(()=>{const item=window.fixture.citation();item.retrieval=["lexical","vector","graph_neighbor"];window.fixture.pending[1].resolve([item])});await page.waitForFunction(()=>window.fixture.copied.length===1);
+    check(`${language} RAG copy checks context twice and live result revision`,await page.evaluate(()=>window.fixture.contextChecks===2&&window.fixture.calls.some(c=>c.path==="/notes/alpha")&&window.fixture.copied[0].includes("Synthetic passage")&&!window.fixture.calls.some(c=>c.path==="/agent/run")));
+  }
+  async function ragReady(){await reset();await page.evaluate(()=>window.fixture.remount({language:"en",rag:true,seed:{query:"Synthetic",mode:"keyword",scope:"content"}}));await page.waitForFunction(()=>document.querySelector(".q input")?.value==="Synthetic");await submit();await resolve();await options.first().waitFor();}
+  for(const change of ["query","context","revocation","denied","close"]){
+    await ragReady();await page.locator(".command-rag-copy").click();await page.waitForFunction(()=>window.fixture.pending.length===2);
+    if(change==="query")await input.fill("new query");
+    if(change==="context")await page.evaluate(()=>window.fixture.contextKey="different-workspace:beta:1");
+    if(change==="denied")await page.evaluate(()=>window.fixture.denied=["alpha"]);
+    if(change==="close")await input.press("Escape");
+    await resolve(1,change==="revocation"?[]:["alpha"]);
+    if(["revocation","denied"].includes(change))await page.getByRole("alert").waitFor();
+    else await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+    check(`RAG copy cancels stale ${change} without exposing clipboard data`,await page.evaluate(()=>window.fixture.copied.length===0));
+  }
+  await ragReady();await page.evaluate(()=>window.fixture.holdNote=true);await page.locator(".command-rag-copy").click();await page.waitForFunction(()=>window.fixture.pending.length===2);await resolve(1);await page.waitForFunction(()=>window.fixture.pending.length===3);await input.fill("changed while validating");await page.evaluate(()=>window.fixture.pending[2].resolve(window.fixture.notes[0]));await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+  check("query edit during live note validation prevents clipboard write",await page.evaluate(()=>window.fixture.copied.length===0));
+  await ragReady();await page.locator(".command-rag-copy").click();await page.waitForFunction(()=>window.fixture.pending.length===2);await page.evaluate(()=>window.fixture.pending[1].resolve([{...window.fixture.citation(),passage:"Changed authorized passage"}]));await page.getByRole("alert").waitFor();
+  check("changed retrieval provenance purges cached passages and requires new search",await options.count()===0&&await page.evaluate(()=>window.fixture.copied.length===0));
+  await ragReady();await page.evaluate(()=>{window.fixture.denied=["alpha"];window.fixture.deniedStatus=403});await options.first().click();await page.getByRole("alert").waitFor();
+  check("forbidden result validation clears the entire stale permission context",await options.count()===0&&await page.evaluate(()=>window.fixture.accessDenied===true&&window.fixture.copied.length===0));
+  await ragReady();await page.evaluate(()=>window.fixture.contextDenied=true);await page.locator(".command-rag-copy").click();await page.getByRole("alert").waitFor();
+  check("failed context authorization purges results without another retrieval",await options.count()===0&&await page.evaluate(()=>window.fixture.pending.length===1&&window.fixture.copied.length===0));
   for (const width of [1440,390]) for (const theme of ['light','dark']) {
     await page.setViewportSize({width,height:width===390?844:900});await reset();await page.evaluate(theme=>document.documentElement.dataset.theme=theme,theme);
     await input.press('Alt+End');const bounds=await page.locator('.search').boundingBox();
     check(`${width} ${theme} dialog fits viewport`,bounds.x>=0&&bounds.x+bounds.width<=width+1&&bounds.y>=0&&bounds.y+bounds.height<=(width===390?844:900)+1);
     check(`${width} ${theme} selection never scrolls underlying page`,await page.evaluate(()=>scrollY===0));
-    const target=page.getByRole('button',{name:'Quick switch',exact:true});
+    const target=page.getByRole('button',{name:'빠른 이동',exact:true});
     await input.focus();await page.evaluate(()=>document.addEventListener('keydown',function capture(e){if(e.key==='Tab'){window.fixture.trustedTab=e.isTrusted;document.removeEventListener('keydown',capture,true)}},true));
     await page.keyboard.press('Tab');await page.keyboard.press('Tab');
     const focus=await target.evaluate(n=>({documentFocused:document.hasFocus(),trusted:window.fixture.trustedTab,active:n===document.activeElement,visible:n.matches(':focus-visible'),outline:getComputedStyle(n).outlineStyle,width:getComputedStyle(n).outlineWidth,color:getComputedStyle(n).outlineColor,background:getComputedStyle(n).backgroundColor}));
@@ -143,10 +176,10 @@ try {
   await page.keyboard.press('Control+k');await input.waitFor();check('actual workspace CtrlK opens focused command search',await input.evaluate(n=>n===document.activeElement));
   await input.fill('Alpha');await input.press('Enter');await page.locator('#blocks').waitFor();
   await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
-  const inspector=page.locator('.sheet .ctx');await inspector.waitFor();
+  const inspector=page.locator('.sheet .ctx');await inspector.waitFor();await inspector.getByRole('tab',{name:'Connections',exact:true}).click();
   check('outgoing inspector omits graph endpoints absent from visible nodes',await inspector.locator('[data-note-id=beta]').count()>=1&&await inspector.locator('[data-note-id=hidden]').count()===0);
-  const disclosure=inspector.locator('summary').filter({hasText:'나간 링크'});await disclosure.focus();await disclosure.press('Enter');check('native outgoing disclosure collapses by keyboard',await disclosure.evaluate(n=>!n.parentElement.open));await disclosure.press('Space');check('native disclosure expands by keyboard',await disclosure.evaluate(n=>n.parentElement.open));
-  await inspector.locator('.tabs [role=tab]').last().click();await inspector.locator('.toc button').last().click();await page.locator('.source-live textarea').waitFor();
+  const disclosure=inspector.locator('summary').filter({hasText:'Outgoing links'});await disclosure.focus();await disclosure.press('Enter');check('native outgoing disclosure collapses by keyboard',await disclosure.evaluate(n=>!n.parentElement.open));await disclosure.press('Space');check('native disclosure expands by keyboard',await disclosure.evaluate(n=>n.parentElement.open));
+  await inspector.getByRole('tab',{name:'Outline',exact:true}).click();await inspector.locator('.toc button').last().click();await page.locator('.source-live textarea').waitFor();
   await page.waitForFunction(()=>document.querySelector('.source-live textarea')===document.activeElement);
   check('TOC maps canonical CRLF offsets to the textarea selection',await page.locator('.source-live textarea').evaluate(n=>n.value.slice(n.selectionStart,n.selectionEnd)==='## Later'));
   await page.setViewportSize({width:1440,height:900});await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
@@ -178,5 +211,29 @@ try {
   await page.keyboard.press('Escape');await page.locator('.search').waitFor({state:'hidden'});
   await page.waitForFunction(()=>document.querySelector('.source-live textarea')===document.activeElement);
   check('Escape returns focus into the prior editor',await page.locator('.source-live textarea').evaluate(n=>n===document.activeElement));
+  await page.addInitScript(()=>{const p=new URLSearchParams(location.search);if(p.has("locale")){localStorage.setItem("graphstead-lang",p.get("locale"));localStorage.setItem("graphstead-continuous",p.get("continuous"));localStorage.setItem("wiki-theme",p.get("theme"));}});
+  for(const continuous of [false,true])for(const language of ["en","ko"])for(const width of [1440,390])for(const theme of ["light","dark"]){
+    const label=`${continuous?"continuous":"row"} ${language} ${width} ${theme}`;
+    await page.setViewportSize({width,height:width===390?844:900});await page.goto(`${origin}/workspace?locale=${language}&continuous=${continuous}&theme=${theme}`);await page.locator("#app").waitFor();
+    await page.keyboard.press("Control+k");await input.waitFor();await input.fill("Alpha");await input.press("Enter");await page.locator("#blocks").waitFor();
+    check(`${label} retains selected PR48 Blocks renderer and default mode`,await page.locator("#blocks").evaluate((n,expected)=>n.classList.contains("notion-canvas")===expected,continuous));
+    const modes=page.locator(".m3-editor-modes");
+    await modes.getByRole("radio",{name:language==="ko"?"원문":"Source",exact:true}).click();await page.locator(".source-live textarea").waitFor();
+    const source=await page.locator(".source-live textarea").inputValue();
+    check(`${label} additive Source preserves canonical Unicode and CRLF projection`,source.includes("Café [[Beta]]")&&source.includes("## Later")&&!source.includes("\r"));
+    await modes.getByRole("radio",{name:language==="ko"?"분할":"Split",exact:true}).click();await page.locator(".m3-source-split .m3-preview").waitFor();
+    check(`${label} Split keeps exact source with separate preview`,await page.locator(".source-live textarea").inputValue()===source&&await page.locator(".m3-preview").textContent()==="Synthetic preview");
+    await modes.getByRole("radio",{name:language==="ko"?"미리보기":"Preview",exact:true}).click();
+    check(`${label} Preview does not mount an editable source or renderer`,await page.locator(".source-live textarea").count()===0&&await page.locator("#blocks").count()===0);
+    await modes.getByRole("radio",{name:language==="ko"?"편집기":"Editor",exact:true}).click();await page.locator("#blocks").waitFor();
+    check(`${label} returning to Editor preserves renderer and avoids writes`,await page.locator("#blocks").evaluate((n,expected)=>n.classList.contains("notion-canvas")===expected,continuous)&&await page.evaluate(()=>!window.fixture.calls.some(c=>["PUT","DELETE"].includes(c.method))));
+    await page.locator("[data-context-toggle=true]").click();const panel=page.locator(width===390?".sheet .ctx":"#context .ctx");await panel.waitFor();
+    check(`${label} agent, connections, TOC, tag and RAG tabs coexist`,await panel.locator("[role=tab]").count()===5);
+    for(const index of [0,1,2,3,4]){await panel.locator("[role=tab]").nth(index).click();check(`${label} inspector tab ${index} activates`,await panel.locator("[role=tab]").nth(index).getAttribute("aria-selected")==="true");}
+    await panel.locator("[role=tab]").nth(3).click();await panel.locator(".tag-explorer-item").filter({hasText:"#FixtureTag"}).click();await input.waitFor();
+    check(`${label} tag seed opens the single localized keyword command surface`,await input.inputValue()==="FixtureTag"&&await page.locator(".search").count()===1&&await page.getByRole("button",{name:language==="ko"?"단어":"Keyword",exact:true}).getAttribute("aria-pressed")==="true"&&await page.evaluate(()=>window.fixture.pending.length===0));
+    await input.press("Escape");
+    check(`${label} inspector never automatically invokes an agent`,await page.evaluate(()=>!window.fixture.calls.some(c=>c.path==="/agent/run")));
+  }
   check('no script errors',failures.length===0);writeFileSync('test-results/m3-search/isolated/report.json',JSON.stringify({testedHead:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),checks,passed:true,api:'injected; not real persistence',ime:'composition-event simulation; not OS IME',failures},null,2));console.log(`Command search regressions: ${checks} passed`);
 } finally { if(browser)await browser.close();await new Promise(resolve=>server.close(resolve)); }

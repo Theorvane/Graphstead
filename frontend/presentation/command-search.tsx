@@ -4,8 +4,96 @@ import { isComposing, errorMessage } from "./events";
 import { accessFailure, citationLink } from "./note-navigation";
 
 type Scope = "pages" | "content";
-type Mode = "hybrid" | "keyword" | "semantic";
+export type Mode = "hybrid" | "keyword" | "semantic";
 
+export type SearchSeed = { query: string; mode: Mode; scope?: Scope };
+const copyText = {
+  ko: {
+    search: "검색",
+    close: "닫기",
+    scope: "검색 범위",
+    quick: "빠른 이동",
+    content: "본문 검색",
+    placeholder: "문서, 문장, 질문으로 찾기",
+    mode: "검색 방식",
+    hybrid: "통합",
+    keyword: "단어",
+    semantic: "의미",
+    quickHint: "제목으로 빠르게 이동하거나 본문을 검색하세요.",
+    loading: "검색 중…",
+    provenance: "문서 · 섹션 · 버전이 모든 결과에 표시됩니다.",
+    results: "검색 결과",
+    untitled: "제목 없음",
+    revision: "버전",
+    indexed: "색인",
+    noPages: "일치하는 문서가 없습니다. 본문 검색을 사용하세요.",
+    noResults: "결과가 없습니다. 다른 검색어를 사용하세요.",
+    prompt: "단어 또는 질문을 입력하고 검색하세요.",
+    emptyQuery: "찾을 단어나 질문을 입력하세요.",
+    previewHint: "출처 버전의 문단입니다. 열 때 최신 접근 권한과 문서를 확인합니다.",
+    open: "이 문단 열기",
+    copyLink: "출처 링크 복사",
+    copied: "출처 링크를 복사했습니다.",
+    lexical: "단어",
+    vector: "의미",
+    graph: "연결",
+    source: "출처",
+    range: "범위",
+    version: "버전",
+    copyRag: "검색 RAG 컨텍스트 복사",
+    stale: "검색 결과나 접근 권한이 변경되었습니다. 다시 검색하세요.",
+    copying: "접근 권한 확인 중…",
+  },
+  en: {
+    search: "Search",
+    close: "Close",
+    scope: "Search scope",
+    quick: "Quick switch",
+    content: "Search content",
+    placeholder: "Find pages, passages or questions",
+    mode: "Search mode",
+    hybrid: "Hybrid",
+    keyword: "Keyword",
+    semantic: "Semantic",
+    quickHint: "Switch by title or search page content.",
+    loading: "Searching…",
+    provenance: "Results include page, section and version.",
+    results: "Search results",
+    untitled: "Untitled",
+    revision: "Revision",
+    indexed: "Indexed",
+    noPages: "No matching pages. Try Search content.",
+    noResults: "No results. Try another query.",
+    prompt: "Enter a word or question and search.",
+    emptyQuery: "Enter a word or question.",
+    previewHint: "This is a source-version passage. Opening rechecks current access and content.",
+    open: "Open passage",
+    copyLink: "Copy citation link",
+    copied: "Citation link copied.",
+    lexical: "Keyword",
+    vector: "Semantic",
+    graph: "Graph",
+    source: "Source",
+    range: "Range",
+    version: "Version",
+    copyRag: "Copy search RAG context",
+    stale: "Results or access changed. Search again.",
+    copying: "Checking access…",
+  },
+};
+type Labels = typeof copyText.en;
+function Literal({ text, query, enabled }: { text: string; query: string; enabled: boolean }) {
+  const i = enabled && query ? text.toLocaleLowerCase().indexOf(query.toLocaleLowerCase()) : -1;
+  return i < 0 ? (
+    <>{text}</>
+  ) : (
+    <>
+      {text.slice(0, i)}
+      <mark>{text.slice(i, i + query.length)}</mark>
+      {text.slice(i + query.length)}
+    </>
+  );
+}
 /** Read-only command surface. Every open/copy revalidates through the scoped API. */
 export function CommandSearch({
   api,
@@ -17,6 +105,13 @@ export function CommandSearch({
   onCopied,
   searchIcon,
   closeIcon,
+  language = "ko",
+  labels,
+  seed,
+  getContextKey = () => "default",
+  enableRagCopy = false,
+  revalidateContext,
+  formatError = errorMessage,
 }: {
   api: WikiClient;
   notes: NoteSummary[];
@@ -27,18 +122,30 @@ export function CommandSearch({
   onCopied: (message: string) => void;
   searchIcon: React.ReactNode;
   closeIcon: React.ReactNode;
+  language?: "en" | "ko";
+  labels?: Partial<Labels>;
+  seed?: SearchSeed;
+  getContextKey?: () => string;
+  enableRagCopy?: boolean;
+  revalidateContext?: (signal?: AbortSignal) => Promise<boolean>;
+  formatError?: (error: unknown) => string;
 }) {
-  const [query, setQuery] = useState(""),
-    [scope, setScope] = useState<Scope>("pages"),
-    [mode, setMode] = useState<Mode>("hybrid"),
+  const L = { ...copyText[language], ...labels };
+  const [query, setQuery] = useState(seed?.query || ""),
+    [scope, setScope] = useState<Scope>(seed?.scope || (seed?.query ? "content" : "pages")),
+    [mode, setMode] = useState<Mode>(seed?.mode || "hybrid"),
     [results, setResults] = useState<Citation[]>([]),
     [selected, setSelected] = useState<Citation | null>(null),
     [active, setActive] = useState(0),
     [busy, setBusy] = useState(false),
+    [copying, setCopying] = useState(false),
     [searched, setSearched] = useState(false),
     [error, setError] = useState(""),
     [blocked, setBlocked] = useState(new Set<string>());
   const generation = useRef(0),
+    copyTicket = useRef(0),
+    copyAbort = useRef<AbortController | null>(null),
+    copyingRef = useRef(false),
     previewGeneration = useRef(0),
     input = useRef<HTMLInputElement>(null),
     composing = useRef(false),
@@ -57,6 +164,7 @@ export function CommandSearch({
     () => () => {
       generation.current++;
       previewGeneration.current++;
+      copyAbort.current?.abort();
     },
     [],
   );
@@ -75,6 +183,10 @@ export function CommandSearch({
   }, [active, id]);
   function invalidate() {
     generation.current++;
+    copyAbort.current?.abort();
+    copyTicket.current++;
+    copyingRef.current = false;
+    setCopying(false);
     previewGeneration.current++;
     setResults([]);
     setSelected(null);
@@ -93,12 +205,14 @@ export function CommandSearch({
     setMode(value);
   }
   function unavailable(e: unknown, noteId?: string) {
-    setError(errorMessage(e));
+    setError(formatError(e));
     setSelected(null);
     setActive(0);
     previewGeneration.current++;
     if (accessFailure(e)) {
-      if (noteId) {
+      generation.current++;
+      setBusy(false);
+      if (noteId && Number((e as { status?: unknown }).status) === 404) {
         onUnavailable?.(noteId);
         setBlocked((old) => new Set([...old, noteId]));
         setResults((old) => old.filter((r) => r.id !== noteId));
@@ -113,55 +227,165 @@ export function CommandSearch({
   async function search() {
     invalidate();
     if (!query.trim()) {
-      setError("찾을 단어나 질문을 입력하세요.");
+      setError(L.emptyQuery);
       return;
     }
-    const current = generation.current;
+    const current = generation.current,
+      context = getContextKey();
     setBusy(true);
     setSearched(true);
     try {
       const found = await api<Citation[]>(`/search?q=${encodeURIComponent(query)}&mode=${mode}`);
-      if (current !== generation.current) return;
+      if (current !== generation.current || context !== getContextKey()) return;
       // /notes is a bounded navigation list, not an exhaustive authorization set.
       // The scoped search response is authoritative; preview/open recheck live access.
       setResults(found);
       setActive(0);
     } catch (e) {
-      if (current === generation.current) unavailable(e);
+      if (current === generation.current && context === getContextKey()) unavailable(e);
     } finally {
-      if (current === generation.current) setBusy(false);
+      if (current === generation.current && context === getContextKey()) setBusy(false);
     }
   }
   async function preview(item: Citation) {
     const current = generation.current,
+      context = getContextKey(),
       ticket = ++previewGeneration.current;
     setSelected(null);
     try {
       const note = await api<Note>("/notes/" + item.id);
-      if (current === generation.current && ticket === previewGeneration.current)
+      if (
+        current === generation.current &&
+        context === getContextKey() &&
+        ticket === previewGeneration.current
+      )
         setSelected({ ...item, title: note.title });
     } catch (e) {
-      if (current === generation.current && ticket === previewGeneration.current)
+      if (
+        current === generation.current &&
+        context === getContextKey() &&
+        ticket === previewGeneration.current
+      )
         unavailable(e, item.id);
     }
   }
   async function open(noteId: string, item?: Citation) {
-    const current = generation.current;
+    const current = generation.current,
+      context = getContextKey();
     try {
       await onOpen(noteId, item ? { anchor: item.anchor, revision: item.revision } : {});
     } catch (e) {
-      if (current === generation.current) unavailable(e, noteId);
+      if (current === generation.current && context === getContextKey()) unavailable(e, noteId);
     }
   }
   async function copy(item: Citation) {
-    const current = generation.current;
+    const current = generation.current,
+      context = getContextKey();
     try {
       const note = await api<Note>("/notes/" + item.id);
-      if (current !== generation.current) return;
+      if (current !== generation.current || context !== getContextKey()) return;
       await navigator.clipboard.writeText(citationLink({ ...item, title: note.title }));
-      onCopied("출처 링크를 복사했습니다.");
+      onCopied(L.copied);
     } catch (e) {
-      if (current === generation.current) unavailable(e, item.id);
+      if (current === generation.current && context === getContextKey()) unavailable(e, item.id);
+    }
+  }
+  async function copyContext() {
+    if (copyingRef.current || busy || !results.length) return;
+    if (!revalidateContext) {
+      setError(L.stale);
+      return;
+    }
+    const ticket = ++copyTicket.current;
+    const controller = new AbortController();
+    copyAbort.current = controller;
+    copyingRef.current = true;
+    const current = generation.current,
+      context = getContextKey(),
+      requestQuery = query,
+      requestMode = mode;
+    const signature = (items: Citation[]) =>
+      JSON.stringify(
+        items
+          .slice(0, 8)
+          .map((item) => [
+            item.citation_id,
+            item.id,
+            item.title,
+            item.heading,
+            item.revision,
+            item.anchor,
+            item.start_line,
+            item.end_line,
+            item.content_hash,
+            item.model_version,
+            item.retrieval,
+            item.passage || item.snippet,
+          ]),
+      );
+    const snapshot = signature(results),
+      valid = () =>
+        ticket === copyTicket.current &&
+        current === generation.current &&
+        context === getContextKey();
+    setCopying(true);
+    setError("");
+    const contextReady = async () => {
+      const allowed = await revalidateContext(controller.signal);
+      if (!valid()) return false;
+      if (!allowed) {
+        invalidate();
+        setError(L.stale);
+        return false;
+      }
+      return true;
+    };
+    try {
+      if (!(await contextReady())) return;
+      const fresh = await api<Citation[]>(
+        `/search?q=${encodeURIComponent(requestQuery)}&mode=${requestMode}`,
+        { signal: controller.signal },
+      );
+      if (!valid()) return;
+      if (signature(fresh) !== snapshot) {
+        invalidate();
+        setError(L.stale);
+        return;
+      }
+      for (const item of fresh.slice(0, 8)) {
+        try {
+          const live = await api<Note>("/notes/" + item.id, { signal: controller.signal });
+          if (!valid()) return;
+          if (live.rev !== item.revision || live.title !== item.title) {
+            invalidate();
+            setError(L.stale);
+            return;
+          }
+        } catch (error) {
+          if (valid()) unavailable(error, item.id);
+          return;
+        }
+        if (!valid()) return;
+      }
+      if (!(await contextReady())) return;
+      await navigator.clipboard.writeText(
+        fresh
+          .slice(0, 8)
+          .map(
+            (item, index) =>
+              `### [${index + 1}] ${item.title} § ${item.heading} (v${item.revision}, L${item.start_line}–${item.end_line})\nCitation: \`${citationLink(item)}\`\n\n${item.passage || item.snippet}`,
+          )
+          .join("\n\n---\n\n"),
+      );
+      if (valid())
+        onCopied(language === "ko" ? "검색 컨텍스트를 복사했습니다." : "Search context copied.");
+    } catch (error) {
+      if (valid()) unavailable(error);
+    } finally {
+      if (ticket === copyTicket.current) {
+        copyingRef.current = false;
+        setCopying(false);
+      }
     }
   }
   function activate(index: number) {
@@ -201,6 +425,7 @@ export function CommandSearch({
       onKeyDown={(e) => {
         if (e.altKey) keys(e);
       }}
+      lang={language}
     >
       <form
         className="q"
@@ -210,8 +435,8 @@ export function CommandSearch({
         }}
       >
         {searchIcon}
-        <span className="vh" id="search-field-label" lang="en">
-          Search
+        <span className="vh" id="search-field-label" lang={language}>
+          {L.search}
         </span>
         <input
           ref={input}
@@ -222,8 +447,8 @@ export function CommandSearch({
           aria-controls={listId}
           aria-activedescendant={count ? `${id}-option-${Math.min(active, count - 1)}` : undefined}
           aria-labelledby="search-field-label"
-          lang={query ? "" : "ko"}
-          placeholder="문서, 문장, 질문으로 찾기"
+          lang={query ? "" : language}
+          placeholder={L.placeholder}
           value={query}
           onChange={(e) => {
             invalidate();
@@ -241,31 +466,37 @@ export function CommandSearch({
             if (!e.altKey) keys(e);
           }}
         />
-        <button type="button" className="btn icon" aria-label="Close" lang="en" onClick={onClose}>
+        <button
+          type="button"
+          className="btn icon"
+          aria-label={L.close}
+          lang={language}
+          onClick={onClose}
+        >
           {closeIcon}
         </button>
       </form>
-      <div className="command-scope" role="group" aria-label="Search scope" lang="en">
+      <div className="command-scope" role="group" aria-label={L.scope} lang={language}>
         <button type="button" aria-pressed={scope === "pages"} onClick={() => changeScope("pages")}>
-          Quick switch
+          {L.quick}
         </button>
         <button
           type="button"
           aria-pressed={scope === "content"}
           onClick={() => changeScope("content")}
         >
-          Search content
+          {L.content}
         </button>
       </div>
       <div className="opts">
         {scope === "content" ? (
           <>
-            <div className="seg" role="group" aria-label="검색 방식">
+            <div className="seg" role="group" aria-label={L.mode}>
               {(
                 [
-                  ["hybrid", "통합"],
-                  ["keyword", "단어"],
-                  ["semantic", "의미"],
+                  ["hybrid", L.hybrid],
+                  ["keyword", L.keyword],
+                  ["semantic", L.semantic],
                 ] as const
               ).map(([value, label]) => (
                 <button
@@ -284,25 +515,36 @@ export function CommandSearch({
               disabled={busy}
               onClick={() => void search()}
             >
-              검색
+              {L.search}
             </button>
+            {enableRagCopy && results.length > 0 && (
+              <button
+                type="button"
+                className="btn line command-rag-copy"
+                disabled={busy || copying}
+                aria-busy={copying}
+                onClick={() => void copyContext()}
+              >
+                {copying ? L.copying : L.copyRag}
+              </button>
+            )}
           </>
         ) : (
-          <p className="hint">
-            제목으로 빠르게 이동합니다. 문장이나 질문은 Search content에서 찾으세요.
-          </p>
+          <p className="hint">{L.quickHint}</p>
         )}
       </div>
       <p className="hint command-state" role={error ? "alert" : "status"} aria-live="polite">
         {error ||
           (busy
-            ? "검색 중…"
+            ? L.loading
             : scope === "pages"
-              ? `${matchingPages.length}개의 보이는 문서 · ↑↓ 선택 · Enter 열기`
-              : "문서 · 섹션 · 버전이 모든 결과에 표시됩니다.")}
+              ? language === "ko"
+                ? `${matchingPages.length}개의 보이는 문서 · ↑↓ 선택 · Enter 열기`
+                : `${matchingPages.length} visible pages · ↑↓ select · Enter open`
+              : L.provenance)}
       </p>
       <div className={"cols" + (!selected ? " command-no-preview" : "")}>
-        <div className="list" id={listId} role="listbox" aria-label="검색 결과" aria-busy={busy}>
+        <div className="list" id={listId} role="listbox" aria-label={L.results} aria-busy={busy}>
           {scope === "pages"
             ? pages.map((page, index) => (
                 <div
@@ -323,8 +565,10 @@ export function CommandSearch({
                     }
                   }}
                 >
-                  <b lang="">{page.title || "Untitled"}</b>
-                  <span lang="en">Revision {page.rev}</span>
+                  <b lang="">{page.title || L.untitled}</b>
+                  <span lang={language}>
+                    {L.revision} {page.rev}
+                  </span>
                 </div>
               ))
             : results.map((item, index) => (
@@ -353,11 +597,28 @@ export function CommandSearch({
                   <div className="h">
                     <b lang="">{item.title}</b>
                     <i lang="">{item.heading}</i>
+                    <div className="why">
+                      {item.retrieval?.includes("lexical") && (
+                        <span className="kw">{L.lexical}</span>
+                      )}
+                      {item.retrieval?.includes("vector") && <span className="se">{L.vector}</span>}
+                      {item.retrieval?.includes("graph_neighbor") && (
+                        <span className="se">{L.graph}</span>
+                      )}
+                    </div>
                   </div>
-                  <p lang="">{item.snippet}</p>
+                  <p lang="">
+                    <Literal
+                      text={item.snippet}
+                      query={query}
+                      enabled={item.retrieval?.includes("lexical") || false}
+                    />
+                  </p>
                   <div className="src">
                     <span lang="">#{item.anchor}</span>
-                    <span>색인 v{item.revision}</span>
+                    <span>
+                      {L.indexed} v{item.revision}
+                    </span>
                     <span>
                       L{item.start_line}–{item.end_line}
                     </span>
@@ -366,11 +627,7 @@ export function CommandSearch({
               ))}
           {!count && !busy && !error && (
             <p className="none">
-              {scope === "pages"
-                ? "일치하는 문서가 없습니다. Search content로 본문을 검색하세요."
-                : searched
-                  ? "결과가 없습니다. 다른 단어나 검색 방식을 시도하세요."
-                  : "단어 또는 질문을 입력하고 검색하세요."}
+              {scope === "pages" ? L.noPages : searched ? L.noResults : L.prompt}
             </p>
           )}
         </div>
@@ -381,19 +638,33 @@ export function CommandSearch({
             </h3>
             <p lang="">#{selected.anchor}</p>
             <blockquote lang="">{selected.passage || selected.snippet}</blockquote>
-            <p className="hint">
-              색인 버전의 문단입니다. 열 때 최신 접근 권한과 문서를 확인합니다.
-            </p>
+            <p className="hint">{L.previewHint}</p>
+            <dl>
+              <div>
+                <dt>{L.source}</dt>
+                <dd lang="">Markdown · {selected.heading}</dd>
+              </div>
+              <div>
+                <dt>{L.range}</dt>
+                <dd>
+                  L{selected.start_line}–{selected.end_line}
+                </dd>
+              </div>
+              <div>
+                <dt>{L.version}</dt>
+                <dd>{selected.revision}</dd>
+              </div>
+            </dl>
             <div className="acts">
               <button
                 className="btn pri"
                 type="button"
                 onClick={() => void open(selected.id, selected)}
               >
-                이 문단 열기
+                {L.open}
               </button>
               <button className="btn line" type="button" onClick={() => void copy(selected)}>
-                출처 링크 복사
+                {L.copyLink}
               </button>
             </div>
           </aside>

@@ -158,3 +158,56 @@ An evidence-only follow-up must preserve frontend `8e653fe45471862b9a8a1fa804c29
 This is the command-search/knowledge-inspector slice, not all M3 administration. Workspace/member/access/MCP-token management, shortcut dialog and auth polish remain follow-up work. Revision history lacks a supported read API; no fake control is exposed. Stable backend-verified account identity/lifecycle remains a separate contract, so this slice does not enable a persisted C2 offline queue or invent presence/indexing status.
 
 OS IME, physical touch/mobile hardware, screen-reader audio and other browser engines were not tested; composition events and trusted Chromium keyboard automation are not substitutes. Existing unsupported Markdown—including source-only callout/toggle cases—retains source fallback. Historical66/c852/8d/eaf failures remain attributed to their original heads. This C1-off M3 run does not diagnose the old lock/unknown-WebSocket-timeout history or establish C2/WSS acceptance. Independent current-head review and owner readiness remain pending; no approval, merge, enablement, deployment or live access is authorized.
+
+
+## Approved PR48 reconciliation
+
+The owner authorized composition with approved `dev`
+`e58f058440d20ebdbf804ef7adcdca7a9a482129`. The two overlapping files were
+`frontend/presentation/workspace.tsx` and `app/static/workspace-shell.css`.
+The incoming PR48 shell is the foundation. Backend, migrations 18–20, OAuth,
+sharing, vendor assets, i18n resources, C2 modules, both Blocks renderers and
+package/lock files remain byte-identical to that approved base. No PR49 code is
+imported. Publication and C1 remain default off; adoption remains deferred.
+
+Authorized composition extends the M3 command component and its UI tests:
+
+- One localized command search replaces the duplicate legacy search surface.
+  PR48 tag requests seed explicit keyword searches without executing them.
+  Lexical highlighting, retrieval badges and citation provenance remain visible.
+- Search RAG copy rechecks the current workspace/note context, performs fresh
+  authorized retrieval, compares the displayed provenance and validates current
+  result revisions before copying. Query, navigation, revocation, changed results
+  or closure cancel stale work. Raw results are not logged or stored, and copying
+  never invokes an agent or provider.
+- Source, Split and Preview are additive modes. Row and continuous Blocks retain
+  their original implementations, preference and default behavior. Source editing
+  uses the lossless LF projection; TOC selection retains canonical CRLF offsets
+  and yields to newer user focus or edits.
+- Agent, Connections/graph, Outline, tag and RAG inspector tabs coexist with the
+  M3 native knowledge disclosures. PR48 settings, account, sharing and agent
+  surfaces are retained; this change does not expand their backend capabilities.
+
+Historical runtime results at `ac5ec2a`, `0258eac2` and the documentation-only
+`638510b5` are not runtime evidence for this changed backend and shell. Fresh
+integrated acceptance and an independent exact-head COMMENT remain required.
+No new model/full-stack slot has been granted for this reconciliation.
+
+The deterministic fixture was updated to use the actual production stylesheet
+order and allowlist the three existing nested vendor stylesheets. Earlier fixture
+failures are retained: the old login controller omitted PR48’s required username;
+missing vendor assets left the focus token undefined; and an obsolete F6 step
+cycled away after selecting the Connections tab had already established inspector
+focus. No focus assertion or contrast threshold was weakened, and no additional
+product outline rule was retained. Synthetic API tests do not establish live
+permissions, ranking, model inference or durable persistence.
+
+The production-order isolated UI suite passes 303 checks: both renderers × EN/KO
+× desktop/mobile × light/dark, additive modes, five inspector tabs, localized tag
+seeds, exact source projection, trusted keyboard outlines/contrast and negative
+controls, fresh RAG validation and stale/denied copy cancellation. These are
+synthetic APIs. Local strict TypeScript, Biome, frontend build, boundary, Markdown
+and session checks pass. The integrated local Python discovery runs 183 tests with
+85 skips: 69 PostgreSQL opt-in, 11 Windows DPAPI, four Linux enforcement and one
+procfs fault-injection check. Hosted CI and any future real-service outcomes must
+be attributed separately to their actual checkout and head.

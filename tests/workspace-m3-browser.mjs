@@ -112,7 +112,7 @@ async function nativeFocus(width,theme,filter,noteId,heading='# Field journal') 
   try{
     // Reuse this controller's legitimately issued owner session; no extra login.
     await context.addCookies([{name:'wiki-editor',value:cookie.slice(cookie.indexOf('=')+1),url:proxy,httpOnly:true,sameSite:'Strict'}]);
-    await context.addInitScript(theme=>localStorage.setItem('wiki-theme',theme),theme);
+    await context.addInitScript(theme=>{localStorage.setItem('wiki-theme',theme);localStorage.setItem('graphstead-lang','en')},theme);
     const nativePage=await context.newPage();await nativePage.goto(proxy);await nativePage.locator('#app').waitFor();
     await nativePage.keyboard.press('Control+k');await nativePage.locator('.q input').fill(filter);
     await nativePage.evaluate(()=>document.addEventListener('keydown',function capture(event){if(event.key==='Tab'){window.__m3TrustedTab=event.isTrusted;document.removeEventListener('keydown',capture,true)}},true));
@@ -129,9 +129,11 @@ async function nativeFocus(width,theme,filter,noteId,heading='# Field journal') 
     check(`${width} ${theme} native keyboard opens the actual stable note`,selectedId===noteId&&await nativePage.locator('#note-title').inputValue()===filter&&await nativePage.locator('[aria-label="Editing mode"] [aria-checked=true]').textContent()==='Editor');
     await nativePage.getByRole('button',{name:'Toggle knowledge inspector'}).click();
     const inspector=width===390?'.sheet .ctx':'#context .ctx';
+    await nativePage.locator(inspector+' [role=tab]').filter({hasText:'Connections'}).click();
     const summary=inspector+' .knowledge-section:nth-of-type(2) summary';await nativePage.locator(summary).waitFor();
     await nativePage.evaluate(()=>{window.__m3TrustedInspectorTab=null;document.addEventListener('keydown',function capture(event){if(event.key==='Tab'){window.__m3TrustedInspectorTab=event.isTrusted;document.removeEventListener('keydown',capture,true)}},true)});
-    if(width===1440)await nativePage.keyboard.press('F6');
+    // Selecting Connections already establishes focus inside this inspector.
+    // Continue through its normal Tab order rather than cycling to the sidebar.
     for(let step=0;step<12;step++){
       if(await nativePage.locator(summary).evaluate(n=>n===document.activeElement))break;
       await nativePage.keyboard.press('Tab');
@@ -141,7 +143,7 @@ async function nativeFocus(width,theme,filter,noteId,heading='# Field journal') 
     check(`${width} ${theme} focused-document Tab reaches inspector disclosure`,inspectorFocus.documentFocused&&inspectorFocus.active&&inspectorFocus.focusVisible&&inspectorFocus.keyboardTrusted===true);
     const inspectorSample=await nativePage.evaluate(`(${contrastProbe.toString()})(${JSON.stringify(summary)},'focus')`);
     report.contrast.push({...inspectorSample,width,theme,surface:'native-keyboard'});check(`${width} ${theme} native inspector focus contrast ≥3:1`,inspectorSample.pass);
-    await nativePage.locator(inspector+' .tabs [role=tab]').last().click();
+    await nativePage.locator(inspector+' [role=tab]').filter({hasText:'Outline'}).click();
     const toc=nativePage.locator(inspector+' .toc button').first();await toc.waitFor();
     for(let step=0;step<10;step++){if(await toc.evaluate(n=>n===document.activeElement))break;await nativePage.keyboard.press('Tab');}
     check(`${width} ${theme} focused keyboard reaches the TOC heading`,await toc.evaluate(n=>document.hasFocus()&&n===document.activeElement));
@@ -180,6 +182,8 @@ try {
   profile=command(['tab','profile','create','--label','M3 command acceptance','--scope','isolated']).profile.id;
   page=command(['tab','create','--url',proxy,'--profile',profile]).browserPageId;
   act('snapshot','--interactive');
+  evaluate("localStorage.setItem('graphstead-lang','en');location.reload()");wait('input[name="password"]');
+  command(['fill','--page',page,'--selector','input[name="username"]','--value-stdin'],access.username);
   command(['fill','--page',page,'--selector','input[name="password"]','--value-stdin'],access.password);
   click('button[type="submit"]');wait('#app');
   for(const width of [1440,390])for(const theme of ['light','dark']){
@@ -205,7 +209,7 @@ try {
     click('[aria-label="Editing mode"] button:first-child');wait('#blocks');
     check(`${width} ${theme} explicit Editor action establishes Blocks mode`,read(`document.querySelector('[aria-label="Editing mode"] [aria-checked=true]')?.textContent.trim()`)==='Editor');
     click('[aria-label="Toggle knowledge inspector"]');
-    const ctx=width===390?'.sheet .ctx':'#context .ctx';wait(ctx+' .tabs');click(ctx+' .tabs [role="tab"]:first-child');wait(ctx+' summary');
+    const ctx=width===390?'.sheet .ctx':'#context .ctx';wait(ctx+' .tabs');click(ctx+' .tabs [role="tab"]:nth-child(2)');wait(ctx+' summary');
     check(`${width} ${theme} outgoing target is scoped and reachable`,read(`!!document.querySelector(${JSON.stringify(ctx+` [data-note-id="${beta}"]`)})`));
     check(`${width} ${theme} incoming link comes from the scoped service`,read(`!!document.querySelector(${JSON.stringify(ctx+` .bl[data-note-id="${gamma}"]`)})`));
     const summary=ctx+' .knowledge-section:nth-of-type(2) summary';
@@ -214,7 +218,7 @@ try {
     check(`${width} ${theme} outgoing keyboard collapse works`,read(`!document.querySelector(${JSON.stringify(summary)})?.parentElement.open`));key('Space');
     contrast(summary);
     capture(width,theme,'inspector');
-    click(ctx+' .tabs [role="tab"]:last-child');
+    click(ctx+' .tabs [role="tab"]:nth-child(3)');
     const toc=ctx+' .toc button';wait(toc);click(toc);
     if(width===1440)click('[aria-label="Toggle knowledge inspector"]');
     wait('.source-live textarea');
@@ -222,8 +226,8 @@ try {
     check(`${width} ${theme} TOC selects source without altering canonical bytes`,(await api('GET','/notes/'+alpha)).body===body);
     search('content');contentSearch(marker);wait(`.search .res[data-note-id="${alpha}"]`);
     click(`.search .res[data-note-id="${alpha}"]`);wait('.search .cite');
-    check(`${width} ${theme} keyword response does not invent semantic index outage`,read(`!document.querySelector('.search .command-state')?.textContent.includes('오프라인')`));
-    check(`${width} ${theme} server snippet and indexed version are shown`,read(`document.querySelector('.search .res')?.textContent.includes(${JSON.stringify(marker)})`)&&read(`document.querySelector('.search .res .src')?.textContent.includes('색인 v1')`));
+    check(`${width} ${theme} keyword response does not invent semantic index outage`,read(`!document.querySelector('.search .command-state')?.textContent.includes('unavailable')`));
+    check(`${width} ${theme} server snippet and indexed version are shown`,read(`document.querySelector('.search .res')?.textContent.includes(${JSON.stringify(marker)})`)&&read(`document.querySelector('.search .res .src')?.textContent.includes('Indexed v1')`));
     check(`${width} ${theme} content dialog fits viewport`,bounds('.search',width,height));capture(width,theme,'content');
     contrast('.search .res .src');contrast('.search .cite .pri');contrast('.search .command-state');
     key('Escape');wait('.source-live textarea');
@@ -235,7 +239,7 @@ try {
   const after=await api('GET','/notes/'+alpha);
   check('search and inspector preserve exact BOM CRLF source title and revision',after.body===body&&after.rev===1&&after.title==='M3 field journal '+suffix);
   // Use a separate real member session; no derived/display-name identity guesses.
-  click('button[aria-label="Toggle sidebar"]');click('.drawer [aria-label="Account menu"]');click('[role="menuitem"]');wait('input[name="password"]');
+  click('button[aria-label="Toggle sidebar"]');click('.drawer [aria-label="Account menu"]');click('[role="menuitem"].del');wait('input[name="password"]');
   command(['fill','--page',page,'--selector','input[name="username"]','--value-stdin'],member.username);
   command(['fill','--page',page,'--selector','input[name="password"]','--value-stdin'],password);
   click('button[type="submit"]');wait('#app');search();field(hiddenTitle);

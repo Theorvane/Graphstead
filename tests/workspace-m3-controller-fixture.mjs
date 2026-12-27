@@ -24,7 +24,7 @@ writeFileSync(join(tls,"ca.conf"),"[req]\nprompt=no\ndistinguished_name=dn\nx509
 const cert=spawnSync("openssl",["req","-x509","-newkey","rsa:2048","-nodes","-days","1","-config",join(tls,"ca.conf"),"-keyout",join(tls,"server.key"),"-out",join(tls,"ca.crt")],{stdio:"ignore"});
 if(cert.status!==0){rmSync(root,{recursive:true,force:true});throw Error("Private local certificate generation failed");}
 const staticFile=name=>{
-  if(!/^[a-zA-Z0-9._-]+$/.test(name))return null;
+  if(!/^[a-zA-Z0-9._-]+$/.test(name)&&!["vendor/theorvane/src/styles.css","vendor/theorvane/tokens/tokens.css","vendor/theorvane/themes/theorvane.css"].includes(name))return null;
   const built=join("frontend/dist",name),source=join("app/static",name);
   return existsSync(built)?built:existsSync(source)?source:null;
 };
@@ -66,8 +66,11 @@ const server=createServer({key:readFileSync(join(tls,"server.key")),cert:readFil
     if(req.method!=="GET"&&req.headers["x-csrf"]!==session.csrf){reply(403,{detail:"CSRF required"});return;}
     // Deterministic asynchronous reads exercise the real client lifecycle.
     if(req.method==="GET")await new Promise(resolve=>setTimeout(resolve,path.startsWith("/api/search")?40:15));
-    if(path==="/api/session"){reply(200,{csrf:session.csrf});return;}
+    if(path==="/api/session"){reply(200,{csrf:session.csrf,user:{id:user.username,username:user.username,display_name:"Synthetic fixture",is_admin:user.role==="owner"},workspace_id:"fixture-workspace",role:user.role});return;}
     if(path==="/api/logout"){sessions.delete(token);res.setHeader("Set-Cookie","__Host-wiki=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0");reply(200,{ok:true});return;}
+    if(path==="/api/workspaces"){reply(200,[{id:"fixture-workspace",name:"Synthetic workspace",role:user.role}]);return;}
+    if(["/api/shared-notes","/api/databases","/api/plugins/installed"].includes(path)){reply(200,[]);return;}
+    if(path==="/api/agent/settings"){reply(200,{enabled:false,base_url:"",model:"",has_api_key:false});return;}
     if(path==="/api/status"){reply(200,{total:list(user).length,indexed:list(user).length,jobs:[],embedding:"injected fixture; no inference",revision});return;}
     if(path==="/api/organization/settings"||path==="/api/jev/settings"){
       if(user.role!=="owner"){reply(403,{detail:"Owner required"});return;}

@@ -134,8 +134,10 @@ def register(app, origin, encoded, digest, version):
 
     @app.get('/api/setup/status')
     def status():
+        from .auth_settings import signup_enabled
         with db() as c:
-            return {'enabled': available(c, encoded)}
+            setup_open = available(c, encoded)
+            return {'enabled': setup_open, 'signup_enabled': (not setup_open) and signup_enabled(c)}
 
     @app.post('/api/setup/bootstrap')
     def bootstrap(request: Request):
@@ -186,7 +188,15 @@ def register(app, origin, encoded, digest, version):
             c.execute("INSERT INTO sessions(token,csrf,expires,user_id) VALUES(%s,%s,now()+interval '12 hours',%s)", (digest(session_token), session_csrf, OWNER))
             request.state.policy_version = version(c)
             request.state.auth_session = digest(session_token)
-        response = JSONResponse({'csrf': session_csrf}, status_code=201)
+        response = JSONResponse(
+            {
+                'csrf': session_csrf,
+                'user': {'id': OWNER, 'username': username, 'display_name': username, 'is_admin': True},
+                'workspace_id': DEFAULT,
+                'role': 'owner',
+            },
+            status_code=201,
+        )
         response.set_cookie('__Host-wiki', session_token, secure=True, httponly=True, samesite='strict', max_age=43200, path='/')
         response.delete_cookie('__Host-wiki-setup', secure=True, httponly=True, samesite='strict', path='/')
         return response
