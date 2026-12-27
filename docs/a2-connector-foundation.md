@@ -58,8 +58,27 @@ prompt injection. Output is untrusted text, with no publication/action executor,
 Markdown writer or automatic adoption. Returned tool calls/incomplete choices,
 wrong models and malformed envelopes fail closed. Credentials are caller-owned,
 used only in the fake request header and never persisted by the adapter; source
-and question dataclass representations omit text. Fixed exception codes suppress
-provider/callback exception details. Python memory erasure is not claimed, and
+and question dataclass representations omit text. The public `complete` boundary
+classifies internal failures, exits the original exception handler, drops its
+own self/request/consent/credential references and constructs a fresh fixed-code
+diagnostic. It detaches both `__context__` and `__cause__`, including an active
+caller exception, so HTTPX request/response/header references and nested provider
+or callback errors cannot escape through that exception graph. Validation error
+translation also detaches its originating exception. This corrects review
+6524454199; `raise ... from None` alone only hid the context from display.
+
+Regression tests inspect actual cause/context objects, custom request attributes,
+the public boundary's traceback locals, str/repr/formatted traceback and logger
+output using fake secret-bearing HTTPX errors and nested causes. Auth/timeout/
+transport/response classifications and cancellation/admission cleanup stay tested.
+The private `_complete` implementation is not the diagnostic API; callers must
+use `complete`. Cancellation remains a propagated `CancelledError`, not a fixed
+connector error and not a credential/memory-redaction guarantee for cancellation
+tracebacks. Arbitrary caller frames, retained original exceptions, transport
+handlers and caller-owned input objects can still retain credentials/data.
+Debuggers or loggers that capture arbitrary frame locals need their own policy;
+this boundary does not promise whole-process or total traceback-local cleansing.
+Python memory erasure is not claimed, and
 test transports can retain requests; no real credentials belong in these tests.
 
 Maximums are 64KiB serialized input, 32KiB returned HTTP bytes, 8192 counted input

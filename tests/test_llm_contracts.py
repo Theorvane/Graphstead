@@ -3,6 +3,8 @@ import asyncio
 from dataclasses import replace
 import hashlib
 import json
+import io
+import logging
 import traceback
 import unittest
 from uuid import uuid4
@@ -193,6 +195,87 @@ class ConnectorContracts(unittest.IsolatedAsyncioTestCase):
         before=len(self.sent)
         await self.error(connector,'transport')
         self.assertEqual(len(self.sent),before)
+
+    def assert_detached_diagnostic(self, error, code, secret):
+        self.assertEqual(str(error), code)
+        self.assertIsNone(error.__context__)
+        self.assertIsNone(error.__cause__)
+        self.assertFalse(hasattr(error, 'request'))
+        self.assertFalse(hasattr(error, 'response'))
+        self.assertNotIn(secret, repr(error))
+        self.assertNotIn(secret, ''.join(traceback.format_exception(error)))
+        # Check the actual object graph, not only suppressed traceback display.
+        pending=[error]; seen=set()
+        while pending:
+            current=pending.pop()
+            if id(current) in seen:continue
+            seen.add(id(current))
+            self.assertNotIn(secret, repr(current))
+            self.assertFalse(any(isinstance(v, (httpx.Request, httpx.Response)) for v in vars(current).values()))
+            pending.extend(e for e in (current.__context__,current.__cause__) if e is not None)
+        frame=error.__traceback__
+        while frame:
+            if frame.tb_frame.f_code.co_name=='complete':
+                local=frame.tb_frame.f_locals
+                self.assertIsNone(local['self']); self.assertIsNone(local['request'])
+                self.assertIsNone(local['consent']); self.assertEqual(local['credential'],'')
+                self.assertNotIn('error',local)
+            self.assertNotEqual(frame.tb_frame.f_code.co_name,'_complete')
+            frame=frame.tb_next
+        stream=io.StringIO(); handler=logging.StreamHandler(stream)
+        logger=logging.getLogger('graphstead.fake.diagnostic'); logger.addHandler(handler)
+        try:logger.error('connector failed',exc_info=(type(error),error,error.__traceback__))
+        finally:logger.removeHandler(handler)
+        self.assertNotIn(secret,stream.getvalue())
+
+    async def test_httpx_request_header_nested_errors_do_not_escape_graph(self):
+        secret='synthetic-credential-graph'
+        for kind,code in [('request','transport'),('timeout','timeout'),('value','response'),('connector','auth')]:
+            async def handler(request):
+                self.assertEqual(request.headers['authorization'],'Bearer '+secret)
+                try:
+                    try:raise ValueError('nested context '+secret)
+                    except ValueError:raise RuntimeError('nested cause '+secret)
+                except RuntimeError as nested:
+                    if kind=='request':raise httpx.RequestError('echo '+secret,request=request) from nested
+                    if kind=='timeout':raise httpx.ReadTimeout('echo '+secret,request=request) from nested
+                    if kind=='value':raise ValueError('echo '+secret) from nested
+                    unsafe=ConnectorError('auth');unsafe.request=request
+                    raise unsafe from nested
+            connector=self.connector(handler)
+            # Catch explicitly: unittest.assertRaises clears the traceback.
+            try:await connector.complete(self.request,self.consent,credential=secret)
+            except ConnectorError as error:self.assert_detached_diagnostic(error,code,secret)
+            else:self.fail('expected fixed diagnostic')
+            self.assertEqual(connector._active,0)
+
+    async def test_preflight_and_live_authorizer_errors_and_outer_context_detach(self):
+        secret='synthetic-preflight-credential'
+        def counter(text):raise ValueError('counter '+secret)
+        connector=self.connector(); connector.counter=TokenCounter(self.model.tokenizer,counter)
+        try:await connector.complete(self.request,self.consent,credential=secret)
+        except ConnectorError as error:self.assert_detached_diagnostic(error,'configuration',secret)
+        else:self.fail('expected counter error')
+        self.assertEqual(self.sent,[])
+        async def authorizer(*args):
+            request=httpx.Request('POST',self.destination.url,headers={'Authorization':'Bearer '+secret})
+            raise httpx.RequestError('authorizer '+secret,request=request)
+        connector=self.connector();connector.authorize=authorizer
+        try:
+            raise RuntimeError('caller active context '+secret)
+        except RuntimeError:
+            try:await connector.complete(self.request,self.consent,credential=secret)
+            except ConnectorError as error:self.assert_detached_diagnostic(error,'transport',secret)
+            else:self.fail('expected authorizer error')
+        self.assertEqual(self.sent,[])
+
+    async def test_configuration_validation_detaches_original_error(self):
+        secret='synthetic-port-secret'
+        try:replace(self.destination,url='https://router.invalid:'+secret+'/v1/chat/completions').validate()
+        except ConnectorError as error:
+            self.assertIsNone(error.__context__);self.assertIsNone(error.__cause__)
+            self.assertNotIn(secret,repr(error))
+        else:self.fail('expected invalid configuration')
 
     async def test_stream_cancellation_and_oversize_close_response(self):
         class Stream(httpx.AsyncByteStream):

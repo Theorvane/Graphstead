@@ -11,7 +11,7 @@ import time
 from typing import Awaitable, Callable
 
 import httpx
-from .contracts import ConnectorError, Consent, Destination, Model, Request
+from .contracts import ConnectorError, Consent, Destination, Model, Request, fail
 
 
 @dataclass(frozen=True)
@@ -70,6 +70,25 @@ class MockConnector:
 
     async def complete(self, request: Request, consent: Consent | None = None,
                        *, credential: str = '') -> str:
+        # Only fixed classification crosses this public boundary. Do not return
+        # HTTPX exceptions (which own requests/headers), callback exceptions,
+        # their nested cause/context, or their inner traceback frames.
+        code = 'transport'
+        try:
+            return await self._complete(request, consent, credential=credential)
+        except ConnectorError as error:
+            code = error.code if type(error.code) is str and error.code in ConnectorError.CODES else 'transport'
+        except Exception:
+            code = 'transport'
+        # Outside the original handlers: discard this frame's input references
+        # before constructing the fresh diagnostic. Caller-owned references and
+        # cancellation tracebacks are not memory-zeroization guarantees.
+        self = request = consent = None
+        credential = ''
+        fail(code)
+
+    async def _complete(self, request: Request, consent: Consent | None = None,
+                        *, credential: str = '') -> str:
         if not self.enabled: raise ConnectorError('disabled')
         try: request.validate()
         except ConnectorError: raise

@@ -12,8 +12,23 @@ class ConnectorError(Exception):
              'transport', 'auth', 'quota', 'response', 'incomplete'}
 
     def __init__(self, code):
-        self.code = code if code in self.CODES else 'transport'
+        self.code = code if type(code) is str and code in self.CODES else 'transport'
         super().__init__(self.code)
+
+
+def fail(code):
+    """Raise only a fresh fixed-code error, including inside a caller's except.
+
+    Bare re-raise after detachment preserves type/traceback without reattaching
+    the active exception. This is diagnostic graph hygiene, not memory erasure.
+    """
+    error = ConnectorError(code)
+    try:
+        raise error from None
+    except ConnectorError:
+        error.__context__ = None
+        error.__cause__ = None
+        raise
 
 
 @dataclass(frozen=True)
@@ -38,7 +53,7 @@ class Destination:
             if self.url != f'https://{host}' + (f':{url.port}' if url.port else '') + url.path:
                 raise ValueError()
         except (ValueError, TypeError, AttributeError):
-            raise ConnectorError('configuration') from None
+            fail('configuration')
 
 
 @dataclass(frozen=True)
@@ -74,7 +89,7 @@ class Source:
                     or self.sha256 != hashlib.sha256(self.text.encode('utf-8')).hexdigest()):
                 raise ValueError()
         except (ValueError, TypeError, AttributeError, UnicodeError):
-            raise ConnectorError('configuration') from None
+            fail('configuration')
 
 
 @dataclass(frozen=True)
@@ -94,7 +109,7 @@ class Request:
                 raise ValueError()
             for source in self.sources: source.validate()
         except (ValueError, TypeError, AttributeError, UnicodeError):
-            raise ConnectorError('configuration') from None
+            fail('configuration')
 
 
 @dataclass(frozen=True)
