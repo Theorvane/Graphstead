@@ -105,6 +105,53 @@ const bundle = await build({
           await b.purge();await after.purge();await otherEpoch.purge();
           return checks;
         },
+        async offlineAuthorizationRaceChecks() {
+          const results=[];
+          const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done;});return {promise,resolve};};
+          const cases=[];
+          for(const operation of ['read','write']) {
+            for(const gate of [1,2]) for(const invalidation of ['purge','consent']) cases.push({operation,gate,invalidation});
+            cases.push({operation,gate:2,invalidation:'consent-after-check'});
+          }
+          for(const {operation,gate,invalidation} of cases) {
+            const id=()=>crypto.randomUUID();
+            const scope={account:id(),workspace:id(),note:id(),epoch},replica=id();
+            let consent=true,armed=false,calls=0;
+            const entered=deferred(),release=deferred();
+            const auth={consented:()=>consent,check:()=>{
+              if(armed && ++calls===gate){entered.resolve();return release.promise;}
+              return Promise.resolve(true);
+            }};
+            const store=new IndexedDbOutbox(scope,replica,auth);
+            const record={scope,snapshot:seed,pending:[],head:0};
+            await store.write(record);armed=true;
+            const outcome=store[operation](...(operation==='write'?[record]:[])).then(
+              value=>({fulfilled:true,plaintext:value?.snapshot===record.snapshot}),
+              ()=>({fulfilled:false,plaintext:false}),
+            );
+            await entered.promise;
+            if(invalidation==='purge') await store.purge();
+            else if(invalidation==='consent') consent=false;
+            release.resolve(true);
+            // This runs after allowed() resumes but before read/write resumes
+            // from its await of allowed(): the final caller boundary matters too.
+            if(invalidation==='consent-after-check') queueMicrotask(()=>{consent=false;});
+            const result=await outcome;armed=false;
+            const probe=new IndexedDbOutbox(scope,replica,{consented:()=>true,check:async()=>true});
+            const emptyBeforeRetry=await probe.read()===null;
+            consent=true;
+            let retryDenied=false;try{await store.write(record);}catch{retryDenied=true;}
+            const emptyAfterRetry=await probe.read()===null;
+            await probe.purge();
+            const name=operation+' authorization '+gate+' / '+invalidation;
+            results.push({name,checks:[
+              {name:name+' rejects stale authorization',pass:!result.fulfilled},
+              {name:name+' releases no plaintext',pass:!result.plaintext},
+              {name:name+' cannot resurrect storage after invalidation',pass:emptyBeforeRetry && retryDenied && emptyAfterRetry},
+            ]});
+          }
+          return results;
+        },
         watchInvalidation() {window.invalidations=0;window.invalidationWatch=watchCollaborationInvalidation(()=>window.invalidations++);},
         revokeTabs() {window.invalidationWatch.revoke();},
         closeWatch() {window.invalidationWatch.close();},

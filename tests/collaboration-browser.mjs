@@ -41,6 +41,10 @@ function page(profileId) {
 }
 try {
   const shared = profile(), a = page(shared), b = page(profile()), tab = page(shared);
+  report.browserUserAgent = read(a, "navigator.userAgent");
+  const races = JSON.parse(evaluate(a, "(async()=>JSON.stringify(await fixture.offlineAuthorizationRaceChecks()))()"));
+  report.authorizationRaces = races;
+  for (const result of races) for (const assertion of result.checks) check(assertion.name, assertion.pass);
   const initial = read(a, "fixture.initial");
   check("two isolated browser replicas share exactly one server seed", read(a, "fixture.raw()") === read(b, "fixture.raw()"));
   for (const [target, text] of [[a, " A"], [b, " B"]]) {

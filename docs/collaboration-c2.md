@@ -143,3 +143,34 @@ nested-root configuration; scoped checks run from `frontend/` without changing i
 
 The PR stays draft. Passing source/component checks do not complete #25 or satisfy
 the missing identity, presence, rich-editor and real-service gates.
+
+## Independent review: in-flight offline authorization
+
+[Review 6521632809](https://github.com/Theorvane/Graphstead/pull/45#pullrequestreview-6521632809)
+identified P2 [discussion_r5066588316](https://github.com/Theorvane/Graphstead/pull/45#discussion_r5066588316)
+at `cbce1b392e2794b24def114d86d6ddd96055c168`. The original 44 browser checks
+did not cover delayed final authorization: a read could release its already-read
+plaintext after awaited purge or consent withdrawal, and a write could report
+stale success. The historical capture/report hashes describe that original source,
+not this fix or a clean independent review.
+
+The outbox now rechecks terminal invalidation and consent after authorization
+resolves, and synchronously after the caller's final await before returning a
+record or write success. No await follows the successful final read guard.
+The write audit also found the database-open/cursor awaits: cursor callbacks now
+check consent as well as terminal invalidation before storing, and an invalidated
+write abort purges retained account records. Purge still blocks synchronously
+before its first await; neither authorization nor renewed consent can unblock
+that adapter. Scope keys, limits, trusted identity contracts and disabled
+persistence composition are unchanged.
+
+Ten deterministic real Chromium/IndexedDB scenarios defer the first or final
+authorization of reads/writes, await purge or withdraw consent before resolving
+the stale check, and also withdraw consent in the microtask between the helper's
+return and the caller resuming. Thirty new assertions require rejection, no
+plaintext release and no stored-record resurrection (including a retry after
+consent returns). The unchanged adapter failed six scenarios before the fix;
+the fixed adapter passes all 74 browser assertions (44 prior plus 30 regression
+assertions). Deferred promises establish ordering; no sleep is used to create
+the races. Authorization remains a fixture port, not real server identity or
+revocation evidence. Same-reviewer exact-head COMMENT remains required.

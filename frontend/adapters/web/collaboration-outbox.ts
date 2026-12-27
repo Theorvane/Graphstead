@@ -63,16 +63,21 @@ export class IndexedDbOutbox implements ReplicaPersistence {
     this.recordKey = `${key(scope)}:${replicaId}`;
   }
 
+  private active(): boolean {
+    return !this.blocked && this.authorization.consented(this.scope);
+  }
+
+  private async deny(): Promise<never> {
+    await this.purge();
+    throw new Error("Offline authorization required");
+  }
+
   private async allowed(): Promise<void> {
-    if (
-      this.blocked ||
-      !this.authorization.consented(this.scope) ||
-      !(await this.authorization.check(this.scope))
-    ) {
-      this.blocked = true;
-      await this.purge();
-      throw new Error("Offline authorization required");
-    }
+    if (!this.active()) return this.deny();
+    const authorized = await this.authorization.check(this.scope);
+    // Authorization may have started before purge/consent withdrawal. Its stale
+    // success must never undo this adapter's terminal invalidation.
+    if (!authorized || !this.active()) return this.deny();
   }
 
   private open(): Promise<IDBDatabase> {
@@ -136,6 +141,9 @@ export class IndexedDbOutbox implements ReplicaPersistence {
       request.onsuccess = () => set(request.result ?? null);
     });
     await this.allowed();
+    // allowed() itself is awaited: recheck synchronously after that final yield,
+    // with no further await between this check and releasing plaintext.
+    if (!this.active()) return this.deny();
     if (record) validate(record, this.scope);
     return record;
   }
@@ -144,24 +152,32 @@ export class IndexedDbOutbox implements ReplicaPersistence {
     const stableRecord = structuredClone(record);
     const size = validate(stableRecord, this.scope);
     await this.allowed();
-    await this.transaction<void>("readwrite", (store) => {
-      const request = store.openCursor();
-      let total = size;
-      request.onsuccess = () => {
-        const cursor = request.result;
-        if (cursor) {
-          if (cursor.key !== this.recordKey)
-            total += new TextEncoder().encode(JSON.stringify(cursor.value)).length;
-          if (total > MAX_DATABASE || this.blocked) {
-            store.transaction.abort();
-            return;
-          }
-          cursor.continue();
-        } else if (this.blocked) store.transaction.abort();
-        else store.put(stableRecord, this.recordKey);
-      };
-    });
+    try {
+      await this.transaction<void>("readwrite", (store) => {
+        const request = store.openCursor();
+        let total = size;
+        request.onsuccess = () => {
+          const cursor = request.result;
+          if (cursor) {
+            if (cursor.key !== this.recordKey)
+              total += new TextEncoder().encode(JSON.stringify(cursor.value)).length;
+            if (total > MAX_DATABASE || !this.active()) {
+              store.transaction.abort();
+              return;
+            }
+            cursor.continue();
+          } else if (!this.active()) store.transaction.abort();
+          else store.put(stableRecord, this.recordKey);
+        };
+      });
+    } catch (error) {
+      // A revoked/withdrawn write can abort after open()/cursor awaits. Purge
+      // earlier account records as well, rather than leaving retained plaintext.
+      if (!this.active()) return this.deny();
+      throw error;
+    }
     await this.allowed();
+    if (!this.active()) return this.deny();
   }
 
   /** Revocation purges all replicas for the account, not just this note/tab. */
