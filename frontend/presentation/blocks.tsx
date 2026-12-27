@@ -87,6 +87,7 @@ function SliceEditor({
     if (!root.current) return;
     let disposed = false,
       ready = false;
+    let pendingFocus: (() => boolean) | null = null;
     // Rich node views live inside the language-neutral document. Give their
     // known English controls a local scope without assigning a language to data.
     const scopeControls = () => {
@@ -100,6 +101,7 @@ function SliceEditor({
       root.current
         ?.querySelectorAll<HTMLElement>(".language-list [data-language]")
         .forEach((option) => option.setAttribute("role", "option"));
+      if (ready && pendingFocus?.()) pendingFocus = null;
     };
     const controlsObserver = new MutationObserver(scopeControls);
     controlsObserver.observe(root.current, { childList: true, subtree: true });
@@ -241,10 +243,13 @@ function SliceEditor({
           const initialBlocks = MD.parse(initial.current);
           const codeOnly = initialBlocks.length === 1 && initialBlocks[0].type === "code";
           const focus = () => {
-            if (disposed) return;
+            if (disposed) return true;
             const codeRoot = codeOnly ? editor.querySelector<HTMLElement>(".cm-editor") : null;
             const codeView = codeRoot ? CodeMirrorView.findFromDOM(codeRoot) : null;
+            if (codeOnly && !codeView) return false;
             if (codeView) {
+              // The node view forwards selection changes only while focused.
+              codeView.focus();
               if (activation.offset !== null)
                 codeView.dispatch({
                   selection: {
@@ -252,19 +257,24 @@ function SliceEditor({
                   },
                   scrollIntoView: true,
                 });
-              codeView.focus();
             } else {
               editor.focus();
               if (activation.offset !== null) placeCaret(editor, activation.offset);
             }
+            return true;
           };
-          if (codeOnly) requestAnimationFrame(focus);
-          else focus();
+          pendingFocus = focus;
+          if (codeOnly)
+            requestAnimationFrame(() => {
+              if (pendingFocus?.()) pendingFocus = null;
+            });
+          else if (pendingFocus()) pendingFocus = null;
         }
       }
     });
     return () => {
       disposed = true;
+      pendingFocus = null;
       controlsObserver.disconnect();
       onReady(null);
       window.removeEventListener("keydown", guardComposition, true);

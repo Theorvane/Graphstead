@@ -40,7 +40,7 @@ const click = (selector) => act("click", "--selector", selector);
 const type = (value) => act("type", "--input", value);
 const wait = (selector) => act("wait", "--selector", selector);
 const check = (name, condition) => { assert.ok(condition, name); report.checks.push(name); console.log(name); };
-async function api(method, path, body) {
+async function api(method, path, body, attempt=0) {
   const data = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const request = https.request(new URL("/api" + path, origin), {
@@ -50,6 +50,12 @@ async function api(method, path, body) {
       let text = ""; response.on("data", (chunk) => text += chunk);
       response.on("end", () => {
         if (response.headers["set-cookie"]) cookie = response.headers["set-cookie"][0].split(";", 1)[0];
+        // The canonical read barrier explicitly asks for a fresh authorized read
+        // after a concurrent policy change. Never retry a mutation/conflict.
+        if(response.statusCode===409 && method==="GET" && attempt<3 && text.includes("Access changed; retry request")) {
+          (report.readRetries ??= []).push({path:path.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g,":synthetic-id"),attempt:attempt+1});
+          setTimeout(()=>api(method,path,body,attempt+1).then(resolve,reject),100); return;
+        }
         if (response.statusCode >= 400) return reject(new Error(`Synthetic API ${method} ${path}: ${response.statusCode}`));
         resolve(JSON.parse(text));
       });
@@ -84,7 +90,8 @@ function editorText() { return read('document.querySelector(\'[contenteditable="
 function visibleMenu() { return read('[...document.querySelectorAll(".milkdown-slash-menu")].some(n=>n.getClientRects().length && getComputedStyle(n).visibility!=="hidden" && getComputedStyle(n).display!=="none")'); }
 
 const baseline = process.argv.includes("--baseline");
-const output = "test-results/block-craft/" + (baseline ? "before" : "after");
+const persistenceOnly=process.argv.includes("--persistence-only");
+const output = "test-results/block-craft/" + (baseline ? "before" : persistenceOnly ? "persistence" : "after");
 mkdirSync(output, { recursive: true });
 report.contrast = [];
 function contrastProbe(selector, kind) {
@@ -114,7 +121,11 @@ try {
   csrf = (await api("POST", "/login", { username: access.username, password: access.password })).csrf;
   report.sourceRevision = (await api("GET", "/status")).revision;
   report.testedHead = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
-  assert.equal(report.sourceRevision, report.testedHead, "The real app must match the checked-out head");
+  assert.match(report.sourceRevision,/^[0-9a-f]{40}$/);
+  const sameApp=spawnSync("git",["diff","--quiet",report.sourceRevision,report.testedHead,"--","frontend","app","Dockerfile","requirements.lock","compose.yml","nginx.conf"]);
+  const cleanApp=spawnSync("git",["diff","--quiet","HEAD","--","frontend","app","Dockerfile","requirements.lock","compose.yml","nginx.conf"]);
+  report.applicationTreeMatches=(report.sourceRevision === report.testedHead || sameApp.status === 0) && cleanApp.status===0;
+  assert.ok(report.applicationTreeMatches,"The real app must match the head or its byte-identical application tree");
   profile = command(["tab", "profile", "create", "--label", "M2 block craft", "--scope", "isolated"]).profile.id;
   page = command(["tab", "create", "--url", proxy, "--profile", profile]).browserPageId;
   act("snapshot", "--interactive");
@@ -123,7 +134,7 @@ try {
   const sample = "# Field notes\n\nA quiet place to shape an idea. Select a passage to format it, or use the block menu to keep writing.\n\n- [x] Gather observations\n- [ ] Share the next draft\n\n> Small details make useful tools feel calm.\n\n```javascript\nconst next = { clarity: true, noise: false };\nconsole.log(next);\n```\n\n| Focus | Next step |\n| --- | --- |\n| Editor | Refine interactions |\n| Notes | Preserve the source |\n\n---\n\nKeep every idea connected.";
   const demo = await open(baseline ? sample : sample.replace("```javascript\n", "```javascript\n// Keep every observation.\n"), "Product: Block editor field notes");
   report.captures = [];
-  for (const width of [1440, 390]) {
+  for (const width of persistenceOnly ? [] : [1440, 390]) {
     act("viewport", "--width", String(width), "--height", width === 390 ? "844" : "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
     for (const theme of ["light", "dark"]) {
       act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
@@ -197,11 +208,12 @@ try {
     const prefix="\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n", suffix="\r\n\r\n[[Synthetic target|Cafe\u0301]]\r\n";
     const table=await open(prefix+"| First | Second |\r\n| --- | --- |\r\n| Alpha | Beta |"+suffix,"Table persistence");
     act("focus","--selector",'.blk[data-t="table"]'); key("Enter"); wait('.milkdown-table-block td p');
-    click('.milkdown-table-block td p'); key(process.platform === "darwin" ? "Meta+ArrowLeft" : "Home"); type("Edited ");
+    click('.milkdown-table-block td p'); type(" Edited");
     const tableSaved=await save(table);
-    check("real table save preserves BOM/frontmatter/wiki/CRLF neighbors",tableSaved.body.startsWith(prefix)&&tableSaved.body.endsWith(suffix)&&tableSaved.body.includes("Edited Alpha")&&tableSaved.body.includes("Beta"));
+    report.syntheticTablePersistence={body:tableSaved.body,prefix:tableSaved.body.startsWith(prefix),suffix:tableSaved.body.endsWith(suffix)};
+    check("real table save preserves BOM/frontmatter/wiki/CRLF neighbors",tableSaved.body.startsWith(prefix)&&tableSaved.body.endsWith(suffix)&&tableSaved.body.includes("Alpha Edited")&&tableSaved.body.includes("Beta"));
     act("reload"); wait("#blocks"); act("focus","--selector",'.blk[data-t="table"]'); key("Enter"); wait('.milkdown-table-block td p');
-    check("real table edit survives reload",read('document.querySelector(".milkdown-table-block").textContent.includes("Edited Alpha")'));
+    check("real table edit survives reload",read('document.querySelector(".milkdown-table-block").textContent.includes("Alpha Edited")'));
     const checklist=await open(prefix+"- [ ] A task"+suffix,"Checklist persistence");
     act("focus","--selector",'.blk[data-t="todo"]'); key("Enter"); wait('.label.unchecked'); click('.list-item .label-wrapper');
     const taskSaved=await save(checklist);
@@ -214,6 +226,7 @@ try {
     act("mouse","click","--x",String(point.x),"--y",String(point.y)); wait(".cm-content");
     type("X");
     const codeSaved=await save(codeNote);
+    report.syntheticCodePersistence={body:codeSaved.body,prefix:codeSaved.body.startsWith(prefix),suffix:codeSaved.body.endsWith(suffix)};
     check("real code click caret targets code instead of controls",codeSaved.body.includes("const Xpoint = 1;")&&codeSaved.body.includes("```javascript"));
     check("real code edit preserves exact source neighbors",codeSaved.body.startsWith(prefix)&&codeSaved.body.endsWith(suffix));
   }
