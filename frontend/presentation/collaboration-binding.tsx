@@ -115,7 +115,13 @@ export function CollaborationSourceEditor({
     setValue(next);
     if (!session.status.writable || conflict) return;
     const slice = range.current;
-    if (!slice || !slice.apply(expected.current, sourceDelta(expected.current, next))) {
+    let applied = false;
+    try {
+      applied = !!slice?.apply(expected.current, sourceDelta(expected.current, next));
+    } catch {
+      // Invalid scalar input is also an unapplied draft, never a synced edit.
+    }
+    if (!applied) {
       // Retain the composition draft for explicit recovery; never replace remote bytes.
       setConflict(true);
       conflictRef.current = true;

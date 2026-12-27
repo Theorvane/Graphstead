@@ -72,6 +72,9 @@ try {
   const movedCaret = read(b, "document.querySelector('textarea').selectionStart");
   report.selection = { before: caret, after: movedCaret };
   check("browser relative selection follows a remote prefix through CRLF projection", movedCaret === caret + 7);
+  const canonicalBeforeInvalid = read(b, "fixture.raw()");
+  evaluate(b, "(()=>{const e=document.querySelector('textarea');Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value').set.call(e,'\\ud800');e.dispatchEvent(new InputEvent('input',{bubbles:true,inputType:'insertFromPaste',data:'\\ud800'}));})()");
+  check("simulated invalid-scalar paste retains recovery draft without canonical mutation", read(b, "fixture.raw()") === canonicalBeforeInvalid && read(b, "fixture.status().phase") === "recovery" && read(b, "!!document.querySelector('[role=alert]')"));
   const beforeHistory = read(a, "fixture.raw()");
   evaluate(a, "document.querySelector('textarea').dispatchEvent(new InputEvent('beforeinput',{inputType:'historyUndo',bubbles:true,cancelable:true}))");
   check("native history input routes to local CRDT undo instead of stale DOM replacement", read(a, "fixture.raw()") !== beforeHistory && read(a, "fixture.raw()").includes(" B"));
