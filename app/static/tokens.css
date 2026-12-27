@@ -130,12 +130,12 @@
   --mark: #ffe08a; --danger: var(--tv-danger); --danger-soft: var(--tv-danger-soft);
   --warn: var(--tv-warning); --warn-soft: var(--tv-warning-soft);
   --shadow: 0 1px 2px #1414161a, 0 14px 36px #14141629; --scrim: #14141673;
-  --font:"Pretendard Variable",Pretendard,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",system-ui,sans-serif;
+  --font:Inter,-apple-system,BlinkMacSystemFont,"Segoe UI","Apple SD Gothic Neo",system-ui,sans-serif;
   --mono:"SF Mono",ui-monospace,"D2Coding",Menlo,Consolas,"Apple SD Gothic Neo",monospace;
   --t-meta:.75rem; --t-ui:.875rem; --t-body:1rem; --t-h3:1.125rem; --t-h2:1.375rem; --t-h1:2rem;
   --s1:4px; --s2:8px; --s3:12px; --s4:16px; --s5:24px; --s6:32px; --s7:48px;
   --r-control:10px; --r-panel:18px;
-  --row:32px; --control:32px; --topbar:52px; --side:272px; --context:328px; --measure:44rem;
+  --row:32px; --control:32px; --topbar:52px; --side:260px; --context:328px; --measure:47rem;
   --fast:120ms; --ease:cubic-bezier(.2,.7,.2,1);
   --r-mark:4px; --r-tag:6px; --r-card:14px; --r-full:999px;
 }

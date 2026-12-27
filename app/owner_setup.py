@@ -113,8 +113,8 @@ def credentials(body):
     username, password, confirmation = (body[k] for k in ('username', 'password', 'confirmation'))
     if not isinstance(username, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}', username):
         raise HTTPException(400, 'Username must contain 1–64 letters, numbers, dots, underscores or hyphens')
-    if not isinstance(password, str) or not 16 <= len(password) <= 1024 or '\0' in password:
-        raise HTTPException(400, 'Password must contain 16–1024 characters without NUL')
+    if not isinstance(password, str) or not 12 <= len(password) <= 1024 or '\0' in password:
+        raise HTTPException(400, 'Password must contain 12–1024 characters without NUL')
     try:
         matches = isinstance(confirmation, str) and secrets.compare_digest(password.encode(), confirmation.encode())
     except UnicodeError:

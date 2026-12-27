@@ -6,6 +6,7 @@ export interface NoteSummary {
   indexed: number;
   updated: string;
   notebook?: string;
+  parent_id?: string | null;
 }
 export interface Note extends NoteSummary {
   body: string;

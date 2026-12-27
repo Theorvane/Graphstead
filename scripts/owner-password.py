@@ -3,8 +3,8 @@ import base64,getpass,pathlib,sys
 sys.path.insert(0,str(pathlib.Path(__file__).resolve().parent.parent))
 from argon2 import PasswordHasher
 from app.store import db
-p=getpass.getpass('New owner password (at least 16 characters): ')
-if len(p)<16 or p!=getpass.getpass('Confirm password: '): raise SystemExit('Password mismatch or too short')
+p=getpass.getpass('New owner password (at least 12 characters): ')
+if len(p)<12 or p!=getpass.getpass('Confirm password: '): raise SystemExit('Password mismatch or too short')
 path=pathlib.Path('/setup/.env')
 lines=path.read_text().splitlines()
 value=base64.b64encode(PasswordHasher().hash(p).encode()).decode()
