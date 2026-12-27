@@ -183,9 +183,19 @@ try {
   page=command(['tab','create','--url',proxy,'--profile',profile]).browserPageId;
   act('snapshot','--interactive');
   evaluate("localStorage.setItem('graphstead-lang','en');location.reload()");wait('input[name="password"]');
-  command(['fill','--page',page,'--selector','input[name="username"]','--value-stdin'],access.username);
+  if(process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE)assert.ok(receipt.project.startsWith('graphstead-acceptance-isolated-controller-'),'Negative controls are synthetic-only');
+  if(process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE!=='missing-username')command(['fill','--page',page,'--selector','input[name="username"]','--value-stdin'],access.username);
+  check('genuine supplied owner username is filled before normal login',read('document.querySelector("input[name=username]").value')===access.username);
   command(['fill','--page',page,'--selector','input[name="password"]','--value-stdin'],access.password);
   click('button[type="submit"]');wait('#app');
+  if(process.env.GRAPHSTEAD_M3_LANGUAGE_ONLY==="1"){
+    const languageId=await create("연구 日本語","\ufeff# 다국어\r\n\r\nCafe\u0301 日本語 English.\r\n");
+    const languageDir=output+"/language";
+    const result=spawnSync(process.execPath,["tests/workspace-language-browser.mjs",page,languageId],{env:{...process.env,GRAPHSTEAD_LANGUAGE_REPORT_DIR:languageDir},encoding:"utf8",timeout:600000});
+    writeFileSync(output+"/language-controller.log",result.stdout+result.stderr);
+    const languageReport=JSON.parse(readFileSync(languageDir+"/browser.json","utf8"));report.language=languageReport;
+    check("selected-locale language controller passes",result.status===0&&languageReport.pass);
+  }else{
   for(const width of [1440,390])for(const theme of ['light','dark']){
     const height=width===390?844:900;
     act('viewport','--width',String(width),'--height',String(height),'--scale','1',...(width===390?['--mobile']:[]));
@@ -239,7 +249,12 @@ try {
   const after=await api('GET','/notes/'+alpha);
   check('search and inspector preserve exact BOM CRLF source title and revision',after.body===body&&after.rev===1&&after.title==='M3 field journal '+suffix);
   // Use a separate real member session; no derived/display-name identity guesses.
-  click('button[aria-label="Toggle sidebar"]');click('.drawer [aria-label="Account menu"]');click('[role="menuitem"].del');wait('input[name="password"]');
+  click('button[aria-label="Toggle sidebar"]');click('.drawer [aria-label="Account menu"]');
+  check("account menu has one localized Sign out action",read('(()=>{const matches=document.querySelectorAll(".pop [role=menuitem].del");return matches.length===1&&matches[0].textContent.trim()===(document.documentElement.lang==="ko"?"로그아웃":"Sign out")})()'));
+  click('.pop [role="menuitem"].del');wait('input[name="password"]');
+  check("sign out removes the authenticated UI",read('!document.querySelector("#app")&&!!document.querySelector(".login-pane")'));
+  const signedOut=JSON.parse(evaluate('(async()=>JSON.stringify({status:(await fetch("/api/session")).status}))()'));
+  check("signed-out browser session is denied",signedOut.status===401);
   command(['fill','--page',page,'--selector','input[name="username"]','--value-stdin'],member.username);
   command(['fill','--page',page,'--selector','input[name="password"]','--value-stdin'],password);
   click('button[type="submit"]');wait('#app');search();field(hiddenTitle);
@@ -253,6 +268,7 @@ try {
   check('live permission refresh removes stale search and preview metadata',read(`!document.querySelector('.search').textContent.includes(${JSON.stringify('M3 field journal '+suffix)})`));
   const denied=JSON.parse(evaluate(`(async()=>JSON.stringify({status:(await fetch('/api/notes/${alpha}')).status}))()`));
   check('revoked member cannot read the formerly visible source',denied.status===404);
+  }
   report.passed=true;
 }catch(error){report.passed=false;report.failures.push(error.message);throw error;}
 finally{

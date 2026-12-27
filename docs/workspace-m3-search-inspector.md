@@ -211,3 +211,53 @@ and session checks pass. The integrated local Python discovery runs 183 tests wi
 85 skips: 69 PostgreSQL opt-in, 11 Windows DPAPI, four Linux enforcement and one
 procfs fault-injection check. Hosted CI and any future real-service outcomes must
 be attributed separately to their actual checkout and head.
+
+
+### Selected-locale acceptance migration (test-only, in progress)
+
+The historical 210 language checks described a fixed Korean document/editor and
+English shell. Approved PR48 instead selects EN/KO for document and composition
+labels. Running those obsolete assertions unchanged would not test this contract.
+
+| Historical assertion | Replacement or retained boundary |
+| --- | --- |
+| Fixed HTML Korean and English shell labels | Selected EN and KO document/topbar/mode labels at both widths/themes |
+| Fixed English menu portals | Selected-locale portal/menu labels, outside the app root, Escape focus restoration |
+| Fixed Korean search options | Selected-locale dialog/quick-switch/empty placeholder; entered query remains neutral |
+| Old `.editor-modes` and `.preview` selectors | Additive `.m3-editor-modes`/`.m3-preview`; actual selected mode and renderer asserted |
+| One row renderer and Source/Preview projection | Both row and continuous renderers through Source/Split/Preview/Editor; exact BOM/CRLF/Unicode body/title/revision after each transition |
+| Neutral arbitrary note/title/breadcrumb/source/preview | Retained strict neutral-language checks; no locale inferred from user text |
+| Fixed Korean inspector/settings | Selected-locale inspector/dialog labels; existing settings/provider functionality is not reimplemented or inferred from locale tests |
+| Pinned/new-page/row-action feature behavior | Historical observations remain historical; not counted as selected-locale replacement coverage until exercised against the changed shell |
+
+The editor runner now fills the genuine username supplied by the protected fixture
+along with its password. It supplies no guessed/default account and fabricates no
+session. Source-only controls deliberately omit username, mis-tag document locale
+or user content, or undo a requested mode transition; each must be detected by the
+actual controller. Current check totals are new totals, never relabeled as210.
+
+The first revised actual-app fixture stopped at the Source accessible-label locale:
+its translated UI label inherits neutral `lang=""` from the user-content wrapper.
+The neutral textarea and exact source projection passed. This is retained as a
+product metadata failure; test-only authorization does not permit changing the
+workspace component or weakening the label assertion. No new runtime/model slot
+was used. Full positive coverage and new-head CI remain pending resolution.
+
+
+The PM subsequently authorized only `lang={lang}` on that existing translated
+source label. The wrapper and textarea remain neutral. With that one-line product
+fix, the actual-app deterministic language controller passes **594 checks across
+16 cases** (EN/KO × row/continuous ×1440/390 ×light/dark), including exact canonical
+BOM/CRLF/Unicode/title/revision preservation after each mode transition, selected
+label/portal/dialog language and keyboard dismissal/focus. This source-only proof
+uses synthetic APIs and is not real persistence or authorization acceptance.
+The four negative controls detected their intended missing-username, wrong-locale,
+user-content mistag and reversed-mode failures. Private fixtures cleaned their
+TLS/session/browser resources; no model or stack was provisioned.
+
+The separately authorized sign-out runner correction scopes the action to one
+account-menu `.del` role-menuitem, asserts its localized Sign out identity and
+verifies both removal of authenticated UI and a401 session response before any
+member login. No first/nth fallback or auth behavior change is used. The same
+precise checks are exercised by the actual M3 controller. These extra checks
+change runner totals; historical editor83/controller115 counts are not reused.

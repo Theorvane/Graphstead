@@ -105,6 +105,8 @@ try {
     check("login includes both exact theme brand assets", read('[...document.querySelectorAll(".login-pane .brand img")].map(n=>n.getAttribute("src")).join(",")') === "/static/brand-mark-light.svg,/static/brand-mark-dark.svg");
     check("favicon points to the Diagonal Grid asset", read('document.querySelector(\'link[rel="icon"][type="image/svg+xml"]\')?.getAttribute("href")') === "/static/favicon.svg");
   }
+  assert.ok(typeof access.username === "string" && access.username.length > 0, "Fixture must supply the genuine owner username");
+  command(["fill", "--page", page, "--selector", 'input[name="username"]', "--value-stdin"], access.username);
   command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], access.password);
   click('button[type="submit"]'); wait("#app");
   act("viewport", "--width", "1440", "--height", "900", "--scale", "1");
@@ -265,7 +267,12 @@ try {
     await api("PUT", `/notes/${hidden}/permissions`, { restricted: true, parent_id: null, grants: [] });
     const password = randomBytes(24).toString("base64url");
     const member = await api("POST", "/workspace/users", { username: "Synthetic reconciliation member", password, role: "editor" });
-    click('button[aria-label="Toggle sidebar"]'); click('.drawer [aria-label="Account menu"]'); click('[role="menuitem"]'); wait('input[name="password"]');
+    click('button[aria-label="Toggle sidebar"]'); click('.drawer [aria-label="Account menu"]');
+    check("account menu has one localized Sign out action",read('(()=>{const matches=document.querySelectorAll(".pop [role=menuitem].del");return matches.length===1&&matches[0].textContent.trim()===(document.documentElement.lang==="ko"?"로그아웃":"Sign out")})()'));
+    click('.pop [role="menuitem"].del');wait('input[name="password"]');
+    check("sign out removes the authenticated UI",read('!document.querySelector("#app")&&!!document.querySelector(".login-pane")'));
+    const signedOut=JSON.parse(evaluate('(async()=>JSON.stringify({status:(await fetch("/api/session")).status}))()'));
+    check("signed-out browser session is denied",signedOut.status===401);
     command(["fill", "--page", page, "--selector", 'input[name="username"]', "--value-stdin"], member.username);
     command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], password);
     click('button[type="submit"]'); wait("#app");

@@ -3170,7 +3170,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     );
   const sourceEditor = (
     <div className="srcwrap source-live" lang="">
-      <label className="vh" htmlFor="m3-source">
+      <label className="vh" htmlFor="m3-source" lang={lang}>
         {lang === "ko" ? "Markdown 원문" : "Markdown source"}
       </label>
       <textarea
