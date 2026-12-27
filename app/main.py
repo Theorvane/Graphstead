@@ -15,6 +15,7 @@ from . import organization
 from . import jev
 from . import owner_setup
 from . import knowledge_service
+from . import generation_service
 from .access import AccessScope,PolicyBoundary,workspace,version
 from .domain.access import Principal
 from .workspace_migration import OWNER,DEFAULT,POLICY_LOCK
@@ -224,6 +225,14 @@ def knowledge_status(nid:str,row=Depends(current)):
 @app.post('/api/notes/{nid}/knowledge')
 def knowledge_control(nid:str,body:dict,row=Depends(write_guard)):
     return knowledge_service.control(nid,body.get('action'),body.get('rev'),row['scope'])
+
+@app.get('/api/workspace/index-generations')
+def index_generation_status(row=Depends(current)):
+    return generation_service.status(row['scope'])
+
+@app.post('/api/workspace/index-generations')
+def index_generation_control(body:dict,row=Depends(write_guard)):
+    return generation_service.control(body,row['scope'])
 @app.get('/api/export')
 def export(row=Depends(current)):
     with db() as c: ns=c.execute('SELECT id,title,body FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[]) ORDER BY title,id',(row['scope'].ids(),)).fetchall()

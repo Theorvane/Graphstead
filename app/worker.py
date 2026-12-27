@@ -8,9 +8,19 @@ from .organization import reconcile
 from .access import version
 from .workspace_migration import POLICY_LOCK
 from .domain.knowledge import identity, embedding_key, retry_delay, MAX_ATTEMPTS
+from . import index_generations as generations
+from .infra.embedding_runtime import batch_size
 
 
-def project_chunks(c, note, model):
+def write_state(c, snapshot, model, embedded, reused):
+    c.execute('''INSERT INTO knowledge_state(note_id,workspace_id,revision,content_sha256,projection_sha256,model_version,policy_epoch,embedded,reused)
+      VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(note_id) DO UPDATE SET
+      revision=excluded.revision,content_sha256=excluded.content_sha256,projection_sha256=excluded.projection_sha256,
+      model_version=excluded.model_version,policy_epoch=excluded.policy_epoch,embedded=excluded.embedded,reused=excluded.reused,completed=now()''',
+      (snapshot['note_id'], snapshot['workspace_id'], snapshot['revision'], snapshot['content_sha256'], snapshot['projection_sha256'], model, snapshot['policy_epoch'], embedded, reused))
+
+
+def project_chunks(c, note, model, profile=None):
     nid = str(note['id'])
     # Reuse stays within this locked note/workspace; no global content cache.
     old = {r['input_sha256']: r['embedding'] for r in c.execute(
@@ -42,7 +52,7 @@ def project_chunks(c, note, model):
     if pending:
         # One bounded native process per changed-note batch, not one process or
         # unbounded deadline per vector. SQL rollback retains the previous index.
-        embeddings = embed_many(list(pending.values()), model_version=model)
+        embeddings = embed_many(list(pending.values()), model_version=model,profile=profile)
         if len(embeddings) != len(pending): raise RuntimeError('invalid_embedding_batch')
         values.update((key, vector(value)) for key, value in zip(pending, embeddings))
     for i, key in windows:
@@ -104,22 +114,34 @@ def tick():
             with c.transaction():
                 if job['wanted'] != snapshot['revision']:
                     raise RuntimeError('stale_projection')
-                model = embedding_version() if not note['deleted'] else 'none'
-                embedded, reused = project_chunks(c, note, model)
+                staging = generations.building(c, note['workspace_id'])
+                current = generations.active(c, note['workspace_id'])
+                profile = staging['batch_size'] if staging else current['batch_size'] if current and current['model_version']!='uninitialized' else batch_size()
+                model = embedding_version(profile=profile) if not note['deleted'] else 'none'
+                current = generations.ensure_active(c, note['workspace_id'], model,profile)
+                expected_model = staging['model_version'] if staging else current['model_version']
+                if not note['deleted'] and expected_model != model:
+                    raise RuntimeError('generation_transition_required')
+                c.execute("SELECT set_config('graphstead.index_writer',%s,true)",(str(staging['id'] if staging else current['id']),))
+                if staging:
+                    with generations.stage_connection(c, staging['id']):
+                        embedded, reused = project_chunks(c, note, model,profile)
+                        write_state(c, snapshot, model, embedded, reused)
+                else:
+                    embedded, reused = project_chunks(c, note, model,profile)
                 project_graph(note)
                 reconcile(c, note)
                 # Explicit CAS rejects malformed/out-of-order wanted revisions.
                 if job['wanted'] != snapshot['revision'] or version(c) != snapshot['policy_epoch']:
                     raise RuntimeError('stale_projection')
-                updated = c.execute('UPDATE notes SET indexed=%s WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING id',
-                  (snapshot['revision'], snapshot['note_id'], snapshot['workspace_id'], snapshot['revision'])).fetchone()
-                if not updated:
-                    raise RuntimeError('stale_projection')
-                c.execute('''INSERT INTO knowledge_state(note_id,workspace_id,revision,content_sha256,projection_sha256,model_version,policy_epoch,embedded,reused)
-                  VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(note_id) DO UPDATE SET
-                  revision=excluded.revision,content_sha256=excluded.content_sha256,projection_sha256=excluded.projection_sha256,
-                  model_version=excluded.model_version,policy_epoch=excluded.policy_epoch,embedded=excluded.embedded,reused=excluded.reused,completed=now()''',
-                  (snapshot['note_id'], snapshot['workspace_id'], snapshot['revision'], snapshot['content_sha256'], snapshot['projection_sha256'], model, snapshot['policy_epoch'], embedded, reused))
+                if note['deleted']: generations.purge_deleted(c, note)
+                if staging:
+                    generations.record_source(c, staging['id'], note, snapshot['policy_epoch'])
+                else:
+                    updated = c.execute('UPDATE notes SET indexed=%s WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING id',
+                      (snapshot['revision'], snapshot['note_id'], snapshot['workspace_id'], snapshot['revision'])).fetchone()
+                    if not updated: raise RuntimeError('stale_projection')
+                    write_state(c, snapshot, model, embedded, reused)
                 c.execute('DELETE FROM jobs WHERE note_id=%s AND wanted=%s', (note['id'], snapshot['revision']))
         except Exception:
             # Never retain driver exceptions, provider responses or source text.
