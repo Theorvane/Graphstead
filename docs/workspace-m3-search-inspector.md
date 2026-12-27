@@ -125,6 +125,20 @@ A final fetch found `origin/dev` at `b76b37fabaadc8cf9ed1a1b6682b9b797cdf4f52`, 
 
 The integrated local `make check` passed, running99 Python tests with the same38 explicit platform/PostgreSQL opt-in skips; all six newly merged diagnostic tests passed, including exact epoch-contract mutation rejection and inconclusive-timeout/no-retry behavior. Frontend strict/boundary/Markdown/block-session checks also passed. Final integrated pull-request CI and independent review remain recorded in the PR evidence rather than relabelling this as new runtime acceptance.
 
+## Approved8346 integration and source reverification
+
+Owner-authorized integration resumed from frozen `f386b0aab81f9681e057e8840aa62c5bf8c01e19` after PR51 merged. The repository was verified public (`private=false`, ID1509705956) and personal write actor `sjungwon03` verified. Fetched dev is `8346c5ef08ea6eb59db4cc835bf2cc593637476c`, containing PR42, PR45 and PR51. PR51's actual head is `0a19143890f7675cd92aa692fc72fddbd1d841cd`, squash-merged as8346; its two files compare byte-identically with fetched dev. This verification uses the actual merged version, not earlier reviewed test bytes. The original failed CI run was not rerun.
+
+The feature merge was clean, without shared-file conflicts or semantic adaptation. Approved backend/C2/dependency/PR51 files remain exact dev bytes. M3 workspace/search/inspector, block/session/domain/application code, shell/theme assets, HTTP adapter and existing UI acceptance helpers remain byte-identical to ac5/f386. No theme change, C2 mount, identity inference, persisted offline queue, presence or sync-status integration was introduced.
+
+Whole trees are **not** runtime-equivalent: frontend tree is `8e653fe45471862b9a8a1fa804c2969201c3db41`, app tree `07b3833592fb59933369a0b17ce6a19be1222885`, tests tree `25938b0bb0c96eea40d8b17ffd99e0543c86a031`. PR45 adds unmounted C2 modules and exact Yjs13.6.33 dependencies. After installing the approved lock, rebuilt production JS/CSS/Markdown bundles are byte-identical to the saved pre-merge f386 build. PR42 nevertheless adds backend artifact endpoints and startup migration12, so prior250/115/144/210/83/25 and18 inspected images remain historical and are not new-head service acceptance.
+
+Publication remains independently default-off; adoption preview/confirm and direct execution stay unavailable, with no sharing/declassification policy invented. C1 remains default-off and C2 source-only prerequisites remain blocked as documented. New backend files and migration are preserved, not reimplemented by M3.
+
+Integrated local source checks passed: strict, pinned Biome, boundary/Markdown/block-session, frontend client66, frontend/local-image build, actual M3 isolated80 and isolated C2 browser/IndexedDB74. The latter is a simulated-C1 component fixture, not live authentication/server persistence/C2 enablement. Python ran127 tests with57 explicit skips:52 private-PostgreSQL opt-in cases, four Linux resource probes and one real-proc-fd injection probe. PR51's18 focused methods were collected; five platform probes require Linux. No skip is counted as enforcement/database pass evidence. Fresh final-head Knowledge/Frontend/Collaboration CI must record the actual hosted merge checkout and its base, separately from local source-head results.
+
+No full-stack/model slot was granted for this integration. Backend startup/schema behavior changed, so a bounded fresh service/API/migration/default-off/adoption-denial and M3 integration acceptance decision must be requested from PM. No model provisioning or full stack was started. Independent same-head COMMENT and owner readiness remain gates.
+
 ## Remaining scope and limits
 
 This is the command-search/knowledge-inspector slice, not all M3 administration. Workspace/member/access/MCP-token management, shortcut dialog and auth polish remain follow-up work. Revision history lacks a supported read API; no fake control is exposed. Stable backend-verified account identity/lifecycle remains a separate contract, so this slice does not enable a persisted C2 offline queue or invent presence/indexing status.
