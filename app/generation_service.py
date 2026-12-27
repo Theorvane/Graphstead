@@ -15,9 +15,11 @@ def status(scope):
         scope.authenticate(c); scope.admin(c)
         wid = scope.principal.workspace_id
         current = generations.active(c, wid)
-        rows = c.execute('''SELECT g.id,g.model_version,g.batch_size,g.status,g.created,g.published,count(s.note_id) AS staged
+        readable = scope.ids(c)
+        rows = c.execute('''SELECT g.id,g.model_version,g.batch_size,g.status,g.created,g.published,
+          count(s.note_id) FILTER(WHERE s.note_id=ANY(%s::uuid[])) AS staged
           FROM index_generations g LEFT JOIN index_generation_sources s ON s.generation_id=g.id
-          WHERE g.workspace_id=%s GROUP BY g.id ORDER BY g.created''', (wid,)).fetchall()
+          WHERE g.workspace_id=%s GROUP BY g.id ORDER BY g.created''', (readable,wid)).fetchall()
         try: local_models = {str(profile):embedding_version(profile=profile) for profile in (8,16,32)}
         except (OSError, RuntimeError): local_models = {}
         scope.stamp(c)

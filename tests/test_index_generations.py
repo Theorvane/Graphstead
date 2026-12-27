@@ -172,3 +172,11 @@ class IndexGenerations(fixture._KnowledgeDatabaseFixture):
         with self.assertRaises(HTTPException):self.command('publish',generation_id=gid)
         with self.db() as c:c.execute('DELETE FROM '+generations.schema(gid)+'.retrieval_chunks')
         with self.assertRaises(HTTPException):self.command('publish',generation_id=gid)
+
+    def test_generation_status_counts_only_currently_readable_sources(self):
+        self.drain()
+        self.command('build',model_version='fixture-model-v1');self.drain()
+        self.assertTrue(any(row['staged']==1 for row in service.status(self.scope)['generations']))
+        with self.db() as c:note=c.execute('SELECT title,body FROM notes WHERE id=%s',(self.nid,)).fetchone()
+        store.save(note['title'],note['body'],self.nid,1,deleted=True,scope=self.scope);self.drain()
+        self.assertTrue(all(row['staged']==0 for row in service.status(self.scope)['generations']))
