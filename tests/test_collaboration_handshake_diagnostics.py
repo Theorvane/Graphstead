@@ -17,7 +17,7 @@ ORIGIN = 'https://127.0.0.1'
 
 
 class HandshakeDiagnostics(unittest.IsolatedAsyncioTestCase):
-    async def run_case(self, case):
+    async def run_case(self, case, *, reserve_error=None):
         app = FastAPI()
         transport.install(app, ORIGIN, lambda: None, lambda: None)
         headers = {'origin': ORIGIN, 'host': '127.0.0.1', 'cookie': '__Host-wiki=synthetic-private-token'}
@@ -46,7 +46,7 @@ class HandshakeDiagnostics(unittest.IsolatedAsyncioTestCase):
                 raise SyncError('unauthorized')
             return object()
         def reserve(auth, nid, epoch, lease):
-            raise SyncError('epoch_changed' if case == 'epoch' else 'unauthorized')
+            raise SyncError(reserve_error or ('epoch_changed' if case == 'epoch' else 'unauthorized'))
         async def error_send(socket, auth, nid, value):
             await socket.send({'type': 'websocket.send', 'text': json.dumps(value)})
         observer = HandshakeObservation(case)
@@ -62,7 +62,12 @@ class HandshakeDiagnostics(unittest.IsolatedAsyncioTestCase):
         snapshot.assert_not_called()
         preaccept = case in ('origin', 'host', 'missing-origin', 'missing-protocol')
         self.assertEqual(receipt['outcome'], 'pre-accept-rejection' if preaccept else 'post-accept-denial')
-        self.assertEqual(sent[-1], 'websocket.close')
+        expected_error = ['epoch_changed'] if case == 'epoch' else ['unauthorized'] if case == 'workspace' else []
+        self.assertEqual([e['code'] for e in receipt['events'] if e['event'] == 'error'], expected_error)
+        self.assertEqual(sent, ([] if preaccept else ['websocket.accept'])
+                         + (['websocket.send'] if expected_error else []) + ['websocket.close'])
+        self.assertEqual([e['event'] for e in receipt['events']], ['start']
+                         + ([] if preaccept else ['accept']) + (['error'] if expected_error else []) + ['close', 'end'])
         self.assertEqual([e['code'] for e in receipt['events'] if e['event'] == 'close'], [1008])
         self.assertEqual(any(e['event'] == 'accept' for e in receipt['events']), not preaccept)
         self.assertEqual(session_mock.call_count, 0 if preaccept else 1)
@@ -78,6 +83,12 @@ class HandshakeDiagnostics(unittest.IsolatedAsyncioTestCase):
         for case in CASES:
             with self.subTest(case=case):
                 await self.run_case(case)
+
+    async def test_epoch_contract_rejects_unauthorized_mutation(self):
+        # Same route/observer/assertions as the positive epoch diagnostic test:
+        # an otherwise valid denial with the wrong fixed code must fail it.
+        with self.assertRaisesRegex(AssertionError, 'epoch_changed'):
+            await self.run_case('epoch', reserve_error='unauthorized')
 
     async def test_timeout_is_inconclusive_and_not_retried(self):
         calls = 0

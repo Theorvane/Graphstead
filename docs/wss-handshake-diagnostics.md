@@ -27,10 +27,14 @@ accept; csrf, workspace and epoch fixtures accept then deny, with no snapshot
 call and pending/lease cleanup assertions. This verifies route ordering under
 simulated authorization failures, not real database authorization or TLS.
 
-Five test methods cover seven labelled cases, first-timeout preservation,
+Six test methods cover seven labelled cases, first-timeout preservation,
 unexpected source/ready/unknown-error frames (including a swallowed observer
 exception), receipt redaction, and invalid case/deadline rejection. The ASGI
-deadline is cooperative asyncio cancellation, not process/native cancellation;
+assertions require exact ordered accept/error/close events, exact error codes
+(`epoch_changed` for epoch, `unauthorized` for the simulated workspace denial),
+and close 1008. A negative mutation replacing the epoch error with `unauthorized`
+must fail those same assertions despite remaining an allowlisted denial.
+The ASGI deadline is cooperative asyncio cancellation, not process/native cancellation;
 it cannot bound a blocked event loop or uncooperative cleanup. A future real
 client must independently bound connect, TLS and upgrade with an outer process
 deadline. The private fixture client below was not added to the shared harness.
@@ -100,6 +104,14 @@ original unknown variant, reproduce its request order/contention, or prove that
 PR #39 fixes a WebSocket timeout. No new production fix is supported by this
 pass. The isolated asyncio deadline is still cooperative, unlike the separate
 client subprocess watchdog.
+
+This historical diagnostic is not a blanket C1 PASS and does not establish M2
+global readiness. At the time, those gates remained held for authorized PR #39
+integration and exact integrated WebSocket acceptance. PR #39 is now merged in
+dev `e24db4f3056e9b22c9e98902abc511683a9c96f6`, but the pass above used older
+dev `97bf6cccf014afea7362346931dba44475e17496`: it is not new integrated proof.
+M2 readiness still requires evidence from its actual integrated application head;
+neither these test-only corrections nor the historical diagnostic supply it.
 
 Fixture observer SHA-256:
 `51bb7de679a36adf561ff3088b76673911ab0045601cb6bf0932129f8abe46fe`;
