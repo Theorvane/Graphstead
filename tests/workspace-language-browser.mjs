@@ -24,6 +24,7 @@ try{
     run('goto','--url',base+'/?note='+noteId);wait('#blocks');wait('#note-title');
     if(process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE==='wrong-locale')run('eval','--expression',`document.documentElement.lang=${JSON.stringify(locale==='en'?'ko':'en')}`);
     lang('html',locale,prefix+'selected document locale');
+    check(prefix+'requested theme is active',read('document.documentElement.dataset.theme')===theme);
     check(prefix+'selected renderer retained',read(`document.querySelector('#blocks').classList.contains('notion-canvas')===${continuous}`));
     if(process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE==='content-mistag')run('eval','--expression',`document.querySelector('#note-title').lang=${JSON.stringify(locale)}`);
     lang('#note-title','',prefix+'user title is neutral');lang('.crumb-title','',prefix+'user breadcrumb is neutral');
@@ -41,7 +42,7 @@ try{
         check(prefix+'source BOM Unicode CRLF projection exact',read('document.querySelector(".source-live textarea").value')===before.body.replace(/\r\n?/g,'\n'));
         check(prefix+'source label translated',read('document.querySelector("label[for=m3-source]")?.textContent.trim()')===L.source);
         lang('label[for=m3-source]',locale,prefix+'source accessible label locale');}
-      if(index===2||index===3){wait('.m3-preview');lang('.m3-preview','',prefix+'rendered user Markdown neutral');}
+      if(index===2||index===3){wait('.m3-preview p');lang('.m3-preview','',prefix+'rendered user Markdown neutral');check(prefix+'preview renders the actual mixed-language fixture',read('document.querySelector(".m3-preview").textContent').includes('다국어')&&read('document.querySelector(".m3-preview p").textContent').includes('Café 日本語 English.'));}
       if(index===3)check(prefix+'Preview not editable',read('!document.querySelector(".source-live textarea")'));
       if(index===0){wait('#blocks');check(prefix+'renderer retained after modes',read(`document.querySelector('#blocks').classList.contains('notion-canvas')===${continuous}`));}
       const after=note();check(prefix+L.modes[index]+' canonical bytes title revision exact',after.body===before.body&&after.title===before.title&&after.rev===before.rev);
