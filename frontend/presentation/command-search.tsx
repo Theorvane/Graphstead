@@ -10,7 +10,6 @@ type Mode = "hybrid" | "keyword" | "semantic";
 export function CommandSearch({
   api,
   notes,
-  semantic,
   onOpen,
   onClose,
   onAccessDenied,
@@ -21,7 +20,6 @@ export function CommandSearch({
 }: {
   api: WikiClient;
   notes: NoteSummary[];
-  semantic: boolean;
   onOpen: (id: string, options?: { anchor?: string | null; revision?: number }) => Promise<void>;
   onClose: () => void;
   onAccessDenied: () => void;
@@ -301,9 +299,7 @@ export function CommandSearch({
             ? "검색 중…"
             : scope === "pages"
               ? `${matchingPages.length}개의 보이는 문서 · ↑↓ 선택 · Enter 열기`
-              : !semantic
-                ? "의미 색인이 오프라인입니다. 단어 검색을 계속합니다."
-                : "문서 · 섹션 · 버전이 모든 결과에 표시됩니다.")}
+              : "문서 · 섹션 · 버전이 모든 결과에 표시됩니다.")}
       </p>
       <div className={"cols" + (!selected ? " command-no-preview" : "")}>
         <div className="list" id={listId} role="listbox" aria-label="검색 결과" aria-busy={busy}>

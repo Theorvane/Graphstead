@@ -32,7 +32,7 @@ const api=(path,options)=>{window.fixture.calls.push({path,method:options?.metho
 function Fixture(){const[open,setOpen]=useState(true),[visible,setVisible]=useState(notes),[key,setKey]=useState(0);window.fixture.setVisible=setVisible;window.fixture.remount=()=>{setKey(x=>x+1);setOpen(true)};
  return <><button id="trigger" onClick={()=>setOpen(true)}>Open search</button><div id="underlying" style={{height:1800}}>Underlying content</div>
  <Dialog.Root open={open} onOpenChange={setOpen}><Dialog.Portal><Dialog.Overlay className="radix-overlay"/><Dialog.Content className="radix-content search" lang="ko"><Dialog.Title className="vh">Search</Dialog.Title><Dialog.Description className="vh">Synthetic search fixture</Dialog.Description>
- <CommandSearch key={key} api={api} notes={visible} semantic={true} onOpen={async(id,options)=>{if(window.fixture.denied.includes(id))throw Object.assign(Error('Unavailable'),{status:404});window.fixture.opened.push({id,options})}} onClose={()=>setOpen(false)} onAccessDenied={()=>window.fixture.accessDenied=true} onCopied={message=>window.fixture.message=message} searchIcon={<span/>} closeIcon={<span>×</span>}/>
+ <CommandSearch key={key} api={api} notes={visible} onOpen={async(id,options)=>{if(window.fixture.denied.includes(id))throw Object.assign(Error('Unavailable'),{status:404});window.fixture.opened.push({id,options})}} onClose={()=>setOpen(false)} onAccessDenied={()=>window.fixture.accessDenied=true} onCopied={message=>window.fixture.message=message} searchIcon={<span/>} closeIcon={<span>×</span>}/>
  </Dialog.Content></Dialog.Portal></Dialog.Root><KnowledgeSection title="Outgoing" count={1}><button>Visible target</button></KnowledgeSection></>}
 createRoot(document.getElementById('root')).render(location.pathname==='/workspace'?<Workspace createClient={()=>api}/>:<Fixture/>);
 ` }, bundle: true, write: false, outdir: "/bundle", entryNames: "editor", loader: { ".woff2": "dataurl", ".woff": "dataurl", ".ttf": "dataurl" } });
@@ -93,8 +93,8 @@ try {
   await reset();await content();await submit();await resolve();await options.first().waitFor();
   await page.evaluate(()=>{window.fixture.denied=['alpha']});await options.first().click();await page.getByRole('alert').waitFor();
   check('revoked preview removes cached metadata',await options.count()===0&&await page.locator('.cite').count()===0);
-  await reset();await content();await submit();await page.evaluate(()=>window.fixture.pending[0].reject(Object.assign(Error('Synthetic service unavailable'),{status:503})));
-  await page.getByRole('alert').waitFor();check('service error is explicit and never automatically retried',await page.getByRole('alert').textContent()==='Synthetic service unavailable'&&await page.evaluate(()=>window.fixture.pending.length===1));
+  await reset();await content();await submit();await page.evaluate(()=>window.fixture.pending[0].reject(Object.assign(Error('Local semantic index unavailable'),{status:503})));
+  await page.getByRole('alert').waitFor();check('semantic service error is explicit and never automatically retried',await page.getByRole('alert').textContent()==='Local semantic index unavailable'&&await page.evaluate(()=>window.fixture.pending.length===1));
   await reset();await content();await submit();await page.evaluate(()=>window.fixture.pending[0].reject(Object.assign(Error('Unavailable'),{status:403})));
   await page.waitForFunction(()=>window.fixture.accessDenied===true);check('search denial purges results and invokes context boundary',await options.count()===0&&await page.locator('.cite').count()===0);
   await reset();await content();await submit();await resolve();await options.first().waitFor();await options.first().click();await page.locator('.cite').waitFor();
@@ -129,7 +129,14 @@ try {
     check(`${width} ${theme} negative control detects a missing outline`,await target.evaluate(n=>getComputedStyle(n).outlineStyle==='none'));
     await control.evaluate(n=>n.remove());check(`${width} ${theme} removing negative control restores outline`,await target.evaluate(n=>getComputedStyle(n).outlineStyle!=='none'));
     mkdirSync('test-results/m3-search/isolated',{recursive:true});await page.screenshot({path:`test-results/m3-search/isolated/${width}-${theme}-quick.png`});
-    await content();await submit();await resolve();await options.first().waitFor();await options.first().click();await page.locator('.cite').waitFor();
+    await content();await submit();await page.evaluate(()=>window.fixture.pending[0].resolve([{...window.fixture.citation(),passage:'A synthetic coastal observatory passage with a telescope and accessible citation controls. '.repeat(8)}]));await options.first().waitFor();await options.first().click();await page.locator('.cite').waitFor();
+    const copy=page.getByRole('button',{name:'출처 링크 복사'});
+    for(let step=0;step<12&&!await copy.evaluate(n=>n===document.activeElement);step++)await page.keyboard.press('Tab');
+    check(`${width} ${theme} keyboard reaches citation copy through the normal scroll container`,await copy.evaluate(n=>n===document.activeElement));
+    const copyBounds=await copy.evaluate(n=>{const b=n.getBoundingClientRect(),s=n.closest('.cite').getBoundingClientRect();return b.top>=Math.max(0,s.top)&&b.bottom<=Math.min(innerHeight,s.bottom)+1&&b.left>=0&&b.right<=innerWidth+1});
+    check(`${width} ${theme} focused citation action fits its visible clipping rectangle`,copyBounds);
+    await page.keyboard.press('Enter');await page.waitForFunction(()=>window.fixture.copied.length===1);
+    check(`${width} ${theme} keyboard copy remains permission-validated`,await page.evaluate(()=>window.fixture.calls.filter(c=>c.path==='/notes/alpha').length>=2));
     await page.screenshot({path:`test-results/m3-search/isolated/${width}-${theme}-content.png`});
   }
   await page.goto(origin+'/workspace');await page.locator('#app').waitFor();

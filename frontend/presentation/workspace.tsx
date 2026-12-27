@@ -303,7 +303,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [sheet, setSheet] = useState(false),
     [searchOpen, setSearchOpen] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
-    [semantic, setSemantic] = useState(true),
     [contextTab, setContextTab] = useState("links"),
     [section, setSection] = useState(""),
     [toast, setToast] = useState(""),
@@ -350,7 +349,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         setCsrf(null);
         clearContext();
       },
-      onSemantic: setSemantic,
     });
   const api = client.current;
   const service = createWorkspaceService(api);
@@ -1994,7 +1992,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           key={clearEpoch.current}
           api={api}
           notes={notes}
-          semantic={semantic}
           onOpen={openNote}
           onClose={() => setSearchOpen(false)}
           onAccessDenied={() => {

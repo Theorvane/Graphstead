@@ -86,7 +86,7 @@ const server=createServer({key:readFileSync(join(tls,"server.key")),cert:readFil
       const id=path.slice(15);reply(200,edges(user).filter(e=>e.target===id).map(e=>({id:e.source,title:notes.get(e.source).title,revision:1,kind:"wikilink",context:"Synthetic incoming reference"})));return;
     }
     if(path==="/api/search"){
-      const query=url.searchParams.get("q")||"",mode=url.searchParams.get("mode");res.setHeader("X-Semantic-Available","true");
+      const query=url.searchParams.get("q")||"",mode=url.searchParams.get("mode");res.setHeader("X-Semantic-Available",mode==="keyword"?"false":"true");
       reply(200,list(user).filter(n=>mode==="semantic"||n.body.toLowerCase().includes(query.toLowerCase())).map(n=>({id:n.id,title:n.title,score:1,snippet:n.body,passage:n.body,revision:n.rev,anchor:"field-journal",heading:"Field journal",start_line:1,end_line:n.body.split("\n").length,citation_id:n.id+"-1",content_hash:"injected",model_version:"injected",retrieval:[mode==="semantic"?"vector":"lexical"],url:"/?note="+n.id})));return;
     }
     if(path==="/api/preview"){reply(200,{html:html(body.body)});return;}

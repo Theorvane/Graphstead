@@ -222,6 +222,7 @@ try {
     check(`${width} ${theme} TOC selects source without altering canonical bytes`,(await api('GET','/notes/'+alpha)).body===body);
     search('content');contentSearch(marker);wait(`.search .res[data-note-id="${alpha}"]`);
     click(`.search .res[data-note-id="${alpha}"]`);wait('.search .cite');
+    check(`${width} ${theme} keyword response does not invent semantic index outage`,read(`!document.querySelector('.search .command-state')?.textContent.includes('오프라인')`));
     check(`${width} ${theme} server snippet and indexed version are shown`,read(`document.querySelector('.search .res')?.textContent.includes(${JSON.stringify(marker)})`)&&read(`document.querySelector('.search .res .src')?.textContent.includes('색인 v1')`));
     check(`${width} ${theme} content dialog fits viewport`,bounds('.search',width,height));capture(width,theme,'content');
     contrast('.search .res .src');contrast('.search .cite .pri');contrast('.search .command-state');
