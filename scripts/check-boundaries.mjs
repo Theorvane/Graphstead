@@ -20,8 +20,8 @@ export function inspectSource(name, text, core = false) {
     if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
       const target = node.moduleSpecifier.text;
       if (core) assert.ok(target.startsWith('../contracts/') || target.startsWith('../domain/') || target.startsWith('./'), `${name}: core dependency ${target}`);
-      // CodeMirror's browser view is already used by Crepe; the direct import
-      // supplies its supported CSP nonce facet, never a Node/server adapter.
+      // These browser modules are already used by Crepe; direct imports supply
+      // its CSP nonce facet and accessible highlighting, never a server adapter.
       else assert.ok(target.startsWith('.') || /^(react(?:-dom)?(?:\/.*)?|@radix-ui\/.*|@milkdown\/.*|@codemirror\/(?:view|language)|@lezer\/highlight|get-nonce)$/.test(target), `${name}: renderer dependency ${target}`);
       assert.ok(!/app\/|infra\/|secrets|node:|electron|dotenv/.test(target), `${name}: privileged dependency ${target}`);
     }

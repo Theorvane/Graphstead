@@ -86,6 +86,18 @@ function SliceEditor({
     if (!root.current) return;
     let disposed = false,
       ready = false;
+    // Rich node views live inside the language-neutral document. Give their
+    // known English controls a local scope without assigning a language to data.
+    const scopeControls = () =>
+      root.current
+        ?.querySelectorAll<HTMLElement>(
+          "button, .milkdown-code-block .tools, .milkdown-code-block .language-picker",
+        )
+        .forEach((control) => {
+          control.lang = "en";
+        });
+    const controlsObserver = new MutationObserver(scopeControls);
+    controlsObserver.observe(root.current, { childList: true, subtree: true });
     // Crepe's slash menu listens on window capture. Register first so composition
     // navigation/commit keys cannot be mistaken for menu commands.
     const guardComposition = (event: KeyboardEvent) => {
@@ -197,6 +209,7 @@ function SliceEditor({
     instance.create().then(() => {
       ready = true;
       if (!disposed) {
+        scopeControls();
         onReady(read);
         const editor = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
         if (editor) editor.lang = "";
@@ -208,6 +221,7 @@ function SliceEditor({
     });
     return () => {
       disposed = true;
+      controlsObserver.disconnect();
       onReady(null);
       window.removeEventListener("keydown", guardComposition, true);
       instance.destroy();

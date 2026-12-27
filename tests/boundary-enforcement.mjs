@@ -8,7 +8,7 @@ test('boundary guard rejects privileged imports, globals and browser-coupled cor
   assert.throws(() => inspectSource('domain/fixture.js', 'fetch("/notes")', true));
   assert.doesNotThrow(() => inspectSource('presentation/fixture.jsx', 'import React from "react"; document.title="Synthetic";'));
 });
-test('only the browser CodeMirror view is admitted, never core or sibling packages', () => {
+test('only reviewed browser editor modules are admitted, never core or sibling packages', () => {
   assert.doesNotThrow(() => inspectSource('presentation/code.ts', 'import {EditorView} from "@codemirror/view";'));
   assert.doesNotThrow(() => inspectSource('presentation/code.ts', 'import {HighlightStyle} from "@codemirror/language"; import {tags} from "@lezer/highlight";'));
   assert.throws(() => inspectSource('domain/code.ts', 'import {EditorView} from "@codemirror/view";', true));

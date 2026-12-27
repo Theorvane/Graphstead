@@ -16,6 +16,8 @@ Canonical row controls insert below, drag complete displayed rows, and expose Ra
 
 Crepe's supported floating toolbar supplies bold, italic, inline code, strikethrough and links with pointer selection preservation and keyboard activation. Its link editor retains the selected range and rejects unsafe URL schemes. CodeMirror enables language selection, syntax highlighting and copying inert code, including braces/HTML/wiki-like text inside complete plain fences. Rich code editing is limited to plain language identifiers; incomplete fences and extended fence attributes remain source-only.
 
+CodeMirror's generated styles use the existing per-page CSP nonce. Its syntax colors, comments, caret, gutters and selection reference the canonical light/dark tokens rather than a separate low-contrast code palette. Known English node-view controls are scoped locally; prose, code and source values remain language-neutral. Direct declarations pin the already resolved browser modules; no dependency version or resolved package graph changes. The boundary guard admits only those exact browser module names, continues rejecting them from domain/application code, and retains the renderer bundle/server/global checks.
+
 | Markdown feature | M2 behavior |
 | --- | --- |
 | Paragraph, H1–H6, bullet/number/task lists | Existing supported Crepe commands with richer slash presentation; checklist editing stays Markdown-backed |
@@ -25,6 +27,8 @@ Crepe's supported floating toolbar supplies bold, italic, inline code, strikethr
 | Frontmatter, wiki links, MDX/import/export, images, reference definitions and other detected unsupported syntax | Existing source-only fallback; no new parsing schema or renderer capability claimed |
 
 Callouts/toggles need a separately agreed canonical Markdown representation and preview contract. This M2 does not add HTML, a custom directive plugin, persisted fold state, or a pretend block that silently degrades on save. M3 administration/search and C2 synchronization binding remain separate work. No editor networking is added; C2 can bind existing canonical `raw`/`setRaw` and flush behavior later.
+
+Rich table/checklist controls and code tools appear in the active supported slice. The canonical server preview is unchanged: it may show GFM table pipes and task markers as plain Markdown when that slice is inactive or in Preview mode. This PR makes no new server-rendering claim. No OS IME, touch drag, screen-reader audio or cross-browser certification is claimed; composition events and keyCode 229 are simulated, and touch has real menu move alternatives.
 
 ## Official implementation references
 

@@ -343,8 +343,10 @@ try {
     for (const [label, selector, expected] of [["Bold", "strong", "**Passage**"], ["Italic", "em", "*Passage*"], ["Inline code", "code", "`Passage`"], ["Strikethrough", "del", "~~Passage~~"]]) {
       await load("Passage tail"); await body.first().click(); await focusedEditor();
       await editor.locator("p").click({ position: { x: 1, y: 10 } });
-      await page.keyboard.press("Home");
+      await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowLeft" : "Home");
+      await page.waitForFunction(() => getSelection()?.isCollapsed && getSelection()?.anchorOffset === 0);
       for (let i=0; i<7; i++) await page.keyboard.press("Shift+ArrowRight");
+      await page.waitForFunction(() => getSelection()?.toString() === "Passage");
       const tool = page.locator(`.milkdown-toolbar button[aria-label="${label}"]`);
       await tool.waitFor({ state: "visible" });
       if (label === "Italic") { await tool.focus(); await page.keyboard.press("Space"); }
@@ -357,8 +359,10 @@ try {
     for (const href of ["javascript:alert(1)", "data:text/html,unsafe", "https://example.invalid/path?q=1#note"]) {
       await load("Passage tail"); await body.first().click(); await focusedEditor();
       await editor.locator("p").click({ position: { x: 1, y: 10 } });
-      await page.keyboard.press("Home");
+      await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowLeft" : "Home");
+      await page.waitForFunction(() => getSelection()?.isCollapsed && getSelection()?.anchorOffset === 0);
       for (let i=0; i<7; i++) await page.keyboard.press("Shift+ArrowRight");
+      await page.waitForFunction(() => getSelection()?.toString() === "Passage");
       await page.locator('.milkdown-toolbar button[aria-label="Link"]').click();
       const input = page.locator(".link-edit input");
       await input.waitFor({ state: "visible" }); await input.fill(href); await input.press("Enter");

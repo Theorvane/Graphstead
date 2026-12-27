@@ -173,6 +173,7 @@ try {
         act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
         click('.blk[data-t="code"] [data-block-body]'); wait('.cm-content');
         check(`${width} ${theme} code language and copy are actual controls`, read('!!document.querySelector(".milkdown-code-block .language-button") && !!document.querySelector(".milkdown-code-block .copy-button")'));
+        check(`${width} ${theme} code UI is English and code data is neutral`, read('document.querySelector(".copy-button").closest("[lang]").getAttribute("lang")==="en" && document.querySelector(".cm-content").closest("[lang]").getAttribute("lang")===""'));
         measure('.milkdown-code-block .language-button');
         measure('.milkdown-code-block .copy-button');
         check(`${width} ${theme} CodeMirror styles use current CSP nonce`, read('(()=>{const s=[...document.querySelectorAll("style")].filter(n=>n.textContent.includes(".cm-content"));return s.length>0 && s.every(n=>n.nonce===document.querySelector(\'meta[name="style-nonce"]\').content)})()'));
@@ -189,6 +190,7 @@ try {
   check("no CSP style rejection in captured console", !JSON.stringify(report.console).includes("Refused to apply inline style"));
   report.passed = true;
 } catch (error) {
+  if(page) { try { report.failureState=read('({alert:document.querySelector("[role=alert]")?.textContent,app:!!document.querySelector("#app"),login:!!document.querySelector(".login-pane")})'); report.console=act("console","--limit","50"); } catch { /* failed fixture context */ } }
   report.failures.push(error.message); report.passed = false; throw error;
 } finally {
   for (const id of created) {
