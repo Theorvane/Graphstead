@@ -5,8 +5,12 @@ from contextlib import contextmanager
 
 from .domain.collaboration import MAX_LOG, MAX_STATE, SyncError, decode, encode, frontier
 from .infra.collaboration_codec import run_codec
-from .infra.storage import db
+from .infra.storage import db as database
 from .workspace_migration import POLICY_LOCK
+
+
+def db():
+    return database(connect_timeout=3, options='-c statement_timeout=10000 -c lock_timeout=3000')
 
 
 def checksum(value):
@@ -77,6 +81,7 @@ def enable(scope, note_id, expected):
         if existing:
             return {'epoch': str(existing['epoch']), 'mode': 'crdt-v1'}
         state = decode(run_codec({'seed': {'body': note['body'], 'title': note['title']}})['state'], MAX_STATE)
+        authorize(c, scope, note_id, 'write')
         epoch = str(uuid.uuid4())
         c.execute('''INSERT INTO collaboration_documents(note_id,workspace_id,epoch,seed_rev,
           checkpoint,checkpoint_hash,materialized_rev) VALUES(%s,%s,%s,%s,%s,%s,%s)''',
@@ -159,6 +164,9 @@ def append(scope, note_id, epoch, lease, operation, payload):
         if row['head'] >= 100000 or row['log_bytes'] + len(payload) > MAX_LOG:
             raise SyncError('capacity')
         result = materialize(c, row, payload)
+        # Expiry is wall-clock driven and does not wait for the policy lock.
+        # Recheck after decode and again after external writes before commit.
+        authorize(c, scope, note_id, 'write')
         # Refuse storage divergence instead of overwriting a surprise direct edit.
         if note['rev'] != row['materialized_rev']:
             raise SyncError('storage_unavailable')
@@ -175,6 +183,7 @@ def append(scope, note_id, epoch, lease, operation, payload):
                   (seq, revision, len(payload), note_id))
         if seq - row['checkpoint_seq'] >= 64:
             checkpoint(c, note_id, seq, result)
+        authorize(c, scope, note_id, 'write')
         scope.stamp(c)
     # Exiting db() has committed; failures here can only lose the ack, not data.
     return {'type': 'ack', 'operation': operation, 'epoch': epoch,
@@ -199,4 +208,6 @@ def compact(scope, note_id, epoch):
         scope.admin(c)
         row = document(c, note_id, epoch)
         result = materialize(c, row)
+        authorize(c, scope, note_id, 'write')
         checkpoint(c, note_id, row['head'], result)
+        authorize(c, scope, note_id, 'write')

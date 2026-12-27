@@ -259,6 +259,41 @@ with patch('app.store.s3', side_effect=OSError('synthetic storage fault')):
         store.append(os_, nid, epoch, leases[0], str(uuid.uuid4()), failing)
     except OSError:
         check('injected_s3_failure_does_not_ack_or_advance', store.snapshot(os_, nid, epoch, leases[0], -1)['head'] == 2)
+
+# A short-lived synthetic DB session tests expiry during native work, without
+# changing the owner's real fixture session or bypassing the public login budget.
+ephemeral_token, ephemeral_csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+ephemeral_hash = hashlib.sha256(ephemeral_token.encode()).hexdigest()
+with db() as c:
+    c.execute("INSERT INTO sessions VALUES(%s,%s,clock_timestamp()+interval '1 minute',%s)",
+              (ephemeral_hash, ephemeral_csrf, os_.principal.user_id))
+expiring = session_scope(ephemeral_token, DEFAULT, ephemeral_csrf)
+expiring_lease = str(uuid.uuid4())
+store.reserve(expiring, nid, epoch, expiring_lease)
+with db() as c:
+    c.execute("UPDATE sessions SET expires=clock_timestamp()+interval '0.5 seconds' WHERE token=%s", (ephemeral_hash,))
+codec = store.run_codec
+
+
+def delayed_codec(payload):
+    result = codec(payload)
+    time.sleep(0.75)
+    return result
+
+
+try:
+    with patch('app.collaboration_store.run_codec', side_effect=delayed_codec):
+        store.append(expiring, nid, epoch, expiring_lease, str(uuid.uuid4()), failing)
+except Exception as error:
+    check('session_expiry_during_decode_is_a_commit_barrier',
+          (getattr(error, 'code', None) == 'unauthorized' or getattr(error, 'status_code', None) == 401)
+          and store.snapshot(os_, nid, epoch, leases[0], -1)['head'] == 2)
+else:
+    raise AssertionError('Expired session committed')
+finally:
+    store.release(expiring_lease)
+    with db() as c:
+        c.execute('DELETE FROM sessions WHERE token=%s', (ephemeral_hash,))
 store.compact(os_, nid, epoch)
 with db() as c:
     row = c.execute('SELECT head,checkpoint_seq FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone()
@@ -288,6 +323,15 @@ check('database_user_socket_quota_rejects_fifth_connection', closed(ws, no_conte
 ws.close()
 for peer in extra:
     peer.close()
+malformed = Peer(owner, nid, epoch, 2150)
+malformed.ws.send('{')
+check('malformed_json_returns_bounded_error', malformed.until('error')['code'] == 'invalid_message')
+check('malformed_json_closes_connection', closed(malformed.ws))
+malformed.close()
+oversize = Peer(owner, nid, epoch, 2151)
+oversize.ws.send('x' * 524289)
+check('asgi_frame_limit_closes_oversized_input', closed(oversize.ws))
+oversize.close()
 pv = Peer(v, nid, epoch, 2002)
 check('viewer_catches_up_read_only_without_presence_metadata', pv.ready['writable'] is False and set(pv.ready) == {'type', 'epoch', 'head', 'revision', 'writable'})
 pv.ws.send(json.dumps({'type': 'update', 'epoch': epoch, 'operation': str(uuid.uuid4()), 'data': encode(ua)}))
@@ -359,11 +403,13 @@ pa.close()
 _, offline = edit(state, 'Offline ', 3001)
 lease = str(uuid.uuid4())
 store.reserve(os_, nid, epoch, lease)
-for _ in range(64 - ack['seq']):
+with db() as c:
+    target = c.execute('SELECT checkpoint_seq FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone()['checkpoint_seq'] + 64
+for _ in range(target - ack['seq']):
     store.append(os_, nid, epoch, lease, str(uuid.uuid4()), b'\x00\x00')
 with db() as c:
     row = c.execute('SELECT head,checkpoint_seq FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone()
-check('automatic_64_operation_checkpoint_retains_log', row['head'] == row['checkpoint_seq'] == 64)
+check('automatic_64_operation_checkpoint_retains_log', row['head'] == row['checkpoint_seq'] == target)
 store.release(lease)
 p = Peer(owner, nid, epoch, 3100)
 before = p.doc.get_state()
@@ -373,15 +419,15 @@ p.ws.send(json.dumps({'type': 'update', 'epoch': epoch, 'operation': lost_operat
 for _ in range(100):
     with db() as c:
         committed_row = c.execute('SELECT head FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone()
-    if committed_row['head'] == 65:
+    if committed_row['head'] == target + 1:
         break
     time.sleep(0.05)
 else:
     raise AssertionError('No committed update before simulated lost ack')
 p.close()  # Deliberately never receive its ack; keep the local outbox receipt.
-check('commit_survives_client_disconnect_before_ack_consumption', committed_row['head'] == 65)
+check('commit_survives_client_disconnect_before_ack_consumption', committed_row['head'] == target + 1)
 store.compact(os_, nid, epoch)
-receipt = {'checks': checks, 'note': nid, 'epoch': epoch, 'head': 65,
+receipt = {'checks': checks, 'note': nid, 'epoch': epoch, 'head': target + 1,
            'committed_update': encode(lost_update), 'committed_operation': lost_operation,
            'offline_update': encode(offline)}
 receipt_path.write_text(json.dumps(receipt))

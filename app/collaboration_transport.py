@@ -13,7 +13,7 @@ from . import collaboration_store as store
 from .access import AccessScope, workspace
 from .domain.access import Principal
 from .domain.collaboration import MAX_FRAME, MAX_STATE, PROTOCOL, SyncError, decode, encode, fields, identifier
-from .infra.storage import db
+from .collaboration_store import db
 from .workspace_migration import POLICY_LOCK
 
 # Only the bounded server entry point sets this. A feature environment variable

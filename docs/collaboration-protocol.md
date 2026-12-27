@@ -96,7 +96,10 @@ cookie, S3 or provider environment. Linux `RLIMIT_AS` 384 MiB, CPU 2 seconds,
 parent wall deadline 4 seconds, core dumps disabled, bounded input/output. Parent
 ASGI loops never invoke native decode directly. The policy lock serializes decode
 transactions across workers; S3 writes use two-second connect/read timeouts with
-no retries. macOS unit/interop tests cover CPU/wall limits but cannot establish
+no retries. C1 DB connections have a three-second connection/lock timeout and
+ten-second statement timeout. Writes recheck wall-clock session expiry after
+decode and after materialization/checkpoint work before commit. macOS unit/interop
+tests cover CPU/wall limits but cannot establish
 Linux address-space enforcement. The transport refuses to enable on macOS.
 
 Limits: 384 KiB raw update, 512 KiB frame, 16 KiB hello, 256 KiB UTF-8 body,
@@ -145,6 +148,47 @@ environment, validate every checksum/reference, replay and compare canonical
 bytes/revisions, then rebuild pgvector/Neo4j from durable jobs. No production
 migration, retention deletion, proxy edits, backup execution or restore against
 existing systems is authorized. Proxy/Authelia and measured capacity remain C3.
+
+## Canonical materialization contract for future consumers
+
+This section is an A1 audit/RFC integration contract, **not** a new event bus,
+indexer, LLM call or agent implementation. The existing canonical transaction
+publishes `notes(id,workspace_id,rev,title,body,deleted)`, its immutable
+`versions(note_id,rev,object_key,...)` S3 reference, the CRDT operation receipt
+mapping (when enabled), and `jobs(note_id,wanted)` together. The job is the current
+durable **coalescing outbox**: its key is note UUID and `wanted` advances to the
+latest canonical revision. It is not an append-only per-revision event stream.
+An intermediate revision can be retained in history without ever being indexed.
+
+Proposed consumer envelope `CanonicalRevisionAvailable/v1`:
+
+| Field | Meaning and source |
+| --- | --- |
+| `workspace_id`, `note_id` | Stable existing UUIDs, read from canonical `notes`; never derive identity from title or a graph node. |
+| `revision` | Committed `notes.rev`/`versions.rev`, not CRDT sequence, timestamp or index revision. |
+| `content_sha256` | SHA-256 of exact canonical UTF-8 body bytes (including BOM/line endings), computed from the locked canonical row or verified immutable S3 revision; no whole-body hash column/event currently exists. |
+| `policy_epoch` | Global `access_version.version` sampled in the same authorized read transaction. It is a live exposure fence, not durable permission or a per-note policy revision. Current jobs do not persist the epoch at write time. |
+| `deleted` | Canonical tombstone state; derived consumers must remove/hide stale projections. |
+| `source_epoch`, `source_sequence` | Optional CRDT provenance from the receipt/document row; separate from policy epoch and Markdown revision. HTTP notes have none. |
+
+Suggested content idempotency key is `(workspace_id,note_id,revision,
+content_sha256)`; policy changes invalidate exposure without inventing a content
+revision. A1 must explicitly decide whether title/metadata changes need an
+additional projection hash; body hash alone does not identify title content.
+The event envelope is not emitted or persisted by C1. If A1 needs exact
+write-time policy epoch or delivery of every revision, that requires its own
+reviewed additive outbox design rather than assuming `jobs` supplies it.
+
+Consume through the existing durable job/worker ownership and revision fences;
+do not add a second writer competing for `jobs`, duplicate chunk/Neo4j
+materializers or write derived content back through HTTP/CRDT saves. The current
+worker locks the note then job, reads canonical current revision, retries failed
+work durably, and marks only that revision indexed. New consumers need a separate
+reviewed completion/idempotency boundary if they cannot share that lifecycle.
+Graph/vector/manual/derived stores remain projections, not canonical sources.
+Policy epoch changes require a fresh live session/workspace/document check before
+ranking or exposure; an old event is never authorization. Existing manual/derived
+separation and default-off external source consent remain unchanged.
 
 ## Verification and remaining gates
 
