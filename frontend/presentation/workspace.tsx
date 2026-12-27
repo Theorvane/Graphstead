@@ -22,7 +22,7 @@ import type {
 } from "../contracts/wiki";
 import type { Update } from "../domain/editor-state";
 import { isComposing, errorMessage } from "./events";
-import React, { useEffect, useRef, useState, useReducer } from "react";
+import React, { useEffect, useRef, useState, useReducer, useMemo } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Toggle from "@radix-ui/react-toggle-group";
 import * as Menu from "@radix-ui/react-dropdown-menu";
@@ -33,6 +33,7 @@ import { setNonce } from "get-nonce";
 setNonce(document.querySelector<HTMLMetaElement>("meta[name=style-nonce]")?.content || "");
 import { Blocks } from "./blocks";
 import { SidebarResize } from "./sidebar-resize";
+import { pageRows } from "./page-tree";
 import { createWorkspaceService } from "../application/workspace-service";
 import { initialEditorState, editorReducer } from "../domain/editor-state";
 import { canClearDirty, emptyHistory, recordEdit } from "../domain/document";
@@ -294,6 +295,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [status, setStatus] = useState<Status | null>(null),
     [filter, setFilter] = useState(""),
     [closedFolders, setClosedFolders] = useState(new Set<string>()),
+    [closedPages, setClosedPages] = useState(new Set<string>()),
     [manualTags, setManualTags] = useState(""),
     [manualCategory, setManualCategory] = useState(""),
     [sideClosed, setSideClosed] = useState(false),
@@ -331,6 +333,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     jump = useRef<string | null>(null),
     toastTimer = useRef<number | undefined>(undefined),
     history = useRef(emptyHistory()),
+    titleFocus = useRef(false),
     csrfRef = useRef(csrf),
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
@@ -362,6 +365,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }
   function clearContext() {
     setPinned(new Set());
+    setClosedPages(new Set());
     contextEpoch.current++;
     clearEpoch.current++;
     searchSequence.current++;
@@ -532,6 +536,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       // An unchanged document does not rerun the preview effect.
       if (n.id !== state.current.note?.id || n.body !== state.current.raw) setPreview("");
       setNote(n);
+      setClosedPages((previous) => {
+        const next = new Set(previous),
+          seen = new Set<string>();
+        const byId = new Map(notes.map((summary) => [summary.id, summary]));
+        let parent = byId.get(id)?.parent_id;
+        while (parent && !seen.has(parent)) {
+          seen.add(parent);
+          next.delete(parent);
+          parent = byId.get(parent)?.parent_id;
+        }
+        return next;
+      });
       setRawState(n.body);
       setDirty(false);
       setConflict(false);
@@ -919,11 +935,58 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }, [settingsOpen, annotations?.manual.rev]);
   const blocks = MD.parse(raw),
     headings = blocks.filter((b) => /^h\d/.test(b.type)),
-    shown = notes.filter((n) => n.title.toLocaleLowerCase().includes(filter.toLocaleLowerCase())),
     path = (n: NoteSummary | EditorDocument) =>
       n.notebook ||
       (n.id === note?.id ? annotations?.manual.categories[0] : null) ||
       (n.title.includes(": ") ? n.title.split(": ", 1)[0] : "Pages");
+  const rows = useMemo(() => pageRows(notes, filter, closedPages), [notes, filter, closedPages]);
+  const allRows = useMemo(() => pageRows(notes, filter, new Set()), [notes, filter]);
+  const groups = new Map<string, typeof rows>(),
+    counts = new Map<string, number>(),
+    rootPositions = new Map<string, number>(),
+    rootSizes = new Map<string, number>();
+  for (const row of rows) {
+    const group = path(row.root),
+      entries = groups.get(group) ?? [];
+    entries.push(row);
+    groups.set(group, entries);
+    if (!row.depth) {
+      const size = (rootSizes.get(group) ?? 0) + 1;
+      rootSizes.set(group, size);
+      rootPositions.set(row.note.id, size);
+    }
+  }
+  for (const row of allRows) counts.set(path(row.root), (counts.get(path(row.root)) ?? 0) + 1);
+  const visibleNotes = useMemo(
+    () => new Map(notes.map((summary) => [summary.id, summary])),
+    [notes],
+  );
+  const ancestorTitles: string[] = [],
+    visitedParents = new Set<string>(note?.id ? [note.id] : []);
+  let parent = note?.id ? visibleNotes.get(note.id)?.parent_id : null;
+  while (parent && !visitedParents.has(parent)) {
+    visitedParents.add(parent);
+    const summary = visibleNotes.get(parent);
+    if (!summary) break;
+    ancestorTitles.push(summary.title);
+    parent = summary.parent_id;
+  }
+  ancestorTitles.reverse();
+  const currentRow = allRows.find((row) => row.note.id === note?.id);
+  const breadcrumb = note
+    ? [
+        path(currentRow?.root ?? note),
+        ...(ancestorTitles.length > 3 ? ["…"] : []),
+        ...ancestorTitles.slice(-3),
+      ].join(" / ")
+    : "Workspace";
+  function togglePage(id: string, expanded?: boolean) {
+    setClosedPages((previous) => {
+      const next = new Set(previous);
+      (expanded ?? next.has(id)) ? next.delete(id) : next.add(id);
+      return next;
+    });
+  }
   function togglePin(id: string) {
     setPinned((previous) => {
       const next = new Set(previous);
@@ -951,7 +1014,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               <Icon name="pin" /> {pinned.has(n.id) ? "Unpin" : "Pin for this session"}
             </Menu.Item>
             <Menu.Item className="it" disabled>
-              Subpages unavailable in this client
+              Subpage creation unavailable in this client
             </Menu.Item>
           </Menu.Content>
         </Menu.Portal>
@@ -1066,7 +1129,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             }
           }}
         >
-          {[...new Set(shown.map(path))].map((folder) => (
+          {[...groups].map(([folder, entries]) => (
             <li
               role="treeitem"
               aria-level={1}
@@ -1106,30 +1169,76 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </span>
                 <Icon name="folder" />
                 <span>{folder}</span>
-                <span className="n">{shown.filter((n) => path(n) === folder).length}</span>
+                <span className="n">{counts.get(folder)}</span>
               </div>
               {(filter || !closedFolders.has(folder)) && (
                 <ul role="group">
-                  {shown
-                    .filter((n) => path(n) === folder)
-                    .map((n) => (
+                  {entries.map((row) => {
+                    const n = row.note;
+                    return (
                       <li
                         className="doc"
                         role="treeitem"
-                        aria-level={2}
+                        aria-label={n.title}
+                        aria-level={row.depth + 2}
+                        aria-posinset={row.depth ? row.position : rootPositions.get(n.id)}
+                        aria-setsize={row.depth ? row.size : rootSizes.get(folder)}
+                        aria-expanded={row.hasChildren ? row.expanded : undefined}
                         aria-current={note?.id === n.id ? "page" : undefined}
                         tabIndex={-1}
                         data-note-id={n.id}
+                        data-parent-id={row.parentId || undefined}
+                        style={{ "--page-depth": Math.min(row.depth, 8) } as React.CSSProperties}
                         key={n.id}
                         onClick={safe(() => openNote(n.id))}
                         onKeyDown={(e) => {
-                          if (e.target !== e.currentTarget) return;
-                          if (e.key === "Enter" && !isComposing(e)) safe(() => openNote(n.id))();
+                          if (e.target !== e.currentTarget || isComposing(e)) return;
+                          if (e.key === "Enter") safe(() => openNote(n.id))();
+                          if (e.key === "ArrowRight" && row.hasChildren) {
+                            e.preventDefault();
+                            if (!row.expanded) togglePage(n.id, true);
+                            else
+                              [
+                                ...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(
+                                  ".doc",
+                                ),
+                              ]
+                                .find((item) => item.dataset.parentId === n.id)
+                                ?.focus();
+                          }
+                          if (e.key === "ArrowLeft") {
+                            e.preventDefault();
+                            if (row.hasChildren && row.expanded && !filter) togglePage(n.id, false);
+                            else if (row.parentId)
+                              [
+                                ...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(
+                                  ".doc",
+                                ),
+                              ]
+                                .find((item) => item.dataset.noteId === row.parentId)
+                                ?.focus();
+                            else e.currentTarget.parentElement?.parentElement?.focus();
+                          }
                         }}
                       >
                         <div className="r">
+                          {row.hasChildren && (
+                            <button
+                              className="page-expander"
+                              aria-label={(row.expanded ? "Collapse " : "Expand ") + n.title}
+                              aria-expanded={row.expanded}
+                              disabled={!!filter}
+                              title={filter ? "Clear the filter to collapse this page" : undefined}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                togglePage(n.id);
+                              }}
+                            >
+                              <Icon name="chev" />
+                            </button>
+                          )}
                           <Icon name="note" />
-                          <span>{n.title}</span>
+                          <span className="page-name">{n.title}</span>
                           <Button
                             className="icon row-action subpage-action"
                             icon="plus"
@@ -1139,12 +1248,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                           {pageActions(n)}
                         </div>
                       </li>
-                    ))}
+                    );
+                  })}
                 </ul>
               )}
             </li>
           ))}
-          {!shown.length && (
+          {!rows.length && (
             <li className="none">No pages match. Search to look inside your pages.</li>
           )}
         </ul>
@@ -1522,8 +1632,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             />
             <nav className="crumb" aria-label="Page path">
               <Icon name="note" />
-              <span className="dir">
-                {note ? path(note) : "Workspace"} <span aria-hidden="true">/</span>
+              <span className="dir" title={breadcrumb}>
+                {breadcrumb} <span aria-hidden="true">/</span>
               </span>
               <span className="crumb-title" aria-current="page">
                 {note?.title || "Getting started"}
@@ -1593,7 +1703,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 <Icon name="more" />
               </Menu.Trigger>
               <Menu.Portal>
-                <Menu.Content className="pop">
+                <Menu.Content
+                  className="pop"
+                  onCloseAutoFocus={(e) => {
+                    if (!titleFocus.current) return;
+                    e.preventDefault();
+                    titleFocus.current = false;
+                    requestAnimationFrame(() => document.getElementById("note-title")?.focus());
+                  }}
+                >
                   <Menu.Item
                     className="it"
                     disabled={!note?.id}
@@ -1606,14 +1724,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     className="it"
                     disabled={!note}
                     onSelect={() => {
+                      titleFocus.current = true;
                       setView("doc");
-                      requestAnimationFrame(() => document.getElementById("note-title")?.focus());
                     }}
                   >
                     <Icon name="manual" /> Edit page title
                   </Menu.Item>
                   <Menu.Item className="it" disabled>
-                    Subpages unavailable in this client
+                    Subpage creation unavailable in this client
                   </Menu.Item>
                   <Menu.Item className="it" disabled>
                     Share / access unavailable in this client
