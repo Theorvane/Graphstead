@@ -15,7 +15,9 @@ WALL_SECONDS = 30
 
 
 def asset_root(cache):
-    paths = sorted(p for p in pathlib.Path(cache).rglob('*.onnx') if 'multilingual' in str(p).lower())
+    # Directory names are placement, not model identity. A read-only task mount
+    # may be /models even when the host snapshot has a descriptive name.
+    paths = sorted(pathlib.Path(cache).rglob('*.onnx'))
     if len(paths) != 1:
         raise RuntimeError('Local model assets unavailable or ambiguous')
     root = paths[0].parent

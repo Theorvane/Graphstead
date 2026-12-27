@@ -12,7 +12,7 @@ class BoundedEmbedding(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix='graphstead-embedding-proof-', dir='/tmp')
         self.root = Path(self.temp.name)
-        self.cache = self.root/'multilingual-fixture'; self.cache.mkdir()
+        self.cache = self.root/'neutral-cache'; self.cache.mkdir()
         for name, value in [('model.onnx', b'fixture-only'), ('tokenizer.json', b'{}'), ('config.json', b'{}')]:
             (self.cache/name).write_bytes(value)
 
