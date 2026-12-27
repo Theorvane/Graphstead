@@ -40,6 +40,10 @@ const click = (selector) => act("click", "--selector", selector);
 const type = (value) => act("type", "--input", value);
 const wait = (selector) => act("wait", "--selector", selector);
 const check = (name, condition) => { assert.ok(condition, name); report.checks.push(name); console.log(name); };
+function isAuthorizedReadRetry(text) {
+  try { return JSON.parse(text)?.detail === "Access changed; retry request"; }
+  catch { return false; }
+}
 async function api(method, path, body, attempt=0) {
   const data = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
@@ -50,7 +54,7 @@ async function api(method, path, body, attempt=0) {
       let text = ""; response.on("data", (chunk) => text += chunk);
       response.on("end", () => {
         if (response.headers["set-cookie"]) cookie = response.headers["set-cookie"][0].split(";", 1)[0];
-        if (response.statusCode===409 && method==="GET" && attempt<3 && text.includes("Access changed; retry request")) {
+        if (response.statusCode===409 && method==="GET" && attempt<3 && isAuthorizedReadRetry(text)) {
           (report.readRetries ??= []).push({path:path.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g,":synthetic-id"),attempt:attempt+1});
           setTimeout(()=>api(method,path,body,attempt+1).then(resolve,reject),100);return;
         }

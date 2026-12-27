@@ -20,6 +20,12 @@ The first reconciliation run stopped after 48 assertions on a GET 409; its respo
 
 ## Unresolved C1 evidence
 
+### Retry-helper correction after round-two review
+
+The [round-two integration COMMENT](https://github.com/Theorvane/Graphstead/pull/33#pullrequestreview-6520942248) found one P3: both acceptance helpers used a raw response substring match, broader than the exact-detail contract described above. Thus the historical two retries cannot be certified as exact JSON-detail matches from those reports alone. The test-only correction parses JSON and requires top-level `detail === "Access changed; retry request"`, GET/status 409 and fewer than three prior retries. No application/backend bytes change and no full-stack rerun is claimed.
+
+`node --test tests/editor-api-retry.mjs` passes 34 focused tests against both actual helper functions: substring/prefix/suffix, malformed JSON, different/nested/array/null detail shapes, status and method negatives, exact positive and exhaustion. They assert request counts and retained original HTTP error messages. The regression is included in the existing frontend test entry. Same-reviewer P3 re-review remains pending; the C1 blockers below are unchanged.
+
 The original unmodified C1 sequence failed `opt_in_requires_owner`, which requires 403. Its actual HTTP status/body and original session were not retained. A timestamped server exception at `2026-12-27T10:45:11.908Z` was `psycopg.errors.LockNotAvailable`, SQLSTATE `55P03`, acquiring the policy transaction lock in `collaboration_store.enable` before the admin check. This supports lock contention, but no at-event lock holder, transaction age or policy version was captured. It does not establish the original response or definitive cause. A separate fresh editor probe returning 403 does not replace this failure.
 
 One diagnostic repeat preserved request order and the unchanged 403 assertion, but used new randomized actors rather than the original session. It observed the denial as 403, then timed out waiting for a negative WSS handshake response before sending hello. The exact negative variant and request headers/status at timeout were not retained. No causal connection to the policy lock is claimed. The complete C1 suite and restart/resume phase did not pass. No further blind runtime retries, broadened status acceptance or backend fixes were used.

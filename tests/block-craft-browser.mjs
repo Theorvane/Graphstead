@@ -51,6 +51,10 @@ function captureDatabaseWaits(reason) {
   }
   (report.databaseDiagnostics ??= []).push(snapshot);
 }
+function isAuthorizedReadRetry(text) {
+  try { return JSON.parse(text)?.detail === "Access changed; retry request"; }
+  catch { return false; }
+}
 async function api(method, path, body, attempt=0) {
   const data = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
@@ -63,7 +67,7 @@ async function api(method, path, body, attempt=0) {
         if (response.headers["set-cookie"]) cookie = response.headers["set-cookie"][0].split(";", 1)[0];
         // The canonical read barrier explicitly asks for a fresh authorized read
         // after a concurrent policy change. Never retry a mutation/conflict.
-        if(response.statusCode===409 && method==="GET" && attempt<3 && text.includes("Access changed; retry request")) {
+        if(response.statusCode===409 && method==="GET" && attempt<3 && isAuthorizedReadRetry(text)) {
           (report.readRetries ??= []).push({path:path.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g,":synthetic-id"),attempt:attempt+1});
           setTimeout(()=>api(method,path,body,attempt+1).then(resolve,reject),100); return;
         }

@@ -120,7 +120,7 @@
       "detail": "not retained; cause not assigned",
       "retained": true
     },
-    "retry_contract": "GET only, exact Access changed; retry request message, max3; fresh authorization; mutations, unknown409 and C1 owner-denial assertion unchanged"
+    "retry_contract": "Historical helper used raw substring matching, broader than claimed; exact-detail attribution of its two retries is not established. P3 follow-up parses top-level JSON detail equality, GET/status409 only, max3; 34 focused tests pass; no full-stack rerun."
   },
   "c1": {
     "status": "NOT PASS / incomplete",
