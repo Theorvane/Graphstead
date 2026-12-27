@@ -89,7 +89,7 @@ function SliceEditor({
       ready = false;
     // Rich node views live inside the language-neutral document. Give their
     // known English controls a local scope without assigning a language to data.
-    const scopeControls = () =>
+    const scopeControls = () => {
       root.current
         ?.querySelectorAll<HTMLElement>(
           "button, .milkdown-code-block .tools, .milkdown-code-block .language-picker",
@@ -97,6 +97,10 @@ function SliceEditor({
         .forEach((control) => {
           control.lang = "en";
         });
+      root.current
+        ?.querySelectorAll<HTMLElement>(".language-list [data-language]")
+        .forEach((option) => option.setAttribute("role", "option"));
+    };
     const controlsObserver = new MutationObserver(scopeControls);
     controlsObserver.observe(root.current, { childList: true, subtree: true });
     // Crepe's slash menu listens on window capture. Register first so composition

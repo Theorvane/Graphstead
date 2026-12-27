@@ -94,7 +94,11 @@ function contrastProbe(selector, kind) {
   const blend = (top, bottom) => top.slice(0,3).map((v,i) => v*top[3]+bottom[i]*(1-top[3]));
   let background = [255,255,255];
   const ancestors = []; for(let n=el;n;n=n.parentElement) ancestors.unshift(n);
-  for(const n of ancestors) background = blend(rgba(getComputedStyle(n).backgroundColor),background);
+  for(const n of ancestors) {
+    const style=getComputedStyle(n);
+    if(Number(style.opacity)<.99 || style.visibility==="hidden") throw Error("Hidden contrast surface " + selector);
+    background = blend(rgba(style.backgroundColor),background);
+  }
   const css = getComputedStyle(el);
   if(kind === "focus" && (css.outlineStyle === "none" || parseFloat(css.outlineWidth)<2)) throw Error("Missing focus outline " + selector);
   const foreground = blend(rgba(kind === "focus" ? css.outlineColor : css.color),background);
@@ -188,6 +192,22 @@ try {
         key("Escape");
       }
     }
+  }
+  if (!baseline) {
+    const prefix="\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n", suffix="\r\n\r\n[[Synthetic target|Cafe\u0301]]\r\n";
+    const table=await open(prefix+"| First | Second |\r\n| --- | --- |\r\n| Alpha | Beta |"+suffix,"Table persistence");
+    act("focus","--selector",'.blk[data-t="table"]'); key("Enter"); wait('.milkdown-table-block td p');
+    click('.milkdown-table-block td p'); key(process.platform === "darwin" ? "Meta+ArrowLeft" : "Home"); type("Edited ");
+    const tableSaved=await save(table);
+    check("real table save preserves BOM/frontmatter/wiki/CRLF neighbors",tableSaved.body.startsWith(prefix)&&tableSaved.body.endsWith(suffix)&&tableSaved.body.includes("Edited Alpha")&&tableSaved.body.includes("Beta"));
+    act("reload"); wait("#blocks"); act("focus","--selector",'.blk[data-t="table"]'); key("Enter"); wait('.milkdown-table-block td p');
+    check("real table edit survives reload",read('document.querySelector(".milkdown-table-block").textContent.includes("Edited Alpha")'));
+    const checklist=await open(prefix+"- [ ] A task"+suffix,"Checklist persistence");
+    act("focus","--selector",'.blk[data-t="todo"]'); key("Enter"); wait('.label.unchecked'); click('.list-item .label-wrapper');
+    const taskSaved=await save(checklist);
+    check("real checklist save preserves exact source neighbors",taskSaved.body.startsWith(prefix)&&taskSaved.body.endsWith(suffix)&&/\[[xX]\] A task/.test(taskSaved.body));
+    act("reload"); wait("#blocks"); act("focus","--selector",'.blk[data-t="todo"]'); key("Enter"); wait('.label.checked');
+    check("real checklist state survives reload",read('!!document.querySelector(".label.checked")'));
   }
   report.console = act("console", "--limit", "50");
   check("no CSP style rejection in captured console", !JSON.stringify(report.console).includes("Refused to apply inline style"));

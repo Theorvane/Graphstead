@@ -315,8 +315,10 @@ try {
     await page.keyboard.press("ControlOrMeta+a"); await page.keyboard.type("/");
     await page.locator(".block-command-option").first().waitFor({ state: "visible" });
     check(`${width}px slash groups icons and descriptions`, await page.locator(".block-command-heading").count() === 3 && await page.locator(".block-command-option svg").count() === await page.locator(".block-command-option small").count());
+    const scrollBeforeMenuMove = await page.locator("#fixture-root").evaluate(n => n.scrollTop);
     await page.keyboard.press("End");
     check(`${width}px End selects final slash item`, await page.locator('[role="option"][aria-selected="true"]').innerText().then(t => t.includes("Table")));
+    check(`${width}px slash navigation scrolls only its list`, await page.locator("#fixture-root").evaluate(n => n.scrollTop) === scrollBeforeMenuMove);
     await page.keyboard.press("Home");
     check(`${width}px Home selects first slash item`, await page.locator('[role="option"][aria-selected="true"]').innerText().then(t => t.includes("plain text")));
     await page.keyboard.type("heading");
@@ -347,6 +349,9 @@ try {
       await page.waitForFunction(() => getSelection()?.isCollapsed && getSelection()?.anchorOffset === 0);
       for (let i=0; i<7; i++) await page.keyboard.press("Shift+ArrowRight");
       await page.waitForFunction(() => getSelection()?.toString() === "Passage");
+      // Let the browser selectionchange transaction settle before moving focus
+      // to a toolbar button, as opposed to only observing its native DOM range.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       const tool = page.locator(`.milkdown-toolbar button[aria-label="${label}"]`);
       await tool.waitFor({ state: "visible" });
       if (label === "Italic") { await tool.focus(); await page.keyboard.press("Space"); }
@@ -363,6 +368,7 @@ try {
       await page.waitForFunction(() => getSelection()?.isCollapsed && getSelection()?.anchorOffset === 0);
       for (let i=0; i<7; i++) await page.keyboard.press("Shift+ArrowRight");
       await page.waitForFunction(() => getSelection()?.toString() === "Passage");
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
       await page.locator('.milkdown-toolbar button[aria-label="Link"]').click();
       const input = page.locator(".link-edit input");
       await input.waitFor({ state: "visible" }); await input.fill(href); await input.press("Enter");
@@ -387,7 +393,7 @@ try {
     await page.locator(".milkdown-code-block .language-button").click();
     const search = page.locator('.milkdown-code-block input[placeholder="Search language"]');
     await search.fill("python");
-    await page.locator(".milkdown-code-block .language-list-item").filter({ hasText: "Python" }).click();
+    await page.getByRole("option", {name:"Python", exact:true}).click();
     await page.waitForFunction(() => /^```python/i.test(window.testRaw));
     check(`${width}px language picker updates only code fence language`, (await source()).replace(/^```python/i, "```javascript") === code);
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);

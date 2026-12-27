@@ -29,6 +29,8 @@
 .blk .milkdown-toolbar .toolbar-item.active{color:var(--tv-accent-soft-fg);background:var(--out-soft)}
 .block-editor-session .block-note{margin-top:12px;color:var(--ink-2);font-size:.6875rem;line-height:1.5}
 .blk .milkdown-code-block{max-width:100%}
+.blk.edit .milkdown-code-block .tools .language-button,
+.blk.edit .milkdown-code-block .tools .tools-button-group > button{opacity:1}
 .blk .milkdown-code-block .language-picker{max-width:calc(100vw - 48px)}
 .blk .milkdown .cm-editor{font: .8125rem/1.65 var(--mono)}
 .blk .milkdown .cm-content{white-space:pre}
