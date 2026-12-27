@@ -1,5 +1,7 @@
 # M2 / A1 integration evidence
 
+Historical run at dev97: the failures below remain retained. See the [later approved-PR39 integration](block-editor-m2-pr39-integration.md) for fresh integrated C1/M2 pass evidence and its limits; it does not establish the original timeout's cause.
+
 PR [#33](https://github.com/Theorvane/Graphstead/pull/33) remains draft. M2 checks passed, but **C1 integration is NOT PASS**. Backend [issue #38](https://github.com/Theorvane/Graphstead/issues/38) and a separate negative WSS handshake timeout remain unresolved. Overall readiness is held; no approval, merge or deployment is authorized.
 
 ## Source mapping

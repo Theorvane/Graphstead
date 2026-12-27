@@ -1,0 +1,214 @@
+{
+  "status": "Fresh integrated gates passed; final independent review/readiness pending",
+  "application_revision": "c284e0dd15cd93b8bbde2ad993fcc0826473ec58",
+  "approved_dev_revision": "e24db4f3056e9b22c9e98902abc511683a9c96f6",
+  "final_head_mapping": "Final documentation-only head, executable/test-tree equality and actual pull_request CI URLs are recorded in PR33.",
+  "equivalence": {
+    "frontend_tree": "2e3dee552a341b0330b81d160a7371d782d0b094",
+    "static_tree": "841fc69569147c639297f54bc590495e1c667786",
+    "owner_policy_blob": "0046db62ed70b85035dc313c2ce67449c765d9b4",
+    "backend_tree": "0d273ae1bd20a4116e8bbfddcb72c48f446402fc",
+    "acceptance_harness_blob": "6cc2259cdca0d22fa88047e4e520f4eee284db41",
+    "backend_equals_approved_dev": true,
+    "m2_frontend_static_policy_unchanged": true,
+    "merge_conflicts": 0,
+    "backend_harness_adaptations": 0,
+    "pr41_imported": false
+  },
+  "local": {
+    "strict_biome_build": true,
+    "frontend_tests": 51,
+    "focused_retry_tests": 34,
+    "python_tests": 68,
+    "python_skips": 0,
+    "initial_python_skips": 17,
+    "private_postgres": true,
+    "unit_limit": "Vector/S3/graph adapters injected; real-service evidence is separate.",
+    "isolated_browser_assertions": 177
+  },
+  "baseline": {
+    "services_mcp": 51,
+    "api": 29,
+    "access": 76,
+    "owner_setup": 94,
+    "total": 250,
+    "passed": true
+  },
+  "c1": {
+    "standard_unobserved": true,
+    "observer_installed": false,
+    "passed": true,
+    "checks": 56,
+    "negative_wss_checks": [
+      "wss_origin_denied_before_content",
+      "wss_csrf_denied_before_content",
+      "wss_workspace_denied_before_content",
+      "wss_epoch_denied_before_content",
+      "wss_host_denied_before_content",
+      "wss_missing_origin_denied_before_content",
+      "wss_missing_protocol_denied_before_content"
+    ],
+    "restart_resume_passed": true,
+    "standard_epoch_limit": "Standard negative case asserts denial; exact-code supplement is separate.",
+    "busy": {
+      "source_revision": "c284e0dd15cd93b8bbde2ad993fcc0826473ec58",
+      "results": [
+        {
+          "case": "editor-denial",
+          "status": 403,
+          "detail": "Workspace owner required",
+          "seconds": 0.012
+        },
+        {
+          "case": "owner-busy",
+          "status": 409,
+          "detail": "storage_unavailable",
+          "seconds": 3.028
+        }
+      ],
+      "canonical_source_revision_history_unchanged": true,
+      "controlled_shared_policy_holder": true,
+      "forced_unlock": false
+    },
+    "epoch": {
+      "case": "epoch",
+      "status": 101,
+      "first_frame_type": "error",
+      "code": "epoch_changed",
+      "close_code": 1008,
+      "no_source_frames": true,
+      "observer_installed": false,
+      "source_revision": "c284e0dd15cd93b8bbde2ad993fcc0826473ec58"
+    },
+    "first_probe_setup": {
+      "status": 429,
+      "stage": "login before any dynamic cases",
+      "retained": true,
+      "limiter_modified": false,
+      "subsequent_probe": "One cause-based retry after read-only evidence of natural login-window expiry; no full-suite retry."
+    }
+  },
+  "m2": {
+    "matrix": 147,
+    "language": 210,
+    "editor": 83,
+    "passed": true,
+    "controller_revision": "c284e0dd15cd93b8bbde2ad993fcc0826473ec58",
+    "editor_exact_detail_get_retries": 1,
+    "editor_api_failures": [],
+    "matrix_get_retries": 0,
+    "console_entries": 0,
+    "contrast_samples": 78,
+    "text_min": 6.01,
+    "control_focus_min": 4.21,
+    "captures_generated": 16,
+    "published_inspected_code_views": [
+      {
+        "file": "1440-light-code.png",
+        "width": 1440,
+        "height": 900,
+        "inspected": true,
+        "sha256": "0eb67a64b858e86429d943fbb5d7e8f431c7fc5a6111fb33f8425fe2d2ce8f1e"
+      },
+      {
+        "file": "1440-dark-code.png",
+        "width": 1440,
+        "height": 900,
+        "inspected": true,
+        "sha256": "e6dc52bc9c377e6cfb8d81889041cdbda6c524b24bc8916339ed29519bfc3f36"
+      },
+      {
+        "file": "390-light-code.png",
+        "width": 390,
+        "height": 844,
+        "inspected": true,
+        "sha256": "6ff9316f8761695deecd3fc54903877de25e174434b2224f4bc6cdbc50603510"
+      },
+      {
+        "file": "390-dark-code.png",
+        "width": 390,
+        "height": 844,
+        "inspected": true,
+        "sha256": "e8fcbc7372f3839ffa7b6b3a70439c90f247d090539a90845cdb602531e714f2"
+      }
+    ],
+    "knowledge_status": {
+      "revision": 1,
+      "indexed": true,
+      "state": "ready",
+      "projectionRevision": 1,
+      "bodyDigestMatches": true,
+      "derivedEnabled": false,
+      "maxAttempts": 6,
+      "polls": 11
+    }
+  },
+  "model": {
+    "files": [
+      {
+        "file": "model_optimized.onnx",
+        "bytes": 235052644,
+        "sha256": "634d0f66c29dc934c8fa72b8a4fe91dd4d420a22f1d82a241058d4316e659a99"
+      },
+      {
+        "file": "tokenizer.json",
+        "bytes": 17083009,
+        "sha256": "fa685fc160bbdbab64058d4fc91b60e62d207e8dc60b9af5c002c5ab946ded00"
+      },
+      {
+        "file": "tokenizer_config.json",
+        "bytes": 1416,
+        "sha256": "0666eebf692422757e1dddf3c9fb1ded73ba3dc726c5828671fc89e45bf3609f"
+      },
+      {
+        "file": "special_tokens_map.json",
+        "bytes": 964,
+        "sha256": "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835"
+      },
+      {
+        "file": "config.json",
+        "bytes": 673,
+        "sha256": "c8ec081fdad2df991bf5abbf18418fec7a5cdaa421f60ffb060a30040b8c376f"
+      }
+    ],
+    "total_bytes": 252138706,
+    "read_only_mounts": 2,
+    "original_and_staged_unchanged": true,
+    "validation_mapping": "Original/staged hashes verified during runtime; both mounts read-only; original hashes reverified after final tests before deletion.",
+    "private_approved_fixture": true,
+    "provider_inference": false,
+    "shared_cache_touched": false
+  },
+  "final_database": {
+    "lock_waiters": 0,
+    "idle_transactions": 0,
+    "oldest_transaction_seconds": 0
+  },
+  "cleanup": {
+    "project": "graphstead-acceptance-c4cbfb6e",
+    "containers": 0,
+    "volumes": 0,
+    "networks": 0,
+    "receipt_root_removed": true,
+    "original_cache_removed": true,
+    "provision_receipt_removed": true,
+    "owned_profiles": 0,
+    "bridge_processes": 0,
+    "temporary_wrapper_removed": true,
+    "slot_released": true
+  },
+  "history": {
+    "prior_dev97_c1_failure_retained": true,
+    "original_http_session_holder_correlation_missing": true,
+    "original_wss_variant_and_root_cause_unknown": true,
+    "fresh_pass_does_not_establish_original_cause": true,
+    "prior_broader_retry_helper_overclaim_corrected": true,
+    "prior_advisory_wait_504_distinct_unexplained": true
+  },
+  "limits": [
+    "C1 production default-off unchanged",
+    "Rich callouts/toggles and unsupported Markdown source-only",
+    "Real OS IME, physical touch drag, screen-reader audio and cross-browser certification unrun",
+    "Same-reviewer final exact-head integration COMMENT pending; no overall readiness/approval/merge/deploy authorization"
+  ]
+}
