@@ -32,6 +32,7 @@ import * as Switch from "@radix-ui/react-switch";
 import { setNonce } from "get-nonce";
 setNonce(document.querySelector<HTMLMetaElement>("meta[name=style-nonce]")?.content || "");
 import { Blocks } from "./blocks";
+import { resetNoteScroll } from "./note-scroll";
 import { SidebarResize } from "./sidebar-resize";
 import { pageRows } from "./page-tree";
 import { createWorkspaceService } from "../application/workspace-service";
@@ -575,7 +576,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         setMode("preview");
       } else
         requestAnimationFrame(() =>
-          document.querySelectorAll("#main .scroll").forEach((n) => (n.scrollTop = 0)),
+          resetNoteScroll(
+            document.getElementById("main"),
+            { noteId: n.id, epoch },
+            { noteId: state.current.note?.id ?? null, epoch: contextEpoch.current },
+          ),
         );
       document.getElementById("main")?.focus();
     } catch (error) {

@@ -9,11 +9,11 @@ def graph():
     return GraphDatabase.driver('bolt://' + os.getenv('GRAPH_HOST', 'graph') + ':7687', auth=('neo4j', os.environ['GRAPH_PASSWORD']), connection_timeout=3, connection_acquisition_timeout=3, max_transaction_retry_time=3)
 def s3(config=None):
     return boto3.client('s3', endpoint_url=os.environ['S3_ENDPOINT'], aws_access_key_id='wiki', aws_secret_access_key=os.environ['S3_PASSWORD'], region_name='us-east-1', config=config)
-def embed(text, query=False, model_version=None):
-    return embed_many([text], model_version=model_version)[0]
-def embed_many(texts, model_version=None):
-    return run_embeddings(texts, os.getenv('MODEL_CACHE','/models'), expected=model_version)
+def embed(text, query=False, model_version=None, profile=None):
+    return embed_many([text], model_version=model_version, profile=profile)[0]
+def embed_many(texts, model_version=None, profile=None):
+    return run_embeddings(texts, os.getenv('MODEL_CACHE','/models'), expected=model_version, profile=profile)
 def vector(v):
     return '[' + ','.join(str(float(x)) for x in v) + ']'
-def embedding_version():
-    return fingerprint(os.getenv('MODEL_CACHE','/models'))
+def embedding_version(profile=None):
+    return fingerprint(os.getenv('MODEL_CACHE','/models'),profile)
