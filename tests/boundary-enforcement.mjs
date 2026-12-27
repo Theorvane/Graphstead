@@ -18,3 +18,15 @@ test('only reviewed browser editor modules are admitted, never core or sibling p
   assert.throws(() => inspectSource('presentation/code.ts', 'import server from "@codemirror/server";'));
   assert.throws(() => inspectSource('presentation/code.ts', 'import internal from "@codemirror/view/internal";'));
 });
+test('Yjs is admitted only as the exact bare dependency in web adapters', () => {
+  assert.doesNotThrow(() => inspectSource('frontend/adapters/web/collaboration-source.ts', 'import * as Y from "yjs";'));
+  for (const path of ['frontend/domain/source.ts', 'frontend/application/source.ts', 'frontend/contracts/source.ts']) {
+    assert.throws(() => inspectSource(path, 'import * as Y from "yjs";', true));
+  }
+  for (const path of ['frontend/presentation/source.ts', 'frontend/workspace.tsx', 'frontend/adapters/desktop/source.ts']) {
+    assert.throws(() => inspectSource(path, 'import * as Y from "yjs";'));
+  }
+  for (const target of ['yjs/dist/yjs.mjs', 'yjs/server', 'y-prosemirror', 'lib0', 'isomorphic.js']) {
+    assert.throws(() => inspectSource('frontend/adapters/web/collaboration-source.ts', `import value from "${target}";`));
+  }
+});

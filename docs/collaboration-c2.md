@@ -44,7 +44,99 @@ References: [Milkdown guide](https://github.com/Milkdown/website/blob/main/docs/
 - Full-stack acceptance requires PM slot reservation. Only synthetic fixtures may
   opt in; no provider calls, existing-system access, merge or deployment.
 
-## Evidence
+## Exported contract for M3
 
-Scaffold only. Source, unit/browser/real-service checks and exact-head independent
-COMMENT review are pending. PR stays draft; no production readiness is claimed.
+The draft is [PR #45](https://github.com/Theorvane/Graphstead/pull/45). It does not
+edit or mount in `workspace.tsx`, `blocks.tsx`, `block-session.ts` or shell CSS.
+Those M2 HTTP block operations, dirty saves, history and safe paste retain their
+existing implementation. Source-only C2 delivery was explicitly approved as a
+partial milestone; rich-block transaction mapping remains incomplete.
+
+`connectCollaboration` returns `session`, `invalidate()` and `close()`. It fixes
+the same-origin socket path/subprotocol, obtains CSRF through an injected
+same-origin session reader, bounds buffered frames and retries transient closes
+with capped backoff. HTTP session 401/403 or a policy socket close invalidates
+visible state; epoch/schema/source rejection halts for explicit recovery.
+It has **no persistence option**. Never mount it just because a note capability
+says `crdt-v1`: the identity/lifecycle gates above still apply. Never use an HTTP
+save as a fallback for collaborative source.
+
+`CollaborationSourceEditor({session,status})` edits only raw source. M3 would
+render it with `CollaborationSyncStatus({status})`, keep status from the session
+callback, and key/unmount the entire session at any account/workspace/note/epoch
+change. `invalidate()` must run synchronously before yielding on logout/revoke/
+account switch, close the socket and remove the editor. `close()` only stops the
+transport; it is not a privacy purge. No host lifecycle integration is included.
+
+Relative selection anchors are captured before remote transactions and restored
+after React commits the LF textarea projection. Canonical CRLF/CR/BOM/Unicode
+remain unchanged outside user edits. Local origin-scoped undo, including native
+history input, cannot undo peer edits. A stale composition draft remains in the
+editor with Recovery required instead of replacing concurrent source or claiming
+Synced. No "Merged" or index-complete event is invented from a socket state.
+
+`IndexedDbOutbox` is an unmounted future adapter. Trusted fresh authorization and
+explicit plaintext-storage consent are required before every read/write and
+rechecked afterward. Scope is account/workspace/note/epoch plus a replica UUID;
+one tab never replaces another tab's outbox. The host must preserve/recover the
+replica UUID and reconcile abandoned-tab records before any persistence feature
+is delivered. Limits are 128 pending operations, 384 KiB/operation, 1 MiB binary
+checkpoint, 2 MiB serialized record, 8 MiB database aggregate. The session also
+caps its in-memory pending payloads at 1 MiB and receipts at 128. Over-capacity
+edits halt recoverably; no history is silently expired. IDB failure has no local
+storage fallback. Revocation purges every stored replica for the account.
+Cross-tab invalidation broadcasts only a generic invalidation, never source,
+identity, note IDs or credentials; each tab owns its socket, without a leader.
+
+Recovery export is programmatic and needs a fresh trusted live permission check;
+no unauthenticated export button exists. A composition draft is held separately
+in the editor and must be explicitly reviewed by a future authorized recovery UI.
+Destroyed Yjs replicas are replaced after invalidation so current state cannot
+encode old deleted source/undo structs. Already delivered bytes cannot be recalled
+or securely erased from arbitrary external references/devtools.
+
+## Incomplete gates
+
+Presence is blocked by [#46](https://github.com/Theorvane/Graphstead/issues/46),
+parent #25 remains open. The current session API returns CSRF only; workspace and
+owner member lists do not prove authenticated self identity. Backend #36 does not
+add that contract, and its adoption receipts are not identity or offline grants.
+Persisted offline delivery therefore remains disabled, even though isolated
+adapter tests inject a synthetic authorization port. C1 read-only downgrade can
+leave a stale writable hint until rejection; live server authorization remains
+authoritative. No backend permission/security guarantee is supplied by client UI.
+
+Real C1 WSS/services, restart/revocation/password/logout/model-index acceptance,
+real OS IME, integrated workspace visuals, rich-block binding and independent
+exact-head COMMENT review are not established by component fixtures. The sole
+full-stack slot belongs to #36; no stack was started for C2. No provider/model
+calls, real notes, existing-system operations, approval, merge or deployment.
+
+## Evidence and reproduction
+
+Use Node 22 and Python 3.12; exact dependency locks install with `npm ci`.
+`npm test --prefix frontend` includes dedicated C2 protocol/source/socket tests.
+`make check` includes existing M2 source/row/history guards and backend units;
+database opt-in and Linux-only probes remain explicit skips on this host.
+`make build` includes strict frontend builds and a local Docker image, not a
+runtime stack. The unmounted production web entry retains its existing bundle
+dependency graph.
+
+`node tests/collaboration-browser.mjs` uses the current `ORCA_CLI_COMMAND`, creates
+its own loopback component server and isolated profiles, tests real browser input
+and IndexedDB, then closes/deletes its profiles and server. C1 frames and the
+authorization port in that fixture are simulated; they are not real persistence
+or server security evidence. Reports/synthetic captures are written under ignored
+`test-results/collaboration-c2/`. The final PR records exact tested head, results,
+source hashes and reviewed capture metadata.
+
+Initial failures were retained in the work narrative: a unit replica test seeded
+two independent initial CRDT histories (fixed to share server seed); the browser
+fixture assigned different receipts to a duplicated UUID (fixed to deduplicate);
+and a genuine selection regression showed native selectionchange could lag a key
+event. The binding now captures actual DOM selection before remote integration
+and restores it in the layout effect. Root-cwd Biome hit the repository's existing
+nested-root configuration; scoped checks run from `frontend/` without changing it.
+
+The PR stays draft. Passing source/component checks do not complete #25 or satisfy
+the missing identity, presence, rich-editor and real-service gates.
