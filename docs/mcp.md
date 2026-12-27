@@ -27,5 +27,28 @@ tokens remain bounded to their issuing workspace and current membership.
 
 The original M3 baseline expected exactly four names and failed without recording
 the actual runtime names. Source declarations alone do not establish what that
-runtime returned. Issue #53 tracks explicit schema, authorization and protocol
-evidence; acceptance and independent review remain pending.
+runtime returned. Issue #53 retains that distinction. `assert_discovery` in the
+standalone staged script checks exact input JSON schemas and all four annotations;
+mutation tests reject missing/extra tools, weaker annotations and schema drift.
+The current FastMCP `CallToolResult` declarations advertise no output JSON schema
+(`outputSchema` is absent), rather than a machine-validated data schema. Tests
+separately check successful text/structured untrusted-data envelopes. An annotation
+is descriptive; it does not prove nonmutation or authorization.
+
+`tests/test_mcp_contract.py` uses a new disposable Unix-socket PostgreSQL cluster,
+actual migration/query/authorization SQL and the actual in-process HTTP MCP
+initialize/list/tools-call protocol, including the final `PolicyBoundary`. It
+checks note-token narrowing, workspace isolation even with a foreign direct share,
+live restriction/grant changes, membership removal and permanent token revocation,
+expiry, disabled issuers, invalid/missing credentials, and no-store responses.
+Snapshots of notes, revisions, jobs, databases, rows and tokens verify that all
+six calls do not mutate those tables. Storage/embedding adapters remain fixture
+adapters; this is not real S3/Neo4j/model or TLS evidence. Workspace membership
+grants database listing at workspace scope; note tokens receive no database
+metadata even if their issuer owns the workspace.
+
+The staged SDK assertion reports only discovered tool names on failure; it never
+logs bearer values or returned note bodies. Real Docker/TLS acceptance requires a
+separate PM slot and remains unrun for this change until recorded in the PR.
+Independent review remains pending. No production implementation, consent gate,
+default-off feature or deferred adoption contract changes in issue #53.
