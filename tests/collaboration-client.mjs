@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { build } from "../frontend/node_modules/esbuild/lib/main.js";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname, resolve } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -16,15 +17,27 @@ const result = await build({
       export * from './frontend/adapters/web/collaboration-codec.ts';
       export * from './frontend/adapters/web/collaboration-socket.ts';
       export * from './frontend/application/collaboration-lifecycle.ts';
+      export {CollaborationLifecycle as LateRegisteredLifecycle} from './frontend/application/collaboration-lifecycle.ts?late-registration';
       export * as Y from 'yjs';`,
     resolveDir: root,
   },
   nodePaths: [join(root, "frontend/node_modules")],
   bundle: true, platform: "node", format: "esm", write: false,
+  plugins: [{name:'lifecycle-late-registration-control',setup(builder){
+    builder.onResolve({filter:/\?late-registration$/},args=>({path:resolve(root,args.path.replace(/\?late-registration$/,'')),namespace:'late-registration'}));
+    builder.onLoad({filter:/.*/,namespace:'late-registration'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      // Test-only mutation: deliberately move ownership back after start().
+      assert.ok(source.includes('    this.pending = pending;'));
+      source=source.replace('    this.pending = pending;','    // late-registration mutation');
+      source=source.replace('      activation = start();','      activation = start();\n      this.pending = pending;');
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+  }}],
 });
 const output = join(directory, "client.mjs");
 await writeFile(output, result.outputFiles[0].text);
-const { SourceReplica, SourceSlice, sourceDelta, scalarText, Y, CollaborationSession, encodeBytes, decodeBytes, connectCollaboration, CollaborationLifecycle } = await import(pathToFileURL(output));
+const { SourceReplica, SourceSlice, sourceDelta, scalarText, Y, CollaborationSession, encodeBytes, decodeBytes, connectCollaboration, CollaborationLifecycle, LateRegisteredLifecycle } = await import(pathToFileURL(output));
 test.after(async () => rm(directory, { recursive: true, force: true }));
 const epoch = "00000000-0000-4000-8000-000000000001";
 let sequence = 10;
@@ -422,4 +435,99 @@ test("lifecycle stop composes with the real C2 session's synchronous redaction a
   assert.equal(session.replica.undo.undoStack.length,0); assert.equal(lifecycle.current,null);
   await tick(); assert.equal(finished,false); purge.resolve(); await stopping;
   assert.equal(finished,true);
+});
+
+async function factoryReentryProbe(Lifecycle, mode) {
+  const ready=deferred(), purge=deferred(), views=[];
+  let cancelled=0, completed=false, nextStarted=false, reentrant;
+  const lifecycle=new Lifecycle(handle=>views.push(handle?.name ?? null));
+  const late=lifecycleHandle('late',purge.promise), next=lifecycleHandle('next');
+  const first=lifecycle.replace(()=>{
+    reentrant=(mode==='stop' ? lifecycle.stop() : lifecycle.replace(()=>{
+      nextStarted=true;return immediateActivation(next);
+    })).then(value=>{completed=true;return value;});
+    return {ready:ready.promise,cancel(){cancelled++;}};
+  });
+  await tick();
+  const beforeReady={completed,nextStarted,current:lifecycle.current?.name ?? null};
+  ready.resolve(late);await tick();
+  const beforePurge={completed,nextStarted,current:lifecycle.current?.name ?? null,source:late.source};
+  purge.resolve();const result=await first;await reentrant;
+  const observed={beforeReady,beforePurge,result,cancelled,closed:late.closed,invalidated:late.invalidated,views:[...views]};
+  await lifecycle.stop();return observed;
+}
+
+test('synchronous start-factory stop owns and cancels the producer and awaits its late purge',async()=>{
+  const result=await factoryReentryProbe(CollaborationLifecycle,'stop');
+  assert.deepEqual(result.beforeReady,{completed:false,nextStarted:false,current:null});
+  assert.deepEqual(result.beforePurge,{completed:false,nextStarted:false,current:null,source:''});
+  assert.equal(result.result,'stopped');assert.equal(result.cancelled,1);
+  assert.equal(result.closed,1);assert.equal(result.invalidated,1);assert.deepEqual(result.views,[null]);
+});
+
+test('synchronous start-factory replacement cannot start or present before the old producer and purge settle',async()=>{
+  const result=await factoryReentryProbe(CollaborationLifecycle,'replace');
+  assert.deepEqual(result.beforeReady,{completed:false,nextStarted:false,current:null});
+  assert.deepEqual(result.beforePurge,{completed:false,nextStarted:false,current:null,source:''});
+  assert.equal(result.result,'superseded');assert.equal(result.cancelled,1);
+  assert.equal(result.closed,1);assert.equal(result.invalidated,1);assert.deepEqual(result.views,[null,'next']);
+});
+
+test('late-registration mutation control reproduces premature teardown and replacement from the review',async()=>{
+  const stop=await factoryReentryProbe(LateRegisteredLifecycle,'stop');
+  const replace=await factoryReentryProbe(LateRegisteredLifecycle,'replace');
+  assert.equal(stop.beforeReady.completed,true);
+  assert.equal(stop.beforePurge.completed,true);
+  assert.equal(replace.beforeReady.nextStarted,true);
+  assert.equal(replace.beforePurge.current,'next');
+});
+
+test('factory reentry followed by a synchronous throw settles both ownership gates without starting a replacement',async()=>{
+  for(const mode of ['stop','replace']) {
+    let reentrant,nextStarted=false;
+    const lifecycle=new CollaborationLifecycle(()=>{});
+    const first=lifecycle.replace(()=>{
+      reentrant=(mode==='stop'?lifecycle.stop():lifecycle.replace(()=>{
+        nextStarted=true;return immediateActivation(lifecycleHandle('never'));
+      })).then(()=>({ok:true}),()=>({ok:false}));
+      throw new Error('factory failed after reentry');
+    });
+    await assert.rejects(first,/activation failed/);
+    assert.deepEqual(await reentrant,{ok:false});assert.equal(nextStarted,false);
+    assert.equal(lifecycle.current,null);
+    assert.equal(await lifecycle.replace(()=>{throw new Error('never');}),'stopped');
+  }
+});
+
+test('factory reentry followed by rejected readiness cancels exactly once and completes without a deadlock',async()=>{
+  for(const mode of ['stop','replace']) {
+    let reentrant,cancelled=0;
+    const views=[],lifecycle=new CollaborationLifecycle(handle=>views.push(handle?.name ?? null));
+    const next=lifecycleHandle('next');
+    const first=lifecycle.replace(()=>{
+      reentrant=mode==='stop'?lifecycle.stop():lifecycle.replace(()=>immediateActivation(next));
+      return {ready:Promise.reject(new Error('readiness failed')),cancel(){cancelled++;}};
+    });
+    assert.equal(await first,mode==='stop'?'stopped':'superseded');await reentrant;
+    assert.equal(cancelled,1);assert.deepEqual(views,mode==='stop'?[null]:[null,'next']);
+    await lifecycle.stop();
+  }
+});
+
+test('deferred cancellation failure during factory reentry still waits for late handle purge before rejection',async()=>{
+  const ready=deferred(),purge=deferred(),late=lifecycleHandle('late',purge.promise);
+  let replacement,finished=false,cancelled=0,nextStarted=false;
+  const lifecycle=new CollaborationLifecycle(()=>{});
+  const first=lifecycle.replace(()=>{
+    replacement=lifecycle.replace(()=>{
+      nextStarted=true;return immediateActivation(lifecycleHandle('never'));
+    }).then(()=>{finished=true;return 'success';},()=>{finished=true;return 'failed';});
+    return {ready:ready.promise,cancel(){cancelled++;throw new Error('cancellation failed');}};
+  });
+  const denied=assert.rejects(first,/cancellation failed/);
+  await tick();assert.equal(finished,false);assert.equal(nextStarted,false);
+  ready.resolve(late);await tick();assert.equal(late.source,'');assert.equal(finished,false);
+  purge.resolve();await denied;assert.equal(await replacement,'failed');
+  assert.equal(cancelled,1);assert.equal(late.closed,1);assert.equal(late.invalidated,1);
+  assert.equal(lifecycle.current,null);assert.equal(nextStarted,false);
 });

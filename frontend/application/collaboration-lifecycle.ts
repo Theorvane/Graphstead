@@ -107,23 +107,61 @@ export class CollaborationLifecycle<Handle extends CollaborationHandle> {
     }
     if (this.stopped) return "stopped";
     if (generation !== this.generation) return "superseded";
-    let activation: PendingCollaboration<Handle>;
-    try {
-      activation = start();
-    } catch {
-      this.stopped = true;
-      throw new Error("Collaboration activation failed");
-    }
+    let activation: PendingCollaboration<Handle> | null = null;
+    let cancelRequested = false;
+    let cancelInvoked = false;
+    let deferredCancelFailed = false;
+    let complete!: () => void;
+    let fail!: (error: unknown) => void;
     const pending: PendingHandoff = {
-      cancel: () => activation.cancel(),
-      done: Promise.resolve(),
+      cancel: () => {
+        cancelRequested = true;
+        if (!activation || cancelInvoked) return;
+        cancelInvoked = true;
+        try {
+          activation.cancel();
+        } catch {
+          this.stopped = true;
+          throw new Error("Collaboration cancellation failed");
+        }
+      },
+      done: new Promise<void>((resolve, reject) => {
+        complete = resolve;
+        fail = reject;
+      }),
     };
+    // Linearize ownership before invoking user code. A reentrant stop/replace
+    // must wait for this producer even before its cancel hook is available.
     this.pending = pending;
-    const result = this.finish(activation.ready, pending, generation);
-    pending.done = result.then(() => undefined);
     // Teardown observes this bookkeeping promise independently of the caller's
     // result promise; do not create an unhandled rejection when no teardown runs.
     void pending.done.catch(() => undefined);
+    let ready: Promise<Handle>;
+    try {
+      activation = start();
+      ready = activation.ready;
+    } catch {
+      if (this.pending === pending) this.pending = null;
+      this.stopped = true;
+      const error = new Error("Collaboration activation failed");
+      fail(error);
+      throw error;
+    }
+    const result = this.finish(ready, pending, generation).then((outcome) => {
+      if (deferredCancelFailed) throw new Error("Collaboration cancellation failed");
+      return outcome;
+    });
+    // Forward completion only after stale-handle cleanup finishes. This promise
+    // does not wait on the reentrant teardown's barrier, avoiding a cycle.
+    void result.then(complete, fail);
+    if (cancelRequested || this.stopped || generation !== this.generation) {
+      try {
+        pending.cancel();
+      } catch {
+        deferredCancelFailed = true;
+        // finish() still owns ready/late cleanup; its result reports the failure.
+      }
+    }
     return result;
   }
 

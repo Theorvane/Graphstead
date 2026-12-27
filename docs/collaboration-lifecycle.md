@@ -112,3 +112,39 @@ Independent exact-head COMMENT, real lifecycle/identity integration, cross-tab
 host wiring and real-service tests remain separate gates. No runtime/model slot,
 provider/model/live calls, full-stack fixture, approval, merge, enablement or
 deployment is authorized. Parent #25 stays open.
+
+## Factory reentry review correction
+
+[Independent COMMENT 6524465543](https://github.com/Theorvane/Graphstead/pull/57#pullrequestreview-6524465543)
+found P2 [discussion_r5069107755](https://github.com/Theorvane/Graphstead/pull/57#discussion_r5069107755)
+at `b198aefec9c3644a7c1825367bc3f4299e6511f3`: the first implementation
+registered pending work after calling `start()`. A synchronous stop/replace
+inside that factory therefore missed the producer and could report teardown or
+present the next handle before its ready/purge settled. The previous passing
+13 lifecycle tests did not cover that factory boundary.
+
+The coordinator now installs a pending slot and unresolved completion gate before
+invoking the factory. A cancellation request made before the returned hook exists
+is remembered and invoked exactly once after return. The slot is not reinstalled
+after reentry. Its completion follows readiness and late-handle cleanup, without
+waiting on the reentrant teardown barrier that depends on it; this avoids an
+internal promise cycle. Synchronous factory throws reject the owned gate and
+queued handoffs rather than leaving them unresolved. Rejected readiness and
+deferred cancellation failure remain fail closed; late handles are still retired
+and purged before deferred failure is reported. Factories continue to own cleanup
+of resources they create before throwing without returning a producer.
+
+Six new deterministic tests cover synchronous factory stop/replace with deferred
+ready/purge, exact-once cancellation/close/invalidation, synchronous throws after
+reentry, rejected readiness, and deferred cancellation failure. A test-only
+in-memory mutation deliberately moves registration back after `start()` and
+reproduces premature teardown/replacement. The same ordering regressions failed
+against the original reviewed helper and pass with the owned gate. No tracked
+source is rewritten by the control, and it is never included in the renderer.
+
+This fixes local ordering only. Cancellation/purge ports must settle and must
+not introduce their own promise cycle by awaiting a lifecycle operation that
+depends on them. The helper cannot kill arbitrary host work. Identity, persisted
+app composition, awareness, actual WSS/services and runtime integration remain
+unproved and disabled as described above. Same-reviewer exact-head COMMENT is
+required after this material correction; no approval or enablement is implied.
