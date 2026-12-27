@@ -18,7 +18,16 @@ function Icon({ name }: { name: string }) {
   return <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon(name) }} />;
 }
 
-const OPTION_COLORS = ["gray", "blue", "green", "yellow", "red", "purple", "pink", "orange"] as const;
+const OPTION_COLORS = [
+  "gray",
+  "blue",
+  "green",
+  "yellow",
+  "red",
+  "purple",
+  "pink",
+  "orange",
+] as const;
 
 function colorForOption(prop: DatabaseProperty, val: string): string {
   const found = (prop.options || []).find((o) => o.value === val);
@@ -87,7 +96,9 @@ export function CreateDatabasePanel({
             className={"db-tpl-card" + (template === key ? " active" : "")}
             onClick={() => setTemplate(key)}
           >
-            <span className="db-tpl-emoji"><Icon name={symbol} /></span>
+            <span className="db-tpl-emoji">
+              <Icon name={symbol} />
+            </span>
             <b>{title}</b>
             <span className="share-sub">{desc}</span>
           </button>
@@ -154,7 +165,9 @@ export function DatabaseView({
       if (q) {
         const hitTitle = r.title.toLowerCase().includes(q);
         const hitVal = Object.values(r.values).some((v) =>
-          String(v ?? "").toLowerCase().includes(q),
+          String(v ?? "")
+            .toLowerCase()
+            .includes(q),
         );
         if (!hitTitle && !hitVal) return false;
       }
@@ -190,7 +203,10 @@ export function DatabaseView({
     }
   }
 
-  async function updateRow(rowId: string, patch: { title?: string; icon?: string; values?: Record<string, unknown> }) {
+  async function updateRow(
+    rowId: string,
+    patch: { title?: string; icon?: string; values?: Record<string, unknown> },
+  ) {
     if (!canEdit) return;
     try {
       await api(`/databases/${database.id}/rows/${rowId}`, {
@@ -215,9 +231,12 @@ export function DatabaseView({
 
   async function openAsWikiPage(row: DatabaseRow) {
     try {
-      const res = await api<{ note_id: string }>(`/databases/${database.id}/rows/${row.id}/open-page`, {
-        method: "POST",
-      });
+      const res = await api<{ note_id: string }>(
+        `/databases/${database.id}/rows/${row.id}/open-page`,
+        {
+          method: "POST",
+        },
+      );
       await onOpenRowPage(res.note_id);
     } catch (e) {
       onNotify(formatErr(e));
@@ -232,10 +251,11 @@ export function DatabaseView({
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "_")
       .replace(/^_|_$/g, "");
-    const propId =
-      (baseId && !database.properties.some((p) => p.id === baseId)
+    const propId = (
+      baseId && !database.properties.some((p) => p.id === baseId)
         ? baseId
-        : `prop_${Date.now().toString(36)}`).slice(0, 40);
+        : `prop_${Date.now().toString(36)}`
+    ).slice(0, 40);
     const nextProp: DatabaseProperty = {
       id: propId,
       name: newPropName.trim(),
@@ -275,7 +295,9 @@ export function DatabaseView({
           className={`db-pill-select color-${color}`}
           value={strVal}
           disabled={!canEdit}
-          onChange={(e) => void updateRow(row.id, { values: { [prop.id]: e.target.value || null } })}
+          onChange={(e) =>
+            void updateRow(row.id, { values: { [prop.id]: e.target.value || null } })
+          }
         >
           <option value="">—</option>
           {(prop.options || []).map((opt) => (
@@ -314,7 +336,9 @@ export function DatabaseView({
           className="db-cell-input"
           value={String(val ?? "")}
           disabled={!canEdit}
-          onChange={(e) => void updateRow(row.id, { values: { [prop.id]: e.target.value || null } })}
+          onChange={(e) =>
+            void updateRow(row.id, { values: { [prop.id]: e.target.value || null } })
+          }
         />
       );
     }
@@ -369,11 +393,17 @@ export function DatabaseView({
     const content = <ContentIcon value={selected} fallback={row ? "note" : "table"} />;
     const cls = row ? "page-emoji" : "db-hero-icon";
     if (!canEdit) return <span className={cls}>{content}</span>;
-    return <IconPickerMenu
-      icon={selected.startsWith("e:") ? selected.slice(2) : selected}
-      onSelect={(next) => onChange(databaseIcon(next) === next ? next : "e:" + next)}
-      trigger={<button type="button" className={cls} aria-label={t("notion.chooseIcon")}>{content}</button>}
-    />;
+    return (
+      <IconPickerMenu
+        icon={selected.startsWith("e:") ? selected.slice(2) : selected}
+        onSelect={(next) => onChange(databaseIcon(next) === next ? next : "e:" + next)}
+        trigger={
+          <button type="button" className={cls} aria-label={t("notion.chooseIcon")}>
+            {content}
+          </button>
+        }
+      />
+    );
   }
 
   return (
@@ -458,7 +488,9 @@ export function DatabaseView({
                 aria-label={groupProp.name}
                 onChange={(e) => setFilterSelectVal(e.target.value)}
               >
-                <option value="">{groupProp.name}: {t("plugins.categories.all")}</option>
+                <option value="">
+                  {groupProp.name}: {t("plugins.categories.all")}
+                </option>
                 {(groupProp.options || []).map((o) => (
                   <option key={o.value} value={o.value}>
                     {o.value}
@@ -485,11 +517,7 @@ export function DatabaseView({
                 >
                   + {t("database.addProperty")}
                 </button>
-                <button
-                  type="button"
-                  className="btn pri"
-                  onClick={() => void addRow()}
-                >
+                <button type="button" className="btn pri" onClick={() => void addRow()}>
                   + {t("database.newRow")}
                 </button>
               </>
@@ -722,11 +750,10 @@ export function DatabaseView({
                   className="db-gallery-card"
                   onClick={() => void openAsWikiPage(row)}
                 >
-                  <div
-                    className="db-gallery-cover"
-                    style={bg ? { background: bg } : undefined}
-                  >
-                    <span className="db-gallery-emoji"><ContentIcon value={databaseIcon(row.icon)} /></span>
+                  <div className="db-gallery-cover" style={bg ? { background: bg } : undefined}>
+                    <span className="db-gallery-emoji">
+                      <ContentIcon value={databaseIcon(row.icon)} />
+                    </span>
                   </div>
                   <div className="db-gallery-body">
                     <b>{row.title}</b>
@@ -765,11 +792,7 @@ export function DatabaseView({
               );
             })}
             {canEdit && (
-              <button
-                type="button"
-                className="db-gallery-add"
-                onClick={() => void addRow()}
-              >
+              <button type="button" className="db-gallery-add" onClick={() => void addRow()}>
                 + {t("database.newRow")}
               </button>
             )}
@@ -780,7 +803,9 @@ export function DatabaseView({
           <ul className="db-list">
             {visibleRows.map((row) => (
               <li key={row.id} className="db-list-row" onClick={() => void openAsWikiPage(row)}>
-                <span className="page-emoji"><ContentIcon value={databaseIcon(row.icon)} /></span>
+                <span className="page-emoji">
+                  <ContentIcon value={databaseIcon(row.icon)} />
+                </span>
                 <b className="db-list-title">{row.title}</b>
                 <div className="db-list-meta">
                   {database.properties

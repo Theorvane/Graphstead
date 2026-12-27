@@ -57,10 +57,16 @@ def migrate(c):
         from .knowledge_migration import migrate as migrate_knowledge
         migrate_knowledge(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(10)')
-    if 11 not in done:
+    # Earlier workspace previews used version 11 for sharing instead of indexes.
+    if 17 not in done:
+        if not c.execute("SELECT to_regclass('index_generations') AS present").fetchone()['present']:
+            from .index_generations import migrate as migrate_generations
+            migrate_generations(c)
+        if 11 not in done:
+            c.execute('INSERT INTO schema_migrations(version) VALUES(11)')
         from .auth_settings import migrate_auth_and_sharing
         migrate_auth_and_sharing(c)
-        c.execute('INSERT INTO schema_migrations(version) VALUES(11)')
+        c.execute('INSERT INTO schema_migrations(version) VALUES(17)')
     if 12 not in done:
         c.execute("""
           ALTER TABLE notes ADD COLUMN IF NOT EXISTS icon text NOT NULL DEFAULT '';

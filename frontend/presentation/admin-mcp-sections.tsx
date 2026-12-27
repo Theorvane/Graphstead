@@ -321,8 +321,9 @@ export function McpTokensSection({
                 {tok.scope_type === "workspace"
                   ? t("mcp.scopeWorkspace")
                   : `${t("mcp.scopeNotes")} (${t("mcp.noteCount", { count: tok.note_ids.length })})`}{" "}
-                · {tok.scopes.join(", ")} · {new Date(tok.expires).toLocaleDateString(i18n.language)}{" "}
-                · {tok.revoked ? t("mcp.revoked") : t("mcp.active")}
+                · {tok.scopes.join(", ")} ·{" "}
+                {new Date(tok.expires).toLocaleDateString(i18n.language)} ·{" "}
+                {tok.revoked ? t("mcp.revoked") : t("mcp.active")}
               </span>
             </div>
             {!tok.revoked && (

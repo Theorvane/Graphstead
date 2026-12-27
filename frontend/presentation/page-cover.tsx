@@ -17,9 +17,30 @@ export const COVER_PRESETS: { id: string; bg: string }[] = [
 ];
 
 export const EMOJI_PRESETS = [
-  "📄", "📝", "📚", "🧠", "💡", "🔖", "🗂️", "📌",
-  "🧭", "🔍", "🕸️", "⚡", "🛠️", "🧪", "📐", "🎯",
-  "🚀", "🌱", "🌊", "🔥", "✨", "🔒", "🤝", "🤖",
+  "📄",
+  "📝",
+  "📚",
+  "🧠",
+  "💡",
+  "🔖",
+  "🗂️",
+  "📌",
+  "🧭",
+  "🔍",
+  "🕸️",
+  "⚡",
+  "🛠️",
+  "🧪",
+  "📐",
+  "🎯",
+  "🚀",
+  "🌱",
+  "🌊",
+  "🔥",
+  "✨",
+  "🔒",
+  "🤝",
+  "🤖",
 ];
 
 export function coverStyle(cover?: string): React.CSSProperties | undefined {
@@ -65,11 +86,7 @@ export function PageCoverBanner({
               </Menu.Content>
             </Menu.Portal>
           </Menu.Root>
-          <button
-            type="button"
-            className="notion-cover-btn"
-            onClick={() => onChangeCover("")}
-          >
+          <button type="button" className="notion-cover-btn" onClick={() => onChangeCover("")}>
             {t("notion.removeCover")}
           </button>
         </div>
@@ -91,18 +108,31 @@ export function IconPickerMenu({
   const [emojiMode, setEmojiMode] = React.useState(false);
   const choices = emojiMode ? EMOJI_PRESETS : iconNames;
   return (
-    <Menu.Root onOpenChange={(open) => { if (open) setEmojiMode(false); }}>
+    <Menu.Root
+      onOpenChange={(open) => {
+        if (open) setEmojiMode(false);
+      }}
+    >
       <Menu.Trigger asChild>{trigger}</Menu.Trigger>
       <Menu.Portal>
-        <Menu.Content className="pop emoji-picker" align="start" sideOffset={6} collisionPadding={10}
-          aria-label={t("notion.chooseIcon")}>
+        <Menu.Content
+          className="pop emoji-picker"
+          align="start"
+          sideOffset={6}
+          collisionPadding={10}
+          aria-label={t("notion.chooseIcon")}
+        >
           <div className="emoji-picker-head">
             <div className="seg">
               {[false, true].map((mode) => (
-                <Menu.Item key={String(mode)} asChild onSelect={(event) => {
-                  event.preventDefault();
-                  setEmojiMode(mode);
-                }}>
+                <Menu.Item
+                  key={String(mode)}
+                  asChild
+                  onSelect={(event) => {
+                    event.preventDefault();
+                    setEmojiMode(mode);
+                  }}
+                >
                   <button type="button" aria-pressed={mode === emojiMode}>
                     {mode ? t("notion.emojis") : t("notion.icons")}
                   </button>
@@ -119,9 +149,13 @@ export function IconPickerMenu({
             {choices.map((choice) => {
               const value = emojiMode ? choice : "i:" + choice;
               return (
-                <Menu.Item key={value} aria-label={choice} title={choice}
+                <Menu.Item
+                  key={value}
+                  aria-label={choice}
+                  title={choice}
                   className={"emoji-cell" + (icon === value ? " active" : "")}
-                  onSelect={() => onSelect(value)}>
+                  onSelect={() => onSelect(value)}
+                >
                   <ContentIcon value={value} />
                 </Menu.Item>
               );

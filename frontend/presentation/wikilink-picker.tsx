@@ -62,7 +62,10 @@ export function WikiLinkPickerPanel({
                   <ContentIcon value={n.icon} />
                 </span>
               ) : (
-                <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon("note") }} />
+                <span
+                  aria-hidden="true"
+                  dangerouslySetInnerHTML={{ __html: window.icon("note") }}
+                />
               )}
               <span>{n.title}</span>
             </button>

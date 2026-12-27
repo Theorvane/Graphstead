@@ -1,0 +1,46 @@
+/* Editor craft uses the canonical workspace palette in both themes. */
+.block-gutter{position:absolute;right:calc(100% + 6px);top:3px;display:flex;gap:2px;opacity:0;transition:opacity 100ms}
+.blk:hover>.block-gutter,.blk:focus-within>.block-gutter,.blk:focus>.block-gutter,.block-gutter:has([aria-expanded=true]){opacity:1}
+.block-gutter button,.block-gutter .block-handle{display:inline-flex;align-items:center;justify-content:center;width:28px;min-width:28px;height:32px;border-radius:var(--r-control);color:var(--ink-2);background:transparent;padding:4px}
+.blk .block-gutter .kind{position:static;opacity:1;width:28px;min-width:28px;height:32px;text-align:center;font:inherit;margin:0;padding:4px}
+.block-gutter .block-handle{cursor:grab;touch-action:pan-y}
+.block-gutter .block-handle:active{cursor:grabbing}
+.block-gutter button:hover,.block-gutter button[aria-expanded=true]{background:var(--hover);color:var(--ink)}
+.block-gutter button:focus-visible,.block-command-option:focus-visible,.block-editor-session button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.block-gutter svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round}
+.block-gutter .block-handle svg,.block-gutter .block-action-trigger svg{stroke-width:3}
+.blk.block-drop-target{box-shadow:0 -3px var(--out)}
+.block-actions .it{display:flex;gap:28px;justify-content:space-between}
+.block-shortcut{font-size:var(--t-meta);color:var(--ink-2)}
+.block-command-list{width:min(336px,calc(100vw - 32px));max-height:min(42dvh,350px);overflow:auto;padding:6px}
+.block-command-heading{padding:8px 8px 5px;font:600 .6875rem/1.4 var(--font);letter-spacing:.06em;text-transform:uppercase;color:var(--ink-2)}
+.block-command-option{display:flex;align-items:center;gap:10px;padding:8px;border-radius:var(--r-control);color:var(--ink);cursor:pointer;min-height:52px}
+.block-command-option.active{background:var(--out-soft);color:var(--tv-accent-soft-fg);box-shadow:inset 3px 0 var(--out)}
+.block-command-icon{display:grid;place-items:center;width:32px;height:32px;flex:none;border:1px solid var(--line-control);border-radius:var(--r-control);background:var(--surface);color:var(--ink)}
+.block-command-icon svg{width:20px;height:20px;fill:currentColor}
+.block-command-option strong,.block-command-option small{display:block;font-family:var(--font)}
+.block-command-option strong{font-size:.875rem;font-weight:550;line-height:1.4}
+.block-command-option small{font-size:.75rem;line-height:1.5;color:var(--ink-2)}
+.block-command-option.active small{color:inherit}
+.block-command-hint{border-top:1px solid var(--line);padding:8px 14px;font:400 .6875rem/1.5 var(--font);color:var(--ink-2)}
+.blk .milkdown-slash-menu{background:var(--raised);border:1px solid var(--line-control);border-radius:var(--r-card);box-shadow:var(--shadow);overflow:hidden}
+.blk .milkdown-toolbar{max-width:calc(100vw - 24px);flex-wrap:wrap;background:var(--raised);border:1px solid var(--line-control)}
+.blk .milkdown-toolbar .toolbar-item{color:var(--ink)}
+.blk .milkdown-toolbar .toolbar-item.active{color:var(--tv-accent-soft-fg);background:var(--out-soft)}
+.block-editor-session .block-note{margin-top:12px;color:var(--ink-2);font-size:.6875rem;line-height:1.5}
+.blk .milkdown-code-block{max-width:100%}
+.blk.edit .milkdown-code-block .tools .language-button,
+.blk.edit .milkdown-code-block .tools .tools-button-group > button{opacity:1}
+.blk .milkdown-code-block .language-picker{max-width:calc(100vw - 48px)}
+.blk .milkdown .cm-editor{font: .8125rem/1.65 var(--mono)}
+.blk .milkdown .cm-content{white-space:pre}
+@media(max-width:1279px){
+  .block-gutter{position:static;justify-content:flex-end;opacity:1;margin-bottom:2px}
+  .block-gutter button,.block-gutter .block-handle,.blk .block-gutter .kind{width:44px;min-width:44px;height:36px}
+}
+@media(pointer:coarse){
+  .block-gutter{opacity:1}
+  .block-gutter button,.blk .block-gutter .kind{height:44px}
+  .block-gutter .block-handle{display:none}
+}
+@media(prefers-reduced-motion:reduce){.block-gutter{transition:none}}

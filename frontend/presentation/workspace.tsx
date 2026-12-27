@@ -40,7 +40,9 @@ import * as Tabs from "@radix-ui/react-tabs";
 import * as Switch from "@radix-ui/react-switch";
 import { setNonce } from "get-nonce";
 setNonce(document.querySelector<HTMLMetaElement>("meta[name=style-nonce]")?.content || "");
-import { Blocks } from "./blocks";
+import { Blocks as RowBlocks } from "./blocks";
+import { Blocks as ContinuousBlocks } from "./continuous-blocks";
+import { resetNoteScroll } from "./note-scroll";
 import { SidebarResize } from "./sidebar-resize";
 import { SharePanel } from "./share-modal";
 import { PublicShareView } from "./public-share-view";
@@ -479,7 +481,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     });
   const api = client.current;
   const agentChat = useAgentChat();
-  const [compactSettings, setCompactSettings] = useState(() => matchMedia("(max-width: 699px)").matches);
+  const [continuous, setContinuous] = useState(() => {
+    try {
+      return localStorage.getItem("graphstead-continuous") === "true";
+    } catch {
+      return false;
+    }
+  });
+  const Blocks = continuous ? ContinuousBlocks : RowBlocks;
+  const [compactSettings, setCompactSettings] = useState(
+    () => matchMedia("(max-width: 699px)").matches,
+  );
   const previousView = useRef("doc");
   const service = createWorkspaceService(api);
   function safe<Args extends unknown[]>(fn: (...args: Args) => unknown) {
@@ -524,13 +536,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   async function refresh() {
     // Navigation must not discard the shared list; only a cleared context may.
     const epoch = clearEpoch.current;
-    const [{ notes, status, policy, jev }, wsList, sharedList, pluginList, dbList] = await Promise.all([
-      service.refresh(),
-      api("/workspaces").catch(() => [] as WorkspaceSummary[]),
-      api("/shared-notes").catch(() => [] as SharedNoteSummary[]),
-      api<InstalledPlugin[]>("/plugins/installed").catch(() => [] as InstalledPlugin[]),
-      api<DatabaseSummary[]>("/databases").catch(() => [] as DatabaseSummary[]),
-    ]);
+    const [{ notes, status, policy, jev }, wsList, sharedList, pluginList, dbList] =
+      await Promise.all([
+        service.refresh(),
+        api("/workspaces").catch(() => [] as WorkspaceSummary[]),
+        api("/shared-notes").catch(() => [] as SharedNoteSummary[]),
+        api<InstalledPlugin[]>("/plugins/installed").catch(() => [] as InstalledPlugin[]),
+        api<DatabaseSummary[]>("/databases").catch(() => [] as DatabaseSummary[]),
+      ]);
     if (epoch !== clearEpoch.current) return;
     setNotes(notes);
     setStatus(status);
@@ -626,7 +639,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }
   function clearShareUrlFromAddressBar() {
     try {
-      if (location.pathname.startsWith("/s/") || new URLSearchParams(location.search).has("share")) {
+      if (
+        location.pathname.startsWith("/s/") ||
+        new URLSearchParams(location.search).has("share")
+      ) {
         window.history.replaceState(null, "", "/");
       }
     } catch {}
@@ -654,11 +670,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   async function updateMeta(patch: { icon?: string; cover?: string }) {
     if (!note) return;
     setNote((current) => (current ? { ...current, ...patch } : current));
-    if (!note.id) { setDirty(true); return; }
-    const saved = await api<{ id: string; icon: string; cover: string }>(
-      `/notes/${note.id}/meta`,
-      { method: "PUT", body: patch },
-    );
+    if (!note.id) {
+      setDirty(true);
+      return;
+    }
+    const saved = await api<{ id: string; icon: string; cover: string }>(`/notes/${note.id}/meta`, {
+      method: "PUT",
+      body: patch,
+    });
     setNote((current) =>
       current && current.id === saved.id
         ? { ...current, icon: saved.icon, cover: saved.cover }
@@ -703,11 +722,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }
   async function copySearchRagContext() {
     if (!results.length) return;
-    const blocks = results.slice(0, 8).map(
-      (r, idx) =>
-        `### [${idx + 1}] ${r.title} § ${r.heading} (v${r.revision}, L${r.start_line}–${r.end_line})\n` +
-        `Citation: \`${citationLink(r)}\`\n\n${r.passage || r.snippet}`,
-    );
+    const blocks = results
+      .slice(0, 8)
+      .map(
+        (r, idx) =>
+          `### [${idx + 1}] ${r.title} § ${r.heading} (v${r.revision}, L${r.start_line}–${r.end_line})\n` +
+          `Citation: \`${citationLink(r)}\`\n\n${r.passage || r.snippet}`,
+      );
     await navigator.clipboard.writeText(blocks.join("\n\n---\n\n"));
     notify(t("rag.searchContextCopied", { count: Math.min(results.length, 8) }));
   }
@@ -743,9 +764,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     try {
       localStorage.setItem("graphstead-font", pageFont);
       localStorage.setItem("graphstead-small-text", String(smallText));
+      localStorage.setItem("graphstead-continuous", String(continuous));
       localStorage.setItem("graphstead-full-width", String(fullWidth));
     } catch {}
-  }, [pageFont, smallText, fullWidth]);
+  }, [pageFont, smallText, fullWidth, continuous]);
   useEffect(() => {
     if (!csrf) return;
     const validate = async () => {
@@ -892,7 +914,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         }, 160);
       } else
         requestAnimationFrame(() =>
-          document.querySelectorAll("#main .scroll").forEach((n) => (n.scrollTop = 0)),
+          resetNoteScroll(
+            document.getElementById("main"),
+            { noteId: n.id, epoch },
+            { noteId: state.current.note?.id ?? null, epoch: contextEpoch.current },
+          ),
         );
       document.getElementById("main")?.focus();
     } catch (error) {
@@ -982,7 +1008,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       );
       if (!s.note.id && (s.note.icon || s.note.cover)) {
         await api(`/notes/${saved.id}/meta`, {
-          method: "PUT", body: { icon: s.note.icon, cover: s.note.cover },
+          method: "PUT",
+          body: { icon: s.note.icon, cover: s.note.cover },
         });
       }
       if (canClearDirty(state.current, sent)) setDirty(false);
@@ -1017,10 +1044,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   function startNote(title: string, parentId: string | null = null) {
     const previousRaw = state.current.raw,
       flushed = window.wikiFlushBlock?.() ?? previousRaw;
-    if (
-      (state.current.dirty || flushed !== previousRaw) &&
-      !confirm(t("dialogs.discardBeforeNew"))
-    )
+    if ((state.current.dirty || flushed !== previousRaw) && !confirm(t("dialogs.discardBeforeNew")))
       return false;
     contextEpoch.current++;
     setNote({ id: null, parent_id: parentId, title, rev: 0, indexed: 0 });
@@ -1174,7 +1198,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       }
       if (mod && e.key.toLowerCase() === "j") {
         e.preventDefault();
-        if (view === "agent") { dockAgent(); return; }
+        if (view === "agent") {
+          dockAgent();
+          return;
+        }
         setFocusMode(false);
         setContextTab("agent");
         if (matchMedia("(max-width:699px)").matches) setSheet((prev) => !prev);
@@ -1264,10 +1291,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const blocks = MD.parse(raw),
     headings = blocks.filter((b) => /^h\d/.test(b.type)),
     path = (n: NoteSummary | EditorDocument) => {
-      const explicitCategory =
-        n.id === note?.id ? annotations?.manual.categories[0] || null : null;
+      const explicitCategory = n.id === note?.id ? annotations?.manual.categories[0] || null : null;
       const titlePrefix = n.title.includes(": ") ? n.title.split(": ", 1)[0] : null;
-      if (n.notebook && (n.notebook !== "문서" || explicitCategory === "문서" || titlePrefix === "문서")) {
+      if (
+        n.notebook &&
+        (n.notebook !== "문서" || explicitCategory === "문서" || titlePrefix === "문서")
+      ) {
         return n.notebook;
       }
       return explicitCategory || titlePrefix || t("sidebar.defaultNotebook");
@@ -1383,18 +1412,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }, [csrf, pluginUnlinkedMentions, note?.id, note?.title, backlinks]);
 
   const markdownStats = useMemo(
-    () =>
-      countMarkdownStats(raw, Number(pluginWordCount?.settings?.wpm) || 220),
+    () => countMarkdownStats(raw, Number(pluginWordCount?.settings?.wpm) || 220),
     [raw, pluginWordCount],
   );
   const workspaceTags = useMemo(
     () =>
-      collectWorkspaceTags(
-        notes,
-        note?.id,
-        raw,
-        [...(annotations?.manual.tags || []), ...(annotations?.derived?.tags || [])],
-      ),
+      collectWorkspaceTags(notes, note?.id, raw, [
+        ...(annotations?.manual.tags || []),
+        ...(annotations?.derived?.tags || []),
+      ]),
     [notes, note?.id, raw, annotations],
   );
 
@@ -1458,10 +1484,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       method: "PUT",
       body: { title: target.title, body: nextBody, rev: target.rev },
     });
-    const [g, b] = await Promise.all([
-      api("/graph"),
-      api<Backlink[]>(`/backlinks/${note.id}`),
-    ]);
+    const [g, b] = await Promise.all([api("/graph"), api<Backlink[]>(`/backlinks/${note.id}`)]);
     setGraph(g);
     setBacklinks(b);
     setUnlinkedMentions((prev) => prev.filter((item) => item.id !== targetNoteId));
@@ -1508,7 +1531,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   async function openDatabase(dbId: string) {
     const detail = await api<DatabaseDetail>(`/databases/${dbId}`);
     setActiveDatabase(detail);
-    setDatabases((list) => list.map((db) => db.id === dbId ? { ...db, ...detail.database } : db));
+    setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));
     setView("database");
     setDrawer(false);
   }
@@ -1780,10 +1803,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               </>
             )}
             <hr />
-            <Menu.Item
-              className="it"
-              onSelect={safe(() => copyPageDeepLink(n.id))}
-            >
+            <Menu.Item className="it" onSelect={safe(() => copyPageDeepLink(n.id))}>
               <Icon name="link" /> {t("share.copyPageLink")}
             </Menu.Item>
             <Menu.Item
@@ -1858,7 +1878,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           />
         </header>
         <div className="nav-quick-list">
-          <button className="nav-quick-item" onClick={() => { setDrawer(false); setSearchOpen(true); }}>
+          <button
+            className="nav-quick-item"
+            onClick={() => {
+              setDrawer(false);
+              setSearchOpen(true);
+            }}
+          >
             <Icon name="search" />
             <span>{t("common.search")}</span>
             <kbd>{shortcutPrefix}K</kbd>
@@ -1893,7 +1919,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           >
             <Icon name="spark" />
             <span>{t("agent.sidebarLabel")}</span>
-
           </button>
           {pluginDailyNotes && canEditWorkspace && (
             <button
@@ -1953,18 +1978,34 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             <section className="nav-group nav-chats" aria-label={t("agent.recent")}>
               <div className="nav-section">
                 <span>{t("agent.recent")}</span>
-                <button className="btn icon" disabled={agentChat.running} aria-label={t("agent.newChat")}
-                  onClick={() => { agentChat.switchChat(); setDrawer(false); }}>
+                <button
+                  className="btn icon"
+                  disabled={agentChat.running}
+                  aria-label={t("agent.newChat")}
+                  onClick={() => {
+                    agentChat.switchChat();
+                    setDrawer(false);
+                  }}
+                >
                   <Icon name="plus" />
                 </button>
               </div>
               <div className="nav-quick-item active" aria-current="true">
-                <Icon name="spark" /><span>{agentChat.messages[0]?.prompt || t("agent.newChat")}</span>
+                <Icon name="spark" />
+                <span>{agentChat.messages[0]?.prompt || t("agent.newChat")}</span>
               </div>
               {agentChat.recent.map((thread) => (
-                <button key={thread.id} className="nav-quick-item" disabled={agentChat.running}
-                  onClick={() => { agentChat.switchChat(thread); setDrawer(false); }}>
-                  <Icon name="clock" /><span>{thread.messages[0]?.prompt || thread.prompt}</span>
+                <button
+                  key={thread.id}
+                  className="nav-quick-item"
+                  disabled={agentChat.running}
+                  onClick={() => {
+                    agentChat.switchChat(thread);
+                    setDrawer(false);
+                  }}
+                >
+                  <Icon name="clock" />
+                  <span>{thread.messages[0]?.prompt || thread.prompt}</span>
                 </button>
               ))}
             </section>
@@ -2004,9 +2045,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       {pageActions(n, `${prefix}-pin-${n.id}`)}
                     </li>
                   ))}
-                  {!pinnedNotes.length && (
-                    <li className="pin-hint">{t("sidebar.pinnedHint")}</li>
-                  )}
+                  {!pinnedNotes.length && <li className="pin-hint">{t("sidebar.pinnedHint")}</li>}
                 </ul>
               )}
             </section>
@@ -2089,9 +2128,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   </button>
                 </li>
               ))}
-              {!databases.length && (
-                <li className="pin-hint">{t("database.emptySidebar")}</li>
-              )}
+              {!databases.length && <li className="pin-hint">{t("database.emptySidebar")}</li>}
             </ul>
           </section>
 
@@ -2194,9 +2231,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 return (
                   <li
                     className={
-                      "doc" +
-                      (isDropTarget ? " drop-over" : "") +
-                      (isDragging ? " dragging" : "")
+                      "doc" + (isDropTarget ? " drop-over" : "") + (isDragging ? " dragging" : "")
                     }
                     lang=""
                     role="treeitem"
@@ -2251,9 +2286,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         e.preventDefault();
                         if (!row.expanded) togglePage(n.id, true);
                         else
-                          [
-                            ...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(".doc"),
-                          ]
+                          [...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(".doc")]
                             .find((item) => item.dataset.parentId === n.id)
                             ?.focus();
                       }
@@ -2261,9 +2294,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         e.preventDefault();
                         if (row.hasChildren && row.expanded && !filter) togglePage(n.id, false);
                         else if (row.parentId)
-                          [
-                            ...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(".doc"),
-                          ]
+                          [...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(".doc")]
                             .find((item) => item.dataset.noteId === row.parentId)
                             ?.focus();
                       }
@@ -2441,7 +2472,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         chat={agentChat}
         full={full}
         workspaceName={activeWorkspaceName}
-        onNavigation={() => compactSettings ? setDrawer(true) : setSideClosed((prev) => !prev)}
+        onNavigation={() => (compactSettings ? setDrawer(true) : setSideClosed((prev) => !prev))}
         onBack={() => setView(previousView.current)}
         onToggleFull={full ? dockAgent : openAgentChat}
         settingsVersion={agentSettingsVersion}
@@ -2451,10 +2482,23 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         canEdit={canEditWorkspace}
         externalTrigger={agentTrigger}
         onOpenNote={(id, opts) => void safe(() => openNote(id, opts))()}
-        onInsertMarkdown={(md) => { insertAgentMarkdown(md); setView("doc"); setSheet(false); }}
-        onReplaceMarkdown={(md) => { if (confirm(t("agent.confirmReplace"))) { replaceAgentMarkdown(md); setView("doc"); setSheet(false); } }}
+        onInsertMarkdown={(md) => {
+          insertAgentMarkdown(md);
+          setView("doc");
+          setSheet(false);
+        }}
+        onReplaceMarkdown={(md) => {
+          if (confirm(t("agent.confirmReplace"))) {
+            replaceAgentMarkdown(md);
+            setView("doc");
+            setSheet(false);
+          }
+        }}
         onCreateFromDraft={(title, md) => {
-          if (startNote(title)) { setRaw(md); setSheet(false); }
+          if (startNote(title)) {
+            setRaw(md);
+            setSheet(false);
+          }
         }}
         onInsertWikiLink={(id, title) => {
           setView("doc");
@@ -2484,7 +2528,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           <header>
             <Tabs.List className="tabs ctx-tabs" aria-label={t("context.tabsLabel")}>
               <Tabs.Trigger value="agent">
-                <span aria-hidden="true"><Icon name="spark" /></span>
+                <span aria-hidden="true">
+                  <Icon name="spark" />
+                </span>
                 {t("agent.tabLabel")}
               </Tabs.Trigger>
               <Tabs.Trigger value="links">
@@ -2586,8 +2632,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               <>
                 <h3>
                   <Icon name="mention" />
-                  {t("graph.unlinkedHeading")}{" "}
-                  <span className="n">{unlinkedMentions.length}</span>
+                  {t("graph.unlinkedHeading")} <span className="n">{unlinkedMentions.length}</span>
                 </h3>
                 <div className="unlinked-list">
                   {unlinkedMentions.map((m) => (
@@ -2607,9 +2652,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       )}
                     </div>
                   ))}
-                  {!unlinkedMentions.length && (
-                    <p className="none">{t("graph.noUnlinked")}</p>
-                  )}
+                  {!unlinkedMentions.length && <p className="none">{t("graph.noUnlinked")}</p>}
                 </div>
               </>
             )}
@@ -2657,7 +2700,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               )}
               <div className="rag-actions">
                 {note && (
-                  <Button className="line full-width" icon="copy" onClick={safe(copyPageRagContext)}>
+                  <Button
+                    className="line full-width"
+                    icon="copy"
+                    onClick={safe(copyPageRagContext)}
+                  >
                     {t("rag.copyPageContext")}
                   </Button>
                 )}
@@ -2731,7 +2778,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             {pluginRagPack && note && (
               <div className="rag-card">
                 <div className="rag-card-head">
-                  <span aria-hidden="true"><Icon name="spark" /></span>
+                  <span aria-hidden="true">
+                    <Icon name="spark" />
+                  </span>
                   <b>{t("plugins.ragPackHeading")}</b>
                 </div>
                 <div className="rag-prompt-btns">
@@ -2883,11 +2932,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 const challenge = setupEnabled
                   ? await api("/setup/bootstrap", { method: "POST" })
                   : null;
-                const endpoint = setupEnabled
-                  ? "/setup/owner"
-                  : isRegister
-                    ? "/signup"
-                    : "/login";
+                const endpoint = setupEnabled ? "/setup/owner" : isRegister ? "/signup" : "/login";
                 const payload: Record<string, unknown> = {
                   username: form.get("username"),
                   password: form.get("password"),
@@ -3206,7 +3251,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             aria-label={t("agent.sidebarLabel")}
             onClick={openAgentChat}
           >
-            <span aria-hidden="true"><Icon name="spark" /></span>
+            <span aria-hidden="true">
+              <Icon name="spark" />
+            </span>
           </button>
           <button
             type="button"
@@ -3215,7 +3262,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             aria-label={t("agent.railPlugins")}
             onClick={() => setMarketplaceOpen(true)}
           >
-            <span aria-hidden="true"><Icon name="plugin" /></span>
+            <span aria-hidden="true">
+              <Icon name="plugin" />
+            </span>
           </button>
           <span className="rail-spacer" />
           <button
@@ -3242,441 +3291,466 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           <SidebarResize width={sideWidth} onChange={setSideWidth} />
         </aside>
         <main id="main" tabIndex={-1} onClick={followLink}>
-          {view === "agent" ? agentPanel(true) : <>
-          {openTabs.length > 0 && (
-            <div className="doc-tabs" role="tablist" aria-label={t("topbar.pagePathLabel")}>
-              {openTabs.map((tabItem) => {
-                const isActive = view === "doc" && note?.id === tabItem.id;
-                const liveSummary = visibleNotes.get(tabItem.id);
-                const label = liveSummary?.title || tabItem.title;
-                const icon = liveSummary?.icon ?? tabItem.icon;
-                return (
-                  <div
-                    key={tabItem.id}
-                    role="tab"
-                    tabIndex={0}
-                    aria-selected={isActive}
-                    className={"doc-tab" + (isActive ? " active" : "")}
-                    onClick={() => {
-                      if (note?.id === tabItem.id) setView("doc");
-                      else void safe(() => openNote(tabItem.id))();
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" || e.key === " ") {
-                        e.preventDefault();
-                        if (note?.id === tabItem.id) setView("doc");
-                        else void safe(() => openNote(tabItem.id))();
-                      }
-                    }}
-                  >
-                    {icon ? (
-                      <span className="page-emoji" aria-hidden="true">
-                        <ContentIcon value={icon} />
-                      </span>
-                    ) : (
-                      <Icon name="note" />
-                    )}
-                    <span className="doc-tab-title">{label}</span>
-                    {isActive && dirty && <span className="doc-tab-dirty" aria-hidden="true" />}
+          {view === "agent" ? (
+            agentPanel(true)
+          ) : (
+            <>
+              {openTabs.length > 0 && (
+                <div className="doc-tabs" role="tablist" aria-label={t("topbar.pagePathLabel")}>
+                  {openTabs.map((tabItem) => {
+                    const isActive = view === "doc" && note?.id === tabItem.id;
+                    const liveSummary = visibleNotes.get(tabItem.id);
+                    const label = liveSummary?.title || tabItem.title;
+                    const icon = liveSummary?.icon ?? tabItem.icon;
+                    return (
+                      <div
+                        key={tabItem.id}
+                        role="tab"
+                        tabIndex={0}
+                        aria-selected={isActive}
+                        className={"doc-tab" + (isActive ? " active" : "")}
+                        onClick={() => {
+                          if (note?.id === tabItem.id) setView("doc");
+                          else void safe(() => openNote(tabItem.id))();
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            if (note?.id === tabItem.id) setView("doc");
+                            else void safe(() => openNote(tabItem.id))();
+                          }
+                        }}
+                      >
+                        {icon ? (
+                          <span className="page-emoji" aria-hidden="true">
+                            <ContentIcon value={icon} />
+                          </span>
+                        ) : (
+                          <Icon name="note" />
+                        )}
+                        <span className="doc-tab-title">{label}</span>
+                        {isActive && dirty && <span className="doc-tab-dirty" aria-hidden="true" />}
+                        <button
+                          type="button"
+                          className="doc-tab-close"
+                          aria-label={t("agent.closeTab")}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            closeOpenTab(tabItem.id);
+                          }}
+                        >
+                          <Icon name="x" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {canEditWorkspace && (
                     <button
                       type="button"
-                      className="doc-tab-close"
-                      aria-label={t("agent.closeTab")}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        closeOpenTab(tabItem.id);
-                      }}
+                      className="doc-tab-add"
+                      title={t("agent.newTab")}
+                      aria-label={t("agent.newTab")}
+                      onClick={create}
                     >
-                      <Icon name="x" />
+                      <Icon name="plus" />
                     </button>
-                  </div>
-                );
-              })}
-              {canEditWorkspace && (
-                <button
-                  type="button"
-                  className="doc-tab-add"
-                  title={t("agent.newTab")}
-                  aria-label={t("agent.newTab")}
-                  onClick={create}
-                >
-                  <Icon name="plus" />
-                </button>
+                  )}
+                </div>
               )}
-            </div>
-          )}
-          <div className="top">
-            <Button
-              className="icon"
-              icon="panelLeft"
-              data-sidebar-toggle="true"
-              label={t("sidebar.toggleSidebar")}
-              aria-expanded={matchMedia("(max-width:699px)").matches ? drawer : !sideClosed}
-              onClick={() =>
-                matchMedia("(max-width:699px)").matches
-                  ? setDrawer(true)
-                  : setSideClosed(!sideClosed)
-              }
-            />
-            <div className="history-nav">
-              <Button
-                className="icon"
-                icon="undo"
-                label={t("plugins.historyBack")}
-                disabled={navHistory.index <= 0}
-                onClick={() => navigateHistory(-1)}
-              />
-              <Button
-                className="icon"
-                icon="redo"
-                label={t("plugins.historyForward")}
-                disabled={navHistory.index < 0 || navHistory.index >= navHistory.stack.length - 1}
-                onClick={() => navigateHistory(1)}
-              />
-            </div>
-            <nav className="crumb" aria-label={t("topbar.pagePathLabel")}>
-              <span className="crumb-ws" title={activeWorkspaceName}>
-                {activeWorkspaceName}
-              </span>
-              {ancestorNotes.length > 2 && (
-                <>
+              <div className="top">
+                <Button
+                  className="icon"
+                  icon="panelLeft"
+                  data-sidebar-toggle="true"
+                  label={t("sidebar.toggleSidebar")}
+                  aria-expanded={matchMedia("(max-width:699px)").matches ? drawer : !sideClosed}
+                  onClick={() =>
+                    matchMedia("(max-width:699px)").matches
+                      ? setDrawer(true)
+                      : setSideClosed(!sideClosed)
+                  }
+                />
+                <div className="history-nav">
+                  <Button
+                    className="icon"
+                    icon="undo"
+                    label={t("plugins.historyBack")}
+                    disabled={navHistory.index <= 0}
+                    onClick={() => navigateHistory(-1)}
+                  />
+                  <Button
+                    className="icon"
+                    icon="redo"
+                    label={t("plugins.historyForward")}
+                    disabled={
+                      navHistory.index < 0 || navHistory.index >= navHistory.stack.length - 1
+                    }
+                    onClick={() => navigateHistory(1)}
+                  />
+                </div>
+                <nav className="crumb" aria-label={t("topbar.pagePathLabel")}>
+                  <span className="crumb-ws" title={activeWorkspaceName}>
+                    {activeWorkspaceName}
+                  </span>
+                  {ancestorNotes.length > 2 && (
+                    <>
+                      <span className="crumb-sep" aria-hidden="true">
+                        /
+                      </span>
+                      <span className="crumb-ellipsis">…</span>
+                    </>
+                  )}
+                  {ancestorNotes.slice(-2).map((anc) => (
+                    <React.Fragment key={anc.id}>
+                      <span className="crumb-sep" aria-hidden="true">
+                        /
+                      </span>
+                      <button
+                        type="button"
+                        className="crumb-link"
+                        lang=""
+                        onClick={safe(() => openNote(anc.id))}
+                      >
+                        {anc.title}
+                      </button>
+                    </React.Fragment>
+                  ))}
                   <span className="crumb-sep" aria-hidden="true">
                     /
                   </span>
-                  <span className="crumb-ellipsis">…</span>
-                </>
-              )}
-              {ancestorNotes.slice(-2).map((anc) => (
-                <React.Fragment key={anc.id}>
-                  <span className="crumb-sep" aria-hidden="true">
-                    /
-                  </span>
-                  <button
-                    type="button"
-                    className="crumb-link"
-                    lang=""
-                    onClick={safe(() => openNote(anc.id))}
+                  <span
+                    className="crumb-title"
+                    aria-current="page"
+                    lang={note?.title ? "" : undefined}
                   >
-                    {anc.title}
-                  </button>
-                </React.Fragment>
-              ))}
-              <span className="crumb-sep" aria-hidden="true">
-                /
-              </span>
-              <span className="crumb-title" aria-current="page" lang={note?.title ? "" : undefined}>
-                {note?.icon && <ContentIcon value={note.icon} />}
-                {note?.title || t("sidebar.gettingStarted")}
-              </span>
-            </nav>
-            <button
-              className="save"
-              onClick={safe(save)}
-              aria-label={t("topbar.savePageLabel")}
-              disabled={!note || saving}
-              data-dirty={dirty || conflict ? "true" : undefined}
-            >
-              <Icon
-                name={
-                  !note
-                    ? "note"
-                    : conflict
-                      ? "warn"
-                      : saving
-                        ? "clock"
-                        : dirty || !note.id
-                          ? "manual"
-                          : "ok"
-                }
-              />
-              <span>
-                {!note
-                  ? t("topbar.noPage")
-                  : conflict
-                    ? t("common.conflict")
-                    : saving
-                      ? t("common.saving")
-                      : dirty
-                        ? t("common.unsaved")
-                        : note.id
-                          ? t("common.saved")
-                          : t("common.draft")}
-              </span>
-            </button>
-            <Button
-              className="access-state"
-              icon="lock"
-              label={t("topbar.accessUnavailable")}
-              onClick={() => openShareModal(note?.id ? "note" : "workspace")}
-            >
-              <span className="access-label">{t("topbar.access")}</span>
-            </Button>
-            {note?.id && (
-              <Button
-                className={"icon star-btn" + (pinned.has(note.id) ? " active" : "")}
-                icon="pin"
-                label={pinned.has(note.id) ? t("notion.favoriteRemove") : t("notion.favoriteAdd")}
-                onClick={() => togglePin(note.id!)}
-              />
-            )}
-            <Button
-              className="icon m-only"
-              icon="search"
-              label={t("common.search")}
-              onClick={() => setSearchOpen(true)}
-            />
-            <Button
-              className="ai-top-btn"
-              label={t("agent.railAgent")}
-              onClick={() => {
-                setFocusMode(false);
-                setContextTab("agent");
-                if (matchMedia("(max-width:699px)").matches) setSheet((prev) => !prev);
-                else setContextClosed((prev) => (contextTab === "agent" ? !prev : false));
-              }}
-            >
-              <Icon name="spark" /> {t("agent.tabLabel")}
-            </Button>
-            <Button
-              className="icon"
-              icon="panelRight"
-              data-context-toggle="true"
-              label={t("topbar.toggleInspector")}
-              aria-expanded={matchMedia("(max-width:699px)").matches ? sheet : !contextClosed}
-              onClick={() =>
-                matchMedia("(max-width:699px)").matches
-                  ? setSheet((prev) => !prev)
-                  : setContextClosed((prev) => !prev)
-              }
-            />
-            <Menu.Root>
-              <Menu.Trigger className="btn icon" aria-label={t("topbar.pageMenuLabel")}>
-                <Icon name="more" />
-              </Menu.Trigger>
-              <Menu.Portal>
-                <Menu.Content
-                  className="pop page-style-menu"
-                  align="end"
-                  onCloseAutoFocus={(e) => {
-                    if (!titleFocus.current) return;
-                    e.preventDefault();
-                    titleFocus.current = false;
-                    requestAnimationFrame(() => document.getElementById("note-title")?.focus());
+                    {note?.icon && <ContentIcon value={note.icon} />}
+                    {note?.title || t("sidebar.gettingStarted")}
+                  </span>
+                </nav>
+                <button
+                  className="save"
+                  onClick={safe(save)}
+                  aria-label={t("topbar.savePageLabel")}
+                  disabled={!note || saving}
+                  data-dirty={dirty || conflict ? "true" : undefined}
+                >
+                  <Icon
+                    name={
+                      !note
+                        ? "note"
+                        : conflict
+                          ? "warn"
+                          : saving
+                            ? "clock"
+                            : dirty || !note.id
+                              ? "manual"
+                              : "ok"
+                    }
+                  />
+                  <span>
+                    {!note
+                      ? t("topbar.noPage")
+                      : conflict
+                        ? t("common.conflict")
+                        : saving
+                          ? t("common.saving")
+                          : dirty
+                            ? t("common.unsaved")
+                            : note.id
+                              ? t("common.saved")
+                              : t("common.draft")}
+                  </span>
+                </button>
+                <Button
+                  className="access-state"
+                  icon="lock"
+                  label={t("topbar.accessUnavailable")}
+                  onClick={() => openShareModal(note?.id ? "note" : "workspace")}
+                >
+                  <span className="access-label">{t("topbar.access")}</span>
+                </Button>
+                {note?.id && (
+                  <Button
+                    className={"icon star-btn" + (pinned.has(note.id) ? " active" : "")}
+                    icon="pin"
+                    label={
+                      pinned.has(note.id) ? t("notion.favoriteRemove") : t("notion.favoriteAdd")
+                    }
+                    onClick={() => togglePin(note.id!)}
+                  />
+                )}
+                <Button
+                  className="icon m-only"
+                  icon="search"
+                  label={t("common.search")}
+                  onClick={() => setSearchOpen(true)}
+                />
+                <Button
+                  className="ai-top-btn"
+                  label={t("agent.railAgent")}
+                  onClick={() => {
+                    setFocusMode(false);
+                    setContextTab("agent");
+                    if (matchMedia("(max-width:699px)").matches) setSheet((prev) => !prev);
+                    else setContextClosed((prev) => (contextTab === "agent" ? !prev : false));
                   }}
                 >
-                  <div className="style-font-grid" role="group" aria-label={t("notion.styleHeading")}>
-                    {(
-                      [
-                        ["sans", t("notion.fontSans")],
-                        ["serif", t("notion.fontSerif")],
-                        ["mono", t("notion.fontMono")],
-                      ] as const
-                    ).map(([f, label]) => (
-                      <button
-                        key={f}
-                        type="button"
-                        className={"style-font-card" + (pageFont === f ? " active" : "")}
-                        data-font={f}
-                        onClick={() => setPageFont(f)}
+                  <Icon name="spark" /> {t("agent.tabLabel")}
+                </Button>
+                <Button
+                  className="icon"
+                  icon="panelRight"
+                  data-context-toggle="true"
+                  label={t("topbar.toggleInspector")}
+                  aria-expanded={matchMedia("(max-width:699px)").matches ? sheet : !contextClosed}
+                  onClick={() =>
+                    matchMedia("(max-width:699px)").matches
+                      ? setSheet((prev) => !prev)
+                      : setContextClosed((prev) => !prev)
+                  }
+                />
+                <Menu.Root>
+                  <Menu.Trigger className="btn icon" aria-label={t("topbar.pageMenuLabel")}>
+                    <Icon name="more" />
+                  </Menu.Trigger>
+                  <Menu.Portal>
+                    <Menu.Content
+                      className="pop page-style-menu"
+                      align="end"
+                      onCloseAutoFocus={(e) => {
+                        if (!titleFocus.current) return;
+                        e.preventDefault();
+                        titleFocus.current = false;
+                        requestAnimationFrame(() => document.getElementById("note-title")?.focus());
+                      }}
+                    >
+                      <div
+                        className="style-font-grid"
+                        role="group"
+                        aria-label={t("notion.styleHeading")}
                       >
-                        <span className="ag">Ag</span>
-                        <span>{label}</span>
-                      </button>
-                    ))}
-                  </div>
-                  <div className="style-toggle-row">
-                    <span>{t("notion.smallText")}</span>
-                    <Switch.Root
-                      className="switch"
-                      checked={smallText}
-                      aria-label={t("notion.smallText")}
-                      onCheckedChange={setSmallText}
-                    />
-                  </div>
-                  <div className="style-toggle-row">
-                    <span>{t("notion.fullWidth")}</span>
-                    <Switch.Root
-                      className="switch"
-                      checked={fullWidth}
-                      aria-label={t("notion.fullWidth")}
-                      onCheckedChange={setFullWidth}
-                    />
-                  </div>
-                  <hr />
-                  <Menu.Item
-                    className="it"
-                    disabled={!note?.id}
-                    onSelect={safe(() => copyPageDeepLink(note?.id))}
-                  >
-                    <Icon name="link" /> {t("share.copyPageLink")}
-                  </Menu.Item>
-                  <Menu.Item
-                    className="it"
-                    disabled={!note?.id}
-                    onSelect={() => note?.id && togglePin(note.id)}
-                  >
-                    <Icon name="pin" />{" "}
-                    {note?.id && pinned.has(note.id)
-                      ? t("pageActions.unpinPage")
-                      : t("pageActions.pinSession")}
-                  </Menu.Item>
-                  <Menu.Item
-                    className="it"
-                    disabled={!note?.id || !canEditWorkspace}
-                    onSelect={() => note?.id && createSubpage(note.id)}
-                  >
-                    <Icon name="plus" /> {t("pageActions.createSubpage")}
-                  </Menu.Item>
-                  <Menu.Item
-                    className="it"
-                    disabled={!note?.id || !canEditWorkspace}
-                    onSelect={safe(() => note?.id && duplicatePage(note.id))}
-                  >
-                    <Icon name="copy" /> {t("notion.duplicatePage")}
-                  </Menu.Item>
-                  <Menu.Item
-                    className="it"
-                    disabled={!note?.id || !canEditWorkspace}
-                    onSelect={() => {
-                      const summary = note?.id ? visibleNotes.get(note.id) : null;
-                      if (summary) setMoveTarget(summary);
+                        {(
+                          [
+                            ["sans", t("notion.fontSans")],
+                            ["serif", t("notion.fontSerif")],
+                            ["mono", t("notion.fontMono")],
+                          ] as const
+                        ).map(([f, label]) => (
+                          <button
+                            key={f}
+                            type="button"
+                            className={"style-font-card" + (pageFont === f ? " active" : "")}
+                            data-font={f}
+                            onClick={() => setPageFont(f)}
+                          >
+                            <span className="ag">Ag</span>
+                            <span>{label}</span>
+                          </button>
+                        ))}
+                      </div>
+                      <div className="style-toggle-row">
+                        <span>{t("notion.smallText")}</span>
+                        <Switch.Root
+                          className="switch"
+                          checked={smallText}
+                          aria-label={t("notion.smallText")}
+                          onCheckedChange={setSmallText}
+                        />
+                      </div>
+                      <div className="style-toggle-row">
+                        <span>{t("notion.fullWidth")}</span>
+                        <Switch.Root
+                          className="switch"
+                          checked={fullWidth}
+                          aria-label={t("notion.fullWidth")}
+                          onCheckedChange={setFullWidth}
+                        />
+                      </div>
+                      <div className="style-toggle-row">
+                        <span>{t("notion.continuous")}</span>
+                        <Switch.Root
+                          className="switch"
+                          checked={continuous}
+                          aria-label={t("notion.continuous")}
+                          onCheckedChange={setContinuous}
+                        />
+                      </div>
+                      <hr />
+                      <Menu.Item
+                        className="it"
+                        disabled={!note?.id}
+                        onSelect={safe(() => copyPageDeepLink(note?.id))}
+                      >
+                        <Icon name="link" /> {t("share.copyPageLink")}
+                      </Menu.Item>
+                      <Menu.Item
+                        className="it"
+                        disabled={!note?.id}
+                        onSelect={() => note?.id && togglePin(note.id)}
+                      >
+                        <Icon name="pin" />{" "}
+                        {note?.id && pinned.has(note.id)
+                          ? t("pageActions.unpinPage")
+                          : t("pageActions.pinSession")}
+                      </Menu.Item>
+                      <Menu.Item
+                        className="it"
+                        disabled={!note?.id || !canEditWorkspace}
+                        onSelect={() => note?.id && createSubpage(note.id)}
+                      >
+                        <Icon name="plus" /> {t("pageActions.createSubpage")}
+                      </Menu.Item>
+                      <Menu.Item
+                        className="it"
+                        disabled={!note?.id || !canEditWorkspace}
+                        onSelect={safe(() => note?.id && duplicatePage(note.id))}
+                      >
+                        <Icon name="copy" /> {t("notion.duplicatePage")}
+                      </Menu.Item>
+                      <Menu.Item
+                        className="it"
+                        disabled={!note?.id || !canEditWorkspace}
+                        onSelect={() => {
+                          const summary = note?.id ? visibleNotes.get(note.id) : null;
+                          if (summary) setMoveTarget(summary);
+                        }}
+                      >
+                        <Icon name="folder" /> {t("pageActions.movePage")}
+                      </Menu.Item>
+                      <Menu.Item
+                        className="it"
+                        onSelect={() => openShareModal(note?.id ? "note" : "workspace")}
+                      >
+                        <Icon name="lock" /> {t("share.sharePageAction")}
+                      </Menu.Item>
+                      {note?.id && (
+                        <Menu.Item
+                          className="it del"
+                          onSelect={safe(async () => {
+                            if (!confirm(t("dialogs.confirmDelete"))) return;
+                            await api("/notes/" + note.id, {
+                              method: "DELETE",
+                              body: { rev: note.rev },
+                            });
+                            setNote(null);
+                            setRawState("");
+                            setDirty(false);
+                            await refresh();
+                          })}
+                        >
+                          <Icon name="trash" /> {t("pageActions.deletePage")}
+                        </Menu.Item>
+                      )}
+                    </Menu.Content>
+                  </Menu.Portal>
+                </Menu.Root>
+              </div>
+              {conflict && note && (
+                <div className="banner" role="alert">
+                  <p>{t("editor.conflictBanner")}</p>
+                  <Button
+                    className="line"
+                    onClick={() => {
+                      setNote({
+                        ...note,
+                        id: null,
+                        title: note.title + t("editor.conflictCopySuffix"),
+                        rev: 0,
+                      });
+                      setConflict(false);
+                      setDirty(true);
                     }}
                   >
-                    <Icon name="folder" /> {t("pageActions.movePage")}
-                  </Menu.Item>
-                  <Menu.Item
-                    className="it"
-                    onSelect={() => openShareModal(note?.id ? "note" : "workspace")}
-                  >
-                    <Icon name="lock" /> {t("share.sharePageAction")}
-                  </Menu.Item>
-                  {note?.id && (
-                    <Menu.Item
-                      className="it del"
-                      onSelect={safe(async () => {
-                        if (!confirm(t("dialogs.confirmDelete"))) return;
-                        await api("/notes/" + note.id, {
-                          method: "DELETE",
-                          body: { rev: note.rev },
-                        });
-                        setNote(null);
-                        setRawState("");
-                        setDirty(false);
-                        await refresh();
-                      })}
-                    >
-                      <Icon name="trash" /> {t("pageActions.deletePage")}
-                    </Menu.Item>
-                  )}
-                </Menu.Content>
-              </Menu.Portal>
-            </Menu.Root>
-          </div>
-          {conflict && note && (
-            <div className="banner" role="alert">
-              <p>{t("editor.conflictBanner")}</p>
-              <Button
-                className="line"
-                onClick={() => {
-                  setNote({
-                    ...note,
-                    id: null,
-                    title: note.title + t("editor.conflictCopySuffix"),
-                    rev: 0,
-                  });
-                  setConflict(false);
-                  setDirty(true);
-                }}
-              >
-                {t("editor.saveAsCopy")}
-              </Button>
-            </div>
-          )}
-          {view === "graph" ? (
-            <ObsidianGraph
-              graph={graph}
-              notes={notes}
-              activeNoteId={note?.id}
-              mode="global"
-              onOpenNote={safe(openNote)}
-              onCloseFull={() => setView("doc")}
-            />
-          ) : view === "database" && activeDatabase ? (
-            <DatabaseView
-              api={api}
-              detail={activeDatabase}
-              canEdit={canEditWorkspace}
-              onReload={openDatabase}
-              onDeleteDatabase={removeDatabase}
-              onOpenRowPage={async (nid) => {
-                await refresh();
-                await openNote(nid);
-              }}
-              onNotify={notify}
-            />
-          ) : !note ? (
-            <div className="scroll">
-              <div className="page">
-                <h1>{t("editor.emptyHeading")}</h1>
-                <p className="none">{t("editor.emptyDescription")}</p>
-                <Button className="pri" icon="plus" onClick={create}>
-                  {t("sidebar.newPage")}
-                </Button>
-              </div>
-            </div>
-          ) : (
-            <div className="scroll">
-              <PageCoverBanner
-                cover={note.cover}
-                canEdit={canEditWorkspace}
-                onChangeCover={(cover) => void safe(() => updateMeta({ cover }))()}
-              />
-              <div
-                className="page"
-                data-font={pageFont}
-                data-small-text={smallText ? "true" : undefined}
-                data-full-width={fullWidth ? "true" : undefined}
-              >
-                {pageHeading()}
-                <Blocks
-                  key={note.id || "new"}
-                  documentKey={note.id || "new"}
-                  raw={raw}
-                  setRaw={setRaw}
+                    {t("editor.saveAsCopy")}
+                  </Button>
+                </div>
+              )}
+              {view === "graph" ? (
+                <ObsidianGraph
+                  graph={graph}
+                  notes={notes}
+                  activeNoteId={note?.id}
+                  mode="global"
+                  onOpenNote={safe(openNote)}
+                  onCloseFull={() => setView("doc")}
+                />
+              ) : view === "database" && activeDatabase ? (
+                <DatabaseView
                   api={api}
-                  onSection={setSection}
-                />
-                <SubpageStrip
-                  childrenNotes={childNotes}
+                  detail={activeDatabase}
                   canEdit={canEditWorkspace}
-                  onOpen={safe(openNote)}
-                  onAddSubpage={() => note.id && createSubpage(note.id)}
+                  onReload={openDatabase}
+                  onDeleteDatabase={removeDatabase}
+                  onOpenRowPage={async (nid) => {
+                    await refresh();
+                    await openNote(nid);
+                  }}
+                  onNotify={notify}
                 />
-              </div>
-            </div>
-          )}
-          <div className="status">
-            <span>{t("statusBar.bytes", { count: new TextEncoder().encode(raw).length })}</span>
-            <span>
-              {note?.id ? t("editor.revision", { rev: note.rev }) : t("statusBar.newPage")}
-            </span>
-            <span>
-              {status?.jobs.length
-                ? t("statusBar.indexQueue", { count: status.jobs.length })
-                : t("statusBar.indexUpToDate")}
-            </span>
-            {pluginWordCount && note && (
-              <span className="status-stats">
-                <span>{t("plugins.statsBacklinks", { count: backlinks.length })}</span>
-                <span>{t("plugins.statsWords", { count: markdownStats.words })}</span>
-                <span>{t("plugins.statsChars", { count: markdownStats.chars })}</span>
-                <span className="keep">
-                  {t("plugins.statsReadMin", { minutes: markdownStats.readingMinutes })}
+              ) : !note ? (
+                <div className="scroll">
+                  <div className="page">
+                    <h1>{t("editor.emptyHeading")}</h1>
+                    <p className="none">{t("editor.emptyDescription")}</p>
+                    <Button className="pri" icon="plus" onClick={create}>
+                      {t("sidebar.newPage")}
+                    </Button>
+                  </div>
+                </div>
+              ) : (
+                <div className="scroll">
+                  <PageCoverBanner
+                    cover={note.cover}
+                    canEdit={canEditWorkspace}
+                    onChangeCover={(cover) => void safe(() => updateMeta({ cover }))()}
+                  />
+                  <div
+                    className="page"
+                    data-font={pageFont}
+                    data-small-text={smallText ? "true" : undefined}
+                    data-full-width={fullWidth ? "true" : undefined}
+                  >
+                    {pageHeading()}
+                    <Blocks
+                      key={note.id || "new"}
+                      documentKey={note.id || "new"}
+                      raw={raw}
+                      setRaw={setRaw}
+                      api={api}
+                      onSection={setSection}
+                    />
+                    <SubpageStrip
+                      childrenNotes={childNotes}
+                      canEdit={canEditWorkspace}
+                      onOpen={safe(openNote)}
+                      onAddSubpage={() => note.id && createSubpage(note.id)}
+                    />
+                  </div>
+                </div>
+              )}
+              <div className="status">
+                <span>{t("statusBar.bytes", { count: new TextEncoder().encode(raw).length })}</span>
+                <span>
+                  {note?.id ? t("editor.revision", { rev: note.rev }) : t("statusBar.newPage")}
                 </span>
-              </span>
-            )}
-          </div>
-          </>}
+                <span>
+                  {status?.jobs.length
+                    ? t("statusBar.indexQueue", { count: status.jobs.length })
+                    : t("statusBar.indexUpToDate")}
+                </span>
+                {pluginWordCount && note && (
+                  <span className="status-stats">
+                    <span>{t("plugins.statsBacklinks", { count: backlinks.length })}</span>
+                    <span>{t("plugins.statsWords", { count: markdownStats.words })}</span>
+                    <span>{t("plugins.statsChars", { count: markdownStats.chars })}</span>
+                    <span className="keep">
+                      {t("plugins.statsReadMin", { minutes: markdownStats.readingMinutes })}
+                    </span>
+                  </span>
+                )}
+              </div>
+            </>
+          )}
         </main>
         <aside id="context" aria-label={t("context.asideLabel")}>
           <SidebarResize width={contextWidth} onChange={setContextWidth} side="right" />
@@ -3892,23 +3966,50 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             </div>
             <Tabs.List className="settings-tabs" aria-label={t("settings.tabsLabel")}>
               <span className="settings-group">{t("common.account")}</span>
-              <Tabs.Trigger value="general"><Icon name="gear" />{t("settings.tabGeneral")}</Tabs.Trigger>
+              <Tabs.Trigger value="general">
+                <Icon name="gear" />
+                {t("settings.tabGeneral")}
+              </Tabs.Trigger>
               <span className="settings-group">{t("sidebar.workspaceRoot")}</span>
-              <Tabs.Trigger value="organization"><Icon name="auto" />{t("settings.tabOrganization")}</Tabs.Trigger>
-              <Tabs.Trigger value="agent"><Icon name="spark" />{t("agent.settingsTab")}</Tabs.Trigger>
-              <Tabs.Trigger value="mcp"><Icon name="plugin" />{t("settings.tabMcp")}</Tabs.Trigger>
+              <Tabs.Trigger value="organization">
+                <Icon name="auto" />
+                {t("settings.tabOrganization")}
+              </Tabs.Trigger>
+              <Tabs.Trigger value="agent">
+                <Icon name="spark" />
+                {t("agent.settingsTab")}
+              </Tabs.Trigger>
+              <Tabs.Trigger value="mcp">
+                <Icon name="plugin" />
+                {t("settings.tabMcp")}
+              </Tabs.Trigger>
               {user?.is_admin && (
-                <Tabs.Trigger value="admin"><Icon name="lock" />{t("settings.tabAdmin")}</Tabs.Trigger>
+                <Tabs.Trigger value="admin">
+                  <Icon name="lock" />
+                  {t("settings.tabAdmin")}
+                </Tabs.Trigger>
               )}
             </Tabs.List>
           </aside>
           <div className="settings-detail">
             <header>
-              <h2>{{
-                general: t("settings.tabGeneral"), organization: t("settings.tabOrganization"),
-                agent: t("agent.settingsTab"), mcp: t("settings.tabMcp"), admin: t("settings.tabAdmin"),
-              }[settingsTab]}</h2>
-              <Button className="icon" icon="x" label={t("common.close")} onClick={() => setSettingsOpen(false)} />
+              <h2>
+                {
+                  {
+                    general: t("settings.tabGeneral"),
+                    organization: t("settings.tabOrganization"),
+                    agent: t("agent.settingsTab"),
+                    mcp: t("settings.tabMcp"),
+                    admin: t("settings.tabAdmin"),
+                  }[settingsTab]
+                }
+              </h2>
+              <Button
+                className="icon"
+                icon="x"
+                label={t("common.close")}
+                onClick={() => setSettingsOpen(false)}
+              />
             </header>
             <Tabs.Content value="general" className="settings-tab-body">
               <div className="set">
@@ -4161,7 +4262,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             </Tabs.Content>
 
             <Tabs.Content value="mcp" className="settings-tab-body">
-              <McpTokensSection api={api} notes={notes} sharedNotes={sharedNotes} onNotify={notify} />
+              <McpTokensSection
+                api={api}
+                notes={notes}
+                sharedNotes={sharedNotes}
+                onNotify={notify}
+              />
             </Tabs.Content>
 
             {user?.is_admin && (
@@ -4241,10 +4347,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         onOpenChange={setCreateDbOpen}
         title={t("database.createModalTitle")}
       >
-        <CreateDatabasePanel
-          onCreate={createNewDatabase}
-          onClose={() => setCreateDbOpen(false)}
-        />
+        <CreateDatabasePanel onCreate={createNewDatabase} onClose={() => setCreateDbOpen(false)} />
       </Modal>
       <Modal
         open={marketplaceOpen}

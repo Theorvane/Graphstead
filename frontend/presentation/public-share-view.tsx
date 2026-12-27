@@ -171,7 +171,9 @@ export function PublicShareView({
           <div className="pub-invite-card">
             <div className="pub-invite-icon">
               {data.note_icon ? (
-                <span className="pub-invite-emoji"><ContentIcon value={data.note_icon} /></span>
+                <span className="pub-invite-emoji">
+                  <ContentIcon value={data.note_icon} />
+                </span>
               ) : (
                 <Icon name="link" />
               )}
@@ -211,11 +213,7 @@ export function PublicShareView({
             ) : (
               <>
                 <p className="share-sub">{t("share.inviteCardSignInHint")}</p>
-                <button
-                  type="button"
-                  className="btn pri"
-                  onClick={() => onProceedToAuth(token)}
-                >
+                <button type="button" className="btn pri" onClick={() => onProceedToAuth(token)}>
                   {t("share.inviteCardSignInButton")}
                 </button>
               </>
@@ -345,11 +343,7 @@ export function PublicShareView({
             </div>
           ) : (
             <>
-              <PageCoverBanner
-                cover={activeNote.cover}
-                canEdit={false}
-                onChangeCover={() => {}}
-              />
+              <PageCoverBanner cover={activeNote.cover} canEdit={false} onChangeCover={() => {}} />
               <article className="page pub-article">
                 <header className={"page-heading" + (activeNote.cover ? " has-cover" : "")}>
                   {activeNote.icon && (

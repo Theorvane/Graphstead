@@ -312,13 +312,7 @@ export interface AgentSettings {
   has_api_key: boolean;
 }
 export type DatabasePropertyType =
-  | "text"
-  | "select"
-  | "multi_select"
-  | "number"
-  | "date"
-  | "checkbox"
-  | "url";
+  "text" | "select" | "multi_select" | "number" | "date" | "checkbox" | "url";
 export type DatabaseViewType = "table" | "board" | "gallery" | "list";
 export interface DatabaseSelectOption {
   value: string;
@@ -387,9 +381,10 @@ export interface IssuedMcpToken {
 }
 export interface WikiClient {
   (path: "/notes", options?: ClientOptions & { method?: "GET" }): Promise<NoteSummary[]>;
-  (path: "/shared-notes", options?: ClientOptions & { method?: "GET" }): Promise<
-    SharedNoteSummary[]
-  >;
+  (
+    path: "/shared-notes",
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<SharedNoteSummary[]>;
   (path: "/workspaces", options?: ClientOptions & { method?: "GET" }): Promise<WorkspaceSummary[]>;
   (path: "/status", options?: ClientOptions): Promise<Status>;
   (path: "/organization/settings", options?: ClientOptions): Promise<Policy>;

@@ -62,7 +62,9 @@ export function SharePanel({
   const inviteLink = links.find((l) => l.access_mode === "invite") ?? null;
 
   function linkEndpoint() {
-    return scope === "note" && note?.id ? `/notes/${note.id}/share-links` : "/workspace/share-links";
+    return scope === "note" && note?.id
+      ? `/notes/${note.id}/share-links`
+      : "/workspace/share-links";
   }
 
   function browserShareUrl(link: ShareLink) {
@@ -94,7 +96,9 @@ export function SharePanel({
         setPerms(p);
         setRestricted(Boolean(p.restricted));
         setGrantedUsers(
-          new Set((p.grants || []).filter((g) => g.subject_kind === "user").map((g) => g.subject_id)),
+          new Set(
+            (p.grants || []).filter((g) => g.subject_kind === "user").map((g) => g.subject_id),
+          ),
         );
         if (p.admin) {
           setNoteShares(await api<NoteShare[]>(`/notes/${note.id}/shares`));
@@ -110,8 +114,7 @@ export function SharePanel({
       setNoteShares([]);
     }
 
-    const canFetchLinks =
-      scope === "workspace" ? isWsOwner : Boolean(note?.id && isWsOwner);
+    const canFetchLinks = scope === "workspace" ? isWsOwner : Boolean(note?.id && isWsOwner);
     if (canFetchLinks) {
       try {
         setLinks(await api<ShareLink[]>(linkEndpoint()));
@@ -379,9 +382,7 @@ export function SharePanel({
                 <select
                   className="field role-select"
                   value={inviteRole}
-                  onChange={(e) =>
-                    setInviteRole(e.target.value as "viewer" | "editor" | "owner")
-                  }
+                  onChange={(e) => setInviteRole(e.target.value as "viewer" | "editor" | "owner")}
                 >
                   <option value="editor">{t("roles.editor")}</option>
                   <option value="viewer">{t("roles.viewer")}</option>
@@ -414,9 +415,7 @@ export function SharePanel({
                               const next = e.target.value;
                               void changeWorkspaceRole(
                                 m.id,
-                                next === "remove"
-                                  ? null
-                                  : (next as "owner" | "editor" | "viewer"),
+                                next === "remove" ? null : (next as "owner" | "editor" | "viewer"),
                               );
                             }}
                           >

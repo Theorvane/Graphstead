@@ -119,7 +119,22 @@ class SearchResults(list):
 def generation_ready(c,ids,model):
     suffix,params=allowed_sql(ids,'n.id')
     return not c.execute('''SELECT EXISTS(SELECT 1 FROM notes n LEFT JOIN knowledge_state k ON k.note_id=n.id
-      WHERE NOT n.deleted'''+suffix+''' AND (n.indexed<>n.rev OR k.revision IS DISTINCT FROM n.rev OR k.model_version IS DISTINCT FROM %s)) AS incomplete''',params+[model]).fetchone()['incomplete']
+      LEFT JOIN index_generation_heads h ON h.workspace_id=n.workspace_id LEFT JOIN index_generations g ON g.id=h.generation_id
+      WHERE NOT n.deleted'''+suffix+''' AND (n.indexed<>n.rev OR k.revision IS DISTINCT FROM n.rev OR k.model_version IS DISTINCT FROM %s
+      OR g.model_version IS DISTINCT FROM %s OR g.status IS DISTINCT FROM 'published')) AS incomplete''',params+[model,model]).fetchone()['incomplete']
+
+def published_heads(c,ids):
+    suffix,params=allowed_sql(ids,'n.id')
+    return {str(r['workspace_id']):str(r['generation_id']) for r in c.execute('''SELECT DISTINCT n.workspace_id,h.generation_id
+      FROM notes n JOIN index_generation_heads h ON h.workspace_id=n.workspace_id WHERE NOT n.deleted'''+suffix,params)}
+
+def query_profile(c,ids):
+    suffix,params=allowed_sql(ids,'n.id')
+    profiles=[r['batch_size'] for r in c.execute('''SELECT DISTINCT g.batch_size FROM notes n
+      JOIN index_generation_heads h ON h.workspace_id=n.workspace_id JOIN index_generations g ON g.id=h.generation_id
+      WHERE NOT n.deleted AND g.status='published' '''+suffix,params)]
+    if len(profiles)>1:raise RuntimeError('mixed_query_profiles')
+    return profiles[0] if profiles else None
 
 def canonical_lexical(q,ids):
     """Cold-cache lexical fallback. Filter canonical sources before scoring."""
@@ -154,16 +169,19 @@ def search_notes(q,mode='keyword',ids=None,expand=True):
     fallback=canonical_lexical(q,ids) if mode=='hybrid' else []
     available=True
     try:
-        version=embedding_version()
+        with db() as c:profile=query_profile(c,ids)
+        if profile is None:raise RuntimeError('published_generation_unavailable')
+        version=embedding_version(profile=profile)
         with db() as c:
             ready=generation_ready(c,ids,version)
+            heads=published_heads(c,ids)
         if not ready:raise RuntimeError('index_generation_unavailable')
-        query_vector=vector(embed(q,query=True,model_version=version))
+        query_vector=vector(embed(q,query=True,model_version=version,profile=profile))
     except Exception:
         if mode=='semantic':raise HTTPException(503,'Local semantic index unavailable')
         return canonical_lexical(q,ids)
     suffix,params=allowed_sql(ids,'n.id');ranked={}
-    select='SELECT r.*,n.title FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id WHERE NOT n.deleted AND r.rev=n.rev AND (%s::text IS NULL OR r.model_version=%s)'+suffix
+    select='SELECT r.*,n.title,n.workspace_id FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id WHERE NOT n.deleted AND r.rev=n.rev AND (%s::text IS NULL OR r.model_version=%s)'+suffix
     model_params=[version,version]
     with db() as c:
         if mode in ['keyword','hybrid']:
@@ -206,7 +224,7 @@ def search_notes(q,mode='keyword',ids=None,expand=True):
     # A concurrent edit/delete can only remove a result, never expose old snippets.
     result=SearchResults();result.semantic_available=available
     with db() as c:
-        if not generation_ready(c,ids,version):
+        if not generation_ready(c,ids,version) or published_heads(c,ids)!=heads:
             if mode=='semantic':raise HTTPException(503,'Local semantic index unavailable')
             return canonical_lexical(q,ids)
         live={str(n['id']):n['rev'] for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted'+allowed_sql(ids)[0],allowed_sql(ids)[1])}
@@ -216,7 +234,7 @@ def search_notes(q,mode='keyword',ids=None,expand=True):
         content=r['content'];pos=content.lower().find(q.lower());start=max(0,pos-70) if pos>=0 else 0
         result.append({'id':nid,'title':r['title'],'score':hit['score'],'snippet':content[start:start+420],'passage':content,
             'revision':r['rev'],'anchor':r['anchor'],'heading':r['heading'],'start_line':r['start_line'],'end_line':r['end_line'],
-            'citation_id':r['citation_id'],'content_hash':r['content_hash'],'model_version':r['model_version'],'retrieval':hit['methods'],
+            'citation_id':r['citation_id'],'content_hash':r['content_hash'],'model_version':r['model_version'],'index_generation':heads.get(str(r['workspace_id'])),'retrieval':hit['methods'],
             'url':'/?'+('workspace='+ids.principal.workspace_id+'&' if hasattr(ids,'principal') else '')+'note='+nid+'&rev='+str(r['rev'])+'&anchor='+quote(r['anchor'])})
         if len(result)==20:break
     present={hit['citation_id'] for hit in result}

@@ -39,7 +39,15 @@ const SAMPLE_CUSTOM_MANIFEST = JSON.stringify(
   2,
 );
 
-const CATEGORIES = ["all", "productivity", "writing", "navigation", "graph", "ai", "editor"] as const;
+const CATEGORIES = [
+  "all",
+  "productivity",
+  "writing",
+  "navigation",
+  "graph",
+  "ai",
+  "editor",
+] as const;
 
 export function PluginMarketplacePanel({
   api,
@@ -200,12 +208,7 @@ export function PluginMarketplacePanel({
       <header className="share-modal-head">
         <h2>{t("plugins.marketplaceTitle")}</h2>
         <span className="nav-count">{t("plugins.installedCount", { count: installedCount })}</span>
-        <button
-          type="button"
-          className="btn icon"
-          aria-label={t("common.close")}
-          onClick={onClose}
-        >
+        <button type="button" className="btn icon" aria-label={t("common.close")} onClick={onClose}>
           <Icon name="x" />
         </button>
       </header>
@@ -246,7 +249,9 @@ export function PluginMarketplacePanel({
             {filteredCatalog.map((plugin) => (
               <article key={plugin.id} className="mp-card">
                 <div className="mp-card-top">
-                  <span className="mp-card-icon"><ContentIcon value={plugin.icon} /></span>
+                  <span className="mp-card-icon">
+                    <ContentIcon value={plugin.icon} />
+                  </span>
                   <div className="mp-card-meta">
                     <div className="mp-card-title-row">
                       <b>{plugin.name[lang]}</b>
@@ -297,7 +302,9 @@ export function PluginMarketplacePanel({
               .map((plugin) => (
                 <div key={plugin.id} className="mp-installed-row">
                   <div className="mp-installed-main">
-                    <span className="mp-card-icon sm"><ContentIcon value={plugin.icon} /></span>
+                    <span className="mp-card-icon sm">
+                      <ContentIcon value={plugin.icon} />
+                    </span>
                     <div className="mp-card-meta">
                       <b>{plugin.name[lang]}</b>
                       <span className="share-sub">
@@ -371,7 +378,9 @@ export function PluginMarketplacePanel({
             {customPlugins.map((cp) => (
               <div key={cp.id} className="mp-installed-row">
                 <div className="mp-installed-main">
-                  <span className="mp-card-icon sm"><ContentIcon value={cp.manifest?.icon} fallback="plugin" /></span>
+                  <span className="mp-card-icon sm">
+                    <ContentIcon value={cp.manifest?.icon} fallback="plugin" />
+                  </span>
                   <div className="mp-card-meta">
                     <b>{cp.manifest?.name || cp.id}</b>
                     <span className="share-sub">

@@ -73,3 +73,4 @@ test('canonical document state preserves bytes and concurrent edit dirtiness', (
   const history = emptyHistory(); for (let i = 0; i < 120; i++) recordEdit(history, String(i));
   assert.equal(history.undo.length, 100); assert.equal(history.undo[0], '20'); assert.deepEqual(history.redo, []);
 });
+import "./editor-api-retry.mjs";

@@ -118,7 +118,9 @@ export function ObsidianGraph({
     }
 
     const nodeList = [...allowedIds]
-      .filter((id) => showOrphans || mode === "local" || (degree.get(id) || 0) > 0 || id === activeNoteId)
+      .filter(
+        (id) => showOrphans || mode === "local" || (degree.get(id) || 0) > 0 || id === activeNoteId,
+      )
       .map((id) => ({
         id,
         title: allNodesMap.get(id)?.title || "",
@@ -129,7 +131,17 @@ export function ObsidianGraph({
     const finalIds = new Set(nodeList.map((n) => n.id));
     const finalEdges = edges.filter((e) => finalIds.has(e.source) && finalIds.has(e.target));
     return { nodes: nodeList, edges: finalEdges };
-  }, [graph, notes, activeNoteId, mode, localDepth, showOrphans, showAutomatic, searchText, iconMap]);
+  }, [
+    graph,
+    notes,
+    activeNoteId,
+    mode,
+    localDepth,
+    showOrphans,
+    showAutomatic,
+    searchText,
+    iconMap,
+  ]);
 
   const simRef = useRef<{
     nodes: SimNode[];
@@ -323,8 +335,15 @@ export function ObsidianGraph({
     const tick = () => {
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
-      const { nodes: simNodes, edges: simEdges, panX, panY, zoom, draggingNode, hoverId } =
-        simRef.current;
+      const {
+        nodes: simNodes,
+        edges: simEdges,
+        panX,
+        panY,
+        zoom,
+        draggingNode,
+        hoverId,
+      } = simRef.current;
       const cfg = configRef.current;
       const byId = new Map(simNodes.map((n) => [n.id, n]));
 
@@ -460,10 +479,10 @@ export function ObsidianGraph({
         ctx.fillStyle = isActive || isHover ? accent : nodeFill;
         ctx.fill();
 
-        const showLabel =
-          isHover || isActive || zoom >= cfg.textFade || simNodes.length <= 16;
+        const showLabel = isHover || isActive || zoom >= cfg.textFade || simNodes.length <= 16;
         if (showLabel) {
-          const label = (n.icon && !n.icon.startsWith("i:") ? n.icon.replace(/^e:/, "") + " " : "") + n.title;
+          const label =
+            (n.icon && !n.icon.startsWith("i:") ? n.icon.replace(/^e:/, "") + " " : "") + n.title;
           ctx.font = `${isHover || isActive ? 600 : 400} ${12 / Math.sqrt(zoom)}px system-ui, -apple-system, sans-serif`;
           ctx.textAlign = "center";
           ctx.textBaseline = "top";
@@ -501,11 +520,7 @@ export function ObsidianGraph({
             </span>
           </div>
           <div className="obs-graph-header-actions">
-            <button
-              type="button"
-              className="btn line"
-              onClick={() => setSimSeed((s) => s + 1)}
-            >
+            <button type="button" className="btn line" onClick={() => setSimSeed((s) => s + 1)}>
               <Icon name="redo" /> {t("graph.animate")}
             </button>
             {onCloseFull && (
@@ -669,9 +684,7 @@ export function ObsidianGraph({
 
         {!filtered.nodes.length && (
           <div className="obs-graph-empty">
-            <p className="none">
-              {mode === "local" ? t("flow.saveFirst") : t("graph.emptyGraph")}
-            </p>
+            <p className="none">{mode === "local" ? t("flow.saveFirst") : t("graph.emptyGraph")}</p>
           </div>
         )}
 

@@ -102,8 +102,7 @@ export function canReparent(
   const byId = new Map(notes.map((n) => [n.id, n]));
   const current = byId.get(noteId);
   if (!current) return false;
-  const currentParent =
-    current.parent_id && byId.has(current.parent_id) ? current.parent_id : null;
+  const currentParent = current.parent_id && byId.has(current.parent_id) ? current.parent_id : null;
   if (currentParent === targetParentId) return false;
   if (targetParentId === null) return true;
   if (!byId.has(targetParentId)) return false;

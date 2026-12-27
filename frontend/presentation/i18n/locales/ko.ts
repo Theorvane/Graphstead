@@ -358,6 +358,7 @@ export const ko = {
     fontSerif: "세리프",
     fontMono: "고정폭",
     smallText: "작은 텍스트",
+    continuous: "연속 편집",
     fullWidth: "전체 너비",
     viewModeHeading: "보기 모드",
     duplicatePage: "복제",
@@ -653,8 +654,10 @@ export const ko = {
     apiKeyLabel: "API 키",
     keepKey: "비우면 기존 키 유지",
     externalLlmTitle: "이 워크스페이스에서 모델 사용",
-    externalLlmDesc: "켜면 AI 실행 시 질문, 현재 문서 내용, 검색된 발췌문이 선택한 서버로 전송됩니다. 끄면 로컬 검색만 사용합니다.",
-    testNotice: "연결 테스트와 신규 등록 시 예제 문장으로 모델을 호출합니다. 문서는 전송하지 않으며 이용료가 발생할 수 있습니다.",
+    externalLlmDesc:
+      "켜면 AI 실행 시 질문, 현재 문서 내용, 검색된 발췌문이 선택한 서버로 전송됩니다. 끄면 로컬 검색만 사용합니다.",
+    testNotice:
+      "연결 테스트와 신규 등록 시 예제 문장으로 모델을 호출합니다. 문서는 전송하지 않으며 이용료가 발생할 수 있습니다.",
     test: "연결 테스트",
     remove: "등록 해제",
     removeConfirm: "저장한 API 키와 모델 설정을 삭제할까요?",
@@ -692,8 +695,10 @@ export const ko = {
     editAgain: "다시 작성",
     confirmReplace: "현재 문서 본문을 이 답변으로 교체할까요?",
     codexProvider: "Codex · ChatGPT 구독",
-    codexInfo: "이 PC의 Codex CLI에 로그인한 ChatGPT 계정을 사용합니다. API 키 없이 CLI 기본 모델로 연결합니다.",
-    codexConsent: "설치 소유자 본인만 사용할 수 있습니다. AI 실행 시 질문과 문서 내용, 검색 발췌문이 Codex로 전송됩니다.",
+    codexInfo:
+      "이 PC의 Codex CLI에 로그인한 ChatGPT 계정을 사용합니다. API 키 없이 CLI 기본 모델로 연결합니다.",
+    codexConsent:
+      "설치 소유자 본인만 사용할 수 있습니다. AI 실행 시 질문과 문서 내용, 검색 발췌문이 Codex로 전송됩니다.",
     codexUsage: "테스트와 등록에는 예제 질문만 전송하며 Codex 구독 사용량이 차감됩니다.",
     codexLogin: "이 PC에서 codex login으로 ChatGPT에 로그인하세요.",
     bridgeActive: "PC 연결 프로그램 실행 중",

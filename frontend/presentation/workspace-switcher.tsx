@@ -58,10 +58,7 @@ export function WorkspaceSwitcher({
         }
       }}
     >
-      <Menu.Trigger
-        className="ws-trigger"
-        aria-label={t("sidebar.workspaceSwitcherLabel")}
-      >
+      <Menu.Trigger className="ws-trigger" aria-label={t("sidebar.workspaceSwitcherLabel")}>
         <span className="ws-avatar" aria-hidden="true">
           {monogram(active?.name || t("brand"))}
         </span>

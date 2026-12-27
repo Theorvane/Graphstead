@@ -256,8 +256,7 @@ export const en: TranslationResources = {
     emptyHeading: "A little space for your next idea",
     emptyDescription:
       "Open a page from your workspace, search your notes, or start with a blank page.",
-    conflictBanner:
-      "This page was updated elsewhere. Your edits remain preserved on this screen.",
+    conflictBanner: "This page was updated elsewhere. Your edits remain preserved on this screen.",
     conflictCopySuffix: " copy",
     saveAsCopy: "Save my edits as a copy",
     toolbarLabel: "Formatting",
@@ -363,6 +362,7 @@ export const en: TranslationResources = {
     fontSerif: "Serif",
     fontMono: "Mono",
     smallText: "Small text",
+    continuous: "Continuous editing",
     fullWidth: "Full width",
     viewModeHeading: "View mode",
     duplicatePage: "Duplicate",
@@ -475,7 +475,8 @@ export const en: TranslationResources = {
     relatedSignalNote: "{{provider}} · Shared signals · Automatic link",
     undoDerived: "Undo",
     overrideDerived: "Set manually",
-    noDerivedChanges: "No automatic changes yet. Derived state updates in the background after saving.",
+    noDerivedChanges:
+      "No automatic changes yet. Derived state updates in the background after saving.",
     manualHeading: "Manual overrides",
     manualTagsLabel: "Tags",
     manualTagsAriaLabel: "Manual tags",
@@ -661,8 +662,10 @@ export const en: TranslationResources = {
     apiKeyLabel: "API key",
     keepKey: "Leave blank to keep the stored key",
     externalLlmTitle: "Use this model in the workspace",
-    externalLlmDesc: "When enabled, AI requests send the question, page content and retrieved excerpts to this server. Disable to use local search only.",
-    testNotice: "Testing and registration use a sample prompt without workspace content. Provider charges may apply.",
+    externalLlmDesc:
+      "When enabled, AI requests send the question, page content and retrieved excerpts to this server. Disable to use local search only.",
+    testNotice:
+      "Testing and registration use a sample prompt without workspace content. Provider charges may apply.",
     test: "Test connection",
     remove: "Remove agent",
     removeConfirm: "Remove the stored API key and model settings?",
@@ -700,8 +703,10 @@ export const en: TranslationResources = {
     editAgain: "Edit request",
     confirmReplace: "Replace the current page body with this response?",
     codexProvider: "Codex · ChatGPT subscription",
-    codexInfo: "Use the ChatGPT sign-in and default model of Codex CLI on this computer. No API key required.",
-    codexConsent: "Only the instance owner can use this connection. AI requests send prompts, page text and search excerpts to Codex.",
+    codexInfo:
+      "Use the ChatGPT sign-in and default model of Codex CLI on this computer. No API key required.",
+    codexConsent:
+      "Only the instance owner can use this connection. AI requests send prompts, page text and search excerpts to Codex.",
     codexUsage: "Testing and registration send a sample prompt only and use your Codex allowance.",
     codexLogin: "Run codex login on this computer and sign in with ChatGPT.",
     bridgeActive: "Desktop connector running",

@@ -80,7 +80,10 @@ export function MovePagePanel({
                 disabled={busy || !allowed}
                 onClick={() => void pick(row.note.id)}
               >
-                <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon("note") }} />
+                <span
+                  aria-hidden="true"
+                  dangerouslySetInnerHTML={{ __html: window.icon("note") }}
+                />
                 <span>{row.note.title}</span>
               </button>
             </li>

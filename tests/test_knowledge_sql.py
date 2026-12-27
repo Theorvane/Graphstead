@@ -18,7 +18,7 @@ from unittest.mock import patch
 import psycopg
 from psycopg.rows import dict_row
 from fastapi import HTTPException
-from app import store, worker, knowledge_service, read_service, access
+from app import store, worker, knowledge_service, read_service, access, generation_service, index_generations
 from app.access import AccessScope
 from app.domain.access import Principal
 from app.migrations import migrate
@@ -36,7 +36,7 @@ class SQLFixture:
 
 
 @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'isolated PostgreSQL fixture requires explicit opt-in')
-class KnowledgeSQL(unittest.TestCase):
+class _KnowledgeDatabaseFixture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         for tool in ('initdb', 'pg_ctl'):
@@ -79,10 +79,11 @@ class KnowledgeSQL(unittest.TestCase):
         class S3:
             def put_object(inner, **kw): self.objects[kw['Key']] = kw['Body']
         self.patches = contextlib.ExitStack()
-        for module in (store, worker, knowledge_service, read_service, access):
+        for module in (store, worker, knowledge_service, read_service, access, generation_service):
             self.patches.enter_context(patch.object(module, 'db', self.db))
         self.patches.enter_context(patch.object(store, 's3', return_value=S3()))
         self.patches.enter_context(patch.object(worker, 'embedding_version', return_value='fixture-model-v1'))
+        self.patches.enter_context(patch.object(generation_service, 'embedding_version', return_value='fixture-model-v1'))
         self.embedding = self.patches.enter_context(patch.object(worker, 'embed_many', side_effect=lambda texts, **kw: [[0.0]*384 for _ in texts]))
         self.patches.enter_context(patch.object(worker, 'project_graph'))
         self.patches.enter_context(patch.object(worker, 'reconcile'))
@@ -90,7 +91,10 @@ class KnowledgeSQL(unittest.TestCase):
 
     def tearDown(self):
         self.patches.close()
-        with self.db() as c: c.execute('DROP SCHEMA '+self.schema+' CASCADE')
+        with self.db() as c:
+            for row in c.execute('SELECT id FROM index_generations').fetchall():
+                c.execute('DROP SCHEMA '+index_generations.schema(row['id'])+' CASCADE')
+            c.execute('DROP SCHEMA '+self.schema+' CASCADE')
 
     def due(self):
         with self.db() as c:
@@ -99,6 +103,7 @@ class KnowledgeSQL(unittest.TestCase):
             c.execute("UPDATE jobs SET next_try=clock_timestamp()-interval '1 second'")
             c.execute('ALTER TABLE jobs ENABLE TRIGGER knowledge_job_reset')
 
+class KnowledgeSQL(_KnowledgeDatabaseFixture):
     def test_save_coalescing_incremental_and_status_controls(self):
         original = next(iter(self.objects.values()))
         store.save('Synthetic', original.decode()+'!', self.nid, 1, scope=self.scope)
