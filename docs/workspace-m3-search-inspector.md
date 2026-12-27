@@ -45,3 +45,26 @@ At c852f41952710c59c5463a408bf3b003439cac5c the fresh C1-off baseline250 passed 
 The isolated sequence confirms TOC focuses/selects source first, then a later close-inspector action legitimately moves focus to its trigger. The corrected controller validates TOC focus and exact CRLF-backed selection through trusted keyboard activation in the focused native context, before any later action. Background Orca still validates mode, links, snippets and canonical bytes, but is not used to assert focused-document behavior. The actual native helper passed28 isolated preflight checks/eight focus samples with injected APIs. These changes are test-only; application/backend/CSS bytes equal c852f41.
 
 The second failure, three captures, baseline and budget evidence are retained privately under their original head. Receipt/model/provision/browser/native/proxy resources were cleaned and the slot released. Full M3, revocation, language and editor persistence remain pending a separately granted exact-head fixture; neither partial attempt is relabelled as a pass.
+
+## Third real attempt and retained-mode controller correction
+
+At 8d6135c2bec57eb43a39dfa0a605531ae531b760 all three actual pull-request CI jobs passed and the fresh C1-off baseline250 passed. The M3 controller stopped after37 checks in the second desktop theme because it waited for Blocks after navigation had intentionally retained Source mode from the previous TOC action. Both desktop themes had passed native focused-document/trusted-Enter TOC activation, exact CRLF selection and trusted-Tab/2px/3:1 focus checks. Mobile, revocation, language and editor persistence remained unrun. The first failure, six captures, baseline and limiter-budget evidence remain private. Owned receipt, model caches, browser/proxy resources and stack were cleaned and the slot released.
+
+The correction is test-only: the actual controller asserts retained editing mode after quick switching, then explicitly selects Editor before Blocks-dependent actions. TOC separately asserts Source mode. No application, CSS, backend, C2 binding or shared acceptance harness changes accompany this correction.
+
+`tests/workspace-m3-controller-fixture.mjs` runs the entire actual controller with the real built application, TLS-validating bridge and native focused Chromium helper against deterministic in-memory synthetic APIs. It exercises the reused page across desktop1440/mobile390 light/dark, command search, inspector open/close, TOC, case transitions and mockable revocation/cleanup. This is controller stabilization, not PostgreSQL, authorization, ranking, inference or durable-persistence acceptance. Its opt-in legacy-mode negative control deliberately fails when Source is retained into the second case. A first positive local run also exposed a wait predicate returning a DOM element through the browser bridge; it is preserved separately, and the predicate now returns a boolean without changing its readiness condition.
+
+The injected HTTPS fixture disables its own idle keep-alive expiry for the bounded controller run. An earlier local transport reset is retained rather than retried; this mock configuration does not establish the cause of that reset or validate the real proxy connection lifetime. Real TLS/API behavior remains part of the next separately authorized service acceptance. No client transport retry was added.
+
+Run the full injected controller with the same browser executable/module variables as the real runner:
+
+```sh
+node tests/workspace-m3-controller-fixture.mjs
+GRAPHSTEAD_M3_LEGACY_MODE_NEGATIVE=1 node tests/workspace-m3-controller-fixture.mjs
+```
+
+The negative command succeeds only when it observes the named legacy-mode assertion failure. Reports distinguish injected execution from real-service acceptance and keep generated captures, private certificates and access material outside Git.
+
+The complete positive injected run passed111 checks across all four cases, four native TOC keyboard selections and eight focused-keyboard samples. It used exactly three successful mock logins (owner API, owner UI and member), completed mock revocation checks, deleted all created mock notes and closed the server/cleared session memory/removed its private TLS and credential root. The retained-Source negative run detects the obsolete Blocks assumption in the second desktop theme. Application/backend tree identities remain frontend `047e57e4ebb19b39edda86c52c76abd29e5bfeda` and app `b45c0c5df3355209aaba9530098bcf4bdaf69c0a`, equal to8d6135c/c852f41.
+
+Remaining service-only checks are a fresh exact-head baseline/API/access/setup run, real semantic/search provenance and permission revocation, complete real desktop/mobile light/dark captures and contrast, unchanged language suite and editor reconciliation/persistence. The injected sequence supplies no replacement for those gates. A new PM single-stack grant and independent current-head review remain required.

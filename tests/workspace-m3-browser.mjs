@@ -92,7 +92,7 @@ function contrastProbe(selector, kind) {
 }
 report.contrast=[];
 function contrast(selector,kind='text'){const result=read(`(${contrastProbe.toString()})(${JSON.stringify(selector)},${JSON.stringify(kind)})`);report.contrast.push(result);check(`${selector} ${kind} contrast ≥ ${result.minimum}:1`,result.pass);}
-const output="test-results/m3-search/real";
+const output=process.env.GRAPHSTEAD_M3_REPORT_DIR||"test-results/m3-search/real";
 let nativeBrowser;
 mkdirSync(output,{recursive:true});
 report.captures=[];
@@ -124,8 +124,9 @@ async function nativeFocus(width,theme,filter,noteId,heading='# Field journal') 
     report.contrast.push({...sample,width,theme,surface:'native-keyboard'});check(`${width} ${theme} native keyboard focus contrast ≥3:1`,sample.pass);
     const path=output+`/${width}-${theme}-keyboard-focus.png`;await nativePage.screenshot({path});report.captures.push({width,theme,surface:'keyboard-focus',capture:{path,format:'png',native:true}});
     const selectedId=await nativePage.locator('.quick-page[aria-selected=true]').getAttribute('data-note-id');
-    await nativePage.locator('.q input').focus();await nativePage.keyboard.press('Enter');await nativePage.locator('#blocks').waitFor();
-    check(`${width} ${theme} native keyboard opens the actual stable note`,selectedId===noteId&&await nativePage.locator('#note-title').inputValue()===filter);
+    await nativePage.locator('.q input').focus();await nativePage.keyboard.press('Enter');await nativePage.locator('#note-title').waitFor();
+    await nativePage.locator('[aria-label="Editing mode"] button:first-child').click();await nativePage.locator('#blocks').waitFor();
+    check(`${width} ${theme} native keyboard opens the actual stable note`,selectedId===noteId&&await nativePage.locator('#note-title').inputValue()===filter&&await nativePage.locator('[aria-label="Editing mode"] [aria-checked=true]').textContent()==='Editor');
     await nativePage.getByRole('button',{name:'Toggle knowledge inspector'}).click();
     const inspector=width===390?'.sheet .ctx':'#context .ctx';
     const summary=inspector+' .knowledge-section:nth-of-type(2) summary';await nativePage.locator(summary).waitFor();
@@ -189,13 +190,20 @@ try {
       click(width===390?'.drawer .account-strip button:first-child':'#side .account-strip button:first-child');
       if(width===390)click('.drawer button[aria-label="Close sidebar"]');
     }
+    const previousMode=read(`document.querySelector('[aria-label="Editing mode"] [aria-checked=true]')?.textContent.trim()||'Editor'`);
     search();field('M3 field journal '+suffix);wait(`.quick-page[data-note-id="${alpha}"]`);
     check(`${width} ${theme} quick switch has a live stable ID`,read(`document.querySelectorAll('.quick-page').length`)===1);
     check(`${width} ${theme} quick dialog fits viewport`,bounds('.search',width,height));capture(width,theme,'quick');
     contrast('.command-scope button[aria-pressed=true]');contrast('.command-scope button[aria-pressed=false]');contrast('.quick-page[aria-selected=true] b');contrast('.command-state');
     await nativeFocus(width,theme,'M3 field journal '+suffix,alpha);
     act('focus','--selector','.search .q input');
-    key('Enter');wait('#blocks');act('wait','--fn',`document.querySelector('#note-title')?.value===${JSON.stringify('M3 field journal '+suffix)}`);
+    key('Enter');act('wait','--fn',`document.querySelector('#note-title')?.value===${JSON.stringify('M3 field journal '+suffix)}&&!document.querySelector('.search')`);
+    check(`${width} ${theme} quick switching intentionally retains selected user mode`,read(`document.querySelector('[aria-label="Editing mode"] [aria-checked=true]')?.textContent.trim()` )===previousMode);
+    if(process.env.GRAPHSTEAD_M3_LEGACY_MODE_NEGATIVE==='1'&&previousMode==='Source'){
+      check('negative control: legacy Blocks assumption fails when Source is retained',read(`!!document.querySelector('#blocks')`));
+    }
+    click('[aria-label="Editing mode"] button:first-child');wait('#blocks');
+    check(`${width} ${theme} explicit Editor action establishes Blocks mode`,read(`document.querySelector('[aria-label="Editing mode"] [aria-checked=true]')?.textContent.trim()`)==='Editor');
     click('[aria-label="Toggle knowledge inspector"]');
     const ctx=width===390?'.sheet .ctx':'#context .ctx';wait(ctx+' .tabs');click(ctx+' .tabs [role="tab"]:first-child');wait(ctx+' summary');
     check(`${width} ${theme} outgoing target is scoped and reachable`,read(`!!document.querySelector(${JSON.stringify(ctx+` [data-note-id="${beta}"]`)})`));
@@ -210,6 +218,7 @@ try {
     const toc=ctx+' .toc button';wait(toc);click(toc);
     if(width===1440)click('[aria-label="Toggle knowledge inspector"]');
     wait('.source-live textarea');
+    check(`${width} ${theme} TOC explicitly establishes Source mode`,read(`document.querySelector('[aria-label="Editing mode"] [aria-checked=true]')?.textContent.trim()`)==='Source');
     check(`${width} ${theme} TOC selects source without altering canonical bytes`,(await api('GET','/notes/'+alpha)).body===body);
     search('content');contentSearch(marker);wait(`.search .res[data-note-id="${alpha}"]`);
     click(`.search .res[data-note-id="${alpha}"]`);wait('.search .cite');
@@ -220,7 +229,7 @@ try {
   }
   // Actual semantic API mode: inspect provenance, never substitute a provider.
   search('content');field('telescope quiet coastal observatory');click('.search .seg button:nth-child(3)');click('.search .opts > button');
-  act('wait','--fn',`document.querySelector('.search [role=listbox]')?.getAttribute('aria-busy')==='false' && (document.querySelector('.search .res') || document.querySelector('.search [role=alert]') || document.querySelector('.search .none'))`);
+  act('wait','--fn',`document.querySelector('.search [role=listbox]')?.getAttribute('aria-busy')==='false' && !!(document.querySelector('.search .res') || document.querySelector('.search [role=alert]') || document.querySelector('.search .none'))`);
   check('semantic mode reports a successful actual service outcome',read(`!document.querySelector('.search [role=alert]')&&document.querySelectorAll('.search .res').length>0`));key('Escape');
   const after=await api('GET','/notes/'+alpha);
   check('search and inspector preserve exact BOM CRLF source title and revision',after.body===body&&after.rev===1&&after.title==='M3 field journal '+suffix);
