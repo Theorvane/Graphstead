@@ -14,6 +14,7 @@ from .mcp_surface import mcp, surface, initialize_tokens
 from . import organization
 from . import jev
 from . import owner_setup
+from . import knowledge_service
 from .access import AccessScope,PolicyBoundary,workspace,version
 from .domain.access import Principal
 from .workspace_migration import OWNER,DEFAULT,POLICY_LOCK
@@ -206,7 +207,7 @@ def global_owner(row):
 def status(row=Depends(current)):
     ids=row['scope'].ids()
     with db() as c:
-        jobs=c.execute('SELECT note_id,wanted,attempts,error,next_try FROM jobs WHERE note_id=ANY(%s::uuid[]) ORDER BY next_try LIMIT 100',(ids,)).fetchall()
+        jobs=c.execute("SELECT note_id,wanted,attempts,CASE WHEN error IS NOT NULL THEN 'projection_failed' END AS error,next_try,cancelled,attempts>=6 AS dead_letter FROM jobs WHERE note_id=ANY(%s::uuid[]) ORDER BY next_try LIMIT 100",(ids,)).fetchall()
         n=c.execute('SELECT count(*) AS total,count(*) FILTER(WHERE indexed=rev) AS indexed FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[])',(ids,)).fetchone()
     return {**n,'jobs':jobs,'embedding':'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (local CPU)','revision':os.getenv('SOURCE_REVISION','development')}
 @app.post('/api/reindex')
@@ -215,6 +216,14 @@ def rebuild(row=Depends(write_guard)):
         row['scope'].can_create(c)
         c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE id=ANY(%s::uuid[]) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL',(row['scope'].ids(c,'write'),))
     return {'ok':True}
+
+@app.get('/api/notes/{nid}/knowledge')
+def knowledge_status(nid:str,row=Depends(current)):
+    return knowledge_service.status(nid,row['scope'])
+
+@app.post('/api/notes/{nid}/knowledge')
+def knowledge_control(nid:str,body:dict,row=Depends(write_guard)):
+    return knowledge_service.control(nid,body.get('action'),body.get('rev'),row['scope'])
 @app.get('/api/export')
 def export(row=Depends(current)):
     with db() as c: ns=c.execute('SELECT id,title,body FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[]) ORDER BY title,id',(row['scope'].ids(),)).fetchall()

@@ -6,6 +6,7 @@ for browser verification; --cleanup takes its protected receipt path.
 import argparse, base64, json, os, pathlib, secrets, shutil, subprocess, sys, tempfile, time
 from argon2 import PasswordHasher
 import httpx
+from acceptance_model_fixture import stage_fixture, mount_fixture, InvalidModelFixture, REVISION as MODEL_REVISION
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 parser = argparse.ArgumentParser()
@@ -15,7 +16,9 @@ parser.add_argument('--port', type=int, default=18436)
 parser.add_argument('--workspace-access', action='store_true', help='Also run the synthetic workspace isolation and revocation suite')
 parser.add_argument('--owner-setup', action='store_true', help='Also run first-owner setup in isolated real-store databases')
 parser.add_argument('--collaboration', action='store_true', help='Run experimental collaboration only in this fresh synthetic stack')
+parser.add_argument('--model-fixture', type=pathlib.Path, help='Approved private five-file task cache; verify/copy and mount read-only in this fresh fixture only')
 args = parser.parse_args()
+if args.cleanup and args.model_fixture: parser.error('--model-fixture cannot be combined with --cleanup')
 # Reject remote contexts before any mutation, including cleanup.
 endpoint = subprocess.check_output(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], text=True).strip()
 if not endpoint.startswith('unix://'): raise SystemExit('Acceptance requires a local Unix-socket Docker context')
@@ -33,6 +36,7 @@ if args.cleanup:
 
 os.umask(0o077)
 directory = pathlib.Path(tempfile.mkdtemp(prefix='graphstead-acceptance--'))
+model_fixture = None
 receipt = {'root': str(directory), 'project': 'graphstead-acceptance-'+secrets.token_hex(4), 'origin': f'https://127.0.0.1:{args.port}'}
 receipt_path = directory/'receipt.json'
 receipt_path.write_text(json.dumps(receipt))
@@ -88,6 +92,14 @@ ca.chmod(0o644)  # public test CA must also be readable inside the app container
 output = ROOT/'test-results/acceptance'
 output.mkdir(parents=True, exist_ok=True)
 try:
+    if args.model_fixture:
+        try:
+            model_fixture = stage_fixture(args.model_fixture, directory)
+            compose_path.write_text(mount_fixture(compose_path.read_text(), model_fixture))
+        except InvalidModelFixture:
+            raise SystemExit('Invalid approved model fixture') from None
+        receipt['model_fixture'] = {'revision': MODEL_REVISION, 'relative_path': 'test-results/model-fixture'}
+        receipt_path.write_text(json.dumps(receipt))
     compose(receipt, 'build')
     compose(receipt, 'run', '--rm', '--no-deps', 'app', 'python', '-c', 'import app.main, app.worker')
     compose(receipt, 'up', '-d')
