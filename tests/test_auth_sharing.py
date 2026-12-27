@@ -94,6 +94,19 @@ class ShareLinkValidationTests(unittest.TestCase):
         visible = [r["id"] for r in filter_public_workspace_notes(rows)]
         self.assertEqual(visible, ["1", "4"])
 
+    def test_public_tree_requires_a_live_path_to_a_root(self):
+        rows = [
+            {"id": "leaf", "parent_id": "root"},
+            {"id": "orphan", "parent_id": "missing"},
+            {"id": "descendant", "parent_id": "orphan"},
+            {"id": "left", "parent_id": "right"},
+            {"id": "right", "parent_id": "left"},
+            {"id": "deleted", "parent_id": None, "deleted": True},
+            {"id": "child", "parent_id": "deleted"},
+            {"id": "root", "parent_id": None},
+        ]
+        self.assertEqual([r["id"] for r in filter_public_workspace_notes(rows)], ["leaf", "root"])
+
     def test_token_validation(self):
         self.assertTrue(is_valid_share_token("AbCdEfGhIjKlMnOpQrStUvWx"))
         self.assertFalse(is_valid_share_token("short"))

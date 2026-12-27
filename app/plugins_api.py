@@ -308,16 +308,27 @@ def _format_installed(row: dict) -> dict:
     }
 
 
+def _workspace_plugins(scope):
+    wid = scope.principal.workspace_id
+    with db() as c:
+        scope.authenticate(c)
+        membership = c.execute(
+            'SELECT 1 FROM workspace_members WHERE workspace_id=%s AND user_id=%s FOR SHARE',
+            (wid, scope.principal.user_id),
+        ).fetchone()
+        if not membership:
+            raise HTTPException(403, 'Workspace membership required')
+        _ensure_default_plugins(c, wid)
+        return c.execute(
+            'SELECT * FROM workspace_plugins WHERE workspace_id=%s ORDER BY installed_at ASC',
+            (wid,),
+        ).fetchall()
+
+
 def register_plugins_api(app, current, write_guard):
     @app.get('/api/plugins/marketplace')
     def get_marketplace(row=Depends(current)):
-        wid = row['scope'].principal.workspace_id
-        with db() as c:
-            _ensure_default_plugins(c, wid)
-            installed_rows = c.execute(
-                'SELECT * FROM workspace_plugins WHERE workspace_id=%s ORDER BY installed_at ASC',
-                (wid,),
-            ).fetchall()
+        installed_rows = _workspace_plugins(row['scope'])
         installed_map = {r['plugin_id']: r for r in installed_rows}
         catalog = []
         for item in MARKETPLACE_CATALOG:
@@ -335,13 +346,7 @@ def register_plugins_api(app, current, write_guard):
 
     @app.get('/api/plugins/installed')
     def get_installed_plugins(row=Depends(current)):
-        wid = row['scope'].principal.workspace_id
-        with db() as c:
-            _ensure_default_plugins(c, wid)
-            rows = c.execute(
-                'SELECT * FROM workspace_plugins WHERE workspace_id=%s ORDER BY installed_at ASC',
-                (wid,),
-            ).fetchall()
+        rows = _workspace_plugins(row['scope'])
         return [_format_installed(r) for r in rows]
 
     @app.post('/api/plugins/install')

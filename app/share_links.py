@@ -79,23 +79,24 @@ def validate_share_link_request(body: dict):
 
 def filter_public_workspace_notes(rows: list[dict]) -> list[dict]:
     """Keep only notes whose full ancestry within the workspace is unrestricted."""
-    by_id = {str(r['id']): r for r in rows}
-    visible = []
+    # Traverse only from live public roots. Orphans, cycles and descendants
+    # of unavailable parents never acquire visibility.
+    children = {}
+    pending = []
     for row in rows:
-        seen = set()
-        cursor = row
-        allowed = True
-        while cursor:
-            nid = str(cursor['id'])
-            if nid in seen or cursor.get('restricted'):
-                allowed = False
-                break
-            seen.add(nid)
-            pid = cursor.get('parent_id')
-            cursor = by_id.get(str(pid)) if pid else None
-        if allowed:
-            visible.append(row)
-    return visible
+        if row.get('restricted') or row.get('deleted'):
+            continue
+        if row['parent_id'] is None:
+            pending.append(str(row['id']))
+        else:
+            children.setdefault(str(row['parent_id']), []).append(str(row['id']))
+    allowed = set()
+    while pending:
+        nid = pending.pop()
+        if nid not in allowed:
+            allowed.add(nid)
+            pending.extend(children.get(nid, ()))
+    return [row for row in rows if str(row['id']) in allowed]
 
 
 def _format_link(row: dict, origin: str) -> dict:
@@ -272,6 +273,8 @@ def register_share_links(app, origin: str, current, write_guard):
             raise HTTPException(404, 'Share link not found or expired')
         requested_note = identifier(note) if note else None
         with db() as c:
+            # Resolve the link, ancestry and selected body against one snapshot.
+            c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY')
             link = c.execute(
                 """SELECT l.*, w.name AS workspace_name
                    FROM share_links l
@@ -328,13 +331,18 @@ def register_share_links(app, origin: str, current, write_guard):
                     },
                 }
 
-            all_rows = c.execute(
-                """SELECT id, title, parent_id, restricted, icon, cover, updated, rev
-                   FROM notes WHERE workspace_id=%s AND NOT deleted
-                   ORDER BY title LIMIT 1000""",
+            # Apply the display limit only after checking complete ancestry.
+            ancestry = c.execute(
+                'SELECT id, parent_id, restricted FROM notes WHERE workspace_id=%s AND NOT deleted',
                 (link['workspace_id'],),
             ).fetchall()
-            public_rows = filter_public_workspace_notes(all_rows)
+            allowed = [r['id'] for r in filter_public_workspace_notes(ancestry)]
+            public_rows = c.execute(
+                """SELECT id, title, parent_id, icon, cover, updated, rev
+                   FROM notes WHERE workspace_id=%s AND id=ANY(%s::uuid[])
+                   ORDER BY title, id LIMIT 1000""",
+                (link['workspace_id'], allowed),
+            ).fetchall()
             public_ids = {str(r['id']) for r in public_rows}
             active_id = None
             if requested_note and requested_note in public_ids:
@@ -346,8 +354,9 @@ def register_share_links(app, origin: str, current, write_guard):
             active_note = None
             if active_id:
                 nrow = c.execute(
-                    'SELECT id, title, body, rev, updated, icon, cover FROM notes WHERE id=%s AND NOT deleted',
-                    (active_id,),
+                    """SELECT id, title, body, rev, updated, icon, cover FROM notes
+                       WHERE workspace_id=%s AND id=%s AND NOT deleted AND NOT restricted""",
+                    (link['workspace_id'], active_id),
                 ).fetchone()
                 if nrow:
                     rendered = render_preview({'body': nrow['body']}, _public_resolver(public_rows))
