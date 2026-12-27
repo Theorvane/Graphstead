@@ -1,5 +1,7 @@
 # M2 block editor
 
+Latest follow-up: [M2 / A1 integration evidence](block-editor-m2-a1-integration.md). It records fresh positive M2 checks and unresolved C1 blockers; PR #33 remains draft. Measurements below retain their historical tested-source mapping and are not fresh A1/backend acceptance proof.
+
 Issue [#32](https://github.com/Theorvane/Graphstead/issues/32), draft PR [#33](https://github.com/Theorvane/Graphstead/pull/33). Initial fetched base: `784e7fd73233219b369884f0f89cf24c40972be2` (merged M1 #23). Synchronized fetched docs #28 at `4f290b42fe580e92652df4395a48582507607efc`. M1's compatible 12-character owner policy remains unchanged; the squash merge need not retain main's commit ancestry. Synchronized merged C1 #26 from fetched `dev` at `b8e70674b64cd74b635814a6624cd1deba90c220` without conflicts. C1 remains default-off; this feature adds no C1/C2 protocol changes.
 
 ## Architecture and compatibility

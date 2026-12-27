@@ -1,0 +1,230 @@
+{
+  "status": "M2 checks passed; C1 integration NOT PASS; draft/readiness held",
+  "application_revision": "026b3ddfee9c72528331d21c8430969ad44e5031",
+  "integrated_dev_revision": "97bf6cccf014afea7362346931dba44475e17496",
+  "prior_reviewed_revision": "d54e991515006325e4601f71dc4bf1b468b55d9f",
+  "prior_review_comment": "https://github.com/Theorvane/Graphstead/pull/33#pullrequestreview-6520695508",
+  "final_head_mapping": "Final evidence-only head and all three exact-head pull_request CI URLs are recorded in PR33; executable tree equality to application_revision is verified after commit.",
+  "equivalence": {
+    "frontend_tree": "2e3dee552a341b0330b81d160a7371d782d0b094",
+    "frontend_equals_reviewed": true,
+    "app_static_tree": "841fc69569147c639297f54bc590495e1c667786",
+    "static_equals_reviewed": true,
+    "owner_policy_blob": "0046db62ed70b85035dc313c2ce67449c765d9b4",
+    "owner_policy_equals_reviewed": true,
+    "backend_tree": "09ea4808e2e09ce1b4c2281a57987debd4df416a",
+    "backend_equals_dev": true,
+    "acceptance_harness_blob": "6cc2259cdca0d22fa88047e4e520f4eee284db41",
+    "harness_equals_dev": true,
+    "merge_conflicts": 0,
+    "hand_backend_or_harness_edits": 0,
+    "unreviewed_backend_fixes_imported": false
+  },
+  "local_checks": {
+    "revision": "026b3ddfee9c72528331d21c8430969ad44e5031",
+    "strict_biome_build": "passed",
+    "python_tests": 60,
+    "python_skipped": 0,
+    "private_unix_socket_postgres_enabled": true,
+    "unit_postgres_limit": "Vector casts and S3/graph adapters injected; not full pgvector/service coverage.",
+    "isolated_editor_assertions": 177
+  },
+  "fresh_baseline": {
+    "revision": "026b3ddfee9c72528331d21c8430969ad44e5031",
+    "services_mcp": 51,
+    "api": 29,
+    "access": 76,
+    "owner_setup": 94,
+    "total": 250,
+    "passed": true,
+    "harness_overall": "failed later in C1"
+  },
+  "m2_matrix": {
+    "application_revision": "026b3ddfee9c72528331d21c8430969ad44e5031",
+    "controller_revision": "1cf6801f8fec08b7dae633524e869da55c323f98",
+    "application_tree_matches": true,
+    "assertions": 147,
+    "passed": true,
+    "language_assertions": 210,
+    "language_passed": true,
+    "captured_viewports": 16,
+    "published_code_views": [
+      {
+        "file": "1440-light-code.png",
+        "width": 1440,
+        "height": 900,
+        "theme": "light",
+        "inspected": true,
+        "sha256": "3892cb00dc1139329a5303b17679afb2b0e668b1bf2b6ed0626d998d9e7f0b32"
+      },
+      {
+        "file": "1440-dark-code.png",
+        "width": 1440,
+        "height": 900,
+        "theme": "dark",
+        "inspected": true,
+        "sha256": "2031431b4e9502df972273d66bebf61cc34f6f442b0e6a7bf9a5b70c96b91afd"
+      },
+      {
+        "file": "390-light-code.png",
+        "width": 390,
+        "height": 844,
+        "theme": "light",
+        "inspected": true,
+        "sha256": "6ff9316f8761695deecd3fc54903877de25e174434b2224f4bc6cdbc50603510"
+      },
+      {
+        "file": "390-dark-code.png",
+        "width": 390,
+        "height": 844,
+        "theme": "dark",
+        "inspected": true,
+        "sha256": "e8fcbc7372f3839ffa7b6b3a70439c90f247d090539a90845cdb602531e714f2"
+      }
+    ],
+    "console_entries": 0,
+    "contrast_samples": 78,
+    "text_minimum": 6.01,
+    "control_focus_minimum": 4.21,
+    "a1_status": {
+      "revision": 1,
+      "indexed": true,
+      "state": "ready",
+      "projectionRevision": 1,
+      "bodyDigestMatches": true,
+      "derivedEnabled": false,
+      "maxAttempts": 6,
+      "polls": 11
+    }
+  },
+  "editor": {
+    "application_revision": "026b3ddfee9c72528331d21c8430969ad44e5031",
+    "controller_revision": "a36da8718189c12ce9e4560403dae2b080b8c193",
+    "assertions": 83,
+    "passed": true,
+    "known_message_get_retries": [
+      {
+        "path": "/notes/:synthetic-id",
+        "attempt": 1
+      },
+      {
+        "path": "/notes/:synthetic-id",
+        "attempt": 1
+      }
+    ],
+    "api_failures": [],
+    "first_run": {
+      "assertions_passed": 48,
+      "status": 409,
+      "method": "GET",
+      "detail": "not retained; cause not assigned",
+      "retained": true
+    },
+    "retry_contract": "GET only, exact Access changed; retry request message, max3; fresh authorization; mutations, unknown409 and C1 owner-denial assertion unchanged"
+  },
+  "c1": {
+    "status": "NOT PASS / incomplete",
+    "fixture_enabled_only": true,
+    "production_default_off_unchanged": true,
+    "first_failure": {
+      "check": "opt_in_requires_owner",
+      "expected_http_status": 403,
+      "actual_http_status": null,
+      "response_body": null,
+      "original_session": "not retained",
+      "observed_server_exception": "psycopg.errors.LockNotAvailable",
+      "sqlstate": "55P03",
+      "utc": "2026-12-27T10:45:11.908Z",
+      "location": "collaboration_store.enable policy transaction before admin check",
+      "holder_at_event": "not captured",
+      "policy_version_at_event": "not captured",
+      "assessment": "Supports policy-lock contention; no definitive holder or original-response attribution; backend issue38"
+    },
+    "separate_focused_probe": {
+      "editor_opt_in_status": 403,
+      "replaces_original_failure": false
+    },
+    "single_diagnostic_repeat": {
+      "original_assertion_unchanged": true,
+      "controller_order_preserved": true,
+      "new_random_actors": true,
+      "same_original_session": false,
+      "denial_status": 403,
+      "next_failure": "TimeoutError while waiting for negative WSS handshake response",
+      "hello_sent": false,
+      "exact_negative_variant": null,
+      "request_headers_at_failure": "not retained",
+      "lock_causal_claim": false
+    },
+    "full_suite_passed": false,
+    "restart_resume_phase_completed": false,
+    "additional_blind_retries": 0,
+    "backend_issue": "https://github.com/Theorvane/Graphstead/issues/38"
+  },
+  "model": {
+    "revision": "faf4aa4225822f3bc6376869cb1164e8e3feedd0",
+    "total_bytes": 252138706,
+    "original_unchanged": true,
+    "staged_unchanged": true,
+    "verified_read_only_mounts": 2,
+    "files": [
+      {
+        "file": "model_optimized.onnx",
+        "bytes": 235052644,
+        "sha256": "634d0f66c29dc934c8fa72b8a4fe91dd4d420a22f1d82a241058d4316e659a99"
+      },
+      {
+        "file": "tokenizer.json",
+        "bytes": 17083009,
+        "sha256": "fa685fc160bbdbab64058d4fc91b60e62d207e8dc60b9af5c002c5ab946ded00"
+      },
+      {
+        "file": "tokenizer_config.json",
+        "bytes": 1416,
+        "sha256": "0666eebf692422757e1dddf3c9fb1ded73ba3dc726c5828671fc89e45bf3609f"
+      },
+      {
+        "file": "special_tokens_map.json",
+        "bytes": 964,
+        "sha256": "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835"
+      },
+      {
+        "file": "config.json",
+        "bytes": 673,
+        "sha256": "c8ec081fdad2df991bf5abbf18418fec7a5cdaa421f60ffb060a30040b8c376f"
+      }
+    ],
+    "license_and_provenance": "Approved fixed public five-file manifest in docs/local-model-manifest.md; private unmodified test copies, no weights in Git/image, no shared-cache mutation or provider inference."
+  },
+  "final_database_snapshot": {
+    "advisory_waiters": 0,
+    "idle_transactions": 0,
+    "oldest_transaction_seconds": 0
+  },
+  "cleanup": {
+    "project": "graphstead-acceptance-5dcb7422",
+    "containers": 0,
+    "volumes": 0,
+    "networks": 0,
+    "receipt_root_removed": true,
+    "original_model_cache_removed": true,
+    "provision_receipt_removed": true,
+    "owned_browser_profiles_remaining": 0,
+    "bridge_processes_remaining": 0,
+    "slot_explicitly_released": true
+  },
+  "review": {
+    "reviewer": "sjungwon03-ai",
+    "prior_comment_no_actionable_p1_p2_p3": true,
+    "same_reviewer_integration_comment": "pending",
+    "overall_merge_ready": false,
+    "approval_merge_deploy_authorized": false
+  },
+  "remaining_limits": [
+    "C1 issue38 lock/denial failure and separate WSS handshake timeout remain unresolved integration blockers.",
+    "Earlier retained-M2 advisory wait/HTTP504 remains a distinct unexplained historical observation.",
+    "Rich callouts/toggles and unsupported Markdown stay source-only.",
+    "No real OS IME, physical touch drag, screen-reader audio or cross-browser certification.",
+    "A1 resource/fanout/backend fixes remain in their separate lanes; none imported here."
+  ]
+}
