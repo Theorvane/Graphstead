@@ -9,22 +9,33 @@ const page = process.argv[2];
 assert.ok(page, "Pass an isolated local Orca page ID or --source-only");
 const orca = process.env.ORCA_CLI_COMMAND || "orca";
 const run = (...args) => {
-  const result = JSON.parse(execFileSync(orca, [...args, "--json"], { encoding: "utf8" }));
+  const result = JSON.parse(execFileSync(orca, ["browser", ...args, "--json"], { encoding: "utf8" }));
   assert.equal(result.ok, true, JSON.stringify(result.error));
   return result.result;
 };
 const css = readFileSync("app/static/tokens.css", "utf8");
 const canonical = css.slice(0, css.indexOf("\n/* Graphstead compatibility aliases."));
 const sourceHash = createHash("sha256").update(canonical).digest("hex");
-assert.equal(sourceHash, "5ecdb4554cc0f62a914cf9985d26de795be9f80293adce72b7a5aa99d62a0250");
+assert.equal(sourceHash, "d0cf137e0362920fceb8433e53d89dadeebf74c4dfa3ee61a4a5510555e16418");
 const base = "758c41445a69c5e17016c3b1b6389f90106e4632";
 const assets = execFileSync("git", ["ls-tree", "-r", "--name-only", base, "app/static", "docs/assets"], { encoding: "utf8" })
   .trim().split("\n").filter((name) => /\.(svg|png)$/.test(name));
 const hashes = Object.fromEntries(assets.map((name) => {
   const bytes = readFileSync(name);
-  assert.deepEqual(bytes, execFileSync("git", ["show", `${base}:${name}`]));
+  if (name.endsWith(".svg")) {
+    const original = execFileSync("git", ["show", `${base}:${name}`], { encoding: "utf8" });
+    // Only the two authorized accent fills may change; all geometry/strokes,
+    // tile gradients, dimensions, opacity and accessibility text stay exact.
+    assert.equal(bytes.toString(), original.replaceAll("#FF6A4D", "#FF4D94").replaceAll("#F24E32", "#EA1C6F"));
+  }
   return [name, createHash("sha256").update(bytes).digest("hex")];
 }));
+for (const [name, size] of [["favicon-16.png", 16], ["favicon-32.png", 32], ["apple-touch-icon-180.png", 180], ["icon-192.png", 192], ["icon-512.png", 512]]) {
+  const bytes = readFileSync(`app/static/${name}`);
+  assert.equal(bytes.readUInt32BE(16), size);
+  assert.equal(bytes.readUInt32BE(20), size);
+  hashes[`app/static/${name}`] = createHash("sha256").update(bytes).digest("hex");
+}
 if (page === "--source-only") {
   console.log(JSON.stringify({ sourceHash, assets: hashes, pass: true }, null, 2));
   process.exit(0);
@@ -77,6 +88,7 @@ function inspect(theme) {
   pair("success", "--in", "--in-soft", 4.5);
   pair("warning", "--warn", "--warn-soft", 4.5);
   pair("danger", "--danger", "--danger-soft", 4.5);
+  pair("info", "--tv-info", "--tv-info-soft", 4.5);
   pair("keyword", "--ink", "--mark", 4.5);
   host.innerHTML = '<button class="btn pri">CTA</button><button class="btn pri" disabled>Disabled</button><span class="tag">Tag</span><div class="tree"><div aria-current="page"><div class="r">Current</div></div></div><div class="blk"><div class="milkdown"><div class="milkdown-slash-menu"><div class="menu-group"><h6>Group</h6><ul><li class="active">Slash</li></ul></div></div></div></div>';
   const selectors = [".btn.pri:not(:disabled)", ".btn:disabled", ".tag", ".tree .r", ".milkdown-slash-menu", ".milkdown-slash-menu li.active", ".milkdown-slash-menu h6"];
@@ -84,12 +96,19 @@ function inspect(theme) {
     const style = getComputedStyle(host.querySelector(selector));
     return [selector, { color: style.color, background: style.backgroundColor, shadow: style.boxShadow }];
   }));
-  const expected = theme === "dark" ? ["rgb(255, 106, 77)", "rgb(20, 20, 22)"] : ["rgb(198, 56, 31)", "rgb(255, 255, 255)"];
+  const expected = theme === "dark" ? ["rgb(255, 77, 148)", "rgb(20, 20, 22)"] : ["rgb(200, 19, 91)", "rgb(255, 255, 255)"];
   const cta = computed[selectors[0]];
   const palettePass = cta.background === expected[0] && cta.color === expected[1];
+  const neutrals = theme === "dark"
+    ? ["rgb(17, 17, 20)", "rgb(24, 24, 28)", "rgb(30, 31, 37)", "rgb(244, 244, 246)", "rgb(154, 156, 166)"]
+    : ["rgb(250, 250, 250)", "rgb(255, 255, 255)", "rgb(244, 244, 246)", "rgb(20, 20, 22)", "rgb(90, 92, 102)"];
+  const neutralPass = ["--ground", "--surface", "--raised", "--ink", "--ink-2"]
+    .every((token, index) => value(token) === neutrals[index]);
+  const disabledPass = computed[selectors[1]].background === value("--hover")
+    && computed[selectors[1]].color === value("--ink-off");
   const bodyWidth = document.documentElement.scrollWidth;
   host.remove();
-  return { theme, viewport: innerWidth, bodyWidth, rows, computed, palettePass, pass: palettePass && rows.every((row) => row.pass) && bodyWidth <= innerWidth };
+  return { theme, viewport: innerWidth, bodyWidth, rows, computed, palettePass, neutralPass, disabledPass, pass: palettePass && neutralPass && disabledPass && rows.every((row) => row.pass) && bodyWidth <= innerWidth };
 }
 
 const results = [];

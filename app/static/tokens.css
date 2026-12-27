@@ -1,20 +1,17 @@
-/* Theorvane Design System v1.0.0 — Signal Coral / Orange Family Theme
+/* Theorvane Design System v2.0.0 — Signal Magenta / Pink Family Theme
  * Derived directly from Graphstead (Diagonal Grid) and IAMRouter (Handoff).
  * Safe to adopt across Graphstead, IAMRouter, and OpenScene.
  */
 
 :root {
-  /* Core brand scales */
-  --tv-orange-50: #fff3f0;
-  --tv-orange-100: #ffe4dc;
-  --tv-orange-200: #ffc9ba;
-  --tv-orange-300: #ffa18a;
-  --tv-orange-400: #ff8066;
-  --tv-orange-500: #ff6a4d; /* Exact dark-logo coral/orange */
-  --tv-orange-600: #f24e32; /* Exact light-logo coral/orange */
-  --tv-orange-700: #c6381f; /* AA light primary button & text (5.27:1) */
-  --tv-orange-800: #b2301a; /* AA light hover & soft-badge ink (5.72:1) */
-  --tv-orange-950: #2a1916;
+  /* Owner-supplied Signal Magenta / Pink v2 brand palette. */
+  --tv-pink-300: #ff8ab8;
+  --tv-pink-400: #ff6ea8;
+  --tv-pink-500: #ff4d94;
+  --tv-pink-600: #ea1c6f;
+  --tv-pink-700: #c8135b;
+  --tv-pink-800: #b00f50;
+  --tv-pink-950: #2a121d;
 
   --tv-obsidian-950: #111114;
   --tv-obsidian-925: #141416;
@@ -30,20 +27,24 @@
   --tv-fg: #141416;
   --tv-fg-muted: #5a5c66;
 
-  --tv-accent: #c6381f;
-  --tv-accent-hover: #b2301a;
+  --tv-accent: #c8135b;
+  --tv-accent-hover: #b00f50;
   --tv-accent-fg: #ffffff;
-  --tv-accent-mark: #f24e32;
-  --tv-accent-soft: #fff1ed;
-  --tv-accent-soft-fg: #b2301a;
-  --tv-accent-soft-border: #ffc9ba;
-  --tv-ring: #f24e32;
+  --tv-accent-mark: #ea1c6f;
+  --tv-accent-soft: #fff0f6;
+  --tv-accent-soft-fg: #b00f50;
+  --tv-accent-soft-border: var(--tv-border);
+  --tv-ring: #ea1c6f;
 
-  /* Status tokens (never collapse errors/health into brand orange) */
-  --tv-success: #15803d;
-  --tv-warning: #b45309;
+  /* Status tokens (never collapse errors/health into brand accents) */
+  --tv-success: #157038;
+  --tv-warning: #9a4a06;
   --tv-danger: #b91c1c;
   --tv-info: #1d4ed8;
+  --tv-success-soft: #eefbf3;
+  --tv-warning-soft: #fef6e7;
+  --tv-danger-soft: #fef2f2;
+  --tv-info-soft: #eff6ff;
 
   /* Typography & geometry */
   --tv-font-sans: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -64,19 +65,23 @@
   --tv-fg: #f4f4f6;
   --tv-fg-muted: #9a9ca6;
 
-  --tv-accent: #ff6a4d;
-  --tv-accent-hover: #ff8066;
-  --tv-accent-fg: #141416; /* 6.50:1 AA (never white on #FF6A4D) */
-  --tv-accent-mark: #ff6a4d;
-  --tv-accent-soft: #2a1916;
-  --tv-accent-soft-fg: #ff947e;
-  --tv-accent-soft-border: #5c2b22;
-  --tv-ring: #ff6a4d;
+  --tv-accent: #ff4d94;
+  --tv-accent-hover: #ff6ea8;
+  --tv-accent-fg: #141416; /* Dark CTA ink; never white */
+  --tv-accent-mark: #ff4d94;
+  --tv-accent-soft: #2a121d;
+  --tv-accent-soft-fg: #ff8ab8;
+  --tv-accent-soft-border: var(--tv-border);
+  --tv-ring: #ff4d94;
 
   --tv-success: #4ade80;
   --tv-warning: #fbbf24;
   --tv-danger: #f87171;
   --tv-info: #60a5fa;
+  --tv-success-soft: #21382c;
+  --tv-warning-soft: #3d3016;
+  --tv-danger-soft: #46201d;
+  --tv-info-soft: #172b46;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -89,23 +94,27 @@
     --tv-fg: #f4f4f6;
     --tv-fg-muted: #9a9ca6;
 
-    --tv-accent: #ff6a4d;
-    --tv-accent-hover: #ff8066;
+    --tv-accent: #ff4d94;
+    --tv-accent-hover: #ff6ea8;
     --tv-accent-fg: #141416;
-    --tv-accent-mark: #ff6a4d;
-    --tv-accent-soft: #2a1916;
-    --tv-accent-soft-fg: #ff947e;
-    --tv-accent-soft-border: #5c2b22;
-    --tv-ring: #ff6a4d;
+    --tv-accent-mark: #ff4d94;
+    --tv-accent-soft: #2a121d;
+    --tv-accent-soft-fg: #ff8ab8;
+    --tv-accent-soft-border: var(--tv-border);
+    --tv-ring: #ff4d94;
 
     --tv-success: #4ade80;
     --tv-warning: #fbbf24;
     --tv-danger: #f87171;
     --tv-info: #60a5fa;
+  --tv-success-soft: #21382c;
+  --tv-warning-soft: #3d3016;
+  --tv-danger-soft: #46201d;
+  --tv-info-soft: #172b46;
   }
 }
 
-/* Graphstead compatibility aliases. Canonical kit above is unchanged.
+/* Graphstead compatibility aliases. Neutrals retain the supplied v1 kit; v2 accents/statuses follow owner item1806.
    Control boundaries use muted foreground, never the decorative border tokens.
    --in remains semantic green; keyword highlights remain amber. */
 :root {
@@ -117,9 +126,9 @@
   --out: var(--tv-accent); --out-hover: var(--tv-accent-hover);
   --out-soft: var(--tv-accent-soft); --on-out: var(--tv-accent-fg);
   --brand: var(--tv-accent-mark); --focus: var(--tv-ring);
-  --in: var(--tv-success); --in-soft: var(--tv-bg);
-  --mark: #ffe08a; --danger: var(--tv-danger); --danger-soft: #fbe6ea;
-  --warn: var(--tv-warning); --warn-soft: #fcefd4;
+  --in: var(--tv-success); --in-soft: var(--tv-success-soft);
+  --mark: #ffe08a; --danger: var(--tv-danger); --danger-soft: var(--tv-danger-soft);
+  --warn: var(--tv-warning); --warn-soft: var(--tv-warning-soft);
   --shadow: 0 1px 2px #1414161a, 0 14px 36px #14141629; --scrim: #14141673;
   --font:"Pretendard Variable",Pretendard,"Apple SD Gothic Neo","Noto Sans KR","Malgun Gothic",system-ui,sans-serif;
   --mono:"SF Mono",ui-monospace,"D2Coding",Menlo,Consolas,"Apple SD Gothic Neo",monospace;
@@ -130,12 +139,12 @@
   --fast:120ms; --ease:cubic-bezier(.2,.7,.2,1);
   --r-mark:4px; --r-tag:6px; --r-card:14px; --r-full:999px;
 }
-:root[data-theme=dark] { color-scheme:dark; --in-soft:#21382c; --mark:#665212;
-  --danger-soft:#46201d; --warn-soft:#3d3016;
+:root[data-theme=dark] { color-scheme:dark; --in-soft:var(--tv-success-soft); --mark:#665212;
+  --danger-soft:var(--tv-danger-soft); --warn-soft:var(--tv-warning-soft);
   --shadow:0 1px 2px #0008,0 14px 36px #000a; --scrim:#0009;
 }
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;
-  --in-soft:#21382c; --mark:#665212; --danger-soft:#46201d; --warn-soft:#3d3016;
+  --in-soft:var(--tv-success-soft); --mark:#665212; --danger-soft:var(--tv-danger-soft); --warn-soft:var(--tv-warning-soft);
   --shadow:0 1px 2px #0008,0 14px 36px #000a; --scrim:#0009;
 }}
 @media (pointer:coarse),(max-width:699px){:root{--row:44px;--control:44px}}

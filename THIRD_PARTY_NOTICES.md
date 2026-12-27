@@ -4,10 +4,10 @@ No project-wide license has been selected for Graphstead. This file does not gra
 a license to first-party source or choose a license on the owner's behalf.
 
 The active neutral and accent stylesheet adopts the owner-supplied Theorvane
-Design System v1.0.0 Signal Coral / Orange family kit directly. Its canonical
-CSS is preserved verbatim at the start of `app/static/tokens.css`; Graphstead
+Design System v1.0.0 neutral kit with the owner-supplied Signal Magenta / Pink v2
+accent and status delta. The complete derived token source is at the start of `app/static/tokens.css`; Graphstead
 compatibility aliases follow it. Token provenance and SHA-256 source fingerprints
-are recorded in `docs/signal-orange.md`. This does not select a project license
+are recorded in `docs/signal-magenta.md`. This does not select a project license
 or grant rights beyond those provided by the owner.
 
 The earlier Catppuccin palette is no longer used by the active token stylesheet.
