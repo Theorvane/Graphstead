@@ -58,7 +58,7 @@ async function api(method, path, body) {
   });
 }
 async function open(body, name = "Editor check") {
-  const note = await api("POST", "/notes", { title: `${name} ${Date.now()} ${created.length}`, body });
+  const note = await api("POST", "/notes", { title: name === "Product: Block editor field notes" ? name : `${name} ${Date.now()} ${created.length}`, body });
   created.push(note.id);
   act("goto", "--url", `${proxy}/?note=${note.id}`);
   wait("#blocks");
@@ -90,7 +90,7 @@ report.contrast = [];
 function contrastProbe(selector, kind) {
   const el = document.querySelector(selector);
   if (!el || !el.getClientRects().length) throw Error("Missing contrast surface " + selector);
-  const rgba = s => { const v = s.match(/[\d.]+/g).map(Number); return [v[0],v[1],v[2],v[3] ?? 1]; };
+  const rgba = s => { const v = s.match(/[\d.]+/g).map(Number), scale=s.startsWith("color(srgb ")?255:1; return [v[0]*scale,v[1]*scale,v[2]*scale,v[3] ?? 1]; };
   const blend = (top, bottom) => top.slice(0,3).map((v,i) => v*top[3]+bottom[i]*(1-top[3]));
   let background = [255,255,255];
   const ancestors = []; for(let n=el;n;n=n.parentElement) ancestors.unshift(n);
@@ -121,6 +121,7 @@ try {
     act("viewport", "--width", String(width), "--height", width === 390 ? "844" : "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
     for (const theme of ["light", "dark"]) {
       act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
+      if (!baseline && width === 1440) act("fill", "--selector", '#side .filter input', "--value", "Block editor field notes");
       if (read('document.documentElement.dataset.theme') !== theme) {
         if (width === 390) click('[aria-label="Toggle sidebar"]');
         click(width === 390 ? '.drawer .account-strip button:first-child' : '#side .account-strip button:first-child');
@@ -133,7 +134,8 @@ try {
       // The CLI returns an owned PNG path, copied by the outer evidence collector.
       if (!baseline) {
         measure('.blk[data-t="p"] .block-add',"control");
-        measure('.blk[data-t="p"] .block-handle',"control");
+        if(width === 1440) measure('.blk[data-t="p"] .block-handle',"control");
+        else check("touch uses actual move menu instead of a drag-only grip", read('getComputedStyle(document.querySelector(\'.blk[data-t="p"] .block-handle\')).display==="none"'));
         measure('.blk[data-t="p"] .block-action-trigger',"control");
         act("focus","--selector",'.blk[data-t="p"] .block-add'); key("Tab");
         measure('.blk[data-t="p"] .block-action-trigger',"focus");
@@ -167,9 +169,18 @@ try {
         check(`${width} ${theme} selected text keeps its neutral language`, read('document.querySelector(".editor").getAttribute("lang")==="" && document.querySelector(".block-editor-session").lang==="en"'));
         // Return to the saved synthetic sample before the next matrix case.
         act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
+        click('.blk[data-t="code"] [data-block-body]'); wait('.cm-content');
+        check(`${width} ${theme} code language and copy are actual controls`, read('!!document.querySelector(".milkdown-code-block .language-button") && !!document.querySelector(".milkdown-code-block .copy-button")'));
+        measure('.milkdown-code-block .language-button');
+        measure('.milkdown-code-block .copy-button');
+        check(`${width} ${theme} CodeMirror styles use current CSP nonce`, read('(()=>{const s=[...document.querySelectorAll("style")].filter(n=>n.textContent.includes(".cm-editor"));return s.length>0 && s.every(n=>n.nonce===document.querySelector(\'meta[name="style-nonce"]\').content)})()'));
+        report.captures.push({width,theme,surface:"code",capture:act("screenshot")});
+        key("Escape");
       }
     }
   }
+  report.console = act("console", "--limit", "50");
+  check("no CSP style rejection in captured console", !JSON.stringify(report.console).includes("Refused to apply inline style"));
   report.passed = true;
 } catch (error) {
   report.failures.push(error.message); report.passed = false; throw error;

@@ -13,6 +13,7 @@ import {
   type BlockRange,
 } from "./block-session";
 import { Crepe } from "@milkdown/crepe";
+import { EditorView as CodeMirrorView } from "@codemirror/view";
 import { renderBlockMenu } from "./block-menu";
 import "./block-editor.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
@@ -114,6 +115,7 @@ function SliceEditor({
         event.stopImmediatePropagation();
     };
     window.addEventListener("keydown", guardComposition, true);
+    const styleNonce = document.querySelector<HTMLMetaElement>('meta[name="style-nonce"]')?.content;
     const instance = new Crepe({
       root: root.current,
       defaultValue: initial.current,
@@ -145,7 +147,10 @@ function SliceEditor({
           strikethroughLabel: "Strikethrough",
           linkLabel: "Link",
         },
-        [Crepe.Feature.CodeMirror]: { onCopy: () => setCopyStatus("Code copied.") },
+        [Crepe.Feature.CodeMirror]: {
+          onCopy: () => setCopyStatus("Code copied."),
+          extensions: styleNonce ? [CodeMirrorView.cspNonce.of(styleNonce)] : [],
+        },
         [Crepe.Feature.Table]: { selectCellOnClick: false },
       },
     });
