@@ -3,6 +3,7 @@ import hashlib
 import time
 import uuid
 from contextlib import contextmanager
+from psycopg.errors import LockNotAvailable, QueryCanceled
 
 from .domain.collaboration import MAX_LOG, MAX_STATE, SyncError, decode, encode, frontier
 from .infra.collaboration_codec import run_codec
@@ -45,16 +46,32 @@ def authorize(c, scope, note_id, action='read'):
 
 @contextmanager
 def transaction(scope, note_id, action='read', exclusive=True):
-    with db() as c:
-        c.execute("SET LOCAL lock_timeout='3s'")
-        c.execute("SET LOCAL statement_timeout='10s'")
-        name = 'pg_advisory_xact_lock' if exclusive else 'pg_advisory_xact_lock_shared'
-        c.execute('SELECT '+name+'(%s)', (POLICY_LOCK,))
-        authorize(c, scope, note_id, action)
-        yield c
-        # The DB context commits synchronously immediately after this final
-        # authorization. No stamp/query/await is allowed between it and commit.
-        authorize(c, scope, note_id, action)
+    try:
+        with db() as c:
+            c.execute("SET LOCAL lock_timeout='3s'")
+            c.execute("SET LOCAL statement_timeout='10s'")
+            name = 'pg_advisory_xact_lock' if exclusive else 'pg_advisory_xact_lock_shared'
+            c.execute('SELECT '+name+'(%s)', (POLICY_LOCK,))
+            authorize(c, scope, note_id, action)
+            yield c
+            # The DB context commits synchronously immediately after this final
+            # authorization. No stamp/query/await is allowed between it and commit.
+            authorize(c, scope, note_id, action)
+    except (LockNotAvailable, QueryCanceled):
+        # Only known DB deadlines become a retryable protocol error. Never echo
+        # driver text or turn contention into a grant/commit acknowledgement.
+        raise SyncError('storage_unavailable') from None
+
+
+def owner_preflight(scope, note_id):
+    # Denial needs no mutation lock. This check is not a grant: enable repeats
+    # live authorization and admin checks inside the original exclusive gate.
+    try:
+        with db() as c:
+            authorize(c, scope, note_id, 'write')
+            scope.admin(c)
+    except (LockNotAvailable, QueryCanceled):
+        raise SyncError('storage_unavailable') from None
 
 
 def document(c, note_id, epoch=None):
@@ -89,6 +106,7 @@ def capability(scope, note_id):
 
 
 def enable(scope, note_id, expected):
+    owner_preflight(scope, note_id)
     with transaction(scope, note_id, 'write') as c:
         scope.admin(c)
         note = c.execute('SELECT * FROM notes WHERE id=%s FOR UPDATE', (note_id,)).fetchone()
