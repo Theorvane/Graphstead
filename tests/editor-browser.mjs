@@ -102,7 +102,7 @@ try {
     if (process.env.GRAPHSTEAD_RECONCILIATION) {
       await open("Brand theme acceptance.", "Brand acceptance");
       for (let i = 0; i < 2; i++) {
-        if(width === 390) click('button[aria-label="Toggle sidebar"]'); click('.account-strip button:first-child'); if(width === 390) click('button[aria-label="Close sidebar"]');
+        if(width === 390) click('button[aria-label="Toggle sidebar"]'); click(width === 390 ? '.drawer .account-strip button:first-child' : '#side .account-strip button:first-child'); if(width === 390) click('.drawer button[aria-label="Close sidebar"]');
         check(`${width}px theme selects its matching brand asset`, read('(()=>{const dark=document.documentElement.dataset.theme==="dark";const expected=dark?".brand-mark-dark":".brand-mark-light";const other=dark?".brand-mark-light":".brand-mark-dark";return [...document.querySelectorAll(expected)].every(n=>getComputedStyle(n).display!=="none"&&n.complete&&n.naturalWidth>0)&&[...document.querySelectorAll(other)].every(n=>getComputedStyle(n).display==="none")})()'));
       }
       if (width === 390) {
@@ -253,7 +253,7 @@ try {
     await api("PUT", `/notes/${hidden}/permissions`, { restricted: true, parent_id: null, grants: [] });
     const password = randomBytes(24).toString("base64url");
     const member = await api("POST", "/workspace/users", { username: "Synthetic reconciliation member", password, role: "editor" });
-    click('button[aria-label="Toggle sidebar"]'); click('[aria-label="Account menu"]'); click('[role="menuitem"]'); wait('input[name="password"]');
+    click('button[aria-label="Toggle sidebar"]'); click('.drawer [aria-label="Account menu"]'); click('[role="menuitem"]'); wait('input[name="password"]');
     command(["fill", "--page", page, "--selector", 'input[name="username"]', "--value-stdin"], member.username);
     command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], password);
     click('button[type="submit"]'); wait("#app");

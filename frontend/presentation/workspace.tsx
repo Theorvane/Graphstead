@@ -849,6 +849,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       if (
         mod &&
         ["b", "i"].includes(e.key.toLowerCase()) &&
+        (e.target as HTMLElement | null)?.id !== "note-title" &&
         !(e.target as HTMLElement | null)?.isContentEditable
       ) {
         e.preventDefault();
@@ -984,7 +985,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             className="icon"
             onClick={() => {
               setDrawer(false);
-              if (!matchMedia("(max-width:699px)").matches) setSideClosed(true);
+              if (!matchMedia("(max-width:699px)").matches) {
+                setSideClosed(true);
+                requestAnimationFrame(() =>
+                  document
+                    .querySelector<HTMLButtonElement>('.top [aria-label="Toggle sidebar"]')
+                    ?.focus(),
+                );
+              }
             }}
           />
         </header>
@@ -1123,7 +1131,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                           <Icon name="note" />
                           <span>{n.title}</span>
                           <Button
-                            className="icon row-action"
+                            className="icon row-action subpage-action"
                             icon="plus"
                             disabled
                             label="Create subpage — unavailable in this client"
@@ -1468,7 +1476,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             setDirty(true);
           }}
           onKeyDown={(e) => {
-            if (e.key === "Enter") e.preventDefault();
+            if (e.key === "Enter" && !isComposing(e)) e.preventDefault();
           }}
         />
         <div className="page-metadata" aria-label="Page metadata">
