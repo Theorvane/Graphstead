@@ -53,3 +53,7 @@ def migrate(c):
         from .collaboration_migration import migrate as migrate_collaboration
         migrate_collaboration(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(9)')
+    if 10 not in done:
+        from .knowledge_migration import migrate as migrate_knowledge
+        migrate_knowledge(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(10)')

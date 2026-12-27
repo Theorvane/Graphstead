@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from .store import db,graph
 from .markdown import md
 from . import jev
+from neo4j import unit_of_work
 RULE='local-markdown-signals-v1'
 def labels(values):
     if not isinstance(values,list) or len(values)>20:raise ValueError('At most 20 labels are allowed')
@@ -106,6 +107,7 @@ def reconcile(c,note):
             c.execute('INSERT INTO derived_relations(source,target,source_rev,target_rev,policy_rev,provider,rule_version,provenance,applied) VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s)',(nid,pid,note['rev'],rev,policy['rev'],provider,RULE,json.dumps(relation_provenance),when))
             relationships.append({'id':pid,'rev':rev})
     with graph() as g:
+        @unit_of_work(timeout=10)
         def write(tx):
             tx.run('MATCH (n:Note {id:$id})-[r:RELATED]->(b) WHERE NOT b.id IN $targets DELETE r',id=nid,targets=[p['id'] for p in relationships]).consume()
             tx.run('MATCH (n:Note {id:$id})-[r:MANUAL_RELATED]->(b) WHERE NOT b.id IN $targets DELETE r',id=nid,targets=[str(x) for x in manual['related']]).consume()
