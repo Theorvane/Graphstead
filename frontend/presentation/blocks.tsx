@@ -565,6 +565,7 @@ export function Blocks({
     <div
       className={"md" + (empty ? " empty-document" : "")}
       id="blocks"
+      data-document-key={documentKey}
       role="list"
       aria-label="문서 블록"
       onPointerDownCapture={(event) => {

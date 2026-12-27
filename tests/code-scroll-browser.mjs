@@ -19,6 +19,7 @@ if (process.argv.includes("--serve")) {
     import { createRoot } from 'react-dom/client';
     import { Blocks } from './presentation/blocks';
     import { EditorView } from '@codemirror/view';
+    import { resetNoteScroll } from './presentation/note-scroll';
     import '../app/static/tokens.css'; import '../app/static/components.css';
     import '../app/static/workspace.css'; import '../app/static/integration.css';
     const sample=${JSON.stringify(sample)};
@@ -33,9 +34,11 @@ if (process.argv.includes("--serve")) {
     };
     function App(){const [raw,setRaw]=useState(sample),[epoch,setEpoch]=useState(0);
       window.resetProbe=()=>{setRaw(sample);setEpoch(n=>n+1)};window.probeRaw=raw;
+      window.probeCurrentContext={noteId:String(epoch),epoch};
+      window.captureNavigationFrame=()=>{const target={noteId:String(epoch),epoch};window.releaseNavigationFrame=()=>new Promise(resolve=>requestAnimationFrame(()=>resolve(resetNoteScroll(document.querySelector('main'),target,window.probeCurrentContext))))};
       window.probeCode=()=>{const view=EditorView.findFromDOM(document.querySelector('.cm-editor'));return {head:view.state.selection.main.head,hasFocus:view.hasFocus,coords:view.coordsAtPos(view.state.selection.main.head)}};
-      useEffect(()=>{window.probeNavigationReady=false;requestAnimationFrame(()=>{document.querySelector('.scroll').scrollTop=0;window.probeNavigationReady=true})},[epoch]);
-      return <main className="probe-shell"><header className="probe-header">Synthetic workspace geometry</header>
+      useEffect(()=>{window.probeNavigationReady=false;requestAnimationFrame(()=>{resetNoteScroll(document.querySelector('main'),{noteId:String(epoch),epoch},window.probeCurrentContext);window.probeNavigationReady=true})},[epoch]);
+      return <main className="probe-shell"><header className="probe-header" tabIndex={0}>Synthetic workspace geometry</header>
         <div className="scroll"><div className="page"><div className="probe-heading"><p>Product</p><h1>Product: Block editor field notes</h1><p>88 source words · Revision 1</p></div>
           <Blocks key={epoch} documentKey={String(epoch)} raw={raw} setRaw={setRaw} api={async(_,o)=>({html:o.body.blocks.map(preview)})}/>
         </div></div><footer className="probe-footer">Synthetic status and toolbar geometry</footer></main>;
@@ -61,11 +64,12 @@ if (process.argv.includes("--serve")) {
   report.scriptResponse=await fetch(url+"/probe.js").then(async r=>({status:r.status,start:(await r.text()).slice(0,180)}));
   const act=(...args)=>command([args[0],"--page",page,...args.slice(1)]);
   const read=expression=>JSON.parse(act("eval","--expression",`JSON.stringify(${expression})`).result);
+  const releaseFrame=()=>JSON.parse(act("eval","--expression","(async()=>JSON.stringify(await window.releaseNavigationFrame()))()").result);
   const snapshot=()=>read(`(()=>{const rect=n=>{const r=n?.getBoundingClientRect();return r&&{top:r.top,bottom:r.bottom,left:r.left,right:r.right,height:r.height,width:r.width}};let n=document.querySelector('.cm-content')||document.querySelector('.blk[data-t="code"]');const ancestors=[];while(n){const s=getComputedStyle(n);ancestors.push({tag:n.tagName,class:n.className,rect:rect(n),scrollTop:n.scrollTop,scrollHeight:n.scrollHeight,clientHeight:n.clientHeight,overflow:s.overflow,overflowY:s.overflowY,position:s.position,transform:s.transform,scrollPadding:s.scrollPadding,scrollBehavior:s.scrollBehavior});n=n.parentElement}return {userAgent:navigator.userAgent,documentHasFocus:document.hasFocus(),viewport:{width:innerWidth,height:innerHeight,visual:visualViewport&&{height:visualViewport.height,offsetTop:visualViewport.offsetTop,pageTop:visualViewport.pageTop,scale:visualViewport.scale}},scroll:rect(document.querySelector('.scroll')),content:rect(document.querySelector('.cm-content')),tools:rect(document.querySelector('.milkdown-code-block .tools')),active:document.activeElement?.className,ancestors}})()`);
   try {
     profile=command(["tab","profile","create","--label","M2 isolated code scroll","--scope","isolated"]).profile.id;
     page=command(["tab","create","--url",url,"--profile",profile]).browserPageId;
-    for(const width of [390,1440])for(const theme of ["light","dark"]){
+    for(const width of [390,1440])for(const theme of ["light","dark"])for(const activation of ["pointer","keyboard"]){
       act("viewport","--width",String(width),"--height",width===390?"844":"900","--scale","1",...(width===390?["--mobile"]:[]));
       act("goto","--url",url);act("wait","--selector",'.blk[data-t="code"] pre code');
       act("eval","--expression",`document.documentElement.dataset.theme=${JSON.stringify(theme)}`);
@@ -84,24 +88,45 @@ if (process.argv.includes("--serve")) {
       act("goto","--url",url);act("wait","--selector",'.blk[data-t="code"] pre code');
       act("wait","--fn","window.probeNavigationReady===true");
       act("eval","--expression","new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
-      const entry={theme,width,stages:[]};report.cases.push(entry);
+      const entry={theme,width,activation,stages:[]};report.cases.push(entry);
+      act("click","--selector",".probe-header");
+      act("eval","--expression","document.querySelector('.scroll').scrollTop=120;window.captureNavigationFrame()");
+      entry.normalReset=releaseFrame()&&read("document.querySelector('.scroll').scrollTop")===0;
+      act("eval","--expression","document.querySelector('.scroll').scrollTop=120;window.captureNavigationFrame();window.probeCurrentContext={noteId:'different-note',epoch:0}");
+      entry.staleNoteIgnored=!releaseFrame()&&read("document.querySelector('.scroll').scrollTop")===120;
+      act("eval","--expression","window.probeCurrentContext={noteId:'0',epoch:0};window.captureNavigationFrame();window.probeCurrentContext={noteId:'0',epoch:1}");
+      entry.staleEpochIgnored=!releaseFrame()&&read("document.querySelector('.scroll').scrollTop")===120;
+      act("eval","--expression","window.probeCurrentContext={noteId:'0',epoch:0};window.captureNavigationFrame();document.querySelector('#blocks').dataset.documentKey='old-rendered-note'");
+      entry.staleDomIgnored=!releaseFrame()&&read("document.querySelector('.scroll').scrollTop")===120;
+      act("eval","--expression","document.querySelector('#blocks').dataset.documentKey='0';window.captureNavigationFrame()");
+      releaseFrame();
       entry.stages.push({stage:"before focus",...snapshot()});
-      act("focus","--selector",'.blk[data-t="code"]');entry.stages.push({stage:"row focus",...snapshot()});
-      act("keypress","--key","Enter");act("wait","--selector",".cm-content");
+      act("eval","--expression","window.captureNavigationFrame()");
+      if(activation==="pointer"){
+        act("focus","--selector",'.blk[data-t="code"]');
+        const point=read('(()=>{const n=document.querySelector(\'.blk[data-t="code"] pre code\').firstChild,r=document.createRange();r.setStart(n,0);r.collapse(true);const b=r.getBoundingClientRect();return {x:b.x+.5,y:b.y+b.height/2}})()');
+        act("mouse","click","--x",String(point.x),"--y",String(point.y));
+      }else{
+        act("eval","--expression","document.querySelector('.blk[data-t=\"code\"]').previousElementSibling.focus()");
+        act("keypress","--key","ArrowDown");
+        entry.keyboardRowResetSkipped=!releaseFrame();
+        act("eval","--expression","window.captureNavigationFrame()");
+        act("keypress","--key","Enter");
+      }
+      act("wait","--selector",".cm-content");
       entry.stages.push({stage:"editor ready",...snapshot()});
+      act("type","--input","X");
+      act("wait","--fn","window.probeRaw.includes('X// Keep every observation.')");
+      entry.pendingFrameYielded=!releaseFrame();
+      entry.afterPendingFrame=snapshot();
+      entry.caretAndSource=read("window.probeRaw")===sample.replace("// Keep every observation.","X// Keep every observation.");
+      const firstCaret=read("window.probeCode()");
+      entry.firstCaretPreserved=firstCaret.head===1&&firstCaret.hasFocus;
       for(const delay of [50,250]){await new Promise(resolve=>setTimeout(resolve,delay));entry.stages.push({stage:`after ${delay}ms`,...snapshot()});}
-      entry.capture=act("screenshot");
-      entry.afterCapture=snapshot();
       const final=entry.stages.at(-1);
       const scroller=final.ancestors.find(n=>n.class==="cm-scroller");
       entry.bounds=[scroller?.rect,final.tools].every(r=>r&&r.top>=final.scroll.top&&r.bottom<=final.scroll.bottom&&r.left>=0&&r.right<=width);
       entry.intrinsicCodeContained=scroller?.overflow==="auto"&&read('document.documentElement.scrollWidth===innerWidth && document.querySelector(".scroll").scrollWidth===document.querySelector(".scroll").clientWidth');
-      const point=read("window.probeCode().coords");
-      act("mouse","click","--x",String(point.left+.5),"--y",String((point.top+point.bottom)/2));
-      entry.beforeInput=snapshot();
-      act("type","--input","X");
-      act("wait","--fn","window.probeRaw.includes('X// Keep every observation.')");
-      entry.caretAndSource=read("window.probeRaw")===sample.replace("// Keep every observation.","X// Keep every observation.");
       act("keypress","--key","ArrowDown");act("keypress","--key","End");
       act("wait","--fn","document.querySelector('.cm-scroller').scrollLeft>0");
       const right=read("document.querySelector('.cm-scroller').scrollLeft");
@@ -116,14 +141,14 @@ if (process.argv.includes("--serve")) {
       const cursor=read("window.probeCode()"), viewport=read("(()=>{const r=document.querySelector('.cm-scroller').getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,scrollLeft:document.querySelector('.cm-scroller').scrollLeft}})()");
       entry.lastColumn={cursor,viewport,passed:viewport.scrollLeft>0&&cursor.coords.left>=viewport.left&&cursor.coords.right<=viewport.right&&cursor.coords.top>=viewport.top&&cursor.coords.bottom<=viewport.bottom};
       entry.exactLongCode=read("window.probeRaw")===sample.replace("// Keep every observation.","X// Keep every observation.").replace(codeLine,codeLine+"Z");
-      // Negative timing control: the existing workspace navigation callback
-      // resets this container on a frame. Activating before that pending frame
-      // can undo focus scrolling; the normal sequence above awaits readiness.
+      // Negative control retains the unguarded old behavior, proving that the
+      // test geometry can detect the product race rather than cropping it out.
       act("eval","--expression","new Promise(resolve=>requestAnimationFrame(()=>{document.querySelector('.scroll').scrollTop=0;resolve(true)}))");
       entry.lateNavigationReset=snapshot();
       if(width===390)entry.lateResetReproducesHiddenCode=entry.lateNavigationReset.content.top>=entry.lateNavigationReset.scroll.bottom;
+      entry.capture=act("screenshot");
     }
-    report.passed=report.cases.every(c=>c.bounds&&c.intrinsicCodeContained&&c.caretAndSource&&c.keyboardScroll.passed&&c.lastColumn.passed&&c.exactLongCode&&(c.width!==390||c.lateResetReproducesHiddenCode));
+    report.passed=report.cases.every(c=>c.normalReset&&c.staleNoteIgnored&&c.staleEpochIgnored&&c.staleDomIgnored&&c.pendingFrameYielded&&c.firstCaretPreserved&&(c.activation!=="keyboard"||c.keyboardRowResetSkipped)&&c.bounds&&c.intrinsicCodeContained&&c.caretAndSource&&c.keyboardScroll.passed&&c.lastColumn.passed&&c.exactLongCode&&(c.width!==390||c.lateResetReproducesHiddenCode));
     console.log(JSON.stringify(report.cases.map(c=>({theme:c.theme,bounds:c.bounds,stages:c.stages.map(s=>({stage:s.stage,scroll:s.scroll,content:s.content,tools:s.tools}))})),null,2));
   }catch(error){
     report.failure=error.message;report.requests=requests;
