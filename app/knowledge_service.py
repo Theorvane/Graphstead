@@ -7,6 +7,10 @@ from .domain.knowledge import state, MAX_ATTEMPTS
 
 def status(nid, scope):
     with db() as c:
+        # Reauthorization and the response stamp must describe one live policy
+        # snapshot. Stamping after an intervening revocation would bless stale
+        # metadata with the new epoch and bypass the buffered response barrier.
+        c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
         scope.require(nid, connection=c)
         note = c.execute('SELECT rev,indexed FROM notes WHERE id=%s AND NOT deleted', (nid,)).fetchone()
         if not note:

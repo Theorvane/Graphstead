@@ -236,5 +236,37 @@ class KnowledgeSQL(unittest.TestCase):
         self.assertFalse(errors)
         self.assertTrue(revoked.is_set())
 
+    def test_status_cannot_stamp_revoked_metadata_with_new_policy_epoch(self):
+        authorized = threading.Event(); release = threading.Event(); revoked = threading.Event()
+        errors = []; result = []; stamp = {}
+        class PausedScope(AccessScope):
+            def require(inner, *args, **kwargs):
+                value = super().require(*args, **kwargs)
+                authorized.set()
+                if not release.wait(5): raise AssertionError('fixture release timed out')
+                return value
+        scope = PausedScope(Principal(OWNER, DEFAULT), state=stamp)
+        def expose():
+            try: result.append(knowledge_service.status(self.nid, scope))
+            except BaseException as error: errors.append(type(error).__name__)
+        def revoke():
+            try:
+                with self.db() as c:
+                    c.execute('UPDATE notes SET restricted=true WHERE id=%s', (self.nid,))
+                revoked.set()
+            except BaseException as error: errors.append(type(error).__name__)
+        reader = threading.Thread(target=expose); reader.start()
+        self.assertTrue(authorized.wait(5))
+        writer = threading.Thread(target=revoke); writer.start()
+        self.assertFalse(revoked.wait(.1))
+        release.set(); reader.join(5); writer.join(5)
+        self.assertFalse(reader.is_alive() or writer.is_alive())
+        self.assertFalse(errors)
+        self.assertTrue(result and revoked.is_set())
+        with self.db() as c:
+            # Existing PolicyBoundary compares these epochs and rejects this
+            # buffered response after the later revocation commits.
+            self.assertLess(stamp['policy_version'], access.version(c))
+
 
 if __name__ == '__main__': unittest.main()

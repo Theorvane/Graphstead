@@ -114,7 +114,9 @@ class KnowledgeContracts(unittest.TestCase):
         class Deny:
             def require(self, *args, **kwargs): raise HTTPException(404)
         class DB:
-            def execute(self, *args): raise AssertionError('unauthorized query')
+            def execute(self, sql, *args):
+                if sql.startswith('SELECT pg_advisory_xact_lock_shared'):return Rows()
+                raise AssertionError('unauthorized query')
         with patch.object(knowledge_service, 'db', return_value=nullcontext(DB())):
             with self.assertRaises(HTTPException): knowledge_service.status(NOTE['id'], Deny())
         for action, revision in [('other', 3), ('retry', True), ('cancel', None)]:
