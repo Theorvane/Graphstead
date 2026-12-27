@@ -1,0 +1,220 @@
+{
+  "sourceHead": "908d588f0153d18c6abca2562e04d8cb1c7eb777",
+  "sourceFiles": {
+    "frontend/contracts/collaboration.ts": "55cc4228c4999be9d5c9d9e94754ffe97af9ba2881c6ff40bfe861de615895ff",
+    "frontend/adapters/web/collaboration-codec.ts": "e679843afbe334d248edfdcf53c4dcd57bc058b239996a133fbcde19b41f46b2",
+    "frontend/adapters/web/collaboration-source.ts": "80b904d41224676808c3af24c4c49a1d7dedfabe80154a39f5e4dbb7c2aa8a69",
+    "frontend/adapters/web/collaboration-session.ts": "2552c172d6a8655cf0fb8a923d04757aa4ca659c785ac43f4c7bde5bb69d1a2b",
+    "frontend/adapters/web/collaboration-socket.ts": "a66375fa3bccc43abd8469f004f2c5e678687b4dc3c6a72c8cc77fd99d7e4fce",
+    "frontend/adapters/web/collaboration-outbox.ts": "d615bc56943e2afb011e5c73f13028e0f32319f516fa8f0f3021ff24e650d6c4",
+    "frontend/adapters/web/collaboration-tabs.ts": "a681942dc359b530259eea37b3d56dddc68943031a87bc7f0c0a1d4210b35b76",
+    "frontend/presentation/collaboration-binding.tsx": "dfe6faaa417c475cb0671832659317f6311813df9cad0ae99ccbbff44c67ccc1",
+    "frontend/presentation/collaboration-sync-status.tsx": "5c6d61eed3cf92e122d7440d9f5d393368164aca1bb1f7475486f949081d4362",
+    "frontend/package.json": "efbad4a3d2e06677ff68c2870201c1eaacbf2e9999288221c66a03d50b892506",
+    "frontend/package-lock.json": "ce19d1a9a9780ea209b450a5a170805324183bc6055e7e861eecb677ac47b034",
+    "scripts/check-boundaries.mjs": "9e814fe4fc9cbafd1bf77e206698a28b6b223c2703ba59331465985eb04c69bc",
+    "tests/boundary-enforcement.mjs": "c27eec2d7bae5ea6f98f938a2feb376803b4fa6392735197b8c3de6a3988573d",
+    "tests/collaboration-client.mjs": "db7874600a80a75f53055e63c605425d5c81138ac9939dcec0861fd09d46e8f3",
+    "tests/collaboration-browser-server.mjs": "3994c825dcaae6608298e6b9073db1f67bc9ba8158bdcf147f5cbd8e8bc412e7",
+    "tests/collaboration-browser.mjs": "0569186acb340b615858799848b67adc5852af27c3b9106893b6b2fa1174dab7"
+  },
+  "browserEngine": [
+    "Chrome/156.0.8078.159",
+    "Electron/45.8.2"
+  ],
+  "fixture": "isolated component; simulated C1 frames/authorization, real browser and IndexedDB",
+  "regressionScenarios": [
+    {
+      "name": "read authorization 1 / purge",
+      "checks": [
+        {
+          "name": "read authorization 1 / purge rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "read authorization 1 / purge releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "read authorization 1 / purge cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "name": "read authorization 1 / consent",
+      "checks": [
+        {
+          "name": "read authorization 1 / consent rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "read authorization 1 / consent releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "read authorization 1 / consent cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "name": "read authorization 2 / purge",
+      "checks": [
+        {
+          "name": "read authorization 2 / purge rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "read authorization 2 / purge releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "read authorization 2 / purge cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "name": "read authorization 2 / consent",
+      "checks": [
+        {
+          "name": "read authorization 2 / consent rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "read authorization 2 / consent releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "read authorization 2 / consent cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "name": "read authorization 2 / consent-after-check",
+      "checks": [
+        {
+          "name": "read authorization 2 / consent-after-check rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "read authorization 2 / consent-after-check releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "read authorization 2 / consent-after-check cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "name": "write authorization 1 / purge",
+      "checks": [
+        {
+          "name": "write authorization 1 / purge rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "write authorization 1 / purge releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "write authorization 1 / purge cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "name": "write authorization 1 / consent",
+      "checks": [
+        {
+          "name": "write authorization 1 / consent rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "write authorization 1 / consent releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "write authorization 1 / consent cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "name": "write authorization 2 / purge",
+      "checks": [
+        {
+          "name": "write authorization 2 / purge rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "write authorization 2 / purge releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "write authorization 2 / purge cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "name": "write authorization 2 / consent",
+      "checks": [
+        {
+          "name": "write authorization 2 / consent rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "write authorization 2 / consent releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "write authorization 2 / consent cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    },
+    {
+      "name": "write authorization 2 / consent-after-check",
+      "checks": [
+        {
+          "name": "write authorization 2 / consent-after-check rejects stale authorization",
+          "pass": true
+        },
+        {
+          "name": "write authorization 2 / consent-after-check releases no plaintext",
+          "pass": true
+        },
+        {
+          "name": "write authorization 2 / consent-after-check cannot resurrect storage after invalidation",
+          "pass": true
+        }
+      ]
+    }
+  ],
+  "totalBrowserAssertions": 74,
+  "console": {
+    "entries": [],
+    "truncated": false
+  },
+  "preFix": {
+    "head": "cbce1b392e2794b24def114d86d6ddd96055c168",
+    "outboxHashMatchesReviewedHead": true,
+    "failingScenarios": [
+      "read authorization 2 / purge",
+      "read authorization 2 / consent",
+      "read authorization 2 / consent-after-check",
+      "write authorization 2 / purge",
+      "write authorization 2 / consent",
+      "write authorization 2 / consent-after-check"
+    ]
+  },
+  "limitations": [
+    "Synthetic deferred authorization; real local Chromium and IndexedDB",
+    "No real server identity, full-stack or lifecycle integration",
+    "Original captures remain historical evidence at their recorded source head"
+  ]
+}

@@ -67,12 +67,14 @@ def migrate(c):
         from .auth_settings import migrate_auth_and_sharing
         migrate_auth_and_sharing(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(17)')
-    if 12 not in done:
-        c.execute("""
-          ALTER TABLE notes ADD COLUMN IF NOT EXISTS icon text NOT NULL DEFAULT '';
-          ALTER TABLE notes ADD COLUMN IF NOT EXISTS cover text NOT NULL DEFAULT '';
-        """)
-        c.execute('INSERT INTO schema_migrations(version) VALUES(12)')
+    # Version 12 belongs to artifacts on dev. Older workspace previews
+    # recorded 12 for note appearance, without creating artifact tables.
+    if 12 not in done or 18 not in done:
+        if not c.execute("SELECT to_regclass('artifact_identifiers') AS present").fetchone()['present']:
+            from .artifact_migration import migrate as migrate_artifacts
+            migrate_artifacts(c)
+        if 12 not in done:
+            c.execute('INSERT INTO schema_migrations(version) VALUES(12)')
     if 13 not in done:
         from .share_links import migrate_share_links
         migrate_share_links(c)
@@ -89,3 +91,9 @@ def migrate(c):
         from .databases_api import migrate_databases
         migrate_databases(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(16)')
+    if 18 not in done:
+        c.execute("""
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS icon text NOT NULL DEFAULT '';
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS cover text NOT NULL DEFAULT '';
+        """)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(18)')

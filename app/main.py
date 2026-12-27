@@ -21,6 +21,7 @@ from . import agent_api
 from . import databases_api
 from . import knowledge_service
 from . import generation_service
+from . import artifact_service
 from .access import AccessScope,PolicyBoundary,workspace,version
 from .domain.access import Principal
 from .workspace_migration import OWNER,DEFAULT,POLICY_LOCK
@@ -308,6 +309,33 @@ def index_generation_status(row=Depends(current)):
 @app.post('/api/workspace/index-generations')
 def index_generation_control(body:dict,row=Depends(write_guard)):
     return generation_service.control(body,row['scope'])
+
+def derived_gate():
+    if os.getenv('DERIVED_ARTIFACTS_ENABLED')!='1':raise HTTPException(404,'Not found')
+
+@app.get('/api/knowledge/artifacts')
+def artifact_search(q:str='',row=Depends(current)):
+    derived_gate()
+    return artifact_service.search(q,row['scope'])
+
+@app.get('/api/knowledge/artifacts/{aid}')
+def artifact_read(aid:str,row=Depends(current)):
+    derived_gate()
+    return artifact_service.read(aid,row['scope'])
+
+@app.post('/api/knowledge/artifacts')
+def artifact_publish(body:dict,row=Depends(write_guard)):
+    derived_gate()
+    return artifact_service.publish(body,row['scope'])
+
+@app.post('/api/knowledge/adoptions/preview')
+def artifact_preview(row=Depends(write_guard)):
+    raise HTTPException(404,'Adoption unavailable')
+
+@app.post('/api/knowledge/adoptions/confirm')
+def artifact_confirm(row=Depends(write_guard)):
+    raise HTTPException(404,'Adoption unavailable')
+
 @app.get('/api/export')
 def export(row=Depends(current)):
     with db() as c: ns=c.execute('SELECT id,title,body FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[]) ORDER BY title,id',(row['scope'].ids(),)).fetchall()
