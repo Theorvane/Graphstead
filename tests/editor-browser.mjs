@@ -68,10 +68,10 @@ async function open(body, name = "Editor check") {
 }
 async function save(id) {
   const before = await api("GET", "/notes/" + id);
-  click('button[aria-label="저장"]');
+  click('button[aria-label="Save page"]');
   for (let i = 0; i < 60; i++) {
     const note = await api("GET", "/notes/" + id);
-    if (note.rev > before.rev) { act("wait", "--text", "저장됨"); return note; }
+    if (note.rev > before.rev) { act("wait", "--text", "Saved"); return note; }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
   throw new Error("Synthetic save did not advance its revision");
@@ -102,21 +102,21 @@ try {
     if (process.env.GRAPHSTEAD_RECONCILIATION) {
       await open("Brand theme acceptance.", "Brand acceptance");
       for (let i = 0; i < 2; i++) {
-        click('button[aria-label="문서 메뉴"]'); click('[role="menuitem"]:first-child');
+        if(width === 390) click('button[aria-label="Toggle sidebar"]'); click('.account-strip button:first-child'); if(width === 390) click('button[aria-label="Close sidebar"]');
         check(`${width}px theme selects its matching brand asset`, read('(()=>{const dark=document.documentElement.dataset.theme==="dark";const expected=dark?".brand-mark-dark":".brand-mark-light";const other=dark?".brand-mark-light":".brand-mark-dark";return [...document.querySelectorAll(expected)].every(n=>getComputedStyle(n).display!=="none"&&n.complete&&n.naturalWidth>0)&&[...document.querySelectorAll(other)].every(n=>getComputedStyle(n).display==="none")})()'));
       }
       if (width === 390) {
-        click('button[aria-label="문서 탐색 열기"]');
+        click('button[aria-label="Toggle sidebar"]');
         check("390px drawer exposes the themed Graphstead brand", read('[...document.querySelectorAll(".brand img")].some(n=>n.getBoundingClientRect().width>0&&getComputedStyle(n).display!=="none")'));
         key("Escape");
       }
       const target = await open("# Stable target\n\nNavigation marker.", "Stable target");
       await open(`[[id:${target}#stable-target|Open stable target]]`, "Stable source");
-      click('[aria-label="편집 방식"] button:nth-child(4)');
+      click('[aria-label="Editing mode"] button:nth-child(4)');
       wait(`a[href*="note=${target}"]`); click(`a[href*="note=${target}"]`);
       wait("#stable-target");
-      check(`${width}px branded workspace follows stable note ID and anchor`, read('document.querySelector(\'input[aria-label="문서 제목"]\')?.value.startsWith("Stable target")') && read('document.querySelector("#stable-target")?.textContent') === "Stable target");
-      click('[aria-label="편집 방식"] button:first-child'); wait("#blocks");
+      check(`${width}px branded workspace follows stable note ID and anchor`, read('document.querySelector(\'#note-title\')?.value.startsWith("Stable target")') && read('document.querySelector("#stable-target")?.textContent') === "Stable target");
+      click('[aria-label="Editing mode"] button:first-child'); wait("#blocks");
     }
     const before = "\ufeffBefore Cafe\u0301 한국어.";
     const after = "[[Synthetic target|별]]\r\n";
@@ -137,10 +137,10 @@ try {
       check(`${width}px ${label} exits active session`, read('document.querySelectorAll(".blk.edit").length') === 0);
       check(`${width}px ${label} saves whole row and exact neighbors`, (await save(id)).body === expected);
       act("reload"); wait("#blocks");
-      click('[aria-label="편집 방식"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
+      click('[aria-label="Editing mode"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
       // HTML textarea.value normalizes CRLF; the API remains the byte authority.
       check(`${width}px ${label} reload/source bytes are lossless`, (await api("GET", "/notes/" + id)).body === expected && read('document.querySelector(\'textarea[aria-label="Markdown 원문"]\').value') === expected.replaceAll("\r\n", "\n"));
-      click('[aria-label="편집 방식"] button:first-child'); wait("#blocks");
+      click('[aria-label="Editing mode"] button:first-child'); wait("#blocks");
     }
     for (const [original, added, neighborDown, expected] of [
       ["Existing.", "Added", false, "Added\n\nExisting."],
@@ -158,9 +158,9 @@ try {
       click(`[role="menuitem"]:nth-child(${neighborDown ? 3 : 2})`);
       check(`${width}px pending EOF seam save ${JSON.stringify(original)}`, (await save(id)).body === expected);
       act("reload"); wait("#blocks");
-      click('[aria-label="편집 방식"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
+      click('[aria-label="Editing mode"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
       check(`${width}px pending EOF seam reload/source`, (await api("GET", "/notes/" + id)).body === expected && read('document.querySelector(\'textarea[aria-label="Markdown 원문"]\').value') === expected.replaceAll("\r\n", "\n"));
-      click('[aria-label="편집 방식"] button:first-child'); wait("#blocks");
+      click('[aria-label="Editing mode"] button:first-child'); wait("#blocks");
     }
     check(`${width}px document has no horizontal overflow`, read("document.documentElement.scrollWidth<=innerWidth"));
   }
@@ -235,9 +235,9 @@ try {
   click('.blk[data-t="p"] [data-block-body]'); wait('[contenteditable="true"]');
   act("focus", "--selector", '[contenteditable="true"]'); key("Meta+A"); type("Edited 한국어");
   check("frontmatter/wiki/Unicode/CRLF neighbors remain exact", (await save(id)).body === prefix + "Edited 한국어" + suffix);
-  click('[aria-label="편집 방식"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
-  check("source mode preserves wiki/frontmatter data", read('document.querySelector("textarea").value').includes("[[Synthetic target|별]]"));
-  click('[aria-label="편집 방식"] button:first-child'); wait("#blocks");
+  click('[aria-label="Editing mode"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
+  check("source mode preserves wiki/frontmatter data", read('document.querySelector(".source-live textarea").value').includes("[[Synthetic target|별]]"));
+  click('[aria-label="Editing mode"] button:first-child'); wait("#blocks");
   check("wiki links retain source fallback", read('document.querySelector("#blocks").textContent.includes("[[Synthetic target|별]]")'));
 
   act("viewport", "--width", "390", "--height", "844", "--scale", "1", "--mobile");
@@ -253,7 +253,7 @@ try {
     await api("PUT", `/notes/${hidden}/permissions`, { restricted: true, parent_id: null, grants: [] });
     const password = randomBytes(24).toString("base64url");
     const member = await api("POST", "/workspace/users", { username: "Synthetic reconciliation member", password, role: "editor" });
-    click('button[aria-label="문서 메뉴"]'); click('[role="menuitem"]:nth-child(3)'); wait('input[name="password"]');
+    click('button[aria-label="Toggle sidebar"]'); click('[aria-label="Account menu"]'); click('[role="menuitem"]'); wait('input[name="password"]');
     command(["fill", "--page", page, "--selector", 'input[name="username"]', "--value-stdin"], member.username);
     command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], password);
     click('button[type="submit"]'); wait("#app");

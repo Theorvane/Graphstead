@@ -32,33 +32,34 @@ import * as Switch from "@radix-ui/react-switch";
 import { setNonce } from "get-nonce";
 setNonce(document.querySelector<HTMLMetaElement>("meta[name=style-nonce]")?.content || "");
 import { Blocks } from "./blocks";
+import { SidebarResize } from "./sidebar-resize";
 import { createWorkspaceService } from "../application/workspace-service";
 import { initialEditorState, editorReducer } from "../domain/editor-state";
 import { canClearDirty, emptyHistory, recordEdit } from "../domain/document";
 const T = {
   brand: "Graphstead",
-  search: "위키 검색",
-  filter: "문서 이름으로 거르기",
-  new: "새 문서",
-  save: "저장",
-  saved: "저장됨",
-  dirty: "저장 안 됨",
-  saving: "저장 중",
-  conflict: "저장 멈춤",
-  block: "블록",
-  source: "소스",
-  split: "나란히",
-  preview: "미리보기",
+  search: "Search",
+  filter: "Filter pages",
+  new: "New page",
+  save: "Save",
+  saved: "Saved",
+  dirty: "Unsaved",
+  saving: "Saving",
+  conflict: "Conflict",
+  block: "Editor",
+  source: "Source",
+  split: "Split",
+  preview: "Preview",
   connections: "연결",
   toc: "목차",
   automatic: "자동 정리",
   local: "이 기기에서 자동 정리",
   jev: "Jev 제안",
   private: "이 원본의 비공개 내용 전송",
-  import: "가져오기",
-  export: "내보내기",
-  close: "닫기",
-  none: "아직 문서를 선택하지 않았습니다.",
+  import: "Import",
+  export: "Export",
+  close: "Close",
+  none: "A little space for your next idea",
 };
 function Icon({ name }: { name: string }) {
   return <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon(name) }} />;
@@ -296,7 +297,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [manualTags, setManualTags] = useState(""),
     [manualCategory, setManualCategory] = useState(""),
     [sideClosed, setSideClosed] = useState(false),
-    [contextClosed, setContextClosed] = useState(false),
+    [sideWidth, setSideWidth] = useState(260),
+    [pinned, setPinned] = useState(new Set<string>()),
+    [pinsClosed, setPinsClosed] = useState(false),
+    [contextClosed, setContextClosed] = useState(true),
     [drawer, setDrawer] = useState(false),
     [sheet, setSheet] = useState(false),
     [searchOpen, setSearchOpen] = useState(false),
@@ -357,6 +361,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         .catch((e) => notify(errorMessage(e)));
   }
   function clearContext() {
+    setPinned(new Set());
     contextEpoch.current++;
     clearEpoch.current++;
     searchSequence.current++;
@@ -835,6 +840,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         mod &&
         e.key.toLowerCase() === "z" &&
         (e.target as HTMLElement | null)?.tagName !== "INPUT" &&
+        (e.target as HTMLElement | null)?.id !== "note-title" &&
         !(e.target as HTMLElement | null)?.isContentEditable
       ) {
         e.preventDefault();
@@ -916,7 +922,41 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     path = (n: NoteSummary | EditorDocument) =>
       n.notebook ||
       (n.id === note?.id ? annotations?.manual.categories[0] : null) ||
-      (n.title.includes(": ") ? n.title.split(": ", 1)[0] : "문서");
+      (n.title.includes(": ") ? n.title.split(": ", 1)[0] : "Pages");
+  function togglePin(id: string) {
+    setPinned((previous) => {
+      const next = new Set(previous);
+      next.has(id) ? next.delete(id) : next.add(id);
+      return next;
+    });
+  }
+  function pageActions(n: NoteSummary) {
+    return (
+      <Menu.Root>
+        <Menu.Trigger
+          className="btn icon row-action"
+          aria-label={"Actions for " + n.title}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => e.stopPropagation()}
+        >
+          <Icon name="more" />
+        </Menu.Trigger>
+        <Menu.Portal>
+          <Menu.Content className="pop" align="start">
+            <Menu.Item className="it" onSelect={safe(() => openNote(n.id))}>
+              <Icon name="open" /> Open page
+            </Menu.Item>
+            <Menu.Item className="it" onSelect={() => togglePin(n.id)}>
+              <Icon name="pin" /> {pinned.has(n.id) ? "Unpin" : "Pin for this session"}
+            </Menu.Item>
+            <Menu.Item className="it" disabled>
+              Subpages unavailable in this client
+            </Menu.Item>
+          </Menu.Content>
+        </Menu.Portal>
+      </Menu.Root>
+    );
+  }
   function navigation() {
     return (
       <div className="nav">
@@ -940,11 +980,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           </span>
           <Button
             icon="menu"
-            label="사이드바 닫기"
+            label="Close sidebar"
             className="icon"
             onClick={() => {
               setDrawer(false);
-              setSideClosed(!sideClosed);
+              if (!matchMedia("(max-width:699px)").matches) setSideClosed(true);
             }}
           />
         </header>
@@ -953,6 +993,41 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           {T.search}
           <kbd>⌘K</kbd>
         </button>
+        <section className="pinned" aria-label="Pinned pages">
+          <button
+            className="nav-section"
+            aria-expanded={!pinsClosed}
+            onClick={() => setPinsClosed(!pinsClosed)}
+          >
+            <Icon name="chev" /> Pinned <span>This session</span>
+          </button>
+          {!pinsClosed && (
+            <ul>
+              {notes
+                .filter((n) => pinned.has(n.id))
+                .map((n) => (
+                  <li key={n.id}>
+                    <button
+                      className="pinned-page"
+                      aria-current={note?.id === n.id ? "page" : undefined}
+                      onClick={safe(() => openNote(n.id))}
+                    >
+                      <Icon name="pin" />
+                      <span>{n.title}</span>
+                    </button>
+                    {pageActions(n)}
+                  </li>
+                ))}
+              {!notes.some((n) => pinned.has(n.id)) && (
+                <li className="pin-hint">Keep a page close. Pin it from its menu.</li>
+              )}
+            </ul>
+          )}
+        </section>
+        <div className="nav-section workspace-section">
+          <span>Workspace pages</span>
+          <Button icon="plus" label={T.new} className="icon" onClick={create} />
+        </div>
         <div className="filter">
           <input
             type="search"
@@ -961,14 +1036,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
           />
-          <Button icon="plus" label={T.new} className="icon" onClick={create} />
         </div>
         <ul
           className="tree"
           role="tree"
-          aria-label="문서"
+          aria-label="Workspace pages grouped by notebook"
           onKeyDown={(e) => {
-            if (isComposing(e)) return;
+            if (isComposing(e) || (e.target as HTMLElement).closest("button")) return;
             let items = [...e.currentTarget.querySelectorAll<HTMLElement>("[role=treeitem]")],
               i = items.indexOf(document.activeElement as HTMLElement);
             if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
@@ -1019,7 +1093,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   })
                 }
               >
-                <Icon name="chev" />
+                <span className="folder-chevron">
+                  <Icon name="chev" />
+                </span>
                 <Icon name="folder" />
                 <span>{folder}</span>
                 <span className="n">{shown.filter((n) => path(n) === folder).length}</span>
@@ -1039,12 +1115,20 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         key={n.id}
                         onClick={safe(() => openNote(n.id))}
                         onKeyDown={(e) => {
+                          if (e.target !== e.currentTarget) return;
                           if (e.key === "Enter" && !isComposing(e)) safe(() => openNote(n.id))();
                         }}
                       >
                         <div className="r">
                           <Icon name="note" />
                           <span>{n.title}</span>
+                          <Button
+                            className="icon row-action"
+                            icon="plus"
+                            disabled
+                            label="Create subpage — unavailable in this client"
+                          />
+                          {pageActions(n)}
                         </div>
                       </li>
                     ))}
@@ -1053,14 +1137,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             </li>
           ))}
           {!shown.length && (
-            <li className="none">이름이 같은 문서가 없습니다. 본문은 위키 검색으로 찾으세요.</li>
+            <li className="none">No pages match. Search to look inside your pages.</li>
           )}
         </ul>
         <footer>
           <Button icon="auto" className="org" onClick={() => setSettingsOpen(true)}>
             <span>
-              {policy.enabled ? "자동 정리 중 · 이 기기" : "자동 정리 꺼짐"}
-              {status?.jobs.length ? " · 색인 대기 " + status.jobs.length : ""}
+              {policy.enabled ? "Automatic organization on" : "Automatic organization off"}
             </span>
           </Button>
           <Button icon="import" onClick={() => document.getElementById("file")?.click()}>
@@ -1070,6 +1153,43 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             <Icon name="export" />
             {T.export}
           </a>
+          <div className="account-strip">
+            <Button
+              icon={theme === "dark" ? "sun" : "moon"}
+              label={theme === "dark" ? "Use light theme" : "Use dark theme"}
+              className="icon"
+              onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
+            />
+            <Button icon="gear" onClick={() => setSettingsOpen(true)}>
+              Settings
+            </Button>
+            <Menu.Root>
+              <Menu.Trigger className="btn account" aria-label="Account menu">
+                <Icon name="account" /> Account
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Content className="pop" side="top">
+                  <Menu.Label className="lab">Current authenticated session</Menu.Label>
+                  <Menu.Item
+                    className="it"
+                    onSelect={safe(async () => {
+                      const flushed = window.wikiFlushBlock?.() ?? state.current.raw;
+                      if (
+                        (state.current.dirty || flushed !== state.current.raw) &&
+                        !confirm("Discard unsaved edits and sign out?")
+                      )
+                        return;
+                      await api("/logout", { method: "POST" });
+                      setCsrf(null);
+                      clearContext();
+                    })}
+                  >
+                    Sign out
+                  </Menu.Item>
+                </Menu.Content>
+              </Menu.Portal>
+            </Menu.Root>
+          </div>
         </footer>
       </div>
     );
@@ -1330,6 +1450,40 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       />
     </div>
   );
+  function pageHeading() {
+    if (!note) return null;
+    return (
+      <header className="page-heading">
+        <div className="page-eyebrow">
+          <Icon name="note" /> {path(note)}
+        </div>
+        <textarea
+          id="note-title"
+          rows={1}
+          aria-label="Page title"
+          placeholder="Untitled"
+          value={note.title}
+          onChange={(e) => {
+            setNote({ ...note, title: e.target.value.replace(/[\r\n]+/g, " ") });
+            setDirty(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") e.preventDefault();
+          }}
+        />
+        <div className="page-metadata" aria-label="Page metadata">
+          <span>{raw.trim() ? raw.trim().split(/\s+/u).length : 0} source words</span>
+          <span>{note.id ? `Revision ${note.rev}` : "Draft · not saved yet"}</span>
+          {annotations?.manual.tags.map((tag) => (
+            <span className="tag" key={tag}>
+              {tag}
+            </span>
+          ))}
+        </div>
+        {!raw && <p className="page-prompt">Start writing below. Your Markdown stays yours.</p>}
+      </header>
+    );
+  }
   return (
     <>
       <a className="skip" href="#main">
@@ -1337,59 +1491,54 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       </a>
       <div
         id="app"
+        style={{ "--side": `${sideWidth}px` } as React.CSSProperties}
         data-side={sideClosed ? "closed" : undefined}
         data-context={contextClosed ? "closed" : undefined}
       >
-        <aside id="side" aria-label="문서 탐색">
+        <aside id="side" aria-label="Workspace navigation">
           {navigation()}
+          <SidebarResize width={sideWidth} onChange={setSideWidth} />
         </aside>
         <main id="main" tabIndex={-1} onClick={followLink}>
           <div className="top">
             <Button
               className="icon"
               icon="menu"
-              label="문서 탐색 열기"
+              label="Toggle sidebar"
+              aria-expanded={matchMedia("(max-width:699px)").matches ? drawer : !sideClosed}
               onClick={() =>
                 matchMedia("(max-width:699px)").matches
                   ? setDrawer(true)
                   : setSideClosed(!sideClosed)
               }
             />
-            <nav className="crumb" aria-label="문서 위치">
+            <nav className="crumb" aria-label="Page path">
               <Icon name="note" />
-              <span className="dir">{note ? path(note) : "문서"} ›</span>
-              {note ? (
-                <input
-                  id="note-title"
-                  aria-label="문서 제목"
-                  placeholder="문서 제목"
-                  value={note.title}
-                  onChange={(e) => {
-                    setNote({ ...note, title: e.target.value });
-                    setDirty(true);
-                  }}
-                />
-              ) : (
-                <b>시작하기</b>
-              )}
+              <span className="dir">
+                {note ? path(note) : "Workspace"} <span aria-hidden="true">/</span>
+              </span>
+              <span className="crumb-title" aria-current="page">
+                {note?.title || "Getting started"}
+              </span>
             </nav>
-            <button className="save" onClick={safe(save)} aria-label="저장">
+            <button
+              className="save"
+              onClick={safe(save)}
+              aria-label="Save page"
+              disabled={!note || saving}
+              data-dirty={dirty || conflict ? "true" : undefined}
+            >
               <Icon name={conflict ? "warn" : saving ? "clock" : dirty ? "manual" : "ok"} />
               <span>{conflict ? T.conflict : saving ? T.saving : dirty ? T.dirty : T.saved}</span>
             </button>
-            {note && view === "doc" && (
-              <Segment
-                value={mode}
-                onChange={changeMode}
-                label="편집 방식"
-                items={[
-                  ["block", T.block],
-                  ["source", T.source],
-                  ["split", T.split, "d-only"],
-                  ["preview", T.preview],
-                ]}
-              />
-            )}
+            <Button
+              className="access-state"
+              icon="lock"
+              disabled
+              label="Share / access — permission management is not available in this client"
+            >
+              Access
+            </Button>
             <Button
               className="icon m-only"
               icon="search"
@@ -1399,7 +1548,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             <Button
               className="icon"
               icon="links"
-              label="연결 패널"
+              label="Toggle knowledge inspector"
+              aria-expanded={matchMedia("(max-width:1099px)").matches ? sheet : !contextClosed}
               onClick={() =>
                 matchMedia("(max-width:1099px)").matches
                   ? setSheet(true)
@@ -1407,33 +1557,31 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               }
             />
             <Menu.Root>
-              <Menu.Trigger className="btn icon" aria-label="문서 메뉴">
+              <Menu.Trigger className="btn icon" aria-label="Page menu">
                 <Icon name="more" />
               </Menu.Trigger>
               <Menu.Portal>
                 <Menu.Content className="pop">
                   <Menu.Item
                     className="it"
-                    onSelect={() => setTheme(theme === "dark" ? "light" : "dark")}
+                    disabled={!note?.id}
+                    onSelect={() => note?.id && togglePin(note.id)}
                   >
-                    <Icon name={theme === "dark" ? "sun" : "moon"} />
-                    테마 바꾸기
-                  </Menu.Item>
-                  <Menu.Item className="it" onSelect={() => setSettingsOpen(true)}>
-                    <Icon name="gear" />
-                    설정
+                    <Icon name="pin" />{" "}
+                    {note?.id && pinned.has(note.id) ? "Unpin page" : "Pin for this session"}
                   </Menu.Item>
                   <Menu.Item
                     className="it"
-                    onSelect={safe(async () => {
-                      await api("/logout", { method: "POST" });
-                      setCsrf(null);
-                      setNote(null);
-                      setRawState("");
-                      setPreview("");
-                    })}
+                    disabled={!note}
+                    onSelect={() => document.getElementById("note-title")?.focus()}
                   >
-                    로그아웃
+                    <Icon name="manual" /> Edit page title
+                  </Menu.Item>
+                  <Menu.Item className="it" disabled>
+                    Subpages unavailable in this client
+                  </Menu.Item>
+                  <Menu.Item className="it" disabled>
+                    Share / access unavailable in this client
                   </Menu.Item>
                   {note?.id && (
                     <Menu.Item
@@ -1450,13 +1598,28 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         await refresh();
                       })}
                     >
-                      문서 삭제
+                      Delete page
                     </Menu.Item>
                   )}
                 </Menu.Content>
               </Menu.Portal>
             </Menu.Root>
           </div>
+          {note && view === "doc" && (
+            <div className="editor-modes">
+              <Segment
+                value={mode}
+                onChange={changeMode}
+                label="Editing mode"
+                items={[
+                  ["block", T.block],
+                  ["source", T.source],
+                  ["split", T.split, "d-only"],
+                  ["preview", T.preview],
+                ]}
+              />
+            </div>
+          )}
           {conflict && note && (
             <div className="banner" role="alert">
               <p>다른 곳에서 이 문서가 바뀌었습니다. 내 편집은 이 화면에 그대로 있습니다.</p>
@@ -1537,10 +1700,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               <div className="page">
                 <h1>{T.none}</h1>
                 <p className="none">
-                  원래 노트는 자동으로 열지 않습니다. 검색하거나 새 Markdown 문서를 만드세요.
+                  Open a page from your workspace, search your notes, or start with a blank page.
                 </p>
                 <Button className="pri" icon="plus" onClick={create}>
-                  새 문서
+                  New page
                 </Button>
               </div>
             </div>
@@ -1557,7 +1720,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           ) : mode === "split" ? (
             <div className="split">
               <div className="scroll">
-                <div className="page">{sourceEditor}</div>
+                <div className="page">
+                  {pageHeading()}
+                  {sourceEditor}
+                </div>
               </div>
               <div className="scroll">
                 <div className="page md preview" dangerouslySetInnerHTML={{ __html: preview }} />
@@ -1566,6 +1732,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           ) : (
             <div className="scroll">
               <div className="page">
+                {pageHeading()}
                 {mode === "block" ? (
                   <Blocks
                     key={note.id || "new"}
@@ -1585,9 +1752,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           )}
           <div className="status">
             <span>{new TextEncoder().encode(raw).length} bytes</span>
-            <span>{note?.id ? "문서 v" + note.rev : "새 문서"}</span>
-            <span>{status?.jobs.length ? "색인 대기 " + status.jobs.length : "색인 최신"}</span>
-            <span className="keep">Markdown 원문 보존</span>
+            <span>{note?.id ? "Revision " + note.rev : "New page"}</span>
+            <span>
+              {status?.jobs.length ? "Index queue · " + status.jobs.length : "Index up to date"}
+            </span>
+            <span className="keep">Markdown preserved</span>
           </div>
         </main>
         <aside id="context" aria-label="이 문서의 연결">
