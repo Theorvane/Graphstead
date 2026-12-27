@@ -22,3 +22,24 @@ are required; no weakened assertion or broad auth-safety claim is allowed.
 Exact-head checks/CI and independent Code Reviewer COMMENT through PM remain
 required. Mock/isolated DB work only until a separately granted runtime slot;
 C1/Jev stay default-off and no merge/deployment/live operation is authorized.
+
+## Narrow implementation and evidence
+
+The pre-fix isolated shared-holder cases both raised raw55P03 after the existing
+three-second lock deadline. Post-fix tests run the existing worker with controlled
+projection latency and real private PostgreSQL locks (vectors/S3/graph remain
+fixtures). Editor denial no longer waits for the exclusive mutation lock; owner
+contention remains bounded and returns `storage_unavailable`. Known lock/statement
+deadlines alone are translated; unexpected failures are not relabeled as success.
+
+Opt-in repeats live authorization and owner checks under the original exclusive
+gate, and the existing final session/permission check still immediately precedes
+commit. Actual role/session revocation after preflight is rejected. Canonical
+revision/history/CRDT state and S3 object count remain unchanged by denied/busy
+requests; normal background indexing is allowed to finish independently.
+
+Mock ASGI tests check origin rejection without a DB wait, storage-busy error/close
+without source frames, pending-task accounting and lease cleanup. They are not TLS,
+proxy, HTTP-upgrade or M2 handshake evidence. The first WSS timeout's variant and
+specific scheduling/transport cause remain unknown; its original failure is not
+overridden by these tests or the later isolated403 observation.
