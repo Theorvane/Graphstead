@@ -21,6 +21,7 @@ interface AgentMessage {
   role: "user" | "assistant";
   prompt?: string;
   response?: AgentRunResponse;
+  source?: { id: string; body: string };
   createdAt: string;
   context?: string;
   error?: string;
@@ -224,6 +225,7 @@ export function AgentPanel({
     const displayPrompt = text || (action ? actionLabelMap[action] : t("agent.quickAsk"));
 
     const selectedScope = scope;
+    const draftBody = selectedScope === "chat" ? "" : (window.wikiFlushBlock?.() ?? raw);
     const context = [
       selectedScope,
       selectedScope === "chat" ? "" : note?.id || note?.title || "",
@@ -262,7 +264,7 @@ export function AgentPanel({
           scope: selectedScope,
           note_id: selectedScope === "chat" ? null : (note?.id ?? null),
           draft_title: selectedScope === "chat" ? "" : (note?.title ?? ""),
-          draft_body: selectedScope === "chat" ? "" : (window.wikiFlushBlock?.() ?? raw),
+          draft_body: draftBody,
           lang,
         },
       });
@@ -275,6 +277,7 @@ export function AgentPanel({
           context,
           role: "assistant",
           response: res,
+          source: res.replace_allowed && note?.id ? { id: note.id, body: draftBody } : undefined,
           createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
         },
       ]);
@@ -473,7 +476,9 @@ export function AgentPanel({
               </div>
               {res.steps.some((step) => step.tool === "llm_fallback") && (
                 <p className="agent-warning" role="status">
-                  {t("agent.fallbackNotice")}
+                  {res.steps.some((step) => step.tool === "llm_fallback" && step.detail === "quota")
+                    ? t("agent.testQuota")
+                    : t("agent.fallbackNotice")}
                 </p>
               )}
               {res.steps.length > 0 && (
@@ -501,7 +506,9 @@ export function AgentPanel({
                             <Icon name="ok" />
                           </span>
                           <b>{s.label}</b>
-                          <span className="share-sub">{s.detail}</span>
+                          <span className="share-sub">
+                            {s.detail === "quota" ? t("agent.testQuota") : s.detail}
+                          </span>
                         </li>
                       ))}
                     </ul>
@@ -573,11 +580,18 @@ export function AgentPanel({
                     <Icon name="plus" /> {t("agent.insertIntoPage")}
                   </button>
                 )}
-                {canEdit && note && res.insertable_markdown && (
+                {res.source_truncated && <small>{t("agent.truncated")}</small>}
+                {canEdit && note?.id && msg.source?.id === note.id && res.insertable_markdown && (
                   <button
                     type="button"
                     className="btn line"
-                    onClick={() => onReplaceMarkdown(res.insertable_markdown)}
+                    onClick={() => {
+                      if (msg.source?.body !== (window.wikiFlushBlock?.() ?? raw)) {
+                        onNotify(t("agent.changedSource"));
+                        return;
+                      }
+                      onReplaceMarkdown(res.insertable_markdown);
+                    }}
                   >
                     <Icon name="ok" /> {t("agent.replaceBody")}
                   </button>

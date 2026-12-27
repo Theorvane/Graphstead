@@ -155,7 +155,7 @@ export function WorkspaceSwitcher({
             {t("common.import")}
           </Menu.Item>
           <Menu.Item asChild className="it ws-link-item">
-            <a href="/api/export">
+            <a href={active ? `/api/export?workspace=${encodeURIComponent(active.id)}` : undefined}>
               <span
                 aria-hidden="true"
                 dangerouslySetInnerHTML={{ __html: window.icon("export") }}

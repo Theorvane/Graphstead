@@ -607,6 +607,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     notify(t("share.workspaceCreated"));
   }
   async function moveNote(noteId: string, parentId: string | null) {
+    if (workspaceRole !== "owner") return;
     if (!canReparent(notes, noteId, parentId)) return;
     await api(`/notes/${noteId}/parent`, {
       method: "PUT",
@@ -1528,8 +1529,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setAgentTrigger((prev) => ({ seq: (prev?.seq || 0) + 1, action, prompt: promptText }));
   }
 
-  async function openDatabase(dbId: string) {
-    const detail = await api<DatabaseDetail>(`/databases/${dbId}`);
+  async function openDatabase(dbId: string, page = 1) {
+    const detail = await api<DatabaseDetail>(`/databases/${dbId}?page=${page}`);
     setActiveDatabase(detail);
     setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));
     setView("database");
@@ -1797,7 +1798,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 <Menu.Item className="it" onSelect={safe(() => duplicatePage(n.id))}>
                   <Icon name="copy" /> {t("notion.duplicatePage")}
                 </Menu.Item>
-                <Menu.Item className="it" onSelect={() => setMoveTarget(n)}>
+                <Menu.Item
+                  className="it"
+                  disabled={workspaceRole !== "owner"}
+                  onSelect={() => setMoveTarget(n)}
+                >
                   <Icon name="folder" /> {t("pageActions.movePage")}
                 </Menu.Item>
               </>
@@ -2246,7 +2251,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     data-parent-id={row.parentId || undefined}
                     style={{ "--page-depth": Math.min(row.depth, 8) } as React.CSSProperties}
                     key={n.id}
-                    draggable={canEditWorkspace}
+                    draggable={workspaceRole === "owner"}
                     onDragStart={(e) => {
                       if (!canEditWorkspace) return;
                       e.dataTransfer.setData("text/plain", n.id);
@@ -2488,7 +2493,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           setSheet(false);
         }}
         onReplaceMarkdown={(md) => {
-          if (confirm(t("agent.confirmReplace"))) {
+          if (confirm(t("agent.confirmReplace") + " " + note?.title)) {
             replaceAgentMarkdown(md);
             setView("doc");
             setSheet(false);
@@ -3609,7 +3614,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       </Menu.Item>
                       <Menu.Item
                         className="it"
-                        disabled={!note?.id || !canEditWorkspace}
+                        disabled={!note?.id || workspaceRole !== "owner"}
                         onSelect={() => {
                           const summary = note?.id ? visibleNotes.get(note.id) : null;
                           if (summary) setMoveTarget(summary);
@@ -4058,7 +4063,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   >
                     {t("common.import")}
                   </Button>
-                  <a className="btn line ws-link-btn" href="/api/export">
+                  <a
+                    className="btn line ws-link-btn"
+                    href={
+                      workspaceId
+                        ? `/api/export?workspace=${encodeURIComponent(workspaceId)}`
+                        : undefined
+                    }
+                  >
                     <Icon name="export" />
                     {t("common.export")}
                   </a>

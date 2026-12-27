@@ -701,6 +701,8 @@ export const en: TranslationResources = {
     stop: "Stop waiting",
     interrupted: "Stopped waiting. The server may still be processing the request.",
     editAgain: "Edit request",
+    truncated: "Only the first 4,000 characters were included. Replacement is disabled.",
+    changedSource: "The page has changed. Run the action again.",
     confirmReplace: "Replace the current page body with this response?",
     codexProvider: "ChatGPT plan · OAuth",
     codexInfo:
@@ -745,6 +747,9 @@ export const en: TranslationResources = {
     tplBlank: "Blank Database",
     tplBlankDesc: "Start clean with a Table view",
     viewsLabel: "Database views",
+    previousPage: "Previous",
+    nextPage: "Next",
+    pageScope: "Search and sort this page",
     viewTable: "Table",
     viewBoard: "Board",
     viewGallery: "Gallery",

@@ -97,3 +97,9 @@ def migrate(c):
           ALTER TABLE notes ADD COLUMN IF NOT EXISTS cover text NOT NULL DEFAULT '';
         """)
         c.execute('INSERT INTO schema_migrations(version) VALUES(18)')
+    if 19 not in done:
+        c.execute('''ALTER TABLE auth_settings ALTER COLUMN signup_enabled SET DEFAULT false;
+          UPDATE auth_settings SET signup_enabled=false WHERE rev=1 AND signup_enabled;
+          CREATE TABLE workspace_plugin_initialization(workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE);
+          INSERT INTO workspace_plugin_initialization SELECT DISTINCT workspace_id FROM workspace_plugins;''')
+        c.execute('INSERT INTO schema_migrations(version) VALUES(19)')

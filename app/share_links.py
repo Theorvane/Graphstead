@@ -190,6 +190,15 @@ def _public_resolver(public_notes: list[dict]):
     return resolve
 
 
+def _live_note_sql(columns):
+    # Explicit single-page links may publish restricted notes, but never orphans.
+    return f"""WITH RECURSIVE path AS (
+        SELECT id,parent_id,workspace_id FROM notes WHERE id=%s AND NOT deleted
+        UNION SELECT n.id,n.parent_id,n.workspace_id FROM notes n JOIN path p
+          ON n.id=p.parent_id AND n.workspace_id=p.workspace_id WHERE NOT n.deleted
+    ) SELECT {columns} FROM notes WHERE id=%s AND EXISTS(SELECT 1 FROM path WHERE parent_id IS NULL)"""
+
+
 def register_share_links(app, origin: str, current, write_guard):
     @app.get('/api/notes/{nid}/share-links')
     def list_note_share_links(nid: str, row=Depends(current)):
@@ -290,8 +299,8 @@ def register_share_links(app, origin: str, current, write_guard):
                 note_icon = ''
                 if link['scope_type'] == 'note':
                     nrow = c.execute(
-                        'SELECT title, icon FROM notes WHERE id=%s AND NOT deleted',
-                        (link['note_id'],),
+                        _live_note_sql('title, icon'),
+                        (link['note_id'],link['note_id']),
                     ).fetchone()
                     if not nrow:
                         raise HTTPException(404, 'Shared page is no longer available')
@@ -310,8 +319,8 @@ def register_share_links(app, origin: str, current, write_guard):
             # Public read-only published view
             if link['scope_type'] == 'note':
                 nrow = c.execute(
-                    'SELECT id, title, body, rev, updated, icon, cover FROM notes WHERE id=%s AND NOT deleted',
-                    (link['note_id'],),
+                    _live_note_sql('id, title, body, rev, updated, icon, cover'),
+                    (link['note_id'],link['note_id']),
                 ).fetchone()
                 if not nrow:
                     raise HTTPException(404, 'Published page is no longer available')
@@ -427,7 +436,7 @@ def register_share_links(app, origin: str, current, write_guard):
 
             nid = str(link['note_id'])
             nrow = c.execute(
-                'SELECT id FROM notes WHERE id=%s AND NOT deleted', (nid,)
+                _live_note_sql('id'), (nid,nid)
             ).fetchone()
             if not nrow:
                 raise HTTPException(404, 'Shared page is no longer available')

@@ -248,7 +248,7 @@ export function PublicShareView({
                   /
                 </span>
                 <span className="pub-title">
-                  {activeNote.icon ? `$<ContentIcon value={activeNote.icon} /> ` : ""}
+                  {activeNote.icon && <ContentIcon value={activeNote.icon} />}
                   {activeNote.title}
                 </span>
               </>

@@ -296,7 +296,7 @@ def register_databases_api(app, current, write_guard):
         return _format_db(rec, len(sample_rows))
 
     @app.get('/api/databases/{db_id}')
-    def get_database(db_id: str, row=Depends(current)):
+    def get_database(db_id: str, page: int = 1, row=Depends(current)):
         did = identifier(db_id)
         wid = row['scope'].principal.workspace_id
         with db() as c:
@@ -311,11 +311,15 @@ def register_databases_api(app, current, write_guard):
             ).fetchone()
             if not drow:
                 raise HTTPException(404, 'Database not found')
+            count = c.execute('SELECT count(*) AS n FROM database_rows WHERE database_id=%s AND workspace_id=%s',
+                              (did, wid)).fetchone()['n']
+            page = min(max(1, page), max(1, (count + 499) // 500))
             items = c.execute(
-                'SELECT * FROM database_rows WHERE database_id=%s ORDER BY position ASC, created ASC LIMIT 500',
-                (did,),
+                '''SELECT * FROM database_rows WHERE database_id=%s AND workspace_id=%s
+                   ORDER BY position, created, id LIMIT 500 OFFSET %s''',
+                (did, wid, (page-1)*500),
             ).fetchall()
-        return {'database': _format_db(drow, len(items)), 'rows': [_format_row(r) for r in items]}
+        return {'database': _format_db(drow, count), 'rows': [_format_row(r) for r in items], 'page': page}
 
     @app.put('/api/databases/{db_id}')
     def update_database(db_id: str, body: dict, row=Depends(write_guard)):
@@ -340,6 +344,8 @@ def register_databases_api(app, current, write_guard):
             next_view = cur['default_view'] if 'default_view' not in body else body['default_view']
             if next_view not in VIEW_TYPES:
                 raise ValueError('Invalid default_view')
+            if 'properties' in body and body.get('expected_properties') != cur['properties']:
+                raise HTTPException(409, 'Properties changed. Reload before editing.')
             next_props = cur['properties'] if 'properties' not in body else validate_properties(body['properties'])
             rec = c.execute(
                 """UPDATE workspace_databases
@@ -370,6 +376,8 @@ def register_databases_api(app, current, write_guard):
             raise ValueError('Invalid row payload')
         scope = row['scope']
         wid = scope.principal.workspace_id
+        if '\x00' in str(body.get('title', '')):
+            raise ValueError('Invalid row title')
         title = str(body.get('title', '') or '').strip()[:200] or '제목 없음'
         icon = str(body.get('icon', '') or '')[:16]
         cover = str(body.get('cover', '') or '')[:64]
@@ -416,6 +424,8 @@ def register_databases_api(app, current, write_guard):
             if not cur:
                 raise HTTPException(404, 'Row not found')
             props = drow['properties'] if isinstance(drow['properties'], list) else []
+            if '\x00' in str(body.get('title','')):
+                raise ValueError('Invalid row title')
             next_title = cur['title'] if 'title' not in body else (str(body['title'] or '').strip()[:200] or cur['title'])
             next_icon = cur['icon'] if 'icon' not in body else str(body['icon'] or '')[:16]
             next_cover = cur['cover'] if 'cover' not in body else str(body['cover'] or '')[:64]
@@ -459,7 +469,8 @@ def register_databases_api(app, current, write_guard):
         rid = identifier(row_id)
         scope = row['scope']
         wid = scope.principal.workspace_id
-        with db() as c:
+        with mutation(scope, False) as c:
+            scope.member(c)
             cur = c.execute(
                 """SELECT r.*, d.name AS db_name, d.properties AS db_props
                    FROM database_rows r JOIN workspace_databases d ON d.id=r.database_id
@@ -471,14 +482,15 @@ def register_databases_api(app, current, write_guard):
             if cur['note_id']:
                 exists = c.execute('SELECT id FROM notes WHERE id=%s AND NOT deleted', (cur['note_id'],)).fetchone()
                 if exists:
+                    scope.require(str(exists['id']), 'read', c)
                     return {'note_id': str(exists['id'])}
-        # Create a linked wiki note with structured metadata summary
-        props = cur['db_props'] if isinstance(cur['db_props'], list) else []
-        vals = cur['values'] if isinstance(cur['values'], dict) else {}
-        prop_lines = [f"- **{p['name']}**: {vals[p['id']]}" for p in props if p['id'] in vals]
-        body = f"## {cur['db_name']}\n" + ('\n'.join(prop_lines) if prop_lines else '') + '\n\n'
-        note_id = save_note(cur['title'], body, scope=scope)
-        with mutation(scope, False) as c:
+            scope.can_create(c)
+            # Create a linked wiki note with structured metadata summary
+            props = cur['db_props'] if isinstance(cur['db_props'], list) else []
+            vals = cur['values'] if isinstance(cur['values'], dict) else {}
+            prop_lines = [f"- **{p['name']}**: {vals[p['id']]}" for p in props if p['id'] in vals]
+            body = f"## {cur['db_name']}\n" + ('\n'.join(prop_lines) if prop_lines else '') + '\n\n'
+            note_id = save_note(cur['title'], body, connection=c, scope=scope)
             c.execute('UPDATE database_rows SET note_id=%s, updated=now() WHERE id=%s', (note_id, rid))
             if cur['icon'] or cur['cover']:
                 c.execute('UPDATE notes SET icon=%s, cover=%s WHERE id=%s', (cur['icon'].removeprefix('e:'), cur['cover'], note_id))

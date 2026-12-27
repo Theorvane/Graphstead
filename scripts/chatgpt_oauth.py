@@ -130,7 +130,16 @@ class Session:
         root.mkdir(parents=True, exist_ok=True)
         self.path = root / 'chatgpt.dpapi'
         if self.path.exists():
-            self.data = json.loads(win32crypt.CryptUnprotectData(self.path.read_bytes(), None, None, None, 1)[1])
+            raw = self.path.read_bytes()
+            try:
+                self.data = json.loads(win32crypt.CryptUnprotectData(raw, None, None, None, 1)[1])
+                if not isinstance(self.data, dict) or not self.data.get('host'):
+                    raise ValueError('invalid registration')
+            except Exception:
+                # Preserve unreadable encrypted bytes for manual recovery.
+                self.path.rename(self.path.with_suffix('.unreadable-' + uuid.uuid4().hex))
+                self.error = 'corrupt'
+                self.save({'host': uuid.uuid4().urn})
         else:
             self.save({'host': uuid.uuid4().urn})
 
@@ -142,7 +151,7 @@ class Session:
         self.data = data
 
     def status(self):
-        return dict(connected=bool(self.data.get('refresh_token')), pending=bool(self.server),
+        return dict(connected=bool(self.data.get('refresh_token')) and self.error != 'expired', pending=bool(self.server),
                     error=self.error, model=self.data.get('display', ''))
 
     def stop(self):
@@ -218,38 +227,58 @@ class Session:
                         raise ValueError('revoke')
             except Exception:
                 self.error = 'revoke'
-        self.save({'host': self.data['host']})
+        self.clear_tokens()
+
+    def clear_tokens(self):
+        self.save({k: self.data[k] for k in ('host', 'sub', 'client_id') if k in self.data})
+
+    def refresh(self):
+        try:
+            tokens = exchange(self.data['client_id'], grant_type='refresh_token',
+                              refresh_token=self.data['refresh_token'])
+        except HTTPError as exc:
+            try:
+                error = json.loads(exc.read(32768)).get('error')
+            except (ValueError, AttributeError):
+                raise exc
+            code = error.get('code') if isinstance(error, dict) else error
+            if code not in ('invalid_grant', 'invalid_refresh_token', 'token_expired',
+                            'refresh_token_expired', 'refresh_token_invalidated', 'refresh_token_reused'):
+                raise
+            self.clear_tokens()
+            self.error = 'expired'
+            return False
+        if 'scope' in tokens and PLAN not in tokens['scope'].split():
+            self.clear_tokens()
+            self.error = 'denied'
+            return False
+        self.accept(self.data, tokens)
+        return True
 
     def infer(self, system, user):
+        if self.error == 'expired' or not self.data.get('refresh_token'):
+            return {'error': 'login'}
         try:
-            return self._infer(system, user)
+            renewed = self.data['expires'] < time.time() + 120
+            if renewed and not self.refresh():
+                return {'error': 'login'}
+            try:
+                return self._infer(system, user)
+            except HTTPError as exc:
+                if exc.code != 401 or renewed:
+                    raise
+                if not self.refresh():
+                    return {'error': 'login'}
+                return self._infer(system, user)
         except HTTPError as exc:
             if exc.code == 401:
-                self.save({k: self.data[k] for k in ('host', 'sub', 'client_id')})
                 self.error = 'expired'
                 return {'error': 'login'}
             if exc.code == 429:
-                return {'error': 'rate'}
+                return {'error': 'quota'}
             raise
 
     def _infer(self, system, user):
-        if not self.data.get('refresh_token'):
-            return {'error': 'login'}
-        if self.data['expires'] < time.time() + 120:
-            try:
-                tokens = exchange(self.data['client_id'], grant_type='refresh_token',
-                                  refresh_token=self.data['refresh_token'])
-                if 'scope' in tokens and PLAN not in tokens['scope'].split():
-                    self.save({k: self.data[k] for k in ('host', 'sub', 'client_id')})
-                    self.error = 'denied'
-                    return {'error': 'login'}
-                self.accept(self.data, tokens)
-            except HTTPError as exc:
-                if exc.code not in (400, 401):
-                    raise
-                self.save({k: self.data[k] for k in ('host', 'sub', 'client_id')})
-                self.error = 'expired'
-                return {'error': 'login'}
         token = self.data['access_token']
         if not self.data.get('model'):
             with fetch(RESOURCE + '/models', token=token) as r:

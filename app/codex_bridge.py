@@ -42,14 +42,15 @@ def status():
 def send(payload):
     path = QUEUE / uuid4().hex
     tmp = path.with_suffix('.tmp')
-    job = path.with_suffix('.oauth')
+    logout = payload.get('action') == 'logout'
+    job = path.with_suffix('.logout' if logout else '.oauth')
     result = path.with_suffix('.reply')
     try:
         if not running():
             return {'error': 'bridge'}
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
         tmp.replace(job)
-        deadline = time.monotonic() + 100
+        deadline = time.monotonic() + (150 if logout else 100)
         while time.monotonic() < deadline:
             if result.exists():
                 return json.loads(result.read_text(encoding='utf-8'))
@@ -58,7 +59,7 @@ def send(payload):
     except (ValueError, OSError):
         return {'error': 'bridge'}
     finally:
-        for item in (tmp, job, result):
+        for item in ((tmp, result) if logout else (tmp, job, result)):
             try:
                 item.unlink(missing_ok=True)
             except OSError:

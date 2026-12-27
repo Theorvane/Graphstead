@@ -54,6 +54,8 @@ def current(request:Request):
         row=c.execute('SELECT s.*, u.username, u.display_name FROM sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token=%s AND s.expires>now() AND NOT u.disabled',(digest(token),)).fetchone()
         if not row: raise HTTPException(401,'Login required')
         header_wid=request.headers.get('x-workspace-id')
+        if request.url.path == '/api/export' and request.query_params.get('workspace'):
+            header_wid = request.query_params['workspace']
         if header_wid:
             wid=workspace(header_wid)
         else:
@@ -208,23 +210,29 @@ def update_note_meta(nid:str,body:dict,row=Depends(write_guard)):
 @app.post('/api/notes/{nid}/duplicate')
 def duplicate_note(nid:str,body:dict,row=Depends(write_guard)):
     scope=row['scope']
-    source=read_service.read_note(nid,scope)
     suffix=str(body.get('suffix',' (Copy)') if isinstance(body,dict) else ' (Copy)')[:24]
-    base_title=source['title']
-    parent_id=str(source['parent_id']) if source.get('parent_id') and str(source['workspace_id'])==scope.principal.workspace_id else None
-    new_id=None
-    for attempt in range(1,20):
-        candidate=(base_title+suffix if attempt==1 else f'{base_title}{suffix} {attempt}')[:200]
-        try:
-            new_id=save(candidate,source['body'],scope=scope,parent_id=parent_id)
-            break
-        except UniqueViolation:
-            continue
-    if not new_id:
-        raise RuntimeError('Could not choose a unique copy title')
-    if source.get('icon') or source.get('cover'):
-        with mutation(scope,False) as c:
-            c.execute('UPDATE notes SET icon=%s,cover=%s WHERE id=%s',(source.get('icon',''),source.get('cover',''),new_id))
+    with mutation(scope,False) as c:
+        scope.can_create(c)
+        scope.require(nid,'read',c)
+        source=c.execute('SELECT * FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted',
+                         (nid,scope.principal.workspace_id)).fetchone()
+        if not source:
+            raise HTTPException(404,'Page not found in this workspace')
+        for attempt in range(1,20):
+            ending=suffix if attempt==1 else f'{suffix} {attempt}'
+            candidate=source['title'][:200-len(ending)]+ending
+            try:
+                with c.transaction():
+                    new_id=save(candidate,source['body'],scope=scope,connection=c,parent_id=source['parent_id'])
+                break
+            except UniqueViolation:
+                continue
+        else:
+            raise HTTPException(409,'Could not choose a unique copy title')
+        c.execute('UPDATE notes SET icon=%s,cover=%s,restricted=%s WHERE id=%s',
+                  (source['icon'],source['cover'],source['restricted'],new_id))
+        c.execute("""INSERT INTO note_grants(note_id,subject_kind,subject_id)
+                     SELECT %s,subject_kind,subject_id FROM note_grants WHERE note_id=%s""",(new_id,nid))
     return {'id':new_id}
 @app.post('/api/preview')
 def preview(body:dict,row=Depends(write_guard)):
@@ -338,7 +346,11 @@ def artifact_confirm(row=Depends(write_guard)):
 
 @app.get('/api/export')
 def export(row=Depends(current)):
-    with db() as c: ns=c.execute('SELECT id,title,body FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[]) ORDER BY title,id',(row['scope'].ids(),)).fetchall()
+    scope=row['scope']
+    with db() as c:
+        scope.member(c)
+        ns=c.execute('SELECT id,title,body FROM notes WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[]) ORDER BY title,id',
+                     (scope.principal.workspace_id,scope.ids(c))).fetchall()
     from collections import Counter
     counts=Counter(n['title'] for n in ns)
     names=[n['title']+(' -- '+str(n['id']) if counts[n['title']]>1 else '')+'.md' for n in ns]

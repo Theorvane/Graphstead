@@ -141,12 +141,7 @@ export function SharePanel({
     if (!inviteUsername.trim() || busy || !canManage) return;
     setBusy(true);
     try {
-      if (scope === "workspace") {
-        await api("/workspace/members", {
-          method: "POST",
-          body: { username: inviteUsername.trim(), role: inviteRole },
-        });
-      } else if (note?.id) {
+      if (scope === "note" && note?.id) {
         await api(`/notes/${note.id}/shares`, {
           method: "POST",
           body: {
@@ -308,7 +303,7 @@ export function SharePanel({
         body: {
           restricted,
           parent_id: perms.parent_id ?? null,
-          grants,
+          grants: [...(perms.grants ?? []).filter((g) => g.subject_kind === "group"), ...grants],
         },
       });
       await loadAll();
@@ -371,27 +366,28 @@ export function SharePanel({
             <p className="share-desc">{t("share.memberAccessNotice")}</p>
           ) : (
             <>
-              <form className="share-invite-bar" onSubmit={submitInvite}>
-                <input
-                  className="field"
-                  placeholder={t("share.usernamePlaceholder")}
-                  value={inviteUsername}
-                  onChange={(e) => setInviteUsername(e.target.value)}
-                  required
-                />
-                <select
-                  className="field role-select"
-                  value={inviteRole}
-                  onChange={(e) => setInviteRole(e.target.value as "viewer" | "editor" | "owner")}
-                >
-                  <option value="editor">{t("roles.editor")}</option>
-                  <option value="viewer">{t("roles.viewer")}</option>
-                  {scope === "workspace" && <option value="owner">{t("roles.owner")}</option>}
-                </select>
-                <button className="btn pri" type="submit" disabled={busy}>
-                  {t("share.addMember")}
-                </button>
-              </form>
+              {scope === "note" && (
+                <form className="share-invite-bar" onSubmit={submitInvite}>
+                  <input
+                    className="field"
+                    placeholder={t("share.usernamePlaceholder")}
+                    value={inviteUsername}
+                    onChange={(e) => setInviteUsername(e.target.value)}
+                    required
+                  />
+                  <select
+                    className="field role-select"
+                    value={inviteRole}
+                    onChange={(e) => setInviteRole(e.target.value as "viewer" | "editor" | "owner")}
+                  >
+                    <option value="editor">{t("roles.editor")}</option>
+                    <option value="viewer">{t("roles.viewer")}</option>
+                  </select>
+                  <button className="btn pri" type="submit" disabled={busy}>
+                    {t("share.addMember")}
+                  </button>
+                </form>
+              )}
 
               <ul className="share-list">
                 {scope === "workspace"

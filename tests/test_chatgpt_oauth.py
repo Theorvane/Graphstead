@@ -108,6 +108,24 @@ class OAuthTest(unittest.TestCase):
             self.assertEqual(fetch.call_args.args[1]['token_type_hint'], 'refresh_token')
         self.assertFalse(auth.Session(self.path).status()['connected'])
         self.assertFalse(self.session.status()['error'])
+        self.assertEqual(auth.Session(self.path).data['client_id'], 'example')
+
+    def test_corrupt_state_recovers_without_deleting_original(self):
+        self.session.path.write_bytes(b'corrupt')
+        recovered = auth.Session(self.path)
+        self.assertEqual(recovered.error, 'corrupt')
+        self.assertFalse(recovered.status()['connected'])
+        self.assertEqual(next(self.path.glob('*.unreadable-*')).read_bytes(), b'corrupt')
+
+    def test_unauthorized_refreshes_once_and_handles_quota(self):
+        self.session.accept(dict(self.session.data, client_id='example'), self.tokens)
+        failure = auth.HTTPError('https://example.invalid', 401, 'Unauthorized', {}, None)
+        with patch.object(self.session, '_infer', side_effect=[failure, {'text':'ok'}]), patch.object(auth, 'exchange', return_value=self.tokens) as refresh:
+            self.assertEqual(self.session.infer('prompt', 'sample'), {'text':'ok'})
+            refresh.assert_called_once()
+        with patch.object(self.session, '_infer', side_effect=auth.HTTPError('https://example.invalid',429,'quota',{},None)):
+            self.assertEqual(self.session.infer('prompt','sample'), {'error':'quota'})
+        self.assertTrue(self.session.status()['connected'])
 
 
 if __name__ == '__main__':

@@ -18,8 +18,8 @@
 
 Graphstead keeps canonical Markdown on your server and brings an editor, linked
 notes, section-aware search and a connection graph into one workspace. Start with
-one owner; invite members when you choose. There is no public signup or public
-sharing.
+one owner; invite members when you choose. Public signup is off by default. The instance owner can enable it.
+Workspace owners can publish read-only links or issue invitation links.
 
 ## What you can do
 

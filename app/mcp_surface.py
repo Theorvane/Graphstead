@@ -47,18 +47,11 @@ def list_notes(ctx:Context)->CallToolResult:
     with db() as c:
         rows=c.execute('''SELECT n.id,n.title,n.rev,n.updated,n.workspace_id,n.parent_id,n.icon,w.name AS workspace_name,
           (n.workspace_id<>%s) AS shared_directly,
-          (SELECT sl.token FROM share_links sl
-           WHERE sl.access_mode='public_read' AND NOT sl.revoked AND (sl.expires IS NULL OR sl.expires>now())
-             AND ((sl.scope_type='note' AND sl.note_id=n.id)
-               OR (sl.scope_type='workspace' AND sl.workspace_id=n.workspace_id AND NOT n.restricted))
-           ORDER BY (sl.scope_type='note') DESC, sl.created DESC LIMIT 1) AS public_share_token
+          EXISTS(SELECT 1 FROM share_links sl WHERE sl.scope_type='note' AND sl.note_id=n.id
+                 AND sl.access_mode='public_read' AND NOT sl.revoked AND (sl.expires IS NULL OR sl.expires>now())) AS is_public
           FROM notes n JOIN workspaces w ON w.id=n.workspace_id
           WHERE NOT n.deleted AND n.id=ANY(%s::uuid[]) ORDER BY n.title LIMIT 1000''',
           (s.principal.workspace_id,list(ids))).fetchall()
-    for row in rows:
-        tok=row.pop('public_share_token',None)
-        row['is_public']=bool(tok)
-        row['public_share_url']=f'{origin}/s/{tok}' if tok else None
     return envelope(rows,workspace_id=s.principal.workspace_id)
 @mcp.tool(annotations=annotations)
 def search(query:str,ctx:Context,mode:str='hybrid')->CallToolResult:
@@ -71,14 +64,9 @@ def read(note_id:str,ctx:Context)->CallToolResult:
     s=scope(ctx,'read')
     n=reads.read_note(note_id,s)
     with db() as c:
-        sl=c.execute('''SELECT sl.token FROM share_links sl
-          JOIN notes nt ON nt.id=%s
-          WHERE sl.access_mode='public_read' AND NOT sl.revoked AND (sl.expires IS NULL OR sl.expires>now())
-            AND ((sl.scope_type='note' AND sl.note_id=nt.id)
-              OR (sl.scope_type='workspace' AND sl.workspace_id=nt.workspace_id AND NOT nt.restricted))
-          ORDER BY (sl.scope_type='note') DESC, sl.created DESC LIMIT 1''',(str(n['id']),)).fetchone()
-    public_url=f"{origin}/s/{sl['token']}" if sl else None
-    return envelope({'id':str(n['id']),'title':n['title'],'markdown':n['body'],'revision':n['rev'],'is_public':bool(public_url),'public_share_url':public_url,'organization':note_annotations(str(n['id']),s)})
+        sl=c.execute('''SELECT 1 FROM share_links WHERE scope_type='note' AND note_id=%s
+          AND access_mode='public_read' AND NOT revoked AND (expires IS NULL OR expires>now())''',(str(n['id']),)).fetchone()
+    return envelope({'id':str(n['id']),'title':n['title'],'markdown':n['body'],'revision':n['rev'],'is_public':bool(sl),'organization':note_annotations(str(n['id']),s)})
 @mcp.tool(annotations=annotations)
 def backlinks(note_id:str,ctx:Context)->CallToolResult:
     """Find permitted notes linking to a permitted note."""

@@ -275,11 +275,11 @@ def validate_custom_manifest(manifest: dict) -> dict:
 
 def _ensure_default_plugins(c, workspace_id: str):
     """Seed core built-in defaults once if a workspace has never configured plugins yet."""
-    existing = c.execute(
-        'SELECT 1 FROM workspace_plugins WHERE workspace_id=%s LIMIT 1',
+    first = c.execute(
+        'INSERT INTO workspace_plugin_initialization VALUES(%s) ON CONFLICT DO NOTHING RETURNING workspace_id',
         (workspace_id,),
     ).fetchone()
-    if existing:
+    if not first or c.execute('SELECT 1 FROM workspace_plugins WHERE workspace_id=%s LIMIT 1',(workspace_id,)).fetchone():
         return
     for item in MARKETPLACE_CATALOG:
         if item.get('default_enabled'):

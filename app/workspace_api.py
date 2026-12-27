@@ -86,19 +86,7 @@ def register_workspace_api(app,current,write_guard,ph):
             c.execute('INSERT INTO workspace_members VALUES(%s,%s,%s)',(scope.principal.workspace_id,uid,role))
         return {'id':uid,'username':username,'display_name':display_name,'role':role}
 
-    @app.post('/api/workspace/members')
-    def add_member_by_username(body:dict,row=Depends(write_guard)):
-        scope=row['scope'];wid=scope.principal.workspace_id
-        username=name(body.get('username'))
-        role=body.get('role','viewer')
-        if role not in {'owner','editor','viewer'}:raise ValueError('Unknown workspace role')
-        with mutation(scope) as c:
-            target=c.execute('SELECT id,username,display_name FROM app_users WHERE lower(username)=lower(%s) AND NOT disabled',(username,)).fetchone()
-            if not target:raise HTTPException(404,'User not found')
-            uid=str(target['id'])
-            c.execute('INSERT INTO workspace_members VALUES(%s,%s,%s) ON CONFLICT(workspace_id,user_id) DO UPDATE SET role=excluded.role',(wid,uid,role))
-        return {'id':uid,'username':target['username'],'display_name':target['display_name'],'role':role}
-
+    # New users join through explicit invite acceptance. No username lookup or upsert.
     @app.put('/api/workspace/members/{uid}')
     def set_member(uid:str,body:dict,row=Depends(write_guard)):
         uid=identifier(uid);role=body.get('role');scope=row['scope'];wid=scope.principal.workspace_id
@@ -269,7 +257,7 @@ def register_workspace_api(app,current,write_guard,ph):
     def move_note(nid:str,body:dict,row=Depends(write_guard)):
         nid=identifier(nid);scope=row['scope'];parent=body.get('parent_id')
         parent=identifier(parent) if parent else None
-        with mutation(scope,False) as c:
+        with mutation(scope) as c:
             scope.require(nid,'write',c)
             note=c.execute('SELECT workspace_id FROM notes WHERE id=%s AND NOT deleted',(nid,)).fetchone()
             if not note or str(note['workspace_id'])!=scope.principal.workspace_id:

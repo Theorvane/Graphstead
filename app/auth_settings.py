@@ -15,10 +15,10 @@ def migrate_auth_and_sharing(c):
     c.execute("""
       CREATE TABLE IF NOT EXISTS auth_settings(
         id int PRIMARY KEY CHECK(id=1),
-        signup_enabled boolean NOT NULL DEFAULT true,
+        signup_enabled boolean NOT NULL DEFAULT false,
         rev bigint NOT NULL DEFAULT 1
       );
-      INSERT INTO auth_settings(id,signup_enabled) VALUES(1,true) ON CONFLICT DO NOTHING;
+      INSERT INTO auth_settings(id,signup_enabled) VALUES(1,false) ON CONFLICT DO NOTHING;
 
       CREATE TABLE IF NOT EXISTS note_shares(
         note_id uuid NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
@@ -61,7 +61,7 @@ def get_auth_settings(connection=None) -> dict:
             return get_auth_settings(c)
     row = connection.execute('SELECT signup_enabled, rev FROM auth_settings WHERE id=1').fetchone()
     if not row:
-        return {'signup_enabled': True, 'rev': 1}
+        return {'signup_enabled': False, 'rev': 1}
     return {'signup_enabled': bool(row['signup_enabled']), 'rev': int(row['rev'])}
 
 

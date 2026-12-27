@@ -295,6 +295,8 @@ export type AgentActionType =
   | "shorten"
   | "expand";
 export interface AgentRunResponse {
+  replace_allowed: boolean;
+  source_truncated: boolean;
   mode: "local_rag" | "llm_rag";
   action: AgentActionType;
   steps: AgentStep[];
@@ -349,6 +351,7 @@ export interface DatabaseRow {
   updated: string;
 }
 export interface DatabaseDetail {
+  page: number;
   database: DatabaseSummary;
   rows: DatabaseRow[];
 }

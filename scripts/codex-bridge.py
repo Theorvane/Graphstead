@@ -46,9 +46,11 @@ def serve():
             last = status
         else:
             heartbeat.touch()
-        for path in QUEUE.glob('*.oauth'):
+        # Prioritize explicit sign-out ahead of queued inference.
+        for path in [*QUEUE.glob('*.logout'), *QUEUE.glob('*.oauth')]:
             if not re.fullmatch('[a-f0-9]{32}', path.stem) or path.is_symlink():
                 continue
+            logout = path.suffix == '.logout'
             claimed = path.with_suffix('.running')
             reply = path.with_suffix('.reply')
             try:
@@ -56,12 +58,15 @@ def serve():
             except OSError:
                 continue
             try:
-                if claimed.stat().st_size > 131072 or time.time() - claimed.stat().st_mtime > 10:
+                if claimed.stat().st_size > 131072 or time.time() - claimed.stat().st_mtime > (300 if logout else 10):
                     result = {'error': 'timeout'}
                 else:
                     prompt = claimed.read_text(encoding='utf-8')
                     claimed.unlink()
-                    result = execute(session, json.loads(prompt))
+                    job = json.loads(prompt)
+                    if logout != (job['action'] == 'logout'):
+                        raise ValueError('invalid action')
+                    result = execute(session, job)
             except TimeoutError:
                 result = {'error': 'timeout'}
             except Exception:

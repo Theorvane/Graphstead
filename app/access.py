@@ -97,6 +97,12 @@ class AccessScope:
         if nid not in self.ids(connection,action):raise HTTPException(404,'Note not found or outside permitted scope')
         return nid
 
+    def member(self, c):
+        self.authenticate(c)
+        if not c.execute('SELECT 1 FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                         (self.principal.workspace_id,self.principal.user_id)).fetchone():
+            raise HTTPException(403,'Workspace membership required')
+
     def admin(self, connection=None):
         if connection is None:
             with db() as c:return self.admin(c)
@@ -139,7 +145,14 @@ class PolicyBoundary:
             try:
                 c.execute("SET LOCAL lock_timeout='30s'")
                 c.execute('SELECT pg_advisory_xact_lock_shared(%s)',(POLICY_LOCK,))
-                if state.get('policy_version')!=version(c):return c,409,'Access changed; retry request'
+                if state.get('policy_version')!=version(c):
+                    check = state.get('agent_check')
+                    if check is None:
+                        return c,409,'Access changed; retry request'
+                    try:
+                        check(c)
+                    except HTTPException as exc:
+                        return c,exc.status_code,exc.detail
                 if state.get('auth_session') and not c.execute('SELECT 1 FROM sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token=%s AND s.expires>clock_timestamp() AND NOT u.disabled',(state['auth_session'],)).fetchone():return c,401,'Login required'
                 if state.get('auth_token') and not c.execute('SELECT 1 FROM mcp_tokens t JOIN app_users u ON u.id=t.issuer_id JOIN workspace_members m ON m.workspace_id=t.workspace_id AND m.user_id=t.issuer_id WHERE t.id=%s AND NOT t.revoked AND t.expires>clock_timestamp() AND NOT u.disabled',(state['auth_token'],)).fetchone():return c,401,'MCP permission denied'
                 return c,None,None

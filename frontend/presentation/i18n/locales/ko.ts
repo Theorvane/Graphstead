@@ -693,6 +693,8 @@ export const ko = {
     stop: "응답 대기 중지",
     interrupted: "응답 대기를 중지했습니다. 서버에서 작업이 계속될 수 있습니다.",
     editAgain: "다시 작성",
+    truncated: "처음 4,000자만 사용해 본문 교체를 비활성화했습니다.",
+    changedSource: "문서가 변경됐습니다. AI 작업을 다시 실행하세요.",
     confirmReplace: "현재 문서 본문을 이 답변으로 교체할까요?",
     codexProvider: "ChatGPT 구독 · OAuth",
     codexInfo:
@@ -737,6 +739,9 @@ export const ko = {
     tplBlank: "빈 데이터베이스",
     tplBlankDesc: "기본 표 뷰로 직접 구성",
     viewsLabel: "데이터베이스 보기",
+    previousPage: "이전",
+    nextPage: "다음",
+    pageScope: "현재 페이지 내 검색·정렬",
     viewTable: "표",
     viewBoard: "보드",
     viewGallery: "갤러리",

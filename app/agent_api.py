@@ -1,5 +1,9 @@
 """Local-first Agentic RAG & Wiki Copilot API (strictly AccessScope-bounded)."""
 import os
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+import threading
+import json
 import time
 import re
 import ipaddress
@@ -187,6 +191,78 @@ def _prepare_key(existing, base_url, api_key):
     return 'enc:v1:' + _cipher().encrypt(api_key.encode()).decode() if api_key else ''
 
 
+# Isolate long-running model work from FastAPI's shared sync thread pool.
+_POOL = ThreadPoolExecutor(max_workers=6, thread_name_prefix='agent')
+_LOCK = threading.Lock()
+_ACTIVE = set()
+
+
+async def _admit(fn, body, row):
+    uid = str(row['scope'].principal.user_id)
+    with _LOCK:
+        if uid in _ACTIVE or len(_ACTIVE) >= 6:
+            raise HTTPException(429, 'Agent busy. Try again later.')
+        _ACTIVE.add(uid)
+
+    def work():
+        try:
+            return fn(body, row)
+        finally:
+            with _LOCK:
+                _ACTIVE.discard(uid)
+
+    try:
+        pending = asyncio.get_running_loop().run_in_executor(_POOL, work)
+        return await asyncio.wait_for(asyncio.shield(pending), 110)
+    except TimeoutError:
+        raise HTTPException(504, 'Agent timed out') from None
+
+
+async def _completion(base, headers, payload):
+    url = httpx.URL(base + '/chat/completions')
+    host = url.host
+    extensions = {}
+    async with asyncio.timeout(65):
+        if host not in {'localhost', '127.0.0.1', 'host.docker.internal', '::1'}:
+            addresses = await asyncio.get_running_loop().getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+            if not addresses or any(not ipaddress.ip_address(r[4][0]).is_global for r in addresses):
+                raise ModelFailure('endpoint')
+            # Connect to the validated IP while preserving HTTP Host and TLS identity.
+            headers['Host'] = url.raw_host.decode('ascii')
+            extensions['sni_hostname'] = headers['Host']
+            url = url.copy_with(host=addresses[0][4][0])
+        headers['Accept-Encoding'] = 'identity'
+        async with httpx.AsyncClient(timeout=httpx.Timeout(30, connect=8), trust_env=False) as client:
+            async with client.stream('POST', url, headers=headers, json=payload, extensions=extensions) as res:
+                if res.status_code != 200:
+                    raise ModelFailure({401: 'auth', 403: 'auth', 404: 'model', 429: 'quota',
+                                        400: 'request', 422: 'request'}.get(res.status_code, 'provider'))
+                content = bytearray()
+                async for part in res.aiter_raw():
+                    if len(content) + len(part) > 2_097_152:
+                        raise ModelFailure('format')
+                    content.extend(part)
+                return json.loads(content)['choices'][0]['message']['content']
+
+
+def _local_ids(scope, c):
+    scope.member(c)
+    ids = scope.ids(c)
+    if not ids:
+        return []
+    rows = c.execute('SELECT id FROM notes WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[])',
+                     (scope.principal.workspace_id, ids)).fetchall()
+    return [str(r['id']) for r in rows]
+
+
+def _check_sources(scope, c, sources, personal):
+    scope.member(c)
+    if personal:
+        scope.admin(c)
+    if sources and not sources.issubset(_local_ids(scope, c)):
+        raise HTTPException(409, 'Source access changed')
+
+
 def _call_external_llm(cfg, system_prompt, user_prompt):
     base = cfg['base_url']
     if base == codex_bridge.ENDPOINT:
@@ -194,13 +270,8 @@ def _call_external_llm(cfg, system_prompt, user_prompt):
         if not result.get('text'):
             raise ModelFailure(result.get('error', 'bridge'))
         return result['text']
-    host = urlparse(base).hostname
     try:
         validate_agent_settings({'enabled': True, 'base_url': base, 'model': cfg['model']})
-        if host not in {'localhost', '127.0.0.1', 'host.docker.internal', '::1'}:
-            addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
-            if not addresses or any(not ipaddress.ip_address(addr[4][0]).is_global for addr in addresses):
-                raise ModelFailure('endpoint')
         key = cfg.get('api_key') or ''
         if key.startswith('enc:v1:'):
             key = _cipher().decrypt(key[7:].encode()).decode()
@@ -212,18 +283,13 @@ def _call_external_llm(cfg, system_prompt, user_prompt):
                 {'role': 'user', 'content': user_prompt},
             ],
         }
-        with httpx.Client(timeout=httpx.Timeout(60, connect=8), trust_env=False, follow_redirects=False) as client:
-            res = client.post(base + '/chat/completions', headers=headers, json=payload)
-        if res.status_code != 200:
-            raise ModelFailure({401: 'auth', 403: 'auth', 404: 'model', 429: 'quota',
-                                400: 'request', 422: 'request'}.get(res.status_code, 'provider'))
-        reply = res.json()['choices'][0]['message']['content']
+        reply = asyncio.run(_completion(base, headers, payload))
         if not isinstance(reply, str) or not reply.strip():
             raise ModelFailure('format')
         return reply.strip()
     except InvalidToken:
         raise ModelFailure('auth') from None
-    except httpx.TimeoutException:
+    except (TimeoutError, httpx.TimeoutException):
         raise ModelFailure('timeout') from None
     except (httpx.HTTPError, OSError):
         raise ModelFailure('network') from None
@@ -264,6 +330,7 @@ def register_agent_api(app, current, write_guard):
     def get_agent_settings(row=Depends(current)):
         scope = row['scope']
         with db() as c:
+            scope.member(c)
             rec = c.execute(
                 'SELECT enabled, base_url, model, (api_key <> %s) AS has_api_key FROM workspace_agent_settings WHERE workspace_id=%s',
                 ('', scope.principal.workspace_id),
@@ -300,7 +367,10 @@ def register_agent_api(app, current, write_guard):
         return result
 
     @app.post('/api/agent/test')
-    def test_agent(body: dict, row=Depends(write_guard)):
+    async def test_agent(body: dict, row=Depends(write_guard)):
+        return await _admit(_test_agent, body, row)
+
+    def _test_agent(body, row):
         scope = row['scope']
         with db() as c:
             scope.authenticate(c)
@@ -343,7 +413,10 @@ def register_agent_api(app, current, write_guard):
         }
 
     @app.post('/api/agent/run')
-    def run_agent(body: dict, row=Depends(write_guard)):
+    async def run_agent(body: dict, row=Depends(write_guard)):
+        return await _admit(_run_agent, body, row)
+
+    def _run_agent(body, row):
         if not isinstance(body, dict):
             raise ValueError('Invalid agent request')
         prompt = str(body.get('prompt', '') or '').strip()
@@ -358,7 +431,9 @@ def register_agent_api(app, current, write_guard):
         scope = row['scope']
         note_id = identifier(body['note_id']) if body.get('note_id') else None
         draft_title = str(body.get('draft_title', '') or '')[:200]
-        draft_body = str(body.get('draft_body', '') or '')[:262144]
+        draft_body = str(body.get('draft_body', '') or '')
+        if len(draft_body.encode()) > 262144:
+            raise ValueError('Draft exceeds 256 KiB')
 
         if scope_mode == 'chat':
             note_id, draft_title, draft_body = None, '', ''
@@ -380,10 +455,18 @@ def register_agent_api(app, current, write_guard):
         insertable_markdown = ''
         suggested_title = ''
 
+        with db() as c:
+            if scope_mode == 'chat':
+                scope.member(c)
+                allowed_ids = []
+            else:
+                allowed_ids = _local_ids(scope, c)
+        if note_id and note_id not in allowed_ids:
+            raise HTTPException(403, 'Select a page in this workspace')
         active_note = None
         if note_id:
             try:
-                active_note = read_service.read_note(note_id, scope)
+                active_note = read_service.read_note(note_id, allowed_ids)
                 steps.append(
                     {
                         'tool': 'read_note',
@@ -392,14 +475,13 @@ def register_agent_api(app, current, write_guard):
                         'detail': f"{active_note['title']} (v{active_note['rev']})",
                     }
                 )
-            except Exception:
-                active_note = None
+            except HTTPException:
+                raise
 
         cur_title = draft_title or (active_note['title'] if active_note else '')
-        cur_body = draft_body if draft_body else (active_note['body'] if active_note else '')
+        cur_body = draft_body if 'draft_body' in body else (active_note['body'] if active_note else '')
 
         # Gather permitted notes & graph
-        allowed_ids = [] if scope_mode == 'chat' else scope.ids()
         with db() as c:
             ws_notes = c.execute(
                 'SELECT id, title, body, rev FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[]) ORDER BY updated DESC LIMIT 120',
@@ -421,8 +503,8 @@ def register_agent_api(app, current, write_guard):
         search_hits = []
         if search_query and allowed_ids and scope_mode != 'note':
             try:
-                res = read_service.search_notes(search_query[:240], 'hybrid', scope)
-                search_hits = list(res)[:6]
+                res = read_service.search_notes(search_query[:240], 'hybrid', allowed_ids)
+                search_hits = [h for h in res if str(h['id']) in allowed_ids][:6]
                 steps.append(
                     {
                         'tool': 'hybrid_search',
@@ -451,7 +533,7 @@ def register_agent_api(app, current, write_guard):
         graph_neighbors = []
         if note_id and scope_mode in {'graph', 'workspace'}:
             try:
-                g = read_service.graph_data(scope)
+                g = read_service.graph_data(allowed_ids)
                 node_map = {str(n['id']): n['title'] for n in g['nodes']}
                 nbr_ids = set()
                 for e in g['edges']:
@@ -694,6 +776,15 @@ def register_agent_api(app, current, write_guard):
                     else 'No matching indexed passages were found yet. Save pages to enable instant hybrid RAG retrieval.'
                 )
 
+        sources = {str(n['id']) for n in graph_neighbors + citations + suggested_links}
+        if action == 'extract_tasks':
+            sources.update(str(n['id']) for n in ws_notes[:30])
+        if note_id:
+            sources.add(note_id)
+        personal = bool(llm_cfg and llm_cfg['base_url'] == codex_bridge.ENDPOINT)
+        if scope.state is not None:
+            scope.state['agent_check'] = lambda conn: _check_sources(scope, conn, sources, personal)
+
         # Optional external/local OpenAI-compatible LLM enhancement if explicitly enabled by owner
         mode = 'local_rag'
         if scope_mode == 'chat':
@@ -713,6 +804,8 @@ def register_agent_api(app, current, write_guard):
                                       '\n'.join(f'{role}: {content}' for role, content in turns))
             usr_prompt = f"Action: {action}\nUser request: {prompt or action}\n\nContext:\n" + '\n\n'.join(context_blocks)
             try:
+                with db() as conn:
+                    _check_sources(scope, conn, sources, personal)
                 llm_reply = _call_external_llm(llm_cfg, sys_prompt, usr_prompt)
             except ModelFailure as exc:
                 llm_reply = None
@@ -742,6 +835,8 @@ def register_agent_api(app, current, write_guard):
 
         return {
             'mode': mode,
+            'source_truncated': mode == 'llm_rag' and len(cur_body) > 4000,
+            'replace_allowed': bool(note_id and mode == 'llm_rag' and len(cur_body) <= 4000),
             'action': action,
             'steps': steps,
             'answer': answer,

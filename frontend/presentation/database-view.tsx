@@ -128,7 +128,7 @@ export function DatabaseView({
   api: WikiClient;
   detail: DatabaseDetail;
   canEdit: boolean;
-  onReload: (dbId: string) => Promise<void>;
+  onReload: (dbId: string, page?: number) => Promise<void>;
   onDeleteDatabase: (dbId: string) => Promise<void>;
   onOpenRowPage: (noteId: string) => Promise<void>;
   onNotify: (msg: string) => void;
@@ -183,8 +183,11 @@ export function DatabaseView({
 
   async function saveDbPatch(patch: Partial<DatabaseSummary>) {
     try {
-      await api(`/databases/${database.id}`, { method: "PUT", body: patch });
-      await onReload(database.id);
+      await api(`/databases/${database.id}`, {
+        method: "PUT",
+        body: patch.properties ? { ...patch, expected_properties: database.properties } : patch,
+      });
+      await onReload(database.id, detail.page);
     } catch (e) {
       onNotify(formatErr(e));
     }
@@ -197,7 +200,7 @@ export function DatabaseView({
         method: "POST",
         body: { title: t("database.untitledRow"), values: initialValues },
       });
-      await onReload(database.id);
+      await onReload(database.id, Math.floor((database.row_count ?? 0) / 500) + 1);
     } catch (e) {
       onNotify(formatErr(e));
     }
@@ -213,7 +216,7 @@ export function DatabaseView({
         method: "PUT",
         body: patch,
       });
-      await onReload(database.id);
+      await onReload(database.id, detail.page);
     } catch (e) {
       onNotify(formatErr(e));
     }
@@ -223,7 +226,7 @@ export function DatabaseView({
     if (!canEdit) return;
     try {
       await api(`/databases/${database.id}/rows/${rowId}`, { method: "DELETE" });
-      await onReload(database.id);
+      await onReload(database.id, detail.page);
     } catch (e) {
       onNotify(formatErr(e));
     }
@@ -445,6 +448,28 @@ export function DatabaseView({
           )}
         </div>
 
+        {(database.row_count ?? 0) > 500 && (
+          <div className="db-toolbar">
+            <button
+              className="btn"
+              disabled={detail.page <= 1}
+              onClick={() => void onReload(database.id, detail.page - 1)}
+            >
+              {t("database.previousPage")}
+            </button>
+            <span>
+              {detail.page} / {Math.ceil((database.row_count ?? 0) / 500)} ·{" "}
+              {t("database.pageScope")}
+            </span>
+            <button
+              className="btn"
+              disabled={detail.page * 500 >= (database.row_count ?? 0)}
+              onClick={() => void onReload(database.id, detail.page + 1)}
+            >
+              {t("database.nextPage")}
+            </button>
+          </div>
+        )}
         <div className="db-toolbar">
           <div className="db-view-tabs" role="tablist" aria-label={t("database.viewsLabel")}>
             {(
