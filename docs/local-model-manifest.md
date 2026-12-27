@@ -51,3 +51,22 @@ Actual Linux inference/resource validation, service acceptance and cleanup
 evidence must be reported separately at the tested head. Follow-up [#35](https://github.com/Theorvane/Graphstead/issues/35)
 tracks remaining runtime/generation gates. The task cache must be deleted after
 the last authorized fixture run; never prune another task's volumes or cache.
+
+## Optional acceptance-harness fixture
+
+After PM grants the full-stack slot, pass `--model-fixture` with the approved
+private task cache to `scripts/acceptance.py`. No-option behavior is unchanged.
+Only an owned private `graphstead-a1-model--…/multilingual-snapshot` directly
+under an approved local temporary root is accepted; relative/traversal paths,
+symlink directories/files, hardlinks, missing/extra files and wrong sizes/hashes
+are rejected. Every byte is hashed while copying into the new acceptance root's
+`test-results/model-fixture`, which is excluded from Docker build contexts.
+Both app/worker receive only that verified copy as a read-only bind mount with
+host-path creation disabled. No source path or host secrets directory is mounted.
+
+Validation/copy/mount selection occurs inside the existing receipt-cleanup
+boundary before any container launch. Normal cleanup removes the copied cache
+with its synthetic root; `--keep` deliberately retains it until receipt cleanup.
+The original task cache remains the task owner's separate cleanup obligation.
+The option never downloads, mutates a shared cache, substitutes embeddings or
+changes the checked-in production Compose definition.
