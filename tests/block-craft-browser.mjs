@@ -1,6 +1,6 @@
 /** M2 real-app block craft acceptance against a disposable local acceptance receipt.
  * Set GRAPHSTEAD_BROWSER_CLI to the browser automation CLI (tab, eval, click commands).
- * Run: GRAPHSTEAD_ACCEPTANCE_RECEIPT=/protected/temp/receipt.json node tests/editor-browser.mjs
+ * Run: GRAPHSTEAD_ACCEPTANCE_RECEIPT=/protected/temp/receipt.json node tests/block-craft-browser.mjs
  * Only loopback TLS fixtures are accepted. No production fixtures or OS IME are used.
  */
 import assert from "node:assert/strict";
@@ -41,7 +41,7 @@ const type = (value) => act("type", "--input", value);
 const wait = (selector) => act("wait", "--selector", selector);
 const check = (name, condition) => { assert.ok(condition, name); report.checks.push(name); console.log(name); };
 function captureDatabaseWaits(reason) {
-  const sql="SELECT coalesce(json_agg(s),'[]') FROM (SELECT pid,application_name,client_addr::text,client_port,state,wait_event_type,wait_event,extract(epoch from clock_timestamp()-query_start) AS age_seconds,pg_blocking_pids(pid) AS blockers,CASE WHEN query ILIKE '%pg_advisory%' THEN 'advisory' WHEN ltrim(query) ILIKE 'SELECT%' THEN 'SELECT' WHEN ltrim(query) ILIKE 'INSERT%' THEN 'INSERT' WHEN ltrim(query) ILIKE 'UPDATE%' THEN 'UPDATE' WHEN ltrim(query) ILIKE 'DELETE%' THEN 'DELETE' ELSE 'other' END AS query_class FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()) s";
+  const sql="SELECT coalesce(json_agg(s),'[]') FROM (SELECT pid,application_name,backend_type,client_addr::text,client_port,state,wait_event_type,wait_event,extract(epoch from clock_timestamp()-query_start) AS query_age_seconds,extract(epoch from clock_timestamp()-xact_start) AS transaction_age_seconds,pg_blocking_pids(pid) AS blockers,CASE WHEN query ILIKE '%pg_advisory%' THEN 'advisory' WHEN ltrim(query) ILIKE 'SELECT%' THEN 'SELECT' WHEN ltrim(query) ILIKE 'INSERT%' THEN 'INSERT' WHEN ltrim(query) ILIKE 'UPDATE%' THEN 'UPDATE' WHEN ltrim(query) ILIKE 'DELETE%' THEN 'DELETE' ELSE 'other' END AS query_class FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()) s";
   const result=spawnSync("docker",["compose","-p",receipt.project,"--project-directory",receipt.root,"-f",join(receipt.root,"compose.yml"),"exec","-T","db","psql","-U","wiki","-d","wiki","-A","-t","-c",sql],{encoding:"utf8",timeout:5000});
   const snapshot={reason,utc:new Date().toISOString(),available:result.status===0,waits:[],services:[]};
   if(result.status===0) {try {snapshot.waits=JSON.parse(result.stdout.trim());} catch {snapshot.available=false;}}

@@ -14,6 +14,7 @@ import {
 } from "./block-session";
 import { Crepe } from "@milkdown/crepe";
 import { editorViewCtx } from "@milkdown/kit/core";
+import { TextSelection } from "@milkdown/kit/prose/state";
 import { EditorView as CodeMirrorView } from "@codemirror/view";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -88,7 +89,6 @@ function SliceEditor({
     if (!root.current) return;
     let disposed = false,
       ready = false;
-    let pendingFocus: (() => boolean) | null = null;
     // Rich node views live inside the language-neutral document. Give their
     // known English controls a local scope without assigning a language to data.
     const scopeControls = () => {
@@ -102,7 +102,6 @@ function SliceEditor({
       root.current
         ?.querySelectorAll<HTMLElement>(".language-list [data-language]")
         .forEach((option) => option.setAttribute("role", "option"));
-      if (ready && pendingFocus?.()) pendingFocus = null;
     };
     const controlsObserver = new MutationObserver(scopeControls);
     controlsObserver.observe(root.current, { childList: true, subtree: true });
@@ -243,42 +242,28 @@ function SliceEditor({
         if (editor && activation.requested) {
           const initialBlocks = MD.parse(initial.current);
           const codeOnly = initialBlocks.length === 1 && initialBlocks[0].type === "code";
-          const focus = () => {
-            if (disposed) return true;
-            const codeRoot = codeOnly ? editor.querySelector<HTMLElement>(".cm-editor") : null;
-            const codeView = codeRoot ? CodeMirrorView.findFromDOM(codeRoot) : null;
-            if (codeOnly && !codeView) return false;
-            if (codeView) {
-              // The node view forwards selection changes only while focused.
-              codeView.focus();
-              if (activation.offset !== null)
-                codeView.dispatch({
-                  selection: {
-                    anchor: Math.max(0, Math.min(activation.offset, codeView.state.doc.length)),
-                  },
-                  scrollIntoView: true,
-                });
-            } else {
-              editor.focus();
-              if (activation.offset !== null) placeCaret(editor, activation.offset);
-            }
-            return true;
-          };
-          pendingFocus = focus;
           if (codeOnly) {
-            // ProseMirror's public focus path initializes a lazy code node view
-            // before the code-local caret is applied by its readiness callback.
-            instance.editor.action((ctx) => ctx.get(editorViewCtx).focus());
-            requestAnimationFrame(() => {
-              if (pendingFocus?.()) pendingFocus = null;
+            // Set the canonical selection before focus initializes the lazy
+            // code node view. It then receives the code-local position through
+            // ProseMirror's supported node-view selection path.
+            instance.editor.action((ctx) => {
+              const view = ctx.get(editorViewCtx);
+              const length = view.state.doc.firstChild?.content.size ?? 0;
+              const anchor = 1 + Math.max(0, Math.min(activation.offset ?? 0, length));
+              view.dispatch(
+                view.state.tr.setSelection(TextSelection.create(view.state.doc, anchor)),
+              );
+              view.focus();
             });
-          } else if (pendingFocus()) pendingFocus = null;
+          } else {
+            editor.focus();
+            if (activation.offset !== null) placeCaret(editor, activation.offset);
+          }
         }
       }
     });
     return () => {
       disposed = true;
-      pendingFocus = null;
       controlsObserver.disconnect();
       onReady(null);
       window.removeEventListener("keydown", guardComposition, true);

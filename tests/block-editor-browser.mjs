@@ -27,7 +27,13 @@ const bundle = await build({
         window.testKey = key;
         window.loadNote = value => { setRaw(value); setKey(key + 1); return key + 1; };
         const escape = value => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;");
-        const api = async (_, options) => ({ html: options.body.blocks.map(value => "<p>" + escape(value) + "</p>") });
+        const preview = value => {
+          const lines = value.trimEnd().split(String.fromCharCode(10)), fence = String.fromCharCode(96).repeat(3);
+          if (lines[0].startsWith(fence) && lines.at(-1).trim() === fence)
+            return "<pre><code>" + escape(lines.slice(1, -1).join(String.fromCharCode(10)).replaceAll(String.fromCharCode(13), "")) + "</code></pre>";
+          return "<p>" + escape(value) + "</p>";
+        };
+        const api = async (_, options) => ({ html: options.body.blocks.map(preview) });
         return <div className="page"><Blocks key={key} raw={raw} setRaw={setRaw} api={api} documentKey={String(key)} /></div>;
       }
       createRoot(document.getElementById("fixture-root")).render(<App />);
@@ -201,6 +207,8 @@ try {
     await load("First paragraph.");
     await page.evaluate(fallback => {
       window.savedRangeFromPoint ??= document.caretRangeFromPoint.bind(document);
+      if (!("savedPositionFromPoint" in window))
+        window.savedPositionFromPoint = document.caretPositionFromPoint?.bind(document);
       document.caretRangeFromPoint = undefined;
       document.caretPositionFromPoint = fallback ? (x, y) => {
         const range = window.savedRangeFromPoint(x, y);
@@ -210,6 +218,10 @@ try {
     await body.first().click(); await focusedEditor();
     check(`caret activation works with ${fallback ? "position fallback" : "no point API"}`, await editor.count() === 1);
   }
+  await page.evaluate(() => {
+    document.caretRangeFromPoint = window.savedRangeFromPoint;
+    document.caretPositionFromPoint = window.savedPositionFromPoint;
+  });
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     for (const lossless of [false, true]) {
@@ -401,6 +413,25 @@ try {
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     await page.getByRole("button", { name: "Copy", exact: true }).click();
     check(`${width}px code copy writes exact code contents`, await page.evaluate(() => navigator.clipboard.readText()) === "const next = { value: true };\nconsole.log(next);");
+    const codeSource = "\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n```javascript\r\nconst point = 1;\r\n```\r\n\r\n[[Synthetic target|Cafe\u0301]]\r\n";
+    await load(codeSource);
+    await page.locator('.blk[data-t="code"] pre code').scrollIntoViewIfNeeded();
+    const caretPoint = await page.locator('.blk[data-t="code"] pre code').evaluate(node => {
+      const range = document.createRange(); range.setStart(node.firstChild, 6); range.collapse(true);
+      const rect = range.getBoundingClientRect(); return { x: rect.x + .5, y: rect.y + rect.height / 2 };
+    });
+    const hitOffset = await page.evaluate(({ x, y }) => {
+      const range = document.caretRangeFromPoint(x, y);
+      return { offset: range?.startOffset, text: range?.startContainer.textContent, selection: getSelection()?.toString() };
+    }, caretPoint);
+    assert.equal(hitOffset.offset, 6, JSON.stringify({ caretPoint, hitOffset }));
+    await page.mouse.click(caretPoint.x, caretPoint.y);
+    await page.locator(".cm-content").waitFor();
+    await page.waitForFunction(() => !!document.activeElement?.closest(".cm-editor"));
+    await page.keyboard.type("X");
+    await page.waitForFunction(() => window.testRaw.includes("X"));
+    assert.equal(await source(), codeSource.replace("const point", "const Xpoint"), `${width}px preview click code-local caret/source`);
+    check(`${width}px preview click restores code-local caret and exact source neighbors`, true);
     await load("- [ ] A task"); await page.locator(".blk").first().press("Enter");
     await page.locator(".list-item .label-wrapper").click();
     await page.waitForFunction(() => /\[[xX]\]/.test(window.testRaw));
