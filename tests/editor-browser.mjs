@@ -192,7 +192,7 @@ try {
 
   for (const [prefix, selector, label] of [
     ["# ", "h1", "heading"], ["- ", "ul", "bullet list"], ["1. ", "ol", "ordered list"],
-    ["- [ ] ", '.label.unchecked', "task list"], ["> ", "blockquote", "quote"], ["``` ", "pre code", "code"],
+    ["- [ ] ", '.label.unchecked', "task list"], ["> ", "blockquote", "quote"], ["``` ", ".cm-content", "code"],
   ]) {
     id = await open("Seed"); activate(); type(prefix); type("Content");
     check("native input rule: " + label, read(`!!document.querySelector('[contenteditable="true"] ${selector.replaceAll('"', '\\"')}')`));

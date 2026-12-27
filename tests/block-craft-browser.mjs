@@ -1,0 +1,185 @@
+/** M2 real-app block craft acceptance against a disposable local acceptance receipt.
+ * Set GRAPHSTEAD_BROWSER_CLI to the browser automation CLI (tab, eval, click commands).
+ * Run: GRAPHSTEAD_ACCEPTANCE_RECEIPT=/protected/temp/receipt.json node tests/editor-browser.mjs
+ * Only loopback TLS fixtures are accepted. No production fixtures or OS IME are used.
+ */
+import assert from "node:assert/strict";
+import { spawnSync, fork } from "node:child_process";
+import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import https from "node:https";
+import { once } from "node:events";
+import { join } from "node:path";
+import { randomBytes } from "node:crypto";
+
+const receipt = JSON.parse(readFileSync(process.env.GRAPHSTEAD_ACCEPTANCE_RECEIPT, "utf8"));
+const origin = new URL(receipt.origin);
+assert.equal(origin.hostname, "127.0.0.1", "Refusing non-local acceptance target");
+assert.match(receipt.project, /^graphstead-acceptance-/);
+const access = JSON.parse(readFileSync(join(receipt.root, "secrets/owner-access.json"), "utf8"));
+const ca = readFileSync(join(receipt.root, "secrets/tls/ca.crt"));
+const browserCli = process.env.GRAPHSTEAD_BROWSER_CLI;
+assert.ok(browserCli, "Set GRAPHSTEAD_BROWSER_CLI to the browser automation executable");
+// Separate server process keeps the event loop available during synchronous CLI calls.
+const proxyProcess = fork(new URL('./editor-proxy.mjs', import.meta.url), [process.env.GRAPHSTEAD_ACCEPTANCE_RECEIPT], {stdio: ['ignore','ignore','pipe','ipc']});
+const [proxyReady] = await once(proxyProcess, 'message');
+const proxy = proxyReady.url;
+const report = { checks: [], ime: "composition-event/keyCode simulation; no real OS IME", failures: [] };
+const created = [];
+let page, profile, cookie = "", csrf = "";
+function command(args, input) {
+  const result = spawnSync(browserCli, [...args, "--json"], { input, encoding: "utf8", timeout: 45000 });
+  const value = JSON.parse(result.stdout);
+  assert.ok(result.status === 0 && value.ok, `${args[0]}: ${value.error?.message || result.stderr}`);
+  return value.result;
+}
+const act = (...args) => command([args[0], "--page", page, ...args.slice(1)]);
+const evaluate = (expression) => act("eval", "--expression", expression).result;
+const read = (expression) => JSON.parse(evaluate(`JSON.stringify(${expression})`));
+const key = (value) => act("keypress", "--key", value === "Meta+A" && process.platform !== "darwin" ? "Control+A" : value);
+const click = (selector) => act("click", "--selector", selector);
+const type = (value) => act("type", "--input", value);
+const wait = (selector) => act("wait", "--selector", selector);
+const check = (name, condition) => { assert.ok(condition, name); report.checks.push(name); console.log(name); };
+async function api(method, path, body) {
+  const data = body === undefined ? undefined : JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const request = https.request(new URL("/api" + path, origin), {
+      method, ca, headers: { Origin: origin.origin, Cookie: cookie, "X-CSRF": csrf,
+        ...(data ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) } : {}) },
+    }, (response) => {
+      let text = ""; response.on("data", (chunk) => text += chunk);
+      response.on("end", () => {
+        if (response.headers["set-cookie"]) cookie = response.headers["set-cookie"][0].split(";", 1)[0];
+        if (response.statusCode >= 400) return reject(new Error(`Synthetic API ${method} ${path}: ${response.statusCode}`));
+        resolve(JSON.parse(text));
+      });
+    });
+    request.on("error", reject); request.end(data);
+  });
+}
+async function open(body, name = "Editor check") {
+  const note = await api("POST", "/notes", { title: `${name} ${Date.now()} ${created.length}`, body });
+  created.push(note.id);
+  act("goto", "--url", `${proxy}/?note=${note.id}`);
+  wait("#blocks");
+  if (body.replace(/^\ufeff/, "").trim()) wait(".blk [data-block-body] p, .blk [data-block-body] pre, .blk [data-block-body] h1");
+  else wait('[contenteditable="true"]');
+  return note.id;
+}
+async function save(id) {
+  const before = await api("GET", "/notes/" + id);
+  click('button[aria-label="Save page"]');
+  for (let i = 0; i < 60; i++) {
+    const note = await api("GET", "/notes/" + id);
+    if (note.rev > before.rev) { act("wait", "--text", "Saved"); return note; }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error("Synthetic save did not advance its revision");
+}
+function activate() {
+  click(".blk [data-block-body]"); wait('[contenteditable="true"]');
+  act("focus", "--selector", '[contenteditable="true"]'); key("Meta+A");
+}
+function editorText() { return read('document.querySelector(\'[contenteditable="true"]\')?.textContent'); }
+function visibleMenu() { return read('[...document.querySelectorAll(".milkdown-slash-menu")].some(n=>n.getClientRects().length && getComputedStyle(n).visibility!=="hidden" && getComputedStyle(n).display!=="none")'); }
+
+const baseline = process.argv.includes("--baseline");
+const output = "test-results/block-craft/" + (baseline ? "before" : "after");
+mkdirSync(output, { recursive: true });
+report.contrast = [];
+function contrastProbe(selector, kind) {
+  const el = document.querySelector(selector);
+  if (!el || !el.getClientRects().length) throw Error("Missing contrast surface " + selector);
+  const rgba = s => { const v = s.match(/[\d.]+/g).map(Number); return [v[0],v[1],v[2],v[3] ?? 1]; };
+  const blend = (top, bottom) => top.slice(0,3).map((v,i) => v*top[3]+bottom[i]*(1-top[3]));
+  let background = [255,255,255];
+  const ancestors = []; for(let n=el;n;n=n.parentElement) ancestors.unshift(n);
+  for(const n of ancestors) background = blend(rgba(getComputedStyle(n).backgroundColor),background);
+  const css = getComputedStyle(el);
+  if(kind === "focus" && (css.outlineStyle === "none" || parseFloat(css.outlineWidth)<2)) throw Error("Missing focus outline " + selector);
+  const foreground = blend(rgba(kind === "focus" ? css.outlineColor : css.color),background);
+  const lum = rgb => rgb.map(v=>v/255).map(v=>v<=.04045?v/12.92:((v+.055)/1.055)**2.4).reduce((s,v,i)=>s+v*[.2126,.7152,.0722][i],0);
+  const a=lum(foreground),b=lum(background),ratio=(Math.max(a,b)+.05)/(Math.min(a,b)+.05), minimum=kind === "text"?4.5:3;
+  return {selector,kind,foreground,background,ratio:Math.round(ratio*100)/100,minimum,pass:ratio>=minimum};
+}
+const measure = (selector, kind="text") => {
+  const result = read(`(${contrastProbe.toString()})(${JSON.stringify(selector)},${JSON.stringify(kind)})`);
+  report.contrast.push(result); check(`${selector} ${kind} contrast ≥ ${result.minimum}:1`,result.pass);
+};
+try {
+  csrf = (await api("POST", "/login", { username: access.username, password: access.password })).csrf;
+  report.sourceRevision = (await api("GET", "/status")).revision;
+  profile = command(["tab", "profile", "create", "--label", "M2 block craft", "--scope", "isolated"]).profile.id;
+  page = command(["tab", "create", "--url", proxy, "--profile", profile]).browserPageId;
+  act("snapshot", "--interactive");
+  command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], access.password);
+  click('button[type="submit"]'); wait("#app");
+  const sample = "# Field notes\n\nA quiet place to shape an idea. Select a passage to format it, or use the block menu to keep writing.\n\n- [x] Gather observations\n- [ ] Share the next draft\n\n> Small details make useful tools feel calm.\n\n```javascript\nconst next = { clarity: true, noise: false };\nconsole.log(next);\n```\n\n| Focus | Next step |\n| --- | --- |\n| Editor | Refine interactions |\n| Notes | Preserve the source |\n\n---\n\nKeep every idea connected.";
+  const demo = await open(sample, "Product: Block editor field notes");
+  report.captures = [];
+  for (const width of [1440, 390]) {
+    act("viewport", "--width", String(width), "--height", width === 390 ? "844" : "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
+    for (const theme of ["light", "dark"]) {
+      act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
+      if (read('document.documentElement.dataset.theme') !== theme) {
+        if (width === 390) click('[aria-label="Toggle sidebar"]');
+        click(width === 390 ? '.drawer .account-strip button:first-child' : '#side .account-strip button:first-child');
+        if (width === 390) key("Escape");
+      }
+      act("hover", "--selector", '.blk[data-t="p"]');
+      check(`${width} ${theme} document stays within viewport`, read('document.documentElement.scrollWidth <= innerWidth'));
+      const capture = act("screenshot");
+      report.captures.push({ width, theme, capture });
+      // The CLI returns an owned PNG path, copied by the outer evidence collector.
+      if (!baseline) {
+        measure('.blk[data-t="p"] .block-add',"control");
+        measure('.blk[data-t="p"] .block-handle',"control");
+        measure('.blk[data-t="p"] .block-action-trigger',"control");
+        act("focus","--selector",'.blk[data-t="p"] .block-add'); key("Tab");
+        measure('.blk[data-t="p"] .block-action-trigger',"focus");
+        click('.blk[data-t="p"] .block-action-trigger');
+        measure('.block-actions .it:not([data-disabled])');
+        measure('.block-actions .block-shortcut'); key("Escape");
+        click('.blk[data-t="p"] [data-block-body]'); wait('[contenteditable="true"]');
+        key("Meta+A"); type("/");
+        act("wait", "--selector", '.block-command-option');
+        check(`${width} ${theme} slash has descriptive grouped options`, read('document.querySelectorAll(".block-command-heading").length===3 && [...document.querySelectorAll(".block-command-option")].every(n=>n.querySelector("svg")&&n.querySelector("small")?.textContent.length>8)'));
+        check(`${width} ${theme} slash fits viewport`, read('(()=>{const r=document.querySelector(".milkdown-slash-menu").getBoundingClientRect();return r.left>=0 && r.right<=innerWidth && r.width>200})()'));
+        measure('.block-command-heading');
+        measure('.block-command-option.active strong');
+        measure('.block-command-option.active small');
+        measure('.block-command-option:not(.active) small');
+        measure('.block-command-option.active .block-command-icon',"control");
+        measure('.block-command-hint');
+        report.captures.push({ width, theme, surface: "slash", capture: act("screenshot") });
+        key("Escape");
+        check(`${width} ${theme} Escape keeps a literal slash`, editorText() === "/");
+        check(`${width} ${theme} Escape closes menu without finishing editor`, !visibleMenu() && read('!!document.querySelector(\'[contenteditable="true"]\')'));
+        key("Meta+A"); type("Passage tail");
+        for(let i=0;i<12;i++) key("ArrowLeft");
+        for(let i=0;i<7;i++) key("Shift+ArrowRight");
+        wait('.milkdown-toolbar button[aria-label="Bold"]');
+        measure('.milkdown-toolbar .toolbar-item',"control");
+        report.captures.push({width,theme,surface:"selection",capture:act("screenshot")});
+        click('.milkdown-toolbar button[aria-label="Bold"]');
+        wait('.editor strong');
+        measure('.milkdown-toolbar .toolbar-item.active',"control");
+        check(`${width} ${theme} selected text keeps its neutral language`, read('document.querySelector(".editor").getAttribute("lang")==="" && document.querySelector(".block-editor-session").lang==="en"'));
+        // Return to the saved synthetic sample before the next matrix case.
+        act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
+      }
+    }
+  }
+  report.passed = true;
+} catch (error) {
+  report.failures.push(error.message); report.passed = false; throw error;
+} finally {
+  for (const id of created) {
+    try { const note = await api("GET", "/notes/" + id); await api("DELETE", "/notes/" + id, { rev: note.rev }); } catch { /* own disposable fixtures only */ }
+  }
+  try { await api("POST", "/logout"); } catch { /* fixture session cleanup */ }
+  if (page) { try { command(["tab", "close", "--page", page]); } catch { /* browser may have closed */ } }
+  if (profile) { try { command(["tab", "profile", "delete", "--profile", profile]); } catch { /* owned profile only */ } }
+  if (proxyProcess.exitCode === null) { proxyProcess.kill(); await once(proxyProcess, 'exit'); }
+  writeFileSync(output + "/report.json", JSON.stringify(report, null, 2) + "\n");
+}
