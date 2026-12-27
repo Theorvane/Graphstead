@@ -80,13 +80,14 @@ async function api(method, path, body, attempt=0) {
   });
 }
 async function open(body, name = "Editor check") {
-  const note = await api("POST", "/notes", { title: name === "Product: Block editor field notes" ? name : `${name} ${Date.now()} ${created.length}`, body });
+  const title = name === "Product: Block editor field notes" ? name : `${name} ${Date.now()} ${created.length}`;
+  const note = await api("POST", "/notes", { title, body });
   created.push(note.id);
   act("goto", "--url", `${proxy}/?note=${note.id}`);
   wait("#blocks");
   if (body.replace(/^\ufeff/, "").trim()) wait(".blk [data-block-body] p, .blk [data-block-body] pre, .blk [data-block-body] h1");
   else wait('[contenteditable="true"]');
-  act("wait","--fn",`document.querySelector('#note-title')?.value===${JSON.stringify(note.title)} && !document.querySelector('[aria-label="Save page"]')?.hasAttribute('data-dirty')`);
+  act("wait","--fn",`document.querySelector('#note-title')?.value===${JSON.stringify(title)} && !document.querySelector('[aria-label="Save page"]')?.hasAttribute('data-dirty')`);
   act("eval","--expression","new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
   return note.id;
 }
