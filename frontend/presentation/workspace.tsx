@@ -1529,16 +1529,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setAgentTrigger((prev) => ({ seq: (prev?.seq || 0) + 1, action, prompt: promptText }));
   }
 
-  const dbRequest = useRef(0);
+  const dbNavigation = useRef(0);
+  const dbReload = useRef(0);
   const currentDb = useRef<string | null>(null);
   currentDb.current = view === "database" ? (activeDatabase?.database.id ?? null) : null;
 
   async function openDatabase(dbId: string, page = 1, reload = false) {
     if (reload && currentDb.current !== dbId) return;
-    const request = ++dbRequest.current;
+    const navigation = reload ? dbNavigation.current : ++dbNavigation.current;
+    const refreshId = reload ? ++dbReload.current : 0;
     const epoch = contextEpoch.current;
     const detail = await api<DatabaseDetail>(`/databases/${dbId}?page=${page}`);
-    if (epoch !== contextEpoch.current || request !== dbRequest.current) return;
+    if (epoch !== contextEpoch.current || navigation !== dbNavigation.current) return;
+    if (reload && refreshId !== dbReload.current) return;
     if (reload && currentDb.current !== dbId) return;
     setActiveDatabase(detail);
     setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));

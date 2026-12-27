@@ -28,8 +28,8 @@ class Provider(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.end_headers()
-        reply = 'ORBIT-42' if payload['model'] == 'fixture-model' else 'wrong answer'
-        reason = 'length' if payload['model'] == 'partial' else 'stop'
+        reply = 'wrong answer' if payload['model'] == 'bad' else 'ORBIT-42'
+        reason = {'partial':'length','empty':'','upper':'STOP','end':'eos'}.get(payload['model'],'stop')
         self.wfile.write(json.dumps({'choices': [{'message': {'content': reply},'finish_reason':reason}]}).encode())
 
 
@@ -63,6 +63,8 @@ class ConnectionTests(unittest.TestCase):
                     self.assertTrue(agent._probe(cfg)['ok'])
                     self.assertEqual(len(server.last['messages']), 2)
                     self.assertNotIn('fixture', str(server.last['messages']))
+                    for alias in ('upper','empty','end'):
+                        self.assertTrue(agent._probe({**cfg, 'model': alias})['ok'])
                     self.assertEqual(agent._probe({**cfg, 'model': 'partial'})['error'], 'incomplete')
                     self.assertEqual(agent._probe({**cfg, 'model': 'bad'})['error'], 'mismatch')
                     self.assertEqual(agent._probe({**cfg, 'api_key': ''}), {'ok': False, 'error': 'auth'})

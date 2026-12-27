@@ -246,7 +246,8 @@ async def _completion(base, headers, payload):
                                 raise ModelFailure('format')
                             content.extend(part)
                         choice = json.loads(content)['choices'][0]
-                        if choice.get('finish_reason') not in (None, 'stop'):
+                        reason = str(choice.get('finish_reason') or '').strip().lower()
+                        if reason not in ('', 'stop', 'eos', 'end_turn', 'eos_token'):
                             raise ModelFailure('incomplete')
                         return choice['message']['content']
                 except (httpx.ConnectError, httpx.ConnectTimeout):

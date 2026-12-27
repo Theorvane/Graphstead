@@ -206,3 +206,10 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
             workspace_api.name('name\0')
         with self.assertRaises(ValueError):
             self.main.save('Test','bad\0',scope=self.scope)
+
+    def test_user_cleanup_with_live_page_invitation(self):
+        link = self.routes['create_note_share_link'](self.nid,{'role':'editor','access_mode':'invite'},self.owner)
+        self.routes['accept_share_invite'](link['token'],self.other)
+        with self.db() as c:
+            c.execute('DELETE FROM app_users WHERE id=%s',(self.uid,))
+            self.assertIsNone(c.execute('SELECT 1 FROM blocked_invite_recipients WHERE user_id=%s',(self.uid,)).fetchone())
