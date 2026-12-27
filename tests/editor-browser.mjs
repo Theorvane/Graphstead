@@ -40,7 +40,11 @@ const click = (selector) => act("click", "--selector", selector);
 const type = (value) => act("type", "--input", value);
 const wait = (selector) => act("wait", "--selector", selector);
 const check = (name, condition) => { assert.ok(condition, name); report.checks.push(name); console.log(name); };
-async function api(method, path, body) {
+function isAuthorizedReadRetry(text) {
+  try { return JSON.parse(text)?.detail === "Access changed; retry request"; }
+  catch { return false; }
+}
+async function api(method, path, body, attempt=0) {
   const data = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const request = https.request(new URL("/api" + path, origin), {
@@ -50,7 +54,15 @@ async function api(method, path, body) {
       let text = ""; response.on("data", (chunk) => text += chunk);
       response.on("end", () => {
         if (response.headers["set-cookie"]) cookie = response.headers["set-cookie"][0].split(";", 1)[0];
-        if (response.statusCode >= 400) return reject(new Error(`Synthetic API ${method} ${path}: ${response.statusCode}`));
+        if (response.statusCode===409 && method==="GET" && attempt<3 && isAuthorizedReadRetry(text)) {
+          (report.readRetries ??= []).push({path:path.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g,":synthetic-id"),attempt:attempt+1});
+          setTimeout(()=>api(method,path,body,attempt+1).then(resolve,reject),100);return;
+        }
+        if (response.statusCode >= 400) {
+          let detail;try{detail=JSON.parse(text).detail}catch{detail="non-JSON response"}
+          (report.apiFailures ??= []).push({method,path:path.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g,":synthetic-id"),status:response.statusCode,detail:typeof detail==="string"?detail.slice(0,160):"structured detail"});
+          return reject(new Error(`Synthetic API ${method} ${path}: ${response.statusCode}`));
+        }
         resolve(JSON.parse(text));
       });
     });
@@ -192,7 +204,7 @@ try {
 
   for (const [prefix, selector, label] of [
     ["# ", "h1", "heading"], ["- ", "ul", "bullet list"], ["1. ", "ol", "ordered list"],
-    ["- [ ] ", '.label.unchecked', "task list"], ["> ", "blockquote", "quote"], ["``` ", "pre code", "code"],
+    ["- [ ] ", '.label.unchecked', "task list"], ["> ", "blockquote", "quote"], ["``` ", ".cm-content", "code"],
   ]) {
     id = await open("Seed"); activate(); type(prefix); type("Content");
     check("native input rule: " + label, read(`!!document.querySelector('[contenteditable="true"] ${selector.replaceAll('"', '\\"')}')`));
