@@ -23,6 +23,12 @@ tests. C1 does not modify those features or mutate PR #23. C2 waits for M1
 coordination. No company/private sources, live installation, real notes, provider
 calls, production migrations, merge or deployment are in scope.
 
+This is not literal zero changed-path overlap with PR #23: 14 paths overlap in
+the PR diffs because both reconcile inherited main README/assets and owner
+password code/tests/docs, including the small 16-to-12 setup-field change in
+`frontend/presentation/workspace.tsx`. C1 leaves M1's application edits untouched;
+the inherited baseline overlap must remain visible in review and integration.
+
 ## Audit of the current application
 
 | Path | Actual behavior and consequence |

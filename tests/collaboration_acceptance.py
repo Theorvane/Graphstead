@@ -4,6 +4,7 @@ No fixture credentials, updates or note bodies enter the public report. The
 protected /tmp restart receipt stays in the disposable container and is removed
 by the harness with its project. Fault-injection checks are labeled explicitly.
 """
+import asyncio
 import concurrent.futures
 import hashlib
 import json
@@ -25,6 +26,7 @@ from websockets.sync.client import connect
 
 from app import collaboration_store as store
 from app.collaboration_transport import session_scope
+from app.access import AccessScope
 from app.domain.collaboration import PROTOCOL, SyncError, decode, encode
 from app.infra.storage import db, s3
 from app.store import save
@@ -294,6 +296,121 @@ finally:
     store.release(expiring_lease)
     with db() as c:
         c.execute('DELETE FROM sessions WHERE token=%s', (ephemeral_hash,))
+
+
+def expiry_boundary_regressions():
+    """Real PostgreSQL authorization with controlled SQL/ASGI delay injection."""
+    from app import collaboration_transport as transport
+    token, csrf = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with db() as c:
+        c.execute("INSERT INTO sessions VALUES(%s,%s,clock_timestamp()+interval '1 minute',%s)",
+                  (digest, csrf, os_.principal.user_id))
+    short = session_scope(token, DEFAULT, csrf)
+    lease = str(uuid.uuid4())
+    store.reserve(short, nid, epoch, lease)
+
+    def reset(seconds):
+        with db() as c:
+            c.execute("UPDATE sessions SET expires=clock_timestamp()+(%s * interval '1 second') WHERE token=%s", (seconds, digest))
+
+    def canonical():
+        with db() as c:
+            note = c.execute('SELECT title,body,rev FROM notes WHERE id=%s', (nid,)).fetchone()
+            doc = c.execute('SELECT head,materialized_rev FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone()
+            versions = c.execute('SELECT count(*) AS n FROM versions WHERE note_id=%s', (nid,)).fetchone()['n']
+            log = c.execute('SELECT count(*) AS n FROM collaboration_updates WHERE note_id=%s', (nid,)).fetchone()['n']
+            return note, doc, versions, log
+
+    class CaptureSocket:
+        def __init__(self, delay=0):
+            self.delay, self.frames = delay, []
+
+        async def send(self, message):
+            if self.delay:
+                await asyncio.sleep(self.delay)  # Controlled ASGI backpressure.
+            self.frames.append(message)
+
+    original_require, original_stamp = AccessScope.require, AccessScope.stamp
+    try:
+        def slow_read(self, note_id, action='read', connection=None):
+            if self is short:
+                connection.execute('SELECT pg_sleep(0.4)')
+            return original_require(self, note_id, action, connection)
+
+        reset(0.25)
+        output = CaptureSocket()
+        try:
+            with patch.object(AccessScope, 'require', slow_read):
+                asyncio.run(transport.gated_send(output, short, nid, {'synthetic': 'private'}))
+        except SyncError as error:
+            check('expiry_after_slow_permission_sql_sends_no_bytes', error.code == 'unauthorized' and not output.frames)
+        else:
+            raise AssertionError('Expired permission lookup exposed bytes')
+
+        reset(0.25)
+        output = CaptureSocket(delay=0.4)
+        try:
+            asyncio.run(transport.gated_send(output, short, nid, {'synthetic': 'private'}))
+        except (TimeoutError, SyncError):
+            check('session_deadline_cancels_injected_asgi_backpressure_before_bytes', not output.frames)
+        else:
+            raise AssertionError('Backpressure outlived the session grant')
+
+        actual_gate = transport.send_gate
+
+        def delayed_handoff(*args):
+            grant = actual_gate(*args)
+            time.sleep(0.4)
+            return grant
+
+        reset(0.25)
+        output = CaptureSocket()
+        try:
+            with patch.object(transport, 'send_gate', delayed_handoff):
+                asyncio.run(transport.gated_send(output, short, nid, {'synthetic': 'private'}))
+        except SyncError as error:
+            check('expired_thread_to_event_loop_grant_sends_no_bytes', error.code == 'unauthorized' and not output.frames)
+        else:
+            raise AssertionError('Expired handoff exposed bytes')
+
+        # Delay only the LAST permission lookup, after canonical save/log/stamp.
+        # Both the real permission SQL and the final wall-clock SQL still run.
+        for delay_location in ('permission', 'stamp_query'):
+            final = {'stamped': False, 'delayed': False}
+
+            def stamp(self, connection):
+                original_stamp(self, connection)
+                if self is short:
+                    final['stamped'] = True
+                    if delay_location == 'stamp_query':
+                        connection.execute('SELECT pg_sleep(1.25)')
+                        final['delayed'] = True
+
+            def require(self, note_id, action='read', connection=None):
+                if self is short and final['stamped'] and delay_location == 'permission':
+                    connection.execute('SELECT pg_sleep(1.25)')
+                    final['delayed'] = True
+                return original_require(self, note_id, action, connection)
+
+            reset(1)
+            before = canonical()
+            try:
+                with patch.object(AccessScope, 'stamp', stamp), patch.object(AccessScope, 'require', require):
+                    store.append(short, nid, epoch, lease, str(uuid.uuid4()), failing)
+            except Exception as error:
+                check('expiry_at_final_' + delay_location + '_rolls_back_revision_versions_and_log',
+                      final['delayed'] and (getattr(error, 'code', None) == 'unauthorized'
+                      or getattr(error, 'status_code', None) == 401) and canonical() == before)
+            else:
+                raise AssertionError('Expired final edit boundary committed')
+    finally:
+        store.release(lease)
+        with db() as c:
+            c.execute('DELETE FROM sessions WHERE token=%s', (digest,))
+
+
+expiry_boundary_regressions()
 store.compact(os_, nid, epoch)
 with db() as c:
     row = c.execute('SELECT head,checkpoint_seq FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone()

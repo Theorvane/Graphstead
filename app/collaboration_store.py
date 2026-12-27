@@ -1,5 +1,6 @@
 """Transactional collaboration commands. PostgreSQL, never a room cache, is truth."""
 import hashlib
+import time
 import uuid
 from contextlib import contextmanager
 
@@ -17,16 +18,29 @@ def checksum(value):
     return hashlib.sha256(value).hexdigest()
 
 
+def session_deadline(c, scope):
+    # Start the local budget BEFORE the SQL round trip: query/result delays must
+    # shorten the grant, never extend it. No transaction-start timestamp/cache.
+    started = time.monotonic()
+    row = c.execute('''SELECT extract(epoch FROM expires-clock_timestamp()) AS remaining
+      FROM sessions WHERE token=%s AND user_id=%s''',
+                    (scope.state['auth_session'], scope.principal.user_id)).fetchone()
+    deadline = started + float(row['remaining']) if row else started
+    if time.monotonic() >= deadline:
+        raise SyncError('unauthorized')
+    return deadline
+
+
 def authorize(c, scope, note_id, action='read'):
     # WebSocket state always carries the cookie's digest. A bare Principal or MCP
     # principal must not acquire a long-lived browser sync capability.
     if not scope.state or not scope.state.get('auth_session') or scope.principal.token_id:
         raise SyncError('unauthorized')
     scope.authenticate(c)
-    if not c.execute('SELECT 1 FROM sessions WHERE token=%s AND user_id=%s AND expires>clock_timestamp()',
-                     (scope.state['auth_session'], scope.principal.user_id)).fetchone():
-        raise SyncError('unauthorized')
-    return scope.require(note_id, action, c)
+    scope.require(note_id, action, c)
+    # Permission SQL and ancestry traversal can consume the remaining lifetime.
+    # This must be the LAST authorization operation, after all slow lookups.
+    return session_deadline(c, scope)
 
 
 @contextmanager
@@ -38,6 +52,9 @@ def transaction(scope, note_id, action='read', exclusive=True):
         c.execute('SELECT '+name+'(%s)', (POLICY_LOCK,))
         authorize(c, scope, note_id, action)
         yield c
+        # The DB context commits synchronously immediately after this final
+        # authorization. No stamp/query/await is allowed between it and commit.
+        authorize(c, scope, note_id, action)
 
 
 def document(c, note_id, epoch=None):
@@ -183,7 +200,6 @@ def append(scope, note_id, epoch, lease, operation, payload):
                   (seq, revision, len(payload), note_id))
         if seq - row['checkpoint_seq'] >= 64:
             checkpoint(c, note_id, seq, result)
-        authorize(c, scope, note_id, 'write')
         scope.stamp(c)
     # Exiting db() has committed; failures here can only lose the ack, not data.
     return {'type': 'ack', 'operation': operation, 'epoch': epoch,
@@ -210,4 +226,3 @@ def compact(scope, note_id, epoch):
         result = materialize(c, row)
         authorize(c, scope, note_id, 'write')
         checkpoint(c, note_id, row['head'], result)
-        authorize(c, scope, note_id, 'write')

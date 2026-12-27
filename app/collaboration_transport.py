@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import sys
+import time
 import uuid
 
 from fastapi import Depends, HTTPException, WebSocket, WebSocketDisconnect
@@ -54,24 +55,30 @@ def send_gate(scope, note_id):
     try:
         connection.execute("SET LOCAL lock_timeout='3s'")
         connection.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
-        store.authorize(connection, scope, note_id)
-        return connection
+        deadline = store.authorize(connection, scope, note_id)
+        return connection, deadline
     except BaseException:
         connection.close()
         raise
 
 
 async def gated_send(socket, scope, note_id, value):
+    # Serialize before obtaining the short-lived grant. The only await after
+    # the event-loop deadline check is the actual ASGI send/backpressure wait.
+    message = {'type': 'websocket.send', 'text': json.dumps(value, separators=(',', ':'), ensure_ascii=False)}
     pending = asyncio.create_task(asyncio.to_thread(send_gate, scope, note_id))
     try:
-        connection = await asyncio.shield(pending)
+        connection, deadline = await asyncio.shield(pending)
     except asyncio.CancelledError:
-        connection = await pending
+        connection, _ = await pending
         await asyncio.to_thread(connection.close)
         raise
     try:
-        async with asyncio.timeout(2):
-            await socket.send_json(value)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise SyncError('unauthorized')
+        async with asyncio.timeout(min(2, remaining)):
+            await socket.send(message)
     finally:
         await asyncio.to_thread(connection.close)
 

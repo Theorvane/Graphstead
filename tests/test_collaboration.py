@@ -68,10 +68,10 @@ class SocketGateCleanup(unittest.IsolatedAsyncioTestCase):
                 closed.set()
 
         class SlowSocket:
-            async def send_json(self, value):
+            async def send(self, value):
                 await asyncio.Future()
 
-        with patch('app.collaboration_transport.send_gate', return_value=Connection()):
+        with patch('app.collaboration_transport.send_gate', return_value=(Connection(), time.monotonic() + 10)):
             with self.assertRaises(TimeoutError):
                 await gated_send(SlowSocket(), None, 'synthetic', {})
         self.assertTrue(closed.is_set())
@@ -87,7 +87,7 @@ class SocketGateCleanup(unittest.IsolatedAsyncioTestCase):
         def gate(*args):
             entered.set()
             release.wait(2)
-            return Connection()
+            return Connection(), time.monotonic() + 10
 
         with patch('app.collaboration_transport.send_gate', side_effect=gate):
             task = asyncio.create_task(gated_send(None, None, 'synthetic', {}))

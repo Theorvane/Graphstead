@@ -62,6 +62,17 @@ Bytes already sent cannot be recalled. Downgraded viewers cannot write; the
 `writable` hint is not an authorization capability. Client UI must handle a stale
 hint by responding to rejection, and recheck capabilities when permissions change.
 
+Permission lookup/traversal precedes the final `clock_timestamp()` session check.
+The SQL round trip yields a conservative monotonic deadline measured from before
+the query; a delayed result cannot extend a grant. Outgoing JSON is serialized
+before authorization, then the event loop rechecks that deadline immediately
+before the ASGI send and cancels backpressure at the earlier of expiry or two
+seconds. The shared policy lock remains held through send/cleanup. Writes perform
+their final authorization after all mutation/stamp queries, directly before the
+synchronous transaction commit, with no intervening SQL or await. Authorization
+linearizes at that final check; commit acknowledgement can arrive later, and
+bytes already handed to the transport cannot be recalled.
+
 Stable error codes include `invalid_message`, `invalid_update`,
 `unsupported_schema`, `invalid_source`, `resync_required`, `epoch_changed`,
 `operation_conflict`, `capacity`, `rate_limited`, `decoder_limit`,
