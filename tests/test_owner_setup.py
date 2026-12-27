@@ -48,6 +48,20 @@ class OwnerConfiguration(unittest.TestCase):
             with self.assertRaises(HTTPException):
                 credentials(body)
 
+    def test_password_length_boundaries(self):
+        for length in (11, 12, 1024, 1025):
+            password = "x" * length
+            body = {"username": "owner", "password": password, "confirmation": password}
+            with self.subTest(length=length):
+                if 12 <= length <= 1024:
+                    self.assertEqual(credentials(body), ("owner", password))
+                else:
+                    with self.assertRaisesRegex(HTTPException, "12–1024"):
+                        credentials(body)
+        password = "x" * 12 + "\0"
+        with self.assertRaises(HTTPException):
+            credentials({"username": "owner", "password": password, "confirmation": password})
+
     def test_unicode_password_confirmation(self):
         body = {'username': 'owner-1', 'password': '비밀번호안전하게사용하세요123456', 'confirmation': '비밀번호안전하게사용하세요123456'}
         self.assertEqual(credentials(body), (body['username'], body['password']))
