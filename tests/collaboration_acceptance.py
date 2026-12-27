@@ -64,14 +64,16 @@ def scope(c):
     return session_scope(c.headers['Cookie'].split('=', 1)[1], DEFAULT, c.headers['X-CSRF'])
 
 
-def raw_peer(c, nid, epoch, *, foreign_origin=None, csrf=None, workspace_id=DEFAULT):
+def raw_peer(c, nid, epoch, *, foreign_origin=None, csrf=None, workspace_id=DEFAULT,
+             foreign_host=False, omit_origin=False, omit_protocol=False):
     tcp = socket.create_connection(('tls', 443), timeout=10)
     try:
-        ws = connect(origin.replace('https:', 'wss:') + '/api/collaboration/' + workspace_id + '/' + nid + '/ws',
+        destination = 'https://foreign.invalid' if foreign_host else origin
+        ws = connect(destination.replace('https:', 'wss:') + '/api/collaboration/' + workspace_id + '/' + nid + '/ws',
                      sock=tcp, ssl=ctx, server_hostname='127.0.0.1',
-                     origin=foreign_origin or origin, subprotocols=[PROTOCOL],
+                     origin=None if omit_origin else (foreign_origin or origin), subprotocols=[] if omit_protocol else [PROTOCOL],
                      additional_headers={'Cookie': c.headers['Cookie']},
-                     compression=None, proxy=None, close_timeout=2, max_size=524288)
+                     compression=None, proxy=None, close_timeout=2, max_size=524288, legacy=True)
     except BaseException:
         tcp.close()
         raise
@@ -118,10 +120,12 @@ def edit(state, text, client_id):
     return doc, doc.get_update(before)
 
 
-def closed(ws):
+def closed(ws, no_content=False):
     try:
-        for _ in range(4):
-            ws.recv(timeout=3)
+        for _ in range(64):
+            message = json.loads(ws.recv(timeout=3))
+            if no_content:
+                assert message['type'] not in ('snapshot', 'ready'), 'Unauthorized document bytes'
     except ConnectionClosed:
         return True
     return False
@@ -216,6 +220,15 @@ with db() as c:
     versions = c.execute('SELECT * FROM versions WHERE note_id=%s ORDER BY rev', (nid,)).fetchall()
 check('immutable_original_s3_revision_survives', s3().get_object(Bucket='wiki', Key=versions[0]['object_key'])['Body'].read() == body.encode())
 check('materialized_s3_revision_matches_postgres', s3().get_object(Bucket='wiki', Key=versions[-1]['object_key'])['Body'].read() == current['body'].encode())
+for statement, label in [('UPDATE collaboration_updates SET revision=revision WHERE note_id=%s', 'update'),
+                         ('DELETE FROM collaboration_updates WHERE note_id=%s', 'delete')]:
+    try:
+        with db() as c:
+            c.execute(statement, (nid,))
+    except Exception as error:
+        check('append_only_database_rejects_' + label, getattr(error, 'sqlstate', None) == '55000')
+    else:
+        raise AssertionError('Immutable log mutation accepted')
 
 # Inject a real PostgreSQL failure after the immutable S3 write and before log
 # commit. The orphan object is harmless; note, revision, log and job roll back.
@@ -255,20 +268,37 @@ for lease in leases:
     store.release(lease)
 
 for kwargs, label in [({'foreign_origin': 'https://foreign.invalid'}, 'origin'), ({'csrf': 'wrong'}, 'csrf'),
-                      ({'workspace_id': str(uuid.uuid4())}, 'workspace')]:
+                      ({'workspace_id': str(uuid.uuid4())}, 'workspace'),
+                      ({'epoch': str(uuid.uuid4())}, 'epoch'),
+                      ({'foreign_host': True}, 'host'), ({'omit_origin': True}, 'missing_origin'),
+                      ({'omit_protocol': True}, 'missing_protocol')]:
     try:
-        ws = raw_peer(owner, nid, epoch, **kwargs)
-        denied = closed(ws)
+        candidate_epoch = kwargs.pop('epoch', epoch)
+        ws = raw_peer(owner, nid, candidate_epoch, **kwargs)
+        denied = closed(ws, no_content=True)
         ws.close()
     except (InvalidStatus, ConnectionClosed):
         denied = True
     check('wss_' + label + '_denied_before_content', denied)
 
 p = Peer(owner, nid, epoch, 2001)
+extra = [Peer(owner, nid, epoch, 2100 + i) for i in range(3)]
+ws = raw_peer(owner, nid, epoch)
+check('database_user_socket_quota_rejects_fifth_connection', closed(ws, no_content=True))
+ws.close()
+for peer in extra:
+    peer.close()
 pv = Peer(v, nid, epoch, 2002)
 check('viewer_catches_up_read_only_without_presence_metadata', pv.ready['writable'] is False and set(pv.ready) == {'type', 'epoch', 'head', 'revision', 'writable'})
 pv.ws.send(json.dumps({'type': 'update', 'epoch': epoch, 'operation': str(uuid.uuid4()), 'data': encode(ua)}))
 check('viewer_write_denied_and_closed', closed(pv.ws))
+pv.close()
+pv = Peer(v, nid, epoch, 2200)
+with db() as c:
+    c.execute('UPDATE collaboration_rates SET frames=30,start_time=clock_timestamp() WHERE user_id=%s', (viewer['id'],))
+pv.ws.send(json.dumps({'type': 'ping'}))
+check('db_backed_rate_limit_is_enforced_on_message', pv.until('error')['code'] == 'rate_limited')
+check('rate_limit_closes_connection', closed(pv.ws))
 pv.close()
 before = p.doc.get_state()
 p.doc['body'].insert(3, 'Online ')
@@ -288,6 +318,31 @@ except Exception:
     check('revoked_membership_cannot_commit_with_old_scope', api(owner, 'GET', '/notes/' + nid)['rev'] == ack['revision'])
 pa.close()
 api(owner, 'PUT', '/workspace/members/' + alice['id'], json={'role': 'editor'})
+pa = Peer(a, nid, epoch, 2300)
+api(owner, 'PUT', '/notes/' + nid + '/permissions', json={'restricted': True, 'parent_id': None, 'grants': []})
+check('note_grant_revocation_kicks_idle_socket', closed(pa.ws, no_content=True))
+pa.close()
+api(owner, 'PUT', '/notes/' + nid + '/permissions', json={'restricted': False, 'parent_id': None, 'grants': []})
+parent = api(owner, 'POST', '/notes', json={'title': 'Synthetic sync parent ' + suffix, 'body': 'synthetic parent'})['id']
+api(owner, 'PUT', '/notes/' + nid + '/permissions', json={'restricted': False, 'parent_id': parent, 'grants': []})
+pa = Peer(a, nid, epoch, 2301)
+api(owner, 'PUT', '/notes/' + parent + '/permissions', json={'restricted': True, 'parent_id': None, 'grants': []})
+check('ancestor_restriction_kicks_idle_socket', closed(pa.ws, no_content=True))
+pa.close()
+group = api(owner, 'POST', '/workspace/groups', json={'name': 'Synthetic sync group ' + suffix})['id']
+api(owner, 'PUT', '/workspace/groups/' + group, json={'user_ids': [alice['id']]})
+api(owner, 'PUT', '/notes/' + parent + '/permissions', json={'restricted': True, 'parent_id': None,
+    'grants': [{'subject_kind': 'group', 'subject_id': group}]})
+pa = Peer(a, nid, epoch, 2302)
+api(owner, 'PUT', '/workspace/groups/' + group, json={'user_ids': []})
+check('group_membership_revocation_kicks_idle_socket', closed(pa.ws, no_content=True))
+pa.close()
+api(owner, 'PUT', '/notes/' + parent + '/permissions', json={'restricted': False, 'parent_id': None, 'grants': []})
+pa = Peer(a, nid, epoch, 2303)
+api(owner, 'PUT', '/workspace/members/' + alice['id'], json={'role': 'viewer'})
+pa.ws.send(json.dumps({'type': 'update', 'epoch': epoch, 'operation': str(uuid.uuid4()), 'data': encode(ua)}))
+check('live_editor_downgrade_blocks_write_and_closes', closed(pa.ws))
+pa.close()
 pa = Peer(a, nid, epoch, 2004)
 api(a, 'POST', '/logout')
 check('logout_actively_kicks_idle_socket', closed(pa.ws))
@@ -302,9 +357,32 @@ pa.close()
 # Old offline replica still references the initial seed, across a checkpoint and
 # real app restart. No client body snapshot is used as the canonical writer.
 _, offline = edit(state, 'Offline ', 3001)
+lease = str(uuid.uuid4())
+store.reserve(os_, nid, epoch, lease)
+for _ in range(64 - ack['seq']):
+    store.append(os_, nid, epoch, lease, str(uuid.uuid4()), b'\x00\x00')
+with db() as c:
+    row = c.execute('SELECT head,checkpoint_seq FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone()
+check('automatic_64_operation_checkpoint_retains_log', row['head'] == row['checkpoint_seq'] == 64)
+store.release(lease)
+p = Peer(owner, nid, epoch, 3100)
+before = p.doc.get_state()
+p.doc['body'].insert(3, 'LostAck ')
+lost_update, lost_operation = p.doc.get_update(before), str(uuid.uuid4())
+p.ws.send(json.dumps({'type': 'update', 'epoch': epoch, 'operation': lost_operation, 'data': encode(lost_update)}))
+for _ in range(100):
+    with db() as c:
+        committed_row = c.execute('SELECT head FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone()
+    if committed_row['head'] == 65:
+        break
+    time.sleep(0.05)
+else:
+    raise AssertionError('No committed update before simulated lost ack')
+p.close()  # Deliberately never receive its ack; keep the local outbox receipt.
+check('commit_survives_client_disconnect_before_ack_consumption', committed_row['head'] == 65)
 store.compact(os_, nid, epoch)
-receipt = {'checks': checks, 'note': nid, 'epoch': epoch, 'head': ack['seq'],
-           'committed_update': encode(committed), 'committed_operation': committed_operation,
+receipt = {'checks': checks, 'note': nid, 'epoch': epoch, 'head': 65,
+           'committed_update': encode(lost_update), 'committed_operation': lost_operation,
            'offline_update': encode(offline)}
 receipt_path.write_text(json.dumps(receipt))
 receipt_path.chmod(0o600)

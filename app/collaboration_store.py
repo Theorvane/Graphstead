@@ -3,7 +3,7 @@ import hashlib
 import uuid
 from contextlib import contextmanager
 
-from .domain.collaboration import MAX_LOG, MAX_STATE, SyncError, decode, encode
+from .domain.collaboration import MAX_LOG, MAX_STATE, SyncError, decode, encode, frontier
 from .infra.collaboration_codec import run_codec
 from .infra.storage import db
 from .workspace_migration import POLICY_LOCK
@@ -184,7 +184,8 @@ def append(scope, note_id, epoch, lease, operation, payload):
 def checkpoint(c, note_id, seq, result):
     state = decode(result['state'], MAX_STATE)
     verified = run_codec({'history': [result['state']]})
-    if (verified['body'], verified['title'], verified['vector']) != (result['body'], result['title'], result['vector']):
+    if ((verified['body'], verified['title']) != (result['body'], result['title'])
+            or frontier(decode(verified['vector'])) != frontier(decode(result['vector']))):
         raise SyncError('storage_unavailable')
     c.execute('UPDATE collaboration_documents SET checkpoint_seq=%s,checkpoint=%s,checkpoint_hash=%s WHERE note_id=%s',
               (seq, state, checksum(state), note_id))

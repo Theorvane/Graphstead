@@ -1,9 +1,12 @@
 import json
+import asyncio
 import pathlib
 import random
 import subprocess
 import time
 import unittest
+import threading
+from unittest.mock import patch
 
 from app.domain.collaboration import MAX_UPDATE, SyncError, decode, encode, frontier, scan
 from app.infra.collaboration_codec import run_codec
@@ -53,6 +56,47 @@ class SourceAdmission(unittest.TestCase):
             with self.assertRaises(SyncError):
                 run_codec({'history': [], 'update': encode(raw)})
         self.assertLess(time.monotonic() - start, 30)
+
+
+class SocketGateCleanup(unittest.IsolatedAsyncioTestCase):
+    async def test_slow_consumer_deadline_closes_exposure_transaction(self):
+        from app.collaboration_transport import gated_send
+        closed = threading.Event()
+
+        class Connection:
+            def close(self):
+                closed.set()
+
+        class SlowSocket:
+            async def send_json(self, value):
+                await asyncio.Future()
+
+        with patch('app.collaboration_transport.send_gate', return_value=Connection()):
+            with self.assertRaises(TimeoutError):
+                await gated_send(SlowSocket(), None, 'synthetic', {})
+        self.assertTrue(closed.is_set())
+
+    async def test_cancellation_during_database_wait_releases_late_connection(self):
+        from app.collaboration_transport import gated_send
+        entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+
+        class Connection:
+            def close(self):
+                closed.set()
+
+        def gate(*args):
+            entered.set()
+            release.wait(2)
+            return Connection()
+
+        with patch('app.collaboration_transport.send_gate', side_effect=gate):
+            task = asyncio.create_task(gated_send(None, None, 'synthetic', {}))
+            self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+            task.cancel()
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertTrue(closed.is_set())
 
 
 @unittest.skipUnless((JS / 'node_modules/yjs').exists(), 'Run npm ci --prefix tests/collaboration-js for cross-language evidence')
@@ -113,3 +157,12 @@ class CrossLanguage(unittest.TestCase):
         expected = replica([checkpoint['state'], offline['update']])
         self.assertEqual(result['body'], expected['body'])
         self.assertIn('offline', result['body'])
+
+    def test_checkpoint_frontier_is_semantic_across_fresh_native_processes(self):
+        updates = [replica([self.seed['state']], [{'kind': 'insert', 'index': 1, 'text': str(i)}], 700 + i)['update']
+                   for i in range(4)]
+        checkpoint = run_codec({'history': [self.seed['state'], *updates]})
+        for _ in range(4):
+            restored = run_codec({'history': [checkpoint['state']]})
+            self.assertEqual(restored['body'], checkpoint['body'])
+            self.assertEqual(frontier(decode(restored['vector'])), frontier(decode(checkpoint['vector'])))
