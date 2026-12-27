@@ -84,3 +84,43 @@ After cleanup, source-only inspection completed all16 retained images: the same 
 With the corrected API flag, the complete injected controller passed115 checks/four TOC/eight focus/40 contrast/16 captures and three successful mock logins; its retained-Source negative control detects the intended case-two failure after42 checks. The isolated component/workspace suite passed80, including the citation-scroll cases and exact canonical semantic-unavailable503 with no retry. Strict TypeScript, pinned Biome, build and frontend unit51 passed. These are source-only proofs; the eaf real run remains visually failed, and language/editor/new-head real-service acceptance remains pending.
 
 The final local default `make check` also passed boundaries, Markdown roundtrip and block-session checks, and ran93 Python tests with38 explicit skips (opt-in private PostgreSQL cases and Linux-only enforcement probes). Those skipped cases are not local pass evidence; the current-head knowledge CI must run its PostgreSQL opt-in and Linux probes. `make build` passed both the frontend bundle and local image build. No new full stack or model cache was started for these source checks.
+
+## Exact-head runtime acceptance
+
+The separately granted fresh fixture at `ac5ec2a12b319619cef287e1723a565c85835c5d` passed the following checks. Its runtime revision matched that SHA and C1 remained disabled.
+
+| Check | Result |
+| --- | --- |
+| Services/MCP, API, scoped access, owner setup | 51 +29 +76 +94 =250 passed |
+| Actual reused-page M3 controller | 115 passed, four desktop1440/mobile390 light/dark cases |
+| TOC and focus/contrast | Four native CRLF TOC selections, eight trusted focused-keyboard samples,40 contrast samples passed |
+| Actual images | All16 quick/focus/inspector/content images inspected; two additional native mobile-action images inspected |
+| Existing M2 matrix | 144 passed, including table/checklist/code persistence, caret and long-code scroll/source bounds |
+| Existing language suite | 210 passed across four cases |
+| Existing editor reconciliation suite | 83 passed, including access denial, dirty/session/row moves and lossless source neighbors |
+
+The real M3 run preserved exact BOM, CRLF, Unicode composition, wiki/frontmatter, title and revision. It exercised semantic retrieval/provenance, live permission-refresh removal of cached search/preview metadata and denial of the revoked source. Keyword responses no longer imply a global semantic outage. No canonical read retry occurred in that M3 run.
+
+### Supplemental native/error proof and retained first failure
+
+A private supplemental probe first failed before scroller/error cases because its note-only locator matched three legitimate passage results. That initial failure and exact probe source remain separate; it was not a product failure or a passing run. PM authorized one cause-based rerun after source-only proof. Seven actual-component checks detected the ambiguous legacy locator, duplicate active results, wrong revision and wrong intended passage, then verified exact active note/title/heading/snippet/revision/range/full passage and keyboard selection of another passage.
+
+The sole authorized supplemental rerun passed25 checks at the same application head. It uniquely matched the intended server citation and navigated with Alt+Home/ArrowDown before validating the unique active passage; no first/nth selector hid ambiguity. In each390 light/dark case, trusted native Tab scrolled the existing preview by140px, placed the citation action fully inside its scroller/viewport, and keyboard opening revalidated the exact canonical source. The two action images show the complete reachable controls, without CSS changes or cropping.
+
+An owner-created empty synthetic workspace supplied a genuine semantic503 through the existing scoped API, without backend fault injection or restart. The UI displayed exact `Local semantic index unavailable`, made one search request per theme and exposed no result/preview metadata. Test-only native contexts used the server-returned workspace ID through the existing workspace header; this is not a claim that a workspace-picker feature was added. The expected legacy-settings403 denials in that scope were recorded separately from authentication failures. No unexpected401/403/429 occurred.
+
+The private target helper SHA-256 is `6faee93f82d2e98c59772eb2f85e072cec4fb3f5adc95d91b20e9412997e38d3`; the rerun probe is `0c6c208e0861c54b958fe3f0386604acacaa5c260257c8adaab4d3b1cef0da33`. These external test-only materials are separate from the committed controller and did not adapt application/backend code.
+
+### Authentication, cleanup and CI mapping
+
+Whole-runner read-only limiter preflights reserved every login before execution: M3 plus initial supplemental budget4 at maximum5 active attempts, matrix/language2 at maximum5, editor3 at maximum6, then the authorized final supplemental1 at maximum6 with no other runner remaining. Each supplemental run issued one legitimate API session and reused it in native contexts; there were no phase UI relogins, key spoofing, limiter mutations or waits to bypass a limit.
+
+The five pinned model assets were verified before loading and remained hash/size-identical afterward. Runtime used private read-only offline copies. After acceptance, the exact owned receipt, staged/original caches, provision receipt, credentials, wrapper, native browsers, isolated browser tabs/profiles, bridge/probe processes and private probe scratch sources were removed. Owned containers/volumes/networks were verified zero and the slot explicitly released before report-only work. Synthetic evidence and sanitized test sources remain private outside Git; no models or credentials entered a commit.
+
+All three actual pull-request CI workflows passed at the runtime head: [Frontend](https://github.com/Theorvane/Graphstead/actions/runs/52127728193), [Collaboration](https://github.com/Theorvane/Graphstead/actions/runs/52127728126), [Knowledge](https://github.com/Theorvane/Graphstead/actions/runs/52127728112). Knowledge ran99 Linux/PostgreSQL-enabled tests with zero skips. A documentation-only evidence follow-up must retain frontend tree `08931441a604b8ba30f372b8d6f6341de5b971d9`, app tree `b45c0c5df3355209aaba9530098bcf4bdaf69c0a` and tests tree `ad4a1f88e0834a2fbab4a60881932dc81138a13a`; final-head CI and independent COMMENT are separate gates.
+
+## Remaining scope and limits
+
+This is the command-search/knowledge-inspector slice, not all M3 administration. Workspace/member/access/MCP-token management, shortcut dialog and auth polish remain follow-up work. Revision history lacks a supported read API; no fake control is exposed. Stable backend-verified account identity/lifecycle remains a separate contract, so this slice does not enable a persisted C2 offline queue or invent presence/indexing status.
+
+OS IME, physical touch/mobile hardware, screen-reader audio and other browser engines were not tested; composition events and trusted Chromium keyboard automation are not substitutes. Existing unsupported Markdown—including source-only callout/toggle cases—retains source fallback. Historical66/c852/8d/eaf failures remain attributed to their original heads. This C1-off M3 run does not diagnose the old lock/unknown-WebSocket-timeout history or establish C2/WSS acceptance. Independent current-head review and owner readiness remain pending; no approval, merge, enablement, deployment or live access is authorized.
