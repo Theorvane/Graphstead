@@ -1,6 +1,6 @@
 # M2 block editor
 
-Issue [#32](https://github.com/Theorvane/Graphstead/issues/32), draft PR [#33](https://github.com/Theorvane/Graphstead/pull/33). Initial fetched base: `784e7fd73233219b369884f0f89cf24c40972be2` (merged M1 #23). Synchronized fetched docs #28 at `4f290b42fe580e92652df4395a48582507607efc`. The 12-character owner policy is preserved by ancestry. Frontend-only scope, no C1/C2 protocol changes.
+Issue [#32](https://github.com/Theorvane/Graphstead/issues/32), draft PR [#33](https://github.com/Theorvane/Graphstead/pull/33). Initial fetched base: `784e7fd73233219b369884f0f89cf24c40972be2` (merged M1 #23). Synchronized fetched docs #28 at `4f290b42fe580e92652df4395a48582507607efc`. M1's compatible 12-character owner policy remains unchanged; the squash merge need not retain main's commit ancestry. Frontend-only scope, no C1/C2 protocol changes.
 
 ## Architecture and compatibility plan
 
