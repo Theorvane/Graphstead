@@ -32,7 +32,7 @@ def initialize():
     client.put_bucket_versioning(Bucket='wiki',VersioningConfiguration={'Status':'Enabled'})
     with graph() as g:
         g.execute_query('CREATE CONSTRAINT note_id IF NOT EXISTS FOR (n:Note) REQUIRE n.id IS UNIQUE')
-def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None, _source_writer=None):
+def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None, _source_writer=None, _bounded_io=False):
     title=title_ok(title)
     # Markdown is canonical source. Preserve Unicode composition and line endings.
     if len(body.encode())>262144: raise ValueError('Note exceeds 256 KiB')
@@ -64,7 +64,7 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
         # Write immutable content first. A failed metadata commit can only leave
         # an orphan object, never a metadata revision with missing content.
         key=f'notes/{note_id}/{rev}-{uuid.uuid4()}.md'
-        if _source_writer is _COLLABORATION_WRITER:
+        if _source_writer is _COLLABORATION_WRITER or _bounded_io:
             from botocore.config import Config
             client=s3(config=Config(connect_timeout=2,read_timeout=2,retries={'total_max_attempts':1}))
         else:client=s3()
