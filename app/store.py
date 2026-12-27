@@ -3,6 +3,9 @@ from .markdown import targets
 from .domain.titles import normalize, title_ok
 from .infra.storage import db, graph, s3, embed, vector, embedding_version, MODEL
 
+# Internal identity capability: never populated from request data.
+_COLLABORATION_WRITER = object()
+
 def links(body):
     return targets(body)
 def initialize():
@@ -29,11 +32,16 @@ def initialize():
     client.put_bucket_versioning(Bucket='wiki',VersioningConfiguration={'Status':'Enabled'})
     with graph() as g:
         g.execute_query('CREATE CONSTRAINT note_id IF NOT EXISTS FOR (n:Note) REQUIRE n.id IS UNIQUE')
-def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None):
+def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None, _source_writer=None):
     title=title_ok(title)
     # Markdown is canonical source. Preserve Unicode composition and line endings.
     if len(body.encode())>262144: raise ValueError('Note exceeds 256 KiB')
     with (contextlib.nullcontext(connection) if connection is not None else db()) as c:
+        # Every existing-ID writer shares opt-in's lock order, including internal
+        # callers without an HTTP scope. The DB trigger also fences older binaries.
+        if note_id:
+            from .workspace_migration import POLICY_LOCK
+            c.execute('SELECT pg_advisory_xact_lock(%s)',(POLICY_LOCK,))
         if scope is not None:
             from .workspace_migration import POLICY_LOCK
             c.execute('SELECT pg_advisory_xact_lock(%s)',(POLICY_LOCK,))
@@ -45,6 +53,10 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
         if note_id:
             n=c.execute('SELECT * FROM notes WHERE id=%s FOR UPDATE',(note_id,)).fetchone()
             if not n or n['deleted']: raise LookupError('Note not found')
+            if c.execute('SELECT 1 FROM collaboration_documents WHERE note_id=%s',(note_id,)).fetchone():
+                if _source_writer is not _COLLABORATION_WRITER or connection is None or deleted:
+                    raise RuntimeError('collaboration_required')
+                c.execute("SELECT set_config('graphstead.collaboration_note',%s,true)",(str(note_id),))
             if expected is None or int(expected)!=n['rev']: raise RuntimeError('Revision conflict; reload before saving')
             rev=n['rev']+1
         else:
@@ -52,7 +64,11 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
         # Write immutable content first. A failed metadata commit can only leave
         # an orphan object, never a metadata revision with missing content.
         key=f'notes/{note_id}/{rev}-{uuid.uuid4()}.md'
-        s3().put_object(Bucket='wiki',Key=key,Body=body.encode(),ContentType='text/markdown; charset=utf-8')
+        if _source_writer is _COLLABORATION_WRITER:
+            from botocore.config import Config
+            client=s3(config=Config(connect_timeout=2,read_timeout=2,retries={'total_max_attempts':1}))
+        else:client=s3()
+        client.put_object(Bucket='wiki',Key=key,Body=body.encode(),ContentType='text/markdown; charset=utf-8')
         if rev==1:
             if scope is not None:
                 from .workspace_migration import DEFAULT

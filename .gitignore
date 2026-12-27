@@ -14,6 +14,7 @@ test-results/
 ._*
 .DS_Store
 frontend/node_modules/
+tests/collaboration-js/node_modules/
 frontend/dist/
 app/static/editor.js
 app/static/source-map.js
