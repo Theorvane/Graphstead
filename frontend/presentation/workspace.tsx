@@ -1,15 +1,8 @@
 import * as MD from "../domain/markdown";
-import {
-  accessFailure,
-  citationLink,
-  linkAction,
-  losesContext,
-  unresolvedTitle,
-} from "./note-navigation";
+import { accessFailure, linkAction, losesContext, unresolvedTitle } from "./note-navigation";
 import type {
   Annotations,
   Backlink,
-  Citation,
   ClientFactory,
   EditorDocument,
   Graph,
@@ -32,6 +25,8 @@ import * as Switch from "@radix-ui/react-switch";
 import { setNonce } from "get-nonce";
 setNonce(document.querySelector<HTMLMetaElement>("meta[name=style-nonce]")?.content || "");
 import { Blocks } from "./blocks";
+import { CommandSearch } from "./command-search";
+import { KnowledgeSection } from "./knowledge-section";
 import { resetNoteScroll } from "./note-scroll";
 import { SidebarResize } from "./sidebar-resize";
 import { pageRows } from "./page-tree";
@@ -140,6 +135,9 @@ function Modal({
         <Dialog.Content
           lang="ko"
           className={"radix-content " + className}
+          onEscapeKeyDown={(e) => {
+            if (isComposing(e)) e.preventDefault();
+          }}
           onCloseAutoFocus={(e) => {
             e.preventDefault();
             focus.current?.focus();
@@ -258,25 +256,13 @@ function Flow({
               }}
             >
               {kind === "automatic" && <Icon name="auto" />}
-              {n.title}
+              <span lang="">{n.title}</span>
             </button>
           ))}
           {!items.length && <p className="none">아직 없음</p>}
         </div>
       ))}
     </div>
-  );
-}
-function Literal({ text, query, enabled }: { text: string; query: string; enabled?: boolean }) {
-  let i = enabled && query ? text.toLocaleLowerCase().indexOf(query.toLocaleLowerCase()) : -1;
-  return i < 0 ? (
-    text
-  ) : (
-    <>
-      {text.slice(0, i)}
-      <mark>{text.slice(i, i + query.length)}</mark>
-      {text.slice(i + query.length)}
-    </>
   );
 }
 export function App({ createClient }: { createClient: ClientFactory }) {
@@ -315,11 +301,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [sheet, setSheet] = useState(false),
     [searchOpen, setSearchOpen] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
-    [query, setQuery] = useState(""),
-    [searchMode, setSearchMode] = useState("hybrid"),
-    [results, setResults] = useState<Citation[]>([]),
-    [citation, setCitation] = useState<Citation | null>(null),
-    [searchError, setSearchError] = useState(""),
     [semantic, setSemantic] = useState(true),
     [contextTab, setContextTab] = useState("links"),
     [section, setSection] = useState(""),
@@ -344,8 +325,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     titleFocus = useRef(false),
     csrfRef = useRef(csrf),
     contextEpoch = useRef(0),
-    clearEpoch = useRef(0),
-    searchSequence = useRef(0);
+    clearEpoch = useRef(0);
   csrfRef.current = csrf;
   state.current = { note, raw, dirty, mode };
   function notify(text: string) {
@@ -376,7 +356,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setClosedPages(new Set());
     contextEpoch.current++;
     clearEpoch.current++;
-    searchSequence.current++;
     state.current = { note: null, raw: "", dirty: false, mode: "block" };
     setNote(null);
     setRawState("");
@@ -384,8 +363,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setConflict(false);
     setPreview("");
     setNotes([]);
-    setResults([]);
-    setCitation(null);
     setGraph({ nodes: [], edges: [] });
     setBacklinks([]);
     setAnnotations(null);
@@ -447,9 +424,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         if (epoch !== contextEpoch.current) return;
         setStatus(status);
         setNotes(notes);
-        const visible = new Set(notes.map((item) => item.id));
-        setResults((items) => items.filter((item) => visible.has(item.id)));
-        setCitation((item) => (item && visible.has(item.id) ? item : null));
         if (detail) {
           setGraph(detail[1]);
           setBacklinks(detail[2]);
@@ -564,8 +538,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setAnnotations(a);
       setBacklinks(b);
       setGraph(g);
-      setResults([]);
-      setCitation(null);
       setView("doc");
       setDrawer(false);
       setSearchOpen(false);
@@ -589,6 +561,24 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       throw error;
     }
   }
+  function forgetUnavailableNote(id: string) {
+    setNotes((items) => items.filter((item) => item.id !== id));
+    setBacklinks((items) => items.filter((item) => item.id !== id));
+    setGraph((value) => ({
+      nodes: value.nodes.filter((item) => item.id !== id),
+      edges: value.edges.filter((edge) => edge.source !== id && edge.target !== id),
+    }));
+  }
+  async function openInspectedNote(id: string, options: { anchor?: string | null } = {}) {
+    try {
+      await openNote(id, options);
+    } catch (error) {
+      if (accessFailure(error)) {
+        forgetUnavailableNote(id);
+      }
+      throw error;
+    }
+  }
   async function resolveLink(target: string, anchor: string | null, canCreate = false) {
     const epoch = contextEpoch.current;
     try {
@@ -607,36 +597,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       await openNote(resolved.id, { anchor });
     } catch (error) {
       if (epoch === contextEpoch.current && accessFailure(error)) clearContext();
-      throw error;
-    }
-  }
-  function citationFailed(error: unknown, id: string) {
-    if (losesContext(error, id, state.current.note?.id)) clearContext();
-    else if (accessFailure(error)) {
-      // Drop only the unavailable note's cached passages.
-      setResults((items) => items.filter((item) => item.id !== id));
-      setCitation((item) => (item?.id === id ? null : item));
-    }
-  }
-  async function chooseCitation(item: Citation) {
-    const epoch = contextEpoch.current;
-    try {
-      const current = await api<Note>("/notes/" + item.id);
-      if (epoch === contextEpoch.current) setCitation({ ...item, title: current.title });
-    } catch (error) {
-      if (epoch === contextEpoch.current) citationFailed(error, item.id);
-      throw error;
-    }
-  }
-  async function copyCitation(item: Citation) {
-    const epoch = contextEpoch.current;
-    try {
-      const current = await api<Note>("/notes/" + item.id);
-      if (epoch !== contextEpoch.current) return;
-      await navigator.clipboard.writeText(citationLink({ ...item, title: current.title }));
-      notify("출처 링크를 복사했습니다.");
-    } catch (error) {
-      if (epoch === contextEpoch.current) citationFailed(error, item.id);
       throw error;
     }
   }
@@ -753,30 +713,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       t.setSelectionRange(a + marker.length, b + marker.length);
     }, 0);
   }
-  async function runSearch() {
-    if (!query.trim()) {
-      setResults([]);
-      setSearchError("찾을 단어나 질문을 입력하세요.");
-      return;
-    }
-    setSearchError("");
-    const epoch = contextEpoch.current,
-      sequence = ++searchSequence.current;
-    try {
-      let r = await api<Citation[]>(
-        "/search?q=" + encodeURIComponent(query) + "&mode=" + searchMode,
-      );
-      if (epoch !== contextEpoch.current || sequence !== searchSequence.current) return;
-      setResults(r);
-      setCitation(r[0] || null);
-    } catch (e) {
-      if (epoch !== contextEpoch.current || sequence !== searchSequence.current) return;
-      if (accessFailure(e)) clearContext();
-      setResults([]);
-      setCitation(null);
-      setSearchError(errorMessage(e));
-    }
-  }
   async function toggleLocal(value: boolean) {
     setPolicy(
       await api("/organization/settings", {
@@ -892,12 +828,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         panes[(i + (e.shiftKey ? panes.length - 1 : 1)) % panes.length]
           ?.querySelector<HTMLElement>('button,input,[tabindex="0"]')
           ?.focus();
-      }
-      if (searchOpen && e.altKey && e.key.toLowerCase() === "m") {
-        e.preventDefault();
-        setSearchMode((m) =>
-          m === "hybrid" ? "keyword" : m === "keyword" ? "semantic" : "hybrid",
-        );
       }
     };
     document.addEventListener("keydown", key);
@@ -1353,6 +1283,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     );
   }
   function context() {
+    const outgoing = graph.nodes.filter((target) =>
+      graph.edges.some((edge) => edge.source === note?.id && edge.target === target.id),
+    );
     return (
       <div className="ctx">
         <Tabs.Root value={contextTab} onValueChange={setContextTab}>
@@ -1378,38 +1311,56 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             />
           </header>
           <Tabs.Content value="toc">
-            <ul className="toc">
-              {headings.map((b) => (
-                <li key={b.start}>
-                  <button
-                    onClick={() => {
-                      setMode("source");
-                      setSheet(false);
-                      setTimeout(() => {
-                        source.current?.focus();
-                        source.current?.setSelectionRange(b.start, b.end);
-                      }, 0);
-                    }}
-                  >
-                    {MD.plain(raw.slice(b.start, b.end))}
-                  </button>
-                </li>
-              ))}
-              {!headings.length && <li className="none">제목을 추가하면 목차가 생깁니다.</li>}
-            </ul>
+            <KnowledgeSection title="이 문서의 목차" count={headings.length}>
+              <ul className="toc">
+                {headings.map((b) => (
+                  <li key={b.start}>
+                    <button
+                      onClick={() => {
+                        setMode("source");
+                        setSheet(false);
+                        setTimeout(() => {
+                          source.current?.focus();
+                          source.current?.setSelectionRange(b.start, b.end);
+                        }, 0);
+                      }}
+                    >
+                      <span lang="">{MD.plain(raw.slice(b.start, b.end))}</span>
+                    </button>
+                  </li>
+                ))}
+                {!headings.length && <li className="none">제목을 추가하면 목차가 생깁니다.</li>}
+              </ul>
+            </KnowledgeSection>
           </Tabs.Content>
           <Tabs.Content value="links">
-            <Flow note={note} data={graph} onOpen={safe(openNote)} />
-            <Button
-              icon="open"
-              className="line full-width"
-              onClick={() => {
-                setView("graph");
-                setSheet(false);
-              }}
-            >
-              연결 그래프 크게 보기
-            </Button>
+            <KnowledgeSection title="연결 지도" initiallyOpen={false}>
+              <Flow note={note} data={graph} onOpen={safe(openInspectedNote)} />
+              <Button
+                icon="open"
+                className="line full-width"
+                onClick={() => {
+                  setView("graph");
+                  setSheet(false);
+                }}
+              >
+                연결 그래프 크게 보기
+              </Button>
+            </KnowledgeSection>
+            <KnowledgeSection title="나간 링크" count={outgoing.length}>
+              {outgoing.map((target) => (
+                <button
+                  className="bl"
+                  key={target.id}
+                  data-note-id={target.id}
+                  onClick={safe(() => openInspectedNote(target.id))}
+                >
+                  <b lang="">{target.title}</b>
+                  <span>연결된 문서 열기</span>
+                </button>
+              ))}
+              {!outgoing.length && <p className="none">보이는 연결 문서가 없습니다.</p>}
+            </KnowledgeSection>
             {annotations && (
               <>
                 <h3>
@@ -1454,23 +1405,27 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </Button>
               </>
             )}
-            <h3>
-              <Icon name="in" />
-              {section ? section + " 섹션 · " : ""}이 문서로 온 링크{" "}
-              <span className="n">{backlinks.length}</span>
-            </h3>
-            {backlinks.map((b) => (
-              <button
-                className="bl"
-                data-note-id={b.id}
-                key={b.id}
-                onClick={safe(() => openNote(b.id, { anchor: b.anchor }))}
-              >
-                <b>{b.title}</b>
-                <span>{b.context || "관련 문서 연결"}</span>
-              </button>
-            ))}
-            {!backlinks.length && <p className="none">아직 이 문서를 가리키는 문서가 없습니다.</p>}
+            <KnowledgeSection title="들어온 링크" count={backlinks.length}>
+              {section && (
+                <p className="none">
+                  <span lang="">{section}</span> 섹션
+                </p>
+              )}
+              {backlinks.map((b) => (
+                <button
+                  className="bl"
+                  data-note-id={b.id}
+                  key={b.id}
+                  onClick={safe(() => openInspectedNote(b.id, { anchor: b.anchor }))}
+                >
+                  <b lang="">{b.title}</b>
+                  <span lang={b.context ? "" : "ko"}>{b.context || "관련 문서 연결"}</span>
+                </button>
+              ))}
+              {!backlinks.length && (
+                <p className="none">아직 이 문서를 가리키는 문서가 없습니다.</p>
+              )}
+            </KnowledgeSection>
           </Tabs.Content>
         </Tabs.Root>
       </div>
@@ -1922,7 +1877,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   문서로 돌아가기
                 </Button>
               </div>
-              <Flow note={note} data={graph} onOpen={safe(openNote)} big />
+              <Flow note={note} data={graph} onOpen={safe(openInspectedNote)} big />
             </div>
           ) : mode === "split" ? (
             <div className="split">
@@ -1991,163 +1946,25 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         titleLang="en"
         className="search"
       >
-        <div className="sr">
-          <form
-            className="q"
-            onSubmit={(e) => {
-              e.preventDefault();
-              safe(runSearch)();
-            }}
-          >
-            <Icon name="search" />
-            <span className="vh" id="search-field-label" lang="en">
-              {T.search}
-            </span>
-            <input
-              lang={query ? "" : "ko"}
-              aria-labelledby="search-field-label"
-              placeholder="문서, 문장, 질문으로 찾기"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              autoFocus
-            />
-            <Button
-              className="icon"
-              icon="x"
-              label={T.close}
-              lang="en"
-              type="button"
-              onClick={() => setSearchOpen(false)}
-            />
-          </form>
-          <div className="opts">
-            <Segment
-              value={searchMode}
-              onChange={setSearchMode}
-              label="검색 방식"
-              items={[
-                ["hybrid", "통합"],
-                ["keyword", "단어"],
-                ["semantic", "의미"],
-              ]}
-            />
-            <Button className="line" onClick={safe(runSearch)}>
-              검색
-            </Button>
-          </div>
-          <p className="hint">
-            {searchError ||
-              (!semantic
-                ? "의미 색인이 오프라인입니다. 단어 검색을 계속합니다."
-                : "문서 · 섹션 · 버전이 모든 결과에 표시됩니다.")}
-          </p>
-          <div className="cols">
-            <div className="list" role="listbox" aria-label="검색 결과">
-              {results.map((r, i) => (
-                <div
-                  className="res"
-                  data-note-id={r.id}
-                  role="option"
-                  aria-selected={citation?.citation_id === r.citation_id}
-                  tabIndex={0}
-                  key={r.citation_id}
-                  onClick={safe(() => chooseCitation(r))}
-                  onKeyDown={(e) => {
-                    if (isComposing(e)) return;
-                    if (e.key === "Enter")
-                      safe(() =>
-                        openNote(r.id, {
-                          anchor: r.anchor,
-                          revision: r.revision,
-                        }),
-                      )();
-                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                      e.preventDefault();
-                      (
-                        e.currentTarget.parentElement?.children[
-                          Math.max(
-                            0,
-                            Math.min(results.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)),
-                          )
-                        ] as HTMLElement | undefined
-                      )?.focus();
-                    }
-                  }}
-                >
-                  <div className="h">
-                    <b>{r.title}</b>
-                    <i>{r.heading}</i>
-                    <div className="why">
-                      {r.retrieval?.includes("lexical") && <span className="kw">단어 일치</span>}
-                      {r.retrieval?.includes("vector") && <span className="se">뜻이 가까움</span>}
-                      {r.retrieval?.includes("graph_neighbor") && (
-                        <span className="se">연결 문서</span>
-                      )}
-                    </div>
-                  </div>
-                  <p>
-                    <Literal
-                      text={r.snippet}
-                      query={query}
-                      enabled={r.retrieval?.includes("lexical")}
-                    />
-                  </p>
-                  <div className="src">
-                    <span>#{r.anchor}</span>
-                    <span>색인 v{r.revision}</span>
-                    <span>
-                      L{r.start_line}–{r.end_line}
-                    </span>
-                  </div>
-                </div>
-              ))}
-              {query && !results.length && !searchError && (
-                <p className="none">결과가 없습니다. 더 짧은 단어나 다른 검색 방식을 시도하세요.</p>
-              )}
-            </div>
-            {citation && (
-              <aside className="cite">
-                <h3>
-                  {citation.title} <span className="n">v{citation.revision}</span>
-                </h3>
-                <p>#{citation.anchor}</p>
-                <blockquote>{citation.passage || citation.snippet}</blockquote>
-                <dl>
-                  <div>
-                    <dt>출처</dt>
-                    <dd>Markdown · {citation.heading}</dd>
-                  </div>
-                  <div>
-                    <dt>범위</dt>
-                    <dd>
-                      L{citation.start_line}–{citation.end_line}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>버전</dt>
-                    <dd>{citation.revision}</dd>
-                  </div>
-                </dl>
-                <div className="acts">
-                  <Button
-                    className="pri"
-                    onClick={safe(() =>
-                      openNote(citation.id, {
-                        anchor: citation.anchor,
-                        revision: citation.revision,
-                      }),
-                    )}
-                  >
-                    이 문단 열기
-                  </Button>
-                  <Button className="line" onClick={safe(() => copyCitation(citation))}>
-                    출처 링크 복사
-                  </Button>
-                </div>
-              </aside>
-            )}
-          </div>
-        </div>
+        <CommandSearch
+          key={clearEpoch.current}
+          api={api}
+          notes={notes}
+          semantic={semantic}
+          onOpen={openNote}
+          onClose={() => setSearchOpen(false)}
+          onAccessDenied={() => {
+            clearContext();
+            notify("접근 권한을 확인할 수 없어 검색 결과를 지웠습니다.");
+          }}
+          onCopied={notify}
+          onUnavailable={(id) => {
+            forgetUnavailableNote(id);
+            notify("문서를 열 수 없어 관련 정보를 지웠습니다.");
+          }}
+          searchIcon={<Icon name="search" />}
+          closeIcon={<Icon name="x" />}
+        />
       </Modal>
       <Modal open={settingsOpen} onOpenChange={setSettingsOpen} title="자동 정리 설정">
         <header>
