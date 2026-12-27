@@ -267,3 +267,6 @@ owner_setup.register(app,ORIGIN,OWNER_HASH,digest,version)
 # Add last so the exposure lock surrounds security middleware's body iterator
 # and the actual outer ASGI send, not an internal middleware memory channel.
 app.add_middleware(PolicyBoundary)
+
+from .collaboration_transport import install as install_collaboration
+install_collaboration(app,ORIGIN,current,write_guard)
