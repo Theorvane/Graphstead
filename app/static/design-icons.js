@@ -1,6 +1,7 @@
 /* Original icon set. 20px grid, 1.6 stroke, round caps, currentColor.
    A bar with an arrow means a link direction; lines snapping to a bar means automatic organization. */
 window.ICONS={
+pin:["M7 3h6l-1 5 3 3H5l3-3zM10 11v6","Pin"],account:["M13 6a3 3 0 1 1-6 0 3 3 0 0 1 6 0M4 17v-2a6 6 0 0 1 12 0v2","Account"],
 menu:['M3 6h14M3 10h9M3 14h14','사이드바'],search:['M14 9a5 5 0 1 1-10 0 5 5 0 0 1 10 0m-1.4 3.6L17 17','검색'],plus:['M10 4v12M4 10h12','추가'],chev:['m8 6 4 4-4 4','펼치기'],more:['M10 4.5v.01M10 10v.01M10 15.5v.01','더 보기',2.6],x:['m5 5 10 10M15 5 5 15','닫기'],
 folder:['M3 15.5v-11h4.5l2 2.5H17v8.5z','폴더'],folderopen:['M3 15.5v-11h4.5l2 2.5H15v2M3 15.5 5.5 9H18l-2.5 6.5z','열린 폴더'],note:['M5 3h7l3.5 3.5V17H5zM8 9h5M8 12.5h5','위키 문서'],source:['M5 3h10v14l-2.5-1.8L10 17l-2.500-1.800L5 17zM8 7h4M8 10.500h4','원본 자료'],
 in:['M17 4v12M3 10h10m-4-4 4 4-4 4','들어온 링크'],out:['M3 4v12M7 10h10m-4-4 4 4-4 4','나간 링크'],links:['M2 5h5l3 5-3 5H2M10 10h7m-3-3 3 3-3 3','연결'],link:['M7 4H4v12h3M13 4h3v12h-3M8 10h4','문서 링크'],mention:['M4 4h12v9H9l-4 3.500V13H4z','언급'],
