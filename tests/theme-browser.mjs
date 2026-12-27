@@ -90,15 +90,15 @@ function inspect(theme) {
   pair("danger", "--danger", "--danger-soft", 4.5);
   pair("info", "--tv-info", "--tv-info-soft", 4.5);
   pair("keyword", "--ink", "--mark", 4.5);
-  host.innerHTML = '<button class="btn pri">CTA</button><button class="btn pri" disabled>Disabled</button><span class="tag">Tag</span><div class="tree"><div aria-current="page"><div class="r">Current</div></div></div><div class="blk"><div class="milkdown"><div class="milkdown-slash-menu"><div class="menu-group"><h6>Group</h6><ul><li class="active">Slash</li></ul></div></div></div></div>';
-  const selectors = [".btn.pri:not(:disabled)", ".btn:disabled", ".tag", ".tree .r", ".milkdown-slash-menu", ".milkdown-slash-menu li.active", ".milkdown-slash-menu h6"];
+  host.innerHTML = '<button class="btn pri">CTA</button><button class="btn pri" disabled>Disabled</button><a href="#">Link</a><span class="tag">Tag</span><div class="tree"><div aria-current="page"><div class="r">Current</div></div></div><div class="blk"><div class="milkdown"><div class="milkdown-slash-menu"><div class="menu-group"><h6>Group</h6><ul><li class="active">Slash</li></ul></div></div></div></div>';
+  const selectors = [".btn.pri:not(:disabled)", ".btn:disabled", ".tag", ".tree .r", ".milkdown-slash-menu", ".milkdown-slash-menu li.active", ".milkdown-slash-menu h6", "a"];
   const computed = Object.fromEntries(selectors.map((selector) => {
     const style = getComputedStyle(host.querySelector(selector));
     return [selector, { color: style.color, background: style.backgroundColor, shadow: style.boxShadow }];
   }));
   const expected = theme === "dark" ? ["rgb(255, 77, 148)", "rgb(20, 20, 22)"] : ["rgb(200, 19, 91)", "rgb(255, 255, 255)"];
   const cta = computed[selectors[0]];
-  const palettePass = cta.background === expected[0] && cta.color === expected[1];
+  const palettePass = cta.background === expected[0] && cta.color === expected[1] && computed.a.color === expected[0];
   const neutrals = theme === "dark"
     ? ["rgb(17, 17, 20)", "rgb(24, 24, 28)", "rgb(30, 31, 37)", "rgb(244, 244, 246)", "rgb(154, 156, 166)"]
     : ["rgb(250, 250, 250)", "rgb(255, 255, 255)", "rgb(244, 244, 246)", "rgb(20, 20, 22)", "rgb(90, 92, 102)"];
