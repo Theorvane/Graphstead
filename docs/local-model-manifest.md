@@ -46,11 +46,19 @@ revision, fallback download or substitute model is selected at runtime. The
 projection fingerprint includes the file contents, tokenizer/config assets,
 library versions, dimensions, batching, thread count and CPU/unprefixed mode.
 
-Provisioning/hash verification is not native inference or full-stack acceptance.
-Actual Linux inference/resource validation, service acceptance and cleanup
-evidence must be reported separately at the tested head. Follow-up [#35](https://github.com/Theorvane/Graphstead/issues/35)
-tracks remaining runtime/generation gates. The task cache must be deleted after
-the last authorized fixture run; never prune another task's volumes or cache.
+Provisioning/hash verification is separate from native inference or full-stack
+acceptance. At `27825dcac2afae5219a77c19145e19d9254d3cdd`, a bounded Linux
+preflight with networking disabled and a read-only model mount produced two finite
+384-dimensional synthetic vectors in 1.484 seconds. The same approved files then
+supported the actual local service acceptance documented in
+[the A1 contract](knowledge-loop-a1.md). This is successful small inference, not
+native resource stress or atomic generation-switch evidence; remaining gates are
+in [#35](https://github.com/Theorvane/Graphstead/issues/35).
+All five source hashes were unchanged after testing. Receipt cleanup removed the
+staged cache, containers, volumes and network; the separate original task cache
+and provisioning receipt were also removed before releasing the slot. No shared
+cache was changed, model binaries entered no commit/image, and no provider was
+contacted. Never prune another task's volumes or cache.
 
 ## Optional acceptance-harness fixture
 

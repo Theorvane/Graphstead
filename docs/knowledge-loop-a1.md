@@ -155,10 +155,38 @@ runs these alongside the existing Python/C1 tests; frontend CI remains separate.
 credential environment exclusion, model-free fingerprint changes and malformed
 output rejection. It does not load model assets or claim real native inference.
 
-Real local Compose acceptance (API/MCP/access/setup/C1), actual Neo4j partial
-failure, real vector inference/model fingerprint validation, synthetic load,
-native resource validation and an atomic corpus-wide model-generation switch remain
-unverified/unimplemented gates, tracked in [#35](https://github.com/Theorvane/Graphstead/issues/35).
+The final synthetic service run at
+`27825dcac2afae5219a77c19145e19d9254d3cdd` passed service/MCP (51 checks),
+API/E2E (29), workspace access (76), owner setup (94), and C1 (56 including
+restart/resume). Existing mocked external-choice contract cases inside the suite
+remain mock evidence; PostgreSQL/pgvector, S3, Neo4j, HTTP/MCP/WSS and the approved
+offline model were actual local services. A separate manual 22-check A1 probe
+covered scoped status/control/revocation, unindexed canonical fallback, actual
+Neo4j stop/start, natural six-attempt dead-letter failure (95.79 seconds),
+authorized retry/recovery, unchanged reindex with zero embeddings, and a changed
+section with two new embeddings and two reused inputs. Exact UTF-8 source/hash,
+title invalidation, deletion and disabled derived output were checked too.
+
+The approved five-file model hashes/sizes and license provenance are recorded in
+[the public manifest](local-model-manifest.md). A read-only, network-disabled Linux
+preflight produced two finite 384-dimensional vectors in 1.484 seconds at that
+tested head. Model-free tests separately prove actual child timeout/termination;
+small successful inference does not prove native CPU/address-space stress limits.
+The 100-short-note E2E fixture measured keyword median/p95 22.71/34.70 ms,
+semantic 1103.83/1152.95 ms and hybrid 1127.75/1200.22 ms. These are fixture
+observations, not corpus-scale recall, sustained-load or production capacity evidence.
+
+The owned acceptance project was verified to have zero containers, volumes and
+networks after receipt cleanup. Its receipt root, copied model and original private
+task model cache were removed; the slot was explicitly released through PM.
+The historical M2 idle-transaction/advisory-lock POST 504 remains unresolved and
+was not reproduced in this run. Read-only samples showed short 0–1 second
+transactions without blockers; no forced unlock or backend termination was used.
+
+Actual SQL/Neo4j partial-commit failure (rather than the injected SQL fixture),
+larger native/resource/load stress and an atomic corpus-wide model-generation
+switch remain unverified/unimplemented gates tracked in
+[#35](https://github.com/Theorvane/Graphstead/issues/35).
 Per-note transactional replacement preserves its
 old index on failure, but is not an atomic corpus-wide generation switch. Generated
 artifact publication/adoption and permission-intersection exposure remain future
