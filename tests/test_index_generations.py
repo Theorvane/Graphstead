@@ -12,6 +12,133 @@ import test_knowledge_sql as fixture
 
 
 class IndexGenerations(fixture._KnowledgeDatabaseFixture):
+    def test_discard_before_or_after_staging_is_safe_and_retry_has_no_effect(self):
+        self.drain()
+        for staged in (False,True):
+            with self.subTest(staged=staged):
+                gid=self.command('build',model_version='fixture-model-v1')['generation_id']
+                if staged:self.drain()
+                calls=self.embedding.call_count
+                self.command('discard',generation_id=gid)
+                with self.db() as c:
+                    before=c.execute('SELECT * FROM jobs WHERE note_id=%s',(self.nid,)).fetchone()
+                    self.assertEqual(before['wanted'],1)
+                    self.assertEqual(c.execute('SELECT count(*) AS n FROM jobs').fetchone()['n'],1)
+                with self.assertRaises(HTTPException) as retry:self.command('discard',generation_id=gid)
+                self.assertEqual(retry.exception.status_code,404)
+                with self.db() as c:self.assertEqual(c.execute('SELECT * FROM jobs WHERE note_id=%s',(self.nid,)).fetchone(),before)
+                self.drain()
+                self.assertEqual(self.embedding.call_count,calls)  # Active unchanged inputs reused.
+                with self.db() as c:self.assertTrue(read_service.generation_ready(c,[self.nid],'fixture-model-v1'))
+
+    def test_discard_requeue_is_workspace_scoped_and_preserves_tombstone(self):
+        self.drain();wid=str(uuid.uuid4())
+        with self.db() as c:
+            c.execute('INSERT INTO workspaces VALUES(%s,%s)',(wid,'Other'))
+            c.execute("INSERT INTO workspace_members VALUES(%s,%s,'owner')",(wid,OWNER))
+        foreign=store.save('Other','unchanged foreign queue',scope=AccessScope(Principal(OWNER,wid)))
+        with self.db() as c:before=c.execute('SELECT * FROM jobs WHERE note_id=%s',(foreign,)).fetchone()
+        gid=self.command('build',model_version='fixture-model-v1')['generation_id']
+        with self.db() as c:note=c.execute('SELECT * FROM notes WHERE id=%s',(self.nid,)).fetchone()
+        store.save(note['title'],note['body'],self.nid,1,deleted=True,scope=self.scope)
+        self.command('discard',generation_id=gid)
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT * FROM jobs WHERE note_id=%s',(foreign,)).fetchone(),before)
+            self.assertEqual(c.execute('SELECT wanted FROM jobs WHERE note_id=%s',(self.nid,)).fetchone()['wanted'],2)
+        self.drain()
+        with self.db() as c:
+            deleted=c.execute('SELECT rev,indexed,deleted FROM notes WHERE id=%s',(self.nid,)).fetchone()
+            self.assertTrue(deleted['deleted']);self.assertEqual(deleted['indexed'],deleted['rev'])
+            self.assertFalse(c.execute('SELECT 1 FROM retrieval_chunks WHERE note_id=%s',(self.nid,)).fetchone())
+
+    def test_discard_role_denial_and_commit_expiry_keep_stage_and_queue(self):
+        self.drain();gid=self.command('build',model_version='fixture-model-v1')['generation_id'];self.drain()
+        with self.db() as c:c.execute("UPDATE workspace_members SET role='viewer' WHERE workspace_id=%s AND user_id=%s",(DEFAULT,OWNER))
+        with self.assertRaises(HTTPException) as denied:self.command('discard',generation_id=gid)
+        self.assertEqual(denied.exception.status_code,403)
+        with self.db() as c:
+            self.assertEqual(str(generations.building(c,DEFAULT)['id']),gid)
+            self.assertFalse(c.execute('SELECT 1 FROM jobs').fetchone())
+            c.execute("UPDATE workspace_members SET role='owner' WHERE workspace_id=%s AND user_id=%s",(DEFAULT,OWNER))
+            c.execute("INSERT INTO sessions(token,csrf,expires,user_id) VALUES('discard-session','synthetic',clock_timestamp()+interval '1 hour',%s)",(OWNER,))
+        self.scope=AccessScope(self.scope.principal,state={'auth_session':'discard-session'})
+        queue=service.queue_sources
+        def expire(c,wid):
+            queue(c,wid)
+            c.execute("UPDATE sessions SET expires=clock_timestamp()-interval '1 microsecond' WHERE token='discard-session'")
+        with patch.object(service,'queue_sources',side_effect=expire):
+            with self.assertRaises(HTTPException) as expired:self.command('discard',generation_id=gid)
+        self.assertEqual(expired.exception.status_code,401)
+        with self.db() as c:
+            self.assertEqual(str(generations.building(c,DEFAULT)['id']),gid)
+            self.assertFalse(c.execute('SELECT 1 FROM jobs').fetchone())
+            self.assertTrue(generations.validate(c,generations.building(c,DEFAULT)))
+        self.command('discard',generation_id=gid);self.drain()
+
+    def test_publish_and_discard_serialize_without_orphaning_work(self):
+        self.drain()
+        for winner in ('publish','discard'):
+            with self.subTest(winner=winner):
+                gid=self.command('build',model_version='fixture-model-v1')['generation_id'];self.drain()
+                old=self.head();entered=threading.Event();release=threading.Event();started=threading.Event();outcomes={};normal_db=self.db
+                class Paused:
+                    def __init__(inner):inner.base=normal_db()
+                    def __enter__(inner):inner.base.__enter__();return inner
+                    def __exit__(inner,*args):return inner.base.__exit__(*args)
+                    def execute(inner,sql,args=None):
+                        result=inner.base.execute(sql,args)
+                        if threading.current_thread().name=='generation-winner' and sql.startswith('SELECT * FROM index_generations WHERE id='):
+                            entered.set()
+                            if not release.wait(5):raise RuntimeError('fixture deadline')
+                        return result
+                def run(action):
+                    try:
+                        if action!=winner:started.set()
+                        service.control({'action':action,'generation_id':gid,'expected_active':old},self.scope)
+                        outcomes[action]=200
+                    except HTTPException as error:outcomes[action]=error.status_code
+                loser='discard' if winner=='publish' else 'publish'
+                with patch.object(service,'db',Paused):
+                    first=threading.Thread(target=run,args=(winner,),name='generation-winner');second=threading.Thread(target=run,args=(loser,))
+                    first.start()
+                    try:
+                        self.assertTrue(entered.wait(5));second.start();self.assertTrue(started.wait(5))
+                    finally:
+                        release.set();first.join(5)
+                        if second.ident:second.join(5)
+                    self.assertFalse(first.is_alive());self.assertFalse(second.is_alive())
+                self.assertEqual(outcomes,{winner:200,loser:409 if winner=='publish' else 404})
+                self.assertEqual(self.head(),gid if winner=='publish' else old)
+                self.drain()
+                with self.db() as c:
+                    self.assertFalse(c.execute('SELECT 1 FROM jobs').fetchone())
+                    self.assertTrue(read_service.generation_ready(c,[self.nid],'fixture-model-v1'))
+
+    def test_discard_build_restores_active_work_after_staged_edit(self):
+        self.drain()
+        for model in ('fixture-model-v1','fixture-model-v2'):
+            with self.subTest(model=model):
+                active=self.head()
+                with patch.object(worker,'embedding_version',return_value=model),patch.object(service,'embedding_version',return_value=model):
+                    gid=self.command('build',model_version=model)['generation_id'];self.drain()
+                    with self.db() as c:note=c.execute('SELECT * FROM notes WHERE id=%s',(self.nid,)).fetchone()
+                    body=note['body']+'\r\nStaged edit'
+                    store.save(note['title'],body,self.nid,note['rev'],scope=self.scope);self.drain()
+                    with self.db() as c:self.assertFalse(c.execute('SELECT 1 FROM jobs').fetchone())
+                    self.command('discard',generation_id=gid)
+                self.assertEqual(self.head(),active)
+                with self.db() as c:
+                    queued=c.execute('SELECT wanted FROM jobs WHERE note_id=%s',(self.nid,)).fetchone()
+                    self.assertIsNotNone(queued)
+                    self.assertEqual(queued['wanted'],note['rev']+1)
+                self.drain()  # No new canonical edit or manual retry.
+                with self.db() as c:
+                    current=c.execute('SELECT * FROM notes WHERE id=%s',(self.nid,)).fetchone()
+                    self.assertEqual(current['body'],body)
+                    self.assertEqual(current['indexed'],current['rev'])
+                    self.assertTrue(read_service.generation_ready(c,[self.nid],'fixture-model-v1'))
+                    self.assertFalse(c.execute('SELECT 1 FROM jobs').fetchone())
+
     def test_session_expiry_during_publish_rolls_back_all_changes(self):
         self.drain();original=self.head()
         with self.db() as c:
@@ -135,6 +262,7 @@ class IndexGenerations(fixture._KnowledgeDatabaseFixture):
         with self.assertRaises(HTTPException):self.command('discard',generation_id=current)
         with self.db() as c:retired=c.execute("SELECT id FROM index_generations WHERE status='retired' ORDER BY created LIMIT 1").fetchone()['id']
         self.command('discard',generation_id=str(retired))
+        with self.db() as c:self.assertFalse(c.execute('SELECT 1 FROM jobs').fetchone())
         self.command('build',model_version='fixture-model-v1')
         self.assertEqual(self.head(),current)
 

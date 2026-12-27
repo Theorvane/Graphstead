@@ -17,6 +17,11 @@ def authorize(scope, c):
         raise HTTPException(401, 'Login required')
 
 
+def queue_sources(c, wid):
+    c.execute('''INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE workspace_id=%s
+      ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,error=NULL,next_try=now()''', (wid,))
+
+
 def status(scope):
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
@@ -63,8 +68,7 @@ def control(body, scope):
             gid = str(uuid4())
             c.execute("INSERT INTO index_generations(id,workspace_id,model_version,batch_size,status) VALUES(%s,%s,%s,%s,'building')", (gid, wid, model,profile))
             generations.create_stage(c, gid)
-            c.execute('''INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE workspace_id=%s
-              ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,error=NULL,next_try=now()''', (wid,))
+            queue_sources(c, wid)
         else:
             try: gid = str(generations.UUID(str(body.get('generation_id'))))
             except ValueError: raise ValueError('Valid generation ID required') from None
@@ -74,6 +78,12 @@ def control(body, scope):
                 if selected['status'] == 'published': raise HTTPException(409, 'Cannot discard the published generation')
                 c.execute(f'DROP SCHEMA {generations.schema(gid)} CASCADE')
                 c.execute('DELETE FROM index_generations WHERE id=%s', (gid,))
+                if selected['status'] == 'building':
+                    # The single consumer may have consumed canonical edits
+                    # solely into this stage. Restore latest-state work for the
+                    # active generation in this same exclusive policy/auth
+                    # transaction. No stage survives to divert the new jobs.
+                    queue_sources(c, wid)
             else:
                 expected = 'building' if action == 'publish' else 'retired'
                 if selected['status'] != expected: raise HTTPException(409, 'Generation lifecycle changed')

@@ -61,6 +61,15 @@ workspace owner (session/CSRF for POST). Controls use exact `expected_active` an
 Published/retired/building IDs are opaque workspace-scoped UUIDs. Discard cannot
 remove the active generation. Staged output is not exposed by a payload endpoint.
 Build and publication are explicit owner actions, not automatic source writes.
+Discarding a building generation transactionally coalesces every current workspace
+source revision (including tombstones) back into the existing queue. The worker
+then targets the active generation, restoring edits previously consumed only by
+the discarded stage. This conservative requeue also visits unchanged sources;
+matching active embeddings are reused without canonical writes. Retired-generation
+discard does not requeue. Repeating a committed discard returns 404 without
+changing jobs; concurrent publish/discard serializes under the policy gate and
+the losing command observes the changed head or missing generation. Authorization
+failure or session expiry rolls back both stage removal and queue changes.
 Owner controls reauthenticate at entry and immediately before commit, including
 a `clock_timestamp()` session-expiry check after potentially slow validation.
 An expired session rolls back projection/head/lifecycle changes atomically.
