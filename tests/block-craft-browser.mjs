@@ -86,6 +86,8 @@ async function open(body, name = "Editor check") {
   wait("#blocks");
   if (body.replace(/^\ufeff/, "").trim()) wait(".blk [data-block-body] p, .blk [data-block-body] pre, .blk [data-block-body] h1");
   else wait('[contenteditable="true"]');
+  act("wait","--fn",`document.querySelector('#note-title')?.value===${JSON.stringify(note.title)} && !document.querySelector('[aria-label="Save page"]')?.hasAttribute('data-dirty')`);
+  act("eval","--expression","new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
   return note.id;
 }
 async function save(id) {
@@ -205,6 +207,8 @@ try {
         // Return to the saved synthetic sample before the next matrix case.
         act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
         wait('.blk[data-t="code"] [data-block-body] pre code');
+        act("wait","--fn","!document.querySelector('[aria-label=\"Save page\"]')?.hasAttribute('data-dirty')");
+        act("eval","--expression","new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
         act("focus", "--selector", '.blk[data-t="code"]'); key("Enter"); wait('.cm-content');
         check(`${width} ${theme} code language and copy are actual controls`, read('!!document.querySelector(".milkdown-code-block .language-button") && !!document.querySelector(".milkdown-code-block .copy-button")'));
         check(`${width} ${theme} code UI is English and code data is neutral`, read('document.querySelector(".copy-button").closest("[lang]").getAttribute("lang")==="en" && document.querySelector(".cm-content").closest("[lang]").getAttribute("lang")===""'));
@@ -215,7 +219,10 @@ try {
         const tokens=read('[...document.querySelectorAll(".cm-line")].flatMap((line,i)=>[...line.children].map((n,j)=>".cm-line:nth-child("+(i+1)+") > span:nth-child("+(j+1)+")"))');
         for(const selector of tokens) measure(selector);
         check(`${width} ${theme} comment syntax is visibly highlighted`, read('[...document.querySelectorAll(".cm-line span")].some(n=>n.textContent.includes("observation") && getComputedStyle(n).fontStyle==="italic")'));
-        check(`${width} ${theme} code content and tools are inside the visible scroll area`, read('(()=>{const area=document.querySelector(".scroll").getBoundingClientRect();return [".cm-content",".milkdown-code-block .tools"].every(selector=>{const r=document.querySelector(selector).getBoundingClientRect();return r.top>=area.top && r.bottom<=area.bottom && r.left>=0 && r.right<=innerWidth})})()'));
+        const geometry=read('(()=>{const rect=selector=>{const r=document.querySelector(selector).getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right}};const scroller=document.querySelector(".cm-scroller"),area=document.querySelector(".scroll");return {area:rect(".scroll"),content:rect(".cm-content"),viewport:rect(".cm-scroller"),tools:rect(".milkdown-code-block .tools"),overflowX:getComputedStyle(scroller).overflowX,codeWidth:scroller.scrollWidth,visibleWidth:scroller.clientWidth,documentWidth:document.documentElement.scrollWidth,windowWidth:innerWidth,pageWidth:area.scrollWidth,pageViewportWidth:area.clientWidth}})()');
+        (report.codeGeometry ??= []).push({width,theme,...geometry});
+        check(`${width} ${theme} code viewport and tools are inside the visible scroll area`,[geometry.viewport,geometry.tools].every(r=>r.top>=geometry.area.top&&r.bottom<=geometry.area.bottom&&r.left>=0&&r.right<=geometry.windowWidth));
+        check(`${width} ${theme} intrinsic code width stays in its horizontal scroller`,geometry.overflowX==="auto"&&geometry.documentWidth<=geometry.windowWidth&&geometry.pageWidth===geometry.pageViewportWidth);
         report.captures.push({width,theme,surface:"code",capture:act("screenshot")});
         key("Escape");
       }
@@ -246,6 +253,25 @@ try {
     report.syntheticCodePersistence={body:codeSaved.body,prefix:codeSaved.body.startsWith(prefix),suffix:codeSaved.body.endsWith(suffix)};
     check("real code click caret targets code instead of controls",codeSaved.body.includes("const Xpoint = 1;")&&codeSaved.body.includes("```javascript"));
     check("real code edit preserves exact source neighbors",codeSaved.body.startsWith(prefix)&&codeSaved.body.endsWith(suffix));
+    const longLine='const detail = "'+"Every synthetic column remains reachable. ".repeat(12)+'";';
+    const longNote=await open(prefix+"```javascript\r\n"+longLine+"\r\n```"+suffix,"Long code persistence");
+    wait('.blk[data-t="code"] [data-block-body] pre code');
+    const start=read('(()=>{const n=document.querySelector(\'.blk[data-t="code"] [data-block-body] pre code\').firstChild,r=document.createRange();r.setStart(n,0);r.collapse(true);const b=r.getBoundingClientRect();return {x:b.x+.5,y:b.y+b.height/2}})()');
+    act("mouse","click","--x",String(start.x),"--y",String(start.y));wait(".cm-content");
+    key("End");act("wait","--fn","document.querySelector('.cm-scroller').scrollLeft>0");
+    const right=read("document.querySelector('.cm-scroller').scrollLeft");
+    key("Home");act("wait","--fn",`document.querySelector('.cm-scroller').scrollLeft<${right}`);
+    const left=read("document.querySelector('.cm-scroller').scrollLeft");
+    check("real long code reaches last and first columns with keyboard",right>left);
+    key("End");type("Z");
+    const caret=read('(()=>{const rect=n=>{const r=n.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom}};return {cursor:rect(document.querySelector(".cm-cursor-primary")),viewport:rect(document.querySelector(".cm-scroller")),documentWidth:document.documentElement.scrollWidth,width:innerWidth}})()');
+    report.longCodeScroll={right,left,...caret};
+    check("real long-code caret remains inside its scroll viewport",caret.cursor.left>=caret.viewport.left&&caret.cursor.right<=caret.viewport.right&&caret.cursor.top>=caret.viewport.top&&caret.cursor.bottom<=caret.viewport.bottom);
+    check("real long-code scrolling does not overflow the document",caret.documentWidth<=caret.width);
+    const longSaved=await save(longNote);
+    check("real long-code save preserves every column and exact source neighbors",longSaved.body===prefix+"```javascript\r\n"+longLine+"Z\r\n```"+suffix);
+    act("reload");wait('.blk[data-t="code"] [data-block-body] pre code');
+    check("real long code survives reload without lost columns",read('document.querySelector(\'.blk[data-t="code"] [data-block-body] pre code\').textContent').trimEnd()===longLine+"Z");
   }
   if (!baseline && process.env.GRAPHSTEAD_M2_LANGUAGE === "1") {
     const note=await api("POST","/notes",{title:"연구 日本語",body:"\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n다국어 language fixture.\r\n\r\n[[Synthetic target|별]]\r\n"});
