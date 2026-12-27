@@ -26,4 +26,21 @@ No backend feature, deployment, provider call, live-system access or permission 
 
 ## Verification and capture provenance
 
-Evidence in progress; final commands, source SHAs, contrast measurements, screenshot matrix and limitations will be recorded before independent review. Keep draft until the final head has automated pull_request Frontend quality checks and independent Code Reviewer COMMENT coverage. This does not authorize approval, merge or deployment.
+Application source tested and captured: `1de3bff6730121d4d29fa2e8cccec006dd5c5435`. [Screenshot provenance and matrix](assets/workspace-m1/capture-notes.md) and [public synthetic verification data](assets/workspace-m1/verification.json) record the results. The later evidence commit changes documentation/assets only; the final exact-head CI, fresh real-service acceptance, cleanup and independent review URLs are recorded in the PR evidence comment.
+
+| Check | Actual result at the application source SHA |
+| --- | --- |
+| `make setup` | Python 3.12 / Node 22 and exact locks installed; no dependency/lock changes |
+| `npm run format:check`, `lint`, `check:biome`, `check` in frontend | All pass, exact-pinned Biome and strict TypeScript |
+| `make check` | 12 boundary/client/navigation tests, 7 block-session tests, 21 Python tests, 7 lossless Markdown fixtures, renderer boundary and compilation pass |
+| `make build` | Frontend bundles and production Docker image pass; generated bundles remain ignored |
+| `node tests/workspace-shell-browser.mjs PAGE_ID` | 117 real Orca interaction/assertion checks pass, including pointer/keyboard resize, collapse focus, pin/group actions, search/menu/drawer focus, dirty-navigation cancellation, byte-preserving title save, genuine empty editor and memory-only pins |
+| Actual Chromium styles at 1440×900 / 390×844 in both themes | 72 actual-state measurements pass: minimum text 5.15:1 against 4.5:1; minimum control/selection/focus 3.91:1 against 3:1. Covers hover, keyboard focus, selected row/mode, page menu and disabled menu states |
+| `node tests/theme-browser.mjs PAGE_ID` | 156 separate token-pair probes pass across four viewport/theme combinations; canonical palette, neutrals, CTA ink, tags/status and brand geometry remain intact. These probes are distinguished from the actual-state measurements above |
+| `GRAPHSTEAD_RECONCILIATION=1 ... node tests/editor-browser.mjs` on the owned receipt | 83 full editor/browser checks pass at the application source SHA: UUID/anchor navigation, continuous typing, slash/input rules, active-row operations, selection/caret, save/reload and exact BOM/Unicode/frontmatter/wiki/CRLF neighbors, mobile and member access denial |
+| Fresh local API/MCP/workspace/owner-setup acceptance | Initial isolated baseline run passed, including 94 owner-setup checks; final exact-head run and report counts are in the PR evidence comment |
+| Screenshot/privacy QA | Ten original PNGs, about 1.0 MB total; all expected dimensions checked and all layouts/icons/errors/privacy visually inspected; final app console has no entries |
+
+Resolved verification failures are not hidden: invoking Biome from the repository root picked an ancestor configuration, so scoped formatting/checks were rerun from frontend; an initial fixture source refresh overwrote the harness-only loopback proxy configuration and caused transient 502/400 responses, corrected within this owned stack; initial browser assertions targeted the hidden desktop navigation on mobile and a theme state altered by capture setup, corrected with drawer-scoped controls and a fresh navigation. The final interaction and contrast suites pass using actual UI controls, and subsequent captures show the healthy app.
+
+OS IME is not manually certified: the editor regression uses composition-event/keyCode simulation and records that limitation. No live installation, production note, remote integration/recovery/deployment, external classifier/provider or administrative feature is exercised or claimed. M2/M3 capabilities remain explicit follow-ups. Keep draft until automated pull_request Frontend quality checks and independent Code Reviewer COMMENT review cover the actual final head with all findings resolved; material fixes require re-review. This does not authorize approval, merge or deployment.

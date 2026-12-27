@@ -1,0 +1,2173 @@
+{
+  "application_source_sha": "1de3bff6730121d4d29fa2e8cccec006dd5c5435",
+  "shell_browser": {
+    "head": "1de3bff6730121d4d29fa2e8cccec006dd5c5435",
+    "checks": [
+      "only loopback fixture targeted",
+      "English synthetic demo loaded",
+      "keyboard sidebar minimum is 224px",
+      "keyboard sidebar maximum is 360px",
+      "keyboard resize uses 16px increments",
+      "pointer drag resizes the actual pane",
+      "desktop sidebar collapses",
+      "collapsing sidebar restores focus to its reopen control",
+      "desktop sidebar reopens",
+      "pin uses existing visible UUID",
+      "pinned group collapses",
+      "notebook group collapses",
+      "keyboard notebook expand remains available",
+      "search dismissal restores trigger focus",
+      "inspector opens without navigation",
+      "unsupported access action is honest and disabled",
+      "title edit marks the current page dirty",
+      "dirty navigation requires confirmation",
+      "cancelling navigation preserves title and selection",
+      "title save preserves canonical Markdown bytes",
+      "1440px light: real theme switch",
+      "1440px light search text contrast >= 4.5:1",
+      "1440px light filter boundary contrast >= 3:1",
+      "1440px light search hover contrast >= 4.5:1",
+      "1440px light keyboard focus contrast >= 3:1",
+      "1440px light pinned text contrast >= 4.5:1",
+      "1440px light account text contrast >= 4.5:1",
+      "1440px light selected page contrast >= 4.5:1",
+      "1440px light selected page indicator contrast >= 3:1",
+      "1440px light selected page hover contrast >= 4.5:1",
+      "1440px light page title contrast >= 4.5:1",
+      "1440px light metadata contrast >= 4.5:1",
+      "1440px light saved pill contrast >= 4.5:1",
+      "1440px light selected mode contrast >= 4.5:1",
+      "1440px light mode indicator contrast >= 3:1",
+      "1440px light body text contrast >= 4.5:1",
+      "1440px light page menu keyboard item contrast >= 4.5:1",
+      "1440px light page menu keyboard indicator contrast >= 3:1",
+      "1440px light honest disabled menu item contrast >= 4.5:1",
+      "1440px light: page menu restores focus",
+      "1440px light: no horizontal overflow",
+      "1440px light: loaded original brand asset",
+      "light: centered canvas has 720\u2013800px content",
+      "1440px dark: real theme switch",
+      "1440px dark search text contrast >= 4.5:1",
+      "1440px dark filter boundary contrast >= 3:1",
+      "1440px dark search hover contrast >= 4.5:1",
+      "1440px dark keyboard focus contrast >= 3:1",
+      "1440px dark pinned text contrast >= 4.5:1",
+      "1440px dark account text contrast >= 4.5:1",
+      "1440px dark selected page contrast >= 4.5:1",
+      "1440px dark selected page indicator contrast >= 3:1",
+      "1440px dark selected page hover contrast >= 4.5:1",
+      "1440px dark page title contrast >= 4.5:1",
+      "1440px dark metadata contrast >= 4.5:1",
+      "1440px dark saved pill contrast >= 4.5:1",
+      "1440px dark selected mode contrast >= 4.5:1",
+      "1440px dark mode indicator contrast >= 3:1",
+      "1440px dark body text contrast >= 4.5:1",
+      "1440px dark page menu keyboard item contrast >= 4.5:1",
+      "1440px dark page menu keyboard indicator contrast >= 3:1",
+      "1440px dark honest disabled menu item contrast >= 4.5:1",
+      "1440px dark: page menu restores focus",
+      "1440px dark: no horizontal overflow",
+      "1440px dark: loaded original brand asset",
+      "dark: centered canvas has 720\u2013800px content",
+      "390px light: real theme switch",
+      "390px light search text contrast >= 4.5:1",
+      "390px light filter boundary contrast >= 3:1",
+      "390px light search hover contrast >= 4.5:1",
+      "390px light keyboard focus contrast >= 3:1",
+      "390px light pinned text contrast >= 4.5:1",
+      "390px light account text contrast >= 4.5:1",
+      "390px light selected page contrast >= 4.5:1",
+      "390px light selected page indicator contrast >= 3:1",
+      "390px light selected page hover contrast >= 4.5:1",
+      "light drawer fits 390px",
+      "light drawer Escape restores focus",
+      "390px light page title contrast >= 4.5:1",
+      "390px light metadata contrast >= 4.5:1",
+      "390px light saved pill contrast >= 4.5:1",
+      "390px light selected mode contrast >= 4.5:1",
+      "390px light mode indicator contrast >= 3:1",
+      "390px light body text contrast >= 4.5:1",
+      "390px light page menu keyboard item contrast >= 4.5:1",
+      "390px light page menu keyboard indicator contrast >= 3:1",
+      "390px light honest disabled menu item contrast >= 4.5:1",
+      "390px light: page menu restores focus",
+      "390px light: no horizontal overflow",
+      "390px light: loaded original brand asset",
+      "390px dark: real theme switch",
+      "390px dark search text contrast >= 4.5:1",
+      "390px dark filter boundary contrast >= 3:1",
+      "390px dark search hover contrast >= 4.5:1",
+      "390px dark keyboard focus contrast >= 3:1",
+      "390px dark pinned text contrast >= 4.5:1",
+      "390px dark account text contrast >= 4.5:1",
+      "390px dark selected page contrast >= 4.5:1",
+      "390px dark selected page indicator contrast >= 3:1",
+      "390px dark selected page hover contrast >= 4.5:1",
+      "dark drawer fits 390px",
+      "dark drawer Escape restores focus",
+      "390px dark page title contrast >= 4.5:1",
+      "390px dark metadata contrast >= 4.5:1",
+      "390px dark saved pill contrast >= 4.5:1",
+      "390px dark selected mode contrast >= 4.5:1",
+      "390px dark mode indicator contrast >= 3:1",
+      "390px dark body text contrast >= 4.5:1",
+      "390px dark page menu keyboard item contrast >= 4.5:1",
+      "390px dark page menu keyboard indicator contrast >= 3:1",
+      "390px dark honest disabled menu item contrast >= 4.5:1",
+      "390px dark: page menu restores focus",
+      "390px dark: no horizontal overflow",
+      "390px dark: loaded original brand asset",
+      "new page shows the genuine empty editor and prompt",
+      "new page focuses its title",
+      "pins are session-view memory and do not survive reload"
+    ],
+    "contrast": [
+      {
+        "label": "1440px light search text",
+        "selector": "#side .find",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 6.05,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light filter boundary",
+        "selector": "#side .filter input",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(250, 250, 250)",
+        "ratio": 6.37,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px light search hover",
+        "selector": "#side .find",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 6.05,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light keyboard focus",
+        "selector": "#side .find",
+        "foreground": "rgb(234, 28, 111)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 3.91,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px light pinned text",
+        "selector": "#side .pinned-page",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(250, 250, 250)",
+        "ratio": 5.44,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light account text",
+        "selector": "#side .account-strip .account",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(250, 250, 250)",
+        "ratio": 17.63,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light selected page",
+        "selector": "#side .doc[aria-current=page] > .r",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 5.15,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light selected page indicator",
+        "selector": "#side .doc[aria-current=page] > .r",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 5.15,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px light selected page hover",
+        "selector": "#side .doc[aria-current=page] > .r",
+        "foreground": "rgb(176, 15, 80)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 6.29,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light page title",
+        "selector": "#note-title",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(255, 255, 255)",
+        "ratio": 18.4,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light metadata",
+        "selector": ".page-metadata",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(255, 255, 255)",
+        "ratio": 6.65,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light saved pill",
+        "selector": ".save",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(255, 255, 255)",
+        "ratio": 6.65,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light selected mode",
+        "selector": ".editor-modes [data-state=on]",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 16.75,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light mode indicator",
+        "selector": ".editor-modes [data-state=on]",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 5.17,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px light body text",
+        "selector": ".preview p",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(255, 255, 255)",
+        "ratio": 18.4,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light page menu keyboard item",
+        "selector": ".pop [data-highlighted]",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 16.69,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px light page menu keyboard indicator",
+        "selector": ".pop [data-highlighted]",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 5.15,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px light honest disabled menu item",
+        "selector": ".pop [data-disabled]",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 6.05,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark search text",
+        "selector": "#side .find",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 6.01,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark filter boundary",
+        "selector": "#side .filter input",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(17, 17, 20)",
+        "ratio": 6.89,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px dark search hover",
+        "selector": "#side .find",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 6.01,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark keyboard focus",
+        "selector": "#side .find",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 5.28,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px dark pinned text",
+        "selector": "#side .pinned-page",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(17, 17, 20)",
+        "ratio": 6.05,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark account text",
+        "selector": "#side .account-strip .account",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(17, 17, 20)",
+        "ratio": 17.16,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark selected page",
+        "selector": "#side .doc[aria-current=page] > .r",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 5.6,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark selected page indicator",
+        "selector": "#side .doc[aria-current=page] > .r",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 5.6,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px dark selected page hover",
+        "selector": "#side .doc[aria-current=page] > .r",
+        "foreground": "rgb(255, 110, 168)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 6.69,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark page title",
+        "selector": "#note-title",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(24, 24, 28)",
+        "ratio": 16.12,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark metadata",
+        "selector": ".page-metadata",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(24, 24, 28)",
+        "ratio": 6.47,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark saved pill",
+        "selector": ".save",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(24, 24, 28)",
+        "ratio": 6.47,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark selected mode",
+        "selector": ".editor-modes [data-state=on]",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 14.96,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark mode indicator",
+        "selector": ".editor-modes [data-state=on]",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 5.28,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px dark body text",
+        "selector": ".preview p",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(24, 24, 28)",
+        "ratio": 16.12,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark page menu keyboard item",
+        "selector": ".pop [data-highlighted]",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 15.9,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "1440px dark page menu keyboard indicator",
+        "selector": ".pop [data-highlighted]",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 5.6,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "1440px dark honest disabled menu item",
+        "selector": ".pop [data-disabled]",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 6.01,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light search text",
+        "selector": ".drawer .find",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 6.05,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light filter boundary",
+        "selector": ".drawer .filter input",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(250, 250, 250)",
+        "ratio": 6.37,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px light search hover",
+        "selector": ".drawer .find",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 6.05,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light keyboard focus",
+        "selector": ".drawer .find",
+        "foreground": "rgb(234, 28, 111)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 3.91,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px light pinned text",
+        "selector": ".drawer .pinned-page",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(250, 250, 250)",
+        "ratio": 5.44,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light account text",
+        "selector": ".drawer .account-strip .account",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(250, 250, 250)",
+        "ratio": 17.63,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light selected page",
+        "selector": ".drawer .doc[aria-current=page] > .r",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 5.15,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light selected page indicator",
+        "selector": ".drawer .doc[aria-current=page] > .r",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 5.15,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px light selected page hover",
+        "selector": ".drawer .doc[aria-current=page] > .r",
+        "foreground": "rgb(176, 15, 80)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 6.29,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light page title",
+        "selector": "#note-title",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(255, 255, 255)",
+        "ratio": 18.4,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light metadata",
+        "selector": ".page-metadata",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(255, 255, 255)",
+        "ratio": 6.65,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light saved pill",
+        "selector": ".save",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(255, 255, 255)",
+        "ratio": 6.65,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light selected mode",
+        "selector": ".editor-modes [data-state=on]",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 16.75,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light mode indicator",
+        "selector": ".editor-modes [data-state=on]",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 5.17,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px light body text",
+        "selector": ".preview p",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(255, 255, 255)",
+        "ratio": 18.4,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light page menu keyboard item",
+        "selector": ".pop [data-highlighted]",
+        "foreground": "rgb(20, 20, 22)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 16.69,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px light page menu keyboard indicator",
+        "selector": ".pop [data-highlighted]",
+        "foreground": "rgb(200, 19, 91)",
+        "background": "rgb(255, 240, 246)",
+        "ratio": 5.15,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px light honest disabled menu item",
+        "selector": ".pop [data-disabled]",
+        "foreground": "rgb(90, 92, 102)",
+        "background": "rgb(244, 244, 246)",
+        "ratio": 6.05,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark search text",
+        "selector": ".drawer .find",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 6.01,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark filter boundary",
+        "selector": ".drawer .filter input",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(17, 17, 20)",
+        "ratio": 6.89,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px dark search hover",
+        "selector": ".drawer .find",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 6.01,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark keyboard focus",
+        "selector": ".drawer .find",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 5.28,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px dark pinned text",
+        "selector": ".drawer .pinned-page",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(17, 17, 20)",
+        "ratio": 6.05,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark account text",
+        "selector": ".drawer .account-strip .account",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(17, 17, 20)",
+        "ratio": 17.16,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark selected page",
+        "selector": ".drawer .doc[aria-current=page] > .r",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 5.6,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark selected page indicator",
+        "selector": ".drawer .doc[aria-current=page] > .r",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 5.6,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px dark selected page hover",
+        "selector": ".drawer .doc[aria-current=page] > .r",
+        "foreground": "rgb(255, 110, 168)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 6.69,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark page title",
+        "selector": "#note-title",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(24, 24, 28)",
+        "ratio": 16.12,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark metadata",
+        "selector": ".page-metadata",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(24, 24, 28)",
+        "ratio": 6.47,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark saved pill",
+        "selector": ".save",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(24, 24, 28)",
+        "ratio": 6.47,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark selected mode",
+        "selector": ".editor-modes [data-state=on]",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 14.96,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark mode indicator",
+        "selector": ".editor-modes [data-state=on]",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 5.28,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px dark body text",
+        "selector": ".preview p",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(24, 24, 28)",
+        "ratio": 16.12,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark page menu keyboard item",
+        "selector": ".pop [data-highlighted]",
+        "foreground": "rgb(244, 244, 246)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 15.9,
+        "minimum": 4.5,
+        "pass": true
+      },
+      {
+        "label": "390px dark page menu keyboard indicator",
+        "selector": ".pop [data-highlighted]",
+        "foreground": "rgb(255, 77, 148)",
+        "background": "rgb(42, 18, 29)",
+        "ratio": 5.6,
+        "minimum": 3,
+        "pass": true
+      },
+      {
+        "label": "390px dark honest disabled menu item",
+        "selector": ".pop [data-disabled]",
+        "foreground": "rgb(154, 156, 166)",
+        "background": "rgb(30, 31, 37)",
+        "ratio": 6.01,
+        "minimum": 4.5,
+        "pass": true
+      }
+    ],
+    "pass": true
+  },
+  "editor_browser": {
+    "source_revision": "1de3bff6730121d4d29fa2e8cccec006dd5c5435",
+    "passed": true,
+    "checks": [
+      "login includes both exact theme brand assets",
+      "favicon points to the Diagonal Grid asset",
+      "1440px theme selects its matching brand asset",
+      "1440px theme selects its matching brand asset",
+      "1440px branded workspace follows stable note ID and anchor",
+      "1440px Enter creates two paragraphs in one active row",
+      "1440px \ube14\ub85d \uc0ad\uc81c exits active session",
+      "1440px \ube14\ub85d \uc0ad\uc81c saves whole row and exact neighbors",
+      "1440px \ube14\ub85d \uc0ad\uc81c reload/source bytes are lossless",
+      "1440px Enter creates two paragraphs in one active row",
+      "1440px \uc704\ub85c \uc774\ub3d9 exits active session",
+      "1440px \uc704\ub85c \uc774\ub3d9 saves whole row and exact neighbors",
+      "1440px \uc704\ub85c \uc774\ub3d9 reload/source bytes are lossless",
+      "1440px Enter creates two paragraphs in one active row",
+      "1440px \uc544\ub798\ub85c \uc774\ub3d9 exits active session",
+      "1440px \uc544\ub798\ub85c \uc774\ub3d9 saves whole row and exact neighbors",
+      "1440px \uc544\ub798\ub85c \uc774\ub3d9 reload/source bytes are lossless",
+      "1440px pending EOF seam save \"Existing.\"",
+      "1440px pending EOF seam reload/source",
+      "1440px pending EOF seam save \"\ufeffBefore \ud55c\uad6d\uc5b4.\\r\\n\\r\\nExisting.\\r\\n\"",
+      "1440px pending EOF seam reload/source",
+      "1440px pending EOF seam save \"Before.\\n\\nExisting.\\n\\n\"",
+      "1440px pending EOF seam reload/source",
+      "1440px document has no horizontal overflow",
+      "390px theme selects its matching brand asset",
+      "390px theme selects its matching brand asset",
+      "390px drawer exposes the themed Graphstead brand",
+      "390px branded workspace follows stable note ID and anchor",
+      "390px Enter creates two paragraphs in one active row",
+      "390px \ube14\ub85d \uc0ad\uc81c exits active session",
+      "390px \ube14\ub85d \uc0ad\uc81c saves whole row and exact neighbors",
+      "390px \ube14\ub85d \uc0ad\uc81c reload/source bytes are lossless",
+      "390px Enter creates two paragraphs in one active row",
+      "390px \uc704\ub85c \uc774\ub3d9 exits active session",
+      "390px \uc704\ub85c \uc774\ub3d9 saves whole row and exact neighbors",
+      "390px \uc704\ub85c \uc774\ub3d9 reload/source bytes are lossless",
+      "390px Enter creates two paragraphs in one active row",
+      "390px \uc544\ub798\ub85c \uc774\ub3d9 exits active session",
+      "390px \uc544\ub798\ub85c \uc774\ub3d9 saves whole row and exact neighbors",
+      "390px \uc544\ub798\ub85c \uc774\ub3d9 reload/source bytes are lossless",
+      "390px pending EOF seam save \"Existing.\"",
+      "390px pending EOF seam reload/source",
+      "390px pending EOF seam save \"\ufeffBefore \ud55c\uad6d\uc5b4.\\r\\n\\r\\nExisting.\\r\\n\"",
+      "390px pending EOF seam reload/source",
+      "390px pending EOF seam save \"Before.\\n\\nExisting.\\n\\n\"",
+      "390px pending EOF seam reload/source",
+      "390px document has no horizontal overflow",
+      "empty direct body retains continuous typing",
+      "empty direct save bytes",
+      "empty edit persisted after reload",
+      "blank BOM and whitespace bytes survive direct insertion",
+      "existing single click preserves caret position",
+      "clearing the active paragraph keeps an editor",
+      "typing after deletion survives",
+      "plus insertion does not truncate first input",
+      "native input rule: heading",
+      "native input rule: bullet list",
+      "native input rule: ordered list",
+      "native input rule: task list",
+      "native task serializes checkbox Markdown",
+      "native input rule: quote",
+      "native input rule: code",
+      "slash filter uses native choices",
+      "slash ArrowDown and Enter insert heading 2",
+      "slash ArrowUp returns to heading 1",
+      "slash Escape keeps editor and literal text",
+      "slash cancellation preserves continued typing",
+      "literal prose/URL slash stays literal: A / literal slash",
+      "literal prose/URL slash stays literal: https://example.invalid/a/b",
+      "slash in code does not open insertion",
+      "code slash remains source data",
+      "simulated Korean composition keys do not execute slash commands",
+      "Korean text survives after composition simulation",
+      "frontmatter/wiki/Unicode/CRLF neighbors remain exact",
+      "source mode preserves wiki/frontmatter data",
+      "wiki links retain source fallback",
+      "narrow mobile slash menu stays inside viewport",
+      "narrow mobile direct typing persists",
+      "narrow mobile has no horizontal overflow",
+      "1440px invited editor loads branded default workspace",
+      "1440px member cannot read restricted note or owner administration",
+      "390px invited editor loads branded default workspace",
+      "390px member cannot read restricted note or owner administration"
+    ],
+    "failures": [],
+    "ime": "composition-event/keyCode simulation; no real OS IME"
+  },
+  "canonical_theme": {
+    "source_hash": "d0cf137e0362920fceb8433e53d89dadeebf74c4dfa3ee61a4a5510555e16418",
+    "states": [
+      {
+        "theme": "light",
+        "viewport": 1440,
+        "pass": true,
+        "palette_pass": true,
+        "neutral_pass": true,
+        "rows": [
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 17.62712669020469
+          },
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.372057589185394
+          },
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.437565676969588
+          },
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --ground",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.372057589185394
+          },
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --ground",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 4.110941759065467
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 18.398581796359384
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.650932101763811
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.675541943905976
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --surface",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.650932101763811
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --surface",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 4.290858036225825
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.749417866414053
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.054773254079434
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.166812566806182
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --raised",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.054773254079434
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --raised",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 3.9062453318237984
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.749417866414053
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.054773254079434
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.166812566806182
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --hover",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.054773254079434
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --hover",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 3.9062453318237984
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.687338003416684
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.032331907335849
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.147662348044036
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --active",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.032331907335849
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --active",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 3.891767265960984
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.687338003416684
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.032331907335849
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.147662348044036
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --out-soft",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.032331907335849
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --out-soft",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 3.891767265960984
+          },
+          {
+            "background": "rgb(200, 19, 91)",
+            "foreground": "rgb(255, 255, 255)",
+            "label": "CTA",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.675541943905976
+          },
+          {
+            "background": "rgb(176, 15, 80)",
+            "foreground": "rgb(255, 255, 255)",
+            "label": "CTA hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.930262560168531
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "CTA focus against gap",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 18.398581796359384
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(176, 15, 80)",
+            "label": "tag/pill",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.285681965815424
+          },
+          {
+            "background": "rgb(238, 251, 243)",
+            "foreground": "rgb(21, 112, 56)",
+            "label": "success",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.791162117813983
+          },
+          {
+            "background": "rgb(254, 246, 231)",
+            "foreground": "rgb(154, 74, 6)",
+            "label": "warning",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.825245645048424
+          },
+          {
+            "background": "rgb(254, 242, 242)",
+            "foreground": "rgb(185, 28, 28)",
+            "label": "danger",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.914600426850339
+          },
+          {
+            "background": "rgb(239, 246, 255)",
+            "foreground": "rgb(29, 78, 216)",
+            "label": "info",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.157973971775643
+          },
+          {
+            "background": "rgb(255, 224, 138)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "keyword",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 14.264383176716647
+          }
+        ]
+      },
+      {
+        "theme": "dark",
+        "viewport": 1440,
+        "pass": true,
+        "palette_pass": true,
+        "neutral_pass": true,
+        "rows": [
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 17.159500250400523
+          },
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.8933874228290914
+          },
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.050698921053748
+          },
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --ground",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.8933874228290914
+          },
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --ground",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.050698921053748
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.115912350592534
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.474152853163514
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.68271406792578
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --surface",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.474152853163514
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --surface",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.68271406792578
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 14.9600641309559
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.009820590354369
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.275144530736372
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --raised",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.009820590354369
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --raised",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.275144530736372
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 14.9600641309559
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.009820590354369
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.275144530736372
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --hover",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.009820590354369
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --hover",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.275144530736372
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 15.895452967192464
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.385588972013233
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.604976760089916
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --active",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.385588972013233
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --active",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.604976760089916
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 15.895452967192464
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.385588972013233
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.604976760089916
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --out-soft",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.385588972013233
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --out-soft",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.604976760089916
+          },
+          {
+            "background": "rgb(255, 77, 148)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "CTA",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.906097679635184
+          },
+          {
+            "background": "rgb(255, 110, 168)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "CTA hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 7.050864666672809
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "CTA focus against gap",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 16.115912350592534
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 138, 184)",
+            "label": "tag/pill",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 7.964938767286083
+          },
+          {
+            "background": "rgb(33, 56, 44)",
+            "foreground": "rgb(74, 222, 128)",
+            "label": "success",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 7.23065961939895
+          },
+          {
+            "background": "rgb(61, 48, 22)",
+            "foreground": "rgb(251, 191, 36)",
+            "label": "warning",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 7.704401265307302
+          },
+          {
+            "background": "rgb(70, 32, 29)",
+            "foreground": "rgb(248, 113, 113)",
+            "label": "danger",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.113129217789544
+          },
+          {
+            "background": "rgb(23, 43, 70)",
+            "foreground": "rgb(96, 165, 250)",
+            "label": "info",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.617325930888021
+          },
+          {
+            "background": "rgb(102, 82, 18)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "keyword",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.875351473338511
+          }
+        ]
+      },
+      {
+        "theme": "light",
+        "viewport": 390,
+        "pass": true,
+        "palette_pass": true,
+        "neutral_pass": true,
+        "rows": [
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 17.62712669020469
+          },
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.372057589185394
+          },
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.437565676969588
+          },
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --ground",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.372057589185394
+          },
+          {
+            "background": "rgb(250, 250, 250)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --ground",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 4.110941759065467
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 18.398581796359384
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.650932101763811
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.675541943905976
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --surface",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.650932101763811
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --surface",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 4.290858036225825
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.749417866414053
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.054773254079434
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.166812566806182
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --raised",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.054773254079434
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --raised",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 3.9062453318237984
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.749417866414053
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.054773254079434
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.166812566806182
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --hover",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.054773254079434
+          },
+          {
+            "background": "rgb(244, 244, 246)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --hover",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 3.9062453318237984
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.687338003416684
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.032331907335849
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.147662348044036
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --active",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.032331907335849
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --active",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 3.891767265960984
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "--ink on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.687338003416684
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "--ink-2 on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.032331907335849
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(200, 19, 91)",
+            "label": "--out on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.147662348044036
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(90, 92, 102)",
+            "label": "control on --out-soft",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.032331907335849
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(234, 28, 111)",
+            "label": "focus on --out-soft",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 3.891767265960984
+          },
+          {
+            "background": "rgb(200, 19, 91)",
+            "foreground": "rgb(255, 255, 255)",
+            "label": "CTA",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.675541943905976
+          },
+          {
+            "background": "rgb(176, 15, 80)",
+            "foreground": "rgb(255, 255, 255)",
+            "label": "CTA hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.930262560168531
+          },
+          {
+            "background": "rgb(255, 255, 255)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "CTA focus against gap",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 18.398581796359384
+          },
+          {
+            "background": "rgb(255, 240, 246)",
+            "foreground": "rgb(176, 15, 80)",
+            "label": "tag/pill",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.285681965815424
+          },
+          {
+            "background": "rgb(238, 251, 243)",
+            "foreground": "rgb(21, 112, 56)",
+            "label": "success",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.791162117813983
+          },
+          {
+            "background": "rgb(254, 246, 231)",
+            "foreground": "rgb(154, 74, 6)",
+            "label": "warning",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.825245645048424
+          },
+          {
+            "background": "rgb(254, 242, 242)",
+            "foreground": "rgb(185, 28, 28)",
+            "label": "danger",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.914600426850339
+          },
+          {
+            "background": "rgb(239, 246, 255)",
+            "foreground": "rgb(29, 78, 216)",
+            "label": "info",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.157973971775643
+          },
+          {
+            "background": "rgb(255, 224, 138)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "keyword",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 14.264383176716647
+          }
+        ]
+      },
+      {
+        "theme": "dark",
+        "viewport": 390,
+        "pass": true,
+        "palette_pass": true,
+        "neutral_pass": true,
+        "rows": [
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 17.159500250400523
+          },
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.8933874228290914
+          },
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --ground",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.050698921053748
+          },
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --ground",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.8933874228290914
+          },
+          {
+            "background": "rgb(17, 17, 20)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --ground",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.050698921053748
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 16.115912350592534
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.474152853163514
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --surface",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.68271406792578
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --surface",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.474152853163514
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --surface",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.68271406792578
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 14.9600641309559
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.009820590354369
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --raised",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.275144530736372
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --raised",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.009820590354369
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --raised",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.275144530736372
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 14.9600641309559
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.009820590354369
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.275144530736372
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --hover",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.009820590354369
+          },
+          {
+            "background": "rgb(30, 31, 37)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --hover",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.275144530736372
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 15.895452967192464
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.385588972013233
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --active",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.604976760089916
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --active",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.385588972013233
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --active",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.604976760089916
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "--ink on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 15.895452967192464
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "--ink-2 on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.385588972013233
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "--out on --out-soft",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.604976760089916
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(154, 156, 166)",
+            "label": "control on --out-soft",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 6.385588972013233
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 77, 148)",
+            "label": "focus on --out-soft",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 5.604976760089916
+          },
+          {
+            "background": "rgb(255, 77, 148)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "CTA",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.906097679635184
+          },
+          {
+            "background": "rgb(255, 110, 168)",
+            "foreground": "rgb(20, 20, 22)",
+            "label": "CTA hover",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 7.050864666672809
+          },
+          {
+            "background": "rgb(24, 24, 28)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "CTA focus against gap",
+            "minimum": 3,
+            "pass": true,
+            "ratio": 16.115912350592534
+          },
+          {
+            "background": "rgb(42, 18, 29)",
+            "foreground": "rgb(255, 138, 184)",
+            "label": "tag/pill",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 7.964938767286083
+          },
+          {
+            "background": "rgb(33, 56, 44)",
+            "foreground": "rgb(74, 222, 128)",
+            "label": "success",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 7.23065961939895
+          },
+          {
+            "background": "rgb(61, 48, 22)",
+            "foreground": "rgb(251, 191, 36)",
+            "label": "warning",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 7.704401265307302
+          },
+          {
+            "background": "rgb(70, 32, 29)",
+            "foreground": "rgb(248, 113, 113)",
+            "label": "danger",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.113129217789544
+          },
+          {
+            "background": "rgb(23, 43, 70)",
+            "foreground": "rgb(96, 165, 250)",
+            "label": "info",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 5.617325930888021
+          },
+          {
+            "background": "rgb(102, 82, 18)",
+            "foreground": "rgb(244, 244, 246)",
+            "label": "keyword",
+            "minimum": 4.5,
+            "pass": true,
+            "ratio": 6.875351473338511
+          }
+        ]
+      }
+    ]
+  },
+  "local_checks": {
+    "setup": "Python 3.12 and Node 22 exact locks installed",
+    "biome": "format:check, lint and check:biome passed",
+    "make_check": {
+      "passed": true,
+      "boundary_client_navigation_tests": 12,
+      "block_session_tests": 7,
+      "python_tests": 21,
+      "lossless_fixtures": 7
+    },
+    "make_build": {
+      "passed": true,
+      "frontend_bundle": true,
+      "production_docker_image": true
+    }
+  },
+  "scope": "Synthetic loopback data only; no remote system, real note, provider, merge or deployment"
+}
