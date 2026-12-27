@@ -1,7 +1,7 @@
 import contextlib, uuid
 from .markdown import targets
 from .domain.titles import normalize, title_ok
-from .infra.storage import db, graph, s3, embed, vector, embedding_version, MODEL
+from .infra.storage import db, graph, s3, embed, embed_many, vector, embedding_version, MODEL
 
 # Internal identity capability: never populated from request data.
 _COLLABORATION_WRITER = object()
