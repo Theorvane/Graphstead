@@ -40,6 +40,17 @@ const click = (selector) => act("click", "--selector", selector);
 const type = (value) => act("type", "--input", value);
 const wait = (selector) => act("wait", "--selector", selector);
 const check = (name, condition) => { assert.ok(condition, name); report.checks.push(name); console.log(name); };
+function captureDatabaseWaits(reason) {
+  const sql="SELECT coalesce(json_agg(s),'[]') FROM (SELECT pid,application_name,client_addr::text,client_port,state,wait_event_type,wait_event,extract(epoch from clock_timestamp()-query_start) AS age_seconds,pg_blocking_pids(pid) AS blockers,CASE WHEN query ILIKE '%pg_advisory%' THEN 'advisory' WHEN ltrim(query) ILIKE 'SELECT%' THEN 'SELECT' WHEN ltrim(query) ILIKE 'INSERT%' THEN 'INSERT' WHEN ltrim(query) ILIKE 'UPDATE%' THEN 'UPDATE' WHEN ltrim(query) ILIKE 'DELETE%' THEN 'DELETE' ELSE 'other' END AS query_class FROM pg_stat_activity WHERE datname=current_database() AND pid<>pg_backend_pid()) s";
+  const result=spawnSync("docker",["compose","-p",receipt.project,"--project-directory",receipt.root,"-f",join(receipt.root,"compose.yml"),"exec","-T","db","psql","-U","wiki","-d","wiki","-A","-t","-c",sql],{encoding:"utf8",timeout:5000});
+  const snapshot={reason,utc:new Date().toISOString(),available:result.status===0,waits:[],services:[]};
+  if(result.status===0) {try {snapshot.waits=JSON.parse(result.stdout.trim());} catch {snapshot.available=false;}}
+  for(const service of ["app","worker"]) {
+    const address=spawnSync("docker",["inspect","--format","{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}",`${receipt.project}-${service}-1`],{encoding:"utf8",timeout:3000});
+    if(address.status===0) snapshot.services.push({service,address:address.stdout.trim()});
+  }
+  (report.databaseDiagnostics ??= []).push(snapshot);
+}
 async function api(method, path, body, attempt=0) {
   const data = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
@@ -60,7 +71,12 @@ async function api(method, path, body, attempt=0) {
         resolve(JSON.parse(text));
       });
     });
-    request.on("error", reject); request.end(data);
+    request.on("error", reject);
+    request.setTimeout(15000,()=>{
+      captureDatabaseWaits(`timeout ${method} ${path.replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g,":synthetic-id")}`);
+      request.destroy(new Error(`Synthetic API ${method} timed out after 15 seconds`));
+    });
+    request.end(data);
   });
 }
 async function open(body, name = "Editor check") {

@@ -13,6 +13,7 @@ import {
   type BlockRange,
 } from "./block-session";
 import { Crepe } from "@milkdown/crepe";
+import { editorViewCtx } from "@milkdown/kit/core";
 import { EditorView as CodeMirrorView } from "@codemirror/view";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -264,11 +265,14 @@ function SliceEditor({
             return true;
           };
           pendingFocus = focus;
-          if (codeOnly)
+          if (codeOnly) {
+            // ProseMirror's public focus path initializes a lazy code node view
+            // before the code-local caret is applied by its readiness callback.
+            instance.editor.action((ctx) => ctx.get(editorViewCtx).focus());
             requestAnimationFrame(() => {
               if (pendingFocus?.()) pendingFocus = null;
             });
-          else if (pendingFocus()) pendingFocus = null;
+          } else if (pendingFocus()) pendingFocus = null;
         }
       }
     });
