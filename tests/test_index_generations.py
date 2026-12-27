@@ -164,3 +164,11 @@ class IndexGenerations(fixture._KnowledgeDatabaseFixture):
             c.execute("UPDATE workspace_members SET role='viewer' WHERE workspace_id=%s AND user_id=%s",(DEFAULT,OWNER))
         with self.assertRaises(HTTPException) as denied:self.command('publish',generation_id=gid)
         self.assertEqual(denied.exception.status_code,403)
+
+    def test_missing_or_stale_staged_vectors_cannot_be_published(self):
+        self.drain()
+        gid=self.command('build',model_version='fixture-model-v1')['generation_id'];self.drain()
+        with self.db() as c:c.execute('UPDATE '+generations.schema(gid)+'.retrieval_chunks SET rev=99')
+        with self.assertRaises(HTTPException):self.command('publish',generation_id=gid)
+        with self.db() as c:c.execute('DELETE FROM '+generations.schema(gid)+'.retrieval_chunks')
+        with self.assertRaises(HTTPException):self.command('publish',generation_id=gid)
