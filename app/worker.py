@@ -2,7 +2,7 @@
 import random
 import time
 from neo4j import unit_of_work
-from .store import db, graph, embed, vector, links, initialize, embedding_version
+from .store import db, graph, embed_many, vector, links, initialize, embedding_version
 from .chunking import sections, VERSION
 from .organization import reconcile
 from .access import version
@@ -19,39 +19,41 @@ def project_chunks(c, note, model):
         'SELECT k.input_sha256,c.embedding::text AS embedding FROM knowledge_legacy_inputs k JOIN chunks c USING(note_id,part) WHERE k.note_id=%s', (nid,))}
     c.execute('DELETE FROM chunks WHERE note_id=%s', (nid,))
     c.execute('DELETE FROM retrieval_chunks WHERE note_id=%s', (nid,))
-    embedded = reused = 0
     if note['deleted']:
         c.execute('''WITH RECURSIVE affected(id) AS (
           SELECT artifact_id FROM knowledge_artifact_sources WHERE note_id=%s
           UNION SELECT d.artifact_id FROM knowledge_artifact_dependencies d JOIN affected a ON d.source_artifact_id=a.id
         ) DELETE FROM knowledge_artifacts WHERE id IN (SELECT id FROM affected)''', (nid,))
-        return embedded, reused
-
-    def encoded(text, key, cache):
-        nonlocal embedded, reused
-        if key in cache:
-            reused += 1
-            return cache[key]
-        value = vector(embed(text))
-        embedded += 1
-        cache[key] = value
-        return value
-
+        return 0, 0
+    pending = {}
+    values = dict(legacy, **old)
+    windows = []
     text = note['title'] + '\n' + note['body']
     for i, start in enumerate(range(0, max(1, len(text)), 600)):
         content = text[start:start+800]
         key = embedding_key('', '', content, model, 'legacy-800-600')
-        value = encoded(content, key, legacy)
-        c.execute('INSERT INTO chunks VALUES(%s,%s,%s::vector)', (nid, i, value))
-        c.execute('INSERT INTO knowledge_legacy_inputs VALUES(%s,%s,%s)', (nid, i, key))
+        windows.append((i, key))
+        if key not in values: pending[key] = content
+    chunks = []
     for i, chunk in enumerate(sections(note['body'])):
         key = embedding_key(note['title'], chunk['heading'], chunk['content'], model, VERSION)
-        value = encoded(note['title']+'\n'+chunk['heading']+'\n'+chunk['content'], key, old)
+        chunks.append((i, chunk, key))
+        if key not in values: pending[key] = note['title']+'\n'+chunk['heading']+'\n'+chunk['content']
+    if pending:
+        # One bounded native process per changed-note batch, not one process or
+        # unbounded deadline per vector. SQL rollback retains the previous index.
+        embeddings = embed_many(list(pending.values()), model_version=model)
+        if len(embeddings) != len(pending): raise RuntimeError('invalid_embedding_batch')
+        values.update((key, vector(value)) for key, value in zip(pending, embeddings))
+    for i, key in windows:
+        c.execute('INSERT INTO chunks VALUES(%s,%s,%s::vector)', (nid, i, values[key]))
+        c.execute('INSERT INTO knowledge_legacy_inputs VALUES(%s,%s,%s)', (nid, i, key))
+    for i, chunk, key in chunks:
         citation = f"wiki:{nid}:r{note['rev']}:{chunk['anchor']}:{i}:{chunk['content_hash'][:12]}"
         c.execute('''INSERT INTO retrieval_chunks(note_id,part,rev,anchor,heading,start_line,end_line,content,content_hash,citation_id,model_version,embedding,input_sha256)
           VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s::vector,%s)''',
-          (nid, i, note['rev'], chunk['anchor'], chunk['heading'], chunk['start_line'], chunk['end_line'], chunk['content'], chunk['content_hash'], citation, model, value, key))
-    return embedded, reused
+          (nid, i, note['rev'], chunk['anchor'], chunk['heading'], chunk['start_line'], chunk['end_line'], chunk['content'], chunk['content_hash'], citation, model, values[key], key))
+    return len(pending), len(windows)+len(chunks)-len(pending)
 
 
 def project_graph(note):

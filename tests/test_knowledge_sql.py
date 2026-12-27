@@ -83,7 +83,7 @@ class KnowledgeSQL(unittest.TestCase):
             self.patches.enter_context(patch.object(module, 'db', self.db))
         self.patches.enter_context(patch.object(store, 's3', return_value=S3()))
         self.patches.enter_context(patch.object(worker, 'embedding_version', return_value='fixture-model-v1'))
-        self.embedding = self.patches.enter_context(patch.object(worker, 'embed', return_value=[0.0]*384))
+        self.embedding = self.patches.enter_context(patch.object(worker, 'embed_many', side_effect=lambda texts, **kw: [[0.0]*384 for _ in texts]))
         self.patches.enter_context(patch.object(worker, 'project_graph'))
         self.patches.enter_context(patch.object(worker, 'reconcile'))
         self.nid = store.save('Synthetic', '\ufeff# First\r\nCafe\u0301\r\n\r\n# Second\r\nbeta [[Other]]', scope=self.scope)
@@ -267,6 +267,19 @@ class KnowledgeSQL(unittest.TestCase):
             # Existing PolicyBoundary compares these epochs and rejects this
             # buffered response after the later revocation commits.
             self.assertLess(stamp['policy_version'], access.version(c))
+
+    def test_mixed_or_incomplete_model_generation_rejects_corpus_queries(self):
+        self.due(); worker.tick()
+        with self.db() as c:
+            self.assertTrue(read_service.generation_ready(c, [self.nid], 'fixture-model-v1'))
+            self.assertFalse(read_service.generation_ready(c, [self.nid], 'fixture-model-v2'))
+            self.assertTrue(read_service.generation_ready(c, [], 'fixture-model-v2'))
+        with patch.object(read_service, 'embedding_version', return_value='fixture-model-v2'), \
+             patch.object(read_service, 'embed', side_effect=AssertionError('mixed-generation inference')):
+            self.assertTrue(read_service.search_notes('beta', 'hybrid', self.scope))
+            with self.assertRaises(HTTPException) as error:
+                read_service.search_notes('beta', 'semantic', self.scope)
+            self.assertEqual(error.exception.status_code, 503)
 
 
 if __name__ == '__main__': unittest.main()

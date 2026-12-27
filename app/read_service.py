@@ -92,6 +92,12 @@ def baseline_search(q,mode='keyword',ids=None):
     q=normalize(q)
     if not q or len(q)>500:raise ValueError('Search requires 1–500 characters')
     if mode not in ['keyword','semantic','hybrid']:raise ValueError('Unknown search mode')
+    if mode!='keyword':
+        hits=search_notes(q,mode,ids,expand=False)
+        unique={}
+        for hit in hits:
+            if hit['id'] not in unique:unique[hit['id']]={k:hit[k] for k in ('id','title','score')}
+        return list(unique.values())
     results={};suffix,params=allowed_sql(ids)
     with db() as c:
         if mode in ['keyword','hybrid']:
@@ -109,6 +115,11 @@ def baseline_search(q,mode='keyword',ids=None):
 
 class SearchResults(list):
     semantic_available=True
+
+def generation_ready(c,ids,model):
+    suffix,params=allowed_sql(ids,'n.id')
+    return not c.execute('''SELECT EXISTS(SELECT 1 FROM notes n LEFT JOIN knowledge_state k ON k.note_id=n.id
+      WHERE NOT n.deleted'''+suffix+''' AND (n.indexed<>n.rev OR k.revision IS DISTINCT FROM n.rev OR k.model_version IS DISTINCT FROM %s)) AS incomplete''',params+[model]).fetchone()['incomplete']
 
 def canonical_lexical(q,ids):
     """Cold-cache lexical fallback. Filter canonical sources before scoring."""
@@ -143,8 +154,11 @@ def search_notes(q,mode='keyword',ids=None,expand=True):
     fallback=canonical_lexical(q,ids) if mode=='hybrid' else []
     available=True
     try:
-        query_vector=vector(embed(q,query=True)) if mode!='keyword' else None
         version=embedding_version()
+        with db() as c:
+            ready=generation_ready(c,ids,version)
+        if not ready:raise RuntimeError('index_generation_unavailable')
+        query_vector=vector(embed(q,query=True,model_version=version))
     except Exception:
         if mode=='semantic':raise HTTPException(503,'Local semantic index unavailable')
         return canonical_lexical(q,ids)
@@ -192,6 +206,9 @@ def search_notes(q,mode='keyword',ids=None,expand=True):
     # A concurrent edit/delete can only remove a result, never expose old snippets.
     result=SearchResults();result.semantic_available=available
     with db() as c:
+        if not generation_ready(c,ids,version):
+            if mode=='semantic':raise HTTPException(503,'Local semantic index unavailable')
+            return canonical_lexical(q,ids)
         live={str(n['id']):n['rev'] for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted'+allowed_sql(ids)[0],allowed_sql(ids)[1])}
     for hit in sorted(ranked.values(),key=lambda r:r['score'],reverse=True):
         r=hit['row'];nid=str(r['note_id'])

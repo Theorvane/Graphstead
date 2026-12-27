@@ -78,7 +78,24 @@ Runtime model construction now uses `local_files_only=True`. Missing assets
 produce bounded job failures and truthful unavailable semantic search; they never
 trigger a download. Operators must provision the pinned model cache separately
 before semantic acceptance. This PR does not perform provisioning, provider calls
-or downloads. Fingerprinted assets must remain immutable for a process lifetime.
+or downloads. Fingerprinted assets must remain immutable. Model construction and
+inference run only in a disposable isolated Linux Python process, with no inherited
+DB/S3/provider/session environment, 20 CPU seconds, 2 GiB address space, no core
+dumps, bounded input/output and a 30-second parent wall deadline. Timeout kills
+and reaps that native process; no thread-cancellation claim is made. Changed note
+inputs are batched once (32 inference rows/batch, two threads, <=2,048 inputs,
+4 MiB IPC request and 32 MiB output), so the deadline bounds a whole changed-note
+inference stage. Oversized or resource-limited work fails visibly and retains its
+old transactional index. macOS actual inference fails closed; model-free tests
+exercise parent process termination without claiming Linux memory-limit evidence.
+
+The asset fingerprint is checked in parent/child before and after inference and
+bound to the worker's expected model generation. Semantic queries require every
+currently permitted live source to have a current projection in that one exact
+generation, checked before inference and again before exposure; mixed or incomplete
+permitted corpora fail unavailable. Hybrid falls back to canonical lexical search.
+Hidden sources do not participate in this readiness check. This conservative gate
+prevents mixed-generation queries but does not implement an atomic generation switch.
 
 ## API and future UI contract
 
@@ -103,7 +120,7 @@ Only `projection_failed` is retained, with at most ten terminal records per note
 New canonical work and explicit authorized retry reset the current queue state;
 prior failure evidence remains. Cancellation stops the current job, not future
 canonical saves. Neo4j acquisition/connect/retry and worker transactions are
-bounded; a hard wall deadline for native embedding inference is an open gap.
+bounded. Actual native resource/load behavior still needs real-model Linux acceptance.
 
 ## Derived data and rollback
 
@@ -134,12 +151,18 @@ behavior. `tests/test_knowledge.py` tests exact-byte identities, incremental reu
 cold keyword behavior, default denial and source wiki resolution. Pull-request CI
 runs these alongside the existing Python/C1 tests; frontend CI remains separate.
 
+`tests/test_embedding_runtime.py` proves actual child process timeout/termination,
+credential environment exclusion, model-free fingerprint changes and malformed
+output rejection. It does not load model assets or claim real native inference.
+
 Real local Compose acceptance (API/MCP/access/setup/C1), actual Neo4j partial
 failure, real vector inference/model fingerprint validation, synthetic load,
-bounded native inference and an atomic corpus-wide model-generation switch remain
-unverified/unimplemented gates. Per-note transactional replacement preserves its
+native resource validation and an atomic corpus-wide model-generation switch remain
+unverified/unimplemented gates, tracked in [#35](https://github.com/Theorvane/Graphstead/issues/35).
+Per-note transactional replacement preserves its
 old index on failure, but is not an atomic corpus-wide generation switch. Generated
 artifact publication/adoption and permission-intersection exposure remain future
-work. This focused PR stays draft until required acceptance and independent
+work in [#36](https://github.com/Theorvane/Graphstead/issues/36). Parent #29 stays open;
+no remaining checkbox is implied complete. This focused PR stays draft until required acceptance and independent
 exact-head Code Reviewer review through PM resolve the relevant gates. No merge,
 deployment, production collaboration enablement or frontend ownership is granted.

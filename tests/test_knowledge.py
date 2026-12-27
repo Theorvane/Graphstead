@@ -69,7 +69,7 @@ class KnowledgeContracts(unittest.TestCase):
     def test_incremental_same_changed_section_title_model_and_delete(self):
         store = ChunkStore()
         note = dict(NOTE, body='# First\nalpha\n\n# Second\nbeta\n')
-        with patch.object(worker, 'embed', return_value=[0.0] * 384) as embed:
+        with patch.object(worker, 'embed_many', side_effect=lambda texts, **kw: [[0.0]*384 for _ in texts]) as embed:
             embedded, reused = worker.project_chunks(store, note, 'model-v1')
             self.assertEqual((embedded, reused), (3, 0))
             self.assertEqual(worker.project_chunks(store, note, 'model-v1'), (0, 3))
