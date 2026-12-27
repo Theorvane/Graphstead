@@ -23,9 +23,18 @@ def child_stopped(status):
     try:
         text = status.read_text()
     except (FileNotFoundError, ProcessLookupError) as error:
-        if ((isinstance(error, FileNotFoundError) and error.errno == errno.ENOENT)
-                or (isinstance(error, ProcessLookupError) and error.errno == errno.ESRCH)):
-            return True
+        matching_code = ((isinstance(error, FileNotFoundError) and error.errno == errno.ENOENT)
+                         or (isinstance(error, ProcessLookupError) and error.errno == errno.ESRCH))
+        if matching_code and isinstance(error.filename, str):
+            expected = os.fspath(status)
+            parts = Path(expected).parts
+            proc_target = (len(parts) == 4 and parts[:2] == ('/', 'proc') and parts[3] == 'stat'
+                           and parts[2].isascii() and parts[2].isdigit()
+                           and int(parts[2]) > 0 and str(int(parts[2])) == parts[2])
+            # Exact lexical filename only: no resolve/alias/PID inference, and
+            # an absent filename (including read-time ESRCH) fails closed.
+            if proc_target and error.filename == expected:
+                return True
         raise
     # comm is parenthesized and may contain spaces/parentheses. Its contents
     # must not be mistaken for the kernel state field following the final ')'.
@@ -38,22 +47,42 @@ def child_stopped(status):
 
 class ProcessObservation(unittest.TestCase):
     def test_disappearance_during_read_accepts_only_missing_or_no_process(self):
-        for error in (FileNotFoundError(errno.ENOENT, 'gone'), ProcessLookupError(errno.ESRCH, 'gone')):
+        status = Path('/proc/123/stat')
+        for error in (FileNotFoundError(errno.ENOENT, 'gone', str(status)), ProcessLookupError(errno.ESRCH, 'gone', str(status))):
             with self.subTest(error=type(error).__name__):
-                status = Mock(spec=Path)
-                status.read_text.side_effect = error
-                self.assertTrue(child_stopped(status))
-                status.read_text.assert_called_once_with()
-                status.exists.assert_not_called()
+                with patch.object(Path, 'read_text', side_effect=error) as read, \
+                        patch.object(Path, 'exists', side_effect=AssertionError('check/read race restored')):
+                    self.assertTrue(child_stopped(status))
+                    read.assert_called_once_with()
+
+    def test_missing_or_mismatched_exception_filename_propagates(self):
+        status = Path('/proc/123/stat')
+        for cls,code in ((FileNotFoundError,errno.ENOENT),(ProcessLookupError,errno.ESRCH)):
+            for filename in (None,'/unrelated/path','/proc/999999/stat','/proc/123/status',
+                             '/proc/123/../123/stat',b'/proc/123/stat'):
+                with self.subTest(error=cls.__name__,filename=filename):
+                    error=cls(code,'gone',filename)
+                    with patch.object(Path,'read_text',side_effect=error):
+                        with self.assertRaises(cls) as failure:child_stopped(status)
+                    self.assertIs(failure.exception,error)
+
+    def test_noncanonical_proc_target_is_not_evidence_of_child_exit(self):
+        for name in ('/unrelated/path','/proc/0/stat','/proc/00123/stat','/proc/not-a-pid/stat','/proc/123/status'):
+            with self.subTest(target=name):
+                status=Path(name);error=FileNotFoundError(errno.ENOENT,'gone',str(status))
+                with patch.object(Path,'read_text',side_effect=error):
+                    with self.assertRaises(FileNotFoundError) as failure:child_stopped(status)
+                self.assertIs(failure.exception,error)
 
     def test_permission_and_other_io_failures_are_not_termination(self):
-        for error in (PermissionError(errno.EACCES, 'denied'), OSError(errno.EIO, 'I/O failure'),
-                      OSError(errno.ESTALE, 'stale handle'), FileNotFoundError(errno.EIO, 'unexpected code'),
-                      ProcessLookupError(errno.EACCES, 'unexpected code')):
+        status=Path('/proc/123/stat');name=str(status)
+        for error in (PermissionError(errno.EACCES, 'denied',name),PermissionError(errno.EPERM,'denied',name),
+                      OSError(errno.EIO, 'I/O failure',name),OSError(errno.EINVAL,'invalid operation',name),
+                      OSError(errno.ESTALE, 'stale handle',name),FileNotFoundError(errno.EIO, 'unexpected code',name),
+                      ProcessLookupError(errno.EACCES, 'unexpected code',name)):
             with self.subTest(error=type(error).__name__):
-                status = Mock(spec=Path)
-                status.read_text.side_effect = error
-                with self.assertRaises(type(error)) as failure:child_stopped(status)
+                with patch.object(Path,'read_text',side_effect=error):
+                    with self.assertRaises(type(error)) as failure:child_stopped(status)
                 self.assertIs(failure.exception, error)
 
     def test_live_states_do_not_pass_and_zombie_state_does(self):
