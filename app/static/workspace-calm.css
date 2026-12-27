@@ -1,0 +1,174 @@
+/* Calm workspace layer: sidebar, editor and inspector rhythm. Loaded after
+   workspace-shell.css and kept separate so structural and visual rules stay apart.
+   Colors come only from the semantic aliases in tokens.css. */
+
+/* Icons sit on the text's optical centre instead of its baseline. */
+span[aria-hidden="true"]:has(> .ic), .folder-chevron { display: inline-flex; flex: none; align-items: center; }
+.ic { width: 16px; height: 16px; }
+
+/* Buttons */
+.btn { font-weight: 500; }
+.btn.pri, .btn.danger { padding-inline: 14px; }
+.btn.line { background: var(--surface); }
+.btn.line:hover:not(:disabled) { background: var(--hover); }
+.btn.danger { background: var(--danger); color: var(--on-out); }
+.btn.danger:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 88%, var(--ink)); }
+.btn.danger:disabled { background: var(--hover); color: var(--ink-off); }
+a.btn { color: inherit; text-decoration: none; }
+a.btn:hover { color: var(--ink); }
+.tag:not(.kw, .se, .warn, .auto) { background: var(--active); color: var(--ink); }
+.tag { padding: 1px 7px; }
+.banner { border-bottom: 1px solid var(--line); }
+.radix-content { box-shadow: var(--shadow-modal); }
+
+/* Sidebar */
+.nav { padding-inline: 8px; }
+.nav header { height: 52px; padding: 0 0 0 8px; }
+.nav .brand { gap: 8px; font-size: 14px; font-weight: 650; letter-spacing: -.015em; }
+.nav .brand-mark { width: 22px; height: 22px; }
+.nav header .btn { color: var(--ink-2); }
+.nav .find { min-height: var(--row); padding: 0 8px; border-radius: 6px; background: transparent; font-weight: 500; }
+.nav .find:hover { background: var(--hover); color: var(--ink); }
+.nav .find kbd { font-size: 11px; }
+.nav-section { min-height: 28px; padding-inline: 8px; border-radius: 6px; font-size: 12px; font-weight: 550; }
+button.nav-section:hover { background: var(--hover); }
+.nav-section > span:last-child { font-weight: 400; }
+.pinned { margin-top: 16px; }
+.pin-hint { padding: 2px 8px 0 28px; line-height: 1.5; }
+.pinned-page { min-height: var(--row); padding: 0 8px; font-size: 14px; }
+.pinned-page[aria-current=page] { color: var(--ink); font-weight: 600; }
+.pinned-page[aria-current=page] .ic { color: var(--out); }
+.workspace-section { margin-top: 16px; padding-right: 0; }
+.workspace-section .btn { min-width: 28px; min-height: 28px; }
+.nav .filter { margin: 2px 0 8px; }
+.nav .filter input { height: 30px; padding-inline: 8px; border-radius: 6px; }
+.tree { padding-inline: 0; }
+.tree .r { min-height: var(--row); gap: 6px; padding-right: 8px; font-size: 14px; }
+.tree > li > .r { font-weight: 550; }
+.tree > li + li { margin-top: 6px; }
+/* One hairline ties pages to their notebook; rows paint over it on hover. */
+.tree ul[role=group] { background: linear-gradient(var(--line), var(--line)) 15px 0 / 1px 100% no-repeat; }
+.tree [aria-current=page] > .r,
+.tree [aria-current=page] > .r:hover { border-radius: 2px 6px 6px 2px; background: var(--active); color: var(--ink); font-weight: 600; box-shadow: inset 2px 0 var(--out); }
+.tree [aria-current=page] > .r > span:has(> .ic):not(.folder-chevron) .ic { color: var(--out); }
+.row-action, .page-expander { color: var(--ink-2); }
+.nav footer { padding-top: 6px; gap: 0 4px; }
+.nav footer .btn { min-height: 30px; padding-inline: 8px; border-radius: 6px; font-size: 13px; font-weight: 450; justify-content: flex-start; }
+.nav footer .org { font-size: 13px; min-height: 30px; }
+.nav footer .org .ic { width: 16px; height: 16px; }
+.nav footer .ic { color: var(--ink-2); }
+.nav footer .org[aria-current=page] { background: var(--active); color: var(--ink); font-weight: 600; border-radius: 2px 6px 6px 2px; box-shadow: inset 2px 0 var(--out); }
+.nav footer .org[aria-current=page] .ic { color: var(--out); }
+.account-strip { margin-top: 6px; padding-top: 6px; }
+.nav footer .account-strip .btn { font-size: 13px; padding-inline: 8px; }
+.sidebar-resize:hover, .sidebar-resize:focus-visible { background: linear-gradient(var(--out), var(--out)) center / 2px 100% no-repeat; }
+
+/* Document chrome */
+.top { min-height: 48px; }
+.top .btn, .save { color: var(--ink-2); }
+.top .btn:hover:not(:disabled) { color: var(--ink); }
+.top .btn[aria-expanded=true], .top .btn[data-state=open] { color: var(--ink); }
+.crumb-title { font-weight: 500; }
+.save { font-size: 12px; }
+.save[data-dirty=true] { color: var(--warn); }
+.editor-modes { min-height: 40px; padding: 0 16px; border-bottom: 1px solid var(--line); }
+.editor-modes .seg { gap: 16px; padding: 0; border-radius: 0; }
+.editor-modes .seg button { min-height: 39px; padding: 0 2px; border-radius: 0; font-size: 13px; font-weight: 500; }
+.editor-modes .seg button[data-state=on] { background: transparent; box-shadow: inset 0 -2px var(--out); font-weight: 600; }
+.editor-modes .seg button:focus-visible { outline-offset: -2px; border-radius: 4px; }
+.tools .btn { font-size: 13px; color: var(--ink-2); }
+.tools .btn:hover { color: var(--ink); }
+.status { padding: 6px 16px; font-size: 11.5px; }
+.status[hidden] { display: none; }
+/* Page-only controls leave the design view; unsaved edits keep their Save button. */
+#main[data-view=design] .top > :is(.save:not([data-dirty]), .access-state, [aria-label="Toggle knowledge inspector"], [aria-label="Page menu"]) { display: none; }
+
+/* Page: 720px measure, a clear title, then even block spacing. */
+.page { padding-top: 72px; }
+.page-eyebrow { margin-bottom: 10px; font-size: 13px; }
+.page-heading { margin-bottom: 20px; }
+.page-heading #note-title { font-size: var(--t-title); line-height: 1.2; font-weight: 700; letter-spacing: -.022em; }
+.page-metadata { gap: 6px 12px; margin-top: 14px; padding-bottom: 20px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.page > h1 { font-weight: 700; letter-spacing: -.022em; text-wrap: balance; }
+.page > .none { font-size: 16px; }
+.md { line-height: 1.7; }
+.md h1 { font-size: var(--t-h1); }
+.md h2 { font-size: var(--t-h2); line-height: 1.3; letter-spacing: -.012em; }
+.md h3, .md h4, .md h5, .md h6 { font-size: var(--t-h3); line-height: 1.4; letter-spacing: -.006em; }
+.md h4, .md h5, .md h6 { font-size: 1.0625rem; }
+.md blockquote { padding: 2px 0 2px 16px; border-left: 3px solid var(--ink); border-radius: 0; background: none; }
+.md pre { margin: 0; border-color: transparent; }
+.md .code, .md pre { border-radius: var(--r-card); }
+.md .raw { border: 1px solid var(--line); padding: 10px 14px 12px; }
+.md .raw pre { padding: 0; margin-top: 4px; background: none; border: 0; }
+.md th { font-size: 13px; font-weight: 550; color: var(--ink-2); border-color: var(--line); }
+.md hr { border-color: var(--line); }
+.blk { padding: 4px 8px; border-radius: 6px; }
+.blk[data-t=h1], .blk[data-t=h2] { margin-top: 32px; margin-bottom: 4px; }
+.blk[data-t=h3], .blk[data-t=h4], .blk[data-t=h5], .blk[data-t=h6] { margin-top: 22px; }
+.blk:hover { background: none; }
+.blk.edit { background: var(--surface); box-shadow: 0 0 0 1px var(--line-control); }
+.block-gutter { transition-duration: var(--fast); }
+.block-gutter button, .block-gutter .block-handle { width: 24px; min-width: 24px; height: 28px; border-radius: 5px; }
+.blk .block-gutter .kind { width: 24px; min-width: 24px; height: 28px; border-radius: 5px; }
+.block-gutter svg { width: 18px; height: 18px; }
+.blk .milkdown-slash-menu, .blk .milkdown-toolbar { border-color: var(--line); }
+.block-command-icon { border-color: var(--line); }
+/* Crepe resets padding inside .milkdown, so the menu restores its own. */
+.milkdown-slash-menu .block-command-list { padding: 6px; }
+.milkdown-slash-menu .block-command-heading { padding: 8px 8px 5px; letter-spacing: 0; text-transform: none; font-size: 12px; }
+.milkdown-slash-menu .block-command-option { padding: 6px 8px; border-radius: 6px; }
+.milkdown-slash-menu .block-command-option.active { border-radius: 2px 6px 6px 2px; box-shadow: inset 2px 0 var(--out); }
+.milkdown-slash-menu .block-command-hint { padding: 8px 14px; }
+.addblk { color: var(--ink-2); }
+
+/* Inspector and overlays */
+.ctx { padding-inline: 14px; }
+.ctx .tabs button { font-size: 13px; }
+.tabs [aria-selected=true] { border-color: var(--out); }
+.ctx h3 { font-size: 13px; }
+.bl { background: transparent; padding: 10px 12px; }
+.bl:hover, .bl:focus-visible { background: var(--hover); box-shadow: inset 0 0 0 1px var(--line-control); }
+.node { border-radius: 6px; background: var(--surface); }
+.pop .it { border-radius: 6px; font-size: 13.5px; }
+.pop .it:is(:hover, :focus, [data-highlighted], [aria-selected=true]) { background: var(--active); }
+.pop .it:is(:focus-visible, [aria-selected=true]), .it[data-highlighted] { border-radius: 2px 6px 6px 2px; box-shadow: inset 2px 0 var(--out); }
+.res[aria-selected=true] { background: var(--active); box-shadow: inset 2px 0 var(--out); border-radius: 2px 8px 8px 2px; }
+.sr .q input { font-size: 1.0625rem; }
+
+@media (min-width: 700px) {
+  /* The sidebar carries its own close control while it is open. */
+  #app:not([data-side=closed]) .top > [aria-label="Toggle sidebar"] { display: none; }
+}
+@media (min-width: 1000px) {
+  /* Views on the left, formatting on the right, one row. */
+  .editor-modes { justify-content: flex-start; }
+  .editor-modes + .tools { align-self: flex-end; min-height: 40px; margin-top: -40px; padding: 0 12px; border: 0; }
+}
+@media (max-width: 1279px) {
+  /* No left margin for the block controls: float them beside the first line. */
+  .blk:not(.edit) > .block-gutter { float: right; margin: -4px 0 -6px 8px; }
+  .blk > [data-block-body] :is(pre, .tw, blockquote), .blk > .raw { clear: both; }
+}
+@media (pointer: coarse) {
+  .blk:not(.edit) > .block-gutter { margin-block: -8px; }
+  .block-gutter button, .blk .block-gutter .kind { width: 40px; min-width: 40px; height: 44px; }
+}
+@media (pointer: coarse), (max-width: 699px) {
+  /* The unavailable action stays documented in each row's menu. */
+  .subpage-action:disabled { display: none; }
+  .tree .doc > .r > .page-name { padding-right: 44px; }
+  .nav .filter input { height: 44px; }
+  .nav footer .btn, .nav footer .org { min-height: 40px; }
+  .workspace-section .btn { min-width: 40px; min-height: 40px; }
+}
+@media (max-width: 699px) {
+  .drawer .nav { padding-inline: 12px; }
+  .editor-modes { padding: 0 20px; }
+  .editor-modes .seg { gap: 0; }
+  .editor-modes .seg button { min-height: 43px; font-size: 14px; }
+  .page { padding: 28px 20px 35vh; }
+  .page-heading { margin-bottom: 14px; }
+  .page-heading #note-title { font-size: var(--t-title); }
+  .page-metadata { padding-bottom: 16px; }
+}

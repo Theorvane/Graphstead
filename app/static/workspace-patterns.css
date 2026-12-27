@@ -1,0 +1,93 @@
+/* Database and AI surfaces. Class names follow the components proposed in PR #48
+   (feat/issue-47-workspace-ai-databases) so both share one set of rules. On this
+   branch only the Design system specimens use them; no database or AI feature ships. */
+
+/* Database: view switcher */
+.db-shell { min-width: 0; background: var(--surface); }
+.db-header { gap: 12px; padding: 24px 28px 0; border-bottom: 0; }
+.db-title-input { font-size: 24px; font-weight: 700; letter-spacing: -.018em; }
+.db-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 12px; border-bottom: 1px solid var(--line); }
+.db-view-tabs { display: flex; align-items: stretch; gap: 16px; }
+.db-view-tab { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 2px; border-radius: 0; background: none; color: var(--ink-2); font-size: 13px; font-weight: 500; }
+.db-view-tab:hover { background: none; color: var(--ink); }
+.db-view-tab.active, .db-view-tab[aria-selected=true] { background: none; color: var(--ink); font-weight: 600; box-shadow: inset 0 -2px var(--out); }
+.db-view-tab:focus-visible { outline-offset: -2px; border-radius: 4px; }
+.db-view-tab .ic { width: 15px; height: 15px; }
+.db-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-block: 4px; }
+.db-filter-input, .db-sort-select { border-color: var(--line-control); background: var(--surface); }
+.db-canvas { padding: 12px 28px 40px; }
+
+/* Database: table, board, list */
+.db-table-wrap { width: 100%; overflow-x: auto; }
+.db-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.db-table th, .db-table td { height: 38px; padding: 4px 12px 4px 0; border: 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; white-space: nowrap; }
+.db-table th { height: 32px; background: none; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
+.db-table tbody tr:hover { background: var(--hover); }
+.db-table td:first-child { font-weight: 550; }
+.db-col-title { min-width: 200px; }
+.db-table-add-row { padding: 8px 0; border: 0; color: var(--ink-2); font-size: 13px; }
+.db-num { font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.db-board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(220px, 1fr); gap: 12px; overflow-x: auto; padding: 0 0 8px; }
+.db-board-col { display: flex; flex-direction: column; gap: 8px; width: auto; min-width: 0; padding: 8px; border: 0; border-radius: var(--r-card); background: var(--raised); }
+.db-board-col-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 4px; color: var(--ink-2); font-size: 12.5px; }
+.db-board-cards { display: flex; flex-direction: column; gap: 6px; }
+.db-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: 14px; }
+.db-card:hover { border-color: var(--line-control); }
+.db-card b { font-weight: 550; }
+.db-card-props { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--ink-2); font-size: 12.5px; }
+.db-list { margin: 0; padding: 0; border: 0; border-radius: 0; list-style: none; }
+.db-list-row { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.db-list-row:hover { background: var(--hover); }
+.db-list-title { flex: 1; min-width: 0; overflow: hidden; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+.db-list-meta { display: flex; flex: none; align-items: center; gap: 8px; color: var(--ink-2); font-size: 12.5px; }
+
+/* Option pills. contrast.ts mirrors these two mixes for the AA audit. */
+.db-pill, .db-pill-select { --opt: var(--opt-gray); display: inline-flex; align-items: center; padding: 1px 8px; border: 0; border-radius: var(--r-tag); background: color-mix(in srgb, var(--opt) 14%, var(--tv-surface)); color: color-mix(in srgb, var(--opt) 54%, var(--tv-fg)); font-size: 12.5px; font-weight: 500; line-height: 1.6; white-space: nowrap; }
+:is(.db-pill, .db-pill-select).color-blue { --opt: var(--opt-blue); }
+:is(.db-pill, .db-pill-select).color-green { --opt: var(--opt-green); }
+:is(.db-pill, .db-pill-select).color-yellow { --opt: var(--opt-yellow); }
+:is(.db-pill, .db-pill-select).color-red { --opt: var(--opt-red); }
+:is(.db-pill, .db-pill-select).color-purple { --opt: var(--opt-purple); }
+:is(.db-pill, .db-pill-select).color-pink { --opt: var(--opt-pink); }
+:is(.db-pill, .db-pill-select).color-orange { --opt: var(--opt-orange); }
+
+/* AI panel: prompt, then a flat answer card, then the composer. */
+.agent-panel { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.agent-quick-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.agent-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 10px; border: 1px solid var(--line-control); border-radius: 6px; background: var(--surface); color: var(--ink); font-size: 12.5px; font-weight: 500; }
+.agent-chip:hover:not(:disabled) { border-color: var(--line-control); background: var(--hover); color: var(--ink); }
+.agent-stream { display: flex; flex-direction: column; gap: 14px; }
+.agent-msg-user { display: flex; justify-content: flex-end; }
+.agent-user-bubble { max-width: 85%; padding: 7px 12px; border-radius: 10px; background: var(--active); color: var(--ink); font-size: 14px; line-height: 1.5; }
+.agent-msg-assistant { display: flex; flex-direction: column; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }
+.agent-steps-box { border: 0; border-radius: 0; background: none; }
+.agent-steps-toggle { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 24px; padding: 0; color: var(--ink-2); font-size: 12.5px; text-align: left; }
+.agent-steps-toggle:hover { background: none; color: var(--ink); }
+.agent-step-ok { color: var(--in); }
+.agent-mode-tag { margin-left: auto; padding: 1px 7px; border-radius: var(--r-tag); background: var(--out-soft); color: var(--tv-accent-soft-fg); font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+.agent-steps-list { display: grid; gap: 4px; margin: 0; padding: 8px 0 0 18px; border: 0; color: var(--ink-2); font-size: 12.5px; list-style: none; }
+.agent-answer-body { padding: 0; font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.agent-cites { display: flex; flex-wrap: wrap; gap: 6px; }
+.agent-cite-pill { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 0 8px; border: 0; border-radius: var(--r-tag); background: var(--active); color: var(--ink); font-size: 12.5px; }
+.agent-cite-pill:hover { background: var(--out-soft); color: var(--tv-accent-soft-fg); }
+.agent-cite-num { color: var(--out); font-weight: 600; }
+.agent-msg-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.agent-composer { display: flex; flex-direction: column; gap: 6px; padding: 10px 10px 8px 12px; border: 1px solid var(--line-control); border-radius: var(--r-card); background: var(--surface); }
+.agent-composer:focus-within { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+.agent-composer-input { width: 100%; padding: 0; border: 0; outline: 0; background: none; color: var(--ink); font-size: 14px; line-height: 1.5; resize: none; }
+.agent-composer-input::placeholder { color: var(--ink-2); opacity: 1; }
+.agent-composer-bar { display: flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 12.5px; }
+.agent-send-btn { display: grid; place-items: center; width: 30px; height: 30px; margin-left: auto; border-radius: 8px; background: var(--out); color: var(--on-out); }
+.agent-composer-model + .agent-send-btn { margin-left: 0; }
+.agent-send-btn:hover:not(:disabled) { background: var(--out-hover); opacity: 1; }
+.agent-send-btn:disabled { background: var(--active); color: var(--ink-off); opacity: 1; }
+@media (max-width: 699px) {
+  .db-header { padding: 16px 20px 0; }
+  .db-canvas { padding: 8px 20px 32px; }
+  .db-board { grid-auto-columns: minmax(232px, 78%); }
+}
+@media (pointer: coarse), (max-width: 699px) {
+  .db-view-tab { min-height: 44px; }
+  .agent-chip, .agent-cite-pill { min-height: 36px; }
+  .agent-send-btn { width: 40px; height: 40px; }
+}

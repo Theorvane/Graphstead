@@ -35,6 +35,8 @@ import { Blocks } from "./blocks";
 import { resetNoteScroll } from "./note-scroll";
 import { SidebarResize } from "./sidebar-resize";
 import { pageRows } from "./page-tree";
+import { DesignSystem } from "./design-system";
+import { DEFAULT_PRESET, isPreset } from "./design-system/catalog";
 import { createWorkspaceService } from "../application/workspace-service";
 import { initialEditorState, editorReducer } from "../domain/editor-state";
 import { canClearDirty, emptyHistory, recordEdit } from "../domain/document";
@@ -328,7 +330,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       () =>
         localStorage.getItem("wiki-theme") ||
         (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light"),
-    );
+    ),
+    [preset, setPreset] = useState(() => {
+      const saved = localStorage.getItem("wiki-theme-preset");
+      return isPreset(saved) ? saved : DEFAULT_PRESET;
+    });
   const state = useRef<{
       note: EditorDocument | null;
       raw: string;
@@ -428,6 +434,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem("wiki-theme", theme);
   }, [theme]);
+  useEffect(() => {
+    // data-theme stays the light/dark mode; presets are a separate, optional layer.
+    if (preset === DEFAULT_PRESET) delete document.documentElement.dataset.themePreset;
+    else document.documentElement.dataset.themePreset = preset;
+    localStorage.setItem("wiki-theme-preset", preset);
+  }, [preset]);
   useEffect(() => {
     if (!csrf) return;
     const validate = async () => {
@@ -917,6 +929,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         }),
       )();
     else if (title) safe(() => resolveLink(title, params.get("anchor")))();
+    else if (params.get("view") === "design") setView("design");
   }, [csrf]);
   useEffect(() => {
     if (jump.current && mode === "preview") {
@@ -1012,6 +1025,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       return next;
     });
   }
+  const designing = view === "design";
+  function openDesign() {
+    window.wikiFlushBlock?.();
+    setView("design");
+    setDrawer(false);
+    setSheet(false);
+  }
+  /** Leaving the design view for the page already open must not reload or discard edits. */
+  function visit(id: string) {
+    if (!designing || id !== note?.id) return openNote(id);
+    setView("doc");
+    setDrawer(false);
+  }
   function pageActions(n: NoteSummary, titleId: string) {
     return (
       <Menu.Root>
@@ -1027,7 +1053,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         </Menu.Trigger>
         <Menu.Portal>
           <Menu.Content className="pop" align="start" lang="en">
-            <Menu.Item className="it" onSelect={safe(() => openNote(n.id))}>
+            <Menu.Item className="it" onSelect={safe(() => visit(n.id))}>
               <Icon name="open" /> Open page
             </Menu.Item>
             <Menu.Item className="it" onSelect={() => togglePin(n.id)}>
@@ -1101,8 +1127,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     <button
                       className="pinned-page"
                       lang=""
-                      aria-current={note?.id === n.id ? "page" : undefined}
-                      onClick={safe(() => openNote(n.id))}
+                      aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                      onClick={safe(() => visit(n.id))}
                     >
                       <Icon name="pin" />
                       <span id={`${prefix}-pin-${n.id}`} lang="">
@@ -1214,7 +1240,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         aria-posinset={row.depth ? row.position : rootPositions.get(n.id)}
                         aria-setsize={row.depth ? row.size : rootSizes.get(folder)}
                         aria-expanded={row.hasChildren ? row.expanded : undefined}
-                        aria-current={note?.id === n.id ? "page" : undefined}
+                        aria-current={!designing && note?.id === n.id ? "page" : undefined}
                         tabIndex={-1}
                         data-note-id={n.id}
                         data-parent-id={row.parentId || undefined}
@@ -1222,11 +1248,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         key={n.id}
                         onClick={(e) => {
                           if ((e.target as HTMLElement).closest("button")) return;
-                          safe(() => openNote(n.id))();
+                          safe(() => visit(n.id))();
                         }}
                         onKeyDown={(e) => {
                           if (e.target !== e.currentTarget || isComposing(e)) return;
-                          if (e.key === "Enter") safe(() => openNote(n.id))();
+                          if (e.key === "Enter") safe(() => visit(n.id))();
                           if (e.key === "ArrowRight" && row.hasChildren) {
                             e.preventDefault();
                             if (!row.expanded) togglePage(n.id, true);
@@ -1299,6 +1325,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           )}
         </ul>
         <footer>
+          <Button
+            icon="palette"
+            className="org"
+            aria-current={designing ? "page" : undefined}
+            onClick={openDesign}
+          >
+            <span>Design system</span>
+          </Button>
           <Button icon="auto" className="org" onClick={() => setSettingsOpen(true)}>
             <span>
               {policy.enabled ? "Automatic organization on" : "Automatic organization off"}
@@ -1664,7 +1698,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           {navigation("side")}
           <SidebarResize width={sideWidth} onChange={setSideWidth} />
         </aside>
-        <main id="main" tabIndex={-1} onClick={followLink}>
+        <main
+          id="main"
+          tabIndex={-1}
+          data-view={designing ? "design" : undefined}
+          onClick={followLink}
+        >
           <div className="top" lang="en">
             <Button
               className="icon"
@@ -1678,9 +1717,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               }
             />
             <nav className="crumb" aria-label="Page path">
-              <Icon name="note" />
+              <Icon name={designing ? "palette" : "note"} />
               <span
                 className="dir"
+                hidden={designing}
                 title={breadcrumb}
                 lang={
                   note && (ancestorTitles.length || userPath(currentRow?.root ?? note)) ? "" : "en"
@@ -1688,10 +1728,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               >
                 {breadcrumb} <span aria-hidden="true">/</span>
               </span>
-              <span className="crumb-title" aria-current="page" lang={note?.title ? "" : "en"}>
-                {note?.title || "Getting started"}
+              <span
+                className="crumb-title"
+                aria-current="page"
+                lang={note?.title && !designing ? "" : "en"}
+              >
+                {designing ? "Design system" : note?.title || "Getting started"}
               </span>
             </nav>
+            {designing && note && (
+              <Button icon="note" onClick={() => setView("doc")}>
+                Back to page
+              </Button>
+            )}
             <button
               className="save"
               onClick={safe(save)}
@@ -1902,7 +1951,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               </Toolbar.Button>
             </Toolbar.Root>
           )}
-          {!note ? (
+          {designing ? (
+            <DesignSystem
+              mode={theme === "dark" ? "dark" : "light"}
+              preset={preset}
+              onMode={setTheme}
+              onPreset={setPreset}
+            />
+          ) : !note ? (
             <div className="scroll">
               <div className="page" lang="en">
                 <h1>{T.none}</h1>
@@ -1965,7 +2021,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               </div>
             </div>
           )}
-          <div className="status" lang="en">
+          <div className="status" lang="en" hidden={designing}>
             <span>{new TextEncoder().encode(raw).length} bytes</span>
             <span>{note?.id ? "Revision " + note.rev : "New page"}</span>
             <span>

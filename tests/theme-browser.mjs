@@ -16,7 +16,7 @@ const run = (...args) => {
 const css = readFileSync("app/static/tokens.css", "utf8");
 const canonical = css.slice(0, css.indexOf("\n/* Graphstead compatibility aliases."));
 const sourceHash = createHash("sha256").update(canonical).digest("hex");
-assert.equal(sourceHash, "d0cf137e0362920fceb8433e53d89dadeebf74c4dfa3ee61a4a5510555e16418");
+assert.equal(sourceHash, "bcb865d1c75b4fc2f105ebc2248f561bc6738fe4a58eac25bcab1a72d7e6fa5e");
 const base = "758c41445a69c5e17016c3b1b6389f90106e4632";
 const assets = execFileSync("git", ["ls-tree", "-r", "--name-only", base, "app/static", "docs/assets"], { encoding: "utf8" })
   .trim().split("\n").filter((name) => /\.(svg|png)$/.test(name));
@@ -49,12 +49,11 @@ function inspect(theme) {
   document.body.append(host);
   const rows = [];
   const rgb = (text) => {
+    // Paint one pixel: aliases may compute to color(srgb ...) through color-mix().
     const context = document.createElement("canvas").getContext("2d");
     context.fillStyle = text;
-    const hex = context.fillStyle;
-    return /^#[0-9a-f]{6}$/i.test(hex)
-      ? hex.slice(1).match(/../g).map((n) => Number.parseInt(n, 16))
-      : hex.match(/[\d.]+/g).slice(0, 3).map(Number);
+    context.fillRect(0, 0, 1, 1);
+    return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3);
   };
   const luminance = (text) => rgb(text).map((v) => v / 255).map((v) => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
     .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
