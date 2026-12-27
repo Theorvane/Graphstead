@@ -143,6 +143,11 @@ try {
   await page.waitForFunction(()=>document.querySelector('.source-live textarea')===document.activeElement);
   check('TOC maps canonical CRLF offsets to the textarea selection',await page.locator('.source-live textarea').evaluate(n=>n.value.slice(n.selectionStart,n.selectionEnd)==='## Later'));
   await page.setViewportSize({width:1440,height:900});await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
+  await page.locator('#context .toc button').last().click();await page.waitForFunction(()=>document.querySelector('.source-live textarea')===document.activeElement);
+  check('desktop TOC focuses source before any later action',await page.locator('.source-live textarea').evaluate(n=>n.value.slice(n.selectionStart,n.selectionEnd)==='## Later'));
+  await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
+  check('later close-inspector action legitimately moves focus to its trigger',await page.getByRole('button',{name:'Toggle knowledge inspector'}).evaluate(n=>n===document.activeElement));
+  await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
   await page.locator('#context .toc button').last().waitFor();
   await page.evaluate(()=>{const original=requestAnimationFrame;window.fixture.restoreFrame=()=>window.requestAnimationFrame=original;window.requestAnimationFrame=callback=>{if(callback.name==='focusTocSelection'){window.fixture.pendingTocFrame=callback;return 123;}return original(callback);}});
   await page.locator('#context .toc button').last().click();await page.waitForFunction(()=>!!window.fixture.pendingTocFrame);

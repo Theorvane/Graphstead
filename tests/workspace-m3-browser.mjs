@@ -107,7 +107,7 @@ function capture(width,theme,surface) {report.captures.push({width,theme,surface
 function bounds(selector,width,height) {
   return read(`(()=>{const r=document.querySelector(${JSON.stringify(selector)})?.getBoundingClientRect();return !!r&&r.left>=-1&&r.right<=${width}+1&&r.top>=-1&&r.bottom<=${height}+1})()`);
 }
-async function nativeFocus(width,theme,filter,noteId) {
+async function nativeFocus(width,theme,filter,noteId,heading='# Field journal') {
   const context=await nativeBrowser.newContext({viewport:{width,height:width===390?844:900},deviceScaleFactor:1});
   try{
     // Reuse this controller's legitimately issued owner session; no extra login.
@@ -140,6 +140,16 @@ async function nativeFocus(width,theme,filter,noteId) {
     check(`${width} ${theme} focused-document Tab reaches inspector disclosure`,inspectorFocus.documentFocused&&inspectorFocus.active&&inspectorFocus.focusVisible&&inspectorFocus.keyboardTrusted===true);
     const inspectorSample=await nativePage.evaluate(`(${contrastProbe.toString()})(${JSON.stringify(summary)},'focus')`);
     report.contrast.push({...inspectorSample,width,theme,surface:'native-keyboard'});check(`${width} ${theme} native inspector focus contrast ≥3:1`,inspectorSample.pass);
+    await nativePage.locator(inspector+' .tabs [role=tab]').last().click();
+    const toc=nativePage.locator(inspector+' .toc button').first();await toc.waitFor();
+    for(let step=0;step<10;step++){if(await toc.evaluate(n=>n===document.activeElement))break;await nativePage.keyboard.press('Tab');}
+    check(`${width} ${theme} focused keyboard reaches the TOC heading`,await toc.evaluate(n=>document.hasFocus()&&n===document.activeElement));
+    await nativePage.evaluate(()=>{window.__m3TrustedTocEnter=null;document.addEventListener('keydown',function capture(event){if(event.key==='Enter'){window.__m3TrustedTocEnter=event.isTrusted;document.removeEventListener('keydown',capture,true)}},true)});
+    await nativePage.keyboard.press('Enter');await nativePage.locator('.source-live textarea').waitFor();
+    await nativePage.waitForFunction(()=>document.activeElement===document.querySelector('.source-live textarea'));
+    const selection=await nativePage.locator('.source-live textarea').evaluate(n=>({documentFocused:document.hasFocus(),active:n===document.activeElement,trustedEnter:window.__m3TrustedTocEnter,text:n.value.slice(n.selectionStart,n.selectionEnd)}));
+    (report.tocKeyboard??=[]).push({width,theme,...selection});
+    check(`${width} ${theme} native TOC focuses and selects exact CRLF-backed heading`,selection.documentFocused&&selection.active&&selection.trustedEnter===true&&selection.text===heading);
   }finally{await context.close();}
 }
 try {
@@ -200,8 +210,6 @@ try {
     const toc=ctx+' .toc button';wait(toc);click(toc);
     if(width===1440)click('[aria-label="Toggle knowledge inspector"]');
     wait('.source-live textarea');
-    act('wait','--fn',`document.activeElement===document.querySelector('.source-live textarea')`);
-    check(`${width} ${theme} TOC selects the exact CRLF-backed heading`,read(`(()=>{const node=document.querySelector('.source-live textarea');return node.value.slice(node.selectionStart,node.selectionEnd)})()`)==='# Field journal');
     check(`${width} ${theme} TOC selects source without altering canonical bytes`,(await api('GET','/notes/'+alpha)).body===body);
     search('content');contentSearch(marker);wait(`.search .res[data-note-id="${alpha}"]`);
     click(`.search .res[data-note-id="${alpha}"]`);wait('.search .cite');
