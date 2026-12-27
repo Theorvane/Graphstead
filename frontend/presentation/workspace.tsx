@@ -115,6 +115,7 @@ function Modal({
   title,
   titleLang = "ko",
   className = "dlg",
+  onCloseFocus,
   children,
 }: {
   open: boolean;
@@ -122,6 +123,7 @@ function Modal({
   title: string;
   titleLang?: "en" | "ko";
   className?: string;
+  onCloseFocus?: () => boolean;
   children: React.ReactNode;
 }) {
   const previous = useRef(false),
@@ -140,7 +142,7 @@ function Modal({
           }}
           onCloseAutoFocus={(e) => {
             e.preventDefault();
-            focus.current?.focus();
+            if (!onCloseFocus?.()) focus.current?.focus();
           }}
         >
           <Dialog.Title className="vh" lang={titleLang}>
@@ -325,7 +327,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     titleFocus = useRef(false),
     csrfRef = useRef(csrf),
     contextEpoch = useRef(0),
-    clearEpoch = useRef(0);
+    clearEpoch = useRef(0),
+    pendingToc = useRef<{
+      id: string | null | undefined;
+      epoch: number;
+      start: number;
+      end: number;
+      button: HTMLElement;
+    } | null>(null);
   csrfRef.current = csrf;
   state.current = { note, raw, dirty, mode };
   function notify(text: string) {
@@ -568,6 +577,28 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       nodes: value.nodes.filter((item) => item.id !== id),
       edges: value.edges.filter((edge) => edge.source !== id && edge.target !== id),
     }));
+  }
+  function focusTocSelection() {
+    const pending = pendingToc.current;
+    pendingToc.current = null;
+    if (
+      !pending ||
+      state.current.note?.id !== pending.id ||
+      contextEpoch.current !== pending.epoch ||
+      state.current.mode !== "source" ||
+      document.querySelector('[role="dialog"][data-state="open"]')
+    )
+      return;
+    const active = document.activeElement;
+    if (
+      active !== document.body &&
+      active !== pending.button &&
+      active !== source.current &&
+      active !== document.querySelector('[aria-label="Toggle knowledge inspector"]')
+    )
+      return;
+    source.current?.focus();
+    source.current?.setSelectionRange(pending.start, pending.end);
   }
   async function openInspectedNote(id: string, options: { anchor?: string | null } = {}) {
     try {
@@ -1316,13 +1347,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 {headings.map((b) => (
                   <li key={b.start}>
                     <button
-                      onClick={() => {
-                        setMode("source");
+                      onClick={(event) => {
+                        pendingToc.current = {
+                          button: event.currentTarget,
+                          id: note?.id,
+                          epoch: contextEpoch.current,
+                          start: raw.slice(0, b.start).replace(/\r\n?/g, "\n").length,
+                          end: raw.slice(0, b.end).replace(/\r\n?/g, "\n").length,
+                        };
+                        changeMode("source");
                         setSheet(false);
-                        setTimeout(() => {
-                          source.current?.focus();
-                          source.current?.setSelectionRange(b.start, b.end);
-                        }, 0);
+                        if (!sheet) requestAnimationFrame(focusTocSelection);
                       }}
                     >
                       <span lang="">{MD.plain(raw.slice(b.start, b.end))}</span>
@@ -1936,7 +1971,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       <Modal open={drawer} onOpenChange={setDrawer} title="문서 탐색" className="drawer">
         {navigation("drawer")}
       </Modal>
-      <Modal open={sheet} onOpenChange={setSheet} title="이 문서의 연결" className="sheet">
+      <Modal
+        open={sheet}
+        onOpenChange={setSheet}
+        title="이 문서의 연결"
+        className="sheet"
+        onCloseFocus={() => {
+          if (!pendingToc.current) return false;
+          focusTocSelection();
+          return true;
+        }}
+      >
         {context()}
       </Modal>
       <Modal

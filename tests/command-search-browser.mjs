@@ -12,7 +12,7 @@ import React,{useState} from 'react';import {createRoot} from 'react-dom/client'
 import * as Dialog from '@radix-ui/react-dialog';
 import {CommandSearch} from './presentation/command-search';import {KnowledgeSection} from './presentation/knowledge-section';import {App as Workspace} from './presentation/workspace';
 import '../app/static/tokens.css';import '../app/static/components.css';import '../app/static/workspace.css';import '../app/static/integration.css';import '../app/static/workspace-shell.css';
-const notes=[{id:'alpha',title:'Alpha Café 한국어',rev:1,indexed:1,body:'\\ufeff# Alpha\\r\\n\\r\\nCafe\\u0301 [[Beta]]\\r\\n',updated:'2026-12-27'},{id:'beta',title:'Beta [literal]',rev:2,indexed:2,body:'Beta source.',updated:'2026-12-27'},{id:'gamma',title:'<script>inert</script>',rev:1,indexed:1,body:'Inert source.',updated:'2026-12-27'}];
+const notes=[{id:'alpha',title:'Alpha Café 한국어',rev:1,indexed:1,body:'\\ufeff# Alpha\\r\\n\\r\\nCafe\\u0301 [[Beta]]\\r\\n\\r\\n## Later\\r\\n',updated:'2026-12-27'},{id:'beta',title:'Beta [literal]',rev:2,indexed:2,body:'Beta source.',updated:'2026-12-27'},{id:'gamma',title:'<script>inert</script>',rev:1,indexed:1,body:'Inert source.',updated:'2026-12-27'}];
 const pending=[];window.fixture={notes,pending,calls:[],opened:[],copied:[],denied:[],semantic:true};
 Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>window.fixture.copied.push(value)}});
 window.fixture.citation=(id='alpha',snippet='Synthetic passage')=>({id,title:notes.find(n=>n.id===id)?.title||id,score:1,snippet,passage:snippet,revision:1,anchor:'alpha',heading:'Heading',start_line:1,end_line:3,citation_id:id+'-citation',content_hash:'synthetic',model_version:'synthetic',retrieval:['lexical'],url:'/?note='+id});
@@ -127,8 +127,16 @@ try {
   const inspector=page.locator('.sheet .ctx');await inspector.waitFor();
   check('outgoing inspector omits graph endpoints absent from visible nodes',await inspector.locator('[data-note-id=beta]').count()>=1&&await inspector.locator('[data-note-id=hidden]').count()===0);
   const disclosure=inspector.locator('summary').filter({hasText:'나간 링크'});await disclosure.focus();await disclosure.press('Enter');check('native outgoing disclosure collapses by keyboard',await disclosure.evaluate(n=>!n.parentElement.open));await disclosure.press('Space');check('native disclosure expands by keyboard',await disclosure.evaluate(n=>n.parentElement.open));
-  await page.keyboard.press('Escape');
-  await page.locator('[aria-label="Editing mode"] button:nth-child(2)').click();await page.locator('.source-live textarea').waitFor();
+  await inspector.locator('.tabs [role=tab]').last().click();await inspector.locator('.toc button').last().click();await page.locator('.source-live textarea').waitFor();
+  await page.waitForFunction(()=>document.querySelector('.source-live textarea')===document.activeElement);
+  check('TOC maps canonical CRLF offsets to the textarea selection',await page.locator('.source-live textarea').evaluate(n=>n.value.slice(n.selectionStart,n.selectionEnd)==='## Later'));
+  await page.setViewportSize({width:1440,height:900});await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
+  await page.locator('#context .toc button').last().waitFor();
+  await page.evaluate(()=>{const original=requestAnimationFrame;window.fixture.restoreFrame=()=>window.requestAnimationFrame=original;window.requestAnimationFrame=callback=>{if(callback.name==='focusTocSelection'){window.fixture.pendingTocFrame=callback;return 123;}return original(callback);}});
+  await page.locator('#context .toc button').last().click();await page.waitForFunction(()=>!!window.fixture.pendingTocFrame);
+  await page.keyboard.press('Control+k');await input.waitFor();await page.evaluate(()=>{window.fixture.pendingTocFrame();window.fixture.restoreFrame();});
+  check('pending desktop TOC frame cannot override a newer dialog focus',await input.evaluate(n=>n===document.activeElement));
+  await page.keyboard.press('Escape');await page.locator('.search').waitFor({state:'hidden'});await page.getByRole('button',{name:'Toggle knowledge inspector'}).click();
   await page.locator('.source-live textarea').fill('Unsaved 한국어 Café');await page.evaluate(()=>{window.confirm=()=>false});
   await page.keyboard.press('Meta+k');await input.waitFor();await input.fill('Beta');await input.press('Enter');
   check('actual quick switch preserves dirty-note cancellation',await page.locator('.source-live textarea').inputValue()==='Unsaved 한국어 Café'&&await page.locator('.search').isVisible());
