@@ -15,6 +15,7 @@ const result = await build({
       export * from './frontend/adapters/web/collaboration-session.ts';
       export * from './frontend/adapters/web/collaboration-codec.ts';
       export * from './frontend/adapters/web/collaboration-socket.ts';
+      export * from './frontend/application/collaboration-lifecycle.ts';
       export * as Y from 'yjs';`,
     resolveDir: root,
   },
@@ -23,7 +24,7 @@ const result = await build({
 });
 const output = join(directory, "client.mjs");
 await writeFile(output, result.outputFiles[0].text);
-const { SourceReplica, SourceSlice, sourceDelta, scalarText, Y, CollaborationSession, encodeBytes, decodeBytes, connectCollaboration } = await import(pathToFileURL(output));
+const { SourceReplica, SourceSlice, sourceDelta, scalarText, Y, CollaborationSession, encodeBytes, decodeBytes, connectCollaboration, CollaborationLifecycle } = await import(pathToFileURL(output));
 test.after(async () => rm(directory, { recursive: true, force: true }));
 const epoch = "00000000-0000-4000-8000-000000000001";
 let sequence = 10;
@@ -248,4 +249,177 @@ test("revocation during a failed queued persistence write remains terminal and r
   const invalidation=session.invalidate();rejectWrite(new Error('quota'));await invalidation;await tick();
   assert.equal(session.status.phase,'permission-lost');assert.equal(session.replica.body.length,0);
   assert.equal(Y.encodeStateAsUpdate(session.replica.doc).length,2);
+});
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((done, fail) => { resolve = done; reject = fail; });
+  return { promise, resolve, reject };
+}
+function lifecycleHandle(name, purge = Promise.resolve()) {
+  return {
+    name, source: "synthetic source", closed: 0, invalidated: 0,
+    close() { this.closed++; },
+    invalidate() { this.invalidated++; this.source = ""; return purge; },
+  };
+}
+const immediateActivation = (handle) => ({ ready: Promise.resolve(handle), cancel() {} });
+
+test("lifecycle handoff hides and invalidates synchronously and waits for purge before replacement", async () => {
+  const views = [], purge = deferred();
+  const lifecycle = new CollaborationLifecycle(handle => views.push(handle?.name ?? null));
+  const first = lifecycleHandle("first", purge.promise), next = lifecycleHandle("next");
+  assert.equal(await lifecycle.replace(() => immediateActivation(first)), "presented");
+  let started = false;
+  const replacing = lifecycle.replace(() => { started = true; return immediateActivation(next); });
+  assert.equal(lifecycle.current, null); assert.equal(first.source, "");
+  assert.equal(first.closed, 1); assert.equal(first.invalidated, 1); assert.equal(started, false);
+  await tick(); assert.equal(started, false);
+  purge.resolve(); assert.equal(await replacing, "presented");
+  assert.deepEqual(views, ["first", null, "next"]);
+  await lifecycle.stop(); assert.equal(next.source, "");
+});
+
+test("superseded pending activation is cancelled and its late handle purged before the next factory starts", async () => {
+  const views = [], ready = deferred(), purge = deferred(); let cancelled = 0, nextStarted = false;
+  const lifecycle = new CollaborationLifecycle(handle => views.push(handle?.name ?? null));
+  const first = lifecycle.replace(() => ({ ready: ready.promise, cancel() { cancelled++; } }));
+  await tick();
+  const late = lifecycleHandle("late", purge.promise), next = lifecycleHandle("next");
+  const second = lifecycle.replace(() => { nextStarted = true; return immediateActivation(next); });
+  assert.equal(cancelled, 1); ready.resolve(late); await tick();
+  assert.equal(late.source, ""); assert.equal(late.closed, 1); assert.equal(nextStarted, false);
+  purge.resolve(); assert.equal(await first, "superseded"); assert.equal(await second, "presented");
+  assert.deepEqual(views, [null, "next"]); await lifecycle.stop();
+});
+
+test("terminal stop waits for late activation cleanup and permanently rejects new activation", async () => {
+  const ready = deferred(), purge = deferred(), views = []; let cancelled = false, stopped = false;
+  const lifecycle = new CollaborationLifecycle(handle => views.push(handle?.name ?? null));
+  const activating = lifecycle.replace(() => ({ ready: ready.promise, cancel() { cancelled = true; } }));
+  await tick();
+  const stopping = lifecycle.stop().then(() => { stopped = true; });
+  assert.equal(cancelled, true); assert.equal(lifecycle.current, null);
+  let invoked = false;
+  assert.equal(await lifecycle.replace(() => { invoked = true; throw new Error("must not start"); }), "stopped");
+  assert.equal(invoked, false); await tick(); assert.equal(stopped, false);
+  const late = lifecycleHandle("private late source", purge.promise); ready.resolve(late); await tick();
+  assert.equal(late.source, ""); assert.equal(stopped, false);
+  purge.resolve(); await stopping; assert.equal(await activating, "stopped");
+  assert.deepEqual(views, [null]); assert.equal(stopped, true);
+});
+
+test("rapid replacements cannot start a superseded factory behind a cleanup barrier", async () => {
+  const purge = deferred(), lifecycle = new CollaborationLifecycle(() => {});
+  await lifecycle.replace(() => immediateActivation(lifecycleHandle("first", purge.promise)));
+  let middleStarted = false;
+  const middle = lifecycle.replace(() => { middleStarted = true; return immediateActivation(lifecycleHandle("middle")); });
+  const last = lifecycleHandle("last"), final = lifecycle.replace(() => immediateActivation(last));
+  purge.resolve(); assert.equal(await middle, "superseded"); assert.equal(middleStarted, false);
+  assert.equal(await final, "presented"); assert.equal(lifecycle.current, last); await lifecycle.stop();
+});
+
+test("cancelled activation rejection is expected cancellation, not a reason to reopen or break replacement", async () => {
+  const ready = deferred(), lifecycle = new CollaborationLifecycle(() => {});
+  const first = lifecycle.replace(() => ({ ready: ready.promise, cancel() { ready.reject(new Error("cancelled")); } }));
+  await tick(); const next = lifecycleHandle("next");
+  const second = lifecycle.replace(() => immediateActivation(next));
+  assert.equal(await first, "superseded"); assert.equal(await second, "presented"); await lifecycle.stop();
+});
+
+test("cleanup failures leave state hidden and prevent later factories or retired-handle reuse", async () => {
+  const purge = deferred(), lifecycle = new CollaborationLifecycle(() => {});
+  const first = lifecycleHandle("first", purge.promise);
+  await lifecycle.replace(() => immediateActivation(first));
+  let invoked = false;
+  const replacing = lifecycle.replace(() => { invoked = true; return immediateActivation(lifecycleHandle("next")); });
+  const denied = assert.rejects(replacing, /cleanup failed/);
+  purge.reject(new Error("injected storage failure")); await denied;
+  assert.equal(first.source, ""); assert.equal(lifecycle.current, null); assert.equal(invoked, false);
+  assert.equal(await lifecycle.replace(() => { invoked = true; throw new Error("no"); }), "stopped");
+  assert.equal(invoked, false);
+  const clean = new CollaborationLifecycle(() => {}), retired = lifecycleHandle("retired");
+  await clean.replace(() => immediateActivation(retired));
+  await assert.rejects(clean.replace(() => immediateActivation(retired)), /Retired/);
+  assert.equal(clean.current, null); assert.equal(retired.invalidated, 1);
+});
+
+test("close failure still invokes synchronous invalidation and cannot silently allow replacement", async () => {
+  const lifecycle = new CollaborationLifecycle(() => {}), first = lifecycleHandle("first");
+  first.close = () => { throw new Error("transport cleanup failed"); };
+  await lifecycle.replace(() => immediateActivation(first));
+  await assert.rejects(lifecycle.replace(() => immediateActivation(lifecycleHandle("next"))), /cleanup failed/);
+  assert.equal(first.source, ""); assert.equal(first.invalidated, 1); assert.equal(lifecycle.current, null);
+});
+
+test("cancellation and activation failures are terminal without mounting a late handle", async () => {
+  const ready = deferred(), views = [], lifecycle = new CollaborationLifecycle(handle => views.push(handle?.name ?? null));
+  const first = lifecycle.replace(() => ({ ready: ready.promise, cancel() { throw new Error("cancel failed"); } }));
+  await tick(); const second = lifecycle.replace(() => immediateActivation(lifecycleHandle("next")));
+  await assert.rejects(second, /cleanup failed/);
+  const late = lifecycleHandle("late"); ready.resolve(late); assert.equal(await first, "stopped");
+  assert.equal(late.source, ""); assert.deepEqual(views, [null]);
+  const failed = new CollaborationLifecycle(() => {});
+  await assert.rejects(failed.replace(() => { throw new Error("activation failed"); }), /activation failed/);
+  assert.equal(await failed.replace(() => immediateActivation(lifecycleHandle("never"))), "stopped");
+});
+
+test("reentrant presentation callbacks cannot skip purge or report a terminal handle as presented", async () => {
+  const purge = deferred(), first = lifecycleHandle("first", purge.promise); let replacement, terminal;
+  const lifecycle = new CollaborationLifecycle(handle => {
+    if (handle === null && !replacement) replacement = lifecycle.replace(() => immediateActivation(lifecycleHandle("reentrant")));
+  });
+  await lifecycle.replace(() => immediateActivation(first));
+  const outer = lifecycle.replace(() => immediateActivation(lifecycleHandle("superseded")));
+  await tick(); assert.equal(lifecycle.current, null);
+  purge.resolve(); assert.equal(await outer, "superseded"); assert.equal(await replacement, "presented");
+  // Disable the null callback's replacement behavior before stopping.
+  await lifecycle.stop();
+  const stopped = new CollaborationLifecycle(handle => { if (handle) terminal = stopped.stop(); });
+  const handle = lifecycleHandle("terminal");
+  assert.equal(await stopped.replace(() => immediateActivation(handle)), "stopped");
+  await terminal; assert.equal(stopped.current, null); assert.equal(handle.source, "");
+});
+
+test("presentation exceptions still clear and retire handles, and stop is idempotent", async () => {
+  const handle = lifecycleHandle("failed presentation");
+  const lifecycle = new CollaborationLifecycle(current => { if (current) throw new Error("view failed"); });
+  await assert.rejects(lifecycle.replace(() => immediateActivation(handle)), /presentation failed/);
+  assert.equal(lifecycle.current, null); assert.equal(handle.source, "");
+  await lifecycle.stop(); await lifecycle.stop(); assert.equal(handle.closed, 1); assert.equal(handle.invalidated, 1);
+});
+
+test("active readiness rejection cancels its producer and prevents a replacement factory", async () => {
+  const ready = deferred(), lifecycle = new CollaborationLifecycle(() => {}); let cancelled = 0;
+  const starting = lifecycle.replace(() => ({ ready: ready.promise, cancel() { cancelled++; } }));
+  await tick(); const rejected = assert.rejects(starting, /activation failed/);
+  ready.reject(new Error("readiness failed")); await rejected;
+  assert.equal(cancelled, 1); assert.equal(lifecycle.current, null);
+  assert.equal(await lifecycle.replace(() => { throw new Error("must not run"); }), "stopped");
+});
+
+test("a failing hide callback cannot prevent transport close and source invalidation", async () => {
+  const handle = lifecycleHandle("hidden");
+  const lifecycle = new CollaborationLifecycle(current => { if (current === null) throw new Error("hide failed"); });
+  await lifecycle.replace(() => immediateActivation(handle));
+  await assert.rejects(lifecycle.stop(), /cleanup failed/);
+  assert.equal(lifecycle.current, null); assert.equal(handle.closed, 1); assert.equal(handle.source, "");
+  assert.equal(await lifecycle.replace(() => { throw new Error("must not run"); }), "stopped");
+});
+
+test("lifecycle stop composes with the real C2 session's synchronous redaction and awaited purge", async () => {
+  const purge = deferred(); let closed = 0, finished = false;
+  const persistence = {port:{read:async()=>null,write:async()=>{},purge:()=>purge.promise},record:(snapshot,pending,head)=>({snapshot,pending,head,scope:{account:epoch,workspace:epoch,note:epoch,epoch}})};
+  const {session} = client(persistence); ready(session); await tick();
+  session.replica.edit({from:0,to:0,insert:"Local "}); await tick();
+  assert.ok(session.replica.body.length > 0); assert.ok(session.replica.undo.undoStack.length > 0);
+  const handle = {session,close(){closed++;},invalidate:()=>session.invalidate()};
+  const lifecycle = new CollaborationLifecycle(() => {});
+  await lifecycle.replace(() => immediateActivation(handle));
+  const stopping = lifecycle.stop().then(()=>{finished=true;});
+  assert.equal(closed,1); assert.equal(session.status.phase,"permission-lost");
+  assert.equal(session.replica.body.length,0); assert.equal(session.replica.title.length,0);
+  assert.equal(session.replica.undo.undoStack.length,0); assert.equal(lifecycle.current,null);
+  await tick(); assert.equal(finished,false); purge.resolve(); await stopping;
+  assert.equal(finished,true);
 });

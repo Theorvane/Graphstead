@@ -54,6 +54,61 @@ separate incomplete gates. Source of truth stays server canonical Y.Text source.
 
 ## Checks and limits
 
-Scaffold: implementation, strict checks, exact-head CI and independent review are
-pending. No runtime/model slot, provider/model/live calls, full-stack fixture,
-approval, merge, enablement or deployment is authorized. Parent #25 stays open.
+Draft [PR #57](https://github.com/Theorvane/Graphstead/pull/57) supplies the
+following independently testable primitive; it does not mount it anywhere.
+
+`CollaborationLifecycle<Handle>` accepts cleanup handles and a synchronous
+presentation sink. `replace(start)` immediately detaches current state, closes
+transport and invokes `invalidate()` before yielding. Only after prior cleanup
+and cancelled-producer settlement does it call `start()`. The returned pending
+producer supplies `ready` and `cancel()`. A late success for an older local
+generation is closed/invalidated and awaited, never presented. Handles already
+retired cannot be reused. Expected rejection of a cancelled producer does not
+poison a valid replacement; rejection of the current producer is terminal and
+cancels that producer.
+
+`stop()` is the common host hook for logout, revoked access, password/session
+invalidation, workspace/account switch and unmount. It hides state, cancels the
+pending producer and starts redaction synchronously, then awaits all known
+cleanup, including late handles. It is terminal; there is no reset/reopen method.
+The host must create a new coordinator only after a separately verified new
+context. Cleanup/cancellation/presentation failures remain fail closed, with
+sanitized errors and no new factory invocation. Close failures still invoke
+invalidation. Gates are installed before calling presentation/cancellation ports,
+so synchronous reentrant host callbacks cannot bypass purge ordering.
+
+These ports are obligations, not implementations: `close()` must stop transport
+and listeners synchronously; `invalidate()` must redact before its first await;
+`cancel()` must stop pending work and ensure `ready` settles. If a producer ignores
+cancellation and never settles, teardown/replacement stays pending with visible
+state removed. This primitive has no platform timer or ability to kill arbitrary
+host work; future trusted composition must provide bounded cancellation and must
+not treat a pending/rejected teardown as a completed purge. A factory that throws
+before returning its producer must clean its own partially created resources.
+Presentation sinks must actually remove the host view; the coordinator clearing
+`current` cannot erase arbitrary external references or already-delivered bytes.
+
+The identity contract needs evidence for each boundary before persistence:
+
+| Boundary | Current fact / remaining requirement |
+| --- | --- |
+| Authenticated account | PR48 returns `user.id` from the session principal; client `SessionInfo` still makes user optional, so missing/malformed identity must fail closed. No adapter/identity issuer is added here. |
+| Selected workspace | Session response includes selected workspace/role; verify requested header, response and note capability stay bound across asynchronous switches. A role is not document permission. |
+| Session replacement | No reviewed C2 session-context generation/lifecycle contract is established here. Local handoff generations are not server grants. |
+| Offline source access | Existing outbox requires fresh trusted authorization and consent; current response fields do not independently authorize delayed read/replay/export. |
+| Invalidation | Prove logout, revoke, password/session expiry, workspace/account switch and all-tab purge against the real host/server. This helper provides ordering only. |
+
+Focused tests use deferred promises rather than timing sleeps. They verify
+synchronous hide/redaction; replacement blocked by purge; late producer
+quarantine; rapid replacement and terminal cancellation; failed close/purge/
+cancel/presentation; reentrant callbacks; idempotent stop; retired-handle denial;
+and the real C2 session's source/title/undo redaction while an injected purge is
+pending. Mock cleanup/authorization ports are unit evidence, not real IndexedDB
+or authenticated server integration. Existing source/CRDT tests continue to run.
+
+Strict checks, full-source checks/build and hosted CI are recorded at exact PR
+heads in the PR. No renderer changed, so no new UI/browser capture is claimed.
+Independent exact-head COMMENT, real lifecycle/identity integration, cross-tab
+host wiring and real-service tests remain separate gates. No runtime/model slot,
+provider/model/live calls, full-stack fixture, approval, merge, enablement or
+deployment is authorized. Parent #25 stays open.
