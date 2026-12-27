@@ -44,7 +44,7 @@ async function api(method, path, body) {
   const data = body === undefined ? undefined : JSON.stringify(body);
   return new Promise((resolve, reject) => {
     const request = https.request(new URL("/api" + path, origin), {
-      method, ca, headers: { Origin: origin.origin, Cookie: cookie, "X-CSRF": csrf,
+      method, ca, agent: false, headers: { Origin: origin.origin, Cookie: cookie, "X-CSRF": csrf,
         ...(data ? { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) } : {}) },
     }, (response) => {
       let text = ""; response.on("data", (chunk) => text += chunk);
@@ -208,6 +208,24 @@ try {
     check("real checklist save preserves exact source neighbors",taskSaved.body.startsWith(prefix)&&taskSaved.body.endsWith(suffix)&&/\[[xX]\] A task/.test(taskSaved.body));
     act("reload"); wait("#blocks"); act("focus","--selector",'.blk[data-t="todo"]'); key("Enter"); wait('.label.checked');
     check("real checklist state survives reload",read('!!document.querySelector(".label.checked")'));
+    const codeNote=await open(prefix+"```javascript\r\nconst point = 1;\r\n```"+suffix,"Code caret persistence");
+    wait('.blk[data-t="code"] [data-block-body] pre code');
+    const point=read('(()=>{const n=document.querySelector(\'.blk[data-t="code"] [data-block-body] pre code\').firstChild,r=document.createRange();r.setStart(n,6);r.collapse(true);const b=r.getBoundingClientRect();return {x:b.x+.5,y:b.y+b.height/2}})()');
+    act("mouse","click","--x",String(point.x),"--y",String(point.y)); wait(".cm-content");
+    type("X");
+    const codeSaved=await save(codeNote);
+    check("real code click caret targets code instead of controls",codeSaved.body.includes("const Xpoint = 1;")&&codeSaved.body.includes("```javascript"));
+    check("real code edit preserves exact source neighbors",codeSaved.body.startsWith(prefix)&&codeSaved.body.endsWith(suffix));
+  }
+  if (!baseline && process.env.GRAPHSTEAD_M2_LANGUAGE === "1") {
+    const note=await api("POST","/notes",{title:"연구 日本語",body:"\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n다국어 language fixture.\r\n\r\n[[Synthetic target|별]]\r\n"});
+    created.push(note.id);
+    const annotations=await api("GET",`/notes/${note.id}/annotations`);
+    await api("PUT",`/notes/${note.id}/annotations`,{...annotations.manual,tags:["태그 日本語"],categories:["분류 日本語"]});
+    act("goto","--url",`${proxy}/?note=${note.id}`); wait("#blocks");
+    const result=spawnSync(process.execPath,["tests/workspace-language-browser.mjs",page,note.id],{stdio:"inherit",timeout:600000});
+    assert.equal(result.status,0,"M1 language regression must pass");
+    report.language=JSON.parse(readFileSync("test-results/workspace-language/browser.json","utf8"));
   }
   report.console = act("console", "--limit", "50");
   check("no CSP style rejection in captured console", !JSON.stringify(report.console).includes("Refused to apply inline style"));

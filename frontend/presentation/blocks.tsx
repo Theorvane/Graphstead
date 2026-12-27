@@ -238,8 +238,28 @@ function SliceEditor({
         const editor = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
         if (editor) editor.lang = "";
         if (editor && activation.requested) {
-          editor.focus();
-          if (activation.offset !== null) placeCaret(editor, activation.offset);
+          const initialBlocks = MD.parse(initial.current);
+          const codeOnly = initialBlocks.length === 1 && initialBlocks[0].type === "code";
+          const focus = () => {
+            if (disposed) return;
+            const codeRoot = codeOnly ? editor.querySelector<HTMLElement>(".cm-editor") : null;
+            const codeView = codeRoot ? CodeMirrorView.findFromDOM(codeRoot) : null;
+            if (codeView) {
+              if (activation.offset !== null)
+                codeView.dispatch({
+                  selection: {
+                    anchor: Math.max(0, Math.min(activation.offset, codeView.state.doc.length)),
+                  },
+                  scrollIntoView: true,
+                });
+              codeView.focus();
+            } else {
+              editor.focus();
+              if (activation.offset !== null) placeCaret(editor, activation.offset);
+            }
+          };
+          if (codeOnly) requestAnimationFrame(focus);
+          else focus();
         }
       }
     });
@@ -280,7 +300,13 @@ function SliceEditor({
 }
 
 function placeCaret(editor: HTMLElement, offset: number) {
-  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT);
+  const walker = document.createTreeWalker(editor, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      return node.parentElement?.closest('[contenteditable="false"],button,[aria-hidden="true"]')
+        ? NodeFilter.FILTER_REJECT
+        : NodeFilter.FILTER_ACCEPT;
+    },
+  });
   let node = walker.nextNode(),
     remaining = offset;
   while (node) {
@@ -402,7 +428,12 @@ export function Blocks({
   function edit(b: MarkdownBlock, offset: number | null = null) {
     if (selected === b.start) {
       activation.current.requested = true;
-      document.querySelector<HTMLElement>('#blocks [contenteditable="true"]')?.focus();
+      const code =
+        b.type === "code" ? document.querySelector<HTMLElement>("#blocks .cm-content") : null;
+      (
+        code ??
+        document.querySelector<HTMLElement>('#blocks [contenteditable="true"], #blocks textarea')
+      )?.focus();
       return;
     }
     const previous = range.current ? { ...range.current } : null;

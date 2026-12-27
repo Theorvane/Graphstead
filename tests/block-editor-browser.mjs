@@ -389,6 +389,8 @@ try {
     const code = "```javascript\nconst next = { value: true };\nconsole.log(next);\n```";
     await load(code); await page.locator(".blk").first().press("Enter");
     await page.locator(".cm-content").waitFor();
+    await page.waitForFunction(() => !!document.activeElement?.closest(".cm-editor"));
+    check(`${width}px entering code focuses the actual code editor`, await page.evaluate(() => !!document.activeElement?.closest(".cm-editor")));
     check(`${width}px code braces stay supported without source mutation`, await source() === code);
     await page.locator(".milkdown-code-block .language-button").click();
     const search = page.locator('.milkdown-code-block input[placeholder="Search language"]');
