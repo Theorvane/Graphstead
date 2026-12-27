@@ -102,7 +102,12 @@ try {
       click(nav + '.workspace-section button'); run('wait', '--selector', '#note-title');
       lang('#note-title', 'en', prefix + 'empty Untitled placeholder English');
       lang('.page-prompt', 'en', prefix + 'English empty editor prompt scoped');
-      check(prefix + 'new-page title still receives focus', read('document.activeElement.id==="note-title"'));
+      // The existing drawer close handler restores its navigation trigger;
+      // desktop creation focuses the title directly. Language metadata must
+      // preserve both contracts rather than introduce a focus behavior change.
+      check(prefix + 'new-page focus contract preserved', read(width === 390
+        ? 'document.activeElement.getAttribute("aria-label")==="Toggle sidebar"'
+        : 'document.activeElement.id==="note-title"'));
       report.cases.push({ width, height: width === 390 ? 844 : 900, theme, pass: true });
     }
   }
