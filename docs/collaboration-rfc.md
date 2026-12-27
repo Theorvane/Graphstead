@@ -1,9 +1,11 @@
 # RFC: durable collaborative Markdown source synchronization
 
-Status: proposed architecture; C0 audit and plan only. No collaboration endpoint,
-migration, browser binding or infrastructure change ships with this document.
+Status: architecture proposal with experimental C1 implementation in this PR;
+see [the implemented protocol](collaboration-protocol.md) for current behavior,
+checks and remaining gates. C2 browser binding and production enablement are absent.
 Owner: sjungwon03. Tracking: [C1 #24](https://github.com/Theorvane/Graphstead/issues/24),
-related [workspace #22](https://github.com/Theorvane/Graphstead/issues/22).
+related [workspace #22](https://github.com/Theorvane/Graphstead/issues/22),
+dependent [C2 #25](https://github.com/Theorvane/Graphstead/issues/25).
 Primary sources and package metadata checked on 2026-12-27.
 
 ## Baseline and protected work

@@ -11,8 +11,8 @@ def db():
     return psycopg.connect(host=os.getenv('DB_HOST', 'db'), dbname='wiki', user='wiki', password=os.environ['DB_PASSWORD'], row_factory=dict_row)
 def graph():
     return GraphDatabase.driver('bolt://' + os.getenv('GRAPH_HOST', 'graph') + ':7687', auth=('neo4j', os.environ['GRAPH_PASSWORD']))
-def s3():
-    return boto3.client('s3', endpoint_url=os.environ['S3_ENDPOINT'], aws_access_key_id='wiki', aws_secret_access_key=os.environ['S3_PASSWORD'], region_name='us-east-1')
+def s3(config=None):
+    return boto3.client('s3', endpoint_url=os.environ['S3_ENDPOINT'], aws_access_key_id='wiki', aws_secret_access_key=os.environ['S3_PASSWORD'], region_name='us-east-1', config=config)
 def embed(text, query=False):
     global _model
     if _model is None:

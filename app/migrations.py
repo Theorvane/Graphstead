@@ -49,3 +49,7 @@ def migrate(c):
         from .owner_setup import migrate_owner_setup
         migrate_owner_setup(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(8)')
+    if 9 not in done:
+        from .collaboration_migration import migrate as migrate_collaboration
+        migrate_collaboration(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(9)')
