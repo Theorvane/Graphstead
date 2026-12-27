@@ -47,6 +47,16 @@ adapters; this is not real S3/Neo4j/model or TLS evidence. Workspace membership
 grants database listing at workspace scope; note tokens receive no database
 metadata even if their issuer owns the workspace.
 
+The same-workspace allowlist regression first proves a nonrestricted excluded
+note is visible through the workspace token in list/read/keyword-search/link
+results. Switching only that token to note scope must hide it while preserving
+the authorized note. An in-memory mutation removes allowlist enforcement and
+runs this actual PostgreSQL test in a second schema; it must fail specifically
+at the narrowing assertion, with no fixture errors. This addresses review
+6524338457; a foreign-workspace or ACL-hidden note alone cannot prove narrowing.
+The prior 31-assertion TLS evidence applies to source head a30f7376 only; this
+additional source-fixture regression does not imply a new TLS run.
+
 The staged SDK assertion reports only discovered tool names on failure; it never
 logs bearer values or returned note bodies. Real Docker/TLS acceptance requires a
 separate PM slot and remains unrun for this change until recorded in the PR.

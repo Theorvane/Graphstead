@@ -4,11 +4,13 @@ import ast
 from pathlib import Path
 from contextlib import asynccontextmanager
 import hashlib
+import inspect
 import json
 import os
 from types import SimpleNamespace
 import unittest
 import uuid
+import textwrap
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -99,6 +101,52 @@ class MCPPostgres(_KnowledgeDatabaseFixture):
         with self.db() as c:
             c.execute("INSERT INTO workspace_members VALUES(%s,%s,'owner')", (DEFAULT, OWNER))
         self.assertIsNone(surface.token_row({'authorization': 'Bearer '+self.secret}))
+
+    def test_readable_same_workspace_note_requires_token_allowlist(self):
+        excluded = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute("INSERT INTO notes(id,workspace_id,title,body) VALUES(%s,%s,'Same workspace excluded','Synthetic marker [[Synthetic]]')", (excluded, DEFAULT))
+            c.execute("UPDATE notes SET body=body || '\n[[Same workspace excluded]]' WHERE id=%s", (self.nid,))
+            row = c.execute('SELECT workspace_id,restricted,deleted FROM notes WHERE id=%s', (excluded,)).fetchone()
+            self.assertEqual(str(row['workspace_id']), DEFAULT)
+            self.assertFalse(row['restricted']); self.assertFalse(row['deleted'])
+            c.execute("UPDATE mcp_tokens SET scope_type='workspace' WHERE id=%s", (self.tid,))
+        ctx = self.context()
+        before = self.snapshot()
+        self.assertEqual({str(n['id']) for n in self.tool_data(surface.list_notes)}, {self.nid, excluded})
+        self.assertEqual(surface.read(excluded, ctx).structuredContent['data']['id'], excluded)
+        self.assertEqual({n['id'] for n in surface.search('Synthetic', ctx, mode='keyword').structuredContent['data']}, {self.nid, excluded})
+        self.assertEqual({n['id'] for n in surface.links(self.nid, ctx).structuredContent['data']}, {excluded})
+        self.assertEqual({n['id'] for n in surface.backlinks(self.nid, ctx).structuredContent['data']}, {excluded})
+        self.assertEqual(self.snapshot(), before)
+        with self.db() as c:
+            c.execute("UPDATE mcp_tokens SET scope_type='notes' WHERE id=%s", (self.tid,))
+        before = self.snapshot()
+        self.assertEqual({str(n['id']) for n in self.tool_data(surface.list_notes)}, {self.nid}, 'note token must narrow otherwise-readable notes')
+        self.assertEqual(surface.read(self.nid, ctx).structuredContent['data']['id'], self.nid)
+        self.assertEqual({n['id'] for n in surface.search('Synthetic', ctx, mode='keyword').structuredContent['data']}, {self.nid})
+        for fn in (surface.links, surface.backlinks):
+            self.assertEqual(fn(self.nid, ctx).structuredContent['data'], [])
+        for fn in (surface.read, surface.links, surface.backlinks):
+            with self.assertRaises(HTTPException) as denied: fn(excluded, ctx)
+            self.assertEqual(denied.exception.status_code, 404)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_missing_allowlist_mutation_fails_actual_postgres_case(self):
+        # Execute the real regression against a second isolated schema, replacing
+        # only this method in memory; never edit the production source on disk.
+        source = textwrap.dedent(inspect.getsource(access.AccessScope.ids))
+        original = "allowlist={str(n) for n in token['note_ids']}"
+        self.assertEqual(source.count(original), 1)
+        namespace = {}
+        exec(compile(source.replace(original, 'allowlist=None'), 'allowlist-negative-control', 'exec'), access.__dict__, namespace)
+        result = unittest.TestResult()
+        with patch.object(access.AccessScope, 'ids', namespace['ids']):
+            MCPPostgres('test_readable_same_workspace_note_requires_token_allowlist').run(result)
+        self.assertEqual(result.testsRun, 1)
+        self.assertEqual(result.errors, [])
+        self.assertEqual(len(result.failures), 1)
+        self.assertIn('note token must narrow otherwise-readable notes', result.failures[0][1])
 
     def test_all_tools_are_non_mutating_and_deny_hidden_note(self):
         before = self.snapshot()
