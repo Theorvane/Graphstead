@@ -16,7 +16,7 @@ from . import jev
 from . import owner_setup
 from . import knowledge_service
 from . import generation_service
-from . import artifact_service, artifact_adoption
+from . import artifact_service
 from .access import AccessScope,PolicyBoundary,workspace,version
 from .domain.access import Principal
 from .workspace_migration import OWNER,DEFAULT,POLICY_LOCK
@@ -254,14 +254,12 @@ def artifact_publish(body:dict,row=Depends(write_guard)):
     return artifact_service.publish(body,row['scope'])
 
 @app.post('/api/knowledge/adoptions/preview')
-def artifact_preview(body:dict,row=Depends(write_guard)):
-    derived_gate()
-    return artifact_adoption.preview(body,row['scope'])
+def artifact_preview(row=Depends(write_guard)):
+    raise HTTPException(404,'Adoption unavailable')
 
 @app.post('/api/knowledge/adoptions/confirm')
-def artifact_confirm(body:dict,row=Depends(write_guard)):
-    derived_gate()
-    return artifact_adoption.confirm(body,row['scope'])
+def artifact_confirm(row=Depends(write_guard)):
+    raise HTTPException(404,'Adoption unavailable')
 
 @app.get('/api/export')
 def export(row=Depends(current)):

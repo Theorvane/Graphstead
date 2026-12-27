@@ -1,153 +1,183 @@
-"""Real SQL single-use adoption; canonical immutable S3 bytes use a fixture."""
+"""Real PostgreSQL disclosure regressions: adoption is unconditionally deferred.
+
+HTTP uses production main/routes/middleware without lifespan or real S3/TLS.
+Only static-directory validation is bypassed; no static/frontend path is tested.
+"""
+import asyncio
+import concurrent.futures
 import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
 import threading
-import subprocess
 import uuid
-from psycopg import errors,OperationalError
 from unittest.mock import patch
+
+import httpx
 from fastapi import HTTPException
-from app import artifact_adoption as adoption,artifact_service as artifacts,store
+from fastapi.staticfiles import StaticFiles
+from psycopg.types.json import Jsonb
+
+from app import artifact_adoption as adoption,artifact_service as artifacts,store,access,owner_setup
 from app.access import AccessScope
 from app.domain.access import Principal
 from app.workspace_migration import OWNER,DEFAULT
 from test_artifacts import _ArtifactFixture
 
 
-class Adoption(_ArtifactFixture):
-    def test_actual_owned_backend_termination_before_commit_keeps_token_retryable(self):
-        artifact=artifacts.publish(self.body(),self.scope);preview=adoption.preview(self.request(artifact),self.scope)
-        normal=adoption.save
-        def terminate_own_transaction(*args,**kwargs):
-            normal(*args,**kwargs)
-            # Only this test's private database connection, never another PID.
-            kwargs['connection'].execute('SELECT pg_terminate_backend(pg_backend_pid())')
-        with patch.object(adoption,'save',side_effect=terminate_own_transaction):
-            with self.assertRaises(OperationalError):adoption.confirm(self.confirmation(preview),self.scope)
-        with self.db() as c:
-            self.assertEqual(c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'],1)
-            self.assertFalse(c.execute('SELECT 1 FROM artifact_adoptions WHERE consumed').fetchone())
-        result=adoption.confirm(self.confirmation(preview),self.scope)
-        self.assertEqual(adoption.confirm(self.confirmation(preview),self.scope),result)
-
-    def test_append_and_bounded_io_do_not_bypass_existing_collaboration_fence(self):
-        with self.db() as c:
-            c.execute('''INSERT INTO collaboration_documents(note_id,workspace_id,epoch,seed_rev,checkpoint,checkpoint_hash,materialized_rev)
-              VALUES(%s,%s,%s,1,%s,%s,1)''',(self.nid,DEFAULT,str(uuid.uuid4()),b'',hashlib.sha256(b'').hexdigest()))
-        artifact=artifacts.publish(self.body(),self.scope)
-        with self.assertRaises(HTTPException) as fenced:adoption.preview(self.request(artifact,'append'),self.scope)
-        self.assertEqual(fenced.exception.status_code,409)
-        with self.assertRaisesRegex(RuntimeError,'collaboration_required'):
-            store.save('Synthetic','unconfirmed overwrite',self.nid,1,scope=self.scope,_bounded_io=True)
-
-    def test_preview_survives_database_restart_and_concurrent_confirm_applies_once(self):
-        artifact=artifacts.publish(self.body(),self.scope);preview=adoption.preview(self.request(artifact),self.scope)
-        subprocess.run(['pg_ctl','-D',str(self.data),'-m','fast','-w','stop'],check=True,capture_output=True)
-        self.start()
-        barrier=threading.Barrier(2);results=[];failures=[]
-        def run():
-            try:barrier.wait(5);results.append(adoption.confirm(self.confirmation(preview),self.scope))
-            except Exception as error:failures.append(type(error).__name__)
-        threads=[threading.Thread(target=run) for _ in range(2)]
-        for t in threads:t.start()
-        for t in threads:t.join(5)
-        self.assertFalse(any(t.is_alive() for t in threads));self.assertFalse(failures)
-        self.assertEqual(results[0],results[1])
-        with self.db() as c:
-            self.assertEqual(c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'],2)
-            self.assertEqual(c.execute('SELECT count(*) AS n FROM artifact_adoptions WHERE consumed').fetchone()['n'],1)
-
-    def test_session_expiry_during_canonical_apply_rolls_back_metadata_and_token(self):
-        artifact=artifacts.publish(self.body(),self.scope);preview=adoption.preview(self.request(artifact),self.scope)
-        normal=adoption.save
-        def expire(*args,**kwargs):
-            result=normal(*args,**kwargs)
-            kwargs['connection'].execute("UPDATE sessions SET expires=clock_timestamp()-interval '1 microsecond' WHERE token='adoption-session'")
-            return result
-        with patch.object(adoption,'save',side_effect=expire):
-            with self.assertRaises(HTTPException) as failure:adoption.confirm(self.confirmation(preview),self.scope)
-        self.assertEqual(failure.exception.status_code,401)
-        with self.db() as c:
-            self.assertEqual(c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'],1)
-            self.assertFalse(c.execute('SELECT 1 FROM artifact_adoptions WHERE consumed').fetchone())
-
-    def test_confirmation_failures_are_durably_rate_bounded(self):
-        invalid={'token':'x'*32,'diff_sha256':'none','confirmation':adoption.PHRASE}
-        for _ in range(30):
-            with self.assertRaises(HTTPException) as missing:adoption.confirm(invalid,self.scope)
-            self.assertEqual(missing.exception.status_code,404)
-        with self.assertRaises(HTTPException) as limited:adoption.confirm(invalid,self.scope)
-        self.assertEqual(limited.exception.status_code,429)
-        with self.db() as c:self.assertEqual(c.execute('SELECT count(*) AS n FROM artifact_action_attempts').fetchone()['n'],30)
-
+class DeferredAdoption(_ArtifactFixture):
     def setUp(self):
         super().setUp()
+        self.editor=str(uuid.uuid4());self.viewer=str(uuid.uuid4())
+        self.raw_cookie='synthetic-issued-cookie';self.session_hash=hashlib.sha256(self.raw_cookie.encode()).hexdigest()
         with self.db() as c:
-            c.execute("INSERT INTO sessions(token,csrf,expires,user_id) VALUES('adoption-session','synthetic',clock_timestamp()+interval '1 hour',%s)",(OWNER,))
-        self.scope=AccessScope(Principal(OWNER,DEFAULT),state={'auth_session':'adoption-session'})
+            for uid,role in ((self.editor,'editor'),(self.viewer,'viewer')):
+                c.execute('INSERT INTO app_users(id,username) VALUES(%s,%s)',(uid,'synthetic-'+uid))
+                c.execute('INSERT INTO workspace_members VALUES(%s,%s,%s)',(DEFAULT,uid,role))
+            c.execute("INSERT INTO sessions(token,csrf,expires,user_id) VALUES(%s,'synthetic-csrf',clock_timestamp()+interval '1 hour',%s)",
+                      (self.session_hash,self.editor))
+        self.actor=AccessScope(Principal(self.editor,DEFAULT),state={'auth_session':self.session_hash})
+        self.audience=AccessScope(Principal(self.viewer,DEFAULT))
 
-    def request(self,artifact,operation='create'):
-        return {'artifact_id':artifact['id'],'version':artifact['version'],'operation':operation,
-                'target_id':self.nid if operation=='append' else None,'expected_revision':1 if operation=='append' else None,
-                'title':'Adopted synthetic' if operation=='create' else None,'parent_id':None,'expected_parent_revision':None}
-
-    def confirmation(self,preview):
-        return {'token':preview['token'],'diff_sha256':preview['diff_sha256'],'confirmation':adoption.PHRASE}
-
-    def test_create_and_append_require_diff_bound_token_and_replay_does_not_write(self):
-        artifact=artifacts.publish(self.body(),self.scope)
-        preview=adoption.preview(self.request(artifact,'append'),self.scope)
-        with self.db() as c:before=c.execute('SELECT body FROM notes WHERE id=%s',(self.nid,)).fetchone()['body']
-        self.assertTrue(preview['proposed']['body'].startswith(before))
-        self.assertEqual(preview['proposed']['before_sha256'],hashlib.sha256(before.encode()).hexdigest())
-        self.assertFalse(preview['human_presence_attested'])
-        with self.assertRaises(ValueError):adoption.confirm(dict(self.confirmation(preview),confirmation=True),self.scope)
-        with self.assertRaises(HTTPException):adoption.confirm(dict(self.confirmation(preview),diff_sha256='changed'),self.scope)
-        count=len(self.objects);result=adoption.confirm(self.confirmation(preview),self.scope)
-        self.assertEqual(result,{'id':self.nid,'revision':2})
-        self.assertEqual(adoption.confirm(self.confirmation(preview),self.scope),result)
-        self.assertEqual(len(self.objects),count+1)
+    def scenario(self,kind):
+        target=store.save('Broad target','\ufeff# Existing\r\nUntouched [[wiki]]',scope=self.scope)
+        parent=store.save('Broad parent','Parent',scope=self.scope)
+        sources=[self.provenance()]
         with self.db() as c:
-            note=c.execute('SELECT body,rev FROM notes WHERE id=%s',(self.nid,)).fetchone()
-            self.assertEqual(note['body'],preview['proposed']['body']);self.assertEqual(note['rev'],2)
-            self.assertEqual(c.execute('SELECT wanted FROM jobs WHERE note_id=%s',(self.nid,)).fetchone()['wanted'],2)
-        # Fresh explicit publication/preview after changed supporting source.
-        artifact=artifacts.publish(self.body(aid=artifact['id'],expected=1),self.scope)
-        preview=adoption.preview(self.request(artifact),self.scope)
-        created=adoption.confirm(self.confirmation(preview),self.scope)
-        self.assertNotEqual(created['id'],self.nid);self.assertEqual(created['revision'],1)
+            c.execute('UPDATE notes SET restricted=true WHERE id=%s',(self.nid,))
+            if kind=='group':
+                gid=str(uuid.uuid4())
+                c.execute('INSERT INTO workspace_groups VALUES(%s,%s,%s)',(gid,DEFAULT,'Private group'))
+                c.execute('INSERT INTO group_members VALUES(%s,%s,%s)',(DEFAULT,gid,self.editor))
+                c.execute("INSERT INTO note_grants VALUES(%s,'group',%s)",(self.nid,gid))
+            else:c.execute("INSERT INTO note_grants VALUES(%s,'user',%s)",(self.nid,self.editor))
+        if kind=='mixed':
+            peer=store.save('Second restricted source','Other supporting text',scope=self.scope)
+            with self.db() as c:
+                gid=str(uuid.uuid4())
+                c.execute('INSERT INTO workspace_groups VALUES(%s,%s,%s)',(gid,DEFAULT,'Broader group'))
+                for uid in (self.editor,self.viewer):c.execute('INSERT INTO group_members VALUES(%s,%s,%s)',(DEFAULT,gid,uid))
+                c.execute('UPDATE notes SET restricted=true WHERE id=%s',(peer,))
+                c.execute("INSERT INTO note_grants VALUES(%s,'group',%s)",(peer,gid))
+                c.execute('UPDATE notes SET restricted=true WHERE id=%s',(target,))
+                for uid in (self.editor,self.viewer):c.execute("INSERT INTO note_grants VALUES(%s,'user',%s)",(target,uid))
+            sources.append(self.provenance(peer))
+        root=artifacts.publish(self.body(sources=sources),self.scope)
+        middle=artifacts.publish(self.body(sources=[],deps=[{'artifact_id':root['id'],'version':1}]),self.scope)
+        artifact=artifacts.publish(self.body(sources=[],deps=[{'artifact_id':middle['id'],'version':1}]),self.scope)
+        self.assertEqual(artifacts.read(artifact['id'],self.actor)['id'],artifact['id'])
+        with self.assertRaises(HTTPException):artifacts.read(artifact['id'],self.audience)
+        self.assertIn(target,self.actor.ids(action='write'));self.assertIn(target,self.audience.ids())
+        self.assertNotIn(self.nid,self.audience.ids())
+        create={'artifact_id':artifact['id'],'version':1,'operation':'create','target_id':None,'expected_revision':None,
+                'title':'Would disclose restricted text','parent_id':parent if kind=='group' else None,
+                'expected_parent_revision':1 if kind=='group' else None}
+        append=dict(create,operation='append',target_id=target,expected_revision=1,title=None,parent_id=None,expected_parent_revision=None)
+        return artifact,create,append,target
 
-    def test_target_edit_policy_revocation_and_expired_token_require_new_preview(self):
-        artifact=artifacts.publish(self.body(),self.scope)
-        preview=adoption.preview(self.request(artifact,'append'),self.scope)
-        with self.db() as c:note=c.execute('SELECT * FROM notes WHERE id=%s',(self.nid,)).fetchone()
-        store.save(note['title'],note['body']+'user edit',self.nid,1,scope=self.scope)
-        with self.assertRaises(HTTPException) as changed:adoption.confirm(self.confirmation(preview),self.scope)
-        self.assertEqual(changed.exception.status_code,409)
-        artifact=artifacts.publish(self.body(aid=artifact['id'],expected=1),self.scope)
-        preview=adoption.preview(self.request(artifact),self.scope)
-        with self.db() as c:c.execute("UPDATE artifact_adoptions SET expires=clock_timestamp()-interval '1 second'")
-        with self.assertRaises(HTTPException) as expired:adoption.confirm(self.confirmation(preview),self.scope)
-        self.assertEqual(expired.exception.status_code,409)
-        with self.db() as c:c.execute("UPDATE workspace_members SET role='viewer' WHERE workspace_id=%s AND user_id=%s",(DEFAULT,OWNER))
-        with self.assertRaises(HTTPException):adoption.confirm(self.confirmation(preview),self.scope)
-
-    def test_wrong_session_and_sql_failure_do_not_consume_or_commit(self):
-        artifact=artifacts.publish(self.body(),self.scope);preview=adoption.preview(self.request(artifact),self.scope)
-        with self.db() as c:c.execute("INSERT INTO sessions(token,csrf,expires,user_id) VALUES('other-session','synthetic',clock_timestamp()+interval '1 hour',%s)",(OWNER,))
-        other=AccessScope(self.scope.principal,state={'auth_session':'other-session'})
-        with self.assertRaises(HTTPException) as wrong:adoption.confirm(self.confirmation(preview),other)
-        self.assertEqual(wrong.exception.status_code,404)
-        # New session creation changes policy epoch; renew via explicit publication/preview.
-        artifact=artifacts.publish(self.body(aid=artifact['id'],expected=1),self.scope)
-        preview=adoption.preview(self.request(artifact),self.scope)
-        normal=adoption.save
-        def fault(*args,**kwargs):
-            normal(*args,**kwargs)
-            kwargs['connection'].execute('SELECT 1/0')
-        with patch.object(adoption,'save',side_effect=fault):
-            with self.assertRaises(errors.DivisionByZero):adoption.confirm(self.confirmation(preview),self.scope)
+    def legacy_intent(self,artifact,request,consumed=False):
+        # Persist the former protocol's opaque intent, including a valid bound
+        # session/epoch and unexpired token. New code must not read or use it.
+        token='previously-issued-'+uuid.uuid4().hex;token_hash=hashlib.sha256(token.encode()).hexdigest()
+        intent={'request':request,'proposal':{'body':artifact['payload']['markdown'],'title':'Legacy proposal','diff':'legacy'},
+                'source_closure_sha256':artifacts.digest(artifact['sources'])}
         with self.db() as c:
-            self.assertEqual(c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'],1)
-            self.assertFalse(c.execute('SELECT 1 FROM artifact_adoptions WHERE consumed').fetchone())
-        result=adoption.confirm(self.confirmation(preview),self.scope)
-        self.assertEqual(result['revision'],1)
+            c.execute('''INSERT INTO artifact_adoptions(token_sha256,workspace_id,user_id,session_sha256,artifact_id,version,
+              observed_epoch,intent,diff_sha256,expires,consumed,result) VALUES(%s,%s,%s,%s,%s,1,
+              (SELECT version FROM access_version WHERE id=1),%s,'legacy-diff',clock_timestamp()+interval '1 hour',%s,%s)''',
+              (token_hash,DEFAULT,self.editor,self.session_hash,artifact['id'],Jsonb(intent),consumed,
+               Jsonb({'id':request['target_id'],'revision':1}) if consumed else None))
+        return {'token':token,'diff_sha256':'legacy-diff','confirmation':'adopt the reviewed diff'}
+
+    def snapshot(self):
+        with self.db() as c:
+            rows={name:c.execute('SELECT * FROM '+name+' ORDER BY 1,2').fetchall() for name in
+                  ('notes','versions','jobs','artifact_adoptions','artifact_action_attempts')}
+        return rows,dict(self.objects)
+
+    def denied(self,function,body):
+        with self.assertRaises(HTTPException) as failure:function(body,self.actor)
+        self.assertEqual((failure.exception.status_code,failure.exception.detail),(404,'Adoption unavailable'))
+
+    def test_restricted_transitive_source_cannot_create_or_append_directly(self):
+        artifact,create,append,_=self.scenario('user');legacy=self.legacy_intent(artifact,append)
+        before=self.snapshot()
+        for flag in ('0','1'):
+            with patch.dict(os.environ,{'DERIVED_ARTIFACTS_ENABLED':flag}),patch.object(store,'save',side_effect=AssertionError('canonical writer reached')):
+                for body in (create,append,None):self.denied(adoption.preview,body)
+                for body in (legacy,{'confirmation':True},None):self.denied(adoption.confirm,body)
+        self.assertEqual(self.snapshot(),before)
+
+    def test_group_source_broader_parent_and_mixed_target_never_adopt(self):
+        # Fresh schema per test method; each scenario keeps its own real ACLs.
+        for kind in ('group','mixed'):
+            with self.subTest(kind=kind):
+                artifact,create,append,_=self.scenario(kind);legacy=self.legacy_intent(artifact,append)
+                before=self.snapshot()
+                self.denied(adoption.preview,create);self.denied(adoption.preview,append);self.denied(adoption.confirm,legacy)
+                self.assertEqual(self.snapshot(),before)
+
+    def test_previous_consumed_or_pending_intents_and_concurrent_calls_cannot_write(self):
+        artifact,create,append,_=self.scenario('mixed')
+        pending=self.legacy_intent(artifact,append);consumed=self.legacy_intent(artifact,append,True)
+        before=self.snapshot();barrier=threading.Barrier(8)
+        def run(index):
+            barrier.wait(5)
+            function,body=(adoption.preview,create) if index%3==0 else (adoption.confirm,pending if index%2 else consumed)
+            try:function(body,self.actor)
+            except HTTPException as error:return error.status_code,error.detail
+            return 'unexpected-success'
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:results=list(pool.map(run,range(8)))
+        self.assertEqual(results,[(404,'Adoption unavailable')]*8)
+        self.assertEqual(self.snapshot(),before)
+
+    def http_app(self):
+        # Execute the production composition module under a separate test name;
+        # no lifespan/init, network or alternate API/auth handlers are installed.
+        name='app._deferred_adoption_http_fixture'
+        spec=importlib.util.spec_from_file_location(name,Path(store.__file__).parent/'main.py')
+        module=importlib.util.module_from_spec(spec)
+        class NoStaticDirectoryCheck(StaticFiles):
+            def __init__(self,*args,**kwargs):kwargs['check_dir']=False;super().__init__(*args,**kwargs)
+        with patch.dict(os.environ,{'ORIGIN':'https://fixture.invalid'}),patch.object(owner_setup,'environment_hash',return_value=None),patch('fastapi.staticfiles.StaticFiles',NoStaticDirectoryCheck):
+            sys.modules[name]=module
+            try:spec.loader.exec_module(module)
+            finally:sys.modules.pop(name,None)
+        self.patches.enter_context(patch.object(module,'db',self.db))
+        self.patches.enter_context(patch.object(access,'db',side_effect=lambda:self.db().connection))
+        return module.app
+
+    def http_denial(self,kind):
+        artifact,create,append,_=self.scenario(kind);legacy=self.legacy_intent(artifact,append)
+        consumed=self.legacy_intent(artifact,append,True)
+        app=self.http_app();before=self.snapshot()
+        async def requests():
+            transport=httpx.ASGITransport(app=app)
+            headers={'Origin':'https://fixture.invalid','Cookie':'__Host-wiki='+self.raw_cookie,'X-CSRF':'synthetic-csrf'}
+            async with httpx.AsyncClient(transport=transport,base_url='https://fixture.invalid',headers=headers) as client:
+                for flag in ('0','1'):
+                    with patch.dict(os.environ,{'DERIVED_ARTIFACTS_ENABLED':flag}):
+                        calls=[client.post('/api/knowledge/adoptions/preview',json=body) for body in (create,append)]
+                        calls += [client.post('/api/knowledge/adoptions/confirm',json=body) for body in (legacy,consumed,legacy,consumed)]
+                        responses=await asyncio.gather(*calls)
+                        for response in responses:
+                            self.assertEqual(response.status_code,404)
+                            self.assertEqual(response.json(),{'detail':'Adoption unavailable'})
+                            self.assertEqual(response.headers['cache-control'],'no-store')
+                            self.assertNotIn('token',response.json())
+                with patch.dict(os.environ,{'DERIVED_ARTIFACTS_ENABLED':'1'}):
+                    response=await client.get('/api/knowledge/artifacts/'+artifact['id'])
+                    self.assertEqual(response.status_code,200)  # Publication/read remain live.
+        asyncio.run(requests())
+        self.assertEqual(self.snapshot(),before)
+
+    def test_http_restricted_transitive_source_denied_for_both_flags(self):
+        self.http_denial('user')
+
+    def test_http_group_source_broader_parent_denied_for_both_flags(self):
+        self.http_denial('group')
+
+    def test_http_mixed_source_broader_target_denied_for_both_flags(self):
+        self.http_denial('mixed')
