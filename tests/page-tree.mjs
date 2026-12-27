@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { pageRows } from "../frontend/presentation/page-tree.ts";
+import { pageRows, canReparent } from "../frontend/presentation/page-tree.ts";
 
 const page = (id, title, parent_id = null) => ({ id, title, parent_id, rev: 1, indexed: 1, updated: "synthetic" });
 test("visible parent IDs establish hierarchy even across notebook labels", () => {
@@ -33,4 +33,16 @@ test("the maximum server list can form a deep chain without recursive stack grow
   assert.equal(rows.length, 5000);
   assert.equal(rows.at(-1).depth, 4999);
   assert.equal(pageRows(notes, "", new Set(["0"])).length, 1);
+});
+
+test("canReparent prevents self-parenting, cycles, and no-op moves while allowing valid moves", () => {
+  const notes = [page("root", "Root"), page("child", "Child", "root"), page("grand", "Grand", "child"), page("other", "Other")];
+  assert.equal(canReparent(notes, "root", "root"), false);
+  assert.equal(canReparent(notes, "root", "child"), false);
+  assert.equal(canReparent(notes, "root", "grand"), false);
+  assert.equal(canReparent(notes, "child", "root"), false); // already parent
+  assert.equal(canReparent(notes, "root", null), false); // already root
+  assert.equal(canReparent(notes, "child", null), true); // move to root
+  assert.equal(canReparent(notes, "child", "other"), true); // move under other
+  assert.equal(canReparent(notes, "other", "grand"), true); // nest deeply
 });
