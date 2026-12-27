@@ -129,6 +129,9 @@ authorization port in that fixture are simulated; they are not real persistence
 or server security evidence. Reports/synthetic captures are written under ignored
 `test-results/collaboration-c2/`. The final PR records exact tested head, results,
 source hashes and reviewed capture metadata.
+The [44-check component report and four captures](assets/collaboration-c2/capture-notes.md)
+identify source head `aaf3b09e2bc4ce3b7c623b77a4296c77c3f0f91a` and retain
+the source hashes separately from the later evidence-only commit.
 
 Initial failures were retained in the work narrative: a unit replica test seeded
 two independent initial CRDT histories (fixed to share server seed); the browser
