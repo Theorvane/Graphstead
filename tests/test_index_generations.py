@@ -12,6 +12,28 @@ import test_knowledge_sql as fixture
 
 
 class IndexGenerations(fixture._KnowledgeDatabaseFixture):
+    def test_session_expiry_during_publish_rolls_back_all_changes(self):
+        self.drain();original=self.head()
+        with self.db() as c:
+            c.execute("INSERT INTO sessions(token,csrf,expires,user_id) VALUES('generation-session','synthetic',clock_timestamp()+interval '1 hour',%s)", (OWNER,))
+        self.scope=AccessScope(self.scope.principal,state={'auth_session':'generation-session'})
+        with patch.object(worker,'embedding_version',return_value='fixture-model-v2'),patch.object(service,'embedding_version',return_value='fixture-model-v2'):
+            gid=self.command('build',model_version='fixture-model-v2')['generation_id'];self.drain()
+            publish=generations.publish
+            def expire_after_publish(c, selected):
+                publish(c,selected)
+                # Expiry is after transaction start but before current wall
+                # time: authenticate(now()) alone would incorrectly accept it.
+                c.execute("UPDATE sessions SET expires=clock_timestamp()-interval '1 microsecond' WHERE token='generation-session'")
+            with patch.object(generations,'publish',side_effect=expire_after_publish):
+                with self.assertRaises(HTTPException) as failure:self.command('publish',generation_id=gid)
+            self.assertEqual(failure.exception.status_code,401)
+            self.assertEqual(self.head(),original)
+            with self.db() as c:
+                self.assertEqual(c.execute('SELECT model_version FROM knowledge_state').fetchone()['model_version'],'fixture-model-v1')
+                self.assertEqual(c.execute('SELECT status FROM index_generations WHERE id=%s',(gid,)).fetchone()['status'],'building')
+            self.command('publish',generation_id=gid)
+
     def drain(self):
         self.due()
         for _ in range(20):

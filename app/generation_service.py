@@ -7,12 +7,22 @@ from .workspace_migration import POLICY_LOCK
 from .infra.embedding_runtime import batch_size
 
 
+def authorize(scope, c):
+    scope.authenticate(c); scope.admin(c)
+    # Transaction-start now() cannot detect expiry during a slow source/hash
+    # validation or publication. Recheck live time at the commit boundary.
+    session = (scope.state or {}).get('auth_session')
+    if session and not c.execute('SELECT 1 FROM sessions WHERE token=%s AND user_id=%s AND expires>clock_timestamp()',
+                                 (session, scope.principal.user_id)).fetchone():
+        raise HTTPException(401, 'Login required')
+
+
 def status(scope):
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
         c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
-        scope.authenticate(c); scope.admin(c)
+        authorize(scope, c)
         wid = scope.principal.workspace_id
         current = generations.active(c, wid)
         readable = scope.ids(c)
@@ -22,7 +32,7 @@ def status(scope):
           WHERE g.workspace_id=%s GROUP BY g.id ORDER BY g.created''', (readable,wid)).fetchall()
         try: local_models = {str(profile):embedding_version(profile=profile) for profile in (8,16,32)}
         except (OSError, RuntimeError): local_models = {}
-        scope.stamp(c)
+        authorize(scope, c); scope.stamp(c)
         return {'active': current['id'] if current else None, 'generations': rows, 'local_model_versions': local_models,
                 'limits': {'generations': generations.MAX_GENERATIONS, 'notes': generations.MAX_NOTES, 'source_bytes': generations.MAX_BYTES}}
 
@@ -36,7 +46,7 @@ def control(body, scope):
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
         c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
-        scope.authenticate(c); scope.admin(c)
+        authorize(scope, c)
         current = generations.active(c, wid)
         if body.get('expected_active') != (str(current['id']) if current else None):
             raise HTTPException(409, 'Published generation changed')
@@ -69,5 +79,5 @@ def control(body, scope):
                 if selected['status'] != expected: raise HTTPException(409, 'Generation lifecycle changed')
                 if selected['model_version'] != embedding_version(profile=selected['batch_size']): raise HTTPException(409, 'Restore the matching local model before publication')
                 generations.publish(c, selected)
-        scope.stamp(c)
+        authorize(scope, c); scope.stamp(c)
     return {'ok': True, 'generation_id': gid}

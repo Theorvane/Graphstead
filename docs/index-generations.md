@@ -2,6 +2,9 @@
 
 Implementation starts from fetched dev
 `97bf6cccf014afea7362346931dba44475e17496` (merged PR #34).
+Integration baseline now includes merged PR #39 at fetched dev
+`e24db4f3056e9b22c9e98902abc511683a9c96f6`; its owner preflight and
+bounded collaboration lock-error mapping are preserved without alteration.
 Tracking: [#35](https://github.com/Theorvane/Graphstead/issues/35), parent #29.
 This is an implementation contract, not acceptance or deployment evidence.
 
@@ -58,6 +61,9 @@ workspace owner (session/CSRF for POST). Controls use exact `expected_active` an
 Published/retired/building IDs are opaque workspace-scoped UUIDs. Discard cannot
 remove the active generation. Staged output is not exposed by a payload endpoint.
 Build and publication are explicit owner actions, not automatic source writes.
+Owner controls reauthenticate at entry and immediately before commit, including
+a `clock_timestamp()` session-expiry check after potentially slow validation.
+An expired session rolls back projection/head/lifecycle changes atomically.
 
 These batch profiles use the same pinned model assets/384 dimensions/CPU provider;
 they permit a real configuration-generation transition without a substitute model
