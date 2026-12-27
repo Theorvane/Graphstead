@@ -72,6 +72,45 @@ its downgrade entry always refuses automatic removal of provenance/fences.
 
 ## Adoption contract and deferrals
 
+**OPEN SECURITY GATE: adoption sharing is not enforced.** Derived-view source
+intersection ends at canonical adoption: the resulting Markdown follows the
+existing target/new-note ACL, not the supporting sources' continuing intersection.
+The implementation currently checks actor access/write authority but does NOT
+prove that the target's effective audience is contained in every source audience,
+and it implements no separately authorized declassification policy. An actor's
+ability to read a source and write a target is not authorization to widen sharing.
+Explicit confirmation alone must not be treated as that authorization.
+
+Current actor checks are live authentication/session expiry, read access to all
+transitive artifact sources, workspace create permission for a new note, write
+permission/current revision for an append target and optional creation parent,
+and the existing C1 fence. Neither create nor append compares effective target/
+parent audience against all source policies. New notes use ordinary existing
+creation/parent ACL behavior; append leaves the target ACL unchanged.
+
+Preview discloses exact proposed Markdown/unified diff and before/after byte
+hashes, artifact/version and operation. Its token binds the caller/session,
+workspace, source closure, target revisions and observed global policy epoch.
+It does NOT disclose or enforce an effective-audience comparison or a sharing/
+declassification impact. The fixed phrase confirms that bound content operation;
+it is not a declassification consent, human-presence proof or broader grant.
+
+The completed real-service cases used public-source adoption and do not certify
+restricted-source declassification. Keep `DERIVED_ARTIFACTS_ENABLED` absent/off;
+no adoption enablement/readiness claim is supported while this enforcement gap
+remains. Required negative cases before any such claim include restricted source
+to unrestricted new note/target, inherited broader-parent audience, per-user/group
+source grants versus broader target grants, transitive mixed-source restrictions,
+and audience changes after preview. Expected safe behavior is denial without a
+canonical write unless a separate reviewed declassification policy is explicitly
+implemented and authorized. These cases are not currently proven to deny.
+
+Specific independent security review question: should this bounded backend
+support only audience-contained adoption, or defer adoption until an explicit
+sharing/declassification design is approved? Review must assess missing audience
+enforcement and preview disclosure; the token/phrase and ordinary write checks
+must not be accepted as substitutes. No sharing policy is broadened by this note.
+
 Initially support create-new-note and append-to-existing-note only. Append keeps
 all original target bytes intact as a prefix; preview includes exact resulting
 Markdown and unified diff. General replacement/move/manual taxonomy/CRDT editing
@@ -143,3 +182,37 @@ with mocked S3 are not actual service acceptance. Exact-head CI and independent
 Code Reviewer COMMENT through PM are required; material fixes need re-review.
 One bounded real-service fixture needs an explicit PM slot grant first. No model
 cache or provider is necessary for deterministic artifact/adoption cases.
+
+## Exact runtime evidence and limits
+
+At implementation head `6c95e82ec944ba9445f693f8c445085f60449a93`, local full
+source checks passed 119 Python tests (four explicit Linux-only skips on Mac),
+strict/boundary/Markdown/C1interop/compile/whitespace and quality/frontend build.
+All three actual pull_request CI jobs succeeded at that head:
+[Knowledge](https://github.com/Theorvane/Graphstead/actions/runs/52114530720),
+[Frontend](https://github.com/Theorvane/Graphstead/actions/runs/52114530666),
+[C1](https://github.com/Theorvane/Graphstead/actions/runs/52114530662).
+
+One PM-granted fresh model-free PostgreSQL/S3/TLS fixture passed 29 checks: initial
+default-off/C1-off, exactly two legitimate owner/viewer logins reused through
+staged-only app recreation, CSRF/viewer publication denial, exact publication
+retry, full transitive privacy/cross-workspace denial, public-source create/append
+diff/nonce/replay and real S3 exact bytes/history/jobs, preview policy/expiry/rate
+denial, hidden-source edit/delete noninterference and transitive payload purge.
+No failure or rerun occurred in this service fixture. These observations do not
+cover the open adoption sharing gate above, physical humans, large-corpus load,
+timing-side-channel certification, replacement/move or a new indexer/model.
+
+The app Python tree matched the tested source (SHA-256
+`abc06851db423139f39fd3993ab86dfab527b0a856a47f7061cc64aa055be548`).
+Private service probe SHA-256:
+`d042418b1fe35b773881faf2448a36e55d21c184d1d5110df9a74596c267e016`.
+No model assets/provider calls/provisioning, standard/native/WSS suite repetition
+or background worker were used. Test deadlines were 20 seconds/request and 180
+seconds/phase child watchdog (195 seconds host); disk remained about 18 GiB.
+
+Both issued sessions logged out (active sessions zero); own project containers,
+volumes and networks verified zero, protected receipt/credentials removed,
+controller/children reaped, no profiles/bridges used. PM received explicit release
+before source-only reporting. Later documentation-only heads do not relabel this
+runtime evidence as a new execution. Independent COMMENT remains required.
