@@ -137,9 +137,9 @@ try {
       check(`${width}px ${label} exits active session`, read('document.querySelectorAll(".blk.edit").length') === 0);
       check(`${width}px ${label} saves whole row and exact neighbors`, (await save(id)).body === expected);
       act("reload"); wait("#blocks");
-      click('[aria-label="Editing mode"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
+      click('[aria-label="Editing mode"] button:nth-child(2)'); wait('.source-live textarea');
       // HTML textarea.value normalizes CRLF; the API remains the byte authority.
-      check(`${width}px ${label} reload/source bytes are lossless`, (await api("GET", "/notes/" + id)).body === expected && read('document.querySelector(\'textarea[aria-label="Markdown 원문"]\').value') === expected.replaceAll("\r\n", "\n"));
+      check(`${width}px ${label} reload/source bytes are lossless`, (await api("GET", "/notes/" + id)).body === expected && read('document.querySelector(\'.source-live textarea\').value') === expected.replaceAll("\r\n", "\n"));
       click('[aria-label="Editing mode"] button:first-child'); wait("#blocks");
     }
     for (const [original, added, neighborDown, expected] of [
@@ -158,8 +158,8 @@ try {
       click(`[role="menuitem"]:nth-child(${neighborDown ? 3 : 2})`);
       check(`${width}px pending EOF seam save ${JSON.stringify(original)}`, (await save(id)).body === expected);
       act("reload"); wait("#blocks");
-      click('[aria-label="Editing mode"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
-      check(`${width}px pending EOF seam reload/source`, (await api("GET", "/notes/" + id)).body === expected && read('document.querySelector(\'textarea[aria-label="Markdown 원문"]\').value') === expected.replaceAll("\r\n", "\n"));
+      click('[aria-label="Editing mode"] button:nth-child(2)'); wait('.source-live textarea');
+      check(`${width}px pending EOF seam reload/source`, (await api("GET", "/notes/" + id)).body === expected && read('document.querySelector(\'.source-live textarea\').value') === expected.replaceAll("\r\n", "\n"));
       click('[aria-label="Editing mode"] button:first-child'); wait("#blocks");
     }
     check(`${width}px document has no horizontal overflow`, read("document.documentElement.scrollWidth<=innerWidth"));
@@ -235,7 +235,7 @@ try {
   click('.blk[data-t="p"] [data-block-body]'); wait('[contenteditable="true"]');
   act("focus", "--selector", '[contenteditable="true"]'); key("Meta+A"); type("Edited 한국어");
   check("frontmatter/wiki/Unicode/CRLF neighbors remain exact", (await save(id)).body === prefix + "Edited 한국어" + suffix);
-  click('[aria-label="Editing mode"] button:nth-child(2)'); wait('textarea[aria-label="Markdown 원문"]');
+  click('[aria-label="Editing mode"] button:nth-child(2)'); wait('.source-live textarea');
   check("source mode preserves wiki/frontmatter data", read('document.querySelector(".source-live textarea").value').includes("[[Synthetic target|별]]"));
   click('[aria-label="Editing mode"] button:first-child'); wait("#blocks");
   check("wiki links retain source fallback", read('document.querySelector("#blocks").textContent.includes("[[Synthetic target|별]]")'));

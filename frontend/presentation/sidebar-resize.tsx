@@ -11,6 +11,7 @@ export function SidebarResize({
   return (
     <div
       className="sidebar-resize"
+      lang="en"
       role="separator"
       aria-label="Sidebar width"
       aria-controls="side"

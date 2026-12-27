@@ -117,12 +117,14 @@ function Modal({
   open,
   onOpenChange,
   title,
+  titleLang = "ko",
   className = "dlg",
   children,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
+  titleLang?: "en" | "ko";
   className?: string;
   children: React.ReactNode;
 }) {
@@ -135,14 +137,19 @@ function Modal({
       <Dialog.Portal>
         <Dialog.Overlay className="radix-overlay" />
         <Dialog.Content
+          lang="ko"
           className={"radix-content " + className}
           onCloseAutoFocus={(e) => {
             e.preventDefault();
             focus.current?.focus();
           }}
         >
-          <Dialog.Title className="vh">{title}</Dialog.Title>
-          <Dialog.Description className="vh">{title} 패널. Escape로 닫습니다.</Dialog.Description>
+          <Dialog.Title className="vh" lang={titleLang}>
+            {title}
+          </Dialog.Title>
+          <Dialog.Description className="vh">
+            <span lang={titleLang}>{title}</span> 패널. Escape로 닫습니다.
+          </Dialog.Description>
           {children}
         </Dialog.Content>
       </Dialog.Portal>
@@ -939,6 +946,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       n.notebook ||
       (n.id === note?.id ? annotations?.manual.categories[0] : null) ||
       (n.title.includes(": ") ? n.title.split(": ", 1)[0] : "Pages");
+  const userPath = (n: NoteSummary | EditorDocument) =>
+    !!(
+      n.notebook ||
+      (n.id === note?.id && annotations?.manual.categories[0]) ||
+      n.title.includes(": ")
+    );
   const rows = useMemo(() => pageRows(notes, filter, closedPages), [notes, filter, closedPages]);
   const allRows = useMemo(() => pageRows(notes, filter, new Set()), [notes, filter]);
   const groups = new Map<string, typeof rows>(),
@@ -994,19 +1007,21 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       return next;
     });
   }
-  function pageActions(n: NoteSummary) {
+  function pageActions(n: NoteSummary, titleId: string) {
     return (
       <Menu.Root>
         <Menu.Trigger
           className="btn icon row-action"
-          aria-label={"Actions for " + n.title}
+          lang="en"
+          aria-label="Page actions"
+          aria-describedby={titleId}
           onClick={(e) => e.stopPropagation()}
           onKeyDown={(e) => e.stopPropagation()}
         >
           <Icon name="more" />
         </Menu.Trigger>
         <Menu.Portal>
-          <Menu.Content className="pop" align="start">
+          <Menu.Content className="pop" align="start" lang="en">
             <Menu.Item className="it" onSelect={safe(() => openNote(n.id))}>
               <Icon name="open" /> Open page
             </Menu.Item>
@@ -1021,9 +1036,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       </Menu.Root>
     );
   }
-  function navigation() {
+  function navigation(prefix: "side" | "drawer") {
     return (
-      <div className="nav">
+      <div className="nav" lang="en">
         <header>
           <span className="brand">
             <img
@@ -1080,13 +1095,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   <li key={n.id}>
                     <button
                       className="pinned-page"
+                      lang=""
                       aria-current={note?.id === n.id ? "page" : undefined}
                       onClick={safe(() => openNote(n.id))}
                     >
                       <Icon name="pin" />
-                      <span>{n.title}</span>
+                      <span id={`${prefix}-pin-${n.id}`} lang="">
+                        {n.title}
+                      </span>
                     </button>
-                    {pageActions(n)}
+                    {pageActions(n, `${prefix}-pin-${n.id}`)}
                   </li>
                 ))}
               {!notes.some((n) => pinned.has(n.id)) && (
@@ -1100,9 +1118,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           <Button icon="plus" label={T.new} className="icon" onClick={create} />
         </div>
         <div className="filter">
+          <label className="vh" id={`${prefix}-filter-label`} htmlFor={`${prefix}-filter`}>
+            {T.filter}
+          </label>
           <input
+            id={`${prefix}-filter`}
             type="search"
-            aria-label={T.filter}
+            lang={filter ? "" : "en"}
+            aria-labelledby={`${prefix}-filter-label`}
             placeholder={T.filter}
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
@@ -1131,6 +1154,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         >
           {[...groups].map(([folder, entries]) => (
             <li
+              lang={entries.some((row) => userPath(row.root)) ? "" : "en"}
               role="treeitem"
               aria-level={1}
               aria-expanded={!!filter || !closedFolders.has(folder)}
@@ -1178,6 +1202,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     return (
                       <li
                         className="doc"
+                        lang=""
                         role="treeitem"
                         aria-label={n.title}
                         aria-level={row.depth + 2}
@@ -1228,7 +1253,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                           {row.hasChildren && (
                             <button
                               className="page-expander"
-                              aria-label={(row.expanded ? "Collapse " : "Expand ") + n.title}
+                              lang="en"
+                              aria-label={
+                                row.expanded ? "Collapse child pages" : "Expand child pages"
+                              }
+                              aria-describedby={`${prefix}-page-${n.id}`}
                               aria-expanded={row.expanded}
                               disabled={!!filter}
                               title={filter ? "Clear the filter to collapse this page" : undefined}
@@ -1241,14 +1270,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                             </button>
                           )}
                           <Icon name="note" />
-                          <span className="page-name">{n.title}</span>
+                          <span className="page-name" id={`${prefix}-page-${n.id}`} lang="">
+                            {n.title}
+                          </span>
                           <Button
                             className="icon row-action subpage-action"
+                            lang="en"
                             icon="plus"
                             disabled
                             label="Create subpage — unavailable in this client"
                           />
-                          {pageActions(n)}
+                          {pageActions(n, `${prefix}-page-${n.id}`)}
                         </div>
                       </li>
                     );
@@ -1289,7 +1321,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 <Icon name="account" /> Account
               </Menu.Trigger>
               <Menu.Portal>
-                <Menu.Content className="pop" side="top">
+                <Menu.Content className="pop" side="top" lang="en">
                   <Menu.Label className="lab">Current authenticated session</Menu.Label>
                   <Menu.Item
                     className="it"
@@ -1297,7 +1329,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       const flushed = window.wikiFlushBlock?.() ?? state.current.raw;
                       if (
                         (state.current.dirty || flushed !== state.current.raw) &&
-                        !confirm("Discard unsaved edits and sign out?")
+                        !confirm("저장하지 않은 편집을 버리고 로그아웃할까요?")
                       )
                         return;
                       await api("/logout", { method: "POST" });
@@ -1560,11 +1592,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       </main>
     );
   const sourceEditor = (
-    <div className="srcwrap source-live">
+    <div className="srcwrap source-live" lang="">
+      <span className="vh" id="source-editor-label" lang="ko">
+        Markdown 원문
+      </span>
       <pre aria-hidden="true">{raw.replace(/\r\n?/g, "\n") || "\n"}</pre>
       <textarea
         ref={source}
-        aria-label="Markdown 원문"
+        aria-labelledby="source-editor-label"
         spellCheck={false}
         value={raw.replace(/\r\n?/g, "\n")}
         onChange={(e) => setRaw(MD.applyLf(raw, e.target.value))}
@@ -1574,14 +1609,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   function pageHeading() {
     if (!note) return null;
     return (
-      <header className="page-heading">
-        <div className="page-eyebrow">
+      <header className="page-heading" lang="en">
+        <div className="page-eyebrow" lang={userPath(note) ? "" : "en"}>
           <Icon name="note" /> {path(note)}
         </div>
+        <span className="vh" id="page-title-label">
+          Page title
+        </span>
         <textarea
           id="note-title"
           rows={1}
-          aria-label="Page title"
+          lang={note.title ? "" : "en"}
+          aria-labelledby="page-title-label"
           placeholder="Untitled"
           value={note.title}
           onChange={(e) => {
@@ -1596,7 +1635,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           <span>{raw.trim() ? raw.trim().split(/\s+/u).length : 0} source words</span>
           <span>{note.id ? `Revision ${note.rev}` : "Draft · not saved yet"}</span>
           {annotations?.manual.tags.map((tag) => (
-            <span className="tag" key={tag}>
+            <span className="tag" key={tag} lang="">
               {tag}
             </span>
           ))}
@@ -1616,12 +1655,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         data-side={sideClosed ? "closed" : undefined}
         data-context={contextClosed ? "closed" : undefined}
       >
-        <aside id="side" aria-label="Workspace navigation">
-          {navigation()}
+        <aside id="side" aria-label="Workspace navigation" lang="en">
+          {navigation("side")}
           <SidebarResize width={sideWidth} onChange={setSideWidth} />
         </aside>
         <main id="main" tabIndex={-1} onClick={followLink}>
-          <div className="top">
+          <div className="top" lang="en">
             <Button
               className="icon"
               icon="menu"
@@ -1635,10 +1674,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             />
             <nav className="crumb" aria-label="Page path">
               <Icon name="note" />
-              <span className="dir" title={breadcrumb}>
+              <span
+                className="dir"
+                title={breadcrumb}
+                lang={
+                  note && (ancestorTitles.length || userPath(currentRow?.root ?? note)) ? "" : "en"
+                }
+              >
                 {breadcrumb} <span aria-hidden="true">/</span>
               </span>
-              <span className="crumb-title" aria-current="page">
+              <span className="crumb-title" aria-current="page" lang={note?.title ? "" : "en"}>
                 {note?.title || "Getting started"}
               </span>
             </nav>
@@ -1708,6 +1753,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               <Menu.Portal>
                 <Menu.Content
                   className="pop"
+                  lang="en"
                   onCloseAutoFocus={(e) => {
                     if (!titleFocus.current) return;
                     e.preventDefault();
@@ -1762,7 +1808,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             </Menu.Root>
           </div>
           {note && view === "doc" && (
-            <div className="editor-modes">
+            <div className="editor-modes" lang="en">
               <Segment
                 value={mode}
                 onChange={changeMode}
@@ -1853,7 +1899,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           )}
           {!note ? (
             <div className="scroll">
-              <div className="page">
+              <div className="page" lang="en">
                 <h1>{T.none}</h1>
                 <p className="none">
                   Open a page from your workspace, search your notes, or start with a blank page.
@@ -1882,7 +1928,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </div>
               </div>
               <div className="scroll">
-                <div className="page md preview" dangerouslySetInnerHTML={{ __html: preview }} />
+                <div
+                  className="page md preview"
+                  lang=""
+                  dangerouslySetInnerHTML={{ __html: preview }}
+                />
               </div>
             </div>
           ) : (
@@ -1901,12 +1951,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 ) : mode === "source" ? (
                   sourceEditor
                 ) : (
-                  <div className="md preview" dangerouslySetInnerHTML={{ __html: preview }} />
+                  <div
+                    className="md preview"
+                    lang=""
+                    dangerouslySetInnerHTML={{ __html: preview }}
+                  />
                 )}
               </div>
             </div>
           )}
-          <div className="status">
+          <div className="status" lang="en">
             <span>{new TextEncoder().encode(raw).length} bytes</span>
             <span>{note?.id ? "Revision " + note.rev : "New page"}</span>
             <span>
@@ -1920,12 +1974,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         </aside>
       </div>
       <Modal open={drawer} onOpenChange={setDrawer} title="문서 탐색" className="drawer">
-        {navigation()}
+        {navigation("drawer")}
       </Modal>
       <Modal open={sheet} onOpenChange={setSheet} title="이 문서의 연결" className="sheet">
         {context()}
       </Modal>
-      <Modal open={searchOpen} onOpenChange={setSearchOpen} title={T.search} className="search">
+      <Modal
+        open={searchOpen}
+        onOpenChange={setSearchOpen}
+        title={T.search}
+        titleLang="en"
+        className="search"
+      >
         <div className="sr">
           <form
             className="q"
@@ -1935,8 +1995,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             }}
           >
             <Icon name="search" />
+            <span className="vh" id="search-field-label" lang="en">
+              {T.search}
+            </span>
             <input
-              aria-label={T.search}
+              lang={query ? "" : "ko"}
+              aria-labelledby="search-field-label"
               placeholder="문서, 문장, 질문으로 찾기"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
@@ -1946,6 +2010,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               className="icon"
               icon="x"
               label={T.close}
+              lang="en"
               type="button"
               onClick={() => setSearchOpen(false)}
             />
@@ -2086,6 +2151,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             className="icon"
             icon="x"
             label={T.close}
+            lang="en"
             onClick={() => setSettingsOpen(false)}
           />
         </header>
