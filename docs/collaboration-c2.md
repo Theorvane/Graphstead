@@ -174,3 +174,10 @@ the fixed adapter passes all 74 browser assertions (44 prior plus 30 regression
 assertions). Deferred promises establish ordering; no sleep is used to create
 the races. Authorization remains a fixture port, not real server identity or
 revocation evidence. Same-reviewer exact-head COMMENT remains required.
+
+The [review-fix report](assets/collaboration-c2/review-fix-verification.json)
+records source head `908d588f0153d18c6abca2562e04d8cb1c7eb777`, exact source
+hashes, Chromium engine versions, all ten regression outcomes and the six
+pre-fix failing scenarios. It verifies that the pre-fix outbox bytes matched the
+reviewed head. The prior screenshots/report are historical and do not claim
+current source-hash equality after this material fix.
