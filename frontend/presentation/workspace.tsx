@@ -1190,7 +1190,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         data-parent-id={row.parentId || undefined}
                         style={{ "--page-depth": Math.min(row.depth, 8) } as React.CSSProperties}
                         key={n.id}
-                        onClick={safe(() => openNote(n.id))}
+                        onClick={(e) => {
+                          if ((e.target as HTMLElement).closest("button")) return;
+                          safe(() => openNote(n.id))();
+                        }}
                         onKeyDown={(e) => {
                           if (e.target !== e.currentTarget || isComposing(e)) return;
                           if (e.key === "Enter") safe(() => openNote(n.id))();

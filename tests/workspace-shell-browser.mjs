@@ -90,6 +90,10 @@ try {
   click(`.doc[data-note-id="${child}"] .page-name`); run("wait", "--text", "Milestone one");
   check("child breadcrumb includes its visible parent page", read('document.querySelector(".crumb .dir").textContent.includes("Product: Workspace overview")'));
   click('.pinned-page'); run("wait", "--text", "A home for connected ideas");
+  run("hover", "--selector", `.doc[data-note-id="${child}"] > .r`);
+  const disabledPlus = read('(()=>{const b=document.querySelector(\'.doc[data-note-id="' + child + '"] .subpage-action\').getBoundingClientRect();return {x:b.x+b.width/2,y:b.y+b.height/2}})()');
+  run("mouse", "click", "--x", String(disabledPlus.x), "--y", String(disabledPlus.y));
+  check("disabled subpage plus cannot navigate or create a page", read('document.querySelector(".doc[aria-current=page]").dataset.noteId === ' + JSON.stringify(target)));
   click('.tree > li:first-child > .r'); check("notebook group collapses", read('document.querySelector(".tree > li").getAttribute("aria-expanded") === "false"'));
   run("focus", "--selector", ".tree > li:first-child"); key("ArrowRight");
   check("keyboard notebook expand remains available", read('document.querySelector(".tree > li").getAttribute("aria-expanded") === "true"'));
