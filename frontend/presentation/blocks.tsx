@@ -14,6 +14,8 @@ import {
 } from "./block-session";
 import { Crepe } from "@milkdown/crepe";
 import { EditorView as CodeMirrorView } from "@codemirror/view";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { tags } from "@lezer/highlight";
 import { renderBlockMenu } from "./block-menu";
 import "./block-editor.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
@@ -149,7 +151,31 @@ function SliceEditor({
         },
         [Crepe.Feature.CodeMirror]: {
           onCopy: () => setCopyStatus("Code copied."),
-          extensions: styleNonce ? [CodeMirrorView.cspNonce.of(styleNonce)] : [],
+          theme: CodeMirrorView.theme({
+            "&": { backgroundColor: "var(--surface)", color: "var(--ink)" },
+            ".cm-content": { caretColor: "var(--ink)" },
+            ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--ink)" },
+            ".cm-gutters": {
+              backgroundColor: "var(--ground)",
+              color: "var(--ink-2)",
+              border: "none",
+            },
+            ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "var(--hover)" },
+            "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": {
+              backgroundColor: "var(--out-soft)",
+            },
+          }),
+          extensions: [
+            ...(styleNonce ? [CodeMirrorView.cspNonce.of(styleNonce)] : []),
+            syntaxHighlighting(
+              HighlightStyle.define([
+                { tag: tags.keyword, color: "var(--tv-accent-soft-fg)", fontWeight: "600" },
+                { tag: [tags.number, tags.bool, tags.null], color: "var(--tv-accent-soft-fg)" },
+                { tag: [tags.string, tags.typeName], color: "var(--ink)", fontWeight: "500" },
+                { tag: tags.comment, color: "var(--ink-2)", fontStyle: "italic" },
+              ]),
+            ),
+          ],
         },
         [Crepe.Feature.Table]: { selectCellOnClick: false },
       },

@@ -109,13 +109,15 @@ const measure = (selector, kind="text") => {
 try {
   csrf = (await api("POST", "/login", { username: access.username, password: access.password })).csrf;
   report.sourceRevision = (await api("GET", "/status")).revision;
+  report.testedHead = spawnSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).stdout.trim();
+  assert.equal(report.sourceRevision, report.testedHead, "The real app must match the checked-out head");
   profile = command(["tab", "profile", "create", "--label", "M2 block craft", "--scope", "isolated"]).profile.id;
   page = command(["tab", "create", "--url", proxy, "--profile", profile]).browserPageId;
   act("snapshot", "--interactive");
   command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], access.password);
   click('button[type="submit"]'); wait("#app");
   const sample = "# Field notes\n\nA quiet place to shape an idea. Select a passage to format it, or use the block menu to keep writing.\n\n- [x] Gather observations\n- [ ] Share the next draft\n\n> Small details make useful tools feel calm.\n\n```javascript\nconst next = { clarity: true, noise: false };\nconsole.log(next);\n```\n\n| Focus | Next step |\n| --- | --- |\n| Editor | Refine interactions |\n| Notes | Preserve the source |\n\n---\n\nKeep every idea connected.";
-  const demo = await open(sample, "Product: Block editor field notes");
+  const demo = await open(baseline ? sample : sample.replace("```javascript\n", "```javascript\n// Keep every observation.\n"), "Product: Block editor field notes");
   report.captures = [];
   for (const width of [1440, 390]) {
     act("viewport", "--width", String(width), "--height", width === 390 ? "844" : "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
@@ -173,7 +175,11 @@ try {
         check(`${width} ${theme} code language and copy are actual controls`, read('!!document.querySelector(".milkdown-code-block .language-button") && !!document.querySelector(".milkdown-code-block .copy-button")'));
         measure('.milkdown-code-block .language-button');
         measure('.milkdown-code-block .copy-button');
-        check(`${width} ${theme} CodeMirror styles use current CSP nonce`, read('(()=>{const s=[...document.querySelectorAll("style")].filter(n=>n.textContent.includes(".cm-editor"));return s.length>0 && s.every(n=>n.nonce===document.querySelector(\'meta[name="style-nonce"]\').content)})()'));
+        check(`${width} ${theme} CodeMirror styles use current CSP nonce`, read('(()=>{const s=[...document.querySelectorAll("style")].filter(n=>n.textContent.includes(".cm-content"));return s.length>0 && s.every(n=>n.nonce===document.querySelector(\'meta[name="style-nonce"]\').content)})()'));
+        act("wait", "--selector", ".cm-line span");
+        const tokens=read('[...document.querySelectorAll(".cm-line")].flatMap((line,i)=>[...line.children].map((n,j)=>".cm-line:nth-child("+(i+1)+") > span:nth-child("+(j+1)+")"))');
+        for(const selector of tokens) measure(selector);
+        check(`${width} ${theme} comment syntax is visibly highlighted`, read('[...document.querySelectorAll(".cm-line span")].some(n=>n.textContent.includes("observation") && getComputedStyle(n).fontStyle==="italic")'));
         report.captures.push({width,theme,surface:"code",capture:act("screenshot")});
         key("Escape");
       }

@@ -22,7 +22,7 @@ export function inspectSource(name, text, core = false) {
       if (core) assert.ok(target.startsWith('../contracts/') || target.startsWith('../domain/') || target.startsWith('./'), `${name}: core dependency ${target}`);
       // CodeMirror's browser view is already used by Crepe; the direct import
       // supplies its supported CSP nonce facet, never a Node/server adapter.
-      else assert.ok(target.startsWith('.') || /^(react(?:-dom)?(?:\/.*)?|@radix-ui\/.*|@milkdown\/.*|@codemirror\/view|get-nonce)$/.test(target), `${name}: renderer dependency ${target}`);
+      else assert.ok(target.startsWith('.') || /^(react(?:-dom)?(?:\/.*)?|@radix-ui\/.*|@milkdown\/.*|@codemirror\/(?:view|language)|@lezer\/highlight|get-nonce)$/.test(target), `${name}: renderer dependency ${target}`);
       assert.ok(!/app\/|infra\/|secrets|node:|electron|dotenv/.test(target), `${name}: privileged dependency ${target}`);
     }
     if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) assert.fail(`${name}: dynamic imports need explicit review`);

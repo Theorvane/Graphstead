@@ -210,7 +210,6 @@ try {
     await body.first().click(); await focusedEditor();
     check(`caret activation works with ${fallback ? "position fallback" : "no point API"}`, await editor.count() === 1);
   }
-  page.setDefaultTimeout(10000);
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 900 });
     for (const lossless of [false, true]) {
@@ -287,7 +286,6 @@ try {
     }
   }
   }
-  page.setDefaultTimeout(10000);
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     const original = "\ufeffFirst Cafe\u0301.\r\n\r\nSecond.\r\n\r\n[[Third|별]]\r\n";

@@ -10,7 +10,9 @@ test('boundary guard rejects privileged imports, globals and browser-coupled cor
 });
 test('only the browser CodeMirror view is admitted, never core or sibling packages', () => {
   assert.doesNotThrow(() => inspectSource('presentation/code.ts', 'import {EditorView} from "@codemirror/view";'));
+  assert.doesNotThrow(() => inspectSource('presentation/code.ts', 'import {HighlightStyle} from "@codemirror/language"; import {tags} from "@lezer/highlight";'));
   assert.throws(() => inspectSource('domain/code.ts', 'import {EditorView} from "@codemirror/view";', true));
+  assert.throws(() => inspectSource('domain/code.ts', 'import {tags} from "@lezer/highlight";', true));
   assert.throws(() => inspectSource('presentation/code.ts', 'import server from "@codemirror/server";'));
   assert.throws(() => inspectSource('presentation/code.ts', 'import internal from "@codemirror/view/internal";'));
 });
