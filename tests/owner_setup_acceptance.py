@@ -31,7 +31,7 @@ def scenario(mode):
     from fastapi.testclient import TestClient
     from app.workspace_migration import OWNER, POLICY_LOCK
     origin = os.environ['ORIGIN']
-    password = secrets.token_urlsafe(24)
+    password = secrets.token_urlsafe(9)
     checks = []
 
     def check(name, value):
@@ -146,7 +146,7 @@ def scenario(mode):
         check('bad_host', browser.post('/api/setup/owner', json=body, headers={**headers, 'Host': 'evil.invalid'}).status_code == 400)
         check('missing_csrf', browser.post('/api/setup/owner', json=body).status_code == 403)
         check('wrong_csrf', browser.post('/api/setup/owner', json=body, headers={'X-CSRF': 'wrong'}).status_code == 403)
-        check('weak_password', browser.post('/api/setup/owner', json={**body, 'password': 'weak', 'confirmation': 'weak'}, headers=headers).status_code == 400)
+        check('eleven_character_password_rejected', browser.post('/api/setup/owner', json={**body, 'password': password[:11], 'confirmation': password[:11]}, headers=headers).status_code == 400)
         check('mismatch', browser.post('/api/setup/owner', json={**body, 'confirmation': password+'different'}, headers=headers).status_code == 400)
         for _ in range(6):
             check('setup_invalid_attempt_denied', browser.post('/api/setup/owner', json=body).status_code == 403)
@@ -158,7 +158,7 @@ def scenario(mode):
         challenges = [r.post('/api/setup/bootstrap').json()['csrf'] for r in racers]
         with ThreadPoolExecutor(max_workers=4) as pool:
             responses = list(pool.map(lambda pair: pair[0].post('/api/setup/owner', json=body, headers={'X-CSRF': pair[1]}), zip(racers, challenges)))
-        check('four_parallel_exactly_one_winner', sorted(r.status_code for r in responses) == [201, 409, 409, 409])
+        check('twelve_character_password_one_parallel_winner', sorted(r.status_code for r in responses) == [201, 409, 409, 409])
         winner = racers[next(i for i, r in enumerate(responses) if r.status_code == 201)]
         check('setup_authenticated_session', winner.get('/api/session').status_code == 200 and winner.get('/api/notes').status_code == 200)
         check('setup_session_cookie_security', all(x in responses[next(i for i,r in enumerate(responses) if r.status_code == 201)].headers['set-cookie'].lower() for x in ('secure','httponly','samesite=strict')))
@@ -212,7 +212,7 @@ else:
         env = {**os.environ, 'SYNTHETIC_DATABASE': schema}
         env.pop('OWNER_PASSWORD_HASH_B64', None)
         if mode.startswith('legacy'):
-            env['SYNTHETIC_PASSWORD'] = secrets.token_urlsafe(24)
+            env['SYNTHETIC_PASSWORD'] = secrets.token_urlsafe(9)[:11]
             env['OWNER_PASSWORD_HASH_B64'] = base64.b64encode(PasswordHasher().hash(env['SYNTHETIC_PASSWORD']).encode()).decode()
         try:
             output = subprocess.check_output([sys.executable, __file__, mode], env=env, text=True)

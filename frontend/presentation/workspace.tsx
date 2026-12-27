@@ -1291,7 +1291,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 name="password"
                 type="password"
                 autoComplete={setupEnabled ? "new-password" : "current-password"}
-                minLength={setupEnabled ? 16 : undefined}
+                minLength={setupEnabled ? 12 : undefined}
                 maxLength={setupEnabled ? 1024 : undefined}
                 required
               />
@@ -1303,11 +1303,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   name="confirmation"
                   type="password"
                   autoComplete="new-password"
-                  minLength={16}
+                  minLength={12}
                   maxLength={1024}
                   required
                 />
-                <small>16자 이상 입력하세요.</small>
+                <small>12자 이상 입력하세요.</small>
               </label>
             )}
             <Button className="pri" type="submit" disabled={authBusy}>
