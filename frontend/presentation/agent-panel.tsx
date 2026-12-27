@@ -787,27 +787,53 @@ export function AgentSettingsSection({
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState("");
   const [failed, setFailed] = useState(false);
-  const [bridge, setBridge] = useState<boolean | null>(null);
+  type Connection = {
+    running: boolean;
+    connected: boolean;
+    pending: boolean;
+    error?: string;
+    model?: string;
+  };
+  const [bridge, setBridge] = useState<Connection | null>(null);
+  const [connecting, setConnecting] = useState(false);
+
+  async function authorize(action: "login" | "logout") {
+    if (locked) return;
+    setConnecting(true);
+    setResult("");
+    try {
+      const state = await api<Connection>("/agent/desktop-oauth", {
+        method: "POST",
+        body: { action },
+      });
+      setBridge({ ...state, running: true });
+    } catch {
+      setFailed(true);
+      setResult(t("agent.codexFailed"));
+    } finally {
+      setConnecting(false);
+    }
+  }
 
   useEffect(() => {
     if (!codex || !desktopOwner || !isOwner) return;
     let active = true;
     const refresh = () => {
-      void api<{ running: boolean }>("/agent/desktop-status")
+      void api<Connection>("/agent/desktop-status")
         .then((status) => {
-          if (active) setBridge(status.running);
+          if (active) setBridge(status);
         })
         .catch(() => {
           if (active) setBridge(null);
         });
     };
     refresh();
-    const timer = window.setInterval(refresh, 15000);
+    const timer = window.setInterval(refresh, bridge?.pending ? 1500 : 10000);
     return () => {
       active = false;
       window.clearInterval(timer);
     };
-  }, [codex, desktopOwner, isOwner]);
+  }, [codex, desktopOwner, isOwner, bridge?.pending]);
 
   useEffect(() => {
     let active = true;
@@ -836,10 +862,11 @@ export function AgentSettingsSection({
     };
   }, []);
 
-  const locked = !isOwner || !saved || busy;
+  const locked = !isOwner || !saved || busy || connecting;
   const sameHost = baseUrl.trim().replace(/\/+$/, "") === saved?.base_url;
   const hasKey = sameHost && saved?.has_api_key;
   const incomplete =
+    (codex && (!bridge?.connected || bridge.pending)) ||
     !model.trim() ||
     !baseUrl.trim() ||
     ((provider === "OpenAI" || provider === "Gemini") && !apiKey.trim() && !hasKey);
@@ -952,12 +979,37 @@ export function AgentSettingsSection({
       </label>
       {codex ? (
         <div className="codex-summary">
-          {typeof bridge === "boolean" && (
-            <div className="bridge-state" data-online={bridge}>
-              {bridge ? t("agent.bridgeActive") : t("agent.bridgeOffline")}
-            </div>
-          )}
+          <div role="status" className="bridge-state" data-online={!!bridge?.connected}>
+            {!bridge
+              ? "…"
+              : !bridge.running
+                ? t("agent.bridgeOffline")
+                : bridge.pending
+                  ? t("agent.oauthPending")
+                  : bridge.connected
+                    ? [t("agent.oauthConnected"), bridge.model].filter(Boolean).join(" · ")
+                    : t("agent.codexLogin")}
+          </div>
           <p className="share-desc">{t("agent.codexInfo")}</p>
+          {bridge?.error && (
+            <p role="alert" className="agent-warning">
+              {bridge.error === "revoke" ? t("agent.oauthRevoke") : t("agent.codexFailed")}
+            </p>
+          )}
+          <button
+            type="button"
+            className="btn pri"
+            disabled={locked || !bridge?.running}
+            onClick={() =>
+              void authorize(bridge?.connected || bridge?.pending ? "logout" : "login")
+            }
+          >
+            {bridge?.pending
+              ? t("common.cancel")
+              : bridge?.connected
+                ? t("agent.oauthLogout")
+                : "Continue with ChatGPT"}
+          </button>
         </div>
       ) : (
         <>

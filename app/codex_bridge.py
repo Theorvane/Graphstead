@@ -1,4 +1,4 @@
-"""Local interactive connector. The CLI and its ChatGPT session stay on the desktop."""
+"""Local interactive connector. OAuth credentials remain on the desktop."""
 import json
 from pathlib import Path
 import time
@@ -19,21 +19,35 @@ def require_owner(scope):
 
 def running():
     try:
-        return time.time() - (QUEUE / 'ready').stat().st_mtime < 100
+        return time.time() - (QUEUE / 'oauth-status').stat().st_mtime < 100
     except OSError:
         return False
 
 
 def request(system, user):
+    return send(dict(action='infer', system=system, user=user))
+
+
+def status():
+    try:
+        if running():
+            info = json.loads((QUEUE / 'oauth-status').read_text(encoding='utf-8'))
+            return dict(running=True, connected=bool(info['connected']), pending=bool(info['pending']),
+                        error=info['error'], model=info['model'])
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return {'running': False, 'connected': False, 'pending': False}
+
+
+def send(payload):
     path = QUEUE / uuid4().hex
     tmp = path.with_suffix('.tmp')
-    job = path.with_suffix('.request')
+    job = path.with_suffix('.oauth')
     result = path.with_suffix('.reply')
     try:
         if not running():
             return {'error': 'bridge'}
-        tmp.write_text('Text response only. Do not use tools or inspect files. ' + system +
-                       '\n\n' + user, encoding='utf-8')
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
         tmp.replace(job)
         deadline = time.monotonic() + 100
         while time.monotonic() < deadline:

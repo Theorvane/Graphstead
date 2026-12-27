@@ -1,0 +1,114 @@
+"""Windows-only OAuth tests. No real accounts or external requests."""
+import io
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlsplit, parse_qs
+import urllib.request
+import threading
+
+if sys.platform == 'win32':
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+    import chatgpt_oauth as auth
+
+
+@unittest.skipUnless(sys.platform == 'win32', 'Windows DPAPI connector')
+class OAuthTest(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.path = Path(root.name)
+        self.session = auth.Session(self.path)
+        self.addCleanup(self.session.stop)
+        with patch.object(auth.webbrowser, 'open', return_value=True) as browser:
+            self.session.start()
+        self.query = parse_qs(urlsplit(browser.call_args.args[0]).query)
+        self.params = dict(state=self.query['state'], code=['sample'], client_id=['example'])
+        self.tokens = dict(access_token='private-access', refresh_token='private-refresh',
+                           scope=auth.SCOPE, id_token='example', token_type='Bearer', expires_in=3600)
+
+    def test_loopback(self):
+        self.assertEqual(self.query['client_id'], ['dynamic_agent_client'])
+        self.assertEqual(self.query['code_challenge_method'], ['S256'])
+        with patch.object(auth, 'exchange', return_value=self.tokens) as exchange, patch.object(auth, 'validate', return_value='subject'):
+            thread = threading.Thread(target=self.session.server.handle_request)
+            self.session.server.timeout = 3
+            thread.start()
+            with urllib.request.urlopen(self.session.uri + '?' + auth.urlencode(self.params, doseq=True), timeout=5) as reply:
+                self.assertIn(b'Connected', reply.read())
+            thread.join()
+            self.assertEqual(exchange.call_args.kwargs['redirect_uri'], self.session.uri)
+        self.assertNotIn(b'private-refresh', self.session.path.read_bytes())
+        restored = auth.Session(self.path)
+        self.assertEqual(restored.data['host'], self.session.data['host'])
+        self.assertEqual(restored.data['refresh_token'], 'private-refresh')
+        self.assertNotIn('private', json.dumps(restored.status()))
+
+    def test_reject_invalid_callback(self):
+        with patch.object(auth, 'exchange') as exchange:
+            for change in [dict(state=['wrong']), dict(error=['access_denied']), dict(client_id=[])]:
+                with self.assertRaises(ValueError):
+                    self.session.finish(dict(self.params, **change))
+            exchange.assert_not_called()
+
+    def test_scope_and_identity(self):
+        with self.assertRaises(ValueError):
+            self.session.accept({}, dict(self.tokens, scope='openid'))
+        self.session.save(dict(self.session.data, client_id='example', sub='original'))
+        with patch.object(auth, 'exchange', return_value=self.tokens), patch.object(auth, 'validate', return_value='other'):
+            with self.assertRaises(ValueError):
+                self.session.finish(self.params)
+        self.assertFalse(self.session.status()['connected'])
+
+    def test_refresh_and_stream(self):
+        self.session.accept(dict(self.session.data, client_id='example'), dict(self.tokens, expires_in=1))
+        models = io.BytesIO(b'{"models":[{"slug":"example","visibility":"list"}]}')
+        stream = io.BytesIO(b'data: {"type":"response.output_text.delta","delta":"ORBIT-42"}\n\ndata: {"type":"response.completed"}\n')
+        with patch.object(auth, 'exchange', return_value=dict(self.tokens,refresh_token='rotated')), patch.object(auth, 'fetch', side_effect=[models, stream]) as fetch:
+            self.assertEqual(self.session.infer('prompt', 'sample'), {'text':'ORBIT-42'})
+            body = fetch.call_args.kwargs['body']
+            self.assertTrue(body['stream'])
+            self.assertFalse(body['store'])
+            self.assertEqual(auth.Session(self.path).data['refresh_token'], 'rotated')
+        with self.assertRaises(ValueError):
+            auth.stream_text([b'data: {"type":"response.output_text.delta","delta":"partial"}'])
+
+    def test_identity_verification(self):
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        now = int(auth.time.time())
+        claims = dict(sub='owner', aud='client', iss=auth.ISSUER, exp=now+120, iat=now, nonce='nonce')
+        signed = auth.jwt.encode(claims, key, algorithm='RS256')
+        with patch.object(auth.jwt, 'PyJWKClient') as jwks:
+            jwks.return_value.get_signing_key_from_jwt.return_value.key = key.public_key()
+            self.assertEqual(auth.validate(signed, 'client', 'nonce'), 'owner')
+            with self.assertRaises(ValueError):
+                auth.validate(signed, 'client', 'other')
+            with self.assertRaises(auth.jwt.InvalidAudienceError):
+                auth.validate(signed, 'different', 'nonce')
+
+    def test_lost_scope(self):
+        self.session.accept(dict(self.session.data, client_id='example', sub='owner'),
+                            dict(self.tokens, expires_in=1))
+        with patch.object(auth, 'exchange', return_value=dict(self.tokens, scope='openid')), patch.object(auth, 'fetch') as fetch:
+            self.assertEqual(self.session.infer('prompt', 'sample'), {'error':'login'})
+            fetch.assert_not_called()
+        self.assertFalse(auth.Session(self.path).status()['connected'])
+
+    def test_disconnect(self):
+        self.session.accept(dict(self.session.data, client_id='example'), self.tokens)
+        discovery = io.BytesIO(b'{"revocation_endpoint":"https://auth.openai.com/api/accounts/oauth/revoke"}')
+        reply = io.BytesIO()
+        reply.status = 200
+        with patch.object(auth, 'fetch', side_effect=[discovery, reply]) as fetch:
+            self.session.disconnect()
+            self.assertEqual(fetch.call_args.args[1]['token_type_hint'], 'refresh_token')
+        self.assertFalse(auth.Session(self.path).status()['connected'])
+        self.assertFalse(self.session.status()['error'])
+
+
+if __name__ == '__main__':
+    unittest.main()

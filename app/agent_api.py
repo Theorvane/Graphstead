@@ -8,7 +8,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from urllib.parse import urlparse
 
 import httpx
-from fastapi import Depends
+from fastapi import Depends, HTTPException
 
 from . import read_service, codex_bridge
 from .infra.storage import db
@@ -284,7 +284,20 @@ def register_agent_api(app, current, write_guard):
         scope = row['scope']
         codex_bridge.require_owner(scope)
         scope.admin()
-        return {'running': codex_bridge.running()}
+        return codex_bridge.status()
+
+    @app.post('/api/agent/desktop-oauth')
+    def desktop_oauth(body: dict, row=Depends(write_guard)):
+        scope = row['scope']
+        codex_bridge.require_owner(scope)
+        scope.admin()
+        action = body.get('action')
+        if action not in ('login', 'logout'):
+            raise HTTPException(400, 'Unknown OAuth action')
+        result = codex_bridge.send({'action': action})
+        if 'connected' not in result:
+            raise HTTPException(503, 'Desktop connection unavailable')
+        return result
 
     @app.post('/api/agent/test')
     def test_agent(body: dict, row=Depends(write_guard)):

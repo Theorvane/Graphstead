@@ -1,10 +1,16 @@
 # Agent connections
 
-## Personal Codex connection
+## Personal ChatGPT plan (Windows)
 
-On the local Docker Desktop machine, sign in using codex login and verify codex login status reports ChatGPT. From the Graphstead directory run python scripts/codex-bridge.py in a dedicated terminal and keep it running. On Windows, the optional Graphstead Codex startup shortcut runs pythonw.exe with scripts/codex-bridge.py --login at sign-in, waits for Docker Desktop and starts the existing Compose services. A file lock prevents duplicate connectors. Remove the shortcut from shell:startup to disable automatic startup. For a foreground connector use Ctrl+C to stop it. It uses the local Codex CLI default model, reads no API key, and does not copy the ChatGPT sign-in into Docker.
+This local Docker Desktop integration follows [OpenAI's public-client flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in). It needs neither Codex CLI nor an API key. Use it on a trusted personal Windows machine. Paid or remotely hosted products should review OpenAI's eligibility requirements before enabling it.
 
-The instance owner can select Codex in Settings → Agent management, enable it and register. Requests consume Codex usage. Only the instance owner with workspace ownership can run this provider. The connector accepts local file requests under data/codex-bridge via compose.override.yml. Keep this directory private and use only on a trusted personal computer. No HTTP listener is exposed. Request text and replies briefly pass through files in that directory. Disconnect in settings before stopping the connector.
+1. Install the connector dependencies with `python -m pip install --user -r scripts/requirements-chatgpt.txt`. Run `python scripts/codex-bridge.py` from the repository. The historical filename and internal provider ID keep existing settings compatible. Update both the connector and the container together.
+2. For automatic startup, put a shortcut to the same Python installation's `pythonw.exe` in `shell:startup`, passing the absolute path of `scripts/codex-bridge.py` and `--login`. Existing Graphstead Codex shortcuts still work. This starts the existing Compose services after Docker Desktop starts. A file lock prevents duplicate connectors.
+3. As instance and workspace owner, select **Settings → Agent management → ChatGPT plan · OAuth → Continue with ChatGPT**. The system browser opens on the host PC. Approve the requested plan access within five minutes. A temporary 127.0.0.1 listener handles the callback. No tokens need to be copied.
+4. Test the connection, enable the provider and save. Probes send only a sample prompt. Inference uses the first visible model from the account catalog and consumes plan usage. Prompts can include document content and retrieved excerpts. Responses stream from the public Responses API with storage disabled.
+5. Disconnect ChatGPT to revoke the session and remove local credentials across workspaces. If revocation fails, disconnect the app from ChatGPT settings. Removing a workspace provider separately only clears its configuration.
+
+The host ID and single active account are persisted in a Windows DPAPI-encrypted file under `%LOCALAPPDATA%/Graphstead`. The connector refreshes near expiry on use. Reauthorize if the grant expires. Keep the local request directory `data/codex-bridge` private. Prompts and replies briefly pass through it via the app's Compose override. OAuth credentials stay outside Docker. Test with `python tests/test_chatgpt_oauth.py`.
 
 ## Chat Completions providers
 
