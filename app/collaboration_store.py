@@ -49,9 +49,10 @@ def materialize(c, row, update=None):
     checkpoint = bytes(row['checkpoint'])
     if checksum(checkpoint) != row['checkpoint_hash']:
         raise SyncError('storage_unavailable')
-    suffix = c.execute('SELECT seq,payload,payload_hash FROM collaboration_updates WHERE note_id=%s AND seq>%s ORDER BY seq',
+    suffix = c.execute('SELECT seq,payload,payload_hash FROM collaboration_updates WHERE note_id=%s AND seq>%s ORDER BY seq LIMIT 65',
                        (row['note_id'], row['checkpoint_seq'])).fetchall()
-    if len(suffix) > 64 or [r['seq'] for r in suffix] != list(range(row['checkpoint_seq'] + 1, row['head'] + 1)):
+    if (len(suffix) > 64 or len(suffix) != row['head'] - row['checkpoint_seq']
+            or any(r['seq'] != row['checkpoint_seq'] + i + 1 for i, r in enumerate(suffix))):
         raise SyncError('storage_unavailable')
     if any(r['payload'] is None or checksum(bytes(r['payload'])) != r['payload_hash'] for r in suffix):
         raise SyncError('storage_unavailable')

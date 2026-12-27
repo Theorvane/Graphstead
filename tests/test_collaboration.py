@@ -19,6 +19,17 @@ def replica(history, changes=(), client=101, **extra):
 
 
 class SourceAdmission(unittest.TestCase):
+    def test_native_integration_rejects_cyclic_dependencies_within_deadline(self):
+        # Two source structs claim a closed frontier but depend on each other.
+        # The scanner sees all references; native integration must still prove
+        # closure rather than silently acknowledging its pending structs.
+        raw = bytes([2, 1, 1, 0, 132, 2, 0, 1, 120,
+                     1, 2, 0, 132, 1, 0, 1, 121, 0])
+        self.assertEqual(scan(raw, {}), {1: 1, 2: 1})
+        seed = run_codec({'seed': {'body': 'synthetic', 'title': 'Synthetic'}})
+        with self.assertRaises(SyncError):
+            run_codec({'history': [seed['state']], 'update': encode(raw)})
+
     def test_bounded_base64_and_unsigned_wire_fields(self):
         for value in ('!', None, 'A' * (MAX_UPDATE * 2)):
             with self.assertRaises(SyncError):
