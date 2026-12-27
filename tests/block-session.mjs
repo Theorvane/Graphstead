@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { editingRows, movementRows, emptyAnchor, insertionText } from "../frontend/presentation/block-session.ts";
+import { editingRows, movementRows, emptyAnchor, insertionText, reorderRows } from "../frontend/presentation/block-session.ts";
 import { isComposing } from "../frontend/presentation/events.ts";
 import * as MD from "../frontend/domain/markdown.ts";
 import { replaceSlice } from "../frontend/domain/document.ts";
@@ -77,4 +77,32 @@ test("pending insertion movement leaves its generated separator at the seam", ()
     assert.equal(editingRows(MD.parse(raw), active)[1].start, original.length);
     assert.equal(raw.slice(0, active.start), original);
   }
+});
+
+test("nonadjacent drag reorders whole rows, keeping BOM, Unicode and source seams", () => {
+  const raw = "\ufeffAlpha Cafe\u0301\r\n\r\nBeta\r\n\r\n[[Gamma|별]]\r\n";
+  const rows = MD.parse(raw);
+  const next = reorderRows(raw, rows, 0, 2);
+  assert.equal(next, "\ufeffBeta\r\n\r\n[[Gamma|별]]\r\n\r\nAlpha Cafe\u0301\r\n");
+  assert.equal(reorderRows(next, MD.parse(next), 2, 0), raw);
+});
+
+test("drag uses the active multi-block session and excludes its pending separator", () => {
+  const before = "Before.\r\n\r\nMiddle.";
+  const separator = "\r\n\r\n";
+  const raw = before + separator + "Alpha\r\n\r\nBeta";
+  const active = { start: before.length, end: raw.length, separator, sourceOnly: false };
+  const rows = movementRows(MD.parse(raw), active);
+  assert.equal(reorderRows(raw, rows, 2, 0), "Alpha\r\n\r\nBeta\r\n\r\nBefore.\r\n\r\nMiddle.");
+  assert.equal(reorderRows(raw, rows, 2, 1), "Before.\r\n\r\nAlpha\r\n\r\nBeta\r\n\r\nMiddle.");
+});
+
+test("drag refuses empty anchors, invalid targets and overlapping ranges", () => {
+  const raw = "Alpha\n\nBeta";
+  const rows = MD.parse(raw);
+  assert.equal(reorderRows(raw, rows, -1, 1), raw);
+  assert.equal(reorderRows(raw, rows, 0, 8), raw);
+  assert.equal(reorderRows(raw, [...rows, { type: "p", start: raw.length, end: raw.length, line: 0 }], 0, 2), raw);
+  assert.equal(reorderRows(raw, [{ ...rows[0], end: raw.length }, rows[1]], 0, 1), raw);
+  assert.equal(reorderRows(raw, [...rows, { type: "p", start: raw.length, end: raw.length, line: 0 }], 0, 1), "Beta\n\nAlpha");
 });
