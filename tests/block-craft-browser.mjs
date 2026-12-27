@@ -149,6 +149,7 @@ try {
         act("wait", "--selector", '.block-command-option');
         check(`${width} ${theme} slash has descriptive grouped options`, read('document.querySelectorAll(".block-command-heading").length===3 && [...document.querySelectorAll(".block-command-option")].every(n=>n.querySelector("svg")&&n.querySelector("small")?.textContent.length>8)'));
         check(`${width} ${theme} slash fits viewport`, read('(()=>{const r=document.querySelector(".milkdown-slash-menu").getBoundingClientRect();return r.left>=0 && r.right<=innerWidth && r.width>200})()'));
+        check(`${width} ${theme} slash clears fixed workspace chrome`, read('(()=>{const r=document.querySelector(".milkdown-slash-menu").getBoundingClientRect(),s=document.querySelector("#main > .scroll").getBoundingClientRect();return r.top>=s.top+7 && r.bottom<=s.bottom-7})()'));
         measure('.block-command-heading');
         measure('.block-command-option.active strong');
         measure('.block-command-option.active small');
@@ -169,9 +170,11 @@ try {
         wait('.editor strong');
         measure('.milkdown-toolbar .toolbar-item.active',"control");
         check(`${width} ${theme} selected text keeps its neutral language`, read('document.querySelector(".editor").getAttribute("lang")==="" && document.querySelector(".block-editor-session").lang==="en"'));
+        key("Escape");
         // Return to the saved synthetic sample before the next matrix case.
         act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
-        click('.blk[data-t="code"] [data-block-body]'); wait('.cm-content');
+        wait('.blk[data-t="code"] [data-block-body] pre code');
+        act("focus", "--selector", '.blk[data-t="code"]'); key("Enter"); wait('.cm-content');
         check(`${width} ${theme} code language and copy are actual controls`, read('!!document.querySelector(".milkdown-code-block .language-button") && !!document.querySelector(".milkdown-code-block .copy-button")'));
         check(`${width} ${theme} code UI is English and code data is neutral`, read('document.querySelector(".copy-button").closest("[lang]").getAttribute("lang")==="en" && document.querySelector(".cm-content").closest("[lang]").getAttribute("lang")===""'));
         measure('.milkdown-code-block .language-button');
@@ -190,7 +193,7 @@ try {
   check("no CSP style rejection in captured console", !JSON.stringify(report.console).includes("Refused to apply inline style"));
   report.passed = true;
 } catch (error) {
-  if(page) { try { report.failureState=read('({alert:document.querySelector("[role=alert]")?.textContent,app:!!document.querySelector("#app"),login:!!document.querySelector(".login-pane")})'); report.console=act("console","--limit","50"); } catch { /* failed fixture context */ } }
+  if(page) { try { report.failureState=read('({alert:document.querySelector("[role=alert]")?.textContent,app:!!document.querySelector("#app"),login:!!document.querySelector(".login-pane"),activeType:document.querySelector(".blk.edit")?.dataset.t,selection:getSelection()?.toString()})'); report.console=act("console","--limit","50"); } catch { /* failed fixture context */ } }
   report.failures.push(error.message); report.passed = false; throw error;
 } finally {
   for (const id of created) {

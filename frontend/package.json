@@ -17,6 +17,7 @@
   "dependencies": {
     "@codemirror/language": "6.13.1",
     "@codemirror/view": "6.44.4",
+    "@floating-ui/dom": "1.8.1",
     "@lezer/highlight": "1.2.5",
     "@milkdown/crepe": "7.26.1",
     "@milkdown/kit": "7.26.1",

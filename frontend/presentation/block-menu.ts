@@ -51,7 +51,12 @@ export function renderBlockMenu(context: SlashMenuRenderContext): SlashMenuRende
       option.classList.toggle("active", selected);
       if (selected) {
         editorDom()?.setAttribute("aria-activedescendant", option.id);
-        option.scrollIntoView({ block: "nearest" });
+        // Scroll only the options, never the document behind the floating menu.
+        const optionRect = option.getBoundingClientRect(),
+          listRect = list.getBoundingClientRect();
+        if (optionRect.top < listRect.top) list.scrollTop -= listRect.top - optionRect.top;
+        else if (optionRect.bottom > listRect.bottom)
+          list.scrollTop += optionRect.bottom - listRect.bottom;
       }
     }
   }

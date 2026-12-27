@@ -12,6 +12,8 @@ Use the installed Crepe supported feature configuration and official documentati
 
 The custom slash renderer uses the public `renderMenu` state, commands, filtering and positioning from Crepe. Static built-in SVG icons accompany groups, names and descriptions. Up/Down wraps, Home/End select boundaries, Enter runs the selected command, Escape closes while retaining literal text, and Tab leaves the menu. Composition navigation/commit keys bypass command handling. No menu command calls a provider or a network endpoint.
 
+Floating UI's supported flip/offset/shift/size middleware uses the actual editor scroll area as its clipping boundary, keeping groups and hints clear of fixed workspace chrome. Highlighted options scroll only their own list, never the document behind the menu. This corrects the mobile clipping found during PNG inspection; viewport-width checks alone did not catch it.
+
 Canonical row controls insert below, drag complete displayed rows, and expose Radix edit/move/delete actions. Alt+Up/Down on a focused row moves it and restores row focus; ordinary Up/Down navigates rows. Native drag grips are separate from menu triggers because pointer-down menus intercept drag gestures. Touch users use the same real actions menu. Empty insertion bytes remain pending until input; clearing the insertion removes its separator. The active multi-block session remains one command row.
 
 Crepe's supported floating toolbar supplies bold, italic, inline code, strikethrough and links with pointer selection preservation and keyboard activation. Its link editor retains the selected range and rejects unsafe URL schemes. CodeMirror enables language selection, syntax highlighting and copying inert code, including braces/HTML/wiki-like text inside complete plain fences. Rich code editing is limited to plain language identifiers; incomplete fences and extended fence attributes remain source-only.
@@ -32,7 +34,7 @@ Rich table/checklist controls and code tools appear in the active supported slic
 
 ## Official implementation references
 
-Reviewed current official [Crepe guide](https://milkdown.dev/docs/guide/using-crepe), [Crepe API](https://milkdown.dev/docs/api/crepe), [slash provider guide](https://milkdown.dev/docs/plugin/example-slash-plugin), [block provider guide](https://milkdown.dev/docs/plugin/example-block-plugin) and installed MIT-licensed 7.26.1 source/types on 2026-12-27. The guide documents `preserveSource`, `tabIndent`, supported feature configurations and the host slash renderer. Row dragging stays outside ProseMirror so a command cannot silently split the existing canonical session row.
+Reviewed current official [Crepe guide](https://milkdown.dev/docs/guide/using-crepe), [Crepe API](https://milkdown.dev/docs/api/crepe), [slash provider guide](https://milkdown.dev/docs/plugin/example-slash-plugin), [block provider guide](https://milkdown.dev/docs/plugin/example-block-plugin), [Floating UI sizing](https://floating-ui.com/docs/size) and [shifting](https://floating-ui.com/docs/shift), plus installed MIT-licensed source/types on 2026-12-27. Crepe 7.26.1 documents `preserveSource`, `tabIndent`, supported feature configurations and the host slash renderer. Row dragging stays outside ProseMirror so a command cannot silently split the existing canonical session row.
 
 ## Verification
 

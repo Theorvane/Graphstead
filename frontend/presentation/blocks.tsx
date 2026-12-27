@@ -16,6 +16,7 @@ import { Crepe } from "@milkdown/crepe";
 import { EditorView as CodeMirrorView } from "@codemirror/view";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
+import { flip, offset, shift, size } from "@floating-ui/dom";
 import { renderBlockMenu } from "./block-menu";
 import "./block-editor.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
@@ -150,6 +151,25 @@ function SliceEditor({
           renderMenu: renderBlockMenu,
           // Canonical row controls own moves; avoid competing nested handles.
           blockHandle: { shouldShow: () => false },
+          slashMenu: {
+            floatingUIOptions: {
+              middleware: [
+                flip({ boundary: root.current.closest(".scroll") ?? undefined, padding: 8 }),
+                offset(10),
+                shift({ boundary: root.current.closest(".scroll") ?? undefined, padding: 8 }),
+                size({
+                  boundary: root.current.closest(".scroll") ?? undefined,
+                  padding: 8,
+                  apply({ availableHeight, elements }) {
+                    const list =
+                      elements.floating.querySelector<HTMLElement>(".block-command-list");
+                    if (list)
+                      list.style.maxHeight = `${Math.max(40, Math.min(350, availableHeight - (elements.floating.offsetHeight - list.offsetHeight)))}px`;
+                  },
+                }),
+              ],
+            },
+          },
           textGroup: { label: "Text & structure" },
           listGroup: { label: "Lists & tasks" },
           advancedGroup: { label: "Code & data", image: null, math: null },
