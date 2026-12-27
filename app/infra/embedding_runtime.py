@@ -14,12 +14,17 @@ OUTPUT_LIMIT = 32 * 1024 * 1024
 WALL_SECONDS = 30
 
 
-def fingerprint(cache):
+def asset_root(cache):
     paths = sorted(p for p in pathlib.Path(cache).rglob('*.onnx') if 'multilingual' in str(p).lower())
     if len(paths) != 1:
         raise RuntimeError('Local model assets unavailable or ambiguous')
     root = paths[0].parent
     if root.name == 'onnx': root = root.parent
+    return root
+
+
+def fingerprint(cache):
+    root = asset_root(cache)
     assets = sorted(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.onnx', '.json', '.txt', '.model'))
     if not {'tokenizer.json', 'config.json'} <= {p.name for p in assets}:
         raise RuntimeError('Local tokenizer assets unavailable')
@@ -29,7 +34,7 @@ def fingerprint(cache):
         with path.open('rb') as stream:
             for block in iter(lambda: stream.read(1024*1024), b''): digest.update(block)
         digest.update(b'\0')
-    return MODEL + ':fastembed0.10.0:tokenizers0.23.3:onnxruntime1.32.0:numpy2.5.5:dim384:batch32:threads2:unprefixed:assets-v2:sha256:' + digest.hexdigest()
+    return MODEL + ':fastembed0.10.0:tokenizers0.23.3:onnxruntime1.32.0:numpy2.5.5:dim384:cpu:batch32:threads2:unprefixed:assets-v2:sha256:' + digest.hexdigest()
 
 
 def run_embeddings(texts, cache, expected=None):
@@ -86,7 +91,9 @@ def child():
         texts = payload['texts']
         if before != payload['fingerprint'] or not isinstance(texts, list) or not 1 <= len(texts) <= 2048 or any(not isinstance(text, str) for text in texts): return
         from fastembed import TextEmbedding
-        model = TextEmbedding(model_name=MODEL, cache_dir=cache, threads=2, local_files_only=True)
+        model = TextEmbedding(model_name=MODEL, cache_dir=cache, threads=2,
+            providers=['CPUExecutionProvider'], local_files_only=True,
+            specific_model_path=str(asset_root(cache)))
         value = [row.tolist() for row in model.embed(texts, batch_size=32)]
         if fingerprint(cache) != before: return
         result = json.dumps({'embeddings': value, 'fingerprint': before}, allow_nan=False).encode()
