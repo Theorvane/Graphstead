@@ -7,7 +7,7 @@ password or public ongoing signup is provided.
 
 The initial form asks for a username (1–64 ASCII letters, digits, dots,
 underscores or hyphens, starting with a letter or digit), a password of at least
-16 and at most 1024 characters, and confirmation. Passwords are hashed with the
+12 and at most 1024 characters, and confirmation. Passwords are hashed with the
 existing Argon2id profile (64 MiB, three iterations, four lanes, 16-byte salt,
 32-byte hash). Setup reuses the default private workspace and owner identity and
 creates a normal authenticated session. The password is never written to an
