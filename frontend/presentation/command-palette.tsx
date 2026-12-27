@@ -1,3 +1,4 @@
+import { ContentIcon } from "./content-icon";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { NoteSummary } from "../contracts/wiki";
@@ -134,7 +135,7 @@ export function CommandPalettePanel({
               {item.kind === "command" ? (
                 <>
                   {item.command.emoji ? (
-                    <span className="page-emoji">{item.command.emoji}</span>
+                    <span className="page-emoji"><ContentIcon value={item.command.emoji} /></span>
                   ) : (
                     <Icon name={item.command.icon || "auto"} />
                   )}
@@ -145,7 +146,7 @@ export function CommandPalettePanel({
               ) : (
                 <>
                   {item.note.icon ? (
-                    <span className="page-emoji">{item.note.icon}</span>
+                    <span className="page-emoji"><ContentIcon value={item.note.icon} /></span>
                   ) : (
                     <Icon name="note" />
                   )}

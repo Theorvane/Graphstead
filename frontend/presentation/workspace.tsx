@@ -1,3 +1,4 @@
+import { ContentIcon, databaseIcon } from "./content-icon";
 import * as MD from "../domain/markdown";
 import {
   accessFailure,
@@ -46,7 +47,7 @@ import { PublicShareView } from "./public-share-view";
 import { ObsidianGraph } from "./obsidian-graph";
 import { CommandPalettePanel, type PaletteCommand } from "./command-palette";
 import { PluginMarketplacePanel } from "./plugin-marketplace";
-import { AgentPanel, AgentSettingsSection } from "./agent-panel";
+import { AgentPanel, AgentSettingsSection, useAgentChat } from "./agent-panel";
 import { CreateDatabasePanel, DatabaseView } from "./database-view";
 import {
   BUILTIN_TEMPLATES,
@@ -425,6 +426,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [drawer, setDrawer] = useState(false),
     [sheet, setSheet] = useState(false),
     [searchOpen, setSearchOpen] = useState(false),
+    [agentSettingsVersion, setAgentSettingsVersion] = useState(0),
     [settingsOpen, setSettingsOpen] = useState(false),
     [query, setQuery] = useState(""),
     [searchMode, setSearchMode] = useState("hybrid"),
@@ -476,6 +478,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       onSemantic: setSemantic,
     });
   const api = client.current;
+  const agentChat = useAgentChat();
+  const [compactSettings, setCompactSettings] = useState(() => matchMedia("(max-width: 699px)").matches);
+  const previousView = useRef("doc");
   const service = createWorkspaceService(api);
   function safe<Args extends unknown[]>(fn: (...args: Args) => unknown) {
     return (...args: Args) =>
@@ -484,6 +489,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         .catch((e) => notify(formatError(e)));
   }
   function clearContext() {
+    agentChat.reset();
+    setAgentTrigger(null);
+    previousView.current = "doc";
     setPinned(new Set());
     setClosedPages(new Set());
     contextEpoch.current++;
@@ -646,7 +654,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   async function updateMeta(patch: { icon?: string; cover?: string }) {
     if (!note) return;
     setNote((current) => (current ? { ...current, ...patch } : current));
-    if (!note.id) return;
+    if (!note.id) { setDirty(true); return; }
     const saved = await api<{ id: string; icon: string; cover: string }>(
       `/notes/${note.id}/meta`,
       { method: "PUT", body: patch },
@@ -972,6 +980,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             }
           : current,
       );
+      if (!s.note.id && (s.note.icon || s.note.cover)) {
+        await api(`/notes/${saved.id}/meta`, {
+          method: "PUT", body: { icon: s.note.icon, cover: s.note.cover },
+        });
+      }
       if (canClearDirty(state.current, sent)) setDirty(false);
       setConflict(false);
       await refresh();
@@ -1161,6 +1174,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       }
       if (mod && e.key.toLowerCase() === "j") {
         e.preventDefault();
+        if (view === "agent") { dockAgent(); return; }
+        setFocusMode(false);
         setContextTab("agent");
         if (matchMedia("(max-width:699px)").matches) setSheet((prev) => !prev);
         else setContextClosed((prev) => (contextTab === "agent" ? !prev : false));
@@ -1177,6 +1192,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         mod &&
         e.key.toLowerCase() === "z" &&
         (e.target as HTMLElement | null)?.tagName !== "INPUT" &&
+        (e.target as HTMLElement | null)?.tagName !== "TEXTAREA" &&
         (e.target as HTMLElement | null)?.id !== "note-title" &&
         !(e.target as HTMLElement | null)?.isContentEditable
       ) {
@@ -1202,7 +1218,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [csrf, note, raw, dirty, searchOpen, policy, annotations]);
+  }, [csrf, note, raw, dirty, searchOpen, policy, annotations, contextTab, view, compactSettings]);
   useEffect(() => {
     if (!csrf || deepHandled.current || activeShareToken) return;
     const params = new URLSearchParams(location.search);
@@ -1262,6 +1278,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       (n.id === note?.id && annotations?.manual.categories[0]) ||
       n.title.includes(": ")
     );
+  const shortcutPrefix = /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘" : "Ctrl+";
+  useEffect(() => {
+    const media = matchMedia("(max-width: 699px)");
+    const sync = () => setCompactSettings(media.matches);
+    media.addEventListener("change", sync);
+    return () => media.removeEventListener("change", sync);
+  }, []);
   const activeWorkspace = workspaces.find((w) => w.id === workspaceId) ?? workspaces[0] ?? null;
   const activeWorkspaceName = activeWorkspace?.name || t("sidebar.workspaceRoot");
   const canEditWorkspace = workspaceRole === "owner" || workspaceRole === "editor";
@@ -1453,7 +1476,29 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     notify(t("plugins.ragPromptCopied"));
   }
 
+  function openAgentChat() {
+    if (view !== "agent") {
+      previousView.current = view;
+      const flushed = window.wikiFlushBlock?.();
+      if (flushed !== undefined && flushed !== state.current.raw) setRaw(flushed);
+    }
+    setDrawer(false);
+    setSheet(false);
+    setContextClosed(true);
+    setView("agent");
+  }
+
+  function dockAgent() {
+    setView(previousView.current);
+    setFocusMode(false);
+    setContextTab("agent");
+    if (compactSettings) setSheet(true);
+    else setContextClosed(false);
+  }
+
   function triggerAgentAction(action: AgentActionType, promptText?: string) {
+    if (agentChat.scope === "chat") agentChat.setScope("note");
+    setFocusMode(false);
     setContextTab("agent");
     if (matchMedia("(max-width:699px)").matches) setSheet(true);
     else setContextClosed(false);
@@ -1463,6 +1508,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   async function openDatabase(dbId: string) {
     const detail = await api<DatabaseDetail>(`/databases/${dbId}`);
     setActiveDatabase(detail);
+    setDatabases((list) => list.map((db) => db.id === dbId ? { ...db, ...detail.database } : db));
     setView("database");
     setDrawer(false);
   }
@@ -1542,7 +1588,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         id: "core.new-database",
         label: t("database.newDatabase"),
         category: t("palette.catCore"),
-        emoji: "🗃️",
+        icon: "table",
         run: () => setCreateDbOpen(true),
       },
       {
@@ -1557,7 +1603,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         id: "core.marketplace",
         label: t("palette.cmdOpenMarketplace"),
         category: t("palette.catCore"),
-        emoji: "🧩",
+        icon: "plugin",
         run: () => setMarketplaceOpen(true),
       },
       {
@@ -1580,7 +1626,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         id: "plugin.daily-note",
         label: t("palette.cmdDailyNote"),
         category: t("palette.catPlugin"),
-        emoji: "📅",
+        icon: "calendar",
         run: safe(openOrCreateDailyNote),
       });
     }
@@ -1589,7 +1635,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         id: "plugin.random-note",
         label: t("palette.cmdRandomNote"),
         category: t("palette.catPlugin"),
-        emoji: "🎲",
+        icon: "shuffle",
         run: safe(openRandomNote),
       });
     }
@@ -1598,7 +1644,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         id: "plugin.focus-mode",
         label: t("palette.cmdFocusMode"),
         category: t("palette.catPlugin"),
-        emoji: "🧘",
+        icon: "focus",
         shortcut: "⌘⇧F",
         run: () => setFocusMode((prev) => !prev),
       });
@@ -1609,7 +1655,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           id: `plugin.tpl.${tpl.id}`,
           label: t("palette.cmdInsertTemplate", { name: tpl.name[lang] }),
           category: t("palette.catPlugin"),
-          emoji: tpl.icon,
+          icon: tpl.icon,
           run: () => insertTemplateBody(tpl.name[lang], tpl.body[lang]),
         });
       }
@@ -1620,21 +1666,21 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           id: "plugin.rag.summarize",
           label: t("palette.cmdRagSummarize"),
           category: t("palette.catPlugin"),
-          emoji: "✨",
+          icon: "spark",
           run: safe(() => copyRagPrompt("summarize")),
         },
         {
           id: "plugin.rag.qa",
           label: t("palette.cmdRagQa"),
           category: t("palette.catPlugin"),
-          emoji: "✨",
+          icon: "spark",
           run: safe(() => copyRagPrompt("qa")),
         },
         {
           id: "plugin.rag.refactor",
           label: t("palette.cmdRagRefactor"),
           category: t("palette.catPlugin"),
-          emoji: "✨",
+          icon: "spark",
           run: safe(() => copyRagPrompt("wiki-refactor")),
         },
       );
@@ -1646,7 +1692,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           id: `custom.${cp.id}.${cmd.id}`,
           label: cmd.label,
           category: cp.manifest.name,
-          emoji: cp.manifest.icon || "🔌",
+          emoji: cp.manifest.icon || "i:plugin",
           run: safe(async () => {
             if (cmd.action === "insert_snippet") {
               insertTemplateBody(cmd.label, cmd.content);
@@ -1812,10 +1858,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           />
         </header>
         <div className="nav-quick-list">
-          <button className="nav-quick-item" onClick={() => setSearchOpen(true)}>
+          <button className="nav-quick-item" onClick={() => { setDrawer(false); setSearchOpen(true); }}>
             <Icon name="search" />
             <span>{t("common.search")}</span>
-            <kbd>⌘K</kbd>
+            <kbd>{shortcutPrefix}K</kbd>
           </button>
           <button
             className="nav-quick-item"
@@ -1827,7 +1873,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           >
             <Icon name="auto" />
             <span>{t("palette.sidebarTrigger")}</span>
-            <kbd>⌘P</kbd>
+            <kbd>{shortcutPrefix}P</kbd>
           </button>
           <button
             className={"nav-quick-item" + (view === "graph" ? " active" : "")}
@@ -1838,7 +1884,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           >
             <Icon name="links" />
             <span>{t("notion.knowledgeGraph")}</span>
-            <kbd>⌘G</kbd>
+            <kbd>{shortcutPrefix}G</kbd>
+          </button>
+          <button
+            className={"nav-quick-item" + (view === "agent" ? " active" : "")}
+            aria-current={view === "agent" ? "page" : undefined}
+            onClick={openAgentChat}
+          >
+            <Icon name="spark" />
+            <span>{t("agent.sidebarLabel")}</span>
+
           </button>
           {pluginDailyNotes && canEditWorkspace && (
             <button
@@ -1849,7 +1904,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               })}
             >
               <span className="page-emoji" aria-hidden="true">
-                📅
+                <Icon name="calendar" />
               </span>
               <span>{t("plugins.dailyNoteAction")}</span>
             </button>
@@ -1863,7 +1918,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               })}
             >
               <span className="page-emoji" aria-hidden="true">
-                🎲
+                <Icon name="shuffle" />
               </span>
               <span>{t("plugins.randomNoteAction")}</span>
             </button>
@@ -1876,12 +1931,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             }}
           >
             <span className="page-emoji" aria-hidden="true">
-              🧩
+              <Icon name="plugin" />
             </span>
             <span>{t("plugins.sidebarTrigger")}</span>
           </button>
           <button
             className="nav-quick-item"
+            title={t("common.settings")}
             onClick={() => {
               setDrawer(false);
               setSettingsOpen(true);
@@ -1893,6 +1949,26 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         </div>
 
         <div className="nav-scroll">
+          {view === "agent" && (
+            <section className="nav-group nav-chats" aria-label={t("agent.recent")}>
+              <div className="nav-section">
+                <span>{t("agent.recent")}</span>
+                <button className="btn icon" disabled={agentChat.running} aria-label={t("agent.newChat")}
+                  onClick={() => { agentChat.switchChat(); setDrawer(false); }}>
+                  <Icon name="plus" />
+                </button>
+              </div>
+              <div className="nav-quick-item active" aria-current="true">
+                <Icon name="spark" /><span>{agentChat.messages[0]?.prompt || t("agent.newChat")}</span>
+              </div>
+              {agentChat.recent.map((thread) => (
+                <button key={thread.id} className="nav-quick-item" disabled={agentChat.running}
+                  onClick={() => { agentChat.switchChat(thread); setDrawer(false); }}>
+                  <Icon name="clock" /><span>{thread.messages[0]?.prompt || thread.prompt}</span>
+                </button>
+              ))}
+            </section>
+          )}
           {(pinnedNotes.length > 0 || !pinsClosed) && (
             <section className="nav-group" aria-label={t("sidebar.pinnedAriaLabel")}>
               <button
@@ -1916,7 +1992,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       >
                         {n.icon ? (
                           <span className="page-emoji" aria-hidden="true">
-                            {n.icon}
+                            <ContentIcon value={n.icon} />
                           </span>
                         ) : (
                           <Icon name="pin" />
@@ -1960,7 +2036,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       >
                         {n.icon ? (
                           <span className="page-emoji" aria-hidden="true">
-                            {n.icon}
+                            <ContentIcon value={n.icon} />
                           </span>
                         ) : (
                           <Icon name="note" />
@@ -2004,7 +2080,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     onClick={safe(() => openDatabase(dbItem.id))}
                   >
                     <span className="page-emoji" aria-hidden="true">
-                      {dbItem.icon || "🗃️"}
+                      <ContentIcon value={databaseIcon(dbItem.icon)} fallback="table" />
                     </span>
                     <span>{dbItem.name}</span>
                     {dbItem.row_count !== undefined && (
@@ -2229,7 +2305,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       )}
                       {n.icon ? (
                         <span className="page-emoji" aria-hidden="true">
-                          {n.icon}
+                          <ContentIcon value={n.icon} />
                         </span>
                       ) : (
                         <Icon name="note" />
@@ -2298,15 +2374,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </Menu.Content>
               </Menu.Portal>
             </Menu.Root>
-            <Button
-              icon="gear"
-              label={t("common.settings")}
-              className="icon"
-              onClick={() => {
-                setDrawer(false);
-                setSettingsOpen(true);
-              }}
-            />
             <Menu.Root>
               <Menu.Trigger className="btn account" aria-label={t("sidebar.accountMenuLabel")}>
                 <Icon name="account" />
@@ -2367,6 +2434,48 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       </div>
     );
   }
+  function agentPanel(full: boolean) {
+    return (
+      <AgentPanel
+        key={workspaceId}
+        chat={agentChat}
+        full={full}
+        workspaceName={activeWorkspaceName}
+        onNavigation={() => compactSettings ? setDrawer(true) : setSideClosed((prev) => !prev)}
+        onBack={() => setView(previousView.current)}
+        onToggleFull={full ? dockAgent : openAgentChat}
+        settingsVersion={agentSettingsVersion}
+        api={api}
+        note={note}
+        raw={raw}
+        canEdit={canEditWorkspace}
+        externalTrigger={agentTrigger}
+        onOpenNote={(id, opts) => void safe(() => openNote(id, opts))()}
+        onInsertMarkdown={(md) => { insertAgentMarkdown(md); setView("doc"); setSheet(false); }}
+        onReplaceMarkdown={(md) => { if (confirm(t("agent.confirmReplace"))) { replaceAgentMarkdown(md); setView("doc"); setSheet(false); } }}
+        onCreateFromDraft={(title, md) => {
+          if (startNote(title)) { setRaw(md); setSheet(false); }
+        }}
+        onInsertWikiLink={(id, title) => {
+          setView("doc");
+          setSheet(false);
+          insertWikiLinkToNote({
+            id,
+            title,
+            rev: 1,
+            indexed: 1,
+            updated: "",
+          });
+        }}
+        onOpenSettings={() => {
+          setSettingsTab("agent");
+          setSettingsOpen(true);
+        }}
+        onNotify={notify}
+      />
+    );
+  }
+
   function context() {
     const isIndexed = Boolean(note?.id && note.indexed === note.rev && note.rev > 0);
     return (
@@ -2375,7 +2484,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           <header>
             <Tabs.List className="tabs ctx-tabs" aria-label={t("context.tabsLabel")}>
               <Tabs.Trigger value="agent">
-                <span aria-hidden="true">✦</span>
+                <span aria-hidden="true"><Icon name="spark" /></span>
                 {t("agent.tabLabel")}
               </Tabs.Trigger>
               <Tabs.Trigger value="links">
@@ -2408,33 +2517,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             />
           </header>
           <Tabs.Content value="agent" className="agent-tab-content">
-            <AgentPanel
-              api={api}
-              note={note}
-              raw={raw}
-              canEdit={canEditWorkspace}
-              externalTrigger={agentTrigger}
-              onOpenNote={(id, opts) => void safe(() => openNote(id, opts))()}
-              onInsertMarkdown={insertAgentMarkdown}
-              onReplaceMarkdown={replaceAgentMarkdown}
-              onCreateFromDraft={(title, md) => {
-                if (startNote(title)) setRaw(md);
-              }}
-              onInsertWikiLink={(id, title) => {
-                insertWikiLinkToNote({
-                  id,
-                  title,
-                  rev: 1,
-                  indexed: 1,
-                  updated: "",
-                });
-              }}
-              onOpenSettings={() => {
-                setSettingsTab("agent");
-                setSettingsOpen(true);
-              }}
-              onNotify={notify}
-            />
+            {agentPanel(false)}
           </Tabs.Content>
           <Tabs.Content value="toc">
             <ul className="toc">
@@ -2648,7 +2731,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             {pluginRagPack && note && (
               <div className="rag-card">
                 <div className="rag-card-head">
-                  <span aria-hidden="true">✨</span>
+                  <span aria-hidden="true"><Icon name="spark" /></span>
                   <b>{t("plugins.ragPackHeading")}</b>
                 </div>
                 <div className="rag-prompt-btns">
@@ -2924,14 +3007,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         {note.icon && (
           <IconPickerMenu
             icon={note.icon}
-            onSelect={(emoji) => void safe(() => updateMeta({ icon: emoji }))()}
+            onSelect={(icon) => void safe(() => updateMeta({ icon }))()}
             trigger={
               <button
                 type="button"
                 className={"page-hero-icon" + (hasCover ? " over-cover" : "")}
                 aria-label={t("notion.chooseIcon")}
               >
-                {note.icon}
+                <ContentIcon value={note.icon} />
               </button>
             }
           />
@@ -2940,10 +3023,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           {!note.icon && (
             <IconPickerMenu
               icon={note.icon}
-              onSelect={(emoji) => void safe(() => updateMeta({ icon: emoji }))()}
+              onSelect={(icon) => void safe(() => updateMeta({ icon }))()}
               trigger={
                 <button type="button" className="notion-ghost-btn">
-                  🙂 {t("notion.addIcon")}
+                  <Icon name="star" /> {t("notion.addIcon")}
                 </button>
               }
             />
@@ -2954,7 +3037,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               className="notion-ghost-btn"
               onClick={() => void safe(() => updateMeta({ cover: "gradient-slate" }))()}
             >
-              🖼️ {t("notion.addCover")}
+              <Icon name="image" /> {t("notion.addCover")}
             </button>
           )}
           {notes.length > 0 && (
@@ -2968,34 +3051,34 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           )}
           <Menu.Root>
             <Menu.Trigger type="button" className="notion-ghost-btn">
-              ✦ {t("agent.pageAiTrigger")}
+              <Icon name="spark" /> {t("agent.pageAiTrigger")}
             </Menu.Trigger>
             <Menu.Portal>
               <Menu.Content className="pop" align="start">
                 <Menu.Item className="it" onSelect={() => triggerAgentAction("summarize")}>
-                  ✨ {t("agent.quickSummarize")}
+                  <Icon name="spark" /> {t("agent.quickSummarize")}
                 </Menu.Item>
                 <Menu.Item className="it" onSelect={() => triggerAgentAction("continue")}>
-                  ✍️ {t("agent.quickContinue")}
+                  <Icon name="pen" /> {t("agent.quickContinue")}
                 </Menu.Item>
                 <Menu.Item className="it" onSelect={() => triggerAgentAction("improve")}>
-                  🪄 {t("agent.quickImprove")}
+                  <Icon name="auto" /> {t("agent.quickImprove")}
                 </Menu.Item>
                 <Menu.Item className="it" onSelect={() => triggerAgentAction("shorten")}>
-                  📉 {t("agent.quickShorten")}
+                  <Icon name="down" /> {t("agent.quickShorten")}
                 </Menu.Item>
                 <Menu.Item className="it" onSelect={() => triggerAgentAction("expand")}>
-                  📈 {t("agent.quickExpand")}
+                  <Icon name="up" /> {t("agent.quickExpand")}
                 </Menu.Item>
                 <Menu.Item className="it" onSelect={() => triggerAgentAction("translate")}>
-                  🌐 {t("agent.quickTranslate")}
+                  <Icon name="globe" /> {t("agent.quickTranslate")}
                 </Menu.Item>
                 <hr />
                 <Menu.Item className="it" onSelect={() => triggerAgentAction("suggest_links")}>
-                  🔗 {t("agent.quickLinks")}
+                  <Icon name="link" /> {t("agent.quickLinks")}
                 </Menu.Item>
                 <Menu.Item className="it" onSelect={() => triggerAgentAction("extract_tasks")}>
-                  ✅ {t("agent.quickTasks")}
+                  <Icon name="check" /> {t("agent.quickTasks")}
                 </Menu.Item>
               </Menu.Content>
             </Menu.Portal>
@@ -3003,7 +3086,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           {pluginTemplates && canEditWorkspace && (
             <Menu.Root>
               <Menu.Trigger type="button" className="notion-ghost-btn">
-                🧩 {t("plugins.insertTemplateAction")}
+                <Icon name="plugin" /> {t("plugins.insertTemplateAction")}
               </Menu.Trigger>
               <Menu.Portal>
                 <Menu.Content className="pop" align="start">
@@ -3013,7 +3096,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       className="it"
                       onSelect={() => insertTemplateBody(tpl.name[lang], tpl.body[lang])}
                     >
-                      <span>{tpl.icon}</span> {tpl.name[lang]}
+                      <Icon name={tpl.icon} /> {tpl.name[lang]}
                     </Menu.Item>
                   ))}
                 </Menu.Content>
@@ -3073,7 +3156,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           { "--side": `${sideWidth}px`, "--context": `${contextWidth}px` } as React.CSSProperties
         }
         data-side={sideClosed ? "closed" : undefined}
-        data-context={contextClosed ? "closed" : undefined}
+        data-context={view === "agent" || contextClosed ? "closed" : undefined}
         data-focus={focusMode ? "true" : undefined}
       >
         <nav className="activity-rail" aria-label={t("sidebar.navigationLabel")}>
@@ -3118,15 +3201,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           </button>
           <button
             type="button"
-            className={"rail-btn" + (!contextClosed && contextTab === "agent" ? " active" : "")}
-            title={t("agent.railAgent")}
-            aria-label={t("agent.railAgent")}
-            onClick={() => {
-              setContextTab("agent");
-              setContextClosed((prev) => (contextTab === "agent" ? !prev : false));
-            }}
+            className={"rail-btn" + (view === "agent" ? " active" : "")}
+            title={t("agent.sidebarLabel")}
+            aria-label={t("agent.sidebarLabel")}
+            onClick={openAgentChat}
           >
-            <span aria-hidden="true">✦</span>
+            <span aria-hidden="true"><Icon name="spark" /></span>
           </button>
           <button
             type="button"
@@ -3135,7 +3215,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             aria-label={t("agent.railPlugins")}
             onClick={() => setMarketplaceOpen(true)}
           >
-            <span aria-hidden="true">🧩</span>
+            <span aria-hidden="true"><Icon name="plugin" /></span>
           </button>
           <span className="rail-spacer" />
           <button
@@ -3162,13 +3242,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           <SidebarResize width={sideWidth} onChange={setSideWidth} />
         </aside>
         <main id="main" tabIndex={-1} onClick={followLink}>
+          {view === "agent" ? agentPanel(true) : <>
           {openTabs.length > 0 && (
             <div className="doc-tabs" role="tablist" aria-label={t("topbar.pagePathLabel")}>
               {openTabs.map((tabItem) => {
                 const isActive = view === "doc" && note?.id === tabItem.id;
                 const liveSummary = visibleNotes.get(tabItem.id);
                 const label = liveSummary?.title || tabItem.title;
-                const icon = liveSummary?.icon || tabItem.icon;
+                const icon = liveSummary?.icon ?? tabItem.icon;
                 return (
                   <div
                     key={tabItem.id}
@@ -3190,7 +3271,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   >
                     {icon ? (
                       <span className="page-emoji" aria-hidden="true">
-                        {icon}
+                        <ContentIcon value={icon} />
                       </span>
                     ) : (
                       <Icon name="note" />
@@ -3284,7 +3365,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 /
               </span>
               <span className="crumb-title" aria-current="page" lang={note?.title ? "" : undefined}>
-                {note?.icon ? `${note.icon} ` : ""}
+                {note?.icon && <ContentIcon value={note.icon} />}
                 {note?.title || t("sidebar.gettingStarted")}
               </span>
             </nav>
@@ -3348,12 +3429,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               className="ai-top-btn"
               label={t("agent.railAgent")}
               onClick={() => {
+                setFocusMode(false);
                 setContextTab("agent");
                 if (matchMedia("(max-width:699px)").matches) setSheet((prev) => !prev);
                 else setContextClosed((prev) => (contextTab === "agent" ? !prev : false));
               }}
             >
-              ✦ {t("agent.tabLabel")}
+              <Icon name="spark" /> {t("agent.tabLabel")}
             </Button>
             <Button
               className="icon"
@@ -3594,10 +3676,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               </span>
             )}
           </div>
+          </>}
         </main>
         <aside id="context" aria-label={t("context.asideLabel")}>
           <SidebarResize width={contextWidth} onChange={setContextWidth} side="right" />
-          {context()}
+          {!compactSettings && view !== "agent" && !contextClosed && context()}
         </aside>
       </div>
       <Modal
@@ -3609,7 +3692,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         {navigation("drawer")}
       </Modal>
       <Modal
-        open={sheet}
+        open={sheet && compactSettings && view !== "agent"}
         onOpenChange={setSheet}
         title={t("context.sheetTitle")}
         className="sheet"
@@ -3791,291 +3874,306 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         title={t("settings.modalTitle")}
         className="dlg settings-dlg"
       >
-        <header>
-          <h2>{t("settings.heading")}</h2>
-          <Button
-            className="icon"
-            icon="x"
-            label={t("common.close")}
-            onClick={() => setSettingsOpen(false)}
-          />
-        </header>
         <Tabs.Root
+          className="settings-layout"
+          orientation={compactSettings ? "horizontal" : "vertical"}
           value={settingsTab}
-          onValueChange={(v) =>
-            setSettingsTab(v as "general" | "organization" | "agent" | "mcp" | "admin")
-          }
+          onValueChange={(v) => setSettingsTab(v as typeof settingsTab)}
         >
-          <Tabs.List className="tabs settings-tabs" aria-label={t("settings.tabsLabel")}>
-            <Tabs.Trigger value="general">{t("settings.tabGeneral")}</Tabs.Trigger>
-            <Tabs.Trigger value="organization">{t("settings.tabOrganization")}</Tabs.Trigger>
-            <Tabs.Trigger value="agent">{t("agent.settingsTab")}</Tabs.Trigger>
-            <Tabs.Trigger value="mcp">{t("settings.tabMcp")}</Tabs.Trigger>
-            {user?.is_admin && (
-              <Tabs.Trigger value="admin">{t("settings.tabAdmin")}</Tabs.Trigger>
-            )}
-          </Tabs.List>
-
-          <Tabs.Content value="general" className="settings-tab-body">
-            <div className="set">
-              <Icon name="remote" />
+          <aside className="settings-nav">
+            <div className="settings-profile">
+              <span className="settings-avatar" aria-hidden="true">
+                {(user?.display_name || user?.username || "G").slice(0, 1).toUpperCase()}
+              </span>
               <div>
-                <b>{t("language.label")}</b>
-                <p>{t("language.description")}</p>
-              </div>
-              <div className="lang-seg">
-                <Segment
-                  value={lang}
-                  onChange={(value) => void setLanguage(value as Language)}
-                  label={t("language.switchAriaLabel")}
-                  items={[
-                    ["ko", t("language.ko")],
-                    ["en", t("language.en")],
-                  ]}
-                />
+                <b>{user?.display_name || user?.username || t("common.account")}</b>
+                <span>{activeWorkspaceName}</span>
               </div>
             </div>
-            <div className="set">
-              <Icon name={theme === "dark" ? "moon" : "sun"} />
-              <div>
-                <b>{t("settings.appearanceHeading")}</b>
-                <p>{t("settings.appearanceDescription")}</p>
+            <Tabs.List className="settings-tabs" aria-label={t("settings.tabsLabel")}>
+              <span className="settings-group">{t("common.account")}</span>
+              <Tabs.Trigger value="general"><Icon name="gear" />{t("settings.tabGeneral")}</Tabs.Trigger>
+              <span className="settings-group">{t("sidebar.workspaceRoot")}</span>
+              <Tabs.Trigger value="organization"><Icon name="auto" />{t("settings.tabOrganization")}</Tabs.Trigger>
+              <Tabs.Trigger value="agent"><Icon name="spark" />{t("agent.settingsTab")}</Tabs.Trigger>
+              <Tabs.Trigger value="mcp"><Icon name="plugin" />{t("settings.tabMcp")}</Tabs.Trigger>
+              {user?.is_admin && (
+                <Tabs.Trigger value="admin"><Icon name="lock" />{t("settings.tabAdmin")}</Tabs.Trigger>
+              )}
+            </Tabs.List>
+          </aside>
+          <div className="settings-detail">
+            <header>
+              <h2>{{
+                general: t("settings.tabGeneral"), organization: t("settings.tabOrganization"),
+                agent: t("agent.settingsTab"), mcp: t("settings.tabMcp"), admin: t("settings.tabAdmin"),
+              }[settingsTab]}</h2>
+              <Button className="icon" icon="x" label={t("common.close")} onClick={() => setSettingsOpen(false)} />
+            </header>
+            <Tabs.Content value="general" className="settings-tab-body">
+              <div className="set">
+                <Icon name="remote" />
+                <div>
+                  <b>{t("language.label")}</b>
+                  <p>{t("language.description")}</p>
+                </div>
+                <div className="lang-seg">
+                  <Segment
+                    value={lang}
+                    onChange={(value) => void setLanguage(value as Language)}
+                    label={t("language.switchAriaLabel")}
+                    items={[
+                      ["ko", t("language.ko")],
+                      ["en", t("language.en")],
+                    ]}
+                  />
+                </div>
               </div>
-              <Button
-                className="line"
-                icon={theme === "dark" ? "sun" : "moon"}
-                onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-              >
-                {theme === "dark" ? t("theme.useLight") : t("theme.useDark")}
-              </Button>
-            </div>
-            <div className="set">
-              <Icon name="import" />
-              <div>
-                <b>{t("settings.dataHeading")}</b>
-                <p>{t("settings.dataDescription")}</p>
-              </div>
-              <div className="settings-inline-actions">
+              <div className="set">
+                <Icon name={theme === "dark" ? "moon" : "sun"} />
+                <div>
+                  <b>{t("settings.appearanceHeading")}</b>
+                  <p>{t("settings.appearanceDescription")}</p>
+                </div>
                 <Button
                   className="line"
-                  icon="import"
-                  onClick={() => document.getElementById("file")?.click()}
+                  icon={theme === "dark" ? "sun" : "moon"}
+                  onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
                 >
-                  {t("common.import")}
+                  {theme === "dark" ? t("theme.useLight") : t("theme.useDark")}
                 </Button>
-                <a className="btn line ws-link-btn" href="/api/export">
-                  <Icon name="export" />
-                  {t("common.export")}
-                </a>
               </div>
-            </div>
-          </Tabs.Content>
+              <div className="set">
+                <Icon name="import" />
+                <div>
+                  <b>{t("settings.dataHeading")}</b>
+                  <p>{t("settings.dataDescription")}</p>
+                </div>
+                <div className="settings-inline-actions">
+                  <Button
+                    className="line"
+                    icon="import"
+                    onClick={() => document.getElementById("file")?.click()}
+                  >
+                    {t("common.import")}
+                  </Button>
+                  <a className="btn line ws-link-btn" href="/api/export">
+                    <Icon name="export" />
+                    {t("common.export")}
+                  </a>
+                </div>
+              </div>
+            </Tabs.Content>
 
-          <Tabs.Content value="organization" className="settings-tab-body">
-            <div className="set">
-              <Icon name="device" />
-              <div>
-                <b>{t("settings.localTitle")}</b>
-                <p>{t("settings.localDescription")}</p>
+            <Tabs.Content value="organization" className="settings-tab-body">
+              <div className="set">
+                <Icon name="device" />
+                <div>
+                  <b>{t("settings.localTitle")}</b>
+                  <p>{t("settings.localDescription")}</p>
+                </div>
+                <Switch.Root
+                  className="switch"
+                  checked={policy.enabled}
+                  aria-label={t("settings.localTitle")}
+                  onCheckedChange={safe(toggleLocal)}
+                />
               </div>
-              <Switch.Root
-                className="switch"
-                checked={policy.enabled}
-                aria-label={t("settings.localTitle")}
-                onCheckedChange={safe(toggleLocal)}
-              />
-            </div>
-            <div className="set">
-              <Icon name="remote" />
-              <div>
-                <b>{t("settings.jevTitle")}</b>
-                <p>
-                  {jev?.configured
-                    ? t("settings.jevConfiguredDescription")
-                    : t("settings.jevUnavailableDescription")}
-                </p>
-              </div>
-              <Switch.Root
-                className="switch"
-                checked={!!jev?.enabled}
-                aria-label={t("settings.jevTitle")}
-                disabled={!jev?.configured}
-                onCheckedChange={safe(async (enabled: boolean) => {
-                  if (!jev) return;
-                  setJev(
-                    await api("/jev/settings", {
-                      method: "POST",
-                      body: { enabled, rev: jev.rev },
-                    }),
-                  );
-                })}
-              />
-            </div>
-            <div className="set sub">
-              <Icon name="lock" />
-              <div>
-                <b>{t("settings.privateEgressTitle")}</b>
-                <p>{t("settings.privateEgressDescription")}</p>
-              </div>
-              <Switch.Root
-                className="switch"
-                checked={!!jev?.sources?.find((s) => s.source_id === "local-wiki")?.enabled}
-                disabled={!jev?.enabled || !jev?.configured}
-                aria-label={t("settings.privateEgressTitle")}
-                onCheckedChange={safe(async (enabled) => {
-                  if (enabled && !confirm(t("dialogs.confirmJevEgress"))) return;
-                  const src = jev?.sources.find((s) => s.source_id === "local-wiki");
-                  if (!src) return;
-                  setJev(
-                    await api<JevPolicy>("/jev/sources/local-wiki", {
-                      method: "POST",
-                      body: {
-                        enabled,
-                        rev: src.rev,
-                        confirm: "ALLOW_SOURCE_EGRESS",
-                      },
-                    }),
-                  );
-                })}
-              />
-            </div>
-            <h3>{t("settings.derivedHeading")}</h3>
-            {annotations?.derived && (
-              <>
-                <p className="none">
-                  {t("settings.derivedHeaderMeta", {
-                    provider: annotations.derived.provider,
-                    applied: new Date(annotations.derived.applied).toLocaleString(i18n.language),
-                    ruleVersion: annotations.derived.rule_version,
+              <div className="set">
+                <Icon name="remote" />
+                <div>
+                  <b>{t("settings.jevTitle")}</b>
+                  <p>
+                    {jev?.configured
+                      ? t("settings.jevConfiguredDescription")
+                      : t("settings.jevUnavailableDescription")}
+                  </p>
+                </div>
+                <Switch.Root
+                  className="switch"
+                  checked={!!jev?.enabled}
+                  aria-label={t("settings.jevTitle")}
+                  disabled={!jev?.configured}
+                  onCheckedChange={safe(async (enabled: boolean) => {
+                    if (!jev) return;
+                    setJev(
+                      await api("/jev/settings", {
+                        method: "POST",
+                        body: { enabled, rev: jev.rev },
+                      }),
+                    );
                   })}
-                </p>
-                {(
-                  [
-                    ["tags", annotations.derived.tags],
-                    ["categories", annotations.derived.categories],
-                  ] as ["tags" | "categories", string[]][]
-                ).flatMap(([kind, values]) =>
-                  values.map((value) => (
-                    <div className="log" key={kind + value}>
-                      <Icon name="auto" />
-                      <div>
-                        <b>{value}</b>
-                        <p>
-                          {t("settings.derivedSignalNote", {
-                            rev: annotations.derived?.source_rev ?? 0,
-                          })}
-                        </p>
-                        <div className="acts">
-                          <Button onClick={safe(() => undoDerived(kind, value))}>
-                            {t("settings.undoDerived")}
-                          </Button>
-                          <Button onClick={safe(() => override(kind, value))}>
-                            {t("settings.overrideDerived")}
-                          </Button>
+                />
+              </div>
+              <div className="set sub">
+                <Icon name="lock" />
+                <div>
+                  <b>{t("settings.privateEgressTitle")}</b>
+                  <p>{t("settings.privateEgressDescription")}</p>
+                </div>
+                <Switch.Root
+                  className="switch"
+                  checked={!!jev?.sources?.find((s) => s.source_id === "local-wiki")?.enabled}
+                  disabled={!jev?.enabled || !jev?.configured}
+                  aria-label={t("settings.privateEgressTitle")}
+                  onCheckedChange={safe(async (enabled) => {
+                    if (enabled && !confirm(t("dialogs.confirmJevEgress"))) return;
+                    const src = jev?.sources.find((s) => s.source_id === "local-wiki");
+                    if (!src) return;
+                    setJev(
+                      await api<JevPolicy>("/jev/sources/local-wiki", {
+                        method: "POST",
+                        body: {
+                          enabled,
+                          rev: src.rev,
+                          confirm: "ALLOW_SOURCE_EGRESS",
+                        },
+                      }),
+                    );
+                  })}
+                />
+              </div>
+              <h3>{t("settings.derivedHeading")}</h3>
+              {annotations?.derived && (
+                <>
+                  <p className="none">
+                    {t("settings.derivedHeaderMeta", {
+                      provider: annotations.derived.provider,
+                      applied: new Date(annotations.derived.applied).toLocaleString(i18n.language),
+                      ruleVersion: annotations.derived.rule_version,
+                    })}
+                  </p>
+                  {(
+                    [
+                      ["tags", annotations.derived.tags],
+                      ["categories", annotations.derived.categories],
+                    ] as ["tags" | "categories", string[]][]
+                  ).flatMap(([kind, values]) =>
+                    values.map((value) => (
+                      <div className="log" key={kind + value}>
+                        <Icon name="auto" />
+                        <div>
+                          <b>{value}</b>
+                          <p>
+                            {t("settings.derivedSignalNote", {
+                              rev: annotations.derived?.source_rev ?? 0,
+                            })}
+                          </p>
+                          <div className="acts">
+                            <Button onClick={safe(() => undoDerived(kind, value))}>
+                              {t("settings.undoDerived")}
+                            </Button>
+                            <Button onClick={safe(() => override(kind, value))}>
+                              {t("settings.overrideDerived")}
+                            </Button>
+                          </div>
                         </div>
                       </div>
+                    )),
+                  )}
+                  {annotations.related.map((r) => (
+                    <div className="log" key={r.target}>
+                      <Icon name="links" />
+                      <div>
+                        <b>
+                          {notes.find((n) => n.id === r.target)?.title ||
+                            t("settings.relatedDefaultTitle")}
+                        </b>
+                        <p>{t("settings.relatedSignalNote", { provider: r.provider })}</p>
+                        <Button onClick={safe(() => undoDerived("related", r.target))}>
+                          {t("settings.undoDerived")}
+                        </Button>
+                      </div>
                     </div>
-                  )),
-                )}
-                {annotations.related.map((r) => (
-                  <div className="log" key={r.target}>
-                    <Icon name="links" />
-                    <div>
-                      <b>
-                        {notes.find((n) => n.id === r.target)?.title ||
-                          t("settings.relatedDefaultTitle")}
-                      </b>
-                      <p>{t("settings.relatedSignalNote", { provider: r.provider })}</p>
-                      <Button onClick={safe(() => undoDerived("related", r.target))}>
-                        {t("settings.undoDerived")}
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </>
-            )}
-            {!annotations?.derived && <p className="none">{t("settings.noDerivedChanges")}</p>}
-            {note?.id && annotations && (
-              <form
-                className="manual-fields"
-                onSubmit={safe(async (e: React.FormEvent<HTMLFormElement>) => {
-                  e.preventDefault();
-                  setAnnotations(
-                    await api<Annotations>("/notes/" + note.id + "/annotations", {
-                      method: "PUT",
-                      body: {
-                        ...annotations.manual,
-                        tags: manualTags
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                        categories: manualCategory
-                          .split(",")
-                          .map((s) => s.trim())
-                          .filter(Boolean),
-                      },
-                    }),
-                  );
-                  await refresh();
-                  notify(t("toasts.manualTagsAndCategoriesPreserved"));
+                  ))}
+                </>
+              )}
+              {!annotations?.derived && <p className="none">{t("settings.noDerivedChanges")}</p>}
+              {note?.id && annotations && (
+                <form
+                  className="manual-fields"
+                  onSubmit={safe(async (e: React.FormEvent<HTMLFormElement>) => {
+                    e.preventDefault();
+                    setAnnotations(
+                      await api<Annotations>("/notes/" + note.id + "/annotations", {
+                        method: "PUT",
+                        body: {
+                          ...annotations.manual,
+                          tags: manualTags
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                          categories: manualCategory
+                            .split(",")
+                            .map((s) => s.trim())
+                            .filter(Boolean),
+                        },
+                      }),
+                    );
+                    await refresh();
+                    notify(t("toasts.manualTagsAndCategoriesPreserved"));
+                  })}
+                >
+                  <h3>{t("settings.manualHeading")}</h3>
+                  <label>
+                    {t("settings.manualTagsLabel")}
+                    <input
+                      className="field"
+                      aria-label={t("settings.manualTagsAriaLabel")}
+                      value={manualTags}
+                      onChange={(e) => setManualTags(e.target.value)}
+                    />
+                  </label>
+                  <label>
+                    {t("settings.manualCategoriesLabel")}
+                    <input
+                      className="field"
+                      aria-label={t("settings.manualCategoriesAriaLabel")}
+                      value={manualCategory}
+                      onChange={(e) => setManualCategory(e.target.value)}
+                    />
+                  </label>
+                  <Button className="line" type="submit">
+                    {t("settings.saveManual")}
+                  </Button>
+                </form>
+              )}
+              <Button
+                className="line"
+                onClick={safe(async () => {
+                  await api("/reindex", { method: "POST" });
+                  notify(t("toasts.reindexRequested"));
                 })}
               >
-                <h3>{t("settings.manualHeading")}</h3>
-                <label>
-                  {t("settings.manualTagsLabel")}
-                  <input
-                    className="field"
-                    aria-label={t("settings.manualTagsAriaLabel")}
-                    value={manualTags}
-                    onChange={(e) => setManualTags(e.target.value)}
-                  />
-                </label>
-                <label>
-                  {t("settings.manualCategoriesLabel")}
-                  <input
-                    className="field"
-                    aria-label={t("settings.manualCategoriesAriaLabel")}
-                    value={manualCategory}
-                    onChange={(e) => setManualCategory(e.target.value)}
-                  />
-                </label>
-                <Button className="line" type="submit">
-                  {t("settings.saveManual")}
-                </Button>
-              </form>
-            )}
-            <Button
-              className="line"
-              onClick={safe(async () => {
-                await api("/reindex", { method: "POST" });
-                notify(t("toasts.reindexRequested"));
-              })}
-            >
-              {t("settings.reindex")}
-            </Button>
-          </Tabs.Content>
+                {t("settings.reindex")}
+              </Button>
+            </Tabs.Content>
 
-          <Tabs.Content value="agent" className="settings-tab-body">
-            <AgentSettingsSection
-              api={api}
-              isOwner={workspaceRole === "owner"}
-              onNotify={notify}
-            />
-          </Tabs.Content>
-
-          <Tabs.Content value="mcp" className="settings-tab-body">
-            <McpTokensSection api={api} notes={notes} sharedNotes={sharedNotes} onNotify={notify} />
-          </Tabs.Content>
-
-          {user?.is_admin && (
-            <Tabs.Content value="admin" className="settings-tab-body">
-              <AdminAuthSection
+            <Tabs.Content value="agent" className="settings-tab-body">
+              <AgentSettingsSection
+                desktopOwner={Boolean(user?.is_admin)}
+                key={workspaceId}
+                onSaved={() => setAgentSettingsVersion((v) => v + 1)}
                 api={api}
+                isOwner={workspaceRole === "owner"}
                 onNotify={notify}
-                onSignupChanged={(enabled) => setSignupEnabled(enabled)}
               />
             </Tabs.Content>
-          )}
+
+            <Tabs.Content value="mcp" className="settings-tab-body">
+              <McpTokensSection api={api} notes={notes} sharedNotes={sharedNotes} onNotify={notify} />
+            </Tabs.Content>
+
+            {user?.is_admin && (
+              <Tabs.Content value="admin" className="settings-tab-body">
+                <AdminAuthSection
+                  api={api}
+                  onNotify={notify}
+                  onSignupChanged={(enabled) => setSignupEnabled(enabled)}
+                />
+              </Tabs.Content>
+            )}
+          </div>
         </Tabs.Root>
       </Modal>
       <Modal

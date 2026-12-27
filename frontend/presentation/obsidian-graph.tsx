@@ -463,7 +463,7 @@ export function ObsidianGraph({
         const showLabel =
           isHover || isActive || zoom >= cfg.textFade || simNodes.length <= 16;
         if (showLabel) {
-          const label = (n.icon ? `${n.icon} ` : "") + n.title;
+          const label = (n.icon && !n.icon.startsWith("i:") ? n.icon.replace(/^e:/, "") + " " : "") + n.title;
           ctx.font = `${isHover || isActive ? 600 : 400} ${12 / Math.sqrt(zoom)}px system-ui, -apple-system, sans-serif`;
           ctx.textAlign = "center";
           ctx.textBaseline = "top";

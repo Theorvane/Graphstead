@@ -1,0 +1,5 @@
+# Local desktop connector. Only app has access to the request directory.
+services:
+  app:
+    volumes:
+      - ./data/codex-bridge:/run/graphstead-codex

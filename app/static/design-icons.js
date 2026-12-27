@@ -1,6 +1,21 @@
 /* Original icon set. 20px grid, 1.6 stroke, round caps, currentColor.
    A bar with an arrow means a link direction; lines snapping to a bar means automatic organization. */
 window.ICONS={
+spark:['M8 3Q8 10 1.5 10Q8 10 8 17Q8 10 14.5 10Q8 10 8 3ZM15 2v5m-2.5-2.5h5','AI'],
+plugin:['M3 4h5a2 2 0 1 1 4 0h4v5a2 2 0 1 1 0 4v4h-5a2 2 0 1 0-4 0H3v-5a2 2 0 1 0 0-4Z','Plugin'],
+calendar:['M3 5h14v12H3zM3 9h14M6 3v4m8-4v4','Calendar'],
+shuffle:['M3 6h2c4 0 6 8 10 8h2m-2-2 2 2-2 2M3 14h2q2 0 3-2m4-4q1-2 3-2h2m-2-2 2 2-2 2','Shuffle'],
+image:['M3 3h14v14H3zM3 14l4-4 3 3 3-4 4 5M7 7h.1','Image'],
+star:['M10 2l2.5 5 5.5.8-4 4 .9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-4L7.5 7Z','Star'],
+book:['M10 5Q6 2 2 4v12q4-2 8 1 4-3 8-1V4q-4-2-8 1v12','Book'],
+globe:['M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0M2 10h16M10 2q-6 8 0 16 6-8 0-16','Globe'],
+focus:['M3 7V3h4m6 0h4v4m0 6v4h-4M7 17H3v-4M13 10a3 3 0 1 1-6 0 3 3 0 1 1 6 0','Focus'],
+pen:['M3 17l1-4L14 3l3 3L7 16zM12 5l3 3','Write'],
+box:['M3 4h14v12H3z','Box'],
+bolt:['M11 2 4 11h5l-1 7 8-10h-6z','Bolt'],
+board:['M3 4h5v12H3zM12 4h5v8h-5z','Board'],
+grid:['M3 3h5v5H3zM12 3h5v5h-5zM3 12h5v5H3zM12 12h5v5h-5z','Gallery'],
+
 panelLeft:["M3 4.5A1.5 1.5 0 0 1 4.5 3h11A1.5 1.5 0 0 1 17 4.5v11a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 15.5zM7.5 3v14","왼쪽 사이드바"],
 panelRight:["M3 4.5A1.5 1.5 0 0 1 4.5 3h11A1.5 1.5 0 0 1 17 4.5v11a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 3 15.5zM12.5 3v14","오른쪽 사이드바"],
 pin:["M7 3h6l-1 5 3 3H5l3-3zM10 11v6","Pin"],account:["M13 6a3 3 0 1 1-6 0 3 3 0 0 1 6 0M4 17v-2a6 6 0 0 1 12 0v2","Account"],

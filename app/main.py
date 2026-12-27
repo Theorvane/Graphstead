@@ -91,7 +91,7 @@ def credential_route(request):
 async def invalid_request(request,error):
     # Framework errors include raw input/body by default. Never serialize or log
     # those error objects on credential routes, even before route admission.
-    if credential_route(request):
+    if credential_route(request) or request.url.path in ('/api/agent/settings','/api/agent/test'):
         return JSONResponse({'detail':'Invalid authentication request'},422)
     return await request_validation_exception_handler(request,error)
 

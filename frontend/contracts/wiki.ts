@@ -109,6 +109,7 @@ export interface Backlink {
   kind: string;
 }
 export interface ClientOptions {
+  signal?: AbortSignal;
   method?: "GET" | "POST" | "PUT" | "DELETE";
   headers?: Record<string, string>;
   body?: unknown;

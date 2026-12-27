@@ -17,7 +17,7 @@ PROP_ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,47}$')
 
 STARTER_TEMPLATES = {
     'tasks': {
-        'icon': '✅',
+        'icon': 'i:check',
         'default_view': 'board',
         'properties': [
             {
@@ -45,13 +45,13 @@ STARTER_TEMPLATES = {
             {'id': 'done', 'name': '완료', 'type': 'checkbox'},
         ],
         'sample_rows': [
-            {'title': 'LLM Wiki 아키텍처 정리', 'icon': '🧠', 'values': {'status': '진행 중', 'priority': '높음', 'done': False}},
-            {'title': 'MCP 도구 권한 점검', 'icon': '🔐', 'values': {'status': '할 일', 'priority': '보통', 'done': False}},
-            {'title': '첫 지식 베이스 세팅', 'icon': '✨', 'values': {'status': '완료', 'priority': '낮음', 'done': True}},
+            {'title': 'LLM Wiki 아키텍처 정리', 'icon': 'i:sense', 'values': {'status': '진행 중', 'priority': '높음', 'done': False}},
+            {'title': 'MCP 도구 권한 점검', 'icon': 'i:lock', 'values': {'status': '할 일', 'priority': '보통', 'done': False}},
+            {'title': '첫 지식 베이스 세팅', 'icon': 'i:spark', 'values': {'status': '완료', 'priority': '낮음', 'done': True}},
         ],
     },
     'wiki_hub': {
-        'icon': '📚',
+        'icon': 'i:book',
         'default_view': 'gallery',
         'properties': [
             {
@@ -79,12 +79,12 @@ STARTER_TEMPLATES = {
             {'id': 'source', 'name': '출처 URL', 'type': 'url'},
         ],
         'sample_rows': [
-            {'title': 'Graphstead RAG 파이프라인 개요', 'icon': '✨', 'cover': 'gradient-ocean', 'values': {'category': '가이드', 'status': '확정', 'tags': ['RAG', 'Wiki']}},
-            {'title': '지식 그래프 설계 원칙', 'icon': '🕸️', 'cover': 'gradient-aurora', 'values': {'category': '개념', 'status': '검토 중', 'tags': ['Wiki']}},
+            {'title': 'Graphstead RAG 파이프라인 개요', 'icon': 'i:spark', 'cover': 'gradient-ocean', 'values': {'category': '가이드', 'status': '확정', 'tags': ['RAG', 'Wiki']}},
+            {'title': '지식 그래프 설계 원칙', 'icon': 'i:links', 'cover': 'gradient-aurora', 'values': {'category': '개념', 'status': '검토 중', 'tags': ['Wiki']}},
         ],
     },
     'blank': {
-        'icon': '🗃️',
+        'icon': 'i:table',
         'default_view': 'table',
         'properties': [
             {
@@ -112,7 +112,7 @@ def migrate_databases(c):
         id uuid PRIMARY KEY,
         workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
         name text NOT NULL,
-        icon text NOT NULL DEFAULT '🗃️',
+        icon text NOT NULL DEFAULT 'i:table',
         description text NOT NULL DEFAULT '',
         properties jsonb NOT NULL DEFAULT '[]'::jsonb,
         default_view text NOT NULL DEFAULT 'table' CHECK(default_view IN ('table','board','gallery','list')),
@@ -481,5 +481,5 @@ def register_databases_api(app, current, write_guard):
         with mutation(scope, False) as c:
             c.execute('UPDATE database_rows SET note_id=%s, updated=now() WHERE id=%s', (note_id, rid))
             if cur['icon'] or cur['cover']:
-                c.execute('UPDATE notes SET icon=%s, cover=%s WHERE id=%s', (cur['icon'], cur['cover'], note_id))
+                c.execute('UPDATE notes SET icon=%s, cover=%s WHERE id=%s', (cur['icon'].removeprefix('e:'), cur['cover'], note_id))
         return {'note_id': note_id}

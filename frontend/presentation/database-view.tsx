@@ -1,3 +1,4 @@
+import { ContentIcon, databaseIcon } from "./content-icon";
 import React, { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
@@ -10,7 +11,7 @@ import type {
   DatabaseViewType,
   WikiClient,
 } from "../contracts/wiki";
-import { COVER_PRESETS } from "./page-cover";
+import { COVER_PRESETS, IconPickerMenu } from "./page-cover";
 import { errorMessage } from "./events";
 
 function Icon({ name }: { name: string }) {
@@ -75,18 +76,18 @@ export function CreateDatabasePanel({
       <div className="db-tpl-grid" role="radiogroup" aria-label={t("database.templateLabel")}>
         {(
           [
-            ["tasks", "✅", t("database.tplTasks"), t("database.tplTasksDesc")],
-            ["wiki_hub", "📚", t("database.tplWikiHub"), t("database.tplWikiHubDesc")],
-            ["blank", "🗃️", t("database.tplBlank"), t("database.tplBlankDesc")],
+            ["tasks", "check", t("database.tplTasks"), t("database.tplTasksDesc")],
+            ["wiki_hub", "book", t("database.tplWikiHub"), t("database.tplWikiHubDesc")],
+            ["blank", "table", t("database.tplBlank"), t("database.tplBlankDesc")],
           ] as const
-        ).map(([key, emoji, title, desc]) => (
+        ).map(([key, symbol, title, desc]) => (
           <button
             key={key}
             type="button"
             className={"db-tpl-card" + (template === key ? " active" : "")}
             onClick={() => setTemplate(key)}
           >
-            <span className="db-tpl-emoji">{emoji}</span>
+            <span className="db-tpl-emoji"><Icon name={symbol} /></span>
             <b>{title}</b>
             <span className="share-sub">{desc}</span>
           </button>
@@ -189,7 +190,7 @@ export function DatabaseView({
     }
   }
 
-  async function updateRow(rowId: string, patch: { title?: string; values?: Record<string, unknown> }) {
+  async function updateRow(rowId: string, patch: { title?: string; icon?: string; values?: Record<string, unknown> }) {
     if (!canEdit) return;
     try {
       await api(`/databases/${database.id}/rows/${rowId}`, {
@@ -363,11 +364,23 @@ export function DatabaseView({
     }));
   }, [groupProp, visibleRows, t]);
 
+  function iconControl(value: string, onChange: (next: string) => void, row = false) {
+    const selected = databaseIcon(value);
+    const content = <ContentIcon value={selected} fallback={row ? "note" : "table"} />;
+    const cls = row ? "page-emoji" : "db-hero-icon";
+    if (!canEdit) return <span className={cls}>{content}</span>;
+    return <IconPickerMenu
+      icon={selected.startsWith("e:") ? selected.slice(2) : selected}
+      onSelect={(next) => onChange(databaseIcon(next) === next ? next : "e:" + next)}
+      trigger={<button type="button" className={cls} aria-label={t("notion.chooseIcon")}>{content}</button>}
+    />;
+  }
+
   return (
     <div className="db-shell">
       <header className="db-header">
         <div className="db-title-row">
-          <span className="db-hero-icon">{database.icon || "🗃️"}</span>
+          {iconControl(database.icon, (icon) => void saveDbPatch({ icon }))}
           <input
             className="db-title-input"
             value={editingTitle}
@@ -407,8 +420,8 @@ export function DatabaseView({
             {(
               [
                 ["table", "table", t("database.viewTable")],
-                ["board", "folder", t("database.viewBoard")],
-                ["gallery", "note", t("database.viewGallery")],
+                ["board", "board", t("database.viewBoard")],
+                ["gallery", "grid", t("database.viewGallery")],
                 ["list", "list", t("database.viewList")],
               ] as const
             ).map(([v, ic, label]) => (
@@ -542,7 +555,7 @@ export function DatabaseView({
                   <tr key={row.id}>
                     <td className="db-cell-title">
                       <div className="db-title-cell-inner">
-                        {row.icon && <span className="page-emoji">{row.icon}</span>}
+                        {iconControl(row.icon, (icon) => void updateRow(row.id, { icon }), true)}
                         <input
                           className="db-cell-input title"
                           defaultValue={row.title}
@@ -559,7 +572,7 @@ export function DatabaseView({
                           className="db-open-page-btn"
                           onClick={() => void openAsWikiPage(row)}
                         >
-                          {t("database.openPage")} ↗
+                          {t("database.openPage")} <Icon name="open" />
                         </button>
                       </div>
                     </td>
@@ -638,7 +651,7 @@ export function DatabaseView({
                       >
                         <div className="db-card-title-row">
                           <span>
-                            {row.icon ? `${row.icon} ` : ""}
+                            <ContentIcon value={databaseIcon(row.icon)} />
                             <b>{row.title}</b>
                           </span>
                           <button
@@ -646,7 +659,7 @@ export function DatabaseView({
                             className="db-open-page-btn always"
                             onClick={() => void openAsWikiPage(row)}
                           >
-                            ↗
+                            <Icon name="open" />
                           </button>
                         </div>
                         <div className="db-card-props">
@@ -668,7 +681,7 @@ export function DatabaseView({
                               if (p.type === "checkbox") {
                                 return (
                                   <span key={p.id} className="share-sub">
-                                    {v ? "☑" : "☐"} {p.name}
+                                    <Icon name={v ? "check" : "box"} /> {p.name}
                                   </span>
                                 );
                               }
@@ -713,7 +726,7 @@ export function DatabaseView({
                     className="db-gallery-cover"
                     style={bg ? { background: bg } : undefined}
                   >
-                    <span className="db-gallery-emoji">{row.icon || "📄"}</span>
+                    <span className="db-gallery-emoji"><ContentIcon value={databaseIcon(row.icon)} /></span>
                   </div>
                   <div className="db-gallery-body">
                     <b>{row.title}</b>
@@ -767,7 +780,7 @@ export function DatabaseView({
           <ul className="db-list">
             {visibleRows.map((row) => (
               <li key={row.id} className="db-list-row" onClick={() => void openAsWikiPage(row)}>
-                <span className="page-emoji">{row.icon || "📄"}</span>
+                <span className="page-emoji"><ContentIcon value={databaseIcon(row.icon)} /></span>
                 <b className="db-list-title">{row.title}</b>
                 <div className="db-list-meta">
                   {database.properties

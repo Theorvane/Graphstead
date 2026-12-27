@@ -27,7 +27,7 @@ MARKETPLACE_CATALOG = [
         'version': '1.2.0',
         'author': 'Graphstead Core',
         'category': 'productivity',
-        'icon': '📅',
+        'icon': 'i:calendar',
         'verified': True,
         'default_enabled': True,
         'name': {'ko': '데일리 노트', 'en': 'Daily Notes'},
@@ -43,7 +43,7 @@ MARKETPLACE_CATALOG = [
         'version': '1.1.0',
         'author': 'Graphstead Core',
         'category': 'writing',
-        'icon': '🧩',
+        'icon': 'i:plugin',
         'verified': True,
         'default_enabled': True,
         'name': {'ko': '템플릿 엔진', 'en': 'Templates'},
@@ -59,7 +59,7 @@ MARKETPLACE_CATALOG = [
         'version': '1.0.4',
         'author': 'Graphstead Core',
         'category': 'editor',
-        'icon': '🔢',
+        'icon': 'i:word',
         'verified': True,
         'default_enabled': True,
         'name': {'ko': '단어 수 · 백링크 카운터', 'en': 'Word Count & Backlinks'},
@@ -75,7 +75,7 @@ MARKETPLACE_CATALOG = [
         'version': '1.1.2',
         'author': 'Graphstead Core',
         'category': 'navigation',
-        'icon': '🏷️',
+        'icon': 'i:hash',
         'verified': True,
         'default_enabled': True,
         'name': {'ko': '태그 탐색기', 'en': 'Tag Explorer'},
@@ -91,7 +91,7 @@ MARKETPLACE_CATALOG = [
         'version': '1.0.3',
         'author': 'Graphstead Core',
         'category': 'graph',
-        'icon': '🔗',
+        'icon': 'i:link',
         'verified': True,
         'default_enabled': True,
         'name': {'ko': '연결되지 않은 언급', 'en': 'Unlinked Mentions'},
@@ -107,7 +107,7 @@ MARKETPLACE_CATALOG = [
         'version': '1.0.1',
         'author': 'Graphstead Core',
         'category': 'navigation',
-        'icon': '🎲',
+        'icon': 'i:shuffle',
         'verified': True,
         'default_enabled': False,
         'name': {'ko': '랜덤 노트', 'en': 'Random Note'},
@@ -123,7 +123,7 @@ MARKETPLACE_CATALOG = [
         'version': '1.3.0',
         'author': 'Graphstead AI',
         'category': 'ai',
-        'icon': '✨',
+        'icon': 'i:spark',
         'verified': True,
         'default_enabled': True,
         'name': {'ko': 'LLM Wiki · RAG 프롬프트 팩', 'en': 'LLM Wiki & RAG Prompt Pack'},
@@ -139,7 +139,7 @@ MARKETPLACE_CATALOG = [
         'version': '1.0.2',
         'author': 'Graphstead Community',
         'category': 'editor',
-        'icon': '🧘',
+        'icon': 'i:focus',
         'verified': True,
         'default_enabled': False,
         'name': {'ko': '집중 글쓰기 모드', 'en': 'Focus Writing Mode'},
@@ -209,7 +209,7 @@ def validate_custom_manifest(manifest: dict) -> dict:
     version = manifest.get('version', '1.0.0')
     if not isinstance(version, str) or not re.fullmatch(r'[0-9A-Za-z._-]{1,24}', version):
         raise ValueError('Invalid plugin version')
-    icon = manifest.get('icon', '🔌')
+    icon = manifest.get('icon', 'i:plugin')
     if not isinstance(icon, str) or len(icon) > 8:
         raise ValueError('Plugin icon must be a short emoji or symbol')
     category = manifest.get('category', 'custom')
@@ -263,7 +263,7 @@ def validate_custom_manifest(manifest: dict) -> dict:
         'description': description.strip(),
         'author': author.strip(),
         'version': version,
-        'icon': icon or '🔌',
+        'icon': icon or 'i:plugin',
         'category': category,
         'commands': commands,
         'themeVars': theme_vars,

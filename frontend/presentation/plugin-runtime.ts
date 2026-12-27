@@ -10,7 +10,7 @@ export interface TemplateDef {
 export const BUILTIN_TEMPLATES: TemplateDef[] = [
   {
     id: "meeting",
-    icon: "📝",
+    icon: "pen",
     name: { ko: "회의록", en: "Meeting Notes" },
     body: {
       ko: "## 회의 개요\n- 날짜: {{date}}\n- 참석자: \n\n## 안건\n- \n\n## 결정 사항\n- \n\n## 액션 아이템\n- [ ] \n",
@@ -19,7 +19,7 @@ export const BUILTIN_TEMPLATES: TemplateDef[] = [
   },
   {
     id: "zettelkasten",
-    icon: "🧠",
+    icon: "sense",
     name: { ko: "제텔카스텐 영구 메모", en: "Zettelkasten Note" },
     body: {
       ko: "## 핵심 아이디어\n> {{title}}의 핵심 명제를 한 문장으로 정리하세요.\n\n## 근거 및 맥락\n- \n\n## 연결된 노트\n- \n\n## 출처\n- ({{date}}) \n",
@@ -28,7 +28,7 @@ export const BUILTIN_TEMPLATES: TemplateDef[] = [
   },
   {
     id: "project-spec",
-    icon: "🚀",
+    icon: "bolt",
     name: { ko: "프로젝트 기획서", en: "Project Spec" },
     body: {
       ko: "## 목표\n\n## 배경 및 문제 정의\n\n## 범위 (In / Out)\n- 포함: \n- 제외: \n\n## 마일스톤\n- [ ] 설계 완료 ({{date}})\n- [ ] 구현 및 검증\n",
@@ -37,7 +37,7 @@ export const BUILTIN_TEMPLATES: TemplateDef[] = [
   },
   {
     id: "rag-summary",
-    icon: "✨",
+    icon: "spark",
     name: { ko: "RAG 지식 카드", en: "RAG Knowledge Card" },
     body: {
       ko: "## 요약\n\n## 핵심 개념\n- **개념 1**: \n\n## 자주 묻는 질문 (Q&A)\n- **Q.** \n  - **A.** \n\n## 메타데이터\n- 작성일: {{date}}\n",

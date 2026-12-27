@@ -1,3 +1,4 @@
+import { ContentIcon, iconNames } from "./content-icon";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
@@ -84,32 +85,47 @@ export function IconPickerMenu({
 }: {
   icon?: string;
   trigger: React.ReactNode;
-  onSelect: (emoji: string) => void;
+  onSelect: (value: string) => void;
 }) {
   const { t } = useTranslation();
+  const [emojiMode, setEmojiMode] = React.useState(false);
+  const choices = emojiMode ? EMOJI_PRESETS : iconNames;
   return (
-    <Menu.Root>
+    <Menu.Root onOpenChange={(open) => { if (open) setEmojiMode(false); }}>
       <Menu.Trigger asChild>{trigger}</Menu.Trigger>
       <Menu.Portal>
-        <Menu.Content className="pop emoji-picker" align="start" sideOffset={6}>
+        <Menu.Content className="pop emoji-picker" align="start" sideOffset={6} collisionPadding={10}
+          aria-label={t("notion.chooseIcon")}>
           <div className="emoji-picker-head">
-            <span className="lab">{t("notion.chooseIcon")}</span>
+            <div className="seg">
+              {[false, true].map((mode) => (
+                <Menu.Item key={String(mode)} asChild onSelect={(event) => {
+                  event.preventDefault();
+                  setEmojiMode(mode);
+                }}>
+                  <button type="button" aria-pressed={mode === emojiMode}>
+                    {mode ? t("notion.emojis") : t("notion.icons")}
+                  </button>
+                </Menu.Item>
+              ))}
+            </div>
             {icon && (
-              <button type="button" className="btn emoji-remove" onClick={() => onSelect("")}>
+              <Menu.Item className="btn emoji-remove" onSelect={() => onSelect("")}>
                 {t("notion.removeIcon")}
-              </button>
+              </Menu.Item>
             )}
           </div>
           <div className="emoji-grid">
-            {EMOJI_PRESETS.map((emoji) => (
-              <Menu.Item
-                key={emoji}
-                className={"emoji-cell" + (icon === emoji ? " active" : "")}
-                onSelect={() => onSelect(emoji)}
-              >
-                {emoji}
-              </Menu.Item>
-            ))}
+            {choices.map((choice) => {
+              const value = emojiMode ? choice : "i:" + choice;
+              return (
+                <Menu.Item key={value} aria-label={choice} title={choice}
+                  className={"emoji-cell" + (icon === value ? " active" : "")}
+                  onSelect={() => onSelect(value)}>
+                  <ContentIcon value={value} />
+                </Menu.Item>
+              );
+            })}
           </div>
         </Menu.Content>
       </Menu.Portal>

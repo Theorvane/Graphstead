@@ -1,3 +1,4 @@
+import { ContentIcon } from "./content-icon";
 import React, { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { NoteSummary } from "../contracts/wiki";
@@ -58,7 +59,7 @@ export function WikiLinkPickerPanel({
             >
               {n.icon ? (
                 <span className="page-emoji" aria-hidden="true">
-                  {n.icon}
+                  <ContentIcon value={n.icon} />
                 </span>
               ) : (
                 <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon("note") }} />
@@ -106,7 +107,7 @@ export function SubpageStrip({
           >
             {child.icon ? (
               <span className="page-emoji" aria-hidden="true">
-                {child.icon}
+                <ContentIcon value={child.icon} />
               </span>
             ) : (
               <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon("note") }} />

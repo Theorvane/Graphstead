@@ -1,3 +1,4 @@
+import { ContentIcon } from "./content-icon";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
@@ -170,7 +171,7 @@ export function PublicShareView({
           <div className="pub-invite-card">
             <div className="pub-invite-icon">
               {data.note_icon ? (
-                <span className="pub-invite-emoji">{data.note_icon}</span>
+                <span className="pub-invite-emoji"><ContentIcon value={data.note_icon} /></span>
               ) : (
                 <Icon name="link" />
               )}
@@ -249,7 +250,7 @@ export function PublicShareView({
                   /
                 </span>
                 <span className="pub-title">
-                  {activeNote.icon ? `${activeNote.icon} ` : ""}
+                  {activeNote.icon ? `$<ContentIcon value={activeNote.icon} /> ` : ""}
                   {activeNote.title}
                 </span>
               </>
@@ -323,7 +324,7 @@ export function PublicShareView({
                       )}
                       {n.icon ? (
                         <span className="page-emoji" aria-hidden="true">
-                          {n.icon}
+                          <ContentIcon value={n.icon} />
                         </span>
                       ) : (
                         <Icon name="note" />
@@ -357,7 +358,7 @@ export function PublicShareView({
                         "page-hero-icon pub-hero-icon" + (activeNote.cover ? " over-cover" : "")
                       }
                     >
-                      {activeNote.icon}
+                      <ContentIcon value={activeNote.icon} />
                     </div>
                   )}
                   <h1 className="pub-page-title">{activeNote.title}</h1>
