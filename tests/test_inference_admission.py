@@ -1,5 +1,6 @@
 """Finite model-free OS admission/resource probes; not blanket model load proof."""
 import contextlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -10,11 +11,63 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from app.infra import inference_admission as admission
 from app.infra import embedding_runtime as runtime
 
 REPO = str(Path(__file__).resolve().parent.parent)
+
+
+def child_stopped(status):
+    """Observe proc once: disappearance during open/read is expected after kill."""
+    try:
+        text = status.read_text()
+    except (FileNotFoundError, ProcessLookupError) as error:
+        if ((isinstance(error, FileNotFoundError) and error.errno == errno.ENOENT)
+                or (isinstance(error, ProcessLookupError) and error.errno == errno.ESRCH)):
+            return True
+        raise
+    # comm is parenthesized and may contain spaces/parentheses. Its contents
+    # must not be mistaken for the kernel state field following the final ')'.
+    _, separator, tail = text.rpartition(')')
+    fields = tail.split()
+    if not separator or not fields or len(fields[0]) != 1:
+        raise ValueError('Malformed proc stat observation')
+    return fields[0] == 'Z'
+
+
+class ProcessObservation(unittest.TestCase):
+    def test_disappearance_during_read_accepts_only_missing_or_no_process(self):
+        for error in (FileNotFoundError(errno.ENOENT, 'gone'), ProcessLookupError(errno.ESRCH, 'gone')):
+            with self.subTest(error=type(error).__name__):
+                status = Mock(spec=Path)
+                status.read_text.side_effect = error
+                self.assertTrue(child_stopped(status))
+                status.read_text.assert_called_once_with()
+                status.exists.assert_not_called()
+
+    def test_permission_and_other_io_failures_are_not_termination(self):
+        for error in (PermissionError(errno.EACCES, 'denied'), OSError(errno.EIO, 'I/O failure'),
+                      OSError(errno.ESTALE, 'stale handle'), FileNotFoundError(errno.EIO, 'unexpected code'),
+                      ProcessLookupError(errno.EACCES, 'unexpected code')):
+            with self.subTest(error=type(error).__name__):
+                status = Mock(spec=Path)
+                status.read_text.side_effect = error
+                with self.assertRaises(type(error)) as failure:child_stopped(status)
+                self.assertIs(failure.exception, error)
+
+    def test_live_states_do_not_pass_and_zombie_state_does(self):
+        for state in ('R', 'S', 'D', 'T', 't', 'I', 'Z'):
+            with self.subTest(state=state):
+                status = Mock(spec=Path)
+                status.read_text.return_value = '123 (worker Z with ) parentheses) '+state+' 1 2 3'
+                self.assertEqual(child_stopped(status), state == 'Z')
+
+    def test_malformed_observations_fail_instead_of_passing(self):
+        for text in ('', '123 without delimiter', '123 (worker)', '123 (worker) ZZ 1'):
+            with self.subTest(text=text):
+                status = Mock(spec=Path);status.read_text.return_value = text
+                with self.assertRaises(ValueError):child_stopped(status)
 
 
 class Admission(unittest.TestCase):
@@ -110,7 +163,7 @@ class LinuxResourceFaults(unittest.TestCase):
                 end=time.monotonic()+3
                 while time.monotonic()<end:
                     status=Path('/proc/'+str(grandchild)+'/stat')
-                    if not status.exists() or status.read_text().split()[2]=='Z':break
+                    if child_stopped(status):break
                     time.sleep(.01)
                 else:self.fail('native work survived parent death')
                 with patch.object(admission,'SLOT_ROOT',root),admission.admit(),admission.admit():pass
