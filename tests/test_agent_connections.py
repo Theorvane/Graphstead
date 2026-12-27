@@ -49,6 +49,16 @@ class ConnectionTests(unittest.TestCase):
             self.assertEqual(agent._prepare_key(existing, 'https://other.invalid', None), '')
             self.assertEqual(agent._prepare_key(existing, existing['base_url'], ''), '')
 
+    def test_finish_reason_requires_a_confirmed_stop_for_replace(self):
+        choice = {'message': {'content': 'Example'}}
+        for reason in (False, 0, [], {}):
+            with self.assertRaises(agent.ModelFailure):
+                agent._choice_text(dict(choice, finish_reason=reason))
+        for data in (choice, dict(choice, finish_reason=None), dict(choice, finish_reason='')):
+            self.assertIsInstance(agent._choice_text(data), agent.UnconfirmedText)
+        for reason in ('STOP', 'eos', 'end_turn'):
+            self.assertIs(type(agent._choice_text(dict(choice, finish_reason=reason))), str)
+
     def test_probe_http_and_error_sanitization(self):
         with HTTPServer(('127.0.0.1', 0), Provider) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
