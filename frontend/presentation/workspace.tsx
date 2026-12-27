@@ -1536,8 +1536,32 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               disabled={!note || saving}
               data-dirty={dirty || conflict ? "true" : undefined}
             >
-              <Icon name={conflict ? "warn" : saving ? "clock" : dirty ? "manual" : "ok"} />
-              <span>{conflict ? T.conflict : saving ? T.saving : dirty ? T.dirty : T.saved}</span>
+              <Icon
+                name={
+                  !note
+                    ? "note"
+                    : conflict
+                      ? "warn"
+                      : saving
+                        ? "clock"
+                        : dirty || !note.id
+                          ? "manual"
+                          : "ok"
+                }
+              />
+              <span>
+                {!note
+                  ? "No page"
+                  : conflict
+                    ? T.conflict
+                    : saving
+                      ? T.saving
+                      : dirty
+                        ? T.dirty
+                        : note.id
+                          ? T.saved
+                          : "Draft"}
+              </span>
             </button>
             <Button
               className="access-state"
@@ -1581,7 +1605,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   <Menu.Item
                     className="it"
                     disabled={!note}
-                    onSelect={() => document.getElementById("note-title")?.focus()}
+                    onSelect={() => {
+                      setView("doc");
+                      requestAnimationFrame(() => document.getElementById("note-title")?.focus());
+                    }}
                   >
                     <Icon name="manual" /> Edit page title
                   </Menu.Item>

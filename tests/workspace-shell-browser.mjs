@@ -82,6 +82,11 @@ try {
   check("search dismissal restores trigger focus", read('document.activeElement.matches(".find")'));
   click('[aria-label="Toggle knowledge inspector"]');
   check("inspector opens without navigation", read('document.querySelector("#context").getBoundingClientRect().width > 0'));
+  click('#context .full-width'); run("wait", "--selector", ".flow.big");
+  click('[aria-label="Page menu"]'); click('[role="menuitem"]:nth-child(2)');
+  run("wait", "--selector", "#note-title");
+  check("edit title returns from graph view to the document", read('!document.querySelector(".flow.big")'));
+  check("edit title from graph focuses the real title field", read('document.activeElement.id === "note-title"'));
   click('[aria-label="Toggle knowledge inspector"]');
   check("unsupported access action is honest and disabled", read('document.querySelector(".access-state").disabled && document.querySelector(".access-state").title.includes("not available")'));
   const before = JSON.parse(run("eval", "--expression", `(async()=>JSON.stringify(await (await fetch('/api/notes/${target}')).json()))()`).result);
@@ -145,6 +150,7 @@ try {
   run("wait", "--selector", "#blocks.empty-document [contenteditable=true]");
   check("new page shows the genuine empty editor and prompt", read('document.querySelector("#note-title").value === "" && document.querySelector(".page-prompt").textContent.includes("Start writing")'));
   check("new page focuses its title", read('document.activeElement.id === "note-title"'));
+  check("new unsaved page reports Draft rather than Saved", read('document.querySelector(".save").textContent.includes("Draft")'));
   click('.pinned-page'); run("wait", "--selector", "#blocks");
   run("goto", "--url", `${base}/?note=${target}`); run("wait", "--selector", "#blocks");
   check("pins are session-view memory and do not survive reload", read('document.querySelectorAll(".pinned-page").length === 0'));
