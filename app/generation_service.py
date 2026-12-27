@@ -1,0 +1,71 @@
+"""Workspace-owner generation controls; stage data is never a payload API."""
+from uuid import uuid4
+from fastapi import HTTPException
+from .store import db, embedding_version
+from . import index_generations as generations
+from .workspace_migration import POLICY_LOCK
+from .infra.embedding_runtime import batch_size
+
+
+def status(scope):
+    with db() as c:
+        c.execute("SET LOCAL lock_timeout='3s'")
+        c.execute("SET LOCAL statement_timeout='30s'")
+        c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
+        scope.authenticate(c); scope.admin(c)
+        wid = scope.principal.workspace_id
+        current = generations.active(c, wid)
+        rows = c.execute('''SELECT g.id,g.model_version,g.batch_size,g.status,g.created,g.published,count(s.note_id) AS staged
+          FROM index_generations g LEFT JOIN index_generation_sources s ON s.generation_id=g.id
+          WHERE g.workspace_id=%s GROUP BY g.id ORDER BY g.created''', (wid,)).fetchall()
+        try: local_models = {str(profile):embedding_version(profile=profile) for profile in (8,16,32)}
+        except (OSError, RuntimeError): local_models = {}
+        scope.stamp(c)
+        return {'active': current['id'] if current else None, 'generations': rows, 'local_model_versions': local_models,
+                'limits': {'generations': generations.MAX_GENERATIONS, 'notes': generations.MAX_NOTES, 'source_bytes': generations.MAX_BYTES}}
+
+
+def control(body, scope):
+    action = body.get('action')
+    if action not in ('build', 'publish', 'rollback', 'discard'):
+        raise ValueError('Generation action must be build/publish/rollback/discard')
+    wid = scope.principal.workspace_id
+    with db() as c:
+        c.execute("SET LOCAL lock_timeout='3s'")
+        c.execute("SET LOCAL statement_timeout='30s'")
+        c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+        scope.authenticate(c); scope.admin(c)
+        current = generations.active(c, wid)
+        if body.get('expected_active') != (str(current['id']) if current else None):
+            raise HTTPException(409, 'Published generation changed')
+        if action == 'build':
+            profile = batch_size(body.get('batch_size'))
+            model = embedding_version(profile=profile)
+            if body.get('model_version') != model: raise HTTPException(409, 'Local model fingerprint changed')
+            if generations.building(c, wid): raise HTTPException(409, 'Generation build already exists')
+            if c.execute('SELECT count(*) AS n FROM index_generations WHERE workspace_id=%s', (wid,)).fetchone()['n'] >= generations.MAX_GENERATIONS:
+                raise HTTPException(409, 'Discard a retired generation before building')
+            generations.sources(c, wid)
+            if not current: current = generations.ensure_active(c, wid, model,profile)
+            if current: generations.capture_current(c, current)
+            gid = str(uuid4())
+            c.execute("INSERT INTO index_generations(id,workspace_id,model_version,batch_size,status) VALUES(%s,%s,%s,%s,'building')", (gid, wid, model,profile))
+            generations.create_stage(c, gid)
+            c.execute('''INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE workspace_id=%s
+              ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,error=NULL,next_try=now()''', (wid,))
+        else:
+            try: gid = str(generations.UUID(str(body.get('generation_id'))))
+            except ValueError: raise ValueError('Valid generation ID required') from None
+            selected = c.execute('SELECT * FROM index_generations WHERE id=%s AND workspace_id=%s', (gid, wid)).fetchone()
+            if not selected: raise HTTPException(404, 'Generation not found')
+            if action == 'discard':
+                if selected['status'] == 'published': raise HTTPException(409, 'Cannot discard the published generation')
+                c.execute(f'DROP SCHEMA {generations.schema(gid)} CASCADE')
+                c.execute('DELETE FROM index_generations WHERE id=%s', (gid,))
+            else:
+                expected = 'building' if action == 'publish' else 'retired'
+                if selected['status'] != expected: raise HTTPException(409, 'Generation lifecycle changed')
+                if selected['model_version'] != embedding_version(profile=selected['batch_size']): raise HTTPException(409, 'Restore the matching local model before publication')
+                generations.publish(c, selected)
+        scope.stamp(c)
+    return {'ok': True, 'generation_id': gid}

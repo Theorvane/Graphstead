@@ -57,3 +57,7 @@ def migrate(c):
         from .knowledge_migration import migrate as migrate_knowledge
         migrate_knowledge(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(10)')
+    if 11 not in done:
+        from .index_generations import migrate as migrate_generations
+        migrate_generations(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(11)')

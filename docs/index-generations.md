@@ -41,6 +41,33 @@ it must fail closed rather than expose stale or less-restricted output. Generati
 and staging state survive restart, and publication failure rolls back atomically.
 Canonical UUIDs, Markdown bytes/history, jobs semantics and manual data are unchanged.
 
+Implemented storage uses durable UUID-named projection schemas, not another queue
+or canonical store. The worker targets either the active projection or the one
+building generation. A transaction-local internal writer fence rejects unfenced
+older projection writers. Migration 11 leaves canonical notes/objects/history and
+current projections intact, with an uninitialized baseline for ambiguous legacy
+models. Coordinated backend-version rollout is required before transitions; this
+does not authorize rollout or an automatic schema downgrade. Old projection-writer
+binaries deliberately fail closed. Per-workspace limits are four retained/building
+generations, 5,000 source rows and 32 MiB canonical body bytes per transition.
+
+`GET /api/workspace/index-generations` and POST on the same route require a live
+workspace owner (session/CSRF for POST). Controls use exact `expected_active` and
+`action: build|publish|rollback|discard`; build additionally binds the exact local
+`model_version` and one approved `batch_size` profile (8, 16 or default 32).
+Published/retired/building IDs are opaque workspace-scoped UUIDs. Discard cannot
+remove the active generation. Staged output is not exposed by a payload endpoint.
+Build and publication are explicit owner actions, not automatic source writes.
+
+These batch profiles use the same pinned model assets/384 dimensions/CPU provider;
+they permit a real configuration-generation transition without a substitute model
+or runtime download. Both query and worker select the persisted generation profile,
+and the profile is included in the expected parent/child model fingerprint.
+Queries spanning incompatible profiles fail unavailable. Search results identify
+their published index generation; canonical lexical fallback remains source-based.
+Publication also advances access_version so an A->B->A head cycle cannot bless a
+buffered response assembled before a switch.
+
 ## Native admission and safety evidence
 
 Use a bounded per-container admission budget shared by parent processes/threads,
@@ -50,6 +77,17 @@ manifest, CPU/address-space/output/wall limits and actual kill/reap behavior.
 Synthetic tests must distinguish CPU, address-space, output, wall, concurrency and
 restart effects; finite probes are not blanket native/model/capacity certification.
 No model/provider call or download is implicit in source tests or migration.
+
+The implementation admits at most two native processes per container through
+nonblocking OS file locks. Only the empty admission descriptor is inherited, so
+crashed parents cannot release capacity while their child still runs. Linux parent-
+death SIGKILL plus a parent-ID race check terminates orphan work; normal timeout
+kills/reaps the actual child. Native children retain 20 CPU seconds, 2 GiB address
+space, no cores, 32 MiB output-file limit and a 30-second parent wall bound. Unit
+probes separately exercise a tighter one-second CPU quota, denied native allocation,
+tighter output quota, parent death and cross-process admission. macOS cannot certify
+the Linux resource probes; skips are explicit. Full-stack model/load/partial-store
+evidence remains pending, and finite successful probes are not blanket certification.
 
 ## Issue 36 handoff (planning only)
 
