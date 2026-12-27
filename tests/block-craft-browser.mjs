@@ -9,7 +9,7 @@ import { readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import https from "node:https";
 import { once } from "node:events";
 import { join } from "node:path";
-import { randomBytes } from "node:crypto";
+import { randomBytes, createHash } from "node:crypto";
 
 const receipt = JSON.parse(readFileSync(process.env.GRAPHSTEAD_ACCEPTANCE_RECEIPT, "utf8"));
 const origin = new URL(receipt.origin);
@@ -275,6 +275,23 @@ try {
     check("real long-code save preserves every column and exact source neighbors",longSaved.body===prefix+"```javascript\r\n"+longLine+"Z\r\n```"+suffix);
     act("reload");wait('.blk[data-t="code"] [data-block-body] pre code');
     check("real long code survives reload without lost columns",read('document.querySelector(\'.blk[data-t="code"] [data-block-body] pre code\').textContent').trimEnd()===longLine+"Z");
+  }
+  if (!baseline && process.env.GRAPHSTEAD_A1_STATUS === "1") {
+    const body="\ufeff---\r\nkind: synthetic\r\n---\r\n\r\nCanonical integration Cafe\u0301.\r\n\r\n[[Synthetic target|Exact source]]\r\n";
+    const note=await api("POST","/notes",{title:"Synthetic M2 A1 status",body});created.push(note.id);
+    const before=await api("GET",`/notes/${note.id}`);let status,attempts=0;
+    const deadline=Date.now()+90000;
+    do {
+      status=await api("GET",`/notes/${note.id}/knowledge`);attempts++;
+      if(status.indexed&&status.state==="ready")break;
+      await new Promise(resolve=>setTimeout(resolve,250));
+    }while(Date.now()<deadline);
+    const after=await api("GET",`/notes/${note.id}`);
+    const digest=createHash("sha256").update(body,"utf8").digest("hex");
+    report.knowledgeStatus={revision:status.revision,indexed:status.indexed,state:status.state,projectionRevision:status.projection?.revision,bodyDigestMatches:status.projection?.content_sha256===digest,derivedEnabled:status.derived?.enabled,maxAttempts:status.max_attempts,polls:attempts};
+    check("A1 status reaches ready at the saved canonical revision",status.indexed&&status.state==="ready"&&status.revision===before.rev&&status.projection?.revision===before.rev);
+    check("A1 projection hashes the exact BOM CRLF wiki source",status.projection?.content_sha256===digest);
+    check("A1 indexing preserves source title revision and disabled derived work",after.body===body&&after.title===before.title&&after.rev===before.rev&&status.derived?.enabled===false&&status.max_attempts===6);
   }
   if (!baseline && process.env.GRAPHSTEAD_M2_LANGUAGE === "1") {
     const note=await api("POST","/notes",{title:"연구 日本語",body:"\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n다국어 language fixture.\r\n\r\n[[Synthetic target|별]]\r\n"});
