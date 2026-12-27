@@ -1,0 +1,251 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { build } from "../frontend/node_modules/esbuild/lib/main.js";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, dirname, resolve } from "node:path";
+import { pathToFileURL, fileURLToPath } from "node:url";
+
+// Bundle test modules together so all replicas use one exact Yjs constructor.
+const directory = await mkdtemp(join(tmpdir(), "graphstead-c2-unit-"));
+const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const result = await build({
+  stdin: {
+    contents: `export * from './frontend/adapters/web/collaboration-source.ts';
+      export * from './frontend/adapters/web/collaboration-session.ts';
+      export * from './frontend/adapters/web/collaboration-codec.ts';
+      export * from './frontend/adapters/web/collaboration-socket.ts';
+      export * as Y from 'yjs';`,
+    resolveDir: root,
+  },
+  nodePaths: [join(root, "frontend/node_modules")],
+  bundle: true, platform: "node", format: "esm", write: false,
+});
+const output = join(directory, "client.mjs");
+await writeFile(output, result.outputFiles[0].text);
+const { SourceReplica, SourceSlice, sourceDelta, scalarText, Y, CollaborationSession, encodeBytes, decodeBytes, connectCollaboration } = await import(pathToFileURL(output));
+test.after(async () => rm(directory, { recursive: true, force: true }));
+const epoch = "00000000-0000-4000-8000-000000000001";
+let sequence = 10;
+const operationId = () => `00000000-0000-4000-8000-${String(sequence++).padStart(12, "0")}`;
+const seed = (raw = "Alpha\r\n\r\nBeta") => {
+  const doc = new Y.Doc({ gc: false });
+  doc.getText("body").insert(0, raw);
+  doc.getText("title").insert(0, "Synthetic");
+  return Y.encodeStateAsUpdate(doc);
+};
+function client(persistence) {
+  const frames = [], states = [];
+  const session = new CollaborationSession({ epoch, operationId, send: (frame) => frames.push(JSON.parse(frame)), changed: (status) => states.push(status), persistence });
+  return { session, frames, states };
+}
+function ready(session, bytes = seed(), head = 0, writable = true) {
+  session.connected("synthetic-csrf");
+  session.receive(JSON.stringify({ type: "snapshot", epoch, head, part: 0, parts: 1, data: encodeBytes(bytes) }));
+  session.receive(JSON.stringify({ type: "ready", epoch, head, revision: head + 1, writable }));
+}
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("source deltas preserve BOM, astral scalars, normalization, mixed seams and unsupported syntax", () => {
+  const prefix = "\ufeff---\r\nkey: Cafe\u0301\r\n---\r\n\r\n";
+  const tail = "\r\n\r\n[[id:synthetic|별]]\n<Component />\rfinal";
+  const initial = prefix + "👩‍💻 Hello" + tail;
+  const next = prefix + "👨‍💻 Hello!" + tail;
+  const replica = new SourceReplica(); replica.merge(seed(initial));
+  replica.edit(sourceDelta(initial, next));
+  assert.equal(replica.body.toString(), next);
+  assert.throws(() => replica.edit({ from: prefix.length + 1, to: prefix.length + 1, insert: "x" }));
+  assert.throws(() => replica.edit({ from: 0, to: 0, insert: "\ud800" }));
+  assert.equal(scalarText("👩Cafe\u0301"), true);
+  replica.undo.undo(); assert.equal(replica.body.toString(), initial);
+  replica.undo.redo(); assert.equal(replica.body.toString(), next);
+});
+
+test("same/different-slice concurrent updates commute, duplicate/reordered updates converge", () => {
+  const initial = seed();
+  const a = new SourceReplica(), b = new SourceReplica(); a.merge(initial); b.merge(initial);
+  const updatesA = [], updatesB = [];
+  a.doc.on("update", (update, origin) => { if (origin !== a.remoteOrigin) updatesA.push(update); });
+  b.doc.on("update", (update, origin) => { if (origin !== b.remoteOrigin) updatesB.push(update); });
+  a.edit({ from: 2, to: 2, insert: "A" }); a.edit({ from: 3, to: 3, insert: "👩" });
+  b.edit({ from: 2, to: 2, insert: "B" }); b.edit({ from: b.body.length, to: b.body.length, insert: "\r\n[[Wiki]]" });
+  for (const update of [...updatesB].reverse()) { a.merge(update); a.merge(update); }
+  for (const update of [...updatesA].reverse()) b.merge(update);
+  assert.equal(a.body.toString(), b.body.toString());
+  a.undo.undo();
+  assert.ok(a.body.toString().includes("B"));
+  assert.ok(a.body.toString().includes("[[Wiki]]"));
+});
+
+test("relative slices and selection follow remote prefixes; stale composition never overwrites remote edits", () => {
+  const a = new SourceReplica(), b = new SourceReplica(); const initial = seed(); a.merge(initial); b.merge(initial);
+  const slice = new SourceSlice(a, 0, 5), caret = a.anchor(2);
+  b.edit({ from: 0, to: 0, insert: "New " }); a.merge(Y.encodeStateAsUpdate(b.doc));
+  assert.equal(a.resolve(caret), 6);
+  assert.equal(slice.apply("Alpha", { from: 1, to: 2, insert: "X" }), false);
+  assert.equal(a.body.toString(), "New Alpha\r\n\r\nBeta");
+  assert.equal(slice.apply(slice.range().text, { from: 4, to: 5, insert: "a" }), true);
+});
+
+test("synced requires snapshot-ready and durable ack, duplicate old receipts never regress cursor", async () => {
+  const { session, frames } = client();
+  assert.equal(session.status.phase, "connecting"); ready(session); await tick();
+  assert.equal(session.status.phase, "synced");
+  session.replica.edit({ from: 0, to: 0, insert: "X" }); await tick();
+  assert.equal(session.status.phase, "syncing");
+  const update = frames.find((frame) => frame.type === "update"); assert.ok(update);
+  const ack = { type: "ack", epoch, operation: update.operation, seq: 1, revision: 2 };
+  session.receive(JSON.stringify(ack)); session.receive(JSON.stringify(ack));
+  assert.equal(session.status.phase, "syncing", "receipt alone does not prove catch-up to that head");
+  session.receive(JSON.stringify({ type: "snapshot", epoch, head: 1, part: 0, parts: 1, data: encodeBytes(Y.encodeStateAsUpdate(session.replica.doc)) }));
+  session.receive(JSON.stringify({ type: "ready", epoch, head: 1, revision: 2, writable: true }));
+  assert.equal(session.status.phase, "synced"); assert.equal(session.status.head, 1);
+  assert.equal(session.status.indexing, "unknown"); assert.equal(session.status.presence, "unsupported");
+});
+
+test("disconnect/reconnect merges full state and resends the same operation UUID after lost ack", async () => {
+  const initial = seed();
+  const { session, frames } = client(); ready(session, initial); await tick();
+  session.replica.edit({ from: 0, to: 0, insert: "Offline " }); await tick();
+  const first = frames.find((frame) => frame.type === "update");
+  session.disconnected(); assert.equal(session.status.phase, "offline");
+  const server = new SourceReplica(); server.merge(initial); server.merge(decodeBytes(first.data, 384 * 1024));
+  // Reconnect includes committed edit whose acknowledgement was lost.
+  ready(session, Y.encodeStateAsUpdate(server.doc), 1); await tick();
+  const updates = frames.filter((frame) => frame.type === "update");
+  assert.equal(updates[1].operation, first.operation);
+  assert.equal(session.replica.body.toString(), "Offline Alpha\r\n\r\nBeta");
+});
+
+test("persisted queue restores exact replica identities and UUIDs before catch-up", async () => {
+  const initial = seed();
+  let record = null;
+  const persistence = { port: { read: async () => record, write: async (value) => { record = structuredClone(value); }, purge: async () => { record = null; } }, record: (snapshot, pending, head) => ({ snapshot, pending, head, scope: { account: epoch, workspace: epoch, note: epoch, epoch } }) };
+  const original = client(persistence); ready(original.session, initial); await tick();
+  original.session.disconnected();
+  original.session.replica.edit({ from: 0, to: 0, insert: "Persisted " }); await tick();
+  assert.equal(record.pending.length, 1);
+  const restored = client(persistence); await restored.session.restore();
+  assert.equal(restored.session.replica.body.toString(), original.session.replica.body.toString());
+  ready(restored.session, initial); await tick();
+  assert.equal(restored.session.replica.body.toString(), "Persisted Alpha\r\n\r\nBeta");
+  assert.equal(restored.frames.find((frame) => frame.type === "update").operation, record.pending[0].operation);
+  await restored.session.invalidate(); assert.equal(record, null);
+  assert.equal(restored.session.replica.body.toString(), "");
+  assert.equal(restored.session.replica.title.toString(), "");
+});
+
+test("epoch errors halt without replay or HTTP fallback; recovery export requires current authorization", async () => {
+  const { session, frames } = client(); ready(session); await tick();
+  session.replica.edit({ from: 0, to: 0, insert: "Draft " }); await tick();
+  session.receive(JSON.stringify({ type: "error", code: "epoch_changed" }));
+  assert.equal(session.status.phase, "recovery");
+  assert.equal(session.status.writable, false);
+  assert.equal(await session.exportRecovery(async () => true), "Draft Alpha\r\n\r\nBeta");
+  await assert.rejects(session.exportRecovery(async () => false));
+  const count = frames.length; session.connected("csrf"); assert.equal(frames.length, count);
+  await session.invalidate(); await assert.rejects(session.exportRecovery(async () => true));
+});
+
+test("invalid, oversized, out-of-order, wrong-epoch frames and ready-before-snapshot fail closed", () => {
+  for (const frame of [
+    "null", "[]", "x".repeat(512 * 1024 + 1),
+    JSON.stringify({ type: "ready", epoch, head: 0, revision: 1, writable: true }),
+    JSON.stringify({ type: "snapshot", epoch, head: 0, part: 1, parts: 2, data: "AAA=" }),
+    JSON.stringify({ type: "snapshot", epoch: operationId(), head: 0, part: 0, parts: 1, data: "AAA=" }),
+    JSON.stringify({ type: "awareness", users: [] }),
+  ]) {
+    const { session } = client(); session.receive(frame);
+    assert.equal(session.status.phase, "recovery"); assert.equal(session.status.writable, false);
+  }
+});
+
+test("readonly ready never permits write transmission; unauthorized clears visible data", async () => {
+  const { session, frames } = client(); ready(session, seed(), 0, false); await tick();
+  assert.equal(session.status.writable, false);
+  session.replica.edit({ from: 0, to: 0, insert: "Denied " }); await tick();
+  assert.equal(session.status.phase, "recovery");
+  assert.equal(frames.filter((frame) => frame.type === "update").length, 0);
+  await session.invalidate(); assert.equal(session.replica.body.toString(), "");
+});
+
+test("storage failures halt queue transmission and preserve in-memory recovery draft", async () => {
+  const persistence = { port: { read: async () => null, write: async () => { throw new Error("private mode"); }, purge: async () => {} }, record: (snapshot, pending, head) => ({ snapshot, pending, head, scope: { account: epoch, workspace: epoch, note: epoch, epoch } }) };
+  const { session, frames } = client(persistence); ready(session); await tick();
+  assert.equal(session.status.phase, "recovery");
+  assert.equal(frames.filter((frame) => frame.type === "update").length, 0);
+});
+
+test("chunked snapshots stay incomplete until ordered parts and ready; acknowledgement order cannot regress head", async () => {
+  const { session, frames } = client();
+  const bytes = seed(); const middle = Math.floor(bytes.length / 2);
+  session.connected('csrf');
+  session.receive(JSON.stringify({type:'snapshot',epoch,head:0,part:0,parts:2,data:encodeBytes(bytes.slice(0,middle))}));
+  assert.equal(session.status.phase,'syncing');assert.equal(session.replica.body.toString(),'');
+  session.receive(JSON.stringify({type:'snapshot',epoch,head:0,part:1,parts:2,data:encodeBytes(bytes.slice(middle))}));
+  session.receive(JSON.stringify({type:'ready',epoch,head:0,revision:1,writable:true}));await tick();
+  session.replica.edit({from:0,to:0,insert:'A'});session.replica.edit({from:1,to:1,insert:'B'});await tick();
+  const updates=frames.filter(frame=>frame.type==='update');assert.equal(updates.length,2);
+  session.receive(JSON.stringify({type:'ack',epoch,operation:updates[1].operation,seq:2,revision:3}));
+  session.receive(JSON.stringify({type:'ack',epoch,operation:updates[0].operation,seq:1,revision:2}));
+  assert.equal(session.status.head,2);assert.equal(session.status.revision,3);assert.equal(session.status.pending,0);
+  assert.equal(session.status.phase,'syncing');
+});
+
+test("bounded queue halts with recoverable source and never silently drops into synced", async () => {
+  const {session}=client();ready(session);await tick();session.disconnected();
+  for(let i=0;i<129;i++)session.replica.edit({from:0,to:0,insert:'x'});
+  assert.equal(session.status.phase,'recovery');assert.equal(session.status.pending,128);
+  assert.ok((await session.exportRecovery(async()=>true)).startsWith('x'.repeat(129)));
+});
+
+test("socket uses fixed same-origin WSS and first-frame CSRF; policy close clears source without reconnect", async (t) => {
+  const instances=[];
+  class Socket {
+    static OPEN=1; readyState=1;bufferedAmount=0;frames=[];
+    constructor(url,protocol){this.url=String(url);this.protocol=protocol;instances.push(this);}
+    send(frame){this.frames.push(JSON.parse(frame));}
+    close(){this.readyState=3;this.onclose?.({code:1000});}
+  }
+  t.mock.method(globalThis,'setInterval',()=>123);
+  t.mock.method(globalThis,'clearInterval',()=>{});
+  const previousWindow=globalThis.window,previousSocket=globalThis.WebSocket;
+  globalThis.window={location:{origin:'https://source.example.invalid'}};globalThis.WebSocket=Socket;
+  try {
+    const statuses=[];
+    const connection=connectCollaboration({workspace:epoch,note:epoch,epoch,csrf:async()=>'synthetic-csrf',changed:status=>statuses.push(status)});
+    await tick();const socket=instances[0];assert.equal(socket.url,`wss://source.example.invalid/api/collaboration/${epoch}/${epoch}/ws`);
+    assert.equal(socket.protocol,'graphstead-source-v1');socket.onopen();
+    assert.deepEqual(socket.frames[0],{type:'hello',protocol:1,epoch,csrf:'synthetic-csrf'});
+    socket.onmessage({data:JSON.stringify({type:'snapshot',epoch,head:0,part:0,parts:1,data:encodeBytes(seed())})});
+    socket.onmessage({data:JSON.stringify({type:'ready',epoch,head:0,revision:1,writable:true})});
+    assert.ok(connection.session.replica.body.length>0);
+    socket.onclose({code:1008});await tick();
+    assert.equal(connection.session.status.phase,'permission-lost');assert.equal(connection.session.replica.body.length,0);
+    const redacted=new Y.Doc();Y.applyUpdate(redacted,Y.encodeStateAsUpdate(connection.session.replica.doc));
+    assert.equal(redacted.getText('body').toString(),'');assert.equal(redacted.getText('title').toString(),'');
+    assert.equal(instances.length,1);connection.close();
+    assert.ok(statuses.some(status=>status.phase==='synced'));
+  } finally {globalThis.window=previousWindow;globalThis.WebSocket=previousSocket;}
+});
+
+test("session API denial invalidates; late CSRF result cannot open a socket after lifecycle close", async () => {
+  const previousWindow=globalThis.window,previousSocket=globalThis.WebSocket;
+  let opened=0;globalThis.window={location:{origin:'https://source.example.invalid'}};
+  globalThis.WebSocket=class {constructor(){opened++;}};
+  try {
+    const denied=connectCollaboration({workspace:epoch,note:epoch,epoch,csrf:async()=>{throw Object.assign(new Error('denied'),{status:401});},changed:()=>{}});
+    await tick();assert.equal(denied.session.status.phase,'permission-lost');assert.equal(opened,0);
+    let finish;const late=connectCollaboration({workspace:epoch,note:epoch,epoch,csrf:()=>new Promise(resolve=>{finish=resolve;}),changed:()=>{}});
+    await late.invalidate();finish('csrf');await tick();assert.equal(opened,0);
+  } finally {globalThis.window=previousWindow;globalThis.WebSocket=previousSocket;}
+});
+
+test("revocation during a failed queued persistence write remains terminal and releases prior CRDT structs", async () => {
+  let rejectWrite;
+  const persistence={port:{read:async()=>null,write:()=>new Promise((_,reject)=>{rejectWrite=reject;}),purge:async()=>{}},record:(snapshot,pending,head)=>({snapshot,pending,head,scope:{account:epoch,workspace:epoch,note:epoch,epoch}})};
+  const {session}=client(persistence);ready(session);await tick();
+  const invalidation=session.invalidate();rejectWrite(new Error('quota'));await invalidation;await tick();
+  assert.equal(session.status.phase,'permission-lost');assert.equal(session.replica.body.length,0);
+  assert.equal(Y.encodeStateAsUpdate(session.replica.doc).length,2);
+});

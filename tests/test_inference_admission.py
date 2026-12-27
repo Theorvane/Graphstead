@@ -1,5 +1,6 @@
 """Finite model-free OS admission/resource probes; not blanket model load proof."""
 import contextlib
+import errno
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,140 @@ from app.infra import embedding_runtime as runtime
 
 REPO = str(Path(__file__).resolve().parent.parent)
 
+
+def child_stopped(status):
+    """Open a canonical target, then attribute one read to that owned fd."""
+    expected = os.fspath(status)
+    parts = Path(expected).parts
+    if not (len(parts) == 4 and parts[:2] == ('/', 'proc') and parts[3] == 'stat'
+            and parts[2].isascii() and parts[2].isdigit()
+            and int(parts[2]) > 0 and str(int(parts[2])) == parts[2]):
+        raise ValueError('Noncanonical proc target')
+    try:
+        descriptor = os.open(expected, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except (FileNotFoundError, ProcessLookupError) as error:
+        matching_code = ((isinstance(error, FileNotFoundError) and error.errno == errno.ENOENT)
+                         or (isinstance(error, ProcessLookupError) and error.errno == errno.ESRCH))
+        if matching_code and isinstance(error.filename, str) and error.filename == expected:
+            return True
+        raise
+    try:
+        try:
+            raw = os.read(descriptor, 65536)
+        except ProcessLookupError as error:
+            # CPython read() ESRCH has no filename. This particular read is
+            # attributable because this fd was just opened on the exact target.
+            if error.errno == errno.ESRCH and (error.filename is None
+                    or (isinstance(error.filename, str) and error.filename == expected)):
+                return True
+            raise
+    finally:
+        os.close(descriptor)  # Also close on disappearance, permission/I/O failure.
+    if len(raw) == 65536:
+        raise ValueError('Proc stat exceeds observation bound')
+    text = raw.decode('utf-8')
+    # comm can contain spaces/parentheses; the state follows its final ')'.
+    _, separator, tail = text.rpartition(')')
+    fields = tail.split()
+    if not separator or not fields or len(fields[0]) != 1:
+        raise ValueError('Malformed proc stat observation')
+    return fields[0] == 'Z'
+
+
+class ProcessObservation(unittest.TestCase):
+    status = Path('/proc/123/stat')
+
+    def observe_read(self, value=None, error=None):
+        with patch.object(os,'open',return_value=97) as opened, \
+                patch.object(os,'read',return_value=value,side_effect=error) as read, \
+                patch.object(os,'close') as closed, \
+                patch.object(Path,'exists',side_effect=AssertionError('check/read race restored')), \
+                patch.object(Path,'read_text',side_effect=AssertionError('unattributed read restored')):
+            try:return child_stopped(self.status)
+            finally:
+                opened.assert_called_once_with(str(self.status),os.O_RDONLY|os.O_CLOEXEC|os.O_NOFOLLOW)
+                read.assert_called_once_with(97,65536)
+                closed.assert_called_once_with(97)
+
+    def test_open_disappearance_requires_exact_target_filename(self):
+        for cls,code in ((FileNotFoundError,errno.ENOENT),(ProcessLookupError,errno.ESRCH)):
+            error=cls(code,'gone',str(self.status))
+            with patch.object(os,'open',side_effect=error) as opened,patch.object(os,'read') as read,patch.object(os,'close') as closed:
+                self.assertTrue(child_stopped(self.status))
+                opened.assert_called_once();read.assert_not_called();closed.assert_not_called()
+
+    def test_open_missing_or_mismatched_filename_propagates(self):
+        for cls,code in ((FileNotFoundError,errno.ENOENT),(ProcessLookupError,errno.ESRCH)):
+            for filename in (None,'/unrelated/path','/proc/999999/stat','/proc/123/status','/proc/123/../123/stat',b'/proc/123/stat'):
+                with self.subTest(error=cls.__name__,filename=filename):
+                    error=cls(code,'gone',filename)
+                    with patch.object(os,'open',side_effect=error),patch.object(os,'read') as read,patch.object(os,'close') as closed:
+                        with self.assertRaises(cls) as failure:child_stopped(self.status)
+                        self.assertIs(failure.exception,error);read.assert_not_called();closed.assert_not_called()
+
+    def test_open_other_errors_do_not_imply_disappearance(self):
+        for error in (PermissionError(errno.EACCES,'denied',str(self.status)),OSError(errno.EIO,'I/O',str(self.status)),
+                      FileNotFoundError(errno.EIO,'wrong code',str(self.status)),ProcessLookupError(errno.EPERM,'wrong code',str(self.status))):
+            with patch.object(os,'open',side_effect=error),patch.object(os,'close') as closed:
+                with self.assertRaises(type(error)) as failure:child_stopped(self.status)
+                self.assertIs(failure.exception,error);closed.assert_not_called()
+
+    def test_actual_shape_filename_less_read_esrch_is_target_bound_and_closed(self):
+        error=ProcessLookupError(errno.ESRCH,'No such process')
+        self.assertIsNone(error.filename)
+        self.assertTrue(self.observe_read(error=error))
+        self.assertTrue(self.observe_read(error=ProcessLookupError(errno.ESRCH,'gone',str(self.status))))
+
+    @unittest.skipUnless(sys.platform=='linux','real procfs descriptor fault-injection probe')
+    def test_real_owned_proc_fd_read_with_injected_filename_less_esrch_closes(self):
+        status=Path('/proc/'+str(os.getpid())+'/stat');opened=[];closed=[]
+        real_open,real_read,real_close=os.open,os.read,os.close
+        def open_target(name,flags):
+            self.assertEqual(name,str(status));fd=real_open(name,flags);opened.append(fd);return fd
+        def read_then_fault(fd,size):
+            self.assertEqual(fd,opened[0]);self.assertTrue(real_read(fd,size))
+            error=ProcessLookupError(errno.ESRCH,'No such process')
+            self.assertIsNone(error.filename);raise error
+        def close_target(fd):closed.append(fd);real_close(fd)
+        with patch.object(os,'open',side_effect=open_target),patch.object(os,'read',side_effect=read_then_fault),patch.object(os,'close',side_effect=close_target):
+            self.assertTrue(child_stopped(status))
+        self.assertEqual(closed,opened);self.assertEqual(len(opened),1)
+        with self.assertRaises(OSError) as failure:os.fstat(opened[0])
+        self.assertEqual(failure.exception.errno,errno.EBADF)
+
+    def test_read_unrelated_filename_and_other_errors_propagate_and_close(self):
+        errors=[ProcessLookupError(errno.ESRCH,'gone',name) for name in ('/unrelated/path','/proc/999999/stat',b'/proc/123/stat')]
+        errors += [PermissionError(errno.EACCES,'denied'),PermissionError(errno.EPERM,'denied'),OSError(errno.EIO,'I/O'),
+                   OSError(errno.EINVAL,'invalid'),OSError(errno.ESTALE,'stale'),ProcessLookupError(errno.EIO,'wrong code'),
+                   FileNotFoundError(errno.ENOENT,'not a read ESRCH'),FileNotFoundError(errno.ENOENT,'not a read ESRCH',str(self.status))]
+        for error in errors:
+            with self.subTest(error=type(error).__name__,filename=error.filename):
+                with self.assertRaises(type(error)) as failure:self.observe_read(error=error)
+                self.assertIs(failure.exception,error)
+
+    def test_noncanonical_target_is_rejected_before_open(self):
+        for name in ('/unrelated/path','/proc/0/stat','/proc/00123/stat','/proc/not-a-pid/stat','/proc/123/status'):
+            with patch.object(os,'open') as opened:
+                with self.assertRaises(ValueError):child_stopped(Path(name))
+                opened.assert_not_called()
+
+    def test_live_states_remain_false_zombie_true_and_fd_closed(self):
+        for state in ('R','S','D','T','t','I','Z'):
+            with self.subTest(state=state):
+                self.assertEqual(self.observe_read(('123 (worker Z with ) parentheses) '+state+' 1 2 3').encode()),state=='Z')
+
+    def test_malformed_oversized_and_decode_failures_close_and_fail(self):
+        for value in (b'',b'123 no delimiter',b'123 (worker)',b'123 (worker) ZZ 1',b'x'*65536):
+            with self.assertRaises(ValueError):self.observe_read(value)
+        with self.assertRaises(UnicodeDecodeError):self.observe_read(b'\xff')
+
+    def test_close_failure_is_not_swallowed_even_on_read_disappearance(self):
+        for read_error in (None,ProcessLookupError(errno.ESRCH,'gone')):
+            close_error=OSError(errno.EIO,'close failed')
+            with patch.object(os,'open',return_value=97),patch.object(os,'read',return_value=b'123 (p) Z 1',side_effect=read_error), \
+                    patch.object(os,'close',side_effect=close_error) as closed:
+                with self.assertRaises(OSError) as failure:child_stopped(self.status)
+                self.assertIs(failure.exception,close_error);closed.assert_called_once_with(97)
 
 class Admission(unittest.TestCase):
     def setUp(self):
@@ -110,7 +245,7 @@ class LinuxResourceFaults(unittest.TestCase):
                 end=time.monotonic()+3
                 while time.monotonic()<end:
                     status=Path('/proc/'+str(grandchild)+'/stat')
-                    if not status.exists() or status.read_text().split()[2]=='Z':break
+                    if child_stopped(status):break
                     time.sleep(.01)
                 else:self.fail('native work survived parent death')
                 with patch.object(admission,'SLOT_ROOT',root),admission.admit(),admission.admit():pass

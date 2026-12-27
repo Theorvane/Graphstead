@@ -61,3 +61,7 @@ def migrate(c):
         from .index_generations import migrate as migrate_generations
         migrate_generations(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(11)')
+    if 12 not in done:
+        from .artifact_migration import migrate as migrate_artifacts
+        migrate_artifacts(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(12)')
