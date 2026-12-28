@@ -10,11 +10,14 @@ const root=process.cwd(),receipt=JSON.parse(readFileSync(process.env.GRAPHSTEAD_
 const origin=new URL(receipt.origin);assert.equal(origin.hostname,'127.0.0.1');assert.match(receipt.project,/^graphstead-acceptance-/);
 const access=JSON.parse(readFileSync(receipt.root+'/secrets/owner-access.json','utf8')),ca=readFileSync(receipt.root+'/secrets/tls/ca.crt');
 const output=process.env.GRAPHSTEAD_FOCUSED_REPORT_DIR||'test-results/m3-focused';mkdirSync(output,{recursive:true});
-const report={head:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),checks:[],cases:[],instrumentation:'Stale-query case delays a genuine server search response; no replacement status/body; not timing-neutral',authLogins:0,providerCalls:0};
+const report={head:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),checks:[],cases:[],instrumentation:'Stale-query case delays a genuine server search response; no replacement status/body; not timing-neutral',authLogins:0,providerCalls:0,canonicalGetRetryCount:0};
 const check=(name,value)=>{assert.ok(value,name);report.checks.push(name);};
 async function bounded(promise,label){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(label)),15000)})]);}finally{clearTimeout(timer);}}
 let databaseIds=[];
 let cookie='',csrf='',authenticated=false,browser,proxyProcess,noteId,lastContext,lastPage;
+function isAuthorizedReadRetry(text){
+ try{return JSON.parse(text)?.detail==='Access changed; retry request';}catch{return false;}
+}
 async function api(method,path,body,expectedStatus){return new Promise((resolve,reject)=>{
  const data=body===undefined?undefined:JSON.stringify(body);
  const req=https.request(new URL('/api'+path,origin),{method,ca,headers:{Origin:origin.origin,Cookie:cookie,'X-CSRF':csrf,...(data?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(data)}:{})}},res=>{
