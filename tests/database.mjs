@@ -4,6 +4,7 @@ import { databaseRequests } from "../frontend/presentation/database-requests.ts"
 import {
   addDays,
   addMonths,
+  FILTER_OPS_BY_TYPE,
   buildCellPatch,
   buildQueryPayload,
   builtinFieldRef,
@@ -309,6 +310,7 @@ test("query payload builder emits structured field refs and bounded clauses", ()
   assert.equal("group_key" in minimal, false);
   assert.equal(minimal.page, 1);
   assert.equal(minimal.limit, 50);
+  assert.equal(FILTER_OPS_BY_TYPE.select.includes("contains"), false);
 });
 
 test("column width clamping respects backend bounds", () => {

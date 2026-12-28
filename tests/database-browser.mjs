@@ -407,6 +407,16 @@ function createFixture(options = {}) {
         match === "or" ? clauses.some((clause) => clauseMatches(db, row, clause)) : clauses.every((clause) => clauseMatches(db, row, clause)),
       );
     }
+    if ((body.date_from || body.date_to) && body.date_property_id) {
+      const dp = body.date_property_id;
+      rows = rows.filter((row) => {
+        const val = row.values[dp];
+        if (typeof val !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(val)) return false;
+        if (body.date_from && val < body.date_from) return false;
+        if (body.date_to && val > body.date_to) return false;
+        return true;
+      });
+    }
     let group_totals = [];
     if (body.group_by) {
       const map = new Map();
@@ -1133,6 +1143,27 @@ try {
               assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "390 no page overflow");
               await page.locator(".db-view-tabs").getByRole("tab", { name: /Table|표/ }).click();
               await l(".db-table-wrap").waitFor();
+              const inputTargets = await page.evaluate(() =>
+                [
+                  ...document.querySelectorAll(
+                    ".db-col-resizer, .db-table input[type=checkbox], .db-table select, .db-cell-input",
+                  ),
+                ]
+                  .filter((el) => el.offsetWidth > 0 && el.offsetHeight > 0)
+                  .map((el) => ({
+                    tag: el.tagName,
+                    cls: el.className,
+                    h: el.getBoundingClientRect().height,
+                    w: el.getBoundingClientRect().width,
+                  })),
+              );
+              assert.ok(inputTargets.length > 0);
+              for (const target of inputTargets) {
+                assert.ok(
+                  target.h >= 44 && target.w >= 44,
+                  `mobile input/control target >=44px: ${target.tag}.${target.cls} ${target.w}x${target.h}`,
+                );
+              }
               assert.ok(
                 await page.evaluate(() => {
                   const wrap = document.querySelector(".db-table-wrap");
@@ -1758,6 +1789,7 @@ try {
       // Leap day cell has rows and +1 overflow indicator.
       const leapCell = page.locator('.db-cal-cell[data-date="2024-02-29"]');
       await leapCell.waitFor();
+      await leapCell.locator(".db-cal-chip").first().waitFor();
       assert.equal(await leapCell.locator(".db-cal-chip").count(), 2);
       assert.equal(await leapCell.locator(".db-cal-more").textContent(), "+1");
       await leapCell.locator(".db-cal-more").click();

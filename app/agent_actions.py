@@ -378,10 +378,12 @@ def _merge_row_cells(properties: list[dict], cells, *, create: bool, old_values=
             merged.pop(pid, None)
             continue
         merged[pid] = _validate_cell_value(prop_map[pid], value)
-    clean = databases_api.validate_row_values(merged, properties)
-    if _canonical_json(clean) != _canonical_json(merged):
-        raise ValueError('Lossy row values')
-    return clean
+    if create:
+        clean = databases_api.validate_row_values(merged, properties)
+        if _canonical_json(clean) != _canonical_json(merged):
+            raise ValueError('Lossy row values')
+        return clean
+    return merged
 
 
 def _row_snapshot(row, properties) -> dict:
@@ -906,6 +908,11 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             raise ValueError('Database already has the maximum number of properties')
         if any(isinstance(item, dict) and item.get('id') == prop['id'] for item in old_props):
             raise ValueError('Duplicate property id')
+        if c.execute(
+            'SELECT 1 FROM database_rows WHERE database_id=%s AND workspace_id=%s AND values ? %s LIMIT 1',
+            (database_id, wid, prop['id']),
+        ).fetchone():
+            raise ValueError('Property id is still used by existing rows')
         new_props = list(old_props) + [prop]
         preview = _base_preview(kind, workspace)
         preview.update({
@@ -1846,9 +1853,25 @@ def register_agent_actions(app, current, write_guard):
                                 if not created_db:
                                     raise HTTPException(409, 'proposal_stale')
                             elif kind == 'add_database_property':
+                                new_props = guard['new_properties']
+                                old_props = guard['old_properties']
+                                added_id = next(
+                                    (
+                                        p.get('id')
+                                        for p in new_props
+                                        if isinstance(p, dict)
+                                        and not any(isinstance(o, dict) and o.get('id') == p.get('id') for o in old_props)
+                                    ),
+                                    None,
+                                )
+                                if added_id and c.execute(
+                                    'SELECT 1 FROM database_rows WHERE database_id=%s AND workspace_id=%s AND values ? %s LIMIT 1',
+                                    (guard['database_id'], wid, added_id),
+                                ).fetchone():
+                                    raise HTTPException(409, 'proposal_stale')
                                 try:
-                                    new_props_json = _json_dump(guard['new_properties'])
-                                    old_props_json = _json_dump(guard['old_properties'])
+                                    new_props_json = _json_dump(new_props)
+                                    old_props_json = _json_dump(old_props)
                                 except (TypeError, ValueError):
                                     raise HTTPException(409, 'proposal_stale') from None
                                 updated_db = c.execute(

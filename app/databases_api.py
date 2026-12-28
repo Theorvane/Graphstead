@@ -35,7 +35,7 @@ _UNSET = object()
 
 _PROPERTY_KEYS = {'id', 'name', 'type', 'options'}
 _VIEW_KEYS = {
-    'id', 'name', 'kind', 'visible_properties', 'widths', 'filters', 'sorts',
+    'id', 'name', 'kind', 'visible_properties', 'widths', 'filters', 'filter_match', 'sorts',
     'group_by', 'date_property_id',
 }
 _FILTER_OPS = {
@@ -547,6 +547,7 @@ def _derive_virtual_views(properties, default_view, lang='ko'):
             'visible_properties': list(property_ids),
             'widths': {},
             'filters': [],
+            'filter_match': 'and',
             'sorts': [],
             'group_by': None,
             'date_property_id': None,
@@ -899,7 +900,10 @@ def _validate_views(views, properties, lang='ko') -> list[dict]:
             if not minimum <= width <= 640:
                 raise ValueError('Invalid width')
             wclean[pid] = width
-        filters, _ignored = _validate_filters(raw.get('filters'), prop_map, match='and')
+        raw_filter_match = raw.get('filter_match', 'and')
+        if raw_filter_match not in ('and', 'or'):
+            raise ValueError('Invalid filter_match')
+        filters, match = _validate_filters(raw.get('filters'), prop_map, match=raw_filter_match)
         sorts = _validate_sorts(raw.get('sorts'), prop_map)
         group_by = _validate_group_by(raw.get('group_by'), prop_map)
         date_property_id = _validate_date_property(raw.get('date_property_id'), prop_map)
@@ -912,6 +916,7 @@ def _validate_views(views, properties, lang='ko') -> list[dict]:
             'visible_properties': vclean,
             'widths': wclean,
             'filters': filters,
+            'filter_match': match,
             'sorts': sorts,
             'group_by': group_by,
             'date_property_id': date_property_id,
@@ -1071,7 +1076,7 @@ def run_database_query(
     view_id=None,
     q=None,
     filters=None,
-    filter_match='and',
+    filter_match=None,
     sorts=None,
     group_by=None,
     group_key=_UNSET,
@@ -1095,12 +1100,18 @@ def run_database_query(
             raise ValueError('Unknown view')
         if filters is None:
             filters = view.get('filters')
+            if filter_match is None:
+                filter_match = view.get('filter_match', 'and')
         if sorts is None:
             sorts = view.get('sorts')
         if group_by is None:
             group_by = view.get('group_by')
         if date_property_id is None:
             date_property_id = view.get('date_property_id')
+    if filter_match is None:
+        filter_match = 'and'
+    if filter_match not in ('and', 'or'):
+        raise ValueError('Invalid filter_match')
     if q is not None:
         q = _plain_text(q, maximum=240, label='query') if q != '' else None
     clauses, match = _validate_filters(filters, prop_map, match=filter_match)
@@ -1133,8 +1144,9 @@ def run_database_query(
                 conds.append("(jsonb_typeof(r.values->%s)='string' AND strpos(lower(r.values->>%s), lower(%s)) > 0)")
                 qparams.extend([pid, pid, q])
             elif ptype in ('number', 'checkbox'):
+                json_type = 'boolean' if ptype == 'checkbox' else 'number'
                 conds.append(
-                    f"(jsonb_typeof(r.values->%s)='{ptype}' AND "
+                    f"(jsonb_typeof(r.values->%s)='{json_type}' AND "
                     "strpos(lower(r.values->>%s), lower(%s)) > 0)"
                 )
                 qparams.extend([pid, pid, q])
@@ -1579,8 +1591,9 @@ def _resolve_views_on_update(cur, body, next_props, rewritten_stored_views, lang
             ids = {v['id'] for v in derived}
             if candidate not in ids:
                 raise ValueError('Invalid default_view_id')
-            stored = derived
-            default_id = candidate
+            materialized = [{**v, 'id': 'view-' + v['kind']} for v in derived]
+            stored = materialized
+            default_id = 'view-' + candidate.removeprefix('legacy-')
         else:
             if candidate is None:
                 candidate = next((v['id'] for v in stored if v.get('kind') == default_col), stored[0]['id'])
@@ -1824,9 +1837,7 @@ def register_databases_api(app, current, write_guard):
             if 'expected_content_rev' in body and int(cur['content_rev']) != body['expected_content_rev']:
                 raise HTTPException(409, 'Database content changed; reload before editing.')
             pre = _plan_database_update(c, did, wid, cur, body, lang, lock=False)
-            if pre['requires_content_rev'] and 'expected_content_rev' not in body:
-                raise ValueError('expected_content_rev is required for schema rewrites')
-            if 'expected_content_rev' not in body and pre['rewrite_rows']:
+            if (pre['requires_content_rev'] or pre['rewrite_rows']) and 'expected_content_rev' not in body:
                 raise ValueError('expected_content_rev is required for schema rewrites')
 
         with mutation(scope, False) as c:
@@ -1920,8 +1931,8 @@ def register_databases_api(app, current, write_guard):
         lang = body.get('lang', 'ko')
         if lang not in ('ko', 'en'):
             raise ValueError('Invalid lang')
-        filter_match = body.get('filter_match', 'and')
-        if filter_match not in ('and', 'or'):
+        filter_match = body.get('filter_match')
+        if filter_match is not None and filter_match not in ('and', 'or'):
             raise ValueError('Invalid filter_match')
         scope = row['scope']
         wid = scope.principal.workspace_id
@@ -2322,6 +2333,7 @@ def register_databases_api(app, current, write_guard):
                 store.commit_uploaded_note(
                     title, summary_body, key,
                     connection=c, new_note_id=note_id, acquire_lock=False, stamp_scope=False,
+                    scope=scope,
                 )
                 if icon or cover:
                     c.execute(

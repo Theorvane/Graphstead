@@ -591,6 +591,7 @@ export interface DatabaseView {
   visible_properties: string[];
   widths: Record<string, number>;
   filters: DatabaseFilterClause[];
+  filter_match?: "and" | "or";
   sorts: DatabaseSort[];
   group_by: string | null;
   date_property_id: string | null;

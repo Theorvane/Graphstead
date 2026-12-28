@@ -343,9 +343,12 @@ function CellEditor({
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
   const [error, setError] = useState<string | null>(null);
   const inFlight = useRef<Promise<boolean> | null>(null);
+  const inFlightValueRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
+  const queuedRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const ime = useIme();
 
   useEffect(() => {
+    queuedRef.current = { has: false, raw: undefined };
     setDraft(serverText);
     setChecked(serverChecked);
     setDirty(false);
@@ -368,21 +371,39 @@ function CellEditor({
     }
     setStatus("saving");
     setError(null);
+    inFlightValueRef.current = { has: true, raw };
     const result = await onCommit(row, prop, serialized.value);
     if (result.ok) {
-      setDirty(false);
-      setStatus("saved");
+      if (!queuedRef.current.has) {
+        setDirty(false);
+        setStatus("saved");
+      }
       return true;
     }
+    queuedRef.current = { has: false, raw: undefined };
     setStatus("rejected");
     setError(result.message || t("errors.requestFailed"));
     return false;
   }
 
   function commitValue(raw: unknown): Promise<boolean> {
-    if (inFlight.current) return inFlight.current;
+    if (inFlight.current) {
+      if (inFlightValueRef.current.has && Object.is(inFlightValueRef.current.raw, raw)) {
+        return inFlight.current;
+      }
+      queuedRef.current = { has: true, raw };
+      setDirty(true);
+      return inFlight.current.then((ok) => {
+        if (!ok) return false;
+        if (!queuedRef.current.has) return true;
+        const nextRaw = queuedRef.current.raw;
+        queuedRef.current = { has: false, raw: undefined };
+        return commitValue(nextRaw);
+      });
+    }
     const pending = commitRaw(raw).finally(() => {
       inFlight.current = null;
+      inFlightValueRef.current = { has: false, raw: undefined };
     });
     inFlight.current = pending;
     return pending;
@@ -530,9 +551,12 @@ function TitleEditor({
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
   const [error, setError] = useState<string | null>(null);
   const inFlight = useRef<Promise<boolean> | null>(null);
+  const inFlightTitleRef = useRef<string | null>(null);
+  const queuedDraftRef = useRef<string | null>(null);
   const ime = useIme();
 
   useEffect(() => {
+    queuedDraftRef.current = null;
     setDraft(row.title);
     setDirty(false);
     setStatus("idle");
@@ -545,35 +569,54 @@ function TitleEditor({
     onDraftChange?.(row.title);
   }, [row.title, dirty]);
 
-  async function performCommit(): Promise<boolean> {
+  async function performCommit(rawTitle = draft): Promise<boolean> {
     if (!canEdit) return true;
-    if (!dirty) return true;
-    const title = draft.trim();
+    if (!dirty && queuedDraftRef.current === null) return true;
+    const title = rawTitle.trim();
     if (!title) {
       setStatus("rejected");
       setError(t("database.titleRequired"));
       return false;
     }
-    if (title === row.title) {
+    if (title === row.title && queuedDraftRef.current === null) {
       setDirty(false);
       return true;
     }
     setStatus("saving");
     setError(null);
+    inFlightTitleRef.current = title;
     const result = await onCommit(row, title);
     if (result.ok) {
-      setDirty(false);
-      setStatus("saved");
+      if (queuedDraftRef.current === null) {
+        setDirty(false);
+        setStatus("saved");
+      }
       return true;
     }
+    queuedDraftRef.current = null;
     setStatus("rejected");
     setError(result.message || t("errors.requestFailed"));
     return false;
   }
   function commit(): Promise<boolean> {
-    if (inFlight.current) return inFlight.current;
-    const pending = performCommit().finally(() => {
+    if (inFlight.current) {
+      const trimmed = draft.trim();
+      if (inFlightTitleRef.current !== null && trimmed === inFlightTitleRef.current) {
+        return inFlight.current;
+      }
+      queuedDraftRef.current = draft;
+      setDirty(true);
+      return inFlight.current.then((ok) => {
+        if (!ok) return false;
+        const nextTitle = queuedDraftRef.current;
+        if (nextTitle === null) return true;
+        queuedDraftRef.current = null;
+        return performCommit(nextTitle);
+      });
+    }
+    const pending = performCommit(draft).finally(() => {
       inFlight.current = null;
+      inFlightTitleRef.current = null;
     });
     inFlight.current = pending;
     return pending;
@@ -1477,6 +1520,7 @@ export function DatabaseView({
   const [beginQueryRequest] = useState(databaseRequests);
   const [views, setViews] = useState<DatabaseViewConfig[]>(database.views);
   const [viewsDirty, setViewsDirty] = useState(false);
+  const viewsBaseRevRef = useRef<{ rev: number; content_rev: number } | null>(null);
   const initialActive =
     (initialViewId && database.views.find((v) => v.id === initialViewId)?.id) ||
     (database.default_view_id &&
@@ -1486,8 +1530,11 @@ export function DatabaseView({
   const [activeViewId, setActiveViewId] = useState(initialActive);
   const activeView = views.find((v) => v.id === activeViewId) ?? views[0] ?? null;
   const activeKind: DatabaseViewKind = activeView?.kind ?? database.default_view_kind ?? "table";
+  const filterMatch: "and" | "or" = activeView?.filter_match === "or" ? "or" : "and";
 
   const [queryResult, setQueryResult] = useState<DatabaseQueryResponse | null>(null);
+  const [undatedRows, setUndatedRows] = useState<DatabaseRow[]>([]);
+  const [undatedHasMore, setUndatedHasMore] = useState(false);
   const [queryState, setQueryState] = useState<"loading" | "ready" | "error">("loading");
   const [queryError, setQueryError] = useState("");
   const [queryNonce, setQueryNonce] = useState(0);
@@ -1495,7 +1542,6 @@ export function DatabaseView({
   const [searchInput, setSearchInput] = useState(initialQuery);
   const [searchQ, setSearchQ] = useState(initialQuery.trim());
   const [searchComposing, setSearchComposing] = useState(false);
-  const [filterMatch, setFilterMatch] = useState<"and" | "or">("and");
   const [openPanel, setOpenPanel] = useState<"none" | "filters" | "sorts" | "group" | "columns">(
     "none",
   );
@@ -1505,6 +1551,7 @@ export function DatabaseView({
   const [resetToken, setResetToken] = useState(0);
   const rowQueuesRef = useRef<Map<string, Promise<MutationResult>>>(new Map());
   const [titleDraft, setTitleDraft] = useState(database.name);
+  const [titleDirty, setTitleDirty] = useState(false);
   const [titleStatus, setTitleStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
   const [titleError, setTitleError] = useState<string | null>(null);
   const titleIme = useIme();
@@ -1547,19 +1594,24 @@ export function DatabaseView({
   if (queryResult) {
     for (const row of queryResult.rows) latestRef.current.rows.set(row.id, row);
   }
-  latestRef.current.rev = Math.max(latestRef.current.rev, database.rev, queryResult?.rev ?? 0);
-  latestRef.current.content_rev = Math.max(
-    latestRef.current.content_rev,
-    database.content_rev,
-    queryResult?.content_rev ?? 0,
-  );
+  if (!viewsDirty) {
+    latestRef.current.rev = Math.max(latestRef.current.rev, database.rev, queryResult?.rev ?? 0);
+    latestRef.current.content_rev = Math.max(
+      latestRef.current.content_rev,
+      database.content_rev,
+      queryResult?.content_rev ?? 0,
+    );
+  }
 
   const liveRows = queryResult?.rows ?? detail.rows;
   const rowCount = queryResult?.row_count ?? database.row_count ?? 0;
   const matchedCount = queryResult?.matched_count ?? liveRows.length;
   const hasCriteria = searchQ.length > 0 || (activeView?.filters?.length ?? 0) > 0;
-  const dbRef = useRef({ database, detail, views });
-  dbRef.current = { database, detail, views };
+  const canManualReorder =
+    canEdit &&
+    !searchQ &&
+    (activeView?.filters?.length ?? 0) === 0 &&
+    (activeView?.sorts?.length ?? 0) === 0;
 
   useEffect(() => {
     if (viewsDirty) return;
@@ -1578,10 +1630,11 @@ export function DatabaseView({
   }, [database.views, database.default_view_id, viewsDirty, initialViewId]);
 
   useEffect(() => {
-    if (!viewsDirty) setTitleDraft(database.name);
-  }, [database.name, viewsDirty]);
+    if (!titleDirty) setTitleDraft(database.name);
+  }, [database.name, titleDirty]);
   useEffect(() => {
     setTitleDraft(database.name);
+    setTitleDirty(false);
     setTitleStatus("idle");
     setTitleError(null);
   }, [resetToken]);
@@ -1782,7 +1835,7 @@ export function DatabaseView({
   }
 
   async function moveRow(row: DatabaseRow, direction: "up" | "down") {
-    if (!canEdit) return;
+    if (!canManualReorder) return;
     const rows = liveRows;
     const index = rows.findIndex((r) => r.id === row.id);
     if (index < 0) return;
@@ -1791,8 +1844,28 @@ export function DatabaseView({
       if (index <= 0) return;
       before = rows[index - 1].id;
     } else {
-      if (index >= rows.length - 1) return;
-      before = rows[index + 2]?.id ?? null;
+      if (index === rows.length - 1 && !queryResult?.has_more) return;
+      const localAnchor = rows[index + 2]?.id;
+      if (localAnchor) {
+        before = localAnchor;
+      } else if (queryResult?.has_more) {
+        // Resolve the true next-page row ID instead of jumping to the end of the DB.
+        const pageSize = queryResult.page_size || queryResult.limit || 50;
+        const delta = index === rows.length - 1 ? 2 : 1;
+        const targetPage = (page - 1) * pageSize + rows.length + delta;
+        try {
+          const anchorRes = await api<DatabaseQueryResponse>(`/databases/${database.id}/query`, {
+            method: "POST",
+            body: buildQueryPayload({ page: targetPage, limit: 1, lang }),
+          });
+          before = anchorRes.rows[0]?.id ?? null;
+        } catch (error) {
+          setSaveState({ state: "rejected", message: dbErrorText(error) });
+          return;
+        }
+      } else {
+        before = null;
+      }
     }
     await performRowPatch(row.id, {}, { beforeRowId: before });
   }
@@ -1825,6 +1898,7 @@ export function DatabaseView({
       });
     });
     if (result.ok) {
+      setTitleDirty(false);
       setTitleStatus("saved");
     } else {
       setTitleStatus("rejected");
@@ -1842,6 +1916,7 @@ export function DatabaseView({
           .map(([pid, width]) => [pid, clampColumnWidth(pid, width)]),
       ),
       filters: view.filters.filter((clause) => clauseIsComplete(clause)),
+      filter_match: view.filter_match === "or" ? "or" : "and",
       sorts: view.sorts.slice(0, 3),
       date_property_id:
         view.kind === "calendar" && view.date_property_id && propMap.has(view.date_property_id)
@@ -1879,8 +1954,8 @@ export function DatabaseView({
       views: materialized.views,
       default_view_id: defaultId,
       default_view: defaultCol,
-      expected_rev: latestRef.current.rev,
-      expected_content_rev: latestRef.current.content_rev,
+      expected_rev: viewsBaseRevRef.current?.rev ?? latestRef.current.rev,
+      expected_content_rev: viewsBaseRevRef.current?.content_rev ?? latestRef.current.content_rev,
       lang,
     };
     setSaveState({ state: "saving", message: t("database.savingState") });
@@ -1894,6 +1969,7 @@ export function DatabaseView({
     }
     const wantedActive = activeAfter ?? activeViewId;
     const mappedActive = materialized.idMap[wantedActive] ?? wantedActive;
+    viewsBaseRevRef.current = null;
     setViewsDirty(false);
     setViews(materialized.views);
     try {
@@ -1936,6 +2012,12 @@ export function DatabaseView({
 
   function updateActiveView(updater: (view: DatabaseViewConfig) => DatabaseViewConfig) {
     if (!activeView) return;
+    if (!viewsBaseRevRef.current) {
+      viewsBaseRevRef.current = {
+        rev: latestRef.current.rev,
+        content_rev: latestRef.current.content_rev,
+      };
+    }
     setViews((prev) => prev.map((v) => (v.id === activeView.id ? updater(v) : v)));
     setViewsDirty(true);
   }
@@ -1964,6 +2046,10 @@ export function DatabaseView({
     );
   }, [activeKind, activeView?.date_property_id, properties]);
 
+  const monthDateFrom = `${calYear}-${String(calMonth).padStart(2, "0")}-01`;
+  const monthLastDay = new Date(calYear, calMonth, 0).getDate();
+  const monthDateTo = `${calYear}-${String(calMonth).padStart(2, "0")}-${String(monthLastDay).padStart(2, "0")}`;
+
   const queryConfigKey = JSON.stringify({
     viewId: activeViewId,
     kind: activeKind,
@@ -1972,6 +2058,8 @@ export function DatabaseView({
     groupBy: activeKind === "board" ? (boardGroupProp?.id ?? null) : (activeView?.group_by ?? null),
     dateProp: calendarDateProp?.id ?? null,
     filterMatch,
+    calYear: activeKind === "calendar" ? calYear : null,
+    calMonth: activeKind === "calendar" ? calMonth : null,
   });
 
   useEffect(() => {
@@ -1984,13 +2072,18 @@ export function DatabaseView({
     setQueryState("loading");
     setQueryError("");
     const limit =
-      activeKind === "board" || activeKind === "calendar" || activeKind === "gallery" ? 200 : 50;
+      activeKind === "board" || activeKind === "gallery"
+        ? 200
+        : activeKind === "calendar"
+          ? 500
+          : 50;
     const config = JSON.parse(queryConfigKey) as {
       filters: DatabaseFilterClause[];
       sorts: DatabaseSort[];
       groupBy: string | null;
       dateProp: string | null;
     };
+    const isCalendar = activeKind === "calendar" && Boolean(config.dateProp);
     const payload = buildQueryPayload({
       q: searchQ,
       filters: config.filters.filter((clause) => clauseIsComplete(clause)),
@@ -1998,6 +2091,8 @@ export function DatabaseView({
       sorts: config.sorts.filter((sort) => sortFieldExists(sort.field, propMap)),
       groupBy: config.groupBy,
       datePropertyId: config.dateProp,
+      dateFrom: isCalendar ? monthDateFrom : undefined,
+      dateTo: isCalendar ? monthDateTo : undefined,
       page,
       limit,
       lang,
@@ -2012,8 +2107,10 @@ export function DatabaseView({
         if (!applyResponse()) return;
         setQueryResult(res);
         setQueryState("ready");
-        latestRef.current.rev = Math.max(latestRef.current.rev, res.rev);
-        latestRef.current.content_rev = Math.max(latestRef.current.content_rev, res.content_rev);
+        if (!viewsDirty) {
+          latestRef.current.rev = Math.max(latestRef.current.rev, res.rev);
+          latestRef.current.content_rev = Math.max(latestRef.current.content_rev, res.content_rev);
+        }
         for (const row of res.rows) latestRef.current.rows.set(row.id, row);
       })
       .catch((error: unknown) => {
@@ -2023,6 +2120,44 @@ export function DatabaseView({
         setQueryState("error");
         if (isConflict(error)) handleConflict(error);
       });
+    if (isCalendar && config.dateProp) {
+      const undatedFilters: DatabaseFilterClause[] = [
+        ...config.filters.filter((clause) => clauseIsComplete(clause)),
+        {
+          field: { kind: "property" as const, id: config.dateProp },
+          op: "is_empty" as const,
+          value: null,
+        },
+      ].slice(0, 12);
+      api<DatabaseQueryResponse>(`/databases/${database.id}/query`, {
+        method: "POST",
+        body: buildQueryPayload({
+          q: searchQ,
+          filters: undatedFilters,
+          filterMatch: "and",
+          sorts: config.sorts.filter((sort) => sortFieldExists(sort.field, propMap)),
+          datePropertyId: config.dateProp,
+          page: 1,
+          limit: 200,
+          lang,
+        }),
+        signal: controller.signal,
+      })
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          setUndatedRows(res.rows);
+          setUndatedHasMore(res.has_more);
+          for (const row of res.rows) latestRef.current.rows.set(row.id, row);
+        })
+        .catch(() => {
+          if (controller.signal.aborted) return;
+          setUndatedRows([]);
+          setUndatedHasMore(false);
+        });
+    } else {
+      setUndatedRows([]);
+      setUndatedHasMore(false);
+    }
     return () => controller.abort();
   }, [
     database.id,
@@ -2036,6 +2171,9 @@ export function DatabaseView({
     lang,
     queryNonce,
     propMap,
+    monthDateFrom,
+    monthDateTo,
+    viewsDirty,
   ]);
 
   useEffect(() => {
@@ -2226,9 +2364,6 @@ export function DatabaseView({
     : null;
   const inspectorRow = liveInspectorRow ?? inspectorSnapshot;
   const effectiveInspectorRow = inspectorRow;
-  const inspectorRowRev = effectiveInspectorRow?.id
-    ? (latestRef.current.rows.get(effectiveInspectorRow.id)?.rev ?? effectiveInspectorRow.rev)
-    : 0;
 
   function openInspector(row: DatabaseRow) {
     setInspectorRowId(row.id);
@@ -2362,9 +2497,26 @@ export function DatabaseView({
     const type = fieldType(clause.field);
     const value = clause.value;
     if (clause.op === "between") {
-      return (
-        Array.isArray(value) && value.length === 2 && value.every((v) => String(v ?? "").length > 0)
-      );
+      if (!Array.isArray(value) || value.length !== 2) return false;
+      if (type === "number" || type === "position") {
+        const [a, b] = value;
+        if (typeof a !== "number" || typeof b !== "number") return false;
+        if (!Number.isFinite(a) || !Number.isFinite(b) || a > b) return false;
+        if (type === "position" && (!Number.isInteger(a) || !Number.isInteger(b) || a < 0)) {
+          return false;
+        }
+        return true;
+      }
+      if (type === "date" || type === "created" || type === "updated") {
+        return (
+          typeof value[0] === "string" &&
+          typeof value[1] === "string" &&
+          isValidDateString(value[0]) &&
+          isValidDateString(value[1]) &&
+          value[0] <= value[1]
+        );
+      }
+      return value.every((v) => String(v ?? "").length > 0);
     }
     if (clause.op === "in" || clause.op === "any" || clause.op === "all") {
       return (
@@ -2436,13 +2588,19 @@ export function DatabaseView({
       );
     }
     if (clause.op === "between") {
-      const pair = Array.isArray(clause.value) ? clause.value.map(String) : ["", ""];
-      const inputType =
-        type === "number" || type === "position"
-          ? "number"
-          : type === "date" || type === "created" || type === "updated"
-            ? "date"
-            : "text";
+      const pair = Array.isArray(clause.value) ? clause.value : ["", ""];
+      const isNum = type === "number" || type === "position";
+      const inputType = isNum
+        ? "number"
+        : type === "date" || type === "created" || type === "updated"
+          ? "date"
+          : "text";
+      const parseBound = (raw: string): number | string => {
+        if (!isNum) return raw;
+        if (raw.trim() === "") return "";
+        const num = Number(raw);
+        return Number.isFinite(num) ? num : "";
+      };
       return (
         <span className="db-between-inputs">
           <input
@@ -2450,14 +2608,14 @@ export function DatabaseView({
             type={inputType}
             aria-label={t("database.filterFrom")}
             value={pair[0] ?? ""}
-            onChange={(e) => setValue([e.target.value, pair[1] ?? ""])}
+            onChange={(e) => setValue([parseBound(e.target.value), pair[1] ?? ""])}
           />
           <input
             className="field"
             type={inputType}
             aria-label={t("database.filterTo")}
             value={pair[1] ?? ""}
-            onChange={(e) => setValue([pair[0] ?? "", e.target.value])}
+            onChange={(e) => setValue([pair[0] ?? "", parseBound(e.target.value)])}
           />
         </span>
       );
@@ -2584,9 +2742,8 @@ export function DatabaseView({
     setSearchQ("");
     setPage(1);
     setHiddenRow(null);
-    setFilterMatch("and");
-    if (activeView?.filters.length) {
-      updateActiveView((view) => ({ ...view, filters: [] }));
+    if (activeView && (activeView.filters.length > 0 || activeView.filter_match === "or")) {
+      updateActiveView((view) => ({ ...view, filters: [], filter_match: "and" }));
     }
   }
 
@@ -2702,7 +2859,6 @@ export function DatabaseView({
 
   const calendarRowsByDate = useMemo(() => {
     const map = new Map<string, DatabaseRow[]>();
-    const undated: DatabaseRow[] = [];
     if (!calendarDateProp) return { map, undated: liveRows };
     for (const row of liveRows) {
       const raw = row.values[calendarDateProp.id];
@@ -2710,10 +2866,10 @@ export function DatabaseView({
         const list = map.get(raw) ?? [];
         list.push(row);
         map.set(raw, list);
-      } else undated.push(row);
+      }
     }
-    return { map, undated };
-  }, [calendarDateProp, liveRows]);
+    return { map, undated: undatedRows };
+  }, [calendarDateProp, liveRows, undatedRows]);
 
   const showEmpty = queryState === "ready" && matchedCount === 0 && rowCount === 0 && !hasCriteria;
   const showNoMatch = queryState === "ready" && matchedCount === 0 && (rowCount > 0 || hasCriteria);
@@ -2721,16 +2877,14 @@ export function DatabaseView({
   const showError = queryState === "error";
   const displayReady = queryState === "ready" || (queryState === "loading" && queryResult !== null);
 
-  function rowIndex(rowId: string): number {
-    return liveRows.findIndex((r) => r.id === rowId);
-  }
   function rowMenuProps(row: DatabaseRow) {
-    const idx = rowIndex(row.id);
+    const idx = liveRows.findIndex((r) => r.id === row.id);
+    const hasMoreAfter = Boolean(queryResult?.has_more);
     return {
       row,
       canEdit,
-      canMoveUp: idx > 0,
-      canMoveDown: idx >= 0 && idx < liveRows.length - 1,
+      canMoveUp: canManualReorder && idx > 0,
+      canMoveDown: canManualReorder && idx >= 0 && (idx < liveRows.length - 1 || hasMoreAfter),
       onOpen: () => openInspector(row),
       onDuplicate: () => void duplicateRow(row),
       onMove: (direction: "up" | "down") => void moveRow(row, direction),
@@ -2824,6 +2978,14 @@ export function DatabaseView({
           <p className="db-state-note">{t("database.calendarNeedsDate")}</p>
         ) : (
           <div className="db-cal-grid-wrap">
+            {queryResult?.has_more && (
+              <p className="db-state-note" role="status">
+                {t("database.shownOfTotal", {
+                  shown: liveRows.length,
+                  total: matchedCount,
+                })}
+              </p>
+            )}
             <div className="db-cal-weekdays" aria-hidden="true">
               {weekdays.map((day) => (
                 <div key={day} className="db-cal-weekday">
@@ -2915,7 +3077,10 @@ export function DatabaseView({
           </div>
         )}
         <section className="db-cal-undated" aria-label={t("database.undated")}>
-          <h3>{t("database.undated")}</h3>
+          <h3>
+            {t("database.undated")}
+            {undatedHasMore ? " (200+)" : ""}
+          </h3>
           {calendarRowsByDate.undated.length === 0 ? (
             <p className="db-cal-undated-empty">{t("database.undatedEmpty")}</p>
           ) : (
@@ -3018,6 +3183,7 @@ export function DatabaseView({
               disabled={!canEdit}
               onChange={(e) => {
                 setTitleDraft(e.target.value);
+                setTitleDirty(true);
                 setTitleStatus("idle");
                 setTitleError(null);
               }}
@@ -3139,8 +3305,11 @@ export function DatabaseView({
                 className="btn pri"
                 onClick={() => {
                   setConflict(null);
+                  viewsBaseRevRef.current = null;
+                  setViewsDirty(false);
                   setResetToken((n) => n + 1);
                   setTitleDraft(database.name);
+                  setTitleDirty(false);
                   setTitleStatus("idle");
                   setTitleError(null);
                   setSaveState({ state: "saving", message: t("database.savingState") });
@@ -3164,8 +3333,11 @@ export function DatabaseView({
                 className="btn line"
                 onClick={() => {
                   setConflict(null);
+                  viewsBaseRevRef.current = null;
+                  setViewsDirty(false);
                   setResetToken((n) => n + 1);
                   setTitleDraft(database.name);
+                  setTitleDirty(false);
                   setTitleStatus("idle");
                   setTitleError(null);
                   setSaveState({ state: "idle" });
@@ -3334,7 +3506,7 @@ export function DatabaseView({
                       className={"btn line" + (filterMatch === "and" ? " active" : "")}
                       aria-pressed={filterMatch === "and"}
                       onClick={() => {
-                        setFilterMatch("and");
+                        updateActiveView((view) => ({ ...view, filter_match: "and" }));
                         setPage(1);
                       }}
                     >
@@ -3345,7 +3517,7 @@ export function DatabaseView({
                       className={"btn line" + (filterMatch === "or" ? " active" : "")}
                       aria-pressed={filterMatch === "or"}
                       onClick={() => {
-                        setFilterMatch("or");
+                        updateActiveView((view) => ({ ...view, filter_match: "or" }));
                         setPage(1);
                       }}
                     >

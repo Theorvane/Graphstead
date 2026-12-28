@@ -364,6 +364,22 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             self.assertIsNone(r['note_id'])
             self.assertEqual(int(r['rev']), 1)
             self.assertEqual(c.execute("SELECT count(*) AS n FROM notes WHERE title='Revoked row'").fetchone()['n'], 0)
+        # Non-default workspace open-page preserves caller workspace, source, actor, readable link, and job.
+        fdb = self.create_db('Foreign DB', [{'id': 'tag', 'name': 'Tag', 'type': 'text'}], who=self.foreign)
+        frow = self.add_row(fdb['id'], {'title': 'Foreign page', 'expected_db_rev': 1}, who=self.foreign)
+        with patch.object(store, 's3', return_value=self.s3_tracker()):
+            fres = self.routes['open_or_create_row_page'](
+                fdb['id'], frow['id'], {'expected_rev': 1, 'expected_db_rev': 1}, self.foreign)
+        fnid = fres['note_id']
+        with self.db() as c:
+            fnote = c.execute('SELECT workspace_id, source_id, rev FROM notes WHERE id=%s', (fnid,)).fetchone()
+            self.assertEqual(str(fnote['workspace_id']), self.foreign_wid)
+            self.assertEqual(fnote['source_id'], 'workspace:' + self.foreign_wid)
+            fver = c.execute('SELECT actor_id FROM version_metadata WHERE note_id=%s AND rev=1', (fnid,)).fetchone()
+            self.assertEqual(str(fver['actor_id']), self.foreign_uid)
+            self.assertEqual(c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (fnid,)).fetchone()['wanted'], 1)
+        fdetail = self.get_page(fdb['id'], who=self.foreign)
+        self.assertEqual(fdetail['rows'][0]['note_id'], fnid)
 
     def test_p0_2_revisions_cas_bool_rejection_and_delete_bumps(self):
         db = self.create_db('CAS', [{'id': 'name', 'name': 'Name', 'type': 'text'}])
@@ -910,46 +926,56 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
         self.routes['list_databases'](row=self.owner)
         meta = self.db_meta(did)
         self.assertEqual((meta['views'], meta['default_view_id'], int(meta['rev'])), ([], None, 1))
-        # First explicit shared save materializes the four virtual views.
+        # First explicit shared save materializes the four virtual views with valid non-legacy IDs.
         materialized = self.routes['update_database'](did, {'default_view_id': 'legacy-board', 'expected_rev': 1}, self.editor)
+        self.assertEqual([v['id'] for v in materialized['views']], ['view-table', 'view-board', 'view-gallery', 'view-list'])
         self.assertEqual([v['kind'] for v in materialized['views']], ['table', 'board', 'gallery', 'list'])
-        self.assertEqual(materialized['default_view_id'], 'legacy-board')
+        self.assertEqual(materialized['default_view_id'], 'view-board')
         self.assertEqual(materialized['default_view'], 'board')
         self.assertEqual(materialized['rev'], 2)
         stored = self.db_meta(did)
         self.assertEqual(len(stored['views']), 4)
-        self.assertEqual(stored['default_view_id'], 'legacy-board')
+        self.assertEqual(stored['default_view_id'], 'view-board')
+        # Subsequent schema edit validates the materialized views cleanly without legacy- ID rejection.
+        renamed_props = [dict(p) for p in materialized['properties']]
+        renamed_props[0]['name'] = 'State'
+        after_prop = self.routes['update_database'](did, {
+            'properties': renamed_props, 'expected_rev': 2, 'expected_content_rev': 1,
+        }, self.editor)
+        self.assertEqual(after_prop['default_view_id'], 'view-board')
         # Save named table + calendar views; calendar default mirrors legacy default_view to table.
         views = [
             {
                 'id': 'tbl', 'name': 'Table', 'kind': 'table', 'visible_properties': ['status', 'due'],
                 'widths': {'title': 180, 'status': 640, 'due': 96},
                 'filters': [{'field': {'kind': 'property', 'id': 'status'}, 'op': 'equals', 'value': 'Two'}],
+                'filter_match': 'or',
                 'sorts': [{'field': {'kind': 'builtin', 'name': 'position'}, 'direction': 'asc'}],
                 'group_by': 'status', 'date_property_id': None,
             },
             {
                 'id': 'cal', 'name': 'Schedule', 'kind': 'calendar', 'visible_properties': ['due'],
-                'widths': {'title': 640}, 'filters': [], 'sorts': [], 'group_by': None,
+                'widths': {'title': 640}, 'filters': [], 'filter_match': 'and', 'sorts': [], 'group_by': None,
                 'date_property_id': 'due',
             },
         ]
         saved = self.routes['update_database'](did, {
-            'views': views, 'default_view_id': 'cal', 'expected_rev': 2,
+            'views': views, 'default_view_id': 'cal', 'expected_rev': 3,
         }, self.editor)
         self.assertEqual(saved['default_view_id'], 'cal')
         self.assertEqual(saved['default_view_kind'], 'calendar')
         self.assertEqual(saved['default_view'], 'table')
-        self.assertEqual(saved['rev'], 3)
+        self.assertEqual(saved['rev'], 4)
         loaded = self.get_page(did, self.owner)
         self.assertEqual(loaded['database']['default_view_kind'], 'calendar')
         self.assertEqual(loaded['database']['views'][1]['id'], 'cal')
+        self.assertEqual(loaded['database']['views'][0]['filter_match'], 'or')
         self.assertEqual(loaded['database']['views'][0]['widths'], {'title': 180, 'status': 640, 'due': 96})
         stored = self.db_meta(did)
         self.assertEqual(stored['default_view'], 'table')
         self.assertEqual(stored['default_view_id'], 'cal')
         # Invalid views are rejected without writes.
-        base_rev = 3
+        base_rev = 4
         invalid_views = [
             'not-a-list',
             [{'id': f'v{i}', 'name': f'V{i}', 'kind': 'table'} for i in range(21)],
@@ -978,15 +1004,33 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
                 self.routes['update_database'](did, {'views': bad, 'expected_rev': base_rev}, self.editor)
         with self.db() as c:
             unchanged = c.execute('SELECT rev, views, default_view_id FROM workspace_databases WHERE id=%s', (did,)).fetchone()
-            self.assertEqual((int(unchanged['rev']), len(unchanged['views']), unchanged['default_view_id']), (3, 2, 'cal'))
+            self.assertEqual((int(unchanged['rev']), len(unchanged['views']), unchanged['default_view_id']), (4, 2, 'cal'))
+        # Saved OR filter_match is persisted and honored when querying by view_id.
+        self.routes['update_database'](did, {
+            'views': [{
+                'id': 'orview', 'name': 'OR view', 'kind': 'table',
+                'visible_properties': ['status'], 'widths': {},
+                'filters': [
+                    {'field': {'kind': 'builtin', 'name': 'title'}, 'op': 'equals', 'value': 'One'},
+                    {'field': {'kind': 'builtin', 'name': 'title'}, 'op': 'equals', 'value': 'Two'},
+                ],
+                'filter_match': 'or', 'sorts': [], 'group_by': None, 'date_property_id': None,
+            }],
+            'default_view_id': 'orview', 'expected_rev': 4,
+        }, self.editor)
+        self.routes['create_row'](did, {'title': 'One', 'expected_db_rev': 5}, self.editor)
+        self.routes['create_row'](did, {'title': 'Two', 'expected_db_rev': 5}, self.editor)
+        self.routes['create_row'](did, {'title': 'Three', 'expected_db_rev': 5}, self.editor)
+        or_match = self.routes['query_database'](did, {'view_id': 'orview'}, self.viewer)
+        self.assertEqual(sorted(r['title'] for r in or_match['rows']), ['One', 'Two'])
         # Legacy default_view change mirrors default_view_id while views exist.
-        mirrored = self.routes['update_database'](did, {'default_view': 'table', 'expected_rev': 3}, self.editor)
+        mirrored = self.routes['update_database'](did, {'default_view': 'table', 'expected_rev': 5}, self.editor)
         self.assertEqual(mirrored['default_view'], 'table')
-        self.assertEqual(mirrored['default_view_id'], 'tbl')
+        self.assertEqual(mirrored['default_view_id'], 'orview')
         self.assertEqual(mirrored['default_view_kind'], 'table')
         # 20 views are allowed.
         twenty = [{'id': f'v{i}', 'name': f'V{i}', 'kind': 'table'} for i in range(20)]
-        self.routes['update_database'](did, {'views': twenty, 'default_view_id': 'v0', 'expected_rev': 4}, self.editor)
+        self.routes['update_database'](did, {'views': twenty, 'default_view_id': 'v0', 'expected_rev': 6}, self.editor)
         with self.db() as c:
             self.assertEqual(len(c.execute('SELECT views FROM workspace_databases WHERE id=%s', (did,)).fetchone()['views']), 20)
 
@@ -1123,6 +1167,12 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
         }, self.viewer)
         self.assertEqual([r['title'] for r in ranged['rows']], ['Row 20', 'Row 21'])
         self.assertEqual(ranged['matched_count'], 2)
+        # Checkbox literal search matches PostgreSQL boolean JSON values.
+        with self.db() as c:
+            c.execute("UPDATE workspace_databases SET properties=properties || '[{\"id\":\"flag\",\"name\":\"Flag\",\"type\":\"checkbox\"}]'::jsonb WHERE id=%s", (target_did,))
+            c.execute("UPDATE database_rows SET values=values || '{\"flag\":true}'::jsonb WHERE database_id=%s AND title='Row 20'", (target_did,))
+        bool_hit = self.routes['query_database'](target_did, {'q': 'true'}, self.viewer)
+        self.assertIn('Row 20', [r['title'] for r in bool_hit['rows']])
         undated = self.routes['query_database'](target_did, {
             'date_property_id': 'due', 'date_from': '2024-02-29', 'date_to': '2024-03-01',
             'filters': [{'field': {'kind': 'property', 'id': 'status'}, 'op': 'equals', 'value': 'Date'}],

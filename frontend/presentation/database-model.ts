@@ -399,7 +399,7 @@ export const FILTER_OPS_BY_TYPE: Record<string, DatabaseFilterOp[]> = {
   text: ["contains", "equals", "not_equals", "is_empty", "is_not_empty"],
   url: ["contains", "equals", "not_equals", "is_empty", "is_not_empty"],
   title: ["contains", "equals", "not_equals", "is_empty", "is_not_empty"],
-  select: ["equals", "not_equals", "in", "contains", "is_empty", "is_not_empty"],
+  select: ["equals", "not_equals", "in", "is_empty", "is_not_empty"],
   multi_select: ["any", "all", "is_empty", "is_not_empty"],
   checkbox: ["equals", "not_equals"],
   number: ["equals", "not_equals", "gt", "gte", "lt", "lte", "between", "is_empty", "is_not_empty"],
