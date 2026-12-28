@@ -202,6 +202,27 @@ async function proposalCheck(width, ko) {
       await page.waitForTimeout(20);
     }
   };
+  const startUncertainProposal = async (prompt, beforeBody, afterBody) => {
+    const proposal = await sendProposal(prompt, updatePreview(beforeBody, afterBody, { warnings: [] }));
+    proposal.expires_at = new Date(Date.now() + 900).toISOString();
+    proposal.onApprove = () => { notes[0] = { ...notes[0], body: afterBody, rev: 2 }; };
+    proposal.dropNextDecisionAfterApply = true;
+    const c = cardFor(lastAnswer);
+    await c.locator(".agent-proposal-toggle").click();
+    await c.locator(".agent-proposal-pre").first().waitFor();
+    proposal.getErrors = [{ status: 503, detail: "action_unavailable" }];
+    let release;
+    proposal.delayDecisionAfterApply = new Promise((resolve) => { release = resolve; });
+    heldReleases.push(() => release?.());
+    const posts = chats.decisionBodies.filter((d) => d.proposal_id === proposal.proposal_id).length;
+    await c.locator(".agent-proposal-approve").click();
+    await waitForDecisionStart(proposal.proposal_id, posts);
+    await page.waitForTimeout(1200);
+    release();
+    await c.getByText(ko ? "결과를 확인할 수 없습니다. 페이지를 새로고침한 뒤 상태를 확인하세요." : "Could not confirm the result. Reload the page to check the status.", { exact: true }).waitFor();
+    await page.waitForTimeout(150);
+    return { card: c, proposal };
+  };
   const openAI = async () => {
     await page.goto("https://example.invalid/?workspace=w&note=a");
     await l("#note-title").waitFor();
@@ -636,7 +657,42 @@ async function proposalCheck(width, ko) {
     assert.ok(noteFetches > uncertainFetches);
     assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pUncertain.proposal_id).length, 1);
 
-    // 13. Dirty guard: rendering never invokes wikiFlushBlock; approval still blocks on unflushed edits.
+    // 14. Escape collapse and reopening on an uncertain card keeps GET-only recovery until terminal.
+    const uncertainEsc = await startUncertainProposal("proposal uncertain escape", "escape uncertain before", "escape uncertain after");
+    await uncertainEsc.card.locator(".agent-proposal-toggle").focus();
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(150);
+    assert.equal(await uncertainEsc.card.getAttribute("data-status"), "pending");
+    assert.ok(!/(Expired|만료)/.test(await uncertainEsc.card.locator(".agent-proposal-status").innerText()));
+    assert.equal(await uncertainEsc.card.locator(".agent-proposal-toggle").count(), 1);
+    assert.equal(await uncertainEsc.card.locator(".agent-proposal-body").count(), 0);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === uncertainEsc.proposal.proposal_id).length, 1);
+    const escapeGets = chats.previewGets.filter((g) => g.proposal_id === uncertainEsc.proposal.proposal_id).length;
+    await uncertainEsc.card.locator(".agent-proposal-toggle").click();
+    await uncertainEsc.card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
+    assert.equal(await uncertainEsc.card.getAttribute("data-status"), "approved");
+    assert.ok(chats.previewGets.filter((g) => g.proposal_id === uncertainEsc.proposal.proposal_id).length > escapeGets);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === uncertainEsc.proposal.proposal_id).length, 1);
+
+    // 15. Opening another proposal card while uncertain keeps GET-only recovery on the first card.
+    const uncertainA = await startUncertainProposal("proposal uncertain card a", "uncertain a before", "uncertain a after");
+    await sendProposal("proposal card b", updatePreview("card b before", "card b after", { warnings: [] }));
+    const cardB = cardFor(lastAnswer);
+    await cardB.locator(".agent-proposal-toggle").click();
+    await cardB.locator(".agent-proposal-pre").first().waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(await uncertainA.card.getAttribute("data-status"), "pending");
+    assert.ok(!/(Expired|만료)/.test(await uncertainA.card.locator(".agent-proposal-status").innerText()));
+    assert.equal(await uncertainA.card.locator(".agent-proposal-toggle").count(), 1);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === uncertainA.proposal.proposal_id).length, 1);
+    const cardAGets = chats.previewGets.filter((g) => g.proposal_id === uncertainA.proposal.proposal_id).length;
+    await uncertainA.card.locator(".agent-proposal-toggle").click();
+    await uncertainA.card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
+    assert.equal(await uncertainA.card.getAttribute("data-status"), "approved");
+    assert.ok(chats.previewGets.filter((g) => g.proposal_id === uncertainA.proposal.proposal_id).length > cardAGets);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === uncertainA.proposal.proposal_id).length, 1);
+
+    // 16. Dirty guard: rendering never invokes wikiFlushBlock; approval still blocks on unflushed edits.
     const pDirty = await sendProposal("proposal dirty guard", updatePreview("dirty before", "dirty after", { warnings: [] }));
     card = cardFor(lastAnswer);
     await page.evaluate(() => {
@@ -687,6 +743,7 @@ async function proposalCheck(width, ko) {
     console.error("proposal", width, ko, e.message, errors, runs.length, (await page.locator("body").innerText()).slice(-700));
     process.exitCode = 1;
   } finally {
+    releasePreview?.();
     for (const release of heldReleases.splice(0)) release();
     await page.waitForTimeout(50).catch(() => {});
     await page.close();
