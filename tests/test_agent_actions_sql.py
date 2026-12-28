@@ -1248,12 +1248,14 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
         loop_holder = {}
         callbacks = []
         finished = threading.Event()
+        finished_at = []
         original_upload = store.upload_note_object
 
         def slow_upload(*args, **kwargs):
             result = original_upload(*args, **kwargs)
             loop_holder['loop'].call_soon_threadsafe(lambda: callbacks.append(time.monotonic()))
             time.sleep(0.15)
+            finished_at.append(time.monotonic())
             finished.set()
             return result
 
@@ -1268,16 +1270,35 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
                     f'{self.base}/{sid}/proposals/{ref["proposal_id"]}',
                     json={'decision': 'approve', 'turn_id': ref['turn_id'], 'review_token': token},
                 ))
-                while not callbacks:
-                    await asyncio.sleep(0.002)
-                callback_at = callbacks[0]
-                while not finished.is_set():
-                    await asyncio.sleep(0.002)
-                finished_at = time.monotonic()
-                res = await task
+
+                async def wait_flag(predicate, label, timeout=2.0):
+                    async def wait():
+                        while not predicate():
+                            if task.done():
+                                res = await task
+                                self.fail(f'{label}: request finished early with {res.status_code} {res.text}')
+                            await asyncio.sleep(0.002)
+
+                    try:
+                        await asyncio.wait_for(wait(), timeout=timeout)
+                    except asyncio.TimeoutError:
+                        self.fail(f'{label} timed out after {timeout}s')
+
+                try:
+                    await wait_flag(lambda: bool(callbacks), 'event loop callback was not scheduled')
+                    callback_at = callbacks[0]
+                    await wait_flag(finished.is_set, 'slow upload did not complete')
+                    res = await asyncio.wait_for(task, timeout=2.0)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
             self.assertEqual(res.status_code, 200, res.text)
             self.assertEqual(res.json()['status'], 'approved')
-            self.assertLess(callback_at, finished_at - 0.03)
+            self.assertLess(callback_at, finished_at[0] - 0.03)
 
         with patch.object(store, 'upload_note_object', side_effect=slow_upload):
             asyncio.run(run())

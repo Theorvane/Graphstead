@@ -46,6 +46,10 @@ export function chatFixture(){
       if(method==="GET"){
         previewGets.push({sid:id,proposal_id:pid});
         if(p.delayPreview){const d=p.delayPreview;p.delayPreview=null;await d;}
+        if(p.getErrors?.length){
+          const e=p.getErrors.shift();
+          return route.fulfill({status:e.status??503,json:{detail:e.detail??"action_unavailable"}});
+        }
         if(p.previewError)
           return route.fulfill({status:p.previewError.status??503,json:{detail:p.previewError.detail??"proposal_stale"}});
         const status=logicalStatus(p);

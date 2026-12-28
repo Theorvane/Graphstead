@@ -106,6 +106,8 @@ interface ProposalReviewState {
   busy: "" | "approve" | "reject";
   checking: boolean;
   collapsed: boolean;
+  uncertain: boolean;
+  reconcilePreview: ProposalPreview | null;
   preview: ProposalPreview | null;
   reviewToken: string;
   expiresAt: string;
@@ -463,6 +465,15 @@ export function AgentPanel({
         );
         return;
       }
+      if (cur.uncertain) {
+        const guard = captureProposalGuard(sid);
+        if (!guard) {
+          clearProposalReview();
+          return;
+        }
+        await checkProposalStatus(cur, guard, reviewSeqRef.current, key, cur.reconcilePreview);
+        return;
+      }
       if (cur.collapsed) {
         setReview((prev) => (prev && prev.key === key ? { ...prev, collapsed: false } : prev));
         return;
@@ -486,6 +497,8 @@ export function AgentPanel({
       busy: "",
       checking: false,
       collapsed: false,
+      uncertain: false,
+      reconcilePreview: null,
       preview: null,
       reviewToken: "",
       expiresAt: proposal.expires_at,
@@ -584,12 +597,20 @@ export function AgentPanel({
     seq: number,
     key: string,
     preview: ProposalPreview | null,
-    decision: "approve" | "reject",
   ) {
     if (seq !== reviewSeqRef.current || !proposalGuardCurrent(guard)) return;
     setReview((prev) =>
       prev && prev.key === key
-        ? { ...prev, busy: "", checking: true, preview: null, reviewToken: "", errorKey: "" }
+        ? {
+            ...prev,
+            busy: "",
+            checking: true,
+            uncertain: true,
+            reconcilePreview: preview ?? prev.reconcilePreview,
+            preview: null,
+            reviewToken: "",
+            errorKey: "",
+          }
         : prev,
     );
     const ctrl = new AbortController();
@@ -607,7 +628,9 @@ export function AgentPanel({
         detail.turn_id !== cur.turnId
       ) {
         setReview((prev) =>
-          prev && prev.key === key ? { ...prev, checking: false, errorKey: "unavailable" } : prev,
+          prev && prev.key === key
+            ? { ...prev, checking: false, collapsed: false, errorKey: "unavailable" }
+            : prev,
         );
         return;
       }
@@ -620,8 +643,9 @@ export function AgentPanel({
       if (detail.status !== "pending") {
         updateProposalMessage(ref);
         setReview((prev) => (prev && prev.key === key ? null : prev));
-        if (decision === "approve" && detail.status === "approved" && preview) {
-          onActionApplied?.(preview);
+        const refreshPreview = preview ?? cur.reconcilePreview;
+        if (detail.status === "approved" && refreshPreview) {
+          onActionApplied?.(refreshPreview);
         }
         focusProposalStatus(key);
         return;
@@ -632,6 +656,7 @@ export function AgentPanel({
           ? {
               ...prev,
               checking: false,
+              collapsed: false,
               preview: null,
               reviewToken: "",
               expiresAt: detail.expires_at,
@@ -658,7 +683,9 @@ export function AgentPanel({
       if (status === 403) errorKey = "role";
       else if (status === 409 && message === "proposal_stale") errorKey = "stale";
       setReview((prev) =>
-        prev && prev.key === key ? { ...prev, checking: false, errorKey } : prev,
+        prev && prev.key === key
+          ? { ...prev, checking: false, collapsed: false, uncertain: true, errorKey }
+          : prev,
       );
     } finally {
       if (reviewAbortRef.current === ctrl) reviewAbortRef.current = null;
@@ -666,7 +693,8 @@ export function AgentPanel({
   }
   async function decideProposal(decision: "approve" | "reject") {
     const cur = reviewRef.current;
-    if (!cur || cur.loading || cur.checking || cur.busy || decisionBusyRef.current) return;
+    if (!cur || cur.loading || cur.checking || cur.busy || cur.uncertain || decisionBusyRef.current)
+      return;
     if (!canEdit) {
       setReview({ ...cur, preview: null, reviewToken: "", errorKey: "role" });
       return;
@@ -758,7 +786,7 @@ export function AgentPanel({
         return;
       }
       if (status === 409 && message === "proposal_already_decided") {
-        await checkProposalStatus(cur, guard, seq, key, preview, decision);
+        await checkProposalStatus(cur, guard, seq, key, preview);
         return;
       }
       if (status === 409 && message === "proposal_stale") {
@@ -792,7 +820,7 @@ export function AgentPanel({
         return;
       }
       if (status === 0 || status === 502 || status === 503 || status === 504) {
-        await checkProposalStatus(cur, guard, seq, key, preview, decision);
+        await checkProposalStatus(cur, guard, seq, key, preview);
         return;
       }
       setReview((prev) =>
@@ -833,7 +861,7 @@ export function AgentPanel({
     const expire = () => {
       const current = reviewRef.current;
       if (!current || current.key !== key) return;
-      if (current.busy || current.checking) return;
+      if (current.busy || current.checking || current.uncertain) return;
       reviewSeqRef.current++;
       reviewAbortRef.current?.abort();
       reviewAbortRef.current = null;
@@ -2251,7 +2279,7 @@ export function AgentPanel({
           const showProposal = Boolean(proposalValid && sessionReady && proposal && proposalKey);
           const activeReview = showProposal && review && review.key === proposalKey ? review : null;
           const proposalInFlight = Boolean(
-            activeReview && (activeReview.busy || activeReview.checking),
+            activeReview && (activeReview.busy || activeReview.checking || activeReview.uncertain),
           );
           const proposalStatusVal: ProposalStatus = proposal
             ? proposal.status === "pending" &&
@@ -2325,6 +2353,7 @@ export function AgentPanel({
               !activeReview.reviewToken ||
               activeReview.loading ||
               activeReview.checking ||
+              activeReview.uncertain ||
               activeReview.busy !== "" ||
               dirtyBlocked ||
               !canEdit ||
@@ -2338,6 +2367,7 @@ export function AgentPanel({
               !canEdit ||
               activeReview.loading ||
               activeReview.checking ||
+              activeReview.uncertain ||
               activeReview.busy !== "" ||
               proposalStatusVal !== "pending" ||
               activeReview.errorKey === "role" ||

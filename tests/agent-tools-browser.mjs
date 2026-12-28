@@ -102,6 +102,7 @@ async function proposalCheck(width, ko) {
   let lastProposal = null;
   let lastAnswer = "";
   let releasePreview = null;
+  const heldReleases = [];
   const notes = ["a", "b"].map((id) => ({ id, title: "Page " + id, body: "Fixture", rev: 1, workspace_id: "w" }));
   const data = () => ({
     "/session": { csrf: "fixture", workspace_id: "w", role, user: { id: "admin", display_name: "User", is_admin: true } },
@@ -185,6 +186,21 @@ async function proposalCheck(width, ko) {
     await page.waitForFunction((n) => document.querySelectorAll(".agent-proposal").length > n, before);
     lastAnswer = "Proposal answer " + answerCounter.n;
     return lastProposal;
+  };
+  const waitForDecisionStart = async (proposalId, beforeCount) => {
+    const deadline = Date.now() + 5000;
+    while (chats.decisionBodies.filter((d) => d.proposal_id === proposalId).length <= beforeCount) {
+      if (Date.now() > deadline)
+        throw new Error("decision POST did not start in time for " + proposalId);
+      await new Promise((r) => setTimeout(r, 10));
+    }
+  };
+  const boundedWait = async (predicate, label, timeout = 4000) => {
+    const deadline = Date.now() + timeout;
+    while (!predicate()) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for " + label);
+      await page.waitForTimeout(20);
+    }
   };
   const openAI = async () => {
     await page.goto("https://example.invalid/?workspace=w&note=a");
@@ -526,16 +542,17 @@ async function proposalCheck(width, ko) {
     await card.locator(".agent-proposal-pre").first().waitFor();
     let releaseExpiry;
     pExpiry.delayDecisionAfterApply = new Promise((resolve) => { releaseExpiry = resolve; });
+    heldReleases.push(() => releaseExpiry?.());
     const expiryPosts = chats.decisionBodies.filter((d) => d.proposal_id === pExpiry.proposal_id).length;
     const expiryFetches = noteFetches;
     await card.locator(".agent-proposal-approve").click();
-    while (chats.decisionBodies.filter((d) => d.proposal_id === pExpiry.proposal_id).length === expiryPosts) await new Promise((r) => setTimeout(r, 10));
+    await waitForDecisionStart(pExpiry.proposal_id, expiryPosts);
     await page.waitForTimeout(1000);
     assert.equal(await card.getAttribute("data-status"), "pending");
     assert.ok(!/(Expired|만료)/.test(await card.locator(".agent-proposal-status").innerText()));
     releaseExpiry();
     await card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
-    for (let i = 0; i < 100 && noteFetches <= expiryFetches; i++) await page.waitForTimeout(20);
+    await boundedWait(() => noteFetches > expiryFetches, "workspace refresh after delayed approve");
     assert.equal(await card.getAttribute("data-status"), "approved");
     assert.ok(noteFetches > expiryFetches);
     assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pExpiry.proposal_id).length, 1);
@@ -548,17 +565,18 @@ async function proposalCheck(width, ko) {
     await card.locator(".agent-proposal-pre").first().waitFor();
     let releaseCollapse;
     pCollapse.delayDecision = new Promise((resolve) => { releaseCollapse = resolve; });
+    heldReleases.push(() => releaseCollapse?.());
     const collapsePosts = chats.decisionBodies.filter((d) => d.proposal_id === pCollapse.proposal_id).length;
     const collapseFetches = noteFetches;
     await card.locator(".agent-proposal-approve").click();
-    while (chats.decisionBodies.filter((d) => d.proposal_id === pCollapse.proposal_id).length === collapsePosts) await new Promise((r) => setTimeout(r, 10));
+    await waitForDecisionStart(pCollapse.proposal_id, collapsePosts);
     await page.keyboard.press("Escape");
     await card.locator(".agent-proposal-body").waitFor({ state: "hidden" });
     assert.equal(await card.locator(".agent-proposal-toggle").getAttribute("aria-expanded"), "false");
     assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pCollapse.proposal_id).length, 1);
     releaseCollapse();
     await card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
-    for (let i = 0; i < 100 && noteFetches <= collapseFetches; i++) await page.waitForTimeout(20);
+    await boundedWait(() => noteFetches > collapseFetches, "workspace refresh after collapsed approve");
     assert.ok(noteFetches > collapseFetches);
     assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pCollapse.proposal_id).length, 1);
 
@@ -570,9 +588,11 @@ async function proposalCheck(width, ko) {
     await card.locator(".agent-proposal-pre").first().waitFor();
     let releaseReconcile;
     pReconcile.delayDecision = new Promise((resolve) => { releaseReconcile = resolve; });
+    heldReleases.push(() => releaseReconcile?.());
     const reconcileGets = chats.previewGets.filter((g) => g.proposal_id === pReconcile.proposal_id).length;
+    const reconcilePosts = chats.decisionBodies.filter((d) => d.proposal_id === pReconcile.proposal_id).length;
     await card.locator(".agent-proposal-approve").click();
-    while (chats.decisionBodies.filter((d) => d.proposal_id === pReconcile.proposal_id).length === 0) await new Promise((r) => setTimeout(r, 10));
+    await waitForDecisionStart(pReconcile.proposal_id, reconcilePosts);
     await card.locator(".agent-proposal-toggle").click();
     await card.locator(".agent-proposal-body").waitFor({ state: "hidden" });
     releaseReconcile();
@@ -580,6 +600,41 @@ async function proposalCheck(width, ko) {
     assert.ok(chats.previewGets.filter((g) => g.proposal_id === pReconcile.proposal_id).length > reconcileGets);
     assert.equal(await card.locator(".agent-proposal-body").count(), 0);
     assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pReconcile.proposal_id).length, 1);
+
+    // 13. Delayed 503 crossing expiry plus failed receipt GET stays uncertain and retries GET only.
+    const pUncertain = await sendProposal("proposal uncertain receipt", updatePreview("uncertain before", "uncertain after", { warnings: [] }));
+    pUncertain.expires_at = new Date(Date.now() + 900).toISOString();
+    pUncertain.onApprove = () => { notes[0] = { ...notes[0], body: "uncertain applied", rev: 2 }; };
+    pUncertain.dropNextDecisionAfterApply = true;
+    card = cardFor(lastAnswer);
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-pre").first().waitFor();
+    pUncertain.getErrors = [{ status: 503, detail: "action_unavailable" }];
+    let releaseUncertain;
+    pUncertain.delayDecisionAfterApply = new Promise((resolve) => { releaseUncertain = resolve; });
+    heldReleases.push(() => releaseUncertain?.());
+    const uncertainPosts = chats.decisionBodies.filter((d) => d.proposal_id === pUncertain.proposal_id).length;
+    const uncertainGets = chats.previewGets.filter((g) => g.proposal_id === pUncertain.proposal_id).length;
+    const uncertainFetches = noteFetches;
+    await card.locator(".agent-proposal-approve").click();
+    await waitForDecisionStart(pUncertain.proposal_id, uncertainPosts);
+    await page.waitForTimeout(1200);
+    releaseUncertain();
+    await card.getByText(ko ? "결과를 확인할 수 없습니다. 페이지를 새로고침한 뒤 상태를 확인하세요." : "Could not confirm the result. Reload the page to check the status.", { exact: true }).waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(await card.getAttribute("data-status"), "pending");
+    assert.ok(!/(Expired|만료)/.test(await card.locator(".agent-proposal-status").innerText()));
+    assert.equal(await card.locator(".agent-proposal-approve").isDisabled(), true);
+    assert.equal(await card.locator(".agent-proposal-reject").isDisabled(), true);
+    assert.equal(await card.locator(".agent-proposal-toggle").count(), 1);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pUncertain.proposal_id).length, 1);
+    assert.ok(chats.previewGets.filter((g) => g.proposal_id === pUncertain.proposal_id).length > uncertainGets);
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
+    await boundedWait(() => noteFetches > uncertainFetches, "workspace refresh after GET-only retry");
+    assert.equal(await card.getAttribute("data-status"), "approved");
+    assert.ok(noteFetches > uncertainFetches);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pUncertain.proposal_id).length, 1);
 
     // 13. Dirty guard: rendering never invokes wikiFlushBlock; approval still blocks on unflushed edits.
     const pDirty = await sendProposal("proposal dirty guard", updatePreview("dirty before", "dirty after", { warnings: [] }));
@@ -632,6 +687,8 @@ async function proposalCheck(width, ko) {
     console.error("proposal", width, ko, e.message, errors, runs.length, (await page.locator("body").innerText()).slice(-700));
     process.exitCode = 1;
   } finally {
+    for (const release of heldReleases.splice(0)) release();
+    await page.waitForTimeout(50).catch(() => {});
     await page.close();
   }
 }
