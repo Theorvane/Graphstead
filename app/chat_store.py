@@ -8,7 +8,10 @@ import threading
 import time
 from uuid import UUID, uuid4
 
+from cryptography.fernet import InvalidToken
 from fastapi import HTTPException
+
+from . import chat_outbox
 
 try:
     import redis
@@ -34,6 +37,7 @@ _SECRET_RE = re.compile(
     r'(?:sk-[A-Za-z0-9_-]{16,}|enc:v1:[A-Za-z0-9_=+/-]{12,}|Bearer\s+[A-Za-z0-9._~+/=-]{16,})',
     re.IGNORECASE,
 )
+_ENCRYPTED_PREFIX = 'gsc1:'
 
 _client_lock = threading.Lock()
 _client = None
@@ -182,6 +186,40 @@ def _b(val) -> str:
     return val.decode('utf-8') if isinstance(val, (bytes, bytearray)) else str(val)
 
 
+def _encrypt_stored_text(text: str) -> str:
+    if not isinstance(text, str):
+        text = str(text)
+    try:
+        token = chat_outbox._fernet().encrypt(text.encode('utf-8')).decode('ascii')
+    except chat_outbox.OutboxUnavailable as exc:
+        raise ChatStoreError('chat_unavailable') from exc
+    return _ENCRYPTED_PREFIX + token
+
+
+def _decrypt_stored_text(value) -> str:
+    if isinstance(value, (bytes, bytearray)):
+        try:
+            stored = value.decode('utf-8')
+        except UnicodeDecodeError as exc:
+            raise ChatStoreError('chat_unavailable') from exc
+    elif isinstance(value, str):
+        stored = value
+    else:
+        raise ChatStoreError('chat_unavailable')
+    if not stored.startswith(_ENCRYPTED_PREFIX):
+        return stored
+    token = stored[len(_ENCRYPTED_PREFIX):]
+    if not token:
+        raise ChatStoreError('chat_unavailable')
+    try:
+        raw = chat_outbox._fernet().decrypt(token.encode('ascii'))
+        return raw.decode('utf-8')
+    except chat_outbox.OutboxUnavailable:
+        raise ChatStoreError('chat_unavailable') from None
+    except (InvalidToken, ValueError, UnicodeError):
+        raise ChatStoreError('chat_unavailable') from None
+
+
 def _public_meta(raw: dict) -> dict:
     return {
         'id': _b(raw[b'id']),
@@ -214,6 +252,8 @@ def _meta_from_hash(h: dict) -> dict | None:
     required = (b'id', b'title', b'scope', b'created_at', b'updated_at', b'msg_count', b'rev')
     if any(k not in norm for k in required):
         return None
+    title = _decrypt_stored_text(norm[b'title'])
+    norm[b'title'] = title.encode('utf-8')
     return norm
 
 
@@ -241,8 +281,11 @@ return {'OK'}
 """
 
 _LUA_PATCH = """
-local zkey, mkey, msgkey = KEYS[1], KEYS[2], KEYS[3]
-local expected_rev, new_title, has_title, new_scope, has_scope, ts, now_ms, ttl, sid = tonumber(ARGV[1]), ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], tonumber(ARGV[7]), tonumber(ARGV[8]), ARGV[9]
+local zkey, mkey, msgkey, lkey = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+local expected_rev, new_title, has_title, new_scope, has_scope, ts, now_ms, ttl, sid, lease_tok = tonumber(ARGV[1]), ARGV[2], ARGV[3], ARGV[4], ARGV[5], ARGV[6], tonumber(ARGV[7]), tonumber(ARGV[8]), ARGV[9], ARGV[10]
+if redis.call('GET', lkey) ~= lease_tok then
+  return {'ERR', 'session_busy'}
+end
 if redis.call('EXISTS', mkey) == 0 then
   return {'ERR', 'not_found'}
 end
@@ -269,7 +312,7 @@ return {'OK', tostring(next_rev)}
 
 _LUA_STAGE = """
 local mkey, lkey, skey = KEYS[1], KEYS[2], KEYS[3]
-local expected_rev, lease_tok, payload, ttl = tonumber(ARGV[1]), ARGV[2], ARGV[3], tonumber(ARGV[4])
+local expected_rev, lease_tok, digest_hex, ttl = tonumber(ARGV[1]), ARGV[2], ARGV[3], tonumber(ARGV[4])
 if redis.call('EXISTS', mkey) == 0 then
   return {'ERR', 'not_found'}
 end
@@ -281,7 +324,7 @@ local cur_rev = tonumber(redis.call('HGET', mkey, 'rev') or '0')
 if cur_rev ~= expected_rev then
   return {'ERR', 'session_stale'}
 end
-redis.call('SET', skey, payload, 'EX', ttl)
+redis.call('SET', skey, digest_hex, 'EX', ttl)
 return {'OK'}
 """
 
@@ -290,27 +333,16 @@ local zkey, mkey, msgkey, lkey, skey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[
 local sid, turn_id, expected_rev, lease_tok, user_json, asst_json, pair_bytes, ts, now_ms, ttl, max_msgs, max_bytes, set_auto, auto_title, title_sources =
   ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4], ARGV[5], ARGV[6], tonumber(ARGV[7]), ARGV[8], tonumber(ARGV[9]), tonumber(ARGV[10]), tonumber(ARGV[11]), tonumber(ARGV[12]), ARGV[13], ARGV[14], ARGV[15]
 if redis.call('EXISTS', mkey) == 0 then
-  redis.call('DEL', skey, lkey)
+  redis.call('DEL', skey)
   return {'ERR', 'not_found'}
 end
-if redis.call('HGET', mkey, 'last_turn_id') == turn_id then
-  redis.call('DEL', skey)
-  if redis.call('GET', lkey) == lease_tok then
-    redis.call('DEL', lkey)
-  end
-  local cur_rev = redis.call('HGET', mkey, 'rev') or tostring(expected_rev + 1)
-  local cur_cnt = redis.call('HGET', mkey, 'msg_count') or '0'
-  return {'OK', cur_rev, cur_cnt}
+if redis.call('GET', lkey) ~= lease_tok then return {'ERR','session_busy'} end
+local cur_rev=tonumber(redis.call('HGET', mkey, 'rev') or '0')
+if redis.call('HGET', mkey, 'last_turn_id')==turn_id and cur_rev>=expected_rev+1 then
+  redis.call('DEL',skey)
+  return {'OK',tostring(cur_rev),redis.call('HGET', mkey, 'msg_count') or '0'}
 end
-local cur_lease = redis.call('GET', lkey)
-if not cur_lease or cur_lease ~= lease_tok then
-  return {'ERR', 'session_busy'}
-end
-local cur_rev = tonumber(redis.call('HGET', mkey, 'rev') or '0')
-if cur_rev ~= expected_rev then
-  redis.call('DEL', skey)
-  return {'ERR', 'session_stale'}
-end
+if cur_rev~=expected_rev then return {'ERR','session_stale'} end
 redis.call('RPUSH', msgkey, user_json, asst_json)
 local count = redis.call('LLEN', msgkey)
 local total_bytes = tonumber(redis.call('HGET', mkey, 'bytes') or '0') + pair_bytes
@@ -331,7 +363,7 @@ redis.call('EXPIRE', mkey, ttl)
 redis.call('EXPIRE', msgkey, ttl)
 redis.call('ZADD', zkey, now_ms, sid)
 redis.call('EXPIRE', zkey, ttl)
-redis.call('DEL', skey, lkey)
+redis.call('DEL', skey)
 return {'OK', tostring(next_rev), tostring(count)}
 """
 
@@ -551,7 +583,7 @@ def create_session(uid: str, wid: str, title: str | None = None, scope: str = 'w
             _sessions_key(uid, wid),
             _meta_key(uid, wid, sid),
             sid,
-            final_title,
+            _encrypt_stored_text(final_title),
             auto_flag,
             scope,
             ts,
@@ -596,7 +628,8 @@ def get_session(uid: str, wid: str, sid: str) -> tuple[dict, list[dict], list[st
             raise ChatStoreError('chat_unavailable')
         msgs = []
         for item in raw_msgs:
-            parsed = json.loads(item.decode('utf-8'))
+            decoded = _decrypt_stored_text(item)
+            parsed = json.loads(decoded)
             if not isinstance(parsed, dict) or 'role' not in parsed or 'id' not in parsed:
                 raise ChatStoreError('chat_unavailable')
             msgs.append(parsed)
@@ -608,8 +641,37 @@ def get_session(uid: str, wid: str, sid: str) -> tuple[dict, list[dict], list[st
         raise ChatStoreError('chat_unavailable') from exc
 
 
-def patch_session_with_sources(uid: str, wid: str, sid: str, expected_rev: int, title: str | None = None, scope: str | None = None) -> tuple[dict, list[str]]:
+def session_exists(uid: str, wid: str, sid: str) -> bool:
     sid = _canon_uuid(sid)
+    try:
+        r = _get_client()
+        return bool(r.exists(_meta_key(uid, wid, sid)))
+    except ChatStoreError:
+        raise
+    except (RedisError, OSError, ValueError, TypeError) as exc:
+        raise ChatStoreError('chat_unavailable') from exc
+
+
+def get_session_meta(uid: str, wid: str, sid: str) -> tuple[dict, list[str]]:
+    sid = _canon_uuid(sid)
+    try:
+        r = _get_client()
+        raw_hash = r.hgetall(_meta_key(uid, wid, sid))
+        meta = _meta_from_hash(raw_hash)
+        if not meta:
+            raise ChatNotFound()
+        title_sources = _parse_title_sources(meta.get(b'title_sources'))
+        return _public_meta(meta), title_sources
+    except (ChatNotFound, ChatStoreError):
+        raise
+    except (RedisError, OSError, ValueError, TypeError) as exc:
+        raise ChatStoreError('chat_unavailable') from exc
+
+
+def patch_session_with_sources(uid: str, wid: str, sid: str, expected_rev: int, title: str | None = None, scope: str | None = None, lease_token: str | None = None) -> tuple[dict, list[str]]:
+    sid = _canon_uuid(sid)
+    if not isinstance(lease_token, str) or not lease_token:
+        raise ValueError('lease_token is required')
     if type(expected_rev) is not int or expected_rev < 1:
         raise ValueError('Invalid expected_rev')
     has_title = title is not None
@@ -629,12 +691,13 @@ def patch_session_with_sources(uid: str, wid: str, sid: str, expected_rev: int, 
         r = _get_client()
         res = r.eval(
             _LUA_PATCH,
-            3,
+            4,
             _sessions_key(uid, wid),
             _meta_key(uid, wid, sid),
             _msgs_key(uid, wid, sid),
+            _lease_key(uid, wid, sid),
             expected_rev,
-            clean_t,
+            _encrypt_stored_text(clean_t) if has_title else '',
             '1' if has_title else '0',
             scope or '',
             '1' if has_scope else '0',
@@ -642,6 +705,7 @@ def patch_session_with_sources(uid: str, wid: str, sid: str, expected_rev: int, 
             now_ms,
             SESSION_TTL_SECONDS,
             sid,
+            lease_token,
         )
         if not res or _b(res[0]) != 'OK':
             code = _b(res[1]) if (res and len(res) > 1) else 'chat_unavailable'
@@ -658,8 +722,8 @@ def patch_session_with_sources(uid: str, wid: str, sid: str, expected_rev: int, 
         raise ChatStoreError('chat_unavailable') from exc
 
 
-def patch_session(uid: str, wid: str, sid: str, expected_rev: int, title: str | None = None, scope: str | None = None) -> dict:
-    meta, _ = patch_session_with_sources(uid, wid, sid, expected_rev, title=title, scope=scope)
+def patch_session(uid: str, wid: str, sid: str, expected_rev: int, title: str | None = None, scope: str | None = None, lease_token: str | None = None) -> dict:
+    meta, _ = patch_session_with_sources(uid, wid, sid, expected_rev, title=title, scope=scope, lease_token=lease_token)
     return meta
 
 
@@ -772,29 +836,14 @@ def stage_pair(
     lease_token: str,
     *,
     turn_id: str,
-    scope: str,
-    user_prompt: str,
-    assistant_res: dict,
-    anchor_note_id: str | None,
-    source_ids: list[str],
-    config_id: str | None,
-    lang: str = 'ko',
-) -> dict:
-    """Stage (user, assistant) pair invisibly in Redis without mutating meta/msgs/rev/title."""
+    digest,
+) -> None:
+    """Stage only a digest invisibly and verify the current lease/revision."""
     sid = _canon_uuid(sid)
     turn_id = _canon_uuid(turn_id)
-    staged = _build_pair_payload(
-        turn_id=turn_id,
-        scope=scope,
-        user_prompt=user_prompt,
-        assistant_res=assistant_res,
-        anchor_note_id=anchor_note_id,
-        source_ids=source_ids,
-        config_id=config_id,
-        lang=lang,
-    )
-    staged['expected_rev'] = expected_rev
-    payload = json.dumps(staged, ensure_ascii=False, separators=(',', ':'))
+    if not isinstance(digest, (bytes, bytearray)) or len(digest) != 32:
+        raise ValueError('Invalid digest')
+    digest_hex = bytes(digest).hex()
     try:
         r = _get_client()
         res = r.eval(
@@ -805,7 +854,7 @@ def stage_pair(
             _stage_key(uid, wid, sid, turn_id),
             expected_rev,
             lease_token,
-            payload,
+            digest_hex,
             STAGE_TTL_SECONDS,
         )
         if not res or _b(res[0]) != 'OK':
@@ -815,7 +864,6 @@ def stage_pair(
             if code in ('session_stale', 'session_busy'):
                 raise ChatConflict(code)
             raise ChatStoreError('chat_unavailable')
-        return staged
     except (ChatNotFound, ChatConflict, ChatStoreError):
         raise
     except (RedisError, OSError, ValueError, TypeError) as exc:
@@ -823,7 +871,7 @@ def stage_pair(
 
 
 def discard_staged_pair(uid: str, wid: str, sid: str, turn_id: str):
-    """Best-effort removal of an uncommitted staged pair."""
+    """Best-effort removal of an uncommitted staged digest."""
     try:
         r = _get_client()
         r.delete(_stage_key(uid, wid, sid, turn_id))
@@ -835,13 +883,34 @@ def commit_staged_pair(
     uid: str,
     wid: str,
     sid: str,
-    staged: dict,
+    payload: dict,
     lease_token: str,
 ) -> tuple[dict, list[str], str]:
-    """Idempotently project a SQL-committed staged turn to Redis outside POLICY_LOCK."""
+    """Idempotently project a SQL-committed payload to Redis outside POLICY_LOCK."""
     sid = _canon_uuid(sid)
-    turn_id = _canon_uuid(staged['turn_id'])
-    expected_rev = int(staged['expected_rev'])
+    if not isinstance(payload, dict):
+        raise ValueError('Invalid outbox payload')
+    try:
+        turn_id = _canon_uuid(payload['turn_id'])
+        expected_rev = payload['expected_rev']
+        if type(expected_rev) is not int or expected_rev < 1:
+            raise ValueError('Invalid expected_rev')
+        user_json = payload['user_json']
+        asst_json = payload['asst_json']
+        auto_title = payload['auto_title']
+        title_sources_json = payload['title_sources_json']
+        ts = payload['ts']
+        now_ms = payload['now_ms']
+        if not all(isinstance(v, str) for v in (user_json, asst_json, auto_title, title_sources_json, ts)):
+            raise ValueError('Invalid outbox payload')
+        if type(now_ms) is not int:
+            raise ValueError('Invalid outbox payload')
+    except (KeyError, TypeError) as exc:
+        raise ValueError('Invalid outbox payload') from exc
+    stored_user = _encrypt_stored_text(user_json)
+    stored_asst = _encrypt_stored_text(asst_json)
+    stored_auto_title = _encrypt_stored_text(auto_title)
+    pair_bytes = len(stored_user.encode('utf-8')) + len(stored_asst.encode('utf-8'))
     try:
         r = _get_client()
         res = r.eval(
@@ -856,17 +925,17 @@ def commit_staged_pair(
             turn_id,
             expected_rev,
             lease_token,
-            staged['user_json'],
-            staged['asst_json'],
-            staged['pair_bytes'],
-            staged['ts'],
-            staged['now_ms'],
+            stored_user,
+            stored_asst,
+            pair_bytes,
+            ts,
+            now_ms,
             SESSION_TTL_SECONDS,
             MAX_MESSAGES,
             MAX_SESSION_BYTES,
             '1',
-            staged['auto_title'],
-            staged['title_sources_json'],
+            stored_auto_title,
+            title_sources_json,
         )
         if not res or _b(res[0]) != 'OK':
             code = _b(res[1]) if (res and len(res) > 1) else 'chat_unavailable'
@@ -939,6 +1008,10 @@ def append_pair_with_sources(
     pair_bytes = len(user_json.encode('utf-8')) + len(asst_json.encode('utf-8'))
     auto_title = _auto_title(user_prompt, lang)
     title_sources_json = json.dumps(unique_sources, separators=(',', ':'))
+    stored_user = _encrypt_stored_text(user_json)
+    stored_asst = _encrypt_stored_text(asst_json)
+    stored_auto_title = _encrypt_stored_text(auto_title)
+    stored_pair_bytes = len(stored_user.encode('utf-8')) + len(stored_asst.encode('utf-8'))
     try:
         r = _get_client()
         res = r.eval(
@@ -951,16 +1024,16 @@ def append_pair_with_sources(
             sid,
             expected_rev,
             lease_token,
-            user_json,
-            asst_json,
-            pair_bytes,
+            stored_user,
+            stored_asst,
+            stored_pair_bytes,
             ts,
             now_ms,
             SESSION_TTL_SECONDS,
             MAX_MESSAGES,
             MAX_SESSION_BYTES,
             '1',
-            auto_title,
+            stored_auto_title,
             title_sources_json,
         )
         if not res or _b(res[0]) != 'OK':

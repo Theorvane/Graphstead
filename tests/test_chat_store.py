@@ -1,8 +1,10 @@
 """Offline store contract tests. Real Lua effects are exercised in test_chat_sessions_sql."""
 import json
+import os
 import unittest
 from unittest.mock import patch, Mock
 from uuid import uuid4
+from cryptography.fernet import Fernet
 from app import chat_store as s
 
 
@@ -11,6 +13,7 @@ class ChatStore(unittest.TestCase):
         self.ids = tuple(str(uuid4()) for _ in range(3))
         self.client = Mock()
         self.enterContext(patch.object(s, '_get_client', return_value=self.client))
+        self.enterContext(patch.dict(os.environ, CHAT_OUTBOX_KEY=Fernet.generate_key().decode()))
 
     def test_create_clock_and_limit(self):
         self.client.eval.return_value = [b'OK']

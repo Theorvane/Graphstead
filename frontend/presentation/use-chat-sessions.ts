@@ -9,6 +9,106 @@ import type {
 } from "../contracts/wiki";
 import { currentLanguage } from "./i18n";
 
+export interface ChatPendingTurn {
+  id: string;
+  rev: number;
+  fingerprint: string;
+  createdAt: number;
+}
+
+const PENDING_PREFIX = "gs:chat:pending:v1:";
+const PENDING_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const FINGERPRINT_RE = /^[0-9a-f]{64}$/i;
+const pendingMemory = new Map<string, ChatPendingTurn>();
+
+function pendingStorageKey(scopeKey: string, sid: string): string {
+  return `${PENDING_PREFIX}${scopeKey}:${sid}`;
+}
+
+function validatePending(value: unknown): ChatPendingTurn | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const keys = Object.keys(raw);
+  if (keys.some((key) => !["id", "rev", "fingerprint", "createdAt"].includes(key))) return null;
+  const { id, rev, fingerprint, createdAt } = raw;
+  if (typeof id !== "string" || !UUID_RE.test(id)) return null;
+  if (typeof rev !== "number" || !Number.isSafeInteger(rev) || rev < 1) return null;
+  if (typeof fingerprint !== "string" || !FINGERPRINT_RE.test(fingerprint)) return null;
+  if (typeof createdAt !== "number" || !Number.isFinite(createdAt)) return null;
+  const age = Date.now() - createdAt;
+  if (age < 0 || age > PENDING_MAX_AGE_MS) return null;
+  return { id, rev, fingerprint, createdAt };
+}
+
+function pendingRead(key: string): ChatPendingTurn | null {
+  let raw: string | null = null;
+  let storageAvailable = false;
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      raw = window.sessionStorage.getItem(key);
+      storageAvailable = true;
+    }
+  } catch {
+    storageAvailable = false;
+  }
+  if (storageAvailable && raw !== null) {
+    try {
+      const parsed = validatePending(JSON.parse(raw));
+      if (parsed) {
+        pendingMemory.set(key, parsed);
+        return parsed;
+      }
+    } catch {}
+    pendingMemory.delete(key);
+    try {
+      window.sessionStorage.removeItem(key);
+    } catch {}
+    return null;
+  }
+  const memory = pendingMemory.get(key);
+  if (memory) {
+    const parsed = validatePending(memory);
+    if (parsed) {
+      pendingMemory.set(key, parsed);
+      return parsed;
+    }
+    pendingMemory.delete(key);
+  }
+  return null;
+}
+
+function pendingWrite(key: string, value: ChatPendingTurn) {
+  pendingMemory.set(key, value);
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      window.sessionStorage.setItem(key, JSON.stringify(value));
+    }
+  } catch {}
+}
+
+function pendingRemove(key: string) {
+  pendingMemory.delete(key);
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {}
+}
+
+function pendingStorageKeys(): string[] {
+  const keys: string[] = [];
+  try {
+    if (typeof window !== "undefined" && window.sessionStorage) {
+      for (let index = 0; index < window.sessionStorage.length; index += 1) {
+        const key = window.sessionStorage.key(index);
+        if (key && key.startsWith(PENDING_PREFIX)) keys.push(key);
+      }
+    }
+  } catch {}
+  return keys;
+}
+
 function storageKey(userId: string, workspaceId: string): string {
   return `gs:chat:active:${userId}:${workspaceId}`;
 }
@@ -53,6 +153,7 @@ export function useChatSessions({
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState("");
   const [mutating, setMutating] = useState(false);
+  const [pendingVersion, setPendingVersion] = useState(0);
 
   const epochRef = useRef(0);
   const detailSeqRef = useRef(0);
@@ -65,6 +166,63 @@ export function useChatSessions({
   const activeKey = authenticated && userId && workspaceId ? `${userId}:${workspaceId}` : "";
   const activeKeyRef = useRef(activeKey);
   activeKeyRef.current = activeKey;
+  const previousActiveKeyRef = useRef("");
+  const bumpPending = useCallback(() => setPendingVersion((value) => value + 1), []);
+
+  const pendingFor = useCallback((sid: string): ChatPendingTurn | null => {
+    const key = activeKeyRef.current;
+    if (!key || !sid) return null;
+    return pendingRead(pendingStorageKey(key, sid));
+  }, []);
+
+  const rememberPending = useCallback(
+    (sid: string, value: ChatPendingTurn): boolean => {
+      const key = activeKeyRef.current;
+      const valid = validatePending(value);
+      if (!key || !sid || !valid) return false;
+      pendingWrite(pendingStorageKey(key, sid), {
+        id: valid.id,
+        rev: valid.rev,
+        fingerprint: valid.fingerprint,
+        createdAt: valid.createdAt,
+      });
+      bumpPending();
+      return true;
+    },
+    [bumpPending],
+  );
+
+  const clearPending = useCallback(
+    (sid: string, turnId?: string): void => {
+      const key = activeKeyRef.current;
+      if (!key || !sid) return;
+      const storage = pendingStorageKey(key, sid);
+      const existing = pendingRead(storage);
+      if (turnId && (!existing || existing.id !== turnId)) return;
+      pendingRemove(storage);
+      bumpPending();
+    },
+    [bumpPending],
+  );
+
+  const clearAllPending = useCallback((): void => {
+    for (const key of pendingStorageKeys()) pendingRemove(key);
+    for (const key of [...pendingMemory.keys()]) {
+      if (key.startsWith(PENDING_PREFIX)) pendingMemory.delete(key);
+    }
+    bumpPending();
+  }, [bumpPending]);
+
+  const getContext = useCallback(
+    () => ({
+      key: activeKeyRef.current,
+      userId: ctxRef.current.userId,
+      workspaceId: ctxRef.current.workspaceId,
+      epoch: epochRef.current,
+      active: activeSessionRef.current,
+    }),
+    [],
+  );
 
   const reset = useCallback(() => {
     epochRef.current++;
@@ -73,6 +231,7 @@ export function useChatSessions({
     detailAbortRef.current?.abort();
     detailAbortRef.current = null;
     setSessions([]);
+    activeSessionRef.current = null;
     setActiveSession(null);
     setLoadedMessages(null);
     setLoading(false);
@@ -82,12 +241,19 @@ export function useChatSessions({
   }, []);
 
   useEffect(() => {
+    const previous = previousActiveKeyRef.current;
+    if (previous && previous !== activeKey) {
+      const previousUser = previous.split(":")[0];
+      const nextUser = activeKey.split(":")[0];
+      if (!activeKey || previousUser !== nextUser) clearAllPending();
+    }
+    previousActiveKeyRef.current = activeKey;
     reset();
     return () => {
       listAbortRef.current?.abort();
       detailAbortRef.current?.abort();
     };
-  }, [activeKey, reset]);
+  }, [activeKey, clearAllPending, reset]);
 
   const openSession = useCallback(
     async (sid: string) => {
@@ -109,6 +275,7 @@ export function useChatSessions({
         if (ctrl.signal.aborted || epoch !== epochRef.current || seq !== detailSeqRef.current) {
           return false;
         }
+        activeSessionRef.current = detail.session;
         setActiveSession(detail.session);
         setSessions((prev) => {
           const rest = prev.filter((s) => s.id !== detail.session.id);
@@ -127,6 +294,7 @@ export function useChatSessions({
             : 0;
         if (status === 404) {
           setSessions((prev) => prev.filter((s) => s.id !== sid));
+          if (activeSessionRef.current?.id === sid) activeSessionRef.current = null;
           setActiveSession((cur) => (cur?.id === sid ? null : cur));
           if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
             writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
@@ -202,6 +370,7 @@ export function useChatSessions({
         });
         if (epoch !== epochRef.current) return null;
         setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
+        activeSessionRef.current = created;
         setActiveSession(created);
         writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, created.id);
         return created;
@@ -241,6 +410,7 @@ export function useChatSessions({
             b.updated_at.localeCompare(a.updated_at),
           ),
         );
+        if (activeSessionRef.current?.id === updated.id) activeSessionRef.current = updated;
         setActiveSession((cur) => (cur?.id === updated.id ? updated : cur));
         return true;
       } catch (err) {
@@ -271,8 +441,10 @@ export function useChatSessions({
         await api(`/agent/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
         if (epoch !== epochRef.current) return false;
         setSessions((prev) => prev.filter((s) => s.id !== sid));
+        if (activeSessionRef.current?.id === sid) activeSessionRef.current = null;
         setActiveSession((cur) => (cur?.id === sid ? null : cur));
         setLoadedMessages((cur) => (cur?.sessionId === sid ? null : cur));
+        clearPending(sid);
         if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
           writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
         }
@@ -285,7 +457,9 @@ export function useChatSessions({
             : 0;
         if (status === 404) {
           setSessions((prev) => prev.filter((s) => s.id !== sid));
+          if (activeSessionRef.current?.id === sid) activeSessionRef.current = null;
           setActiveSession((cur) => (cur?.id === sid ? null : cur));
+          clearPending(sid);
           setError("expired");
         } else {
           setError("unavailable");
@@ -295,10 +469,11 @@ export function useChatSessions({
         if (epoch === epochRef.current) setMutating(false);
       }
     },
-    [api],
+    [api, clearPending],
   );
 
   const commitMeta = useCallback((meta: ChatSessionMeta) => {
+    activeSessionRef.current = meta;
     setActiveSession(meta);
     setSessions((prev) =>
       [meta, ...prev.filter((s) => s.id !== meta.id)].sort((a, b) =>
@@ -312,6 +487,7 @@ export function useChatSessions({
     detailSeqRef.current++;
     detailAbortRef.current?.abort();
     detailAbortRef.current = null;
+    activeSessionRef.current = null;
     setActiveSession(null);
     setLoadedMessages(null);
     setDetailLoading(false);
@@ -346,5 +522,11 @@ export function useChatSessions({
     startNewDraft,
     reset,
     clearError: () => setError(""),
+    pendingVersion,
+    pendingFor,
+    rememberPending,
+    clearPending,
+    clearAllPending,
+    getContext,
   };
 }

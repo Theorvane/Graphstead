@@ -236,3 +236,52 @@ def migrate(c):
           );
           INSERT INTO schema_migrations(version) VALUES (27);
         """)
+    if 28 not in done:
+        c.execute("""
+          ALTER TABLE chat_turn_commits
+            ADD COLUMN IF NOT EXISTS request_hash bytea,
+            ADD COLUMN IF NOT EXISTS payload bytea,
+            ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'legacy',
+            ADD COLUMN IF NOT EXISTS settled_at timestamptz;
+          UPDATE chat_turn_commits SET settled_at=created_at
+           WHERE status='legacy' AND settled_at IS NULL;
+          ALTER TABLE chat_turn_commits ALTER COLUMN status DROP DEFAULT;
+          DO $$
+          BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='chat_turn_commits'::regclass AND contype='p'
+                  AND pg_get_constraintdef(oid)='PRIMARY KEY (turn_id)') THEN
+              ALTER TABLE chat_turn_commits DROP CONSTRAINT chat_turn_commits_pkey;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='chat_turn_commits'::regclass AND contype='p') THEN
+              ALTER TABLE chat_turn_commits ADD PRIMARY KEY(user_id,workspace_id,session_id,turn_id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='chat_turn_commits'::regclass AND conname='chat_turn_state_ck') THEN
+              ALTER TABLE chat_turn_commits ADD CONSTRAINT chat_turn_state_ck CHECK (
+                (status='legacy' AND request_hash IS NULL AND payload IS NULL AND settled_at IS NOT NULL)
+                OR (status='deleted' AND payload IS NULL AND settled_at IS NOT NULL)
+                OR (status IN ('pending_projection','projected')
+                    AND request_hash IS NOT NULL AND octet_length(request_hash)=32
+                    AND payload IS NOT NULL AND octet_length(payload) BETWEEN 1 AND 262144
+                    AND (status='projected')=(settled_at IS NOT NULL)));
+            END IF;
+          END $$;
+          CREATE INDEX IF NOT EXISTS chat_turn_settled_idx ON chat_turn_commits(settled_at)
+           WHERE settled_at IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS chat_turn_pending_idx ON chat_turn_commits(created_at)
+           WHERE status='pending_projection';
+          CREATE TABLE IF NOT EXISTS chat_session_deletions(
+           user_id uuid NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+           workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+           session_id uuid NOT NULL, deleted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+           PRIMARY KEY(user_id,workspace_id,session_id));
+          CREATE INDEX IF NOT EXISTS chat_deletions_idx ON chat_session_deletions(deleted_at);
+          INSERT INTO schema_migrations(version) VALUES(28) ON CONFLICT DO NOTHING;
+        """)
+    if 29 not in done:
+        c.execute("""
+          ALTER TABLE chat_session_deletions ADD COLUMN IF NOT EXISTS redis_cleaned_at timestamptz;
+          CREATE INDEX IF NOT EXISTS chat_deletions_uncleaned_idx
+            ON chat_session_deletions(deleted_at) WHERE redis_cleaned_at IS NULL;
+          INSERT INTO schema_migrations(version) VALUES(29) ON CONFLICT DO NOTHING;
+        """)

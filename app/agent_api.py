@@ -1,5 +1,6 @@
 """Local-first Agentic RAG & Wiki Copilot API (strictly AccessScope-bounded)."""
 import os
+import hmac
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import threading
@@ -17,7 +18,7 @@ from fastapi import Depends, HTTPException
 from psycopg import OperationalError
 from psycopg.errors import LockNotAvailable, QueryCanceled
 
-from . import agent_tools, chat_api, chat_store, read_service, codex_bridge
+from . import agent_tools, chat_api, chat_outbox, chat_store, read_service, codex_bridge
 from .infra.storage import db
 from .workspace_api import identifier, mutation
 from .workspace_migration import POLICY_LOCK
@@ -876,6 +877,416 @@ def _probe(cfg):
     return {'ok': True, 'elapsed_ms': round((time.monotonic() - start) * 1000)}
 
 
+def _start_budget(scope):
+    t0 = time.monotonic()
+    hard = t0 + 11.0
+    work = hard - 3.0
+    if scope.state is not None:
+        scope.state['policy_lock_deadline'] = hard
+    return hard, work
+
+
+def _ensure_work(deadline):
+    if time.monotonic() >= deadline:
+        raise TimeoutError('agent_deadline')
+
+
+async def _await_thread_wait_on_cancel(fn):
+    task = asyncio.create_task(asyncio.to_thread(fn))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.shield(task)
+        except BaseException:
+            pass
+        raise
+
+
+async def _release_holder_lease(holder, uid, wid, sid):
+    token = holder.pop('token', None)
+    if token:
+        try:
+            await asyncio.shield(asyncio.to_thread(chat_store.release_lease, uid, wid, sid, token))
+        except BaseException:
+            pass
+
+
+def _row_digest(row):
+    value = row.get('request_hash') if isinstance(row, dict) else None
+    if value is None:
+        return None
+    if isinstance(value, memoryview):
+        value = value.tobytes()
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    return None
+
+
+def _canonical_or_outbox_corrupt(value):
+    try:
+        return chat_store._canon_uuid(str(value))
+    except (ValueError, TypeError):
+        raise chat_outbox.OutboxCorrupt() from None
+
+
+def _emitted_source_ids(payload):
+    ids = set()
+    try:
+        for item in payload.get('citations') or []:
+            if not isinstance(item, dict):
+                raise ValueError
+            ids.add(chat_store._canon_uuid(item.get('id')))
+        for item in payload.get('suggested_links') or []:
+            if not isinstance(item, dict):
+                raise ValueError
+            ids.add(chat_store._canon_uuid(item.get('id')))
+        for item in payload.get('tasks') or []:
+            if not isinstance(item, dict):
+                raise ValueError
+            nid = item.get('note_id')
+            if nid == 'draft':
+                continue
+            ids.add(chat_store._canon_uuid(nid))
+    except (ValueError, TypeError):
+        raise chat_outbox.OutboxCorrupt() from None
+    return ids
+
+
+def _validate_turn_authorization(scope, c, payload):
+    try:
+        required = {chat_store._canon_uuid(source) for source in (payload.get('sources') or [])}
+        anchor = payload.get('anchor_note_id')
+        if anchor is not None:
+            anchor = chat_store._canon_uuid(anchor)
+            required.add(anchor)
+        seed = payload.get('graph_seed_id')
+        if seed is not None:
+            seed = chat_store._canon_uuid(seed)
+            required.add(seed)
+        raw_frozen = payload.get('graph_frozen_ids')
+        frozen = set()
+        if raw_frozen:
+            frozen = {chat_store._canon_uuid(item) for item in raw_frozen}
+            required.update(frozen)
+    except (ValueError, TypeError):
+        raise chat_outbox.OutboxCorrupt() from None
+    required |= _emitted_source_ids(payload)
+    desktop = payload.get('desktop')
+    if type(desktop) is not bool:
+        raise chat_outbox.OutboxCorrupt()
+    config_id = payload.get('config_id')
+    _check_sources(scope, c, required, desktop, config_id)
+    scope_kind = payload.get('scope')
+    if scope_kind not in {'workspace', 'note', 'graph', 'chat'}:
+        raise chat_outbox.OutboxCorrupt()
+    if seed is not None:
+        if not seed:
+            raise chat_outbox.OutboxCorrupt()
+        live_ids = _local_ids(scope, c)
+        live_set = set(live_ids)
+        if seed not in live_set:
+            raise HTTPException(403, 'Graph seed page is unavailable')
+        if len(live_ids) > agent_tools.MAX_GRAPH_NOTES:
+            raise HTTPException(409, 'Graph is too large to verify')
+        size_row = c.execute(
+            'SELECT coalesce(sum(octet_length(body)), 0) AS total_bytes FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[])',
+            (live_ids,),
+        ).fetchone()
+        if not size_row or int(size_row['total_bytes']) > agent_tools.MAX_GRAPH_BYTES:
+            raise HTTPException(409, 'Graph is too large to verify')
+        graph = read_service.graph_data(live_ids)
+        current_nbrs = {seed}
+        for edge in graph.get('edges') or []:
+            s_id, t_id = str(edge['source']), str(edge['target'])
+            if s_id == seed and t_id in live_set:
+                current_nbrs.add(t_id)
+            elif t_id == seed and s_id in live_set:
+                current_nbrs.add(s_id)
+        allowed_now = live_set & (frozen or {seed}) & current_nbrs
+        if not required.issubset(allowed_now):
+            raise HTTPException(409, 'Source access changed')
+    return required
+
+
+def _register_agent_check(scope, key, payload, title_sources=()):
+    extra_sources = tuple(title_sources or ())
+
+    def check(c):
+        if chat_outbox.has_deletion_marker(c, key.uid, key.wid, key.sid):
+            raise HTTPException(404, 'Session not found')
+        row = c.execute(
+            """SELECT status FROM chat_turn_commits
+               WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s""",
+            (key.uid, key.wid, key.sid, key.tid),
+        ).fetchone()
+        if not row or row['status'] == 'deleted':
+            raise HTTPException(404, 'Session not found')
+        _validate_turn_authorization(scope, c, payload)
+        if extra_sources:
+            try:
+                required = {chat_store._canon_uuid(source) for source in extra_sources}
+            except (ValueError, TypeError):
+                raise HTTPException(409, 'Source access changed') from None
+            _check_sources(scope, c, required)
+
+    if scope.state is not None:
+        scope.state['agent_check'] = check
+
+
+def recover_turn(scope, row, lease_token, deadline, *, allow_replace=False):
+    if not isinstance(row, dict):
+        raise chat_outbox.OutboxCorrupt()
+    uid = str(scope.principal.user_id)
+    wid = str(scope.principal.workspace_id)
+    try:
+        row_uid = str(row['user_id'])
+        row_wid = str(row['workspace_id'])
+        sid = _canonical_or_outbox_corrupt(row['session_id'])
+        tid = _canonical_or_outbox_corrupt(row['turn_id'])
+        expected_rev = row['expected_rev']
+        if type(expected_rev) is not int or expected_rev < 1:
+            raise chat_outbox.OutboxCorrupt()
+    except (KeyError, TypeError):
+        raise chat_outbox.OutboxCorrupt() from None
+    if row_uid != uid or row_wid != wid:
+        raise chat_store.ChatNotFound()
+    key = chat_outbox.TurnKey(uid, wid, sid, tid)
+    digest = _row_digest(row)
+    if digest is None or len(digest) != 32:
+        raise chat_outbox.OutboxCorrupt()
+    payload = chat_outbox.open_turn(key, digest, row.get('payload') or b'')
+    if payload.get('expected_rev') != expected_rev:
+        raise chat_outbox.OutboxCorrupt()
+    status = row.get('status')
+    if status not in ('pending_projection', 'projected'):
+        raise chat_outbox.OutboxCorrupt()
+    _ensure_work(deadline)
+
+    with db() as c:
+        chat_outbox.set_limits(c, deadline)
+        c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
+        _ensure_work(deadline)
+        chat_outbox.set_limits(c, deadline)
+        fresh = c.execute(
+            """SELECT * FROM chat_turn_commits
+               WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s""",
+            (uid, wid, sid, tid),
+        ).fetchone()
+        if (
+            not fresh
+            or fresh['status'] not in ('pending_projection', 'projected')
+            or chat_outbox.has_deletion_marker(c, uid, wid, sid)
+        ):
+            raise chat_store.ChatNotFound()
+        fresh_digest = _row_digest(fresh)
+        if fresh_digest is None or not hmac.compare_digest(fresh_digest, digest):
+            raise chat_outbox.OutboxCorrupt()
+        _validate_turn_authorization(scope, c, payload)
+        _ensure_work(deadline)
+        status = fresh['status']
+
+    _ensure_work(deadline)
+    if status == 'pending_projection':
+        chat_store.commit_staged_pair(uid, wid, sid, payload, lease_token)
+        _ensure_work(deadline)
+    else:
+        current_meta_check, _ = chat_store.get_session_meta(uid, wid, sid)
+        if current_meta_check['rev'] == expected_rev:
+            chat_store.commit_staged_pair(uid, wid, sid, payload, lease_token)
+            _ensure_work(deadline)
+        elif current_meta_check['rev'] < expected_rev:
+            raise chat_store.ChatConflict('session_stale')
+
+    _ensure_work(deadline)
+    current_meta, current_title_sources = chat_store.get_session_meta(uid, wid, sid)
+    _register_agent_check(scope, key, payload, current_title_sources)
+    lang = payload.get('lang') if payload.get('lang') in ('ko', 'en') else 'ko'
+    _ensure_work(deadline)
+    with db() as c:
+        chat_outbox.set_limits(c, deadline)
+        c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
+        _ensure_work(deadline)
+        chat_outbox.set_limits(c, deadline)
+        final_row = c.execute(
+            """SELECT * FROM chat_turn_commits
+               WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s""",
+            (uid, wid, sid, tid),
+        ).fetchone()
+        if (
+            not final_row
+            or final_row['status'] not in ('pending_projection', 'projected')
+            or chat_outbox.has_deletion_marker(c, uid, wid, sid)
+        ):
+            raise chat_store.ChatNotFound()
+        final_digest = _row_digest(final_row)
+        if final_digest is None or not hmac.compare_digest(final_digest, digest):
+            raise chat_outbox.OutboxCorrupt()
+        _validate_turn_authorization(scope, c, payload)
+        if final_row['status'] == 'pending_projection':
+            _ensure_work(deadline)
+            chat_outbox.set_limits(c, deadline)
+            if not chat_outbox.settle(c, key, digest):
+                again = c.execute(
+                    """SELECT * FROM chat_turn_commits
+                       WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s""",
+                    (uid, wid, sid, tid),
+                ).fetchone()
+                if not again or again['status'] == 'deleted':
+                    raise chat_store.ChatNotFound()
+                again_digest = _row_digest(again)
+                if again['status'] != 'projected' or again_digest is None or not hmac.compare_digest(again_digest, digest):
+                    raise chat_outbox.OutboxCorrupt()
+        live_ids = set(_local_ids(scope, c))
+        safe_meta = chat_api._safe_title(current_meta, current_title_sources, live_ids, lang)
+        _ensure_work(deadline)
+
+    result = {field: payload[field] for field in chat_outbox.RESULT_FIELDS if field in payload}
+    if 'replace_allowed' in result:
+        result['replace_allowed'] = bool(result['replace_allowed']) if allow_replace else False
+    result['session'] = safe_meta
+    result['turn_id'] = tid
+    return result
+
+
+def reconcile_pending(scope, sid, lease_token, deadline):
+    uid = str(scope.principal.user_id)
+    wid = str(scope.principal.workspace_id)
+    sid = chat_store._canon_uuid(sid)
+    with db() as c:
+        c.execute("SET LOCAL lock_timeout = '3000ms'")
+        c.execute("SET LOCAL statement_timeout = '4000ms'")
+        if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+            raise chat_store.ChatNotFound()
+        pending = chat_outbox.pending_rows(c, uid, wid, sid)
+    for row in pending:
+        _ensure_work(deadline)
+        recover_turn(scope, row, lease_token, deadline)
+    try:
+        chat_api._cleanup_best_effort(uid, wid, deadline)
+    except Exception:
+        pass
+
+
+def _finalize_new_turn(
+    scope,
+    expected_rev,
+    key,
+    digest,
+    lease_token,
+    result,
+    session_ctx,
+    work,
+):
+    safe_result = chat_outbox.sanitize_result(result)
+    _ensure_work(work)
+    staged = chat_store._build_pair_payload(
+        turn_id=key.tid,
+        scope=session_ctx['effective_scope'],
+        user_prompt=session_ctx['prompt'],
+        assistant_res=safe_result,
+        anchor_note_id=session_ctx['anchor_note_id'],
+        source_ids=list(session_ctx['sources']),
+        config_id=session_ctx['config_id'],
+        lang=session_ctx['lang'],
+    )
+    staged['expected_rev'] = expected_rev
+    sealed = chat_outbox.seal_turn(key, digest, staged, safe_result, session_ctx)
+    _ensure_work(work)
+    try:
+        chat_store.stage_pair(
+            key.uid, key.wid, key.sid, expected_rev, lease_token, turn_id=key.tid, digest=digest
+        )
+        _ensure_work(work)
+        payload_view = {
+            **safe_result,
+            'scope': session_ctx['effective_scope'],
+            'anchor_note_id': session_ctx['anchor_note_id'],
+            'config_id': session_ctx['config_id'],
+            'desktop': session_ctx['desktop'],
+            'lang': session_ctx['lang'],
+            'sources': sorted(session_ctx['sources']),
+            'graph_seed_id': session_ctx['graph_seed_id'],
+            'graph_frozen_ids': session_ctx['graph_frozen_ids'],
+        }
+        with db() as c:
+            chat_outbox.set_limits(c, work)
+            c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
+            _ensure_work(work)
+            chat_outbox.set_limits(c, work)
+            _validate_turn_authorization(scope, c, payload_view)
+            _ensure_work(work)
+            chat_outbox.set_limits(c, work)
+            row = chat_outbox.insert_or_load(c, key, expected_rev, digest, sealed)
+            if row is None:
+                raise chat_store.ChatNotFound()
+            _ensure_work(work)
+        status = row.get('status')
+        if status == 'deleted':
+            raise chat_store.ChatNotFound()
+        if status == 'legacy':
+            if str(row.get('turn_id')) == key.tid:
+                raise HTTPException(409, 'turn_id_conflict')
+            raise HTTPException(409, 'session_stale')
+        if status not in ('pending_projection', 'projected'):
+            raise chat_outbox.OutboxCorrupt()
+        row_digest = _row_digest(row)
+        if row_digest is None or not hmac.compare_digest(row_digest, digest):
+            if str(row.get('turn_id')) == key.tid:
+                raise HTTPException(409, 'turn_id_conflict')
+            raise HTTPException(409, 'session_stale')
+        return recover_turn(scope, row, lease_token, work, allow_replace=True)
+    except BaseException:
+        chat_store.discard_staged_pair(key.uid, key.wid, key.sid, key.tid)
+        raise
+
+
+async def recover_session_request(scope, sid, turn_id, expected_rev):
+    uid = str(scope.principal.user_id)
+    wid = str(scope.principal.workspace_id)
+    holder = {}
+
+    def work():
+        with db() as c:
+            c.execute("SET LOCAL lock_timeout = '3000ms'")
+            c.execute("SET LOCAL statement_timeout = '4000ms'")
+            scope.member(c)
+        tok = chat_store.acquire_lease(uid, wid, sid)
+        holder['token'] = tok
+        try:
+            chat_store.get_session_meta(uid, wid, sid)
+            with db() as c:
+                c.execute("SET LOCAL lock_timeout = '3000ms'")
+                c.execute("SET LOCAL statement_timeout = '4000ms'")
+                if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                    raise chat_store.ChatNotFound()
+                row = c.execute(
+                    """SELECT * FROM chat_turn_commits
+                       WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s""",
+                    (uid, wid, sid, turn_id),
+                ).fetchone()
+            if not row or int(row['expected_rev']) != expected_rev:
+                raise chat_store.ChatNotFound()
+            status = row['status']
+            if status == 'deleted':
+                raise chat_store.ChatNotFound()
+            if status == 'legacy':
+                raise chat_store.ChatConflict('turn_id_conflict')
+            if status not in ('pending_projection', 'projected'):
+                raise chat_outbox.OutboxCorrupt()
+            hard, work_deadline = _start_budget(scope)
+            _ensure_work(work_deadline)
+            return recover_turn(scope, row, tok, work_deadline), work_deadline
+        except BaseException:
+            chat_store.release_lease(uid, wid, sid, tok)
+            raise
+
+    try:
+        return await _await_thread_wait_on_cancel(work)
+    finally:
+        await _release_holder_lease(holder, uid, wid, sid)
+
+
 def register_agent_api(app, current, write_guard):
     @app.get('/api/agent/settings')
     def get_agent_settings(row=Depends(current)):
@@ -1143,7 +1554,11 @@ def register_agent_api(app, current, write_guard):
         except ValueError:
             raise HTTPException(404, 'Session not found') from None
         expected_session_rev = body.get('expected_session_rev')
-        if type(expected_session_rev) is not int or expected_session_rev < 1:
+        if (
+            type(expected_session_rev) is not int
+            or expected_session_rev < 1
+            or expected_session_rev > chat_outbox.MAX_SESSION_REV
+        ):
             raise ValueError('expected_session_rev is required')
         if 'history' in body:
             raise ValueError('Cannot supply history with session_id')
@@ -1157,146 +1572,145 @@ def register_agent_api(app, current, write_guard):
                 client_turn_id = chat_store._canon_uuid(raw_turn_id)
             except ValueError:
                 raise ValueError('Invalid turn_id') from None
-
         scope = row['scope']
         uid = str(scope.principal.user_id)
         wid = str(scope.principal.workspace_id)
+        key = chat_outbox.TurnKey(uid, wid, sid, client_turn_id)
+        digest = chat_outbox.request_hash(body, sid, expected_session_rev)
 
-        def _acquire_and_load():
+        holder = {}
+        lease_token = None
+
+        def _load():
             with db() as c:
+                c.execute("SET LOCAL lock_timeout = '3000ms'")
+                c.execute("SET LOCAL statement_timeout = '4000ms'")
                 scope.member(c)
             tok = chat_store.acquire_lease(uid, wid, sid)
+            holder['token'] = tok
             try:
                 sess_meta, sess_msgs, _title_sources = chat_store.get_session(uid, wid, sid)
-                if sess_meta['rev'] != expected_session_rev:
-                    raise HTTPException(409, 'session_stale')
-                return tok, sess_meta, sess_msgs
-            except Exception:
+                with db() as c:
+                    c.execute("SET LOCAL lock_timeout = '3000ms'")
+                    c.execute("SET LOCAL statement_timeout = '4000ms'")
+                    if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                        raise chat_store.ChatNotFound()
+                    by_id, by_rev = chat_outbox.lookup(c, key, expected_session_rev)
+                    pending = chat_outbox.pending_rows(c, uid, wid, sid)
+                for candidate in (by_id, by_rev):
+                    if candidate is not None and candidate.get('status') == 'deleted':
+                        raise chat_store.ChatNotFound()
+                return tok, sess_meta, sess_msgs, by_id, by_rev, pending
+            except BaseException:
                 chat_store.release_lease(uid, wid, sid, tok)
                 raise
 
-        try:
-            lease_token, meta, raw_msgs = await asyncio.wait_for(asyncio.to_thread(_acquire_and_load), timeout=10)
-        except TimeoutError:
-            raise HTTPException(503, 'chat_unavailable', headers={'Retry-After': '5'}) from None
-        except (chat_store.ChatStoreError, chat_store.ChatConflict, chat_store.ChatNotFound) as exc:
-            raise chat_store.http_for_store_error(exc) from None
+        async def _finish_recovery(row):
+            _, work = _start_budget(scope)
+            _ensure_work(work)
+            response = await _await_thread_wait_on_cancel(
+                lambda: recover_turn(scope, row, lease_token, work)
+            )
+            try:
+                await asyncio.to_thread(chat_api._cleanup_best_effort, uid, wid, work)
+            except Exception:
+                pass
+            return response
 
-        session_ctx = {
-            'session_id': sid,
-            'expected_session_rev': expected_session_rev,
-            'raw_msgs': raw_msgs,
-            'default_scope': meta['scope'],
-            'sources': set(),
-            'effective_scope': 'workspace',
-            'anchor_note_id': None,
-            'config_id': None,
-            'desktop': False,
-            'lang': 'en' if body.get('lang') == 'en' else 'ko',
-            'prompt': str(body.get('prompt', '') or '').strip(),
-        }
         try:
+            lease_token, meta, raw_msgs, by_id, by_rev, pending = await _await_thread_wait_on_cancel(_load)
+            if by_id is not None:
+                status = by_id.get('status')
+                if status == 'deleted':
+                    raise chat_store.ChatNotFound()
+                if status == 'legacy':
+                    raise HTTPException(409, 'turn_id_conflict')
+                if status not in ('pending_projection', 'projected'):
+                    raise chat_outbox.OutboxCorrupt()
+                row_digest = _row_digest(by_id)
+                if row_digest is None or not hmac.compare_digest(row_digest, digest):
+                    raise HTTPException(409, 'turn_id_conflict')
+                return await _finish_recovery(by_id)
+            if by_rev is not None:
+                status = by_rev.get('status')
+                if status == 'deleted':
+                    raise chat_store.ChatNotFound()
+                if status == 'legacy':
+                    raise HTTPException(409, 'session_stale')
+                if status not in ('pending_projection', 'projected'):
+                    raise chat_outbox.OutboxCorrupt()
+                row_digest = _row_digest(by_rev)
+                if row_digest is not None and hmac.compare_digest(row_digest, digest):
+                    return await _finish_recovery(by_rev)
+                if status == 'pending_projection':
+                    hard, work = _start_budget(scope)
+                    await _await_thread_wait_on_cancel(
+                        lambda: reconcile_pending(scope, sid, lease_token, work)
+                    )
+                raise HTTPException(409, 'session_stale')
+            if pending:
+                hard, work = _start_budget(scope)
+                await _await_thread_wait_on_cancel(
+                    lambda: reconcile_pending(scope, sid, lease_token, work)
+                )
+                raise HTTPException(409, 'session_stale')
+            if meta['rev'] != expected_session_rev:
+                raise HTTPException(409, 'session_stale')
+            chat_outbox._fernet()
+
+            session_ctx = {
+                'session_id': sid,
+                'expected_session_rev': expected_session_rev,
+                'raw_msgs': raw_msgs,
+                'default_scope': meta['scope'],
+                'sources': set(),
+                'effective_scope': 'workspace',
+                'anchor_note_id': None,
+                'config_id': None,
+                'desktop': False,
+                'lang': 'en' if body.get('lang') == 'en' else 'ko',
+                'prompt': str(body.get('prompt', '') or '').strip(),
+                'model': None,
+                'reasoning_effort': None,
+                'graph_seed_id': None,
+                'graph_frozen_ids': None,
+            }
+
             def run_with_session(payload, req_row):
                 return _run_agent(payload, req_row, session_ctx=session_ctx)
 
             result = await _admit(run_with_session, body, row)
-
-            def _finalize():
-                # 3-phase SQL-fenced commit (POLICY_LOCK strictly SQL-only per #67).
-                # Bounded DB lock/statement waits ensure the worker rolls back and
-                # cleans up its stage before returning (no runaway late fence).
-                finalize_deadline = time.monotonic() + 8.0
-                if scope.state is not None:
-                    scope.state['policy_lock_deadline'] = time.monotonic() + 3.5
-                # 1) Stage invisibly in Redis (does NOT touch meta/msgs/rev/title).
-                staged = chat_store.stage_pair(
-                    uid,
-                    wid,
-                    sid,
+            hard, work = _start_budget(scope)
+            _ensure_work(work)
+            response = await _await_thread_wait_on_cancel(
+                lambda: _finalize_new_turn(
+                    scope,
                     expected_session_rev,
+                    key,
+                    digest,
                     lease_token,
-                    turn_id=client_turn_id,
-                    scope=session_ctx['effective_scope'],
-                    user_prompt=session_ctx['prompt'],
-                    assistant_res=result,
-                    anchor_note_id=session_ctx['anchor_note_id'],
-                    source_ids=list(session_ctx['sources']),
-                    config_id=session_ctx['config_id'],
-                    lang=session_ctx['lang'],
+                    result,
+                    session_ctx,
+                    work,
                 )
-                sql_committed = False
-                try:
-                    if time.monotonic() >= finalize_deadline:
-                        raise TimeoutError('chat_finalize_timeout')
-                    # 2) Short SQL-only POLICY_LOCK: revalidate + durably fence (turn_id, session, expected_rev).
-                    with db() as c:
-                        c.execute("SET LOCAL lock_timeout = '3000ms'")
-                        c.execute("SET LOCAL statement_timeout = '4000ms'")
-                        c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
-                        if time.monotonic() >= finalize_deadline:
-                            raise TimeoutError('chat_finalize_timeout')
-                        live_ids = set(_local_ids(scope, c))
-                        _check_sources(
-                            scope,
-                            c,
-                            session_ctx['sources'],
-                            session_ctx['desktop'],
-                            session_ctx['config_id'],
-                        )
-                        inserted = c.execute(
-                            """INSERT INTO chat_turn_commits(
-                                 turn_id, user_id, workspace_id, session_id, expected_rev, committed_rev
-                               ) VALUES (%s, %s, %s, %s, %s, %s)
-                               ON CONFLICT DO NOTHING
-                               RETURNING turn_id""",
-                            (
-                                client_turn_id,
-                                uid,
-                                wid,
-                                sid,
-                                expected_session_rev,
-                                expected_session_rev + 1,
-                            ),
-                        ).fetchone()
-                        if not inserted:
-                            same = c.execute(
-                                """SELECT 1 FROM chat_turn_commits
-                                   WHERE turn_id=%s AND user_id=%s AND workspace_id=%s
-                                     AND session_id=%s AND expected_rev=%s""",
-                                (client_turn_id, uid, wid, sid, expected_session_rev),
-                            ).fetchone()
-                            if not same:
-                                raise HTTPException(409, 'session_stale')
-                        if time.monotonic() >= finalize_deadline:
-                            raise TimeoutError('chat_finalize_timeout')
-                    sql_committed = True
-                finally:
-                    if not sql_committed:
-                        chat_store.discard_staged_pair(uid, wid, sid, client_turn_id)
-                # 3) Idempotent projection to Redis outside POLICY_LOCK (honors deletion & retries).
-                if time.monotonic() >= finalize_deadline:
-                    raise TimeoutError('chat_finalize_timeout')
-                updated_meta, title_sources, turn_id = chat_store.commit_staged_pair(
-                    uid, wid, sid, staged, lease_token
-                )
-                safe_meta = chat_api._safe_title(updated_meta, title_sources, live_ids, session_ctx['lang'])
-                return safe_meta, turn_id
-
+            )
             try:
-                safe_meta, turn_id = await asyncio.to_thread(_finalize)
-                lease_token = ''  # released atomically by _LUA_COMMIT_STAGE
-            except (TimeoutError, LockNotAvailable, QueryCanceled, OperationalError):
-                if scope.state is not None:
-                    scope.state['policy_lock_deadline'] = 0.0
-                raise HTTPException(503, 'chat_unavailable', headers={'Retry-After': '5'}) from None
-            except (chat_store.ChatStoreError, chat_store.ChatConflict, chat_store.ChatNotFound) as exc:
-                raise chat_store.http_for_store_error(exc) from None
-            result['session'] = safe_meta
-            result['turn_id'] = turn_id
-            return result
+                await asyncio.to_thread(chat_api._cleanup_best_effort, uid, wid, work)
+            except Exception:
+                pass
+            return response
+        except HTTPException:
+            raise
+        except (TimeoutError, LockNotAvailable, QueryCanceled, OperationalError):
+            if scope.state is not None:
+                scope.state['policy_lock_deadline'] = 0.0
+            raise HTTPException(503, 'chat_unavailable', headers={'Retry-After': '5'}) from None
+        except (chat_outbox.OutboxUnavailable, chat_outbox.OutboxCorrupt, chat_outbox.OutboxDataError):
+            raise HTTPException(503, 'chat_unavailable', headers={'Retry-After': '5'}) from None
+        except (chat_store.ChatStoreError, chat_store.ChatConflict, chat_store.ChatNotFound) as exc:
+            raise chat_store.http_for_store_error(exc) from None
         finally:
-            if lease_token:
-                await asyncio.to_thread(chat_store.release_lease, uid, wid, sid, lease_token)
+            await _release_holder_lease(holder, uid, wid, sid)
 
     def _run_agent(body, row, session_ctx=None):
         if not isinstance(body, dict):
@@ -1388,6 +1802,8 @@ def register_agent_api(app, current, write_guard):
         if session_ctx is not None:
             session_ctx['config_id'] = str(llm_cfg['config_id']) if (llm_cfg and llm_cfg.get('config_id')) else None
             session_ctx['desktop'] = bool(llm_cfg and llm_cfg['base_url'] == codex_bridge.ENDPOINT)
+            session_ctx['model'] = llm_cfg.get('model') if llm_cfg else None
+            session_ctx['reasoning_effort'] = llm_cfg.get('reasoning_effort') if llm_cfg else None
             if scope_mode != 'graph':
                 turns, replayed_sources = chat_api.filter_history_for_replay(
                     session_ctx['raw_msgs'],
@@ -1449,7 +1865,11 @@ def register_agent_api(app, current, write_guard):
                     'tool': 'read_note',
                     'label': '저장되지 않은 초안 읽기' if lang == 'ko' else 'Read unsaved draft',
                     'status': 'done',
-                    'detail': f'{cur_title or "draft"}' + (' (truncated)' if truncated else ''),
+                    'detail': (
+                        ('draft (truncated)' if truncated else 'draft')
+                        if session_ctx is not None
+                        else (f'{cur_title or "draft"}' + (' (truncated)' if truncated else ''))
+                    ),
                 })
                 return {
                     'mode': 'llm_rag',
@@ -1518,6 +1938,8 @@ def register_agent_api(app, current, write_guard):
                         'status': 'error',
                         'detail': 'graph_too_large',
                     })
+                    if session_ctx is not None:
+                        session_ctx['sources'].update(sources)
                     return {
                         'mode': 'local_rag',
                         'source_truncated': False,
@@ -1535,6 +1957,8 @@ def register_agent_api(app, current, write_guard):
                         'suggested_links': [],
                         'tasks': [],
                     }
+                if session_ctx is not None:
+                    session_ctx['graph_seed_id'] = note_id
                 g = read_service.graph_data(allowed_ids)
                 nbrs = {note_id}
                 for e in g['edges']:
@@ -1544,6 +1968,9 @@ def register_agent_api(app, current, write_guard):
                     elif t_id == note_id and s_id in allowed_ids:
                         nbrs.add(s_id)
                 graph_frozen_ids = nbrs
+                if session_ctx is not None:
+                    session_ctx['graph_seed_id'] = note_id
+                    session_ctx['graph_frozen_ids'] = sorted(str(x) for x in nbrs)
                 scoped_allowed_ids = sorted(nbrs)
                 allowed_ids = scoped_allowed_ids
                 sources.update(nbrs)
@@ -1558,6 +1985,7 @@ def register_agent_api(app, current, write_guard):
                     )
                     replayed_sources.update(g_replayed)
                     sources.update(g_replayed)
+                    session_ctx['sources'].update(g_replayed)
             sources.update(replayed_sources)
 
             if scope.state is not None:
@@ -2062,6 +2490,11 @@ def register_agent_api(app, current, write_guard):
                 )
 
         if session_ctx is not None:
+            if scope_mode == 'graph' and note_id and not session_ctx.get('graph_frozen_ids'):
+                session_ctx['graph_seed_id'] = note_id
+                session_ctx['graph_frozen_ids'] = sorted(
+                    {note_id, *(str(item['id']) for item in graph_neighbors)}
+                )
             session_ctx['sources'].update(sources)
         return {
             'mode': mode,

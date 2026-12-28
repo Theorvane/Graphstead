@@ -3927,6 +3927,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       )
                         return;
                       await api("/logout", { method: "POST" });
+                      chatSessions.clearAllPending();
                       setCsrf(null);
                       setUser(null);
                       workspaceIdRef.current = null;

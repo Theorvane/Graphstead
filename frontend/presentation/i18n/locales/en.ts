@@ -803,6 +803,11 @@ export const en: TranslationResources = {
     sessionBusy: "Another request is currently running in this conversation.",
     sessionStale: "This conversation was updated elsewhere and refreshed.",
     sessionLimit: "Maximum saved conversations (50) reached. Delete an older chat first.",
+    recoverLastTurn: "Recover last turn",
+    pendingRecoveryNotice:
+      "A previous request may not be confirmed yet. Recover the last turn without running the model again.",
+    pendingRecoveryFailed: "Could not recover the last turn. Refresh and try again.",
+    discardPending: "Discard pending turn",
     renameSession: "Rename chat",
     renameSessionPlaceholder: "Conversation title…",
     deleteSession: "Delete chat",

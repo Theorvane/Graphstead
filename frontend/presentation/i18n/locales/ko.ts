@@ -793,6 +793,11 @@ export const ko = {
     sessionBusy: "이 대화에서 다른 요청이 처리 중입니다.",
     sessionStale: "다른 창에서 대화가 업데이트되었습니다. 목록을 새로고침했습니다.",
     sessionLimit: "저장 가능한 대화 수(50개)에 도달했습니다. 오래된 대화를 삭제하세요.",
+    recoverLastTurn: "마지막 응답 복구",
+    pendingRecoveryNotice:
+      "이전 요청이 아직 확인되지 않았습니다. 모델을 다시 실행하지 않고 마지막 응답을 복구할 수 있습니다.",
+    pendingRecoveryFailed: "이전 응답을 복구하지 못했습니다. 새로고침 후 다시 시도하세요.",
+    discardPending: "보류 요청 버리기",
     renameSession: "대화 이름 변경",
     renameSessionPlaceholder: "대화 제목 입력…",
     deleteSession: "대화 삭제",

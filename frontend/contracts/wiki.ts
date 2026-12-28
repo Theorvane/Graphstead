@@ -396,7 +396,7 @@ export interface ChatSessionMeta {
 }
 export interface ChatSessionMessage {
   id: string;
-  turn_id: string;
+  turn_id?: string;
   role: "user" | "assistant";
   content: string;
   scope: ChatScope;
@@ -417,6 +417,9 @@ export interface ChatSessionListResponse {
 export interface ChatSessionDetailResponse {
   session: ChatSessionMeta;
   messages: ChatSessionMessage[];
+}
+export interface AgentRecoverResponse {
+  session: ChatSessionMeta;
 }
 export interface AgentRunResponse {
   replace_allowed: boolean;

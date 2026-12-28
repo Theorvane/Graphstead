@@ -11,10 +11,12 @@ without the same final version check, including after an allow-then-revoke cycle
 """
 import asyncio
 from dataclasses import dataclass, field
+import math
 import time
 from uuid import UUID
 
 from fastapi import HTTPException
+from psycopg import OperationalError
 from psycopg.errors import LockNotAvailable, QueryCanceled
 from starlette.responses import JSONResponse
 
@@ -146,16 +148,30 @@ class PolicyBoundary:
         await self.app(scope,receive,buffer)
         def gate():
             deadline = state.get('policy_lock_deadline')
-            timeout_ms = 30000
-            if isinstance(deadline, (int, float)):
-                remaining_ms = int((deadline - time.monotonic()) * 1000)
-                if remaining_ms <= 0:
-                    return None,503,'Service temporarily unavailable'
-                timeout_ms = max(1, min(30000, remaining_ms))
+            flagged = isinstance(deadline, (int, float))
             c=db()
             try:
-                c.execute(f"SET LOCAL lock_timeout='{timeout_ms}ms'")
+                if flagged:
+                    remaining_ms = math.floor((deadline - time.monotonic()) * 1000)
+                    if remaining_ms <= 0:
+                        state['policy_lock_deadline'] = 0.0
+                        c.close()
+                        return None,503,'Service temporarily unavailable'
+                    lock_ms = max(1, min(3000, remaining_ms))
+                    statement_ms = max(1, min(30000, remaining_ms))
+                    c.execute(f"SET LOCAL lock_timeout='{int(lock_ms)}ms'")
+                    c.execute(f"SET LOCAL statement_timeout='{int(statement_ms)}ms'")
+                else:
+                    c.execute("SET LOCAL lock_timeout='30000ms'")
                 c.execute('SELECT pg_advisory_xact_lock_shared(%s)',(POLICY_LOCK,))
+                if flagged:
+                    remaining_ms = math.floor((deadline - time.monotonic()) * 1000)
+                    if remaining_ms <= 0:
+                        state['policy_lock_deadline'] = 0.0
+                        c.close()
+                        return None,503,'Service temporarily unavailable'
+                    statement_ms = max(1, min(30000, remaining_ms))
+                    c.execute(f"SET LOCAL statement_timeout='{int(statement_ms)}ms'")
                 if state.get('policy_version')!=version(c):
                     check = state.get('agent_check')
                     if check is None:
@@ -166,8 +182,14 @@ class PolicyBoundary:
                         return c,exc.status_code,exc.detail
                 if state.get('auth_session') and not c.execute('SELECT 1 FROM sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token=%s AND s.expires>clock_timestamp() AND NOT u.disabled',(state['auth_session'],)).fetchone():return c,401,'Login required'
                 if state.get('auth_token') and not c.execute('SELECT 1 FROM mcp_tokens t JOIN app_users u ON u.id=t.issuer_id JOIN workspace_members m ON m.workspace_id=t.workspace_id AND m.user_id=t.issuer_id WHERE t.id=%s AND NOT t.revoked AND t.expires>clock_timestamp() AND NOT u.disabled',(state['auth_token'],)).fetchone():return c,401,'MCP permission denied'
+                if flagged and time.monotonic() >= deadline:
+                    state['policy_lock_deadline'] = 0.0
+                    c.close()
+                    return None,503,'Service temporarily unavailable'
                 return c,None,None
-            except (LockNotAvailable, QueryCanceled):
+            except (LockNotAvailable, QueryCanceled, OperationalError):
+                if flagged:
+                    state['policy_lock_deadline'] = 0.0
                 c.close()
                 return None,503,'Service temporarily unavailable'
             except BaseException:

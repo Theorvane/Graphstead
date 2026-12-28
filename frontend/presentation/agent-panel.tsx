@@ -6,6 +6,7 @@ import type {
   AgentModelChoice,
   AgentModelItem,
   AgentModelList,
+  AgentRecoverResponse,
   AgentRunResponse,
   AgentSettings,
   ChatScope,
@@ -30,6 +31,31 @@ interface AgentMessage {
   createdAt: string;
   context?: string;
   error?: string;
+  turnId?: string;
+  optimistic?: boolean;
+}
+
+async function payloadFingerprint(body: Readonly<Record<string, unknown>>): Promise<string> {
+  const flat = {
+    action: body.action,
+    draft_body: body.draft_body,
+    draft_title: body.draft_title,
+    engine: body.engine,
+    expected_config_id: body.expected_config_id,
+    expected_session_rev: body.expected_session_rev,
+    lang: body.lang,
+    model: body.model,
+    note_id: body.note_id,
+    prompt: body.prompt,
+    reasoning_effort: body.reasoning_effort,
+    scope: body.scope,
+    session_id: body.session_id,
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(flat) ?? "{}");
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
 }
 
 interface Thread {
@@ -189,38 +215,53 @@ export function AgentPanel({
   } = chat;
   const input = useRef<HTMLTextAreaElement>(null);
   const title = sessions.activeSession?.title || messages[0]?.prompt || t("agent.newChat");
+  const activeSessionId = sessions.activeSession?.id ?? "";
+  const activePending = activeSessionId ? sessions.pendingFor(activeSessionId) : null;
   const scrollRef = useRef<HTMLDivElement>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const appliedDetailSeqRef = useRef(0);
-  const pendingTurnRef = useRef<{ key: string; id: string } | null>(null);
+  const pendingTurnRef = useRef<{ sid: string; id: string; fingerprint: string } | null>(null);
+  const [recoveringPending, setRecoveringPending] = useState(false);
+  const [pendingRecoveryError, setPendingRecoveryError] = useState("");
+  const stopRequestedRef = useRef<AbortController | null>(null);
 
   useEffect(() => {
     const loaded = sessions.loadedMessages;
     if (!loaded || loaded.seq === appliedDetailSeqRef.current) return;
     appliedDetailSeqRef.current = loaded.seq;
-    const mapped: AgentMessage[] = loaded.items.map((m) => {
+    const seen = new Set<string>();
+    const mapped: AgentMessage[] = [];
+    for (const m of loaded.items) {
+      const dedupeKey = `${m.turn_id || m.id}:${m.role}`;
+      if (m.turn_id && seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
       const timeLabel = m.created_at
         ? new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
         : "";
       if (m.role === "user") {
-        return {
+        mapped.push({
           id: m.id,
+          turnId: m.turn_id,
           role: "user",
           prompt: m.unavailable ? t("agent.sessionExpired") : m.content,
           createdAt: timeLabel,
-        };
+        });
+        continue;
       }
       if (m.unavailable) {
-        return {
+        mapped.push({
           id: m.id,
+          turnId: m.turn_id,
           role: "assistant",
           error: m.content,
           createdAt: timeLabel,
-        };
+        });
+        continue;
       }
-      return {
+      mapped.push({
         id: m.id,
+        turnId: m.turn_id,
         role: "assistant",
         createdAt: timeLabel,
         response: {
@@ -236,8 +277,8 @@ export function AgentPanel({
           suggested_links: [],
           tasks: [],
         },
-      };
-    });
+      });
+    }
     setMessages(mapped);
     setExpandedSteps(new Set());
   }, [sessions.loadedMessages, setMessages, setExpandedSteps, t]);
@@ -452,6 +493,77 @@ export function AgentPanel({
     }
   }, [prompt, full]);
 
+  async function handleRecoverPending() {
+    const sid = sessions.activeSession?.id;
+    if (!sid || recoveringPending) return;
+    const pendingEntry = sessions.pendingFor(sid);
+    if (!pendingEntry) return;
+    const before = sessions.getContext();
+    const stillCurrent = () => {
+      const ctx = sessions.getContext();
+      return (
+        ctx.userId === before.userId &&
+        ctx.workspaceId === before.workspaceId &&
+        ctx.epoch === before.epoch &&
+        ctx.active?.id === sid &&
+        sessions.pendingFor(sid)?.id === pendingEntry.id
+      );
+    };
+    setRecoveringPending(true);
+    setPendingRecoveryError("");
+    try {
+      const recovered = await api<AgentRecoverResponse>(
+        `/agent/sessions/${encodeURIComponent(sid)}/recover`,
+        {
+          method: "POST",
+          body: { turn_id: pendingEntry.id, expected_session_rev: pendingEntry.rev },
+        },
+      );
+      if (!stillCurrent()) return;
+      sessions.clearPending(sid, pendingEntry.id);
+      setMessages((prev) => prev.filter((m) => m.turnId !== pendingEntry.id));
+      if (recovered?.session) sessions.commitMeta(recovered.session);
+      await sessions.openSession(sid);
+    } catch (err) {
+      if (!stillCurrent()) return;
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      if (status === 409) {
+        void sessions.openSession(sid);
+        setPendingRecoveryError(t("agent.sessionStale"));
+      } else if (status === 404) {
+        setPendingRecoveryError(t("agent.sessionExpired"));
+      } else {
+        setPendingRecoveryError(t("agent.pendingRecoveryFailed"));
+      }
+    } finally {
+      setRecoveringPending(false);
+    }
+  }
+
+  function discardPendingEntry() {
+    const sid = sessions.activeSession?.id;
+    if (!sid) return;
+    const pendingEntry = sessions.pendingFor(sid);
+    if (pendingEntry) {
+      sessions.clearPending(sid, pendingEntry.id);
+      setMessages((prev) => prev.filter((m) => m.turnId !== pendingEntry.id));
+    }
+    setPendingRecoveryError("");
+    void sessions.openSession(sid);
+  }
+
+  function stopRunningAgent() {
+    const activePending = pendingTurnRef.current;
+    if (activePending) sessions.clearPending(activePending.sid, activePending.id);
+    pendingTurnRef.current = null;
+    const controller = pending.current;
+    if (controller) {
+      stopRequestedRef.current = controller;
+      controller.abort();
+    }
+  }
+
   async function executeAgent(action?: AgentActionType, explicitPrompt?: string) {
     const text = (explicitPrompt ?? prompt).trim();
     if (running || pending.current) return;
@@ -496,107 +608,313 @@ export function AgentPanel({
     ].join("|");
     const controller = new AbortController();
     pending.current = controller;
+    stopRequestedRef.current = null;
     setRunning(true);
 
-    let targetSession = sessions.activeSession;
-    if (!targetSession) {
-      targetSession = await sessions.createSession(selectedScope);
-      if (pending.current !== controller) return;
-      if (!targetSession) {
+    const requestText = text || displayPrompt;
+    const noteIdAtStart = selectedScope === "chat" ? null : (note?.id ?? null);
+    const draftTitleAtStart = selectedScope === "chat" ? "" : (note?.title ?? "");
+    const actionAtStart = action;
+    const modelAtStart = savedModel;
+    const effortAtStart = savedEffort;
+    const configAtStart = agentCfg?.config_id ?? null;
+    const langAtStart = lang;
+    const contextBefore = sessions.getContext();
+    const contextKeyAtStart = contextBefore.key;
+    const epochAtStart = contextBefore.epoch;
+
+    const makeBody = (sid: string, rev: number): Readonly<Record<string, unknown>> =>
+      Object.freeze({
+        session_id: sid,
+        expected_session_rev: rev,
+        prompt: requestText,
+        action: actionAtStart,
+        scope: selectedScope,
+        note_id: noteIdAtStart,
+        draft_title: draftTitleAtStart,
+        draft_body: draftBody,
+        lang: langAtStart,
+        ...(modelAtStart
+          ? {
+              engine: "llm",
+              expected_config_id: configAtStart,
+              model: modelAtStart,
+              reasoning_effort: effortAtStart,
+            }
+          : { engine: "local" }),
+      }) as Readonly<Record<string, unknown>>;
+
+    const cleanupUnstarted = () => {
+      if (pending.current === controller) {
         pending.current = null;
         setRunning(false);
-        setMessages((prev) => [
-          ...prev,
-          {
-            id: "err-" + Date.now(),
-            role: "assistant",
-            error: t("agent.sessionsUnavailable"),
-            createdAt: "",
-          },
-        ]);
-        return;
       }
-    }
-
-    const userMsg: AgentMessage = {
-      context,
-      id: `u-${Date.now()}`,
-      role: "user",
-      prompt: displayPrompt,
-      createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
     };
-    setMessages((prev) => [...prev, userMsg]);
-    if (!action || !explicitPrompt) setPrompt("");
-
-    const requestText = text || displayPrompt;
-    const turnKey = `${targetSession.id}:${targetSession.rev}:${selectedScope}:${requestText}`;
-    const turnId =
-      pendingTurnRef.current?.key === turnKey
-        ? pendingTurnRef.current.id
-        : typeof crypto?.randomUUID === "function"
-          ? crypto.randomUUID()
-          : "";
-    pendingTurnRef.current = turnId ? { key: turnKey, id: turnId } : null;
+    const stillCurrent = (sid: string, rev: number) => {
+      if (pending.current !== controller || controller.signal.aborted) return false;
+      const ctxNow = sessions.getContext();
+      const active = ctxNow.active;
+      return (
+        ctxNow.key === contextKeyAtStart &&
+        ctxNow.epoch === epochAtStart &&
+        active?.id === sid &&
+        active.rev === rev
+      );
+    };
 
     try {
-      const res = await api<AgentRunResponse>("/agent/run", {
-        method: "POST",
-        signal: controller.signal,
-        body: {
-          session_id: targetSession.id,
-          expected_session_rev: targetSession.rev,
-          ...(turnId ? { turn_id: turnId } : {}),
-          prompt: requestText,
-          action,
-          scope: selectedScope,
-          note_id: selectedScope === "chat" ? null : (note?.id ?? null),
-          draft_title: selectedScope === "chat" ? "" : (note?.title ?? ""),
-          draft_body: draftBody,
-          lang,
-          ...(savedModel
-            ? {
-                engine: "llm",
-                expected_config_id: agentCfg?.config_id ?? null,
-                model: savedModel,
-                reasoning_effort: savedEffort,
-              }
-            : { engine: "local" }),
-        },
-      });
-      if (pending.current !== controller) return;
-      pendingTurnRef.current = null;
-      if (res.session) {
-        sessions.commitMeta(res.session);
+      let targetSession = sessions.activeSession;
+      if (!targetSession) {
+        targetSession = await sessions.createSession(selectedScope);
+        if (pending.current !== controller || controller.signal.aborted) {
+          cleanupUnstarted();
+          return;
+        }
+        if (!targetSession) {
+          pending.current = null;
+          setRunning(false);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: "err-" + Date.now(),
+              role: "assistant",
+              error: t("agent.sessionsUnavailable"),
+              createdAt: "",
+            },
+          ]);
+          return;
+        }
       }
-      const assistantId = res.turn_id ? `a-${res.turn_id}` : `a-${Date.now()}`;
+      let sidAtStart = targetSession.id;
+      let revAtStart = targetSession.rev;
+      if (!stillCurrent(sidAtStart, revAtStart)) {
+        cleanupUnstarted();
+        return;
+      }
+      let baseBody = makeBody(sidAtStart, revAtStart);
+      let fingerprint = await payloadFingerprint(baseBody);
+      if (!stillCurrent(sidAtStart, revAtStart)) {
+        cleanupUnstarted();
+        return;
+      }
+      let existingPending = sessions.pendingFor(sidAtStart);
+      if (existingPending && existingPending.fingerprint !== fingerprint) {
+        const previousPending = existingPending;
+        const recoveryContext = sessions.getContext();
+        const sameContext = () => {
+          const ctx = sessions.getContext();
+          return (
+            ctx.userId === recoveryContext.userId &&
+            ctx.workspaceId === recoveryContext.workspaceId &&
+            ctx.epoch === recoveryContext.epoch &&
+            ctx.active?.id === recoveryContext.active?.id &&
+            pending.current === controller &&
+            !controller.signal.aborted
+          );
+        };
+        const recoveryStillPending = () =>
+          sameContext() && sessions.pendingFor(sidAtStart)?.id === previousPending.id;
+        try {
+          const recovered = await api<AgentRecoverResponse>(
+            `/agent/sessions/${encodeURIComponent(sidAtStart)}/recover`,
+            {
+              method: "POST",
+              body: {
+                turn_id: previousPending.id,
+                expected_session_rev: previousPending.rev,
+              },
+            },
+          );
+          if (!recoveryStillPending()) {
+            cleanupUnstarted();
+            return;
+          }
+          sessions.clearPending(sidAtStart, previousPending.id);
+          setMessages((prev) => prev.filter((m) => m.turnId !== previousPending.id));
+          if (recovered?.session) sessions.commitMeta(recovered.session);
+          await sessions.openSession(sidAtStart);
+          await new Promise<void>((resolve) => setTimeout(() => resolve(), 0));
+          if (!sameContext()) {
+            cleanupUnstarted();
+            return;
+          }
+          const ctxNow = sessions.getContext();
+          const activeAfter = ctxNow.active;
+          if (
+            ctxNow.key !== contextKeyAtStart ||
+            ctxNow.epoch !== epochAtStart ||
+            !activeAfter ||
+            activeAfter.id !== sidAtStart
+          ) {
+            cleanupUnstarted();
+            return;
+          }
+          targetSession = activeAfter;
+          revAtStart = targetSession.rev;
+          baseBody = makeBody(sidAtStart, revAtStart);
+          fingerprint = await payloadFingerprint(baseBody);
+          if (!stillCurrent(sidAtStart, revAtStart)) {
+            cleanupUnstarted();
+            return;
+          }
+          existingPending = sessions.pendingFor(sidAtStart);
+        } catch (err) {
+          if (!recoveryStillPending()) {
+            cleanupUnstarted();
+            return;
+          }
+          const status =
+            err && typeof err === "object" && "status" in err
+              ? (err as { status?: number }).status
+              : 0;
+          if (status === 404) {
+            sessions.clearPending(sidAtStart, previousPending.id);
+            setMessages((prev) => prev.filter((m) => m.turnId !== previousPending.id));
+          } else {
+            if (status === 409) void sessions.openSession(sidAtStart);
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: "err-" + Date.now(),
+                role: "assistant",
+                error: status === 409 ? t("agent.sessionStale") : t("agent.pendingRecoveryFailed"),
+                createdAt: "",
+              },
+            ]);
+            pending.current = null;
+            setRunning(false);
+            return;
+          }
+        }
+      }
+      const reuse = Boolean(existingPending && existingPending.fingerprint === fingerprint);
+      const turnId = reuse && existingPending ? existingPending.id : crypto.randomUUID();
+      const createdAt = reuse && existingPending ? existingPending.createdAt : Date.now();
+      if (!stillCurrent(sidAtStart, revAtStart)) {
+        cleanupUnstarted();
+        return;
+      }
+      if (
+        !sessions.rememberPending(sidAtStart, {
+          id: turnId,
+          rev: revAtStart,
+          fingerprint,
+          createdAt,
+        })
+      ) {
+        cleanupUnstarted();
+        return;
+      }
+      pendingTurnRef.current = { sid: sidAtStart, id: turnId, fingerprint };
+      const userMsg: AgentMessage = {
+        context,
+        id: `u-${turnId}`,
+        turnId,
+        optimistic: true,
+        role: "user",
+        prompt: displayPrompt,
+        createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      };
       setMessages((prev) => [
-        ...prev,
-        {
-          id: assistantId,
-          context,
-          role: "assistant",
-          response: res,
-          source: res.replace_allowed && note?.id ? { id: note.id, body: draftBody } : undefined,
-          createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        },
+        ...prev.filter((m) => !(m.turnId === turnId && (m.optimistic || m.error))),
+        userMsg,
       ]);
+      if (!actionAtStart || !explicitPrompt) setPrompt("");
+      const wireBody = Object.freeze({ ...baseBody, turn_id: turnId });
+      try {
+        const res = await api<AgentRunResponse>("/agent/run", {
+          method: "POST",
+          signal: controller.signal,
+          body: wireBody,
+        });
+        if (pending.current !== controller) return;
+        const ctxAfter = sessions.getContext();
+        if (
+          ctxAfter.key !== contextKeyAtStart ||
+          ctxAfter.epoch !== epochAtStart ||
+          ctxAfter.active?.id !== sidAtStart
+        ) {
+          sessions.clearPending(sidAtStart, turnId);
+          pendingTurnRef.current = null;
+          return;
+        }
+        pendingTurnRef.current = null;
+        sessions.clearPending(sidAtStart, turnId);
+        if (res.session) sessions.commitMeta(res.session);
+        const canonical = res.turn_id || turnId;
+        setMessages((prev) => {
+          const hasLoadedAssistant = prev.some(
+            (m) => m.turnId === canonical && m.role === "assistant" && m.response && !m.error,
+          );
+          const cleaned = prev.filter((m) => {
+            if (m.turnId === turnId && m.optimistic) return false;
+            if (m.turnId === turnId && m.error) return false;
+            if (m.turnId === canonical && m.error) return false;
+            return true;
+          });
+          if (hasLoadedAssistant) {
+            return cleaned.map((m) =>
+              m.turnId === canonical && m.role === "assistant" && m.response && !m.error
+                ? { ...m, response: res }
+                : m,
+            );
+          }
+          return [
+            ...cleaned,
+            {
+              ...userMsg,
+              id: `u-${canonical}`,
+              turnId: canonical,
+              optimistic: false,
+            },
+            {
+              id: `a-${canonical}`,
+              turnId: canonical,
+              context,
+              role: "assistant",
+              response: res,
+              source:
+                res.replace_allowed && noteIdAtStart
+                  ? { id: noteIdAtStart, body: draftBody }
+                  : undefined,
+              createdAt: new Date().toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+              }),
+            },
+          ];
+        });
+      } catch (err) {
+        if (pending.current !== controller) return;
+        const status =
+          err && typeof err === "object" && "status" in err
+            ? (err as { status?: number }).status
+            : 0;
+        const rawMsg = errorMessage(err, (k) => t(k));
+        if (status === 409) {
+          void sessions.openSession(sidAtStart);
+        }
+        const error =
+          controller.signal.aborted || stopRequestedRef.current === controller
+            ? t("agent.interrupted")
+            : rawMsg === "session_busy"
+              ? t("agent.sessionBusy")
+              : rawMsg === "session_stale"
+                ? t("agent.sessionStale")
+                : rawMsg === "chat_unavailable"
+                  ? t("agent.sessionsUnavailable")
+                  : rawMsg;
+        setMessages((prev) => [
+          ...prev.filter((m) => !(m.turnId === turnId && m.error)),
+          { id: `err-${Date.now()}-${turnId}`, turnId, role: "assistant", error, createdAt: "" },
+        ]);
+      }
     } catch (err) {
       if (pending.current !== controller) return;
-      const status =
-        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
-      const rawMsg = errorMessage(err, (k) => t(k));
-      if (status === 409 && (rawMsg === "session_stale" || rawMsg === "session_busy")) {
-        void sessions.openSession(targetSession.id);
-      }
-      const error = controller.signal.aborted
-        ? t("agent.interrupted")
-        : rawMsg === "session_busy"
-          ? t("agent.sessionBusy")
-          : rawMsg === "session_stale"
-            ? t("agent.sessionStale")
-            : rawMsg === "chat_unavailable"
-              ? t("agent.sessionsUnavailable")
-              : rawMsg;
+      const error =
+        controller.signal.aborted || stopRequestedRef.current === controller
+          ? t("agent.interrupted")
+          : errorMessage(err, (k) => t(k));
       setMessages((prev) => [
         ...prev,
         { id: "err-" + Date.now(), role: "assistant", error, createdAt: "" },
@@ -604,6 +922,8 @@ export function AgentPanel({
     } finally {
       if (pending.current === controller) {
         pending.current = null;
+        pendingTurnRef.current = null;
+        stopRequestedRef.current = null;
         setRunning(false);
       }
     }
@@ -872,6 +1192,29 @@ export function AgentPanel({
           <Icon name={full ? "panelRight" : "focus"} />
         </button>
       </div>
+      {activePending && !running && (
+        <div className="chat-pending-recovery" role="status">
+          <span>{pendingRecoveryError || t("agent.pendingRecoveryNotice")}</span>
+          <div className="chat-pending-recovery-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={recoveringPending}
+              onClick={() => void handleRecoverPending()}
+            >
+              {t("agent.recoverLastTurn")}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={recoveringPending}
+              onClick={discardPendingEntry}
+            >
+              {t("agent.discardPending")}
+            </button>
+          </div>
+        </div>
+      )}
       <div ref={scrollRef} className="agent-stream" role="log" aria-live="polite">
         {messages.length === 0 && (
           <div className="chat-intro">
@@ -1431,7 +1774,7 @@ export function AgentPanel({
               <button
                 type="button"
                 className="agent-send-btn"
-                onClick={() => pending.current?.abort()}
+                onClick={stopRunningAgent}
                 aria-label={t("agent.stop")}
                 title={t("agent.stop")}
               >

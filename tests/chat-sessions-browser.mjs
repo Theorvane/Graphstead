@@ -14,6 +14,7 @@ async function check(width, ko) {
   await page.addInitScript(theme=>localStorage.setItem("wiki-theme",theme),ko?"light":"dark");
   page.setDefaultTimeout(5500);
   const errors = [], nav = navigationFixture(), runs = [];
+  let failRun = false, heldRecovery = null, failedRunBody = null;
   const notes = ["a","b"].map(id => ({id, title:"Page "+id, body:"Fixture", rev:1, workspace_id:"w"}));
   const data = {
     "/session": {csrf:"fixture", workspace_id:"w",role:"owner",user:{id:"admin",display_name:"User",is_admin:true}},
@@ -28,7 +29,20 @@ async function check(width, ko) {
   const chats=chatFixture();
   await page.route("**/*",async route=>{
     const req=route.request(), path=new URL(req.url()).pathname,k=path.slice(4);
-    if(k.startsWith("/agent/sessions"))return chats.serve(route);
+    if(k.startsWith("/agent/sessions")){
+      if(k.endsWith("/recover")){
+        if(heldRecovery){
+          const held=heldRecovery;heldRecovery=null;
+          held.started();
+          await held.release;
+        }
+        if(failedRunBody){
+          chats.append(failedRunBody,"Recovered response");
+          failedRunBody=null;
+        }
+      }
+      return chats.serve(route);
+    }
     if(path==="/") return route.fulfill({path:"app/static/index.html"});
     if(path.startsWith("/static/")){
       const f=join(process.argv[2],basename(path));
@@ -40,9 +54,14 @@ async function check(width, ko) {
     if(k.endsWith("/permissions")) return route.fulfill({json:{read:true,write:true,admin:true,parent_id:null,restricted:false,grants:[]}});
     if(k==="/agent/run"){
       const body=req.postDataJSON(), chat=body.scope==="chat";
+      if(failRun){
+        failedRunBody=body;
+        return route.fulfill({status:503,json:{detail:"chat_unavailable"}});
+      }
       runs.push(body);
+      const appended=chats.append(body,"Answer "+runs.length);
       return route.fulfill({json:{
-        ...chats.append(body,"Answer "+runs.length),answer:"Answer "+runs.length,mode:"llm_rag",action:"ask",replace_allowed:false,
+        ...appended,answer:appended.answer,mode:"llm_rag",action:"ask",replace_allowed:false,
         suggested_links:[],tasks:[],source_truncated:false,insertable_markdown:"Result",suggested_title:"",
         citations:chat?[]:[{id:"b",title:"Page b",revision:1,anchor:"",snippet:"x",heading:"Page b"}],
         steps:chat?[]:[{tool:"list_notes",label:"List",detail:"2",status:"done"},
@@ -118,6 +137,62 @@ async function check(width, ko) {
     assert.equal(chats.all.size,1);
     await menu.getByText("Renamed",{exact:true}).waitFor({state:"hidden",timeout:1500});
     assert.equal(chats.all.size,1);
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    await send("Alpha session",3);
+    const sessionA=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(sessionA);
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    failRun=true;
+    await l(".agent-composer-input:visible").fill("Beta session");
+    await l(".agent-send-btn:visible").click();
+    const recoveryNotice=l(".chat-pending-recovery");
+    await recoveryNotice.waitFor();
+    const sessionB=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(sessionB&&sessionB!==sessionA);
+    const pendingKey=`gs:chat:pending:v1:admin:w:${sessionB}`;
+    assert(await page.evaluate(key=>sessionStorage.getItem(key)!==null,pendingKey));
+    let recoverStarted, releaseRecovery;
+    const started=new Promise(r=>{recoverStarted=r});
+    const gate=new Promise(r=>{releaseRecovery=r});
+    heldRecovery={started:()=>recoverStarted(),release:gate};
+    const recoverResponse=page.waitForResponse(r=>r.request().method()==="POST"&&r.url().endsWith("/recover"));
+    await recoveryNotice.locator("button").first().click();
+    await started;
+    await open();
+    await page.locator(".chat-session-row").filter({hasText:"Alpha session"}).locator(".chat-session-main").click();
+    await close();
+    await page.getByText("Answer 3",{exact:true}).first().waitFor();
+    assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),sessionA);
+    releaseRecovery();
+    assert.equal((await recoverResponse).status(),200);
+    await page.waitForTimeout(250);
+    assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),sessionA);
+    assert.equal(await page.locator(".chat-toolbar .chat-title:visible").innerText(),"Alpha session");
+    assert.equal(await page.getByText("Recovered response",{exact:true}).count(),0);
+    assert(await page.evaluate(key=>sessionStorage.getItem(key)!==null,pendingKey));
+    failRun=false;
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    await send("Automatic seed",4);
+    failRun=true;
+    await l(".agent-composer-input:visible").fill("Failed pending prompt");
+    await l(".agent-send-btn:visible").click();
+    await l(".chat-pending-recovery:visible").waitFor();
+    assert.equal(runs.length,4);
+    failRun=false;
+    const runsBeforeFollowUp=runs.length;
+    await l(".agent-composer-input:visible").fill("Follow-up prompt");
+    await l(".agent-send-btn:visible").click();
+    await page.getByText("Recovered response",{exact:true}).first().waitFor();
+    await page.getByText("Answer 5",{exact:true}).first().waitFor();
+    assert.equal(runs.length,runsBeforeFollowUp+1);
+    assert.equal(runs.at(-1).prompt,"Follow-up prompt");
+    assert.equal(runs.at(-1).expected_session_rev,3);
     assert.deepEqual(errors,[]);
     console.log("PASS",width,ko?"ko":"en");
   }catch(e){console.error(width,ko,e.message,errors,(await page.locator("body").innerText()).slice(-300));process.exitCode=1}
