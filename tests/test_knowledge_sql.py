@@ -78,6 +78,7 @@ class _KnowledgeDatabaseFixture(unittest.TestCase):
         self.objects = {}
         class S3:
             def put_object(inner, **kw): self.objects[kw['Key']] = kw['Body']
+            def delete_object(inner, **kw): self.objects.pop(kw['Key'], None)
         self.patches = contextlib.ExitStack()
         for module in (store, worker, knowledge_service, read_service, access, generation_service):
             self.patches.enter_context(patch.object(module, 'db', self.db))

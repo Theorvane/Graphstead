@@ -1,0 +1,92 @@
+/* Database option pills (shared globally with live DatabaseView and Design system
+   specimens) plus scoped specimen overrides for the Design system Patterns panel.
+   Live DatabaseView and AgentPanel layout rules remain owned by workspace-shell.css. */
+
+/* Option pills. contrast.ts mirrors these two mixes for the AA audit across all 7 presets. */
+.db-pill, .db-pill-select { --opt: var(--opt-gray); display: inline-flex; align-items: center; padding: 1px 8px; border: 0; border-radius: var(--r-tag); background: color-mix(in srgb, var(--opt) 14%, var(--tv-surface)); color: color-mix(in srgb, var(--opt) 54%, var(--tv-fg)); font-size: 12.5px; font-weight: 500; line-height: 1.6; white-space: nowrap; }
+:is(.db-pill, .db-pill-select).color-gray { --opt: var(--opt-gray); }
+:is(.db-pill, .db-pill-select).color-blue { --opt: var(--opt-blue); }
+:is(.db-pill, .db-pill-select).color-green { --opt: var(--opt-green); }
+:is(.db-pill, .db-pill-select).color-yellow { --opt: var(--opt-yellow); }
+:is(.db-pill, .db-pill-select).color-red { --opt: var(--opt-red); }
+:is(.db-pill, .db-pill-select).color-purple { --opt: var(--opt-purple); }
+:is(.db-pill, .db-pill-select).color-pink { --opt: var(--opt-pink); }
+:is(.db-pill, .db-pill-select).color-orange { --opt: var(--opt-orange); }
+
+/* Scoped Design system Patterns specimens (database and AI previews). */
+.ds .db-shell { min-width: 0; background: var(--surface); }
+.ds .db-header { gap: 12px; padding: 24px 28px 0; border-bottom: 0; }
+.ds .db-title-input { font-size: 22px; font-weight: 700; letter-spacing: -.018em; }
+.ds .db-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 12px; border-bottom: 1px solid var(--line); }
+.ds .db-view-tabs { display: flex; align-items: stretch; gap: 16px; }
+.ds .db-view-tab { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 2px; border-bottom: 0; border-radius: 0; background: none; color: var(--ink-2); font-size: 13px; font-weight: 500; }
+.ds .db-view-tab:hover { background: none; color: var(--ink); }
+.ds .db-view-tab.active, .ds .db-view-tab[aria-selected=true] { background: none; color: var(--ink); font-weight: 600; box-shadow: inset 0 -2px var(--out); }
+.ds .db-view-tab:focus-visible { outline-offset: -2px; border-radius: 4px; }
+.ds .db-view-tab .ic { width: 15px; height: 15px; }
+.ds .db-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-block: 4px; }
+.ds .db-filter-input, .ds .db-sort-select { border-color: var(--line-control); background: var(--surface); }
+.ds .db-canvas { padding: 12px 28px 40px; }
+
+.ds .db-table-wrap { width: 100%; overflow-x: auto; }
+.ds .db-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.ds .db-table th, .ds .db-table td { height: 38px; padding: 4px 12px 4px 0; border: 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; white-space: nowrap; }
+.ds .db-table th { height: 32px; background: none; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
+.ds .db-table tbody tr:hover { background: var(--hover); }
+.ds .db-table td:first-child { font-weight: 550; }
+.ds .db-col-title { min-width: 200px; }
+.ds .db-table-add-row { padding: 8px 0; border: 0; color: var(--ink-2); font-size: 13px; }
+.ds .db-num { font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.ds .db-board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(220px, 1fr); gap: 12px; overflow-x: auto; padding: 0 0 8px; }
+.ds .db-board-col { display: flex; flex-direction: column; gap: 8px; width: auto; min-width: 0; padding: 8px; border: 0; border-radius: var(--r-card); background: var(--raised); }
+.ds .db-board-col-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 4px; color: var(--ink-2); font-size: 12.5px; }
+.ds .db-board-cards { display: flex; flex-direction: column; gap: 6px; }
+.ds .db-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: 14px; }
+.ds .db-card:hover { border-color: var(--line-control); }
+.ds .db-card b { font-weight: 550; }
+.ds .db-card-props { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--ink-2); font-size: 12.5px; }
+.ds .db-list { margin: 0; padding: 0; border: 0; border-radius: 0; list-style: none; }
+.ds .db-list-row { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.ds .db-list-row:hover { background: var(--hover); }
+.ds .db-list-title { flex: 1; min-width: 0; overflow: hidden; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+.ds .db-list-meta { display: flex; flex: none; align-items: center; gap: 8px; color: var(--ink-2); font-size: 12.5px; }
+
+.ds .agent-panel { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
+.ds .agent-quick-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.ds .agent-chip { display: inline-flex; align-items: center; gap: 5px; min-height: 28px; padding: 0 10px; border: 1px solid var(--line-control); border-radius: 6px; background: var(--surface); color: var(--ink); font-size: 12.5px; font-weight: 500; }
+.ds .agent-chip:hover:not(:disabled) { border-color: var(--line-control); background: var(--hover); color: var(--ink); }
+.ds .agent-stream { display: flex; flex-direction: column; gap: 14px; }
+.ds .agent-msg-user { display: flex; justify-content: flex-end; }
+.ds .agent-user-bubble { max-width: 85%; padding: 7px 12px; border-radius: 10px; background: var(--active); color: var(--ink); font-size: 14px; line-height: 1.5; }
+.ds .agent-msg-assistant { display: flex; flex-direction: column; gap: 12px; padding: 14px; border: 1px solid var(--line); border-radius: var(--r-card); background: var(--surface); }
+.ds .agent-steps-box { border: 0; border-radius: 0; background: none; }
+.ds .agent-steps-toggle { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 24px; padding: 0; color: var(--ink-2); font-size: 12.5px; text-align: left; }
+.ds .agent-steps-toggle:hover { background: none; color: var(--ink); }
+.ds .agent-step-ok { color: var(--in); }
+.ds .agent-mode-tag { margin-left: auto; padding: 1px 7px; border-radius: var(--r-tag); background: var(--out-soft); color: var(--tv-accent-soft-fg); font-size: 11.5px; font-weight: 500; white-space: nowrap; }
+.ds .agent-steps-list { display: grid; gap: 4px; margin: 0; padding: 8px 0 0 18px; border: 0; color: var(--ink-2); font-size: 12.5px; list-style: none; }
+.ds .agent-answer-body { padding: 0; font-size: 14px; line-height: 1.6; overflow-wrap: anywhere; }
+.ds .agent-cites { display: flex; flex-wrap: wrap; gap: 6px; }
+.ds .agent-cite-pill { display: inline-flex; align-items: center; gap: 5px; min-height: 26px; padding: 0 8px; border: 0; border-radius: var(--r-tag); background: var(--active); color: var(--ink); font-size: 12.5px; }
+.ds .agent-cite-pill:hover { background: var(--out-soft); color: var(--tv-accent-soft-fg); }
+.ds .agent-cite-num { color: var(--out); font-weight: 600; }
+.ds .agent-msg-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.ds .agent-composer { display: flex; flex-direction: column; gap: 6px; padding: 10px 10px 8px 12px; border: 1px solid var(--line-control); border-radius: var(--r-card); background: var(--surface); box-shadow: none; }
+.ds .agent-composer:focus-within { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+.ds .agent-composer-input { width: 100%; padding: 0; border: 0; outline: 0; background: none; color: var(--ink); font-size: 14px; line-height: 1.5; resize: none; }
+.ds .agent-composer-input::placeholder { color: var(--ink-2); opacity: 1; }
+.ds .agent-composer-bar { display: flex; align-items: center; gap: 8px; color: var(--ink-2); font-size: 12.5px; }
+.ds .agent-send-btn { display: grid; place-items: center; width: 30px; height: 30px; margin-left: auto; border-radius: 8px; background: var(--out); color: var(--on-out); }
+.ds .agent-composer-model + .agent-send-btn { margin-left: 0; }
+.ds .agent-send-btn:hover:not(:disabled) { background: var(--out-hover); opacity: 1; }
+.ds .agent-send-btn:disabled { background: var(--active); color: var(--ink-off); opacity: 1; }
+@media (max-width: 699px) {
+  .ds .db-header { padding: 16px 20px 0; }
+  .ds .db-canvas { padding: 8px 20px 32px; }
+  .ds .db-board { grid-auto-columns: minmax(232px, 78%); }
+}
+@media (pointer: coarse), (max-width: 699px) {
+  .ds .db-view-tab { min-height: 44px; }
+  .ds .agent-chip, .ds .agent-cite-pill { min-height: 36px; }
+  .ds .agent-send-btn { width: 40px; height: 40px; }
+}

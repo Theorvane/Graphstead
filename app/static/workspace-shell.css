@@ -780,7 +780,7 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
 .version-badges { display: flex; gap: 4px; flex-wrap: wrap; }
 .version-badge { font-size: 11px; padding: 1px 6px; border-radius: 999px; border: 1px solid var(--line); background: var(--raised); color: var(--ink-2); }
 .version-badge.current { background: var(--in-soft); color: var(--in); border-color: transparent; }
-.version-badge.deleted { background: var(--bad-soft, var(--raised)); color: var(--bad, var(--ink)); border-color: currentColor; }
+.version-badge.deleted { background: var(--danger-soft); color: var(--danger); border-color: currentColor; }
 .version-item-title { font-size: 12.5px; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .version-item-meta { font-size: 11.5px; color: var(--ink-2); }
 .version-detail-pane { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; overflow: hidden; }
@@ -1043,3 +1043,30 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
 .agent-side .chat-toolbar .btn { min-width: 25px; width: 25px; padding-inline: 2px; }
 .agent-side .agent-composer-model { flex: 1; min-width: 0; }
 .agent-panel .agent-send-btn:not(:disabled) { opacity: 1; }
+
+/* M3 read-only command surface and native inspector disclosures. */
+.command-scope { display: flex; gap: 6px; padding: 12px 16px 0; }
+.command-scope button { min-height: 36px; padding: 6px 12px; border: 1px solid var(--line-control); border-radius: 8px; color: var(--ink-2); }
+.command-scope button[aria-pressed=true], .command-search .seg button[aria-pressed=true] { color: var(--out); background: var(--out-soft); border-color: var(--out); }
+.command-search .opts { min-height: 52px; }
+.command-search .opts .hint { padding: 0; margin: 0; }
+.command-search .command-state { min-height: 30px; }
+.command-search .command-no-preview { grid-template-columns: minmax(0, 1fr); }
+.command-search .quick-page { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; }
+.quick-page b { min-width: 0; overflow-wrap: anywhere; }
+.quick-page > span { flex: none; color: var(--ink-2); font-size: 12px; }
+.command-search .res { cursor: pointer; overflow-wrap: anywhere; }
+.command-search .res[aria-selected=true] { background: var(--out-soft); box-shadow: inset 3px 0 var(--out); }
+.command-search .res:focus-visible { outline: 2px solid var(--out); outline-offset: -2px; }
+.command-search .cite .acts { flex-wrap: wrap; }
+.knowledge-section { border-bottom: 1px solid var(--line); padding-block: 8px; }
+.knowledge-section > summary { cursor: pointer; padding: 10px 4px; color: var(--ink); font-size: 13px; font-weight: 650; }
+.knowledge-section > summary .n { float: right; color: var(--ink-2); font-weight: 400; padding-inline: 6px; }
+.knowledge-section > summary:focus-visible { outline: 2px solid var(--out); outline-offset: 2px; border-radius: 4px; }
+.knowledge-content { padding-bottom: 8px; min-width: 0; }
+.knowledge-content .bl b, .knowledge-content .bl span { overflow-wrap: anywhere; }
+.m3-editor-modes { padding-block: 8px; overflow-x: auto; }
+.m3-source-split { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,1fr); gap: 16px; }
+.source-live textarea { width: 100%; min-height: 360px; resize: vertical; border: 1px solid var(--line); background: var(--ground); color: var(--ink); padding: 12px; font: 14px/1.65 ui-monospace,monospace; }
+.m3-preview { overflow-wrap: anywhere; }
+@media(max-width:699px) { .m3-source-split { grid-template-columns: minmax(0,1fr); } }

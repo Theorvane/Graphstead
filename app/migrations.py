@@ -112,8 +112,15 @@ def migrate(c):
             user_id uuid REFERENCES app_users(id) ON DELETE CASCADE,
             PRIMARY KEY(link_id,user_id)
           );
-          CREATE FUNCTION block_previous_invites() RETURNS trigger LANGUAGE plpgsql AS $$
+        """)
+    if 20 not in done or 21 not in done or 22 not in done or 26 not in done:
+        c.execute("""
+          CREATE OR REPLACE FUNCTION block_previous_invites() RETURNS trigger LANGUAGE plpgsql AS $$
           BEGIN
+            -- ON DELETE CASCADE from app_users has no remaining recipient.
+            IF NOT EXISTS(SELECT 1 FROM app_users WHERE id=OLD.user_id) THEN
+              RETURN NULL;
+            END IF;
             IF TG_OP='UPDATE' THEN
               IF NEW.role=OLD.role OR NEW.role='owner' OR OLD.role='viewer' THEN
                 RETURN NULL;
@@ -132,6 +139,9 @@ def migrate(c):
             END IF;
             RETURN NULL;
           END $$;
+        """)
+    if 20 not in done:
+        c.execute("""
           CREATE TRIGGER block_old_workspace_invites AFTER DELETE OR UPDATE OF role ON workspace_members
             FOR EACH ROW EXECUTE FUNCTION block_previous_invites();
           CREATE TRIGGER block_old_page_invites AFTER DELETE OR UPDATE OF role ON note_shares
@@ -139,14 +149,16 @@ def migrate(c):
           INSERT INTO schema_migrations(version) VALUES(20);
         """)
     if 21 not in done:
+        c.execute('INSERT INTO schema_migrations(version) VALUES(21)')
+    if 22 not in done:
         # Additive trash metadata. Older deleted rows keep NULL actor/date.
         c.execute("""
           ALTER TABLE notes ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
           ALTER TABLE notes ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES app_users(id) ON DELETE SET NULL;
           CREATE INDEX IF NOT EXISTS notes_trash ON notes(workspace_id,deleted_at DESC) WHERE deleted;
-          INSERT INTO schema_migrations(version) VALUES(21);
+          INSERT INTO schema_migrations(version) VALUES(22);
         """)
-    if 22 not in done:
+    if 23 not in done:
         c.execute("""
           CREATE TABLE IF NOT EXISTS version_metadata(
             note_id uuid NOT NULL,
@@ -156,9 +168,9 @@ def migrate(c):
             PRIMARY KEY(note_id,rev),
             FOREIGN KEY(note_id,rev) REFERENCES versions(note_id,rev) ON DELETE CASCADE
           );
-          INSERT INTO schema_migrations(version) VALUES(22);
+          INSERT INTO schema_migrations(version) VALUES(23);
         """)
-    if 23 not in done:
+    if 24 not in done:
         c.execute("""
           CREATE TABLE IF NOT EXISTS workspace_navigation(
             user_id uuid NOT NULL,
@@ -177,9 +189,9 @@ def migrate(c):
             FOREIGN KEY(workspace_id,user_id) REFERENCES workspace_members(workspace_id,user_id)
               ON DELETE CASCADE
           );
-          INSERT INTO schema_migrations(version) VALUES(23);
+          INSERT INTO schema_migrations(version) VALUES(24);
         """)
-    if 24 not in done:
+    if 25 not in done:
         c.execute("""
           CREATE TABLE IF NOT EXISTS user_agent_settings(
             user_id uuid PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
@@ -192,12 +204,21 @@ def migrate(c):
             CHECK(base_url<>'codex://desktop' OR
                   (api_key='' AND user_id='00000000-0000-0000-0000-000000000001'::uuid))
           );
-          INSERT INTO schema_migrations(version) VALUES(24);
+          INSERT INTO schema_migrations(version) VALUES(25);
         """)
-    if 25 not in done:
+    if 26 not in done:
         c.execute("""
           ALTER TABLE user_agent_settings ALTER COLUMN model DROP NOT NULL;
-          ALTER TABLE user_agent_settings ADD CONSTRAINT user_agent_effort_requires_model
-            CHECK (model IS NOT NULL OR reasoning_effort IS NULL);
-          INSERT INTO schema_migrations(version) VALUES (25);
+          DO $$
+          BEGIN
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'user_agent_settings'::regclass
+                AND conname = 'user_agent_effort_requires_model'
+            ) THEN
+              ALTER TABLE user_agent_settings ADD CONSTRAINT user_agent_effort_requires_model
+                CHECK (model IS NOT NULL OR reasoning_effort IS NULL);
+            END IF;
+          END $$;
+          INSERT INTO schema_migrations(version) VALUES (26);
         """)

@@ -20,6 +20,8 @@ from .domain.access import Principal, permits
 from .infra.storage import db
 from .workspace_migration import DEFAULT, POLICY_LOCK
 
+SEND_TIMEOUT_SECONDS = 30
+
 
 def version(c):
     return c.execute('SELECT version FROM access_version WHERE id=1').fetchone()['version']
@@ -168,9 +170,9 @@ class PolicyBoundary:
             await asyncio.to_thread(c.close)
             raise
         try:
-            if status:
-                return await JSONResponse({'detail':detail},status,headers={'Cache-Control':'no-store'})(scope,receive,send)
-            async with asyncio.timeout(30):
+            async with asyncio.timeout(SEND_TIMEOUT_SECONDS):
+                if status:
+                    return await JSONResponse({'detail':detail},status,headers={'Cache-Control':'no-store'})(scope,receive,send)
                 for message in messages:
                     if message['type']=='http.response.start':
                         message['headers']=[(k,v) for k,v in message.get('headers',[]) if k.lower()!=b'cache-control']+[(b'cache-control',b'no-store')]

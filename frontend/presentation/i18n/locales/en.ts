@@ -93,6 +93,7 @@ export const en: TranslationResources = {
     createFirstPage: "Create first page",
     dropToRootHint: "Drop here to move to workspace root",
     createSubpage: "Add subpage",
+    designSystem: "Design system",
   },
   roles: {
     owner: "Owner",
@@ -260,6 +261,7 @@ export const en: TranslationResources = {
     accessUnavailable: "Open share & access settings",
     toggleInspector: "Toggle knowledge inspector",
     pageMenuLabel: "Page menu",
+    backToPage: "Back to page",
   },
   editor: {
     modeLabel: "Editing mode",

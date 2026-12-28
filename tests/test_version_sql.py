@@ -55,12 +55,12 @@ class VersionSQL(_KnowledgeDatabaseFixture):
     def test_upgrade_legacy_and_cursor(self):
         with self.db() as c:
             c.execute('DROP TABLE version_metadata')
-            c.execute('DELETE FROM schema_migrations WHERE version=22')
+            c.execute('DELETE FROM schema_migrations WHERE version=23')
             c.execute('INSERT INTO versions VALUES(%s,2,%s,%s,false)', (self.nid, 'Old', next(iter(self.objects))))
             c.execute('UPDATE notes SET rev=2 WHERE id=%s', (self.nid,))
             migrate(c)
             migrate(c)
-            self.assertEqual(c.execute('SELECT count(*) AS v FROM schema_migrations WHERE version=22').fetchone()['v'], 1)
+            self.assertEqual(c.execute('SELECT count(*) AS v FROM schema_migrations WHERE version=23').fetchone()['v'], 1)
         page = self.routes['list_versions'](self.nid, 1, None, self.owner)
         self.assertEqual(page['next_before_rev'], 2)
         store.save('New', 'text', self.nid, 2, scope=self.scope)

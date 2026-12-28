@@ -314,6 +314,23 @@ async def _admit(fn, body, row, timeout=110):
         raise HTTPException(504, 'Agent timed out') from None
 
 
+class UnconfirmedText(str):
+    """Displayable response without a provider signal authorizing full replacement."""
+
+
+def _choice_text(choice):
+    reason = choice.get('finish_reason')
+    if reason is not None and not isinstance(reason, str):
+        raise ModelFailure('format')
+    reason = (reason or '').strip().lower()
+    if reason and reason not in ('stop', 'eos', 'end_turn', 'eos_token'):
+        raise ModelFailure('incomplete')
+    text = choice['message']['content']
+    if not isinstance(text, str) or not text.strip():
+        raise ModelFailure('format')
+    return text.strip() if reason else UnconfirmedText(text.strip())
+
+
 async def _pinned_targets(url, headers):
     """Resolve once and pin public endpoints to validated global IPs."""
     host = url.host
@@ -415,12 +432,7 @@ async def _completion_turn(base, headers, payload, timeout=65):
                                     'tool_calls': calls,
                                 },
                             }
-                        if choice.get('finish_reason') not in (None, 'stop'):
-                            raise ModelFailure('incomplete')
-                        text = msg.get('content')
-                        if not isinstance(text, str) or not text.strip():
-                            raise ModelFailure('format')
-                        return {'text': text.strip()}
+                        return {'text': _choice_text(choice)}
                 except (httpx.ConnectError, httpx.ConnectTimeout):
                     # Only retry connection establishment, never a submitted request.
                     if index == len(targets) - 1:
@@ -643,10 +655,7 @@ def _call_external_llm(cfg, system_prompt, user_prompt):
                 {'role': 'user', 'content': user_prompt},
             ],
         }
-        reply = asyncio.run(_completion(base, headers, payload))
-        if not isinstance(reply, str) or not reply.strip():
-            raise ModelFailure('format')
-        return reply.strip()
+        return asyncio.run(_completion(base, headers, payload))
     except InvalidToken:
         raise ModelFailure('auth') from None
     except (TimeoutError, httpx.TimeoutException):
@@ -1180,7 +1189,30 @@ def register_agent_api(app, current, write_guard):
             result = await _admit(run_with_session, body, row)
 
             def _finalize():
-                # Hold shared POLICY_LOCK across BOTH access revalidation and Redis append.
+                # Keep POLICY_LOCK strictly SQL-only (#67): pre-check -> Redis append outside lock -> post-check.
+                with db() as c:
+                    c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
+                    _check_sources(
+                        scope,
+                        c,
+                        session_ctx['sources'],
+                        session_ctx['desktop'],
+                        session_ctx['config_id'],
+                    )
+                updated_meta, title_sources, turn_id = chat_store.append_pair_with_sources(
+                    uid,
+                    wid,
+                    sid,
+                    expected_session_rev,
+                    lease_token,
+                    scope=session_ctx['effective_scope'],
+                    user_prompt=session_ctx['prompt'],
+                    assistant_res=result,
+                    anchor_note_id=session_ctx['anchor_note_id'],
+                    source_ids=list(session_ctx['sources']),
+                    config_id=session_ctx['config_id'],
+                    lang=session_ctx['lang'],
+                )
                 with db() as c:
                     c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
                     live_ids = set(_local_ids(scope, c))
@@ -1190,20 +1222,6 @@ def register_agent_api(app, current, write_guard):
                         session_ctx['sources'],
                         session_ctx['desktop'],
                         session_ctx['config_id'],
-                    )
-                    updated_meta, title_sources, turn_id = chat_store.append_pair_with_sources(
-                        uid,
-                        wid,
-                        sid,
-                        expected_session_rev,
-                        lease_token,
-                        scope=session_ctx['effective_scope'],
-                        user_prompt=session_ctx['prompt'],
-                        assistant_res=result,
-                        anchor_note_id=session_ctx['anchor_note_id'],
-                        source_ids=list(session_ctx['sources']),
-                        config_id=session_ctx['config_id'],
-                        lang=session_ctx['lang'],
                     )
                 safe_meta = chat_api._safe_title(updated_meta, title_sources, live_ids, session_ctx['lang'])
                 return safe_meta, turn_id
@@ -1990,7 +2008,8 @@ def register_agent_api(app, current, write_guard):
         return {
             'mode': mode,
             'source_truncated': mode == 'llm_rag' and len(cur_body) > 4000,
-            'replace_allowed': bool(note_id and mode == 'llm_rag' and len(cur_body) <= 4000),
+            'replace_allowed': bool(note_id and mode == 'llm_rag' and len(cur_body) <= 4000
+                                    and not isinstance(answer, UnconfirmedText)),
             'action': action,
             'steps': steps,
             'answer': answer,

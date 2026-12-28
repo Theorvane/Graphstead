@@ -24,8 +24,9 @@ const proxyProcess = fork(new URL('./editor-proxy.mjs', import.meta.url), [proce
 const [proxyReady] = await once(proxyProcess, 'message');
 const proxy = proxyReady.url;
 const report = { checks: [], ime: "composition-event/keyCode simulation; no real OS IME", failures: [] };
+if(process.env.GRAPHSTEAD_EDITOR_NEGATIVE)assert.ok(receipt.project.startsWith('graphstead-acceptance-isolated-controller-'),'Negative controls are source-only');
 const created = [];
-let page, profile, cookie = "", csrf = "";
+let page, profile, cookie = "", csrf = "", workspaceIdentity;
 function command(args, input) {
   const result = spawnSync(browserCli, [...args, "--json"], { input, encoding: "utf8", timeout: 45000 });
   const value = JSON.parse(result.stdout);
@@ -39,7 +40,16 @@ const key = (value) => act("keypress", "--key", value === "Meta+A" && process.pl
 const click = (selector) => act("click", "--selector", selector);
 const type = (value) => act("type", "--input", value);
 const wait = (selector) => act("wait", "--selector", selector);
-const check = (name, condition) => { assert.ok(condition, name); report.checks.push(name); console.log(name); };
+function uiState() {
+  return read(`(()=>{const visible=n=>{const r=n.getBoundingClientRect();return r.width>0&&r.height>0&&getComputedStyle(n).visibility!=='hidden'};return {locale:document.documentElement.lang,theme:document.documentElement.dataset.theme,viewport:{width:innerWidth,height:innerHeight},blockPreviewPlaceholders:[...document.querySelectorAll('.blk [data-block-body]')].filter(n=>n.innerHTML.trim()==='<p>…</p>').length,drawerVisible:[...document.querySelectorAll('.drawer')].filter(visible).length,brandImages:[...document.querySelectorAll('.brand img')].map(n=>({source:new URL(n.src).pathname,complete:n.complete,naturalWidth:n.naturalWidth,visible:visible(n)})),workspaceTriggers:[...document.querySelectorAll('.drawer .ws-trigger')].map(n=>({visible:visible(n),accessibleLabel:n.getAttribute('aria-label'),hasAvatar:!!n.querySelector('.ws-avatar'),hasWorkspaceName:!!n.querySelector('.ws-trigger-name')?.textContent.trim()})),brandResources:performance.getEntriesByType('resource').filter(n=>['/static/brand-mark-light.svg','/static/brand-mark-dark.svg','/static/favicon.svg'].includes(new URL(n.name).pathname)).map(n=>({path:new URL(n.name).pathname,responseStatus:n.responseStatus,decodedBytes:n.decodedBodySize}))}})()`);
+}
+const check = (name, condition) => {assert.ok(condition,name);report.checks.push(name);console.log(name);};
+function untilUi(expression) {
+  evaluate(`(async()=>{const deadline=performance.now()+10000;while(!(${expression})){if(performance.now()>deadline)throw Error('Bounded UI readiness deadline');await new Promise(requestAnimationFrame)}await new Promise(requestAnimationFrame)})()`);
+}
+function workspaceChrome(scope) {
+  return `(()=>{const nodes=[...document.querySelectorAll(${JSON.stringify(scope+" .ws-trigger")})].filter(n=>n.getBoundingClientRect().width>0);if(nodes.length!==1)return false;const n=nodes[0];return n.getAttribute('aria-label')===(document.documentElement.lang==='ko'?'워크스페이스 전환':'Switch workspace')&&n.querySelector('.ws-trigger-name')?.textContent===${JSON.stringify(workspaceIdentity.name)}&&n.querySelector('.ws-avatar')?.textContent===${JSON.stringify([...workspaceIdentity.name.trim()][0].toUpperCase())}})()`;
+}
 function isAuthorizedReadRetry(text) {
   try { return JSON.parse(text)?.detail === "Access changed; retry request"; }
   catch { return false; }
@@ -102,11 +112,23 @@ try {
   page = command(["tab", "create", "--url", proxy, "--profile", profile]).browserPageId;
   act("snapshot", "--interactive");
   if (process.env.GRAPHSTEAD_RECONCILIATION) {
+    report.loginBrandState = uiState();
     check("login includes both exact theme brand assets", read('[...document.querySelectorAll(".login-pane .brand img")].map(n=>n.getAttribute("src")).join(",")') === "/static/brand-mark-light.svg,/static/brand-mark-dark.svg");
     check("favicon points to the Diagonal Grid asset", read('document.querySelector(\'link[rel="icon"][type="image/svg+xml"]\')?.getAttribute("href")') === "/static/favicon.svg");
+    for (const theme of ["light", "dark"]) {
+      evaluate(`localStorage.setItem('wiki-theme',${JSON.stringify(theme)});location.reload()`);wait('input[name="password"]');
+      untilUi('[...document.querySelectorAll(".login-pane .brand img")].length===2&&[...document.querySelectorAll(".login-pane .brand img")].every(n=>n.complete&&n.naturalWidth>0)');
+      check(`login ${theme} selects exactly its loaded Graphstead brand`,read(`(()=>{const marks=[...document.querySelectorAll('.login-pane .brand img')],visible=marks.filter(n=>n.getBoundingClientRect().width>0);return document.documentElement.dataset.theme===${JSON.stringify(theme)}&&marks.length===2&&visible.length===1&&visible[0].getAttribute('src')==='/static/brand-mark-${theme}.svg'&&document.querySelector('.login-pane .brand').textContent.trim()==='Graphstead'})()`));
+    }
   }
+  assert.ok(typeof access.username === "string" && access.username.length > 0, "Fixture must supply the genuine owner username");
+  command(["fill", "--page", page, "--selector", 'input[name="username"]', "--value-stdin"], access.username);
   command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], access.password);
   click('button[type="submit"]'); wait("#app");
+  const session=await api("GET","/session"),workspaces=await api("GET","/workspaces");
+  const matchingWorkspaces=workspaces.filter(w=>w.id===session.workspace_id);
+  assert.equal(matchingWorkspaces.length,1,"Authenticated workspace identity must be unambiguous");
+  workspaceIdentity=matchingWorkspaces[0];assert.ok(workspaceIdentity.name.trim());
   act("viewport", "--width", "1440", "--height", "900", "--scale", "1");
 
   for (const width of [1440, 390]) {
@@ -114,12 +136,18 @@ try {
     if (process.env.GRAPHSTEAD_RECONCILIATION) {
       await open("Brand theme acceptance.", "Brand acceptance");
       for (let i = 0; i < 2; i++) {
-        if(width === 390) click('button[aria-label="Toggle sidebar"]'); click(width === 390 ? '.drawer .account-strip button:first-child' : '#side .account-strip button:first-child'); if(width === 390) click('.drawer button[aria-label="Close sidebar"]');
-        check(`${width}px theme selects its matching brand asset`, read('(()=>{const dark=document.documentElement.dataset.theme==="dark";const expected=dark?".brand-mark-dark":".brand-mark-light";const other=dark?".brand-mark-light":".brand-mark-dark";return [...document.querySelectorAll(expected)].every(n=>getComputedStyle(n).display!=="none"&&n.complete&&n.naturalWidth>0)&&[...document.querySelectorAll(other)].every(n=>getComputedStyle(n).display==="none")})()'));
+        if(width === 390) click('button[aria-label="Toggle sidebar"]');
+        const expectedTheme=read('document.documentElement.dataset.theme')==="dark"?"light":"dark";
+        click(width === 390 ? '.drawer .account-strip button:first-child' : '#side .account-strip button:first-child');
+        untilUi(workspaceChrome(width===390?'.drawer':'#side'));
+        check(`${width}px theme preserves accessible authorized workspace identity`,read('document.documentElement.dataset.theme')===expectedTheme&&read(workspaceChrome(width===390?'.drawer':'#side')));
+        if(width === 390) click('.drawer button[aria-label="Close sidebar"]');
       }
       if (width === 390) {
         click('button[aria-label="Toggle sidebar"]');
-        check("390px drawer exposes the themed Graphstead brand", read('[...document.querySelectorAll(".brand img")].some(n=>n.getBoundingClientRect().width>0&&getComputedStyle(n).display!=="none")'));
+        report.mobileDrawerBrandState = uiState();
+        untilUi(workspaceChrome('.drawer'));
+        check("390px drawer exposes exact authorized workspace identity",read(workspaceChrome('.drawer')));
         key("Escape");
       }
       const target = await open("# Stable target\n\nNavigation marker.", "Stable target");
@@ -183,6 +211,8 @@ try {
   check("empty direct body retains continuous typing", editorText() === "Continuous typing 한국어");
   check("empty direct save bytes", (await save(id)).body === "Continuous typing 한국어");
   act("reload"); wait(".blk [data-block-body] p");
+  // Row previews are asynchronous; a <p>…</p> placeholder is not rendered content.
+  untilUi("[...document.querySelectorAll('.blk [data-block-body]')].some(n=>n.innerHTML.trim()!=='<p>…</p>')");
   check("empty edit persisted after reload", read('document.querySelector("#blocks").textContent.includes("Continuous typing 한국어")'));
 
   id = await open("\ufeff  \r\n\r\n"); click('[contenteditable="true"]'); type("Blank");
@@ -265,21 +295,29 @@ try {
     await api("PUT", `/notes/${hidden}/permissions`, { restricted: true, parent_id: null, grants: [] });
     const password = randomBytes(24).toString("base64url");
     const member = await api("POST", "/workspace/users", { username: "Synthetic reconciliation member", password, role: "editor" });
-    click('button[aria-label="Toggle sidebar"]'); click('.drawer [aria-label="Account menu"]'); click('[role="menuitem"]'); wait('input[name="password"]');
+    click('button[aria-label="Toggle sidebar"]'); click('.drawer [aria-label="Account menu"]');
+    check("account menu has one localized Sign out action",read('(()=>{const matches=document.querySelectorAll(".pop [role=menuitem].del");return matches.length===1&&matches[0].textContent.trim()===(document.documentElement.lang==="ko"?"로그아웃":"Sign out")})()'));
+    click('.pop [role="menuitem"].del');wait('input[name="password"]');
+    check("sign out removes the authenticated UI",read('!document.querySelector("#app")&&!!document.querySelector(".login-pane")'));
+    const signedOut=JSON.parse(evaluate('(async()=>JSON.stringify({status:(await fetch("/api/session")).status}))()'));
+    check("signed-out browser session is denied",signedOut.status===401);
     command(["fill", "--page", page, "--selector", 'input[name="username"]', "--value-stdin"], member.username);
     command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], password);
     click('button[type="submit"]'); wait("#app");
     for (const width of [1440, 390]) {
       act("viewport", "--width", String(width), "--height", "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
       act("goto", "--url", `${proxy}/?note=${visible}`); wait("#blocks"); act("wait", "--text", "Member visible marker.");
-      check(`${width}px invited editor loads branded default workspace`, read('document.querySelector("#blocks").textContent.includes("Member visible marker.")') && read('document.querySelectorAll(".brand img").length') >= 2);
+      if(width===390)click('button[aria-label="Toggle sidebar"]');
+      untilUi(workspaceChrome(width===390?'.drawer':'#side'));
+      check(`${width}px invited editor loads exact authorized workspace identity`, read('document.querySelector("#blocks").textContent.includes("Member visible marker.")')&&read(workspaceChrome(width===390?'.drawer':'#side')));
+      if(width===390)key('Escape');
       const accessResult = JSON.parse(evaluate(`(async()=>{const restricted=await fetch("/api/notes/${hidden}");const settings=await fetch("/api/workspace/members");return JSON.stringify({restricted:restricted.status,settings:settings.status})})()`));
       check(`${width}px member cannot read restricted note or owner administration`, accessResult.restricted === 404 && accessResult.settings === 403);
     }
   }
   report.passed = true;
 } catch (error) {
-  if (page) { try { report.failureEditor = read('document.querySelector(\'[contenteditable="true"]\')?.outerHTML || document.querySelector("#blocks")?.textContent || document.querySelector("[role=alert]")?.textContent'); } catch { /* failed browser context */ } }
+  if (page) { try { report.failureState = uiState(); } catch { report.failureStateUnavailable=true; /* closed transport: no DOM claim */ } }
   report.failures.push(error.message); report.passed = false; throw error;
 } finally {
   for (const id of created) {

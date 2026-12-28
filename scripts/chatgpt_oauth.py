@@ -144,16 +144,16 @@ def stream_turn(response, deadline_seconds=75):
                     replay.append(item)
             if tool_calls:
                 return {'tool_calls': tool_calls, 'output': replay}
-            text = ''.join(chunks).strip()
+            # Prefer authoritative completed message text over potentially partial deltas.
+            parts = []
+            for item in output_items:
+                if isinstance(item, dict) and item.get('type') == 'message':
+                    for part in item.get('content') or []:
+                        if isinstance(part, dict) and part.get('type') in ('output_text', 'text') and isinstance(part.get('text'), str):
+                            parts.append(part['text'])
+            text = ''.join(parts).strip()
             if not text:
-                # Extract output_text if deltas were omitted in a non-delta completed event.
-                parts = []
-                for item in output_items:
-                    if isinstance(item, dict) and item.get('type') == 'message':
-                        for part in item.get('content') or []:
-                            if isinstance(part, dict) and part.get('type') in ('output_text', 'text') and isinstance(part.get('text'), str):
-                                parts.append(part['text'])
-                text = ''.join(parts).strip()
+                text = ''.join(chunks).strip()
             if text:
                 return {'text': text}
             break

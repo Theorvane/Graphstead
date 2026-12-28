@@ -1,80 +1,58 @@
 /* Theorvane/design-system v2.4.0 @ 88ae4753f86fd79d76e7835eca4fe26ce85e358b
-   Upstream CSS and MIT license are preserved under vendor/theorvane. */
+   Upstream Signal Magenta / Pink v2 tokens, styles and MIT license are vendored
+   under app/static/vendor/theorvane/. Optional palette presets live in themes.css;
+   data-theme stays the light/dark mode. */
 @import "./vendor/theorvane/src/styles.css";
 
+/* Graphstead compatibility aliases. Every color derives from a --tv token, so presets
+   and light/dark modes reach all surfaces. Control boundaries and tints are flat mixes
+   checked by scripts/audit-contrast.mjs. --in stays semantic green; keyword marks amber. */
 :root {
   --tv-font-serif: Lyon-Text, Georgia, ui-serif, "Noto Serif KR", serif;
   color-scheme: light;
-  --ground: var(--tv-bg);
-  --surface: var(--tv-surface);
-  --raised: var(--tv-surface-elevated);
-  --hover: rgba(55, 53, 47, 0.055);
-  --active: rgba(55, 53, 47, 0.085);
-  --ink: var(--tv-fg);
-  --ink-2: var(--tv-fg-muted);
-  --ink-off: rgba(55, 53, 47, 0.35);
+  --ground: var(--tv-bg); --surface: var(--tv-surface); --raised: var(--tv-surface-elevated);
+  --hover: var(--tv-surface-elevated);
+  --active: color-mix(in srgb, var(--tv-fg) 6%, var(--tv-surface));
+  --ink: var(--tv-fg); --ink-2: var(--tv-fg-muted); --ink-off: var(--tv-fg-muted);
   --line: var(--tv-border);
-  --line-control: var(--tv-border-strong);
-  --out: var(--tv-accent);
-  --out-hover: var(--tv-accent-hover);
-  --out-soft: var(--tv-accent-soft);
-  --on-out: var(--tv-accent-fg);
-  --brand: var(--tv-accent-mark);
-  --focus: var(--tv-ring);
-  --in: var(--tv-success);
-  --in-soft: var(--tv-success-soft);
-  --mark: rgba(251, 243, 219, 1);
-  --danger: var(--tv-danger);
-  --danger-soft: var(--tv-danger-soft);
-  --warn: var(--tv-warning);
-  --warn-soft: var(--tv-warning-soft);
-  --shadow: 0 0 0 1px rgba(15, 15, 15, 0.05), 0 3px 6px rgba(15, 15, 15, 0.08), 0 9px 24px rgba(15, 15, 15, 0.14);
-  --scrim: rgba(15, 15, 15, 0.45);
-  --font: var(--tv-font-sans);
+  --line-control: color-mix(in srgb, var(--tv-fg-muted) 82%, var(--tv-surface));
+  --out: var(--tv-accent); --out-hover: var(--tv-accent-hover);
+  --out-soft: var(--tv-accent-soft); --on-out: var(--tv-accent-fg);
+  --brand: var(--tv-accent-mark); --focus: var(--tv-ring);
+  --in: var(--tv-success); --in-soft: color-mix(in srgb, var(--tv-success) 10%, var(--tv-surface));
+  --warn: var(--tv-warning); --warn-soft: color-mix(in srgb, var(--tv-warning) 10%, var(--tv-surface));
+  --danger: var(--tv-danger); --danger-soft: color-mix(in srgb, var(--tv-danger) 10%, var(--tv-surface));
+  --info: var(--tv-info); --info-soft: color-mix(in srgb, var(--tv-info) 10%, var(--tv-surface));
+  --mark: color-mix(in srgb, #ffd257 60%, var(--tv-surface));
+  --shadow: 0 4px 12px #1111141a; --shadow-modal: 0 8px 24px #11111424; --scrim: #14141673;
+  /* Database option hues. Pink is the fixed brand ramp, independent of the preset accent. */
+  --opt-gray: var(--tv-fg-muted); --opt-blue: var(--tv-info); --opt-green: var(--tv-success);
+  --opt-yellow: var(--tv-warning); --opt-red: var(--tv-danger); --opt-pink: var(--tv-pink-700);
+  --opt-purple: color-mix(in srgb, var(--tv-info) 60%, var(--opt-pink));
+  --opt-orange: color-mix(in srgb, var(--tv-warning) 50%, var(--tv-danger));
+  --font: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", system-ui, sans-serif;
   --font-serif: var(--tv-font-serif);
-  --mono: var(--tv-font-mono);
-  --t-meta: 0.75rem;
-  --t-ui: 0.875rem;
-  --t-body: 1rem;
-  --t-h3: 1.125rem;
-  --t-h2: 1.375rem;
-  --t-h1: 2.25rem;
+  --mono: "SF Mono", ui-monospace, "D2Coding", Menlo, Consolas, "Apple SD Gothic Neo", monospace;
+  --t-meta: .75rem; --t-ui: .875rem; --t-body: 1rem; --t-h3: 1.25rem; --t-h2: 1.5rem; --t-h1: 1.875rem; --t-title: 2.5rem;
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px; --s7: 48px;
-  --r-control: 6px;
-  --r-panel: 12px;
-  --row: 30px;
-  --control: 30px;
-  --topbar: 45px;
-  --side: 256px;
-  --context: 310px;
-  --measure: 708px;
-  --fast: 110ms;
-  --ease: cubic-bezier(.2, .7, .2, 1);
-  --r-mark: 3px;
-  --r-tag: 4px;
-  --r-card: 8px;
-  --r-full: 999px;
+  --r-control: 8px; --r-panel: 14px;
+  --row: 30px; --control: 32px; --topbar: 48px; --side: 260px; --context: 328px; --measure: 45rem;
+  --fast: 120ms; --ease: cubic-bezier(.2, .7, .2, 1);
+  --r-mark: 4px; --r-tag: 5px; --r-card: 10px; --r-full: 999px;
 }
-
 :root[data-theme=dark] {
   color-scheme: dark;
-  --hover: rgba(255, 255, 255, 0.055);
-  --active: rgba(255, 255, 255, 0.095);
-  --ink-off: rgba(255, 255, 255, 0.28);
-  --mark: rgba(202, 152, 73, 0.35);
-  --shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.4), 0 12px 32px rgba(0, 0, 0, 0.55);
-  --scrim: rgba(0, 0, 0, 0.62);
+  --mark: color-mix(in srgb, #ffd257 28%, var(--tv-surface));
+  --opt-pink: var(--tv-pink-400);
+  --shadow: 0 4px 12px #0006; --shadow-modal: 0 8px 24px #0008; --scrim: #0009;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme=light]) {
     color-scheme: dark;
-    --hover: rgba(255, 255, 255, 0.055);
-    --active: rgba(255, 255, 255, 0.095);
-    --ink-off: rgba(255, 255, 255, 0.28);
-    --mark: rgba(202, 152, 73, 0.35);
-    --shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.4), 0 12px 32px rgba(0, 0, 0, 0.55);
-    --scrim: rgba(0, 0, 0, 0.62);
+    --mark: color-mix(in srgb, #ffd257 28%, var(--tv-surface));
+    --opt-pink: var(--tv-pink-400);
+    --shadow: 0 4px 12px #0006; --shadow-modal: 0 8px 24px #0008; --scrim: #0009;
   }
 }
-@media (pointer: coarse), (max-width: 699px) { :root { --row: 38px; --control: 36px; } }
+@media (pointer: coarse), (max-width: 699px) { :root { --row: 38px; --control: 36px; --t-title: 2rem; } }
 @media (prefers-reduced-motion: reduce) { :root { --fast: 0ms; } }

@@ -37,10 +37,10 @@ class NavigationSQL(_KnowledgeDatabaseFixture):
     def test_migration_defaults_and_cascade(self):
         with self.db() as c:
             c.execute('DROP TABLE workspace_navigation')
-            c.execute('DELETE FROM schema_migrations WHERE version=23')
+            c.execute('DELETE FROM schema_migrations WHERE version=24')
             migrate(c)
             migrate(c)
-            self.assertEqual(c.execute('SELECT count(*) AS v FROM schema_migrations WHERE version=23').fetchone()['v'],1)
+            self.assertEqual(c.execute('SELECT count(*) AS v FROM schema_migrations WHERE version=24').fetchone()['v'],1)
         original = self.get()
         self.assertEqual(original['rev'],0)
         self.assertTrue(original['recent_enabled'])

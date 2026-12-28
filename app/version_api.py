@@ -6,9 +6,9 @@ from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 from fastapi import Depends, HTTPException
 
+from . import store as note_store
 from .domain.titles import title_ok
 from .infra.storage import db, s3
-from .store import save
 from .workspace_api import identifier, mutation
 
 MAX_BIGINT = 9223372036854775807
@@ -259,66 +259,94 @@ def register_version_api(app, current, write_guard):
             raise HTTPException(404, 'version_not_found')
         if src['deleted']:
             raise HTTPException(409, 'version_tombstone')
+        if source_rev == expected_rev:
+            raise HTTPException(409, 'version_current')
         _check_title_clean(src['title'])
         source_tuple = (nid, wid, int(src['rev']), src['title'], src['object_key'], bool(src['deleted']))
         exact_body = _read_version_body(src['object_key'], nid, source_rev=source_rev)
+        if '\x00' in exact_body or len(exact_body.encode()) > MAX_BYTES:
+            raise HTTPException(409, 'version_invalid_content')
 
-        with mutation(scope) as c:
-            locked = c.execute(
-                'SELECT id, rev, title FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted FOR UPDATE',
-                (nid, wid),
-            ).fetchone()
-            if not locked:
-                raise HTTPException(404, 'version_not_found')
-            if int(locked['rev']) != expected_rev:
-                raise HTTPException(409, 'version_stale')
-            if c.execute('SELECT 1 FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone():
-                raise HTTPException(409, 'version_collaboration')
-            if source_rev == expected_rev:
-                raise HTTPException(409, 'version_current')
-            current_src = c.execute(
-                'SELECT rev, title, object_key, deleted FROM versions WHERE note_id=%s AND rev=%s',
-                (nid, source_rev),
-            ).fetchone()
-            if not current_src:
-                raise HTTPException(404, 'version_not_found')
-            if current_src['deleted']:
-                raise HTTPException(409, 'version_tombstone')
-            check_tuple = (
-                nid,
-                wid,
-                int(current_src['rev']),
-                current_src['title'],
-                current_src['object_key'],
-                bool(current_src['deleted']),
-            )
-            if check_tuple != source_tuple:
-                raise HTTPException(409, 'version_source_changed')
-            if current_src['title'] != locked['title']:
-                if c.execute(
-                    'SELECT 1 FROM notes WHERE workspace_id=%s AND NOT deleted AND title=%s AND id<>%s LIMIT 1',
-                    (wid, current_src['title'], nid),
-                ).fetchone():
-                    raise HTTPException(409, 'version_title_conflict')
+        # Upload restored content outside POLICY_LOCK (SQL-only lock lifetime per #67).
+        uploaded_ledger = []
+        commit_attempted = False
+        try:
             try:
-                save(
-                    current_src['title'],
+                _uploaded_client, uploaded_key = note_store.upload_note_object(
+                    nid,
+                    expected_rev + 1,
                     exact_body,
-                    note_id=nid,
-                    expected=expected_rev,
-                    connection=c,
-                    scope=scope,
-                    _s3_config=_S3_CONFIG,
+                    client=note_store.s3(config=_S3_CONFIG),
+                    ledger=uploaded_ledger,
                 )
             except (BotoCoreError, ClientError, OSError):
                 raise HTTPException(503, 'version_storage_unavailable') from None
-            except RuntimeError as exc:
-                msg = str(exc)
-                if 'collaboration_required' in msg:
-                    raise HTTPException(409, 'version_collaboration') from None
-                raise HTTPException(409, 'version_stale') from None
-            except LookupError:
-                raise HTTPException(404, 'version_not_found') from None
             except ValueError:
                 raise HTTPException(409, 'version_invalid_content') from None
+
+            with mutation(scope) as c:
+                locked = c.execute(
+                    'SELECT id, rev, title FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted FOR UPDATE',
+                    (nid, wid),
+                ).fetchone()
+                if not locked:
+                    raise HTTPException(404, 'version_not_found')
+                if int(locked['rev']) != expected_rev:
+                    raise HTTPException(409, 'version_stale')
+                if c.execute('SELECT 1 FROM collaboration_documents WHERE note_id=%s', (nid,)).fetchone():
+                    raise HTTPException(409, 'version_collaboration')
+                if source_rev == expected_rev:
+                    raise HTTPException(409, 'version_current')
+                current_src = c.execute(
+                    'SELECT rev, title, object_key, deleted FROM versions WHERE note_id=%s AND rev=%s',
+                    (nid, source_rev),
+                ).fetchone()
+                if not current_src:
+                    raise HTTPException(404, 'version_not_found')
+                if current_src['deleted']:
+                    raise HTTPException(409, 'version_tombstone')
+                check_tuple = (
+                    nid,
+                    wid,
+                    int(current_src['rev']),
+                    current_src['title'],
+                    current_src['object_key'],
+                    bool(current_src['deleted']),
+                )
+                if check_tuple != source_tuple:
+                    raise HTTPException(409, 'version_source_changed')
+                if current_src['title'] != locked['title']:
+                    if c.execute(
+                        'SELECT 1 FROM notes WHERE workspace_id=%s AND NOT deleted AND title=%s AND id<>%s LIMIT 1',
+                        (wid, current_src['title'], nid),
+                    ).fetchone():
+                        raise HTTPException(409, 'version_title_conflict')
+                try:
+                    note_store.commit_uploaded_note(
+                        current_src['title'],
+                        exact_body,
+                        uploaded_key,
+                        connection=c,
+                        note_id=nid,
+                        expected=expected_rev,
+                        scope=scope,
+                        acquire_lock=False,
+                        has_external_connection=False,
+                    )
+                except RuntimeError as exc:
+                    msg = str(exc)
+                    if 'collaboration_required' in msg:
+                        raise HTTPException(409, 'version_collaboration') from None
+                    raise HTTPException(409, 'version_stale') from None
+                except LookupError:
+                    raise HTTPException(404, 'version_not_found') from None
+                except ValueError:
+                    raise HTTPException(409, 'version_invalid_content') from None
+                commit_attempted = True
+        except BaseException:
+            if commit_attempted:
+                note_store.log_ambiguous_commit('policy_lock_restore')
+            else:
+                note_store.cleanup_note_objects(uploaded_ledger)
+            raise
         return {'id': nid, 'rev': expected_rev + 1, 'restored_from': source_rev}

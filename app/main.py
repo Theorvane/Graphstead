@@ -1,4 +1,4 @@
-import base64, contextlib, hashlib, html, io, json, os, re, secrets, time, zipfile
+import base64, contextlib, hashlib, html, io, json, os, re, secrets, time, uuid, zipfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 from argon2 import PasswordHasher
@@ -27,7 +27,11 @@ from .domain.access import Principal
 from .workspace_migration import OWNER,DEFAULT,POLICY_LOCK
 from .workspace_api import mutation
 from psycopg.errors import UniqueViolation
-from .store import db, graph, initialize, save, reindex, embed, vector, normalize, s3
+from .store import (
+    db, graph, initialize, save, reindex, embed, vector, normalize, s3, title_ok,
+    s3_client, upload_note_object, commit_uploaded_note, cleanup_note_objects,
+    log_storage_timing, log_ambiguous_commit,
+)
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
@@ -229,28 +233,63 @@ def update_note_meta(nid:str,body:dict,row=Depends(write_guard)):
 def duplicate_note(nid:str,body:dict,row=Depends(write_guard)):
     scope=row['scope']
     suffix=str(body.get('suffix',' (Copy)') if isinstance(body,dict) else ' (Copy)')[:24]
-    with mutation(scope,False) as c:
+    with db() as c:
+        scope.authenticate(c)
         scope.can_create(c)
         scope.require(nid,'read',c)
-        source=c.execute('SELECT * FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted',
+        source=c.execute('SELECT id,title,body,parent_id,icon,cover,restricted FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted',
                          (nid,scope.principal.workspace_id)).fetchone()
         if not source:
             raise HTTPException(404,'Page not found in this workspace')
-        for attempt in range(1,20):
-            ending=suffix if attempt==1 else f'{suffix} {attempt}'
-            candidate=source['title'][:200-len(ending)]+ending
-            try:
-                with c.transaction():
-                    new_id=save(candidate,source['body'],scope=scope,connection=c,parent_id=source['parent_id'])
-                break
-            except UniqueViolation:
-                continue
+        if source['parent_id']:
+            scope.require(source['parent_id'],'write',c)
+    title_ok(source['title'][:200-len(suffix)]+suffix)
+    new_id=str(uuid.uuid4())
+    uploaded_ledger=[]
+    commit_attempted=False
+    try:
+        _uploaded_client,uploaded_key=upload_note_object(new_id,1,source['body'],ledger=uploaded_ledger)
+        lock_started=None
+        try:
+            with mutation(scope,False) as c:
+                lock_started=time.monotonic()
+                scope.can_create(c)
+                scope.require(nid,'read',c)
+                live_source=c.execute('SELECT * FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted',
+                                      (nid,scope.principal.workspace_id)).fetchone()
+                if not live_source:
+                    raise HTTPException(404,'Page not found in this workspace')
+                if live_source['body']!=source['body']:
+                    raise RuntimeError('Revision conflict; reload before saving')
+                for attempt in range(1,20):
+                    ending=suffix if attempt==1 else f'{suffix} {attempt}'
+                    candidate=live_source['title'][:200-len(ending)]+ending
+                    try:
+                        with c.transaction():
+                            new_id=commit_uploaded_note(
+                                candidate,live_source['body'],uploaded_key,
+                                connection=c,scope=scope,parent_id=live_source['parent_id'],
+                                new_note_id=new_id,acquire_lock=False,stamp_scope=False,
+                            )
+                        break
+                    except UniqueViolation:
+                        continue
+                else:
+                    raise HTTPException(409,'Could not choose a unique copy title')
+                c.execute('UPDATE notes SET icon=%s,cover=%s,restricted=%s WHERE id=%s',
+                          (live_source['icon'],live_source['cover'],live_source['restricted'],new_id))
+                c.execute("""INSERT INTO note_grants(note_id,subject_kind,subject_id)
+                             SELECT %s,subject_kind,subject_id FROM note_grants WHERE note_id=%s""",(new_id,nid))
+                commit_attempted=True
+        finally:
+            if lock_started is not None:
+                log_storage_timing('policy_lock_duplicate',lock_started)
+    except BaseException:
+        if commit_attempted:
+            log_ambiguous_commit('policy_lock_duplicate')
         else:
-            raise HTTPException(409,'Could not choose a unique copy title')
-        c.execute('UPDATE notes SET icon=%s,cover=%s,restricted=%s WHERE id=%s',
-                  (source['icon'],source['cover'],source['restricted'],new_id))
-        c.execute("""INSERT INTO note_grants(note_id,subject_kind,subject_id)
-                     SELECT %s,subject_kind,subject_id FROM note_grants WHERE note_id=%s""",(new_id,nid))
+            cleanup_note_objects(uploaded_ledger)
+        raise
     return {'id':new_id}
 @app.post('/api/preview')
 def preview(body:dict,row=Depends(write_guard)):
@@ -402,14 +441,52 @@ async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
                     docs.append((name[:-3],z.read(entry).decode('utf-8')))
         except (zipfile.BadZipFile,UnicodeDecodeError): raise ValueError('Invalid UTF-8 Markdown archive')
     else: raise ValueError('Choose .md or .zip')
-    from .store import title_ok
     names=[title_ok(t) for t,b in docs]
     if not docs or len(set(names))!=len(names): raise ValueError('Empty import or duplicate titles')
+    if any('\x00' in t or '\x00' in b for t,b in docs): raise ValueError('Invalid character in note')
     if any(len(b.encode())>262144 for t,b in docs): raise ValueError('Note exceeds 256 KiB')
     # Import always appends fresh UUIDs. Display titles never identify a write
     # target, and neither visible nor hidden title collisions are queried.
+    scope=row['scope']
     with db() as c:
-        ids=[save(t,b,connection=c,scope=row['scope']) for t,b in docs]
+        scope.authenticate(c)
+        scope.can_create(c)
+    client=s3_client()
+    uploaded_ledger=[]
+    staged=[]
+    commit_attempted=False
+    try:
+        for t,b in docs:
+            note_id=str(uuid.uuid4())
+            uploaded_client,key=upload_note_object(note_id,1,b,client=client,ledger=uploaded_ledger)
+            staged.append((note_id,t,b,uploaded_client,key))
+        lock_started=None
+        try:
+            with db() as c:
+                c.execute('SELECT pg_advisory_xact_lock(%s)',(POLICY_LOCK,))
+                lock_started=time.monotonic()
+                scope.authenticate(c)
+                scope.can_create(c)
+                ids=[
+                    commit_uploaded_note(
+                        t,b,key,connection=c,scope=scope,new_note_id=note_id,
+                        acquire_lock=False,verify_scope=False,run_org_fanout=False,stamp_scope=False,
+                    )
+                    for note_id,t,b,_client,key in staged
+                ]
+                if c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
+                    c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
+                scope.stamp(c)
+                commit_attempted=True
+        finally:
+            if lock_started is not None:
+                log_storage_timing('policy_lock_import',lock_started)
+    except BaseException:
+        if commit_attempted:
+            log_ambiguous_commit('policy_lock_import')
+        else:
+            cleanup_note_objects(uploaded_ledger)
+        raise
     return {'created':ids}
 
 from .workspace_api import register_workspace_api

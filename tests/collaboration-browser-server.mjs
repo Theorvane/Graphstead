@@ -162,7 +162,10 @@ const bundle = await build({
   bundle: true, platform: "browser", format: "esm", write: false,
   define: { "process.env.NODE_ENV": '"production"' },
 });
-const css = readFileSync(resolve(root, "app/static/tokens.css"), "utf8") + `
+const vendorTokens = readFileSync(resolve(root, "app/static/vendor/theorvane/tokens/tokens.css"), "utf8");
+const vendorTheme = readFileSync(resolve(root, "app/static/vendor/theorvane/themes/theorvane.css"), "utf8").replace(/^@import\s+[^;]+;\s*/gm, "");
+const appTokens = readFileSync(resolve(root, "app/static/tokens.css"), "utf8").replace(/^@import\s+[^;]+;\s*/gm, "");
+const css = vendorTokens + "\n" + vendorTheme + "\n" + appTokens + `
   *{box-sizing:border-box}body{margin:0;background:var(--tv-bg);color:var(--tv-fg);font:16px/1.6 var(--tv-font-sans)}
   main{width:min(900px,100%);margin:auto;padding:24px}h1{font-size:24px;margin:12px 0}
   textarea{display:block;width:100%;min-height:400px;margin:20px 0;padding:16px;resize:vertical;background:var(--tv-surface);color:var(--tv-fg);border:2px solid var(--tv-accent);border-radius:var(--tv-radius-md);font:14px/1.7 var(--tv-font-mono)}

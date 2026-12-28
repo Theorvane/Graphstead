@@ -1,3 +1,4 @@
+import {databaseRequests} from '../frontend/presentation/database-requests.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHttpClient, ApiError} from '../frontend/adapters/web/http-client.ts';
@@ -74,3 +75,30 @@ test('canonical document state preserves bytes and concurrent edit dirtiness', (
   assert.equal(history.undo.length, 100); assert.equal(history.undo[0], '20'); assert.deepEqual(history.redo, []);
 });
 import "./editor-api-retry.mjs";
+import "./design-tokens.mjs";
+
+test('a slow database click cannot overwrite a later applied save reload', () => {
+  const start = databaseRequests();
+  const click = start('A', false);
+  const reload = start('A', true);
+  assert.equal(reload(), true);
+  assert.equal(click(), false);
+  const older = start('A', true);
+  const newer = start('A', true);
+  assert.equal(newer(), true);
+  assert.equal(older(), false);
+});
+
+test('refreshing A cannot cancel navigation to B and old navigation cannot win', () => {
+  const start = databaseRequests();
+  const oldClick = start('A', false);
+  const clickB = start('B', false);
+  const refreshA = start('A', true);
+  assert.equal(refreshA(), true);
+  assert.equal(clickB(), true);
+  assert.equal(oldClick(), false);
+  const reloadB = start('B', true);
+  const clickA = start('A', false);
+  assert.equal(clickA(), true);
+  assert.equal(reloadB(), false);
+});

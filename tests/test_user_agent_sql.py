@@ -45,13 +45,13 @@ class PersonalSettings(_KnowledgeDatabaseFixture):
     def test_upgrade(self):
         with self.db() as c:
             c.execute("DROP TABLE user_agent_settings")
-            c.execute("DELETE FROM schema_migrations WHERE version IN (24,25)")
+            c.execute("DELETE FROM schema_migrations WHERE version IN (25,26)")
             c.execute("""INSERT INTO workspace_agent_settings(workspace_id,enabled,base_url,model)
                 VALUES(%s,false,'codex://desktop','Codex (ChatGPT)'),(%s,true,'https://example.invalid','two')""",
                       (DEFAULT,self.wid))
             migrate(c)
             migrate(c)
-            self.assertEqual(c.execute('SELECT count(*) n FROM schema_migrations WHERE version=24').fetchone()['n'],1)
+            self.assertEqual(c.execute('SELECT count(*) n FROM schema_migrations WHERE version=25').fetchone()['n'],1)
             self.assertEqual(c.execute('SELECT count(*) n FROM user_agent_settings').fetchone()['n'],0)
             self.assertEqual(c.execute('SELECT count(*) n FROM workspace_agent_settings').fetchone()['n'],2)
         for scope in (self.editor,self.scope):
@@ -127,13 +127,13 @@ class PersonalSettings(_KnowledgeDatabaseFixture):
         with self.db() as c:
             c.execute("ALTER TABLE user_agent_settings DROP CONSTRAINT user_agent_effort_requires_model")
             c.execute("ALTER TABLE user_agent_settings ALTER COLUMN model SET NOT NULL")
-            c.execute("DELETE FROM schema_migrations WHERE version=25")
+            c.execute("DELETE FROM schema_migrations WHERE version=26")
             c.execute("INSERT INTO user_agent_settings(user_id,base_url,model) VALUES(%s,'https://example.invalid','one')",(self.uid,))
             before = c.execute('SELECT * FROM user_agent_settings').fetchall()
             migrate(c)
             migrate(c)
             self.assertEqual(before,c.execute('SELECT * FROM user_agent_settings').fetchall())
-            self.assertEqual(c.execute('SELECT count(*) n FROM schema_migrations WHERE version=25').fetchone()['n'],1)
+            self.assertEqual(c.execute('SELECT count(*) n FROM schema_migrations WHERE version=26').fetchone()['n'],1)
             c.execute('UPDATE user_agent_settings SET model=NULL')
             with self.assertRaises(CheckViolation):
                 with c.transaction():
