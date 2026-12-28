@@ -36,9 +36,7 @@ from .store import (
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
-    try:
-        chat_outbox._fernet()
-    except chat_outbox.OutboxUnavailable:
+    if not chat_outbox.key_ready():
         logging.getLogger('graphstead.chat').warning(
             'CHAT_OUTBOX_KEY is missing or invalid; chat history and pending turns fail closed with 503.'
         )
@@ -542,6 +540,11 @@ from .version_api import register_version_api
 register_version_api(app,current,write_guard)
 owner_setup.register(app,ORIGIN,OWNER_HASH,digest,version)
 auth_settings.register_signup(app,ORIGIN,OWNER_HASH,ph,digest,version)
+
+@app.get('/api/health/chat')
+def chat_health():
+    ready=chat_outbox.key_ready()
+    return JSONResponse({'ready':ready},status_code=200 if ready else 503,headers={'Cache-Control':'no-store'})
 # Add last so the exposure lock surrounds security middleware's body iterator
 # and the actual outer ASGI send, not an internal middleware memory channel.
 app.add_middleware(PolicyBoundary)

@@ -1,5 +1,6 @@
 """Session CRUD API and revocation-aware history filtering for Redis-backed agent chats."""
 import asyncio
+import threading
 import time
 
 from fastapi import Depends, HTTPException
@@ -12,6 +13,10 @@ from .infra.storage import db
 from .workspace_api import mutation
 
 RETENTION_DAYS = 30
+_CLEANUP_CURSOR_LOCK = threading.Lock()
+_CLEANUP_CURSORS: dict[tuple[str, str, str], tuple] = {}
+_CLEANUP_SCAN_ORDER: dict[tuple[str, str], bool] = {}
+_CLEANUP_CURSOR_LIMIT = 1024
 
 
 def _local_ids(scope, c) -> set[str]:
@@ -185,134 +190,121 @@ def _cleanup_best_effort(uid: str, wid: str, deadline: float) -> None:
         if stop():
             return
         scan_deadline = deadline - 1.5
-        cursor_created, cursor_sid = 'epoch', '00000000-0000-0000-0000-000000000000'
-        while time.monotonic() < scan_deadline:
-            with db() as c:
-                if not set_limits(c):
-                    return
-                old_pending = c.execute(
-                    """SELECT t.user_id, t.workspace_id, t.session_id,
-                              min(t.created_at) AS first_created
-                       FROM chat_turn_commits t
-                       WHERE t.user_id=%s AND t.workspace_id=%s
-                         AND t.status='pending_projection'
-                         AND t.created_at < clock_timestamp()-interval '30 days'
-                         AND NOT EXISTS (
-                           SELECT 1 FROM chat_turn_commits p
-                           WHERE p.user_id=t.user_id AND p.workspace_id=t.workspace_id
-                             AND p.session_id=t.session_id
-                             AND p.status='pending_projection'
-                             AND p.created_at >= clock_timestamp()-interval '30 days'
-                         )
-                       GROUP BY t.user_id, t.workspace_id, t.session_id
-                       HAVING (min(t.created_at), t.session_id) > (%s::timestamptz, %s::uuid)
-                       ORDER BY min(t.created_at), t.session_id
-                       LIMIT 16""",
-                    (uid, wid, cursor_created, cursor_sid),
-                ).fetchall()
-            if not old_pending:
-                break
-            try:
-                existing = chat_store.existing_session_ids(
-                    uid, wid, [str(row['session_id']) for row in old_pending]
+        scan_turn_key = (uid, wid)
+        with _CLEANUP_CURSOR_LOCK:
+            pending_first = _CLEANUP_SCAN_ORDER.get(scan_turn_key, True)
+            if scan_turn_key not in _CLEANUP_SCAN_ORDER and len(_CLEANUP_SCAN_ORDER) >= _CLEANUP_CURSOR_LIMIT:
+                _CLEANUP_SCAN_ORDER.pop(next(iter(_CLEANUP_SCAN_ORDER)))
+            _CLEANUP_SCAN_ORDER[scan_turn_key] = not pending_first
+            while len(_CLEANUP_SCAN_ORDER) > _CLEANUP_CURSOR_LIMIT:
+                _CLEANUP_SCAN_ORDER.pop(next(iter(_CLEANUP_SCAN_ORDER)))
+        pending_sql = """SELECT t.user_id, t.workspace_id, t.session_id,
+                                min(t.created_at) AS first_created
+                         FROM chat_turn_commits t
+                         WHERE t.user_id=%s AND t.workspace_id=%s
+                           AND t.status='pending_projection'
+                           AND t.created_at < clock_timestamp()-interval '30 days'
+                           AND NOT EXISTS (
+                             SELECT 1 FROM chat_turn_commits p
+                             WHERE p.user_id=t.user_id AND p.workspace_id=t.workspace_id
+                               AND p.session_id=t.session_id
+                               AND p.status='pending_projection'
+                               AND p.created_at >= clock_timestamp()-interval '30 days'
+                           )
+                         GROUP BY t.user_id, t.workspace_id, t.session_id
+                         HAVING (min(t.created_at), t.session_id) > (%s::timestamptz, %s::uuid)
+                         ORDER BY min(t.created_at), t.session_id
+                         LIMIT 16"""
+        settled_sql = """SELECT t.user_id, t.workspace_id, t.session_id,
+                                min(t.created_at) AS first_created
+                         FROM chat_turn_commits t
+                         WHERE t.user_id=%s AND t.workspace_id=%s
+                           AND t.status IN ('projected','legacy')
+                           AND t.settled_at >= clock_timestamp()-interval '30 days'
+                           AND NOT EXISTS (
+                             SELECT 1 FROM chat_turn_commits p
+                             WHERE p.user_id=t.user_id AND p.workspace_id=t.workspace_id
+                               AND p.session_id=t.session_id
+                               AND p.status='pending_projection'
+                               AND p.created_at >= clock_timestamp()-interval '30 days'
+                           )
+                         GROUP BY t.user_id, t.workspace_id, t.session_id
+                         HAVING (min(t.created_at), t.session_id) > (%s::timestamptz, %s::uuid)
+                         ORDER BY min(t.created_at), t.session_id
+                         LIMIT 16"""
+        scan_phases = (
+            (('pending', pending_sql), ('settled', settled_sql))
+            if pending_first
+            else (('settled', settled_sql), ('pending', pending_sql))
+        )
+        for phase, scan_sql in scan_phases:
+            if stop():
+                return
+            cursor_key = (uid, wid, phase)
+            with _CLEANUP_CURSOR_LOCK:
+                cursor_created, cursor_sid = _CLEANUP_CURSORS.get(
+                    cursor_key, ('epoch', '00000000-0000-0000-0000-000000000000')
                 )
-            except chat_store.ChatStoreError:
-                break
-            stop_scan = False
-            for row in old_pending:
-                cursor_created = row['first_created']
-                cursor_sid = str(row['session_id'])
-                if time.monotonic() >= scan_deadline:
-                    stop_scan = True
+            while time.monotonic() < scan_deadline:
+                with db() as c:
+                    if not set_limits(c):
+                        return
+                    rows = c.execute(
+                        scan_sql, (uid, wid, cursor_created, cursor_sid)
+                    ).fetchall()
+                if not rows:
+                    with _CLEANUP_CURSOR_LOCK:
+                        _CLEANUP_CURSORS.pop(cursor_key, None)
+                        while len(_CLEANUP_CURSORS) > _CLEANUP_CURSOR_LIMIT:
+                            _CLEANUP_CURSORS.pop(next(iter(_CLEANUP_CURSORS)))
                     break
-                row_uid, row_wid, sid = str(row['user_id']), str(row['workspace_id']), cursor_sid
-                if sid in existing:
-                    continue
-                try:
-                    with db() as c:
-                        if not set_limits(c):
-                            return
-                        chat_outbox.insertion_lock(c, sid)
-                        fresh = c.execute(
-                            """SELECT 1 FROM chat_turn_commits
-                               WHERE user_id=%s AND workspace_id=%s AND session_id=%s
-                                 AND status='pending_projection'
-                                 AND created_at >= clock_timestamp()-interval '30 days'
-                               LIMIT 1""",
-                            (row_uid, row_wid, sid),
-                        ).fetchone()
-                        if fresh:
-                            continue
-                        chat_outbox.mark_deleted(c, row_uid, row_wid, sid)
-                except Exception:
-                    continue
-            if stop_scan:
-                break
-        if stop():
-            return
-        cursor_created, cursor_sid = 'epoch', '00000000-0000-0000-0000-000000000000'
-        while time.monotonic() < scan_deadline:
-            with db() as c:
-                if not set_limits(c):
-                    return
-                unexpired = c.execute(
-                    """SELECT t.user_id, t.workspace_id, t.session_id,
-                              min(t.created_at) AS first_created
-                       FROM chat_turn_commits t
-                       WHERE t.user_id=%s AND t.workspace_id=%s
-                         AND t.status IN ('projected','legacy')
-                         AND t.settled_at >= clock_timestamp()-interval '30 days'
-                         AND NOT EXISTS (
-                           SELECT 1 FROM chat_turn_commits p
-                           WHERE p.user_id=t.user_id AND p.workspace_id=t.workspace_id
-                             AND p.session_id=t.session_id
-                             AND p.status='pending_projection'
-                             AND p.created_at >= clock_timestamp()-interval '30 days'
-                         )
-                       GROUP BY t.user_id, t.workspace_id, t.session_id
-                       HAVING (min(t.created_at), t.session_id) > (%s::timestamptz, %s::uuid)
-                       ORDER BY min(t.created_at), t.session_id
-                       LIMIT 16""",
-                    (uid, wid, cursor_created, cursor_sid),
-                ).fetchall()
-            if not unexpired:
-                break
-            try:
-                existing = chat_store.existing_session_ids(
-                    uid, wid, [str(row['session_id']) for row in unexpired]
-                )
-            except chat_store.ChatStoreError:
-                break
-            stop_scan = False
-            for row in unexpired:
-                cursor_created = row['first_created']
-                cursor_sid = str(row['session_id'])
                 if time.monotonic() >= scan_deadline:
-                    stop_scan = True
                     break
-                row_uid, row_wid, sid = str(row['user_id']), str(row['workspace_id']), cursor_sid
-                if sid in existing:
-                    continue
                 try:
-                    with db() as c:
-                        if not set_limits(c):
-                            return
-                        chat_outbox.insertion_lock(c, sid)
-                        fresh = c.execute(
-                            """SELECT 1 FROM chat_turn_commits
-                               WHERE user_id=%s AND workspace_id=%s AND session_id=%s
-                                 AND status='pending_projection'
-                                 AND created_at >= clock_timestamp()-interval '30 days'
-                               LIMIT 1""",
-                            (row_uid, row_wid, sid),
-                        ).fetchone()
-                        if fresh:
-                            continue
-                        chat_outbox.mark_deleted(c, row_uid, row_wid, sid)
-                except Exception:
-                    continue
-            if stop_scan:
-                break
+                    existing = chat_store.existing_session_ids(
+                        uid, wid, [str(row['session_id']) for row in rows]
+                    )
+                except chat_store.ChatStoreError:
+                    break
+                processed = 0
+                for row in rows:
+                    if time.monotonic() >= scan_deadline:
+                        break
+                    next_created = row['first_created']
+                    next_sid = str(row['session_id'])
+                    row_uid, row_wid = str(row['user_id']), str(row['workspace_id'])
+                    if next_sid not in existing:
+                        try:
+                            with db() as c:
+                                if not set_limits(c):
+                                    return
+                                chat_outbox.insertion_lock(c, next_sid)
+                                fresh = c.execute(
+                                    """SELECT 1 FROM chat_turn_commits
+                                       WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                         AND status='pending_projection'
+                                         AND created_at >= clock_timestamp()-interval '30 days'
+                                       LIMIT 1""",
+                                    (row_uid, row_wid, next_sid),
+                                ).fetchone()
+                                if not fresh:
+                                    chat_outbox.mark_deleted(c, row_uid, row_wid, next_sid)
+                        except Exception:
+                            pass
+                    cursor_created, cursor_sid = next_created, next_sid
+                    processed += 1
+                wrap = processed == len(rows) and len(rows) < 16
+                if wrap:
+                    cursor_created, cursor_sid = 'epoch', '00000000-0000-0000-0000-000000000000'
+                with _CLEANUP_CURSOR_LOCK:
+                    if wrap:
+                        _CLEANUP_CURSORS.pop(cursor_key, None)
+                    else:
+                        _CLEANUP_CURSORS[cursor_key] = (cursor_created, cursor_sid)
+                    while len(_CLEANUP_CURSORS) > _CLEANUP_CURSOR_LIMIT:
+                        _CLEANUP_CURSORS.pop(next(iter(_CLEANUP_CURSORS)))
+                if processed < len(rows) or len(rows) < 16:
+                    break
         if stop():
             return
         with db() as c:
@@ -332,21 +324,23 @@ def _cleanup_best_effort(uid: str, wid: str, deadline: float) -> None:
                 return
             row_uid, row_wid, sid = str(row['user_id']), str(row['workspace_id']), str(row['session_id'])
             try:
+                with db() as c:
+                    if not set_limits(c):
+                        return
+                    c.execute(
+                        """UPDATE chat_session_deletions
+                           SET last_attempt_at=clock_timestamp()
+                           WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                             AND redis_cleaned_at IS NULL""",
+                        (row_uid, row_wid, sid),
+                    )
+            except Exception:
+                continue
+            if stop():
+                return
+            try:
                 chat_store.delete_session(row_uid, row_wid, sid)
             except chat_store.ChatStoreError:
-                try:
-                    with db() as c:
-                        if not set_limits(c):
-                            return
-                        c.execute(
-                            """UPDATE chat_session_deletions
-                               SET last_attempt_at=clock_timestamp()
-                               WHERE user_id=%s AND workspace_id=%s AND session_id=%s
-                                 AND redis_cleaned_at IS NULL""",
-                            (row_uid, row_wid, sid),
-                        )
-                except Exception:
-                    pass
                 continue
             if stop():
                 return

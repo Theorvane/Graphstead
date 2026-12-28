@@ -219,6 +219,14 @@ def _fernet() -> Fernet:
         raise OutboxUnavailable() from None
 
 
+def key_ready() -> bool:
+    try:
+        _fernet()
+        return True
+    except OutboxUnavailable:
+        return False
+
+
 def _sanitize_text(text: str) -> str:
     if not isinstance(text, str):
         return ''

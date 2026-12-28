@@ -25,6 +25,19 @@ never regenerate it during an upgrade. Without a valid key, chat session endpoin
 fail closed with `503` even for default session titles, and existing encrypted
 Redis history and pending turns cannot be recovered.
 
+Operators can verify outbox-key readiness without exposing key material:
+
+```sh
+curl --silent --show-error --cacert /srv/graphstead-example/tls/ca.crt \
+  --resolve wiki.example.invalid:443:127.0.0.1 \
+  --write-out ' HTTP %{http_code}\n' \
+  https://wiki.example.invalid/api/health/chat
+```
+
+A ready deployment returns HTTP `200` with `{"ready":true}`; a missing or invalid
+key returns HTTP `503` with `{"ready":false}`. Replace the example origin, CA path
+and loopback address with the private operator values.
+
 Keep `.env`, `secrets/`, private keys and access JSON owner-only and outside Git.
 Protect the generated owner access file and remove obsolete copies after rotation.
 Never expose database, graph or object-store ports. Do not disable TLS verification.

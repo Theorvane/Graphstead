@@ -613,6 +613,7 @@ export function AgentPanel({
     const text = (explicitPrompt ?? prompt).trim();
     if (running || pending.current) return;
     if (!text && !action) return;
+    if (sessions.isNavigationDivergent()) return;
 
     const actionLabelMap: Record<AgentActionType, string> = {
       summarize: t("agent.quickSummarize"),
@@ -697,6 +698,7 @@ export function AgentPanel({
     };
     const stillCurrent = (sid: string, rev: number) => {
       if (pending.current !== controller || controller.signal.aborted) return false;
+      if (sessions.isNavigationDivergent()) return false;
       const ctxNow = sessions.getContext();
       const active = ctxNow.active;
       return (
@@ -742,9 +744,17 @@ export function AgentPanel({
         cleanupUnstarted();
         return;
       }
+      const serverPending = sessions.serverPendingFor(sidAtStart);
+      if (serverPending && serverPending.status === "legacy") {
+        cleanupUnstarted();
+        return;
+      }
       let existingPending = sessions.pendingFor(sidAtStart);
-      if (existingPending && existingPending.fingerprint !== fingerprint) {
-        const previousPending = existingPending;
+      const recoverServer = Boolean(serverPending && serverPending.status === "pending_projection");
+      if (recoverServer || (existingPending && existingPending.fingerprint !== fingerprint)) {
+        const recoverId = recoverServer ? serverPending!.id : existingPending!.id;
+        const recoverRev = recoverServer ? serverPending!.rev : existingPending!.rev;
+        const previousPendingId = existingPending?.id ?? null;
         const recoveryContext = sessions.getContext();
         let recoverySelection = sessions.getSelection();
         const sameContext = () => {
@@ -762,15 +772,18 @@ export function AgentPanel({
           );
         };
         const recoveryStillPending = () =>
-          sameContext() && sessions.pendingFor(sidAtStart)?.id === previousPending.id;
+          sameContext() &&
+          (recoverServer
+            ? sessions.serverPendingFor(sidAtStart)?.id === recoverId
+            : sessions.pendingFor(sidAtStart)?.id === previousPendingId);
         try {
           const recovered = await api<AgentRecoverResponse>(
             `/agent/sessions/${encodeURIComponent(sidAtStart)}/recover`,
             {
               method: "POST",
               body: {
-                turn_id: previousPending.id,
-                expected_session_rev: previousPending.rev,
+                turn_id: recoverId,
+                expected_session_rev: recoverRev,
               },
             },
           );
@@ -778,8 +791,8 @@ export function AgentPanel({
             cleanupUnstarted();
             return;
           }
-          sessions.clearPending(sidAtStart, previousPending.id);
-          setMessages((prev) => prev.filter((m) => m.turnId !== previousPending.id));
+          sessions.clearPending(sidAtStart, recoverId);
+          setMessages((prev) => prev.filter((m) => m.turnId !== recoverId));
           if (recovered?.session) sessions.commitMeta(recovered.session);
           const reopened = await sessions.openSession(sidAtStart);
           if (!reopened) {
@@ -821,11 +834,11 @@ export function AgentPanel({
             err && typeof err === "object" && "status" in err
               ? (err as { status?: number }).status
               : 0;
-          if (status === 404) {
-            sessions.clearPending(sidAtStart, previousPending.id);
-            setMessages((prev) => prev.filter((m) => m.turnId !== previousPending.id));
+          if (status === 404 && !recoverServer) {
+            sessions.clearPending(sidAtStart, recoverId);
+            setMessages((prev) => prev.filter((m) => m.turnId !== recoverId));
           } else {
-            if (status === 409) void sessions.openSession(sidAtStart);
+            if (status === 409 && !recoverServer) void sessions.openSession(sidAtStart);
             setMessages((prev) => [
               ...prev,
               {
@@ -848,16 +861,7 @@ export function AgentPanel({
         cleanupUnstarted();
         return;
       }
-      const localPending = sessions.pendingFor(sidAtStart);
-      const serverPending = sessions.pendingDescriptorFor(sidAtStart);
-      const blockedByServerOnly = Boolean(
-        !localPending &&
-          serverPending &&
-          serverPending.id !== turnId &&
-          serverPending.rev === revAtStart,
-      );
       if (
-        !blockedByServerOnly &&
         !sessions.rememberPending(sidAtStart, {
           id: turnId,
           rev: revAtStart,

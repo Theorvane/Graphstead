@@ -16,6 +16,13 @@ export interface ChatPendingTurn {
   createdAt: number;
 }
 
+type PendingDetail = {
+  sessionId: string;
+  turnId: string;
+  rev: number;
+  status: "pending_projection" | "legacy";
+};
+
 const PENDING_PREFIX = "gs:chat:pending:v1:";
 const PENDING_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -149,12 +156,8 @@ export function useChatSessions({
     items: ChatSessionMessage[];
     seq: number;
   } | null>(null);
-  const [detailPending, setDetailPending] = useState<{
-    sessionId: string;
-    turnId: string;
-    rev: number;
-    status: "pending_projection" | "legacy";
-  } | null>(null);
+  const [, setDetailPendingState] = useState<PendingDetail | null>(null);
+  const detailPendingRef = useRef<PendingDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState("");
@@ -163,6 +166,7 @@ export function useChatSessions({
 
   const epochRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const detailLoadingRef = useRef(false);
   const selectionSeqRef = useRef(0);
   const intendedSessionIdRef = useRef<string | null>(null);
   const listAbortRef = useRef<AbortController | null>(null);
@@ -176,6 +180,14 @@ export function useChatSessions({
   activeKeyRef.current = activeKey;
   const previousActiveKeyRef = useRef("");
   const bumpPending = useCallback(() => setPendingVersion((value) => value + 1), []);
+  const updateDetailPending = useCallback(
+    (value: PendingDetail | null | ((cur: PendingDetail | null) => PendingDetail | null)) => {
+      const next = typeof value === "function" ? value(detailPendingRef.current) : value;
+      detailPendingRef.current = next;
+      setDetailPendingState(next);
+    },
+    [],
+  );
 
   const pendingFor = useCallback((sid: string): ChatPendingTurn | null => {
     const key = activeKeyRef.current;
@@ -210,13 +222,13 @@ export function useChatSessions({
         pendingRemove(storage);
         bumpPending();
       }
-      setDetailPending((cur) => {
+      updateDetailPending((cur) => {
         if (!cur || cur.sessionId !== sid) return cur;
         if (turnId && cur.turnId !== turnId) return cur;
         return null;
       });
     },
-    [bumpPending],
+    [bumpPending, updateDetailPending],
   );
 
   const clearAllPending = useCallback((): void => {
@@ -246,17 +258,32 @@ export function useChatSessions({
     [],
   );
 
+  const serverPendingFor = useCallback(
+    (sid: string): { id: string; rev: number; status: "pending_projection" | "legacy" } | null => {
+      const pending = detailPendingRef.current;
+      if (!sid || !pending || pending.sessionId !== sid) return null;
+      return { id: pending.turnId, rev: pending.rev, status: pending.status };
+    },
+    [],
+  );
+
   const pendingDescriptorFor = useCallback(
     (sid: string): { id: string; rev: number; status: "pending_projection" | "legacy" } | null => {
       if (!sid) return null;
-      if (detailPending && detailPending.sessionId === sid) {
-        return { id: detailPending.turnId, rev: detailPending.rev, status: detailPending.status };
-      }
+      const server = serverPendingFor(sid);
+      if (server) return server;
       const local = pendingFor(sid);
       if (!local) return null;
       return { id: local.id, rev: local.rev, status: "pending_projection" };
     },
-    [detailPending, pendingFor],
+    [pendingFor, serverPendingFor],
+  );
+
+  const isNavigationDivergent = useCallback(
+    () =>
+      detailLoadingRef.current ||
+      intendedSessionIdRef.current !== (activeSessionRef.current?.id ?? null),
+    [],
   );
 
   const reset = useCallback(() => {
@@ -267,16 +294,17 @@ export function useChatSessions({
     listAbortRef.current = null;
     detailAbortRef.current?.abort();
     detailAbortRef.current = null;
+    detailLoadingRef.current = false;
     setSessions([]);
     activeSessionRef.current = null;
     setActiveSession(null);
     setLoadedMessages(null);
-    setDetailPending(null);
+    updateDetailPending(null);
     setLoading(false);
     setDetailLoading(false);
     setError("");
     setMutating(false);
-  }, []);
+  }, [updateDetailPending]);
 
   useEffect(() => {
     const previous = previousActiveKeyRef.current;
@@ -304,6 +332,7 @@ export function useChatSessions({
       detailAbortRef.current?.abort();
       const ctrl = new AbortController();
       detailAbortRef.current = ctrl;
+      detailLoadingRef.current = true;
       setDetailLoading(true);
       setError("");
       try {
@@ -323,7 +352,7 @@ export function useChatSessions({
         });
         setLoadedMessages({ sessionId: detail.session.id, items: detail.messages, seq });
         const pendingTurn = detail.pending_turn;
-        setDetailPending(
+        updateDetailPending(
           pendingTurn
             ? {
                 sessionId: detail.session.id,
@@ -347,7 +376,7 @@ export function useChatSessions({
           setSessions((prev) => prev.filter((s) => s.id !== sid));
           if (activeSessionRef.current?.id === sid) activeSessionRef.current = null;
           setActiveSession((cur) => (cur?.id === sid ? null : cur));
-          setDetailPending((cur) => (cur?.sessionId === sid ? null : cur));
+          updateDetailPending((cur) => (cur?.sessionId === sid ? null : cur));
           if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
             writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
           }
@@ -360,6 +389,7 @@ export function useChatSessions({
       } finally {
         if (epoch === epochRef.current && seq === detailSeqRef.current) {
           detailAbortRef.current = null;
+          detailLoadingRef.current = false;
           setDetailLoading(false);
         }
       }
@@ -547,11 +577,12 @@ export function useChatSessions({
     activeSessionRef.current = null;
     setActiveSession(null);
     setLoadedMessages(null);
-    setDetailPending(null);
+    updateDetailPending(null);
+    detailLoadingRef.current = false;
     setDetailLoading(false);
     setError("");
     writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
-  }, []);
+  }, [updateDetailPending]);
 
   const revalidate = useCallback(async () => {
     if (!activeKeyRef.current) return;
@@ -582,7 +613,9 @@ export function useChatSessions({
     clearError: () => setError(""),
     pendingVersion,
     pendingFor,
+    serverPendingFor,
     pendingDescriptorFor,
+    isNavigationDivergent,
     rememberPending,
     clearPending,
     clearAllPending,

@@ -90,6 +90,21 @@ class ChatSQL(_KnowledgeDatabaseFixture):
         self.assertEqual(self.client.delete(url).status_code,204)
         self.assertEqual(self.client.get(url).status_code,404)
 
+    def test_chat_health_reports_outbox_key_readiness_without_secrets(self):
+        res = self.client.get('/api/health/chat')
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json(), {'ready': True})
+        with patch.dict(os.environ, {'CHAT_OUTBOX_KEY': 'invalid-key'}):
+            res = self.client.get('/api/health/chat')
+        self.assertEqual(res.status_code, 503, res.text)
+        self.assertEqual(res.json(), {'ready': False})
+        self.assertNotIn(os.environ.get('CHAT_OUTBOX_KEY', ''), res.text)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('CHAT_OUTBOX_KEY', None)
+            res = self.client.get('/api/health/chat')
+        self.assertEqual(res.status_code, 503, res.text)
+        self.assertEqual(res.json(), {'ready': False})
+
     def test_limit(self):
         for _ in range(50):
             self.create()
@@ -857,6 +872,212 @@ class ChatSQL(_KnowledgeDatabaseFixture):
         self.assertEqual(stale_row['status'], 'deleted')
         self.assertIsNotNone(marker['redis_cleaned_at'])
         self.assertFalse(store.session_exists(uid, wid, marker_sid))
+
+    def test_cleanup_cursor_advances_pending_scan_under_latency(self):
+        uid, wid = self.identity
+        live_ids = []
+        for _ in range(16):
+            session = store.create_session(uid, wid)
+            live_ids.append(session['id'])
+            self.ids.append((uid, wid, session['id']))
+        stale_sid = store.create_session(uid, wid)['id']
+        self.ids.append((uid, wid, stale_sid))
+        with self.db() as c:
+            for sid in live_ids:
+                c.execute(
+                    """INSERT INTO chat_turn_commits(
+                         turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                         created_at,request_hash,payload,status,settled_at)
+                       VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '40 days',
+                         %s,%s,'pending_projection',NULL)""",
+                    (str(uuid4()), uid, wid, sid, b'\x01' * 32, b'x'),
+                )
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,request_hash,payload,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '36 days',
+                     %s,%s,'pending_projection',NULL)""",
+                (str(uuid4()), uid, wid, stale_sid, b'\x02' * 32, b'y'),
+            )
+        store._get_client().delete(store._meta_key(uid, wid, stale_sid))
+        real_existing = store.existing_session_ids
+
+        def slow_existing(row_uid, row_wid, sids):
+            time.sleep(0.27)
+            return real_existing(row_uid, row_wid, sids)
+
+        with patch.object(store, 'existing_session_ids', side_effect=slow_existing):
+            for _ in range(3):
+                self.create()
+        with self.db() as c:
+            stale = c.execute(
+                'SELECT status FROM chat_turn_commits WHERE session_id=%s', (stale_sid,)
+            ).fetchone()
+            live = c.execute(
+                """SELECT count(*) AS n FROM chat_turn_commits
+                   WHERE session_id=ANY(%s::uuid[]) AND status='pending_projection'""",
+                (live_ids,),
+            ).fetchone()['n']
+        self.assertEqual(stale['status'], 'deleted')
+        self.assertEqual(live, 16)
+
+    def test_cleanup_cursor_advances_settled_scan_under_latency(self):
+        uid, wid = self.identity
+        live_ids = []
+        for _ in range(16):
+            session = store.create_session(uid, wid)
+            live_ids.append(session['id'])
+            self.ids.append((uid, wid, session['id']))
+        stale_sid = store.create_session(uid, wid)['id']
+        self.ids.append((uid, wid, stale_sid))
+        with self.db() as c:
+            for sid in live_ids:
+                c.execute(
+                    """INSERT INTO chat_turn_commits(
+                         turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                         created_at,status,settled_at)
+                       VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '2 days','legacy',
+                         clock_timestamp()-interval '2 days')""",
+                    (str(uuid4()), uid, wid, sid),
+                )
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '1 day','legacy',
+                     clock_timestamp()-interval '1 day')""",
+                (str(uuid4()), uid, wid, stale_sid),
+            )
+        store._get_client().delete(store._meta_key(uid, wid, stale_sid))
+        real_existing = store.existing_session_ids
+
+        def slow_existing(row_uid, row_wid, sids):
+            time.sleep(0.27)
+            return real_existing(row_uid, row_wid, sids)
+
+        with patch.object(store, 'existing_session_ids', side_effect=slow_existing):
+            for _ in range(3):
+                self.create()
+        with self.db() as c:
+            stale = c.execute(
+                'SELECT status FROM chat_turn_commits WHERE session_id=%s', (stale_sid,)
+            ).fetchone()
+            live = c.execute(
+                """SELECT count(*) AS n FROM chat_turn_commits
+                   WHERE session_id=ANY(%s::uuid[]) AND status='legacy'""",
+                (live_ids,),
+            ).fetchone()['n']
+        self.assertEqual(stale['status'], 'deleted')
+        self.assertEqual(live, 16)
+
+    def test_cleanup_alternates_scans_to_avoid_mixed_starvation(self):
+        uid, wid = self.identity
+        ids = [store.create_session(uid, wid)['id'] for _ in range(18)]
+        self.ids.extend((uid, wid, sid) for sid in ids)
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,request_hash,payload,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '40 days',
+                     %s,%s,'pending_projection',NULL)""",
+                (str(uuid4()), uid, wid, ids[0], b'\x01' * 32, b'x'),
+            )
+            for sid in ids[1:]:
+                c.execute(
+                    """INSERT INTO chat_turn_commits(
+                         turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                         created_at,status,settled_at)
+                       VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '2 days','legacy',
+                         clock_timestamp()-interval '2 days')""",
+                    (str(uuid4()), uid, wid, sid),
+                )
+        store._get_client().delete(store._meta_key(uid, wid, ids[-1]))
+        real_existing = store.existing_session_ids
+
+        def slow_existing(row_uid, row_wid, sids):
+            time.sleep(0.27)
+            return real_existing(row_uid, row_wid, sids)
+
+        with patch.object(store, 'existing_session_ids', side_effect=slow_existing):
+            for _ in range(5):
+                self.create()
+        with self.db() as c:
+            stale = c.execute(
+                'SELECT status FROM chat_turn_commits WHERE session_id=%s', (ids[-1],)
+            ).fetchone()
+            live = c.execute(
+                """SELECT count(*) AS n FROM chat_turn_commits
+                   WHERE session_id=ANY(%s::uuid[]) AND status='legacy'""",
+                (ids[1:-1],),
+            ).fetchone()['n']
+        self.assertEqual(stale['status'], 'deleted')
+        self.assertEqual(live, 16)
+
+    def test_cleanup_cursor_cache_stays_bounded_on_empty_scans(self):
+        with patch.dict(chat._CLEANUP_CURSORS, {}, clear=True), \
+                patch.dict(chat._CLEANUP_SCAN_ORDER, {}, clear=True):
+            for _ in range(chat._CLEANUP_CURSOR_LIMIT):
+                chat._CLEANUP_CURSORS[(str(uuid4()), self.wid, 'pending')] = (
+                    'epoch',
+                    str(uuid4()),
+                )
+            self.create()
+            self.assertLessEqual(len(chat._CLEANUP_CURSORS), chat._CLEANUP_CURSOR_LIMIT)
+            self.assertLessEqual(len(chat._CLEANUP_SCAN_ORDER), chat._CLEANUP_CURSOR_LIMIT)
+
+    def test_marker_attempt_is_recorded_before_slow_redis_failure(self):
+        uid, wid = self.identity
+        marker_one = str(uuid4())
+        marker_two = store.create_session(uid, wid)['id']
+        self.ids.append((uid, wid, marker_two))
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO chat_session_deletions(user_id,workspace_id,session_id,deleted_at)
+                   VALUES (%s,%s,%s,clock_timestamp()-interval '2 hours'),
+                          (%s,%s,%s,clock_timestamp()-interval '1 hour')""",
+                (uid, wid, marker_one, uid, wid, marker_two),
+            )
+        real_delete = store.delete_session
+        attempts = []
+
+        def fail_first(row_uid, row_wid, row_sid):
+            attempts.append(row_sid)
+            if row_sid == marker_one:
+                time.sleep(0.46)
+                raise store.ChatStoreError('chat_unavailable')
+            return real_delete(row_uid, row_wid, row_sid)
+
+        with patch.object(store, 'delete_session', side_effect=fail_first):
+            chat._cleanup_best_effort(uid, wid, time.monotonic() + 0.4)
+            self.assertEqual(attempts, [marker_one])
+            with self.db() as c:
+                first = c.execute(
+                    """SELECT last_attempt_at, redis_cleaned_at FROM chat_session_deletions
+                       WHERE session_id=%s""",
+                    (marker_one,),
+                ).fetchone()
+                second = c.execute(
+                    """SELECT last_attempt_at, redis_cleaned_at FROM chat_session_deletions
+                       WHERE session_id=%s""",
+                    (marker_two,),
+                ).fetchone()
+            self.assertIsNotNone(first['last_attempt_at'])
+            self.assertIsNone(first['redis_cleaned_at'])
+            self.assertIsNone(second['last_attempt_at'])
+            self.assertIsNone(second['redis_cleaned_at'])
+            attempts.clear()
+            chat._cleanup_best_effort(uid, wid, time.monotonic() + 5.0)
+            self.assertEqual(attempts[0], marker_two)
+            with self.db() as c:
+                cleaned = c.execute(
+                    """SELECT redis_cleaned_at FROM chat_session_deletions
+                       WHERE session_id=%s""",
+                    (marker_two,),
+                ).fetchone()
+            self.assertIsNotNone(cleaned['redis_cleaned_at'])
+        self.assertFalse(store.session_exists(uid, wid, marker_two))
 
     def test_delete_uses_scoped_exists_and_turn_id_queries(self):
         sid = self.create()
