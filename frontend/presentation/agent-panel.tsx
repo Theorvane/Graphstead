@@ -657,7 +657,7 @@ export function AgentPanel({
     }
   }
   async function checkProposalStatus(
-    cur: ProposalReviewState,
+    statusRef: { sid: string; proposalId: string; turnId: string; expiresAt: string },
     guard: ProposalGuard,
     seq: number,
     key: string,
@@ -681,7 +681,7 @@ export function AgentPanel({
     const ctrl = new AbortController();
     reviewAbortRef.current?.abort();
     reviewAbortRef.current = ctrl;
-    const url = `/agent/sessions/${encodeURIComponent(cur.sid)}/proposals/${encodeURIComponent(cur.proposalId)}`;
+    const url = `/agent/sessions/${encodeURIComponent(statusRef.sid)}/proposals/${encodeURIComponent(statusRef.proposalId)}`;
     try {
       const detail = await api<ProposalDetail>(url, { signal: ctrl.signal });
       if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
@@ -689,8 +689,8 @@ export function AgentPanel({
       if (
         !detail ||
         typeof detail !== "object" ||
-        detail.proposal_id !== cur.proposalId ||
-        detail.turn_id !== cur.turnId
+        detail.proposal_id !== statusRef.proposalId ||
+        detail.turn_id !== statusRef.turnId
       ) {
         setReview((prev) =>
           prev && prev.key === key
@@ -736,10 +736,10 @@ export function AgentPanel({
       const { status, message } = statusOfError(err);
       if (status === 410 || message === "proposal_expired") {
         updateProposalMessage({
-          proposal_id: cur.proposalId,
-          turn_id: cur.turnId,
+          proposal_id: statusRef.proposalId,
+          turn_id: statusRef.turnId,
           status: "expired",
-          expires_at: cur.expiresAt,
+          expires_at: statusRef.expiresAt,
         });
         settleProposalUncertain(key);
         setReview((prev) => (prev && prev.key === key ? null : prev));
@@ -788,6 +788,12 @@ export function AgentPanel({
     }
     decisionBusyRef.current = true;
     const seq = reviewSeqRef.current;
+    const statusRef = {
+      sid: cur.sid,
+      proposalId: cur.proposalId,
+      turnId: cur.turnId,
+      expiresAt: cur.expiresAt,
+    };
     const appliedTarget: ProposalAppliedTarget | null = cur.preview
       ? {
           kind: cur.preview.kind,
@@ -860,10 +866,10 @@ export function AgentPanel({
       }
       if (status === 410 || message === "proposal_expired") {
         updateProposalMessage({
-          proposal_id: cur.proposalId,
-          turn_id: cur.turnId,
+          proposal_id: statusRef.proposalId,
+          turn_id: statusRef.turnId,
           status: "expired",
-          expires_at: cur.expiresAt,
+          expires_at: statusRef.expiresAt,
         });
         settleProposalUncertain(key);
         setReview((prev) => (prev && prev.key === key ? null : prev));
@@ -871,7 +877,7 @@ export function AgentPanel({
         return;
       }
       if (status === 409 && message === "proposal_already_decided") {
-        await checkProposalStatus(cur, guard, seq, key, appliedTarget);
+        await checkProposalStatus(statusRef, guard, seq, key, appliedTarget);
         return;
       }
       if (status === 409 && message === "proposal_stale") {
@@ -905,7 +911,7 @@ export function AgentPanel({
         return;
       }
       if (status === 0 || status === 502 || status === 503 || status === 504) {
-        await checkProposalStatus(cur, guard, seq, key, appliedTarget);
+        await checkProposalStatus(statusRef, guard, seq, key, appliedTarget);
         return;
       }
       setReview((prev) =>
