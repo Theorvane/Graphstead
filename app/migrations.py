@@ -382,3 +382,31 @@ BEGIN
 END $$;
 INSERT INTO schema_migrations(version) VALUES(31) ON CONFLICT DO NOTHING;
 """)
+    if 32 not in done:
+        c.execute("""
+CREATE TABLE IF NOT EXISTS agent_action_proposals (
+  proposal_id uuid PRIMARY KEY,
+  user_id uuid NOT NULL,
+  workspace_id uuid NOT NULL,
+  session_id uuid NOT NULL,
+  turn_id uuid NOT NULL,
+  status text NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','approved','rejected','expired','cancelled')),
+  payload bytea,
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL,
+  decided_at timestamptz,
+  UNIQUE (user_id,workspace_id,session_id,turn_id),
+  FOREIGN KEY (user_id,workspace_id,session_id,turn_id)
+    REFERENCES chat_turn_commits(user_id,workspace_id,session_id,turn_id)
+    ON DELETE CASCADE,
+  CHECK (expires_at = created_at + interval '15 minutes'),
+  CHECK ((status='pending' AND decided_at IS NULL AND payload IS NOT NULL
+          AND octet_length(payload) BETWEEN 1 AND 131072)
+      OR (status<>'pending' AND decided_at IS NOT NULL AND payload IS NULL))
+);
+CREATE INDEX IF NOT EXISTS agent_action_expiry_idx
+  ON agent_action_proposals(user_id,workspace_id,expires_at)
+  WHERE status='pending';
+INSERT INTO schema_migrations(version) VALUES(32) ON CONFLICT DO NOTHING;
+""")

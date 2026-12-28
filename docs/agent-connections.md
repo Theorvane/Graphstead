@@ -23,3 +23,9 @@ The server needs a persistent Fernet key in the ignored local .env file under `A
 - After you choose a model in chat, AI requests send prompts, the current title, up to 4000 characters of page text and up to five matching excerpts to the selected provider. Use the current-page scope to exclude search excerpts. Checklist extraction and link suggestions run locally.
 - Omitting a key field while editing keeps the saved key only for the same provider and URL. Changing a URL requires a fresh key or an explicit empty key for a keyless connection. Clearing or removing the active provider clears the selected model and rotates the active configuration so pending turns cannot replay against another provider.
 - Failed requests show a local fallback notice. A local answer does not verify model connectivity.
+
+## Workspace-only change proposals
+
+Workspace tools can prepare a single concrete change for the current workspace. A proposal never executes during the model turn: an authenticated editor or owner must open the review card, inspect the exact before/after preview and warnings, and explicitly approve or reject it. Proposal content stays out of model output, chat steps and browser storage, and `review_token` is returned only with the authorized preview.
+
+Proposals expire 15 minutes after creation. Approval also requires the reviewed target to remain unchanged; stale preconditions, revoked permissions or a changed provider/config fail closed without applying a partial write. Permanently deleting a database row cannot be undone and leaves any linked page intact. If a decision response is lost, the UI checks the proposal status again instead of retrying the write. Existing provider credentials and chat outbox encryption depend on preserving `AGENT_ENCRYPTION_KEY` and `CHAT_OUTBOX_KEY` across restarts; proposal envelopes use the same persistent outbox key.

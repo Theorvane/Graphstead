@@ -180,6 +180,7 @@ class OutboxSQL(_KnowledgeDatabaseFixture):
         sealed = b'sealed-payload'
         with self.db() as c:
             row = outbox.insert_or_load(c, key, 1, digest, sealed)
+            self.assertIs(row.get('_inserted'), True)
             self.assertEqual(row['status'], 'pending_projection')
             self.assertEqual(row['committed_rev'], 2)
             self.assertEqual(row['expected_rev'], 1)
@@ -189,6 +190,8 @@ class OutboxSQL(_KnowledgeDatabaseFixture):
             again = outbox.insert_or_load(c, key, 1, digest, b'other-payload')
             self.assertEqual(str(again['turn_id']), tid)
             self.assertEqual(bytes(again['payload']), sealed)
+            self.assertNotIn('_inserted', again)
+            self.assertIsNone(again.get('_inserted'))
             wrong = outbox.insert_or_load(c, key, 1, b'\x01' * 32, b'other-payload')
             self.assertEqual(bytes(wrong['request_hash']), digest)
             self.assertFalse(outbox.settle(c, key, b'\x02' * 32))
@@ -221,6 +224,35 @@ class OutboxSQL(_KnowledgeDatabaseFixture):
             ).fetchone()['n']
             self.assertEqual(left, 6)
             self.assertEqual(outbox.prune(c, 64), 6)
+
+
+    def test_mark_deleted_cancels_pending_proposals_and_erases_payload(self):
+        uid, wid = str(OWNER), str(DEFAULT)
+        sid, tid = str(uuid4()), str(uuid4())
+        key = outbox.TurnKey(uid, wid, sid, tid)
+        digest = outbox.request_hash({'prompt': 'proposal'}, sid, 1)
+        with self.db() as c:
+            row = outbox.insert_or_load(c, key, 1, digest, b'sealed-turn')
+            self.assertIs(row.get('_inserted'), True)
+            now = c.execute('SELECT clock_timestamp() AS now').fetchone()['now']
+            c.execute(
+                """INSERT INTO agent_action_proposals(
+                     proposal_id,user_id,workspace_id,session_id,turn_id,
+                     status,payload,created_at,expires_at)
+                   VALUES(%s,%s,%s,%s,%s,'pending',%s,%s,%s+interval '15 minutes')""",
+                (str(uuid4()), uid, wid, sid, tid, b'sealed-proposal', now, now),
+            )
+            outbox.mark_deleted(c, uid, wid, sid)
+            prop = c.execute(
+                'SELECT status,payload,decided_at FROM agent_action_proposals WHERE session_id=%s',
+                (sid,),
+            ).fetchone()
+            self.assertEqual(prop['status'], 'cancelled')
+            self.assertIsNone(prop['payload'])
+            self.assertIsNotNone(prop['decided_at'])
+            deleted = outbox.lookup(c, key, 1)[0]
+            self.assertEqual(deleted['status'], 'deleted')
+            self.assertIsNone(deleted['payload'])
 
 
 if __name__ == '__main__':

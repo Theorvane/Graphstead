@@ -17,6 +17,7 @@ from . import owner_setup
 from . import auth_settings
 from . import share_links
 from . import plugins_api
+from . import agent_actions
 from . import agent_api
 from . import chat_outbox
 from . import databases_api
@@ -531,6 +532,7 @@ register_workspace_api(app,current,write_guard,ph)
 share_links.register_share_links(app,ORIGIN,current,write_guard)
 plugins_api.register_plugins_api(app,current,write_guard)
 agent_api.register_agent_api(app,current,write_guard)
+agent_actions.register_agent_actions(app,current,write_guard)
 from . import chat_api
 chat_api.register_chat_api(app,current,write_guard)
 databases_api.register_databases_api(app,current,write_guard)

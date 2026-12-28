@@ -1117,3 +1117,59 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
   .agent-model-group-label { white-space: normal; overflow-wrap: anywhere; }
   .agent-model-list { max-height: min(210px, 38dvh); }
 }
+
+/* Agent proposal review card */
+.agent-proposal { display:flex; flex-direction:column; gap:8px; min-width:0; max-width:100%; padding:10px 12px; border:1px solid var(--line); border-radius:var(--r-card); background:var(--raised); color:var(--ink); overflow-wrap:anywhere; }
+.agent-proposal.is-destructive { border-color:color-mix(in srgb, var(--danger) 45%, var(--line)); }
+.agent-proposal-head { display:flex; align-items:flex-start; gap:8px; min-width:0; flex-wrap:wrap; }
+.agent-proposal-icon { flex:none; display:inline-flex; align-items:center; justify-content:center; width:28px; height:28px; border-radius:var(--r-control); background:var(--out-soft); color:var(--out); }
+.agent-proposal.is-destructive .agent-proposal-icon { background:var(--danger-soft); color:var(--danger); }
+.agent-proposal-icon .ic { width:16px; height:16px; }
+.agent-proposal-heading { flex:1 1 160px; min-width:0; display:flex; flex-direction:column; gap:2px; }
+.agent-proposal-title { font-size:13px; font-weight:650; color:var(--ink); overflow-wrap:anywhere; }
+.agent-proposal-status { width:fit-content; font-size:11.5px; color:var(--ink-2); overflow-wrap:anywhere; }
+.agent-proposal-status[data-status=pending] { color:var(--out); }
+.agent-proposal-status[data-status=approved] { color:var(--in); }
+.agent-proposal-status[data-status=rejected], .agent-proposal-status[data-status=expired], .agent-proposal-status[data-status=cancelled] { color:var(--ink-2); }
+.agent-proposal-status:focus-visible, .agent-proposal-toggle:focus-visible, .agent-proposal-actions .btn:focus-visible { outline:2px solid var(--focus); outline-offset:2px; }
+.agent-proposal-toggle { flex:none; min-height:32px; }
+.agent-proposal-body { display:flex; flex-direction:column; gap:10px; min-width:0; border-top:1px solid var(--line); padding-top:10px; }
+.agent-proposal-body:focus { outline:none; }
+.agent-proposal-meta { display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:8px 12px; min-width:0; }
+.agent-proposal-field { display:flex; flex-direction:column; gap:2px; min-width:0; }
+.agent-proposal-label { font-size:11px; font-weight:600; color:var(--ink-2); }
+.agent-proposal-value { font-size:12.5px; line-height:1.45; color:var(--ink); overflow-wrap:anywhere; }
+.agent-proposal-id { font:11px/1.4 var(--mono); color:var(--ink-2); overflow-wrap:anywhere; }
+.agent-proposal-path { display:flex; flex-wrap:wrap; align-items:center; gap:4px; min-width:0; }
+.agent-proposal-crumb { display:inline-block; max-width:100%; padding:2px 7px; border-radius:var(--r-tag); background:var(--hover); color:var(--ink); font-size:12px; overflow-wrap:anywhere; }
+.agent-proposal-diff { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:8px; min-width:0; }
+.agent-proposal-pane { display:flex; flex-direction:column; min-width:0; border:1px solid var(--line); border-radius:var(--r-control); background:var(--surface); overflow:hidden; }
+.agent-proposal-pane-head { display:flex; flex-wrap:wrap; justify-content:space-between; gap:4px 8px; padding:6px 8px; border-bottom:1px solid var(--line); background:var(--ground); font-size:11.5px; color:var(--ink-2); }
+.agent-proposal-pane-head strong { color:var(--ink); font-weight:650; }
+.agent-proposal-pane-body { display:flex; flex-direction:column; gap:8px; min-width:0; padding:8px; }
+.agent-proposal-pre { margin:0; max-width:100%; max-height:260px; overflow:auto; padding:8px; border-radius:6px; background:var(--ground); color:var(--ink); font:12px/1.55 var(--mono); white-space:pre-wrap; overflow-wrap:anywhere; word-break:break-word; tab-size:2; unicode-bidi:isolate; }
+.agent-proposal-empty { font-size:12px; color:var(--ink-2); }
+.agent-proposal-properties, .agent-proposal-options, .agent-proposal-cells, .agent-proposal-warnings { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:4px; min-width:0; }
+.agent-proposal-property, .agent-proposal-cell { display:flex; flex-direction:column; gap:3px; padding:6px 8px; border:1px solid var(--line); border-radius:6px; background:var(--ground); min-width:0; }
+.agent-proposal-property-head, .agent-proposal-cell-head { display:flex; flex-wrap:wrap; align-items:center; gap:4px 6px; font-size:12px; color:var(--ink); min-width:0; }
+.agent-proposal-type, .agent-proposal-option-color { font-size:11px; color:var(--ink-2); background:var(--hover); border-radius:var(--r-tag); padding:0 5px; }
+.agent-proposal-options { padding-left:8px; }
+.agent-proposal-options li { font-size:11.5px; color:var(--ink); overflow-wrap:anywhere; }
+.agent-proposal-cell-value { font-size:12px; color:var(--ink); overflow-wrap:anywhere; }
+.agent-proposal-warning { display:flex; align-items:flex-start; gap:6px; padding:7px 9px; border-radius:var(--r-control); background:var(--warn-soft); color:var(--ink); font-size:12px; line-height:1.45; overflow-wrap:anywhere; }
+.agent-proposal-warning .ic { width:14px; height:14px; margin-top:2px; color:var(--warn); }
+.agent-proposal-warning.is-destructive { background:var(--danger-soft); color:var(--danger); }
+.agent-proposal-warning.is-destructive .ic { color:var(--danger); }
+.agent-proposal-notice { margin:0; font-size:12px; color:var(--ink-2); }
+.agent-proposal-error { margin:0; padding:7px 9px; border-radius:var(--r-control); background:var(--danger-soft); color:var(--danger); font-size:12px; line-height:1.45; overflow-wrap:anywhere; }
+.agent-proposal-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.agent-proposal-actions .btn { min-height:32px; font-size:12px; }
+.agent-proposal-actions .btn.danger { background:var(--danger); color:var(--surface); border:1px solid var(--danger); font-weight:600; }
+.agent-proposal-actions .btn.danger:not(:disabled):hover { background:color-mix(in srgb, var(--danger) 86%, var(--ink)); }
+.agent-proposal-actions .btn.danger:is(:disabled, [aria-disabled=true]) { background:var(--hover); color:var(--ink-off); border-color:var(--line); }
+@media (max-width: 699px) {
+  .agent-proposal { padding:9px 10px; }
+  .agent-proposal-diff { grid-template-columns:minmax(0,1fr); }
+  .agent-proposal-meta { grid-template-columns:minmax(0,1fr); }
+  .agent-proposal-actions .btn, .agent-proposal-toggle { min-height:40px; padding-inline:12px; }
+}

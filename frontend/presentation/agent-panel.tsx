@@ -13,7 +13,12 @@ import type {
   AgentRunResponse,
   AgentSettings,
   ChatScope,
+  DatabaseProperty,
   EditorDocument,
+  ProposalDetail,
+  ProposalPreview,
+  ProposalRef,
+  ProposalStatus,
   ReasoningEffort,
   WikiClient,
 } from "../contracts/wiki";
@@ -23,6 +28,96 @@ import type { useChatSessions } from "./use-chat-sessions";
 
 function Icon({ name }: { name: string }) {
   return <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon(name) }} />;
+}
+
+const PROPOSAL_ICONS: Record<string, string> = {
+  create_page: "note",
+  update_page: "pen",
+  move_page: "folder",
+  trash_page: "trash",
+  create_database: "table",
+  add_database_property: "plus",
+  create_database_row: "plus",
+  update_database_row: "pen",
+  delete_database_row: "trash",
+};
+const PROPOSAL_WARNINGS: Record<string, string> = {
+  inherits_access: "agent.warningInheritsAccess",
+  changes_subtree_access: "agent.warningChangesSubtreeAccess",
+  revokes_page_links: "agent.warningRevokesPageLinks",
+  clears_body: "agent.warningClearsBody",
+  permanent_row_delete: "agent.permanentRowDelete",
+  linked_page_unchanged: "agent.warningLinkedPageUnchanged",
+};
+const DATABASE_VIEW_KEYS: Record<string, string> = {
+  table: "database.viewTable",
+  board: "database.viewBoard",
+  gallery: "database.viewGallery",
+  list: "database.viewList",
+};
+const DATABASE_PROP_TYPES = new Set([
+  "text",
+  "select",
+  "multi_select",
+  "number",
+  "date",
+  "checkbox",
+  "url",
+]);
+const INVISIBLE_CHARS =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+const PROPOSAL_KINDS = new Set([
+  "create_page",
+  "update_page",
+  "move_page",
+  "trash_page",
+  "create_database",
+  "add_database_property",
+  "create_database_row",
+  "update_database_row",
+  "delete_database_row",
+]);
+function shortId(value: string): string {
+  return value.length > 12 ? value.slice(0, 8) : value;
+}
+function visibleContent(value: string): string {
+  return value.replace(INVISIBLE_CHARS, (ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return `⟦U+${code.toString(16).toUpperCase().padStart(4, "0")}⟧`;
+  });
+}
+function lineEndingKey(value: string): string {
+  const crlf = (value.match(/\r\n/g) || []).length;
+  const loneCr = (value.match(/\r(?!\n)/g) || []).length;
+  const loneLf = (value.match(/(?<!\r)\n/g) || []).length;
+  if (!crlf && !loneCr && !loneLf) return "agent.eolNone";
+  if (crlf && !loneCr && !loneLf) return "agent.eolCrlf";
+  if (loneCr && !crlf && !loneLf) return "agent.eolCr";
+  if (loneLf && !crlf && !loneCr) return "agent.eolLf";
+  return "agent.eolMixed";
+}
+
+interface ProposalReviewState {
+  key: string;
+  sid: string;
+  turnId: string;
+  proposalId: string;
+  loading: boolean;
+  busy: "" | "approve" | "reject";
+  checking: boolean;
+  preview: ProposalPreview | null;
+  reviewToken: string;
+  expiresAt: string;
+  errorKey: string;
+}
+interface ProposalGuard {
+  key: string;
+  userId: string;
+  workspaceId: string;
+  epoch: number;
+  sid: string;
+  selSeq: number;
+  selSid: string | null;
 }
 
 interface AgentMessage {
@@ -164,6 +259,9 @@ export function AgentPanel({
   note,
   raw,
   canEdit,
+  dirty,
+  saving,
+  conflict,
   onOpenNote,
   onInsertMarkdown,
   onReplaceMarkdown,
@@ -171,6 +269,7 @@ export function AgentPanel({
   onInsertWikiLink,
   onOpenSettings,
   onNotify,
+  onActionApplied,
   settingsVersion,
   externalTrigger,
 }: {
@@ -185,6 +284,9 @@ export function AgentPanel({
   note: EditorDocument | null;
   raw: string;
   canEdit: boolean;
+  dirty: boolean;
+  saving: boolean;
+  conflict: boolean;
   onOpenNote: (id: string, opts?: { anchor?: string | null }) => void;
   onInsertMarkdown: (md: string) => void;
   onReplaceMarkdown: (md: string) => void;
@@ -192,6 +294,7 @@ export function AgentPanel({
   onInsertWikiLink: (id: string, title: string) => void;
   onOpenSettings: () => void;
   onNotify: (msg: string) => void;
+  onActionApplied?: (preview: ProposalPreview) => void;
   settingsVersion: number;
   externalTrigger?: { seq: number; action: AgentActionType; prompt?: string } | null;
 }) {
@@ -230,6 +333,505 @@ export function AgentPanel({
   const [recoveringPending, setRecoveringPending] = useState(false);
   const [pendingRecoveryError, setPendingRecoveryError] = useState("");
   const stopRequestedRef = useRef<AbortController | null>(null);
+  const [review, setReview] = useState<ProposalReviewState | null>(null);
+  const reviewRef = useRef<ProposalReviewState | null>(null);
+  reviewRef.current = review;
+  const reviewAbortRef = useRef<AbortController | null>(null);
+  const decisionBusyRef = useRef(false);
+  const reviewSeqRef = useRef(0);
+  const toggleRefs = useRef(new Map<string, HTMLButtonElement | null>());
+  const statusRefs = useRef(new Map<string, HTMLElement | null>());
+  const chatCtx = sessions.getContext();
+  const chatSel = sessions.getSelection();
+  const navigationMismatch =
+    sessions.detailLoading || sessions.isNavigationDivergent() || chatSel.sid !== activeSessionId;
+  const sessionReady = Boolean(
+    activeSessionId &&
+      chatCtx.key &&
+      chatCtx.userId &&
+      chatCtx.workspaceId &&
+      chatCtx.active?.id === activeSessionId &&
+      !activePending &&
+      !navigationMismatch,
+  );
+
+  function clearProposalReview() {
+    reviewSeqRef.current++;
+    reviewAbortRef.current?.abort();
+    reviewAbortRef.current = null;
+    decisionBusyRef.current = false;
+    setReview(null);
+  }
+  function captureProposalGuard(sid: string): ProposalGuard | null {
+    const ctx = sessions.getContext();
+    const sel = sessions.getSelection();
+    if (!ctx.key || !ctx.userId || !ctx.workspaceId || !ctx.active || ctx.active.id !== sid)
+      return null;
+    if (sel.sid !== sid) return null;
+    if (sessions.pendingDescriptorFor(sid)) return null;
+    return {
+      key: ctx.key,
+      userId: ctx.userId,
+      workspaceId: ctx.workspaceId,
+      epoch: ctx.epoch,
+      sid,
+      selSeq: sel.seq,
+      selSid: sel.sid,
+    };
+  }
+  function proposalGuardCurrent(guard: ProposalGuard): boolean {
+    const ctx = sessions.getContext();
+    const sel = sessions.getSelection();
+    return (
+      ctx.key === guard.key &&
+      ctx.userId === guard.userId &&
+      ctx.workspaceId === guard.workspaceId &&
+      ctx.epoch === guard.epoch &&
+      ctx.active?.id === guard.sid &&
+      sel.seq === guard.selSeq &&
+      sel.sid === guard.selSid &&
+      sel.sid === guard.sid &&
+      !sessions.isNavigationDivergent() &&
+      !sessions.pendingDescriptorFor(guard.sid)
+    );
+  }
+  function updateProposalMessage(ref: ProposalRef) {
+    setMessages((prev) =>
+      prev.map((m) => {
+        const existing = m.response?.proposal;
+        if (m.role !== "assistant" || !existing || !m.response) return m;
+        if (m.turnId !== ref.turn_id || existing.proposal_id !== ref.proposal_id) return m;
+        return { ...m, response: { ...m.response, proposal: ref } };
+      }),
+    );
+  }
+  function focusProposalStatus(key: string) {
+    requestAnimationFrame(() => statusRefs.current.get(key)?.focus());
+  }
+  function proposalErrorText(key: string): string {
+    if (key === "stale") return t("agent.stale");
+    if (key === "role") return t("agent.proposalRoleDenied");
+    if (key === "dirty") return t("agent.proposalDirtyGuard");
+    if (key === "notReady") return t("agent.proposalNotReady");
+    if (key === "collaboration") return t("agent.proposalCollaboration");
+    if (key === "invalidAncestry") return t("agent.proposalInvalidAncestry");
+    if (key === "lostResponse") return t("agent.proposalLostResponse");
+    if (key === "reloadGuidance") return t("agent.proposalReloadGuidance");
+    return t("agent.proposalUnavailable");
+  }
+  function proposalDirtyBlocked(preview: ProposalPreview): boolean {
+    if (!note?.id || note.id !== preview.target_id) return false;
+    if (!["update_page", "move_page", "trash_page"].includes(preview.kind)) return false;
+    let flushed = raw;
+    try {
+      flushed = window.wikiFlushBlock?.() ?? raw;
+    } catch {
+      return true;
+    }
+    return dirty || saving || conflict || flushed !== raw;
+  }
+  function statusOfError(err: unknown): { status: number; message: string } {
+    const status =
+      err && typeof err === "object" && "status" in err
+        ? Number((err as { status?: unknown }).status) || 0
+        : 0;
+    return { status, message: err instanceof Error ? err.message : "" };
+  }
+  async function toggleProposal(proposal: ProposalRef, sid: string) {
+    const key = `${sid}:${proposal.turn_id}:${proposal.proposal_id}`;
+    if (reviewRef.current?.key === key) {
+      clearProposalReview();
+      return;
+    }
+    if (decisionBusyRef.current) return;
+    const guard = captureProposalGuard(sid);
+    if (!guard) return;
+    clearProposalReview();
+    const seq = ++reviewSeqRef.current;
+    const ctrl = new AbortController();
+    reviewAbortRef.current = ctrl;
+    const base: ProposalReviewState = {
+      key,
+      sid,
+      turnId: proposal.turn_id,
+      proposalId: proposal.proposal_id,
+      loading: true,
+      busy: "",
+      checking: false,
+      preview: null,
+      reviewToken: "",
+      expiresAt: proposal.expires_at,
+      errorKey: "",
+    };
+    setReview(base);
+    const url = `/agent/sessions/${encodeURIComponent(sid)}/proposals/${encodeURIComponent(proposal.proposal_id)}`;
+    try {
+      const detail = await api<ProposalDetail>(url, { signal: ctrl.signal });
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
+        return;
+      if (
+        !detail ||
+        typeof detail !== "object" ||
+        detail.proposal_id !== proposal.proposal_id ||
+        detail.turn_id !== proposal.turn_id
+      ) {
+        setReview({ ...base, loading: false, errorKey: "unavailable" });
+        return;
+      }
+      const ref: ProposalRef = {
+        proposal_id: detail.proposal_id,
+        turn_id: detail.turn_id,
+        status: detail.status,
+        expires_at: detail.expires_at,
+      };
+      if (detail.status !== "pending") {
+        updateProposalMessage(ref);
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      const preview = detail.preview;
+      const token = typeof detail.review_token === "string" ? detail.review_token : "";
+      if (
+        !preview ||
+        typeof preview !== "object" ||
+        !PROPOSAL_KINDS.has(preview.kind) ||
+        !preview.workspace ||
+        typeof preview.workspace.id !== "string" ||
+        typeof preview.workspace.name !== "string" ||
+        typeof preview.target_id !== "string" ||
+        !Array.isArray(preview.warnings) ||
+        !token
+      ) {
+        setReview({ ...base, loading: false, errorKey: "unavailable" });
+        return;
+      }
+      if (
+        Number.isFinite(Date.parse(detail.expires_at)) &&
+        Date.parse(detail.expires_at) <= Date.now()
+      ) {
+        updateProposalMessage({ ...ref, status: "expired" });
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      updateProposalMessage(ref);
+      setReview({
+        ...base,
+        loading: false,
+        preview,
+        reviewToken: token,
+        expiresAt: detail.expires_at,
+      });
+    } catch (err) {
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
+        return;
+      const { status, message } = statusOfError(err);
+      if (status === 401) {
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        return;
+      }
+      if (status === 410 || message === "proposal_expired") {
+        updateProposalMessage({ ...proposal, status: "expired" });
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      let errorKey = "unavailable";
+      if (status === 403) errorKey = "role";
+      else if (status === 409 && message === "proposal_stale") errorKey = "stale";
+      else if (status === 409 && message === "proposal_not_projected") errorKey = "notReady";
+      else if (status === 409 && message === "collaboration_required") errorKey = "collaboration";
+      else if (status === 409 && message === "invalid_ancestry") errorKey = "invalidAncestry";
+      setReview((prev) =>
+        prev && prev.key === key ? { ...base, loading: false, errorKey } : prev,
+      );
+    } finally {
+      if (reviewAbortRef.current === ctrl) reviewAbortRef.current = null;
+    }
+  }
+  async function checkProposalStatus(
+    cur: ProposalReviewState,
+    guard: ProposalGuard,
+    seq: number,
+    key: string,
+    preview: ProposalPreview | null,
+    decision: "approve" | "reject",
+  ) {
+    if (seq !== reviewSeqRef.current || !proposalGuardCurrent(guard)) return;
+    setReview((prev) =>
+      prev && prev.key === key
+        ? { ...prev, busy: "", checking: true, preview: null, reviewToken: "", errorKey: "" }
+        : prev,
+    );
+    const ctrl = new AbortController();
+    reviewAbortRef.current?.abort();
+    reviewAbortRef.current = ctrl;
+    const url = `/agent/sessions/${encodeURIComponent(cur.sid)}/proposals/${encodeURIComponent(cur.proposalId)}`;
+    try {
+      const detail = await api<ProposalDetail>(url, { signal: ctrl.signal });
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
+        return;
+      if (
+        !detail ||
+        typeof detail !== "object" ||
+        detail.proposal_id !== cur.proposalId ||
+        detail.turn_id !== cur.turnId
+      ) {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, checking: false, errorKey: "unavailable" } : prev,
+        );
+        return;
+      }
+      const ref: ProposalRef = {
+        proposal_id: detail.proposal_id,
+        turn_id: detail.turn_id,
+        status: detail.status,
+        expires_at: detail.expires_at,
+      };
+      if (detail.status !== "pending") {
+        updateProposalMessage(ref);
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        if (decision === "approve" && detail.status === "approved" && preview) {
+          onActionApplied?.(preview);
+        }
+        focusProposalStatus(key);
+        return;
+      }
+      updateProposalMessage(ref);
+      setReview((prev) =>
+        prev && prev.key === key
+          ? {
+              ...prev,
+              checking: false,
+              preview: null,
+              reviewToken: "",
+              expiresAt: detail.expires_at,
+              errorKey: "lostResponse",
+            }
+          : prev,
+      );
+    } catch (err) {
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
+        return;
+      const { status, message } = statusOfError(err);
+      if (status === 410 || message === "proposal_expired") {
+        updateProposalMessage({
+          proposal_id: cur.proposalId,
+          turn_id: cur.turnId,
+          status: "expired",
+          expires_at: cur.expiresAt,
+        });
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      let errorKey = "reloadGuidance";
+      if (status === 403) errorKey = "role";
+      else if (status === 409 && message === "proposal_stale") errorKey = "stale";
+      setReview((prev) =>
+        prev && prev.key === key ? { ...prev, checking: false, errorKey } : prev,
+      );
+    } finally {
+      if (reviewAbortRef.current === ctrl) reviewAbortRef.current = null;
+    }
+  }
+  async function decideProposal(decision: "approve" | "reject") {
+    const cur = reviewRef.current;
+    if (!cur || cur.loading || cur.checking || cur.busy || decisionBusyRef.current) return;
+    if (!canEdit) {
+      setReview({ ...cur, preview: null, reviewToken: "", errorKey: "role" });
+      return;
+    }
+    if (decision === "approve") {
+      if (!cur.preview || !cur.reviewToken) return;
+      if (proposalDirtyBlocked(cur.preview)) {
+        setReview({ ...cur, errorKey: "dirty" });
+        return;
+      }
+    }
+    const guard = captureProposalGuard(cur.sid);
+    if (!guard) {
+      clearProposalReview();
+      return;
+    }
+    decisionBusyRef.current = true;
+    const seq = reviewSeqRef.current;
+    const preview = cur.preview;
+    const token = cur.reviewToken;
+    const key = cur.key;
+    reviewAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    reviewAbortRef.current = ctrl;
+    setReview((prev) =>
+      prev && prev.key === key
+        ? { ...prev, busy: decision, preview: null, reviewToken: "", errorKey: "" }
+        : prev,
+    );
+    const body =
+      decision === "approve"
+        ? { decision: "approve", turn_id: cur.turnId, review_token: token }
+        : { decision: "reject", turn_id: cur.turnId };
+    const url = `/agent/sessions/${encodeURIComponent(cur.sid)}/proposals/${encodeURIComponent(cur.proposalId)}`;
+    try {
+      const res = await api<ProposalRef>(url, { method: "POST", body, signal: ctrl.signal });
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard)) {
+        if (seq === reviewSeqRef.current) {
+          decisionBusyRef.current = false;
+          reviewAbortRef.current = null;
+        }
+        return;
+      }
+      decisionBusyRef.current = false;
+      reviewAbortRef.current = null;
+      const ref: ProposalRef | null =
+        res &&
+        typeof res === "object" &&
+        res.proposal_id === cur.proposalId &&
+        res.turn_id === cur.turnId &&
+        typeof res.status === "string"
+          ? {
+              proposal_id: res.proposal_id,
+              turn_id: res.turn_id,
+              status: res.status,
+              expires_at: res.expires_at,
+            }
+          : null;
+      if (ref) updateProposalMessage(ref);
+      setReview((prev) => (prev && prev.key === key ? null : prev));
+      if (decision === "approve" && ref?.status === "approved" && preview) {
+        onActionApplied?.(preview);
+      }
+      focusProposalStatus(key);
+    } catch (err) {
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard)) {
+        if (seq === reviewSeqRef.current) {
+          decisionBusyRef.current = false;
+          reviewAbortRef.current = null;
+        }
+        return;
+      }
+      const { status, message } = statusOfError(err);
+      decisionBusyRef.current = false;
+      reviewAbortRef.current = null;
+      if (status === 401) {
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        return;
+      }
+      if (status === 410 || message === "proposal_expired") {
+        updateProposalMessage({
+          proposal_id: cur.proposalId,
+          turn_id: cur.turnId,
+          status: "expired",
+          expires_at: cur.expiresAt,
+        });
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      if (status === 409 && message === "proposal_already_decided") {
+        await checkProposalStatus(cur, guard, seq, key, preview, decision);
+        return;
+      }
+      if (status === 409 && message === "proposal_stale") {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "stale" } : prev,
+        );
+        return;
+      }
+      if (status === 403) {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "role" } : prev,
+        );
+        return;
+      }
+      if (status === 409 && message === "proposal_not_projected") {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "notReady" } : prev,
+        );
+        return;
+      }
+      if (status === 409 && message === "collaboration_required") {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "collaboration" } : prev,
+        );
+        return;
+      }
+      if (status === 409 && message === "invalid_ancestry") {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "invalidAncestry" } : prev,
+        );
+        return;
+      }
+      if (status === 0 || status === 502 || status === 503 || status === 504) {
+        await checkProposalStatus(cur, guard, seq, key, preview, decision);
+        return;
+      }
+      setReview((prev) =>
+        prev && prev.key === key ? { ...prev, busy: "", errorKey: "unavailable" } : prev,
+      );
+    }
+  }
+
+  useEffect(() => {
+    reviewSeqRef.current++;
+    reviewAbortRef.current?.abort();
+    reviewAbortRef.current = null;
+    decisionBusyRef.current = false;
+    setReview(null);
+  }, [
+    chatCtx.key,
+    chatCtx.userId,
+    chatCtx.workspaceId,
+    chatCtx.epoch,
+    chatCtx.active?.id,
+    chatSel.seq,
+    chatSel.sid,
+    sessions.detailLoading,
+    sessions.loadedMessages?.seq,
+    activePending?.id,
+    canEdit,
+    settingsVersion,
+    conflict,
+  ]);
+
+  useEffect(() => {
+    if (!review) return;
+    const expires = Date.parse(review.expiresAt);
+    if (!Number.isFinite(expires)) return;
+    const key = review.key;
+    const turnId = review.turnId;
+    const proposalId = review.proposalId;
+    const expire = () => {
+      if (reviewRef.current?.key !== key) return;
+      reviewSeqRef.current++;
+      reviewAbortRef.current?.abort();
+      reviewAbortRef.current = null;
+      decisionBusyRef.current = false;
+      setMessages((prev) =>
+        prev.map((m) => {
+          const existing = m.response?.proposal;
+          if (m.role !== "assistant" || !existing || !m.response) return m;
+          if (m.turnId !== turnId || existing.proposal_id !== proposalId) return m;
+          return {
+            ...m,
+            response: {
+              ...m.response,
+              proposal: { ...existing, status: "expired" as ProposalStatus },
+            },
+          };
+        }),
+      );
+      setReview((prev) => (prev && prev.key === key ? null : prev));
+    };
+    const delay = expires - Date.now();
+    if (delay <= 0) {
+      expire();
+      return;
+    }
+    const timer = window.setTimeout(expire, Math.min(delay, 2147483647));
+    return () => window.clearTimeout(timer);
+  }, [review, setMessages]);
 
   useEffect(() => {
     const loaded = sessions.loadedMessages;
@@ -281,6 +883,7 @@ export function AgentPanel({
           citations: m.response?.citations || [],
           suggested_links: [],
           tasks: [],
+          ...(m.proposal ? { proposal: m.proposal } : {}),
         },
       });
     }
@@ -1170,7 +1773,13 @@ export function AgentPanel({
           if (hasLoadedAssistant) {
             return cleaned.map((m) =>
               m.turnId === canonical && m.role === "assistant" && m.response && !m.error
-                ? { ...m, response: res }
+                ? {
+                    ...m,
+                    response:
+                      res.proposal || !m.response.proposal
+                        ? res
+                        : { ...res, proposal: m.response.proposal },
+                  }
                 : m,
             );
           }
@@ -1590,6 +2199,118 @@ export function AgentPanel({
             );
           const res = msg.response;
           if (!res) return null;
+          const proposal = res.proposal && typeof res.proposal === "object" ? res.proposal : null;
+          const proposalTurn = Boolean(proposal);
+          const proposalValid = Boolean(
+            proposal &&
+              typeof proposal.proposal_id === "string" &&
+              proposal.proposal_id &&
+              typeof proposal.turn_id === "string" &&
+              proposal.turn_id === msg.turnId &&
+              typeof proposal.expires_at === "string" &&
+              (proposal.status === "pending" ||
+                proposal.status === "approved" ||
+                proposal.status === "rejected" ||
+                proposal.status === "expired" ||
+                proposal.status === "cancelled"),
+          );
+          const proposalKey =
+            proposalValid && proposal
+              ? `${activeSessionId}:${proposal.turn_id}:${proposal.proposal_id}`
+              : "";
+          const showProposal = Boolean(proposalValid && sessionReady && proposal && proposalKey);
+          const activeReview = showProposal && review && review.key === proposalKey ? review : null;
+          const proposalStatusVal: ProposalStatus = proposal
+            ? proposal.status === "pending" &&
+              Number.isFinite(Date.parse(proposal.expires_at)) &&
+              Date.parse(proposal.expires_at) <= Date.now()
+              ? "expired"
+              : proposal.status
+            : "pending";
+          const preview = activeReview?.preview ?? null;
+          const kind = preview?.kind ?? "";
+          const isPage = ["create_page", "update_page", "move_page", "trash_page"].includes(kind);
+          const isDatabase = ["create_database", "add_database_property"].includes(kind);
+          const isRow = [
+            "create_database_row",
+            "update_database_row",
+            "delete_database_row",
+          ].includes(kind);
+          const destructive = kind === "trash_page" || kind === "delete_database_row";
+          const operationLabel =
+            kind && PROPOSAL_KINDS.has(kind)
+              ? t(`agent.operations.${kind}`)
+              : t("agent.proposalHeading");
+          const statusLabel =
+            proposalStatusVal === "approved"
+              ? t("agent.approved")
+              : proposalStatusVal === "rejected"
+                ? t("agent.rejected")
+                : proposalStatusVal === "expired"
+                  ? t("agent.expired")
+                  : proposalStatusVal === "cancelled"
+                    ? t("agent.cancelled")
+                    : t("agent.approvalRequired");
+          const beforeSnap = preview?.before ?? null;
+          const afterSnap = preview?.after ?? null;
+          const beforeRev =
+            beforeSnap && typeof beforeSnap.rev === "number" ? beforeSnap.rev : null;
+          const afterRev = afterSnap && typeof afterSnap.rev === "number" ? afterSnap.rev : null;
+          const targetName =
+            (afterSnap && typeof afterSnap.title === "string" && afterSnap.title) ||
+            (beforeSnap && typeof beforeSnap.title === "string" && beforeSnap.title) ||
+            (afterSnap && typeof afterSnap.name === "string" && afterSnap.name) ||
+            (beforeSnap && typeof beforeSnap.name === "string" && beforeSnap.name) ||
+            preview?.database?.name ||
+            "";
+          const revisionText =
+            beforeRev !== null && afterRev !== null
+              ? beforeRev === afterRev
+                ? t("agent.proposalRevisionValue", { rev: afterRev })
+                : t("agent.proposalRevisionChange", { from: beforeRev, to: afterRev })
+              : afterRev !== null
+                ? t("agent.proposalRevisionValue", { rev: afterRev })
+                : beforeRev !== null
+                  ? t("agent.proposalRevisionValue", { rev: beforeRev })
+                  : preview && preview.expected_rev !== null
+                    ? t("agent.proposalRevisionValue", { rev: preview.expected_rev })
+                    : "";
+          const modeLabel =
+            preview?.mode === "append"
+              ? t("agent.modeAppend")
+              : preview?.mode === "replace"
+                ? t("agent.modeReplace")
+                : preview?.mode === "patch"
+                  ? t("agent.modePatch")
+                  : "";
+          const errorText = activeReview?.errorKey ? proposalErrorText(activeReview.errorKey) : "";
+          const dirtyBlocked = Boolean(preview && proposalDirtyBlocked(preview));
+          const approveDisabled = Boolean(
+            !activeReview ||
+              !activeReview.preview ||
+              !activeReview.reviewToken ||
+              activeReview.loading ||
+              activeReview.checking ||
+              activeReview.busy !== "" ||
+              dirtyBlocked ||
+              !canEdit ||
+              activeReview.errorKey === "role" ||
+              activeReview.errorKey === "stale" ||
+              proposalStatusVal !== "pending" ||
+              !preview,
+          );
+          const rejectDisabled = Boolean(
+            !activeReview ||
+              !canEdit ||
+              activeReview.loading ||
+              activeReview.checking ||
+              activeReview.busy !== "" ||
+              proposalStatusVal !== "pending" ||
+              activeReview.errorKey === "role" ||
+              !(activeReview.preview || activeReview.errorKey === "stale"),
+          );
+          const panelId = `agent-proposal-panel-${String(msg.id).replace(/[^a-zA-Z0-9_-]/g, "-")}-${String(proposal?.proposal_id ?? "proposal").replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+          const titleId = `${panelId}-title`;
           const isOpen = expandedSteps.has(msg.id);
           const fallback = res.steps.find((step) => step.tool === "llm_fallback");
           const failureLabels: Record<string, string> = {
@@ -1654,6 +2375,656 @@ export function AgentPanel({
 
               <Answer text={res.answer} />
 
+              {showProposal && proposal && (
+                <section
+                  className={`agent-proposal${destructive ? " is-destructive" : ""}`}
+                  aria-labelledby={titleId}
+                  data-status={proposalStatusVal}
+                  data-kind={kind || undefined}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && activeReview) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      clearProposalReview();
+                      requestAnimationFrame(() => toggleRefs.current.get(proposalKey)?.focus());
+                    }
+                  }}
+                >
+                  <div className="agent-proposal-head">
+                    <span className="agent-proposal-icon">
+                      <Icon name={preview ? (PROPOSAL_ICONS[preview.kind] ?? "pen") : "pen"} />
+                    </span>
+                    <div className="agent-proposal-heading">
+                      <strong id={titleId} className="agent-proposal-title">
+                        {operationLabel}
+                      </strong>
+                      <span
+                        className="agent-proposal-status"
+                        data-status={proposalStatusVal}
+                        role="status"
+                        tabIndex={-1}
+                        ref={(el) => {
+                          if (el) statusRefs.current.set(proposalKey, el);
+                          else statusRefs.current.delete(proposalKey);
+                        }}
+                      >
+                        {statusLabel}
+                      </span>
+                    </div>
+                    {proposalStatusVal === "pending" && (
+                      <button
+                        type="button"
+                        className="btn line agent-proposal-toggle"
+                        aria-expanded={Boolean(activeReview)}
+                        aria-controls={panelId}
+                        aria-busy={Boolean(
+                          activeReview &&
+                            (activeReview.loading || activeReview.checking || activeReview.busy),
+                        )}
+                        ref={(el) => {
+                          if (el) toggleRefs.current.set(proposalKey, el);
+                          else toggleRefs.current.delete(proposalKey);
+                        }}
+                        onClick={() => void toggleProposal(proposal, activeSessionId)}
+                      >
+                        {t("agent.reviewChanges")}
+                      </button>
+                    )}
+                  </div>
+                  {activeReview && (
+                    <div
+                      id={panelId}
+                      className="agent-proposal-body"
+                      role="region"
+                      aria-label={`${operationLabel} — ${statusLabel}`}
+                      aria-busy={Boolean(
+                        activeReview.loading || activeReview.checking || activeReview.busy,
+                      )}
+                    >
+                      {activeReview.loading && (
+                        <p className="agent-proposal-notice" role="status">
+                          {t("agent.proposalLoading")}
+                        </p>
+                      )}
+                      {activeReview.checking && (
+                        <p className="agent-proposal-notice" role="status">
+                          {t("agent.proposalCheckingStatus")}
+                        </p>
+                      )}
+                      {activeReview.busy && (
+                        <p className="agent-proposal-notice" role="status">
+                          {t("agent.proposalProcessing")}
+                        </p>
+                      )}
+                      {errorText && (
+                        <p className="agent-proposal-error" role="alert">
+                          {errorText}
+                        </p>
+                      )}
+                      {dirtyBlocked && (
+                        <p className="agent-proposal-error" role="alert">
+                          {t("agent.proposalDirtyGuard")}
+                        </p>
+                      )}
+                      {preview && (
+                        <>
+                          <div className="agent-proposal-meta">
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {t("agent.proposalWorkspace")}
+                              </span>
+                              <span className="agent-proposal-value">
+                                <bdi>{preview.workspace.name}</bdi>{" "}
+                                <code
+                                  className="agent-proposal-id"
+                                  title={preview.workspace.id}
+                                  aria-label={preview.workspace.id}
+                                >
+                                  {shortId(preview.workspace.id)}
+                                </code>
+                              </span>
+                            </div>
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {t("agent.proposalTarget")}
+                              </span>
+                              <span className="agent-proposal-value">
+                                {targetName && <bdi>{targetName}</bdi>}{" "}
+                                <code
+                                  className="agent-proposal-id"
+                                  title={preview.target_id}
+                                  aria-label={preview.target_id}
+                                >
+                                  {shortId(preview.target_id)}
+                                </code>
+                              </span>
+                            </div>
+                            {preview.database && (
+                              <div className="agent-proposal-field">
+                                <span className="agent-proposal-label">
+                                  {t("agent.proposalDatabase")}
+                                </span>
+                                <span className="agent-proposal-value">
+                                  <bdi>{preview.database.name}</bdi>{" "}
+                                  <code
+                                    className="agent-proposal-id"
+                                    title={preview.database.id}
+                                    aria-label={preview.database.id}
+                                  >
+                                    {shortId(preview.database.id)}
+                                  </code>
+                                </span>
+                              </div>
+                            )}
+                            {revisionText && (
+                              <div className="agent-proposal-field">
+                                <span className="agent-proposal-label">
+                                  {t("agent.proposalRevision")}
+                                </span>
+                                <span className="agent-proposal-value">{revisionText}</span>
+                              </div>
+                            )}
+                            {modeLabel && (
+                              <div className="agent-proposal-field">
+                                <span className="agent-proposal-label">
+                                  {t("agent.proposalMode")}
+                                </span>
+                                <span className="agent-proposal-value">{modeLabel}</span>
+                              </div>
+                            )}
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {t("agent.proposalIdLabel")}
+                              </span>
+                              <code
+                                className="agent-proposal-id"
+                                title={proposal.proposal_id}
+                                aria-label={proposal.proposal_id}
+                              >
+                                {shortId(proposal.proposal_id)}
+                              </code>
+                            </div>
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {t("agent.proposalTurnLabel")}
+                              </span>
+                              <code
+                                className="agent-proposal-id"
+                                title={proposal.turn_id}
+                                aria-label={proposal.turn_id}
+                              >
+                                {shortId(proposal.turn_id)}
+                              </code>
+                            </div>
+                          </div>
+                          {preview.from_path !== null && (
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {preview.kind === "move_page"
+                                  ? t("agent.proposalFromPath")
+                                  : t("agent.proposalPath")}
+                              </span>
+                              <div className="agent-proposal-path">
+                                {preview.from_path.length === 0 ? (
+                                  <span className="agent-proposal-crumb">
+                                    {t("agent.proposalRoot")}
+                                  </span>
+                                ) : (
+                                  preview.from_path.map((seg) => (
+                                    <React.Fragment key={seg.id}>
+                                      <span className="agent-proposal-crumb">
+                                        <bdi>{seg.title}</bdi>
+                                      </span>
+                                      <code
+                                        className="agent-proposal-id"
+                                        title={seg.id}
+                                        aria-label={seg.id}
+                                      >
+                                        {shortId(seg.id)}
+                                      </code>
+                                    </React.Fragment>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          {preview.to_path !== null && (
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {preview.kind === "move_page"
+                                  ? t("agent.proposalToPath")
+                                  : t("agent.proposalPath")}
+                              </span>
+                              <div className="agent-proposal-path">
+                                {preview.to_path.length === 0 ? (
+                                  <span className="agent-proposal-crumb">
+                                    {t("agent.proposalRoot")}
+                                  </span>
+                                ) : (
+                                  preview.to_path.map((seg) => (
+                                    <React.Fragment key={seg.id}>
+                                      <span className="agent-proposal-crumb">
+                                        <bdi>{seg.title}</bdi>
+                                      </span>
+                                      <code
+                                        className="agent-proposal-id"
+                                        title={seg.id}
+                                        aria-label={seg.id}
+                                      >
+                                        {shortId(seg.id)}
+                                      </code>
+                                    </React.Fragment>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          <div className="agent-proposal-diff">
+                            {(
+                              [
+                                ["before", preview.before],
+                                ["after", preview.after],
+                              ] as const
+                            ).map(([side, snapshot]) => {
+                              const s = snapshot as Record<string, unknown> | null;
+                              const body = s && typeof s.body === "string" ? s.body : null;
+                              const bytes =
+                                s && typeof s.byte_count === "number" ? s.byte_count : null;
+                              const props =
+                                s && Array.isArray(s.properties)
+                                  ? (s.properties as DatabaseProperty[])
+                                  : [];
+                              const cells =
+                                s && Array.isArray(s.cells)
+                                  ? (s.cells as Record<string, unknown>[])
+                                  : [];
+                              return (
+                                <div className="agent-proposal-pane" key={side}>
+                                  <div className="agent-proposal-pane-head">
+                                    <strong>
+                                      {t(side === "before" ? "agent.before" : "agent.after")}
+                                    </strong>
+                                    {body !== null && (
+                                      <span>
+                                        {bytes !== null
+                                          ? `${t("agent.proposalBytes", { count: bytes })} · `
+                                          : ""}
+                                        {t("agent.proposalLineEndings")}:{" "}
+                                        {t(lineEndingKey(body) as never)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="agent-proposal-pane-body">
+                                    {!s ? (
+                                      <span className="agent-proposal-empty">
+                                        {t("agent.proposalNotApplicable")}
+                                      </span>
+                                    ) : isPage ? (
+                                      <>
+                                        {typeof s.title === "string" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalTitle")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              <bdi>{s.title}</bdi>
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"icon" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalIcon")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.icon === "string" && s.icon ? (
+                                                <bdi>{s.icon}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {typeof s.rev === "number" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalRevision")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {t("agent.proposalRevisionValue", { rev: s.rev })}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"parent_id" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalParent")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.parent_id === "string" && s.parent_id ? (
+                                                <>
+                                                  <code
+                                                    className="agent-proposal-id"
+                                                    title={s.parent_id}
+                                                    aria-label={s.parent_id}
+                                                  >
+                                                    {shortId(s.parent_id)}
+                                                  </code>
+                                                </>
+                                              ) : (
+                                                t("agent.proposalRoot")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"deleted" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalDeleted")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {t(
+                                                s.deleted
+                                                  ? "agent.proposalYes"
+                                                  : "agent.proposalNo",
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {typeof s.descendant_count === "number" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalDescendants", {
+                                                count: s.descendant_count,
+                                              })}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {body !== null && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalBody")}
+                                            </span>
+                                            <pre className="agent-proposal-pre" dir="ltr">
+                                              <bdi>{visibleContent(body)}</bdi>
+                                            </pre>
+                                          </div>
+                                        )}
+                                      </>
+                                    ) : isDatabase ? (
+                                      <>
+                                        {typeof s.name === "string" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalTitle")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              <bdi>{s.name}</bdi>
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"description" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalDescription")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.description === "string" &&
+                                              s.description ? (
+                                                <bdi>{s.description}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"icon" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalIcon")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.icon === "string" && s.icon ? (
+                                                <bdi>{s.icon}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"default_view" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalDefaultView")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.default_view === "string"
+                                                ? DATABASE_VIEW_KEYS[s.default_view]
+                                                  ? t(DATABASE_VIEW_KEYS[s.default_view] as never)
+                                                  : s.default_view
+                                                : t("agent.proposalNoValue")}
+                                            </span>
+                                          </div>
+                                        )}
+                                        <div className="agent-proposal-field">
+                                          <span className="agent-proposal-label">
+                                            {t("agent.proposalProperties")}
+                                          </span>
+                                          {props.length === 0 ? (
+                                            <span className="agent-proposal-empty">
+                                              {t("agent.proposalNoValue")}
+                                            </span>
+                                          ) : (
+                                            <ul className="agent-proposal-properties">
+                                              {props.map((prop, idx) => (
+                                                <li
+                                                  key={`${String(prop.id)}-${idx}`}
+                                                  className="agent-proposal-property"
+                                                >
+                                                  <div className="agent-proposal-property-head">
+                                                    <bdi>{String(prop.name)}</bdi>
+                                                    <span className="agent-proposal-type">
+                                                      {DATABASE_PROP_TYPES.has(String(prop.type))
+                                                        ? t(`database.propTypes.${prop.type}`)
+                                                        : String(prop.type)}
+                                                    </span>
+                                                    <code
+                                                      className="agent-proposal-id"
+                                                      title={String(prop.id)}
+                                                      aria-label={String(prop.id)}
+                                                    >
+                                                      {shortId(String(prop.id))}
+                                                    </code>
+                                                  </div>
+                                                  {Array.isArray(prop.options) &&
+                                                    prop.options.length > 0 && (
+                                                      <ul className="agent-proposal-options">
+                                                        {prop.options.map((opt, oi) => (
+                                                          <li key={`${String(opt.value)}-${oi}`}>
+                                                            <bdi>{String(opt.value)}</bdi>{" "}
+                                                            <span className="agent-proposal-option-color">
+                                                              {String(opt.color)}
+                                                            </span>
+                                                          </li>
+                                                        ))}
+                                                      </ul>
+                                                    )}
+                                                </li>
+                                              ))}
+                                            </ul>
+                                          )}
+                                        </div>
+                                      </>
+                                    ) : isRow ? (
+                                      <>
+                                        {typeof s.title === "string" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalTitle")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              <bdi>{s.title}</bdi>
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"icon" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalIcon")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.icon === "string" && s.icon ? (
+                                                <bdi>{s.icon}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"cover" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalCover")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.cover === "string" && s.cover ? (
+                                                <bdi>{s.cover}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {typeof s.position === "number" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalPosition")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {s.position}
+                                            </span>
+                                          </div>
+                                        )}
+                                        <div className="agent-proposal-field">
+                                          <span className="agent-proposal-label">
+                                            {t("agent.proposalCells")}
+                                          </span>
+                                          {cells.length === 0 ? (
+                                            <span className="agent-proposal-empty">
+                                              {t("agent.proposalNoValue")}
+                                            </span>
+                                          ) : (
+                                            <ul className="agent-proposal-cells">
+                                              {cells.map((cell, idx) => {
+                                                const value = cell.value;
+                                                let display: string;
+                                                if (value === null || value === undefined) {
+                                                  display = t("agent.proposalNoValue");
+                                                } else if (typeof value === "boolean") {
+                                                  display = t(
+                                                    value
+                                                      ? "agent.proposalYes"
+                                                      : "agent.proposalNo",
+                                                  );
+                                                } else if (Array.isArray(value)) {
+                                                  display = value
+                                                    .map((item) => String(item))
+                                                    .join(", ");
+                                                } else if (typeof value === "string") {
+                                                  display = visibleContent(value);
+                                                } else if (typeof value === "object") {
+                                                  display = JSON.stringify(value);
+                                                } else {
+                                                  display = String(value);
+                                                }
+                                                return (
+                                                  <li
+                                                    key={`${String(cell.property_id ?? idx)}-${idx}`}
+                                                    className="agent-proposal-cell"
+                                                  >
+                                                    <div className="agent-proposal-cell-head">
+                                                      <bdi>{String(cell.name ?? "")}</bdi>
+                                                      <span className="agent-proposal-type">
+                                                        {DATABASE_PROP_TYPES.has(String(cell.type))
+                                                          ? t(
+                                                              `database.propTypes.${cell.type}` as never,
+                                                            )
+                                                          : String(cell.type ?? "")}
+                                                      </span>
+                                                      <code
+                                                        className="agent-proposal-id"
+                                                        title={String(cell.property_id ?? "")}
+                                                        aria-label={String(cell.property_id ?? "")}
+                                                      >
+                                                        {shortId(String(cell.property_id ?? ""))}
+                                                      </code>
+                                                    </div>
+                                                    <div className="agent-proposal-cell-value">
+                                                      <span className="agent-proposal-label">
+                                                        {t("agent.proposalValue")}
+                                                      </span>{" "}
+                                                      <bdi>{display}</bdi>
+                                                    </div>
+                                                  </li>
+                                                );
+                                              })}
+                                            </ul>
+                                          )}
+                                        </div>
+                                      </>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {preview.warnings.length > 0 && (
+                            <ul className="agent-proposal-warnings">
+                              {preview.warnings.map((warning, idx) => (
+                                <li
+                                  key={`${warning}-${idx}`}
+                                  className={`agent-proposal-warning${warning === "permanent_row_delete" ? " is-destructive" : ""}`}
+                                  role={warning === "permanent_row_delete" ? "alert" : undefined}
+                                >
+                                  <Icon name="warn" />
+                                  <span>
+                                    {PROPOSAL_WARNINGS[warning]
+                                      ? t(PROPOSAL_WARNINGS[warning] as never)
+                                      : t("agent.proposalWarningUnknown")}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </>
+                      )}
+                      {proposalStatusVal === "pending" && (
+                        <div className="agent-proposal-actions">
+                          <button
+                            type="button"
+                            className={`btn ${destructive ? "danger" : "pri"} agent-proposal-approve`}
+                            disabled={approveDisabled}
+                            aria-disabled={approveDisabled}
+                            onClick={() => void decideProposal("approve")}
+                          >
+                            <Icon name={destructive ? "trash" : "ok"} /> {t("agent.approve")}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn line agent-proposal-reject"
+                            disabled={rejectDisabled}
+                            aria-disabled={rejectDisabled}
+                            onClick={() => void decideProposal("reject")}
+                          >
+                            {t("agent.reject")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              )}
+
               {res.citations.length > 0 && (
                 <div className="agent-cites">
                   {res.citations.map((c, i) => (
@@ -1707,7 +3078,7 @@ export function AgentPanel({
               )}
 
               <div className="agent-msg-actions">
-                {canEdit && res.insertable_markdown && (
+                {canEdit && !proposalTurn && res.insertable_markdown && (
                   <button
                     type="button"
                     className="btn line"
@@ -1717,22 +3088,26 @@ export function AgentPanel({
                   </button>
                 )}
                 {res.source_truncated && <small>{t("agent.truncated")}</small>}
-                {canEdit && note?.id && msg.source?.id === note.id && res.insertable_markdown && (
-                  <button
-                    type="button"
-                    className="btn line"
-                    onClick={() => {
-                      if (msg.source?.body !== (window.wikiFlushBlock?.() ?? raw)) {
-                        onNotify(t("agent.changedSource"));
-                        return;
-                      }
-                      onReplaceMarkdown(res.insertable_markdown);
-                    }}
-                  >
-                    <Icon name="ok" /> {t("agent.replaceBody")}
-                  </button>
-                )}
-                {canEdit && res.insertable_markdown && (
+                {canEdit &&
+                  !proposalTurn &&
+                  note?.id &&
+                  msg.source?.id === note.id &&
+                  res.insertable_markdown && (
+                    <button
+                      type="button"
+                      className="btn line"
+                      onClick={() => {
+                        if (msg.source?.body !== (window.wikiFlushBlock?.() ?? raw)) {
+                          onNotify(t("agent.changedSource"));
+                          return;
+                        }
+                        onReplaceMarkdown(res.insertable_markdown);
+                      }}
+                    >
+                      <Icon name="ok" /> {t("agent.replaceBody")}
+                    </button>
+                  )}
+                {canEdit && !proposalTurn && res.insertable_markdown && (
                   <button
                     type="button"
                     className="btn line"

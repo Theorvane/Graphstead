@@ -46,7 +46,7 @@ def execute(session, job):
             return {'error': 'effort'}
         tools = job.get('tools')
         if tools is not None:
-            if not isinstance(tools, list) or len(tools) > 12:
+            if not isinstance(tools, list) or len(tools) > 20:
                 raise ValueError('tools')
             for t in tools:
                 if (

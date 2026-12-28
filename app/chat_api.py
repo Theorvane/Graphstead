@@ -2,6 +2,7 @@
 import asyncio
 import threading
 import time
+from datetime import datetime, timezone
 
 from fastapi import Depends, HTTPException
 from fastapi.responses import Response
@@ -175,6 +176,23 @@ def _cleanup_best_effort(uid: str, wid: str, deadline: float) -> None:
             if not set_limits(c):
                 return
             chat_outbox.prune(c, limit=64, uid=uid, wid=wid)
+            if not stop():
+                if not set_limits(c):
+                    return
+                c.execute(
+                    """WITH expired AS (
+                         SELECT ctid FROM agent_action_proposals
+                         WHERE user_id=%s AND workspace_id=%s AND status='pending'
+                           AND expires_at<=clock_timestamp()
+                         ORDER BY expires_at, proposal_id
+                         LIMIT 64 FOR UPDATE SKIP LOCKED
+                       )
+                       UPDATE agent_action_proposals p
+                       SET status='expired', decided_at=clock_timestamp(), payload=NULL
+                       FROM expired e
+                       WHERE p.ctid=e.ctid AND p.status='pending'""",
+                    (uid, wid),
+                )
             c.execute(
                 """DELETE FROM chat_session_deletions d
                    WHERE d.user_id=%s AND d.workspace_id=%s
@@ -448,6 +466,59 @@ def register_chat_api(app, current, write_guard):
                     'expected_session_rev': int(pending_row['expected_rev']),
                     'status': pending_row['status'],
                 }
+            assistant_turn_ids = []
+            for message in safe_msgs:
+                if message.get('role') != 'assistant' or message.get('unavailable'):
+                    continue
+                raw_tid = message.get('turn_id')
+                if not isinstance(raw_tid, str) or not raw_tid:
+                    continue
+                try:
+                    assistant_turn_ids.append(chat_store._canon_uuid(raw_tid))
+                except ValueError:
+                    continue
+            assistant_turn_ids = sorted(set(assistant_turn_ids))
+            proposal_rows = []
+            if assistant_turn_ids:
+                proposal_rows = c.execute(
+                    """SELECT p.proposal_id, p.turn_id, p.status, p.expires_at
+                       FROM agent_action_proposals p
+                       JOIN chat_turn_commits t
+                         ON t.user_id=p.user_id AND t.workspace_id=p.workspace_id
+                        AND t.session_id=p.session_id AND t.turn_id=p.turn_id
+                       WHERE p.user_id=%s AND p.workspace_id=%s AND p.session_id=%s
+                         AND p.turn_id=ANY(%s::uuid[])
+                         AND t.status='projected'
+                         AND NOT EXISTS (
+                           SELECT 1 FROM chat_session_deletions d
+                           WHERE d.user_id=p.user_id AND d.workspace_id=p.workspace_id
+                             AND d.session_id=p.session_id
+                         )""",
+                    (uid, wid, sid, assistant_turn_ids),
+                ).fetchall()
+        proposals_by_turn = {}
+        now_utc = datetime.now(timezone.utc)
+        for prow in proposal_rows:
+            pstatus = prow['status']
+            expires = prow['expires_at']
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            else:
+                expires = expires.astimezone(timezone.utc)
+            if pstatus == 'pending' and expires <= now_utc:
+                pstatus = 'expired'
+            proposals_by_turn[str(prow['turn_id'])] = {
+                'proposal_id': str(prow['proposal_id']),
+                'turn_id': str(prow['turn_id']),
+                'status': pstatus,
+                'expires_at': expires.strftime('%Y-%m-%dT%H:%M:%S.%fZ'),
+            }
+        for message in safe_msgs:
+            if message.get('role') != 'assistant' or message.get('unavailable'):
+                continue
+            ref = proposals_by_turn.get(str(message.get('turn_id') or ''))
+            if ref is not None:
+                message['proposal'] = dict(ref)
         return {'session': safe_meta, 'messages': safe_msgs, 'pending_turn': pending_turn}
 
     @app.patch('/api/agent/sessions/{sid}')
@@ -728,6 +799,13 @@ def register_chat_api(app, current, write_guard):
                     if status == 'projected':
                         outcome = 'projected'
                     elif status == 'deleted':
+                        c.execute(
+                            """UPDATE agent_action_proposals
+                               SET status='cancelled', decided_at=clock_timestamp(), payload=NULL
+                               WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                 AND turn_id=%s AND status='pending'""",
+                            (uid, wid, sid, turn_id),
+                        )
                         outcome = 'discarded'
                     elif status in ('pending_projection', 'legacy'):
                         cur_rev = int(meta['rev'])
@@ -752,6 +830,13 @@ def register_chat_api(app, current, write_guard):
                             ).fetchone()
                             if not updated:
                                 raise chat_store.ChatConflict('session_stale')
+                            c.execute(
+                                """UPDATE agent_action_proposals
+                                   SET status='cancelled', decided_at=clock_timestamp(), payload=NULL
+                                   WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                     AND turn_id=%s AND status='pending'""",
+                                (uid, wid, sid, turn_id),
+                            )
                             outcome = 'discarded'
                         else:
                             raise chat_store.ChatConflict('session_stale')

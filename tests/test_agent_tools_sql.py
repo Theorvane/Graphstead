@@ -217,6 +217,192 @@ class ToolSQL(_KnowledgeDatabaseFixture):
         else:
             self.assertNotIn('body',result)
 
+
+    def test_local_tree_bounds(self):
+        from app import agent_actions
+        with self.db() as c:
+            def note(title, parent=None, restricted=False, deleted=False, workspace_id=DEFAULT, body=''):
+                nid = str(uuid4())
+                c.execute(
+                    """INSERT INTO notes(id,workspace_id,title,body,parent_id,restricted,deleted)
+                       VALUES(%s,%s,%s,%s,%s,%s,%s)""",
+                    (nid, workspace_id, title, body, parent, restricted, deleted),
+                )
+                return nid
+            root_a = note('Alpha')
+            root_b = note('Beta')
+            child_a = note('Child', root_a)
+            child_b = note('Child', root_b)
+            hidden_grand = note('HiddenGrand', child_a, restricted=True)
+            visible_only = note('VisibleOnly')
+            hidden_child = note('HiddenOnly', visible_only, restricted=True)
+            suffix_child = note('SuffixChild', hidden_grand)
+            c.execute("INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,'viewer',%s)",
+                      (suffix_child, self.uid, OWNER))
+            deleted_root = note('Gone', deleted=True)
+            foreign = note('Foreign', workspace_id=self.wid)
+            # duplicate roots intentionally ambiguous
+            dup1 = note('Dup'); dup2 = note('Dup')
+            # direct editor share from another workspace must never enter local tree
+            c.execute("INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,'editor',%s)",
+                      (foreign, self.uid, OWNER))
+        ctx = self.ctx(self.viewer)
+        info = self.invoke(ctx, 'get_page_tree', parent_id=None, path=None, limit=None, offset=None)
+        ids = {child['id'] for child in info['children']}
+        self.assertIn(root_a, ids); self.assertIn(root_b, ids)
+        self.assertNotIn(deleted_root, ids); self.assertNotIn(foreign, ids)
+        self.assertIn(root_a, ctx.sources)
+        step_text = json.dumps(ctx.steps, ensure_ascii=False)
+        self.assertNotIn('Alpha', step_text)
+        self.assertNotIn(root_a, step_text)
+        # has_children hides restricted witness and leaks no hidden ID
+        a_child = next(c for c in info['children'] if c['id'] == root_a)
+        self.assertTrue(a_child['has_children'])
+        only = next(c for c in info['children'] if c['id'] == visible_only)
+        self.assertFalse(only['has_children'])
+        self.assertNotIn(hidden_child, json.dumps(info))
+        self.assertNotIn(hidden_child, ctx.sources)
+        self.assertNotIn(hidden_grand, json.dumps(info))
+        # hidden parent returns only visible suffix and unknown parent indicator
+        ctx2 = self.ctx(self.viewer)
+        suffix = self.invoke(ctx2, 'get_page_tree', parent_id=suffix_child, path=None, limit=None, offset=None)
+        self.assertFalse(suffix['path_complete'])
+        self.assertEqual(suffix['path'][-1]['id'], suffix_child)
+        self.assertNotIn(hidden_grand, json.dumps(suffix))
+        self.assertNotIn(hidden_grand, ctx2.sources)
+        self.assertEqual(self.invoke(ctx2, 'get_page_tree', parent_id=hidden_grand, path=None, limit=None, offset=None)['error'], 'unavailable')
+        # exact NFC path; decomposed segment rejected; duplicate titles ambiguous
+        ctx3 = self.ctx(self.viewer)
+        amb = self.invoke(ctx3, 'get_page_tree', parent_id=None, path=['Dup'], limit=None, offset=None)
+        self.assertEqual(amb['error'], 'ambiguous_path')
+        self.assertEqual(set(amb['candidates']), {dup1, dup2})
+        self.assertEqual(self.invoke(ctx3, 'get_page_tree', parent_id=None, path=['Dup'], limit=None, offset=None)['error'], 'ambiguous_path')
+        ok = self.invoke(self.ctx(self.viewer), 'get_page_tree', parent_id=None, path=['Alpha'], limit=None, offset=None)
+        self.assertEqual(ok['parent']['id'], root_a)
+        self.assertTrue(ok['path_complete'])
+        self.assertIn(child_a, {c['id'] for c in ok['children']})
+        bad_path = self.invoke(self.ctx(self.viewer), 'get_page_tree', parent_id=None, path=['Cafe\u0301'], limit=None, offset=None)
+        self.assertEqual(bad_path['error'], 'invalid_arguments')
+        # deleted path root unavailable
+        self.assertEqual(self.invoke(self.ctx(self.viewer), 'get_page_tree', parent_id=None, path=['Gone'], limit=None, offset=None)['error'], 'unavailable')
+        # pagination bounded
+        with self.db() as c:
+            for i in range(4):
+                note(f'Page {i}')
+        page1 = self.invoke(self.ctx(self.viewer), 'get_page_tree', parent_id=None, path=None, limit=2, offset=None)
+        self.assertEqual(len(page1['children']), 2)
+        self.assertEqual(page1['next_offset'], 2)
+        page2 = self.invoke(self.ctx(self.viewer), 'get_page_tree', parent_id=None, path=None, limit=2, offset=2)
+        self.assertEqual(len(page2['children']), 2)
+        self.assertEqual(page2['next_offset'], 4)
+        # source revocation before next call
+        ctx4 = self.ctx(self.viewer)
+        self.invoke(ctx4, 'get_page_tree', parent_id=None, path=None, limit=None, offset=None)
+        with self.db() as c:
+            c.execute('UPDATE notes SET deleted=true WHERE id=%s', (root_a,))
+        with self.assertRaises(HTTPException) as err:
+            self.invoke(ctx4, 'get_page_tree', parent_id=None, path=None, limit=None, offset=None)
+        self.assertIn(err.exception.status_code, (403, 409))
+        # cyclic ancestry is flagged incomplete rather than treated as a root
+        with self.db() as c:
+            cyc1 = note('Cycle1'); cyc2 = note('Cycle2')
+            c.execute('ALTER TABLE notes DISABLE TRIGGER note_tree_guard')
+            c.execute('UPDATE notes SET parent_id=%s WHERE id=%s', (cyc2, cyc1))
+            c.execute('UPDATE notes SET parent_id=%s WHERE id=%s', (cyc1, cyc2))
+            c.execute('ALTER TABLE notes ENABLE TRIGGER note_tree_guard')
+        cyc = self.invoke(self.ctx(self.scope), 'get_page_tree', parent_id=cyc1, path=None, limit=None, offset=None)
+        self.assertFalse(cyc['path_complete'])
+        # errors/steps never include ids/titles
+        self.assertNotIn(root_a, json.dumps(self.ctx(self.scope).steps))
+
+    def test_database_read_bounds(self):
+        from app import agent_actions
+        props = [
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'One', 'color': 'gray'}, {'value': 'Two', 'color': 'blue'}]},
+            {'id': 'num', 'name': 'Num', 'type': 'number'},
+            {'id': 'multi', 'name': 'Multi', 'type': 'multi_select', 'options': []},
+        ]
+        with self.db() as c:
+            did = str(uuid4())
+            foreign_did = str(uuid4())
+            hidden_note = str(uuid4())
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body,restricted) VALUES(%s,%s,'Hidden','secret',true)""",
+                (hidden_note, DEFAULT),
+            )
+            for dbid, wid, name in ((did, DEFAULT, 'Local DB'), (foreign_did, self.wid, 'Foreign DB')):
+                c.execute(
+                    """INSERT INTO workspace_databases(id,workspace_id,name,description,icon,properties,default_view)
+                       VALUES(%s,%s,%s,'','i:table',%s::jsonb,'table')""",
+                    (dbid, wid, name, json.dumps(props if wid == DEFAULT else [])),
+                )
+            for idx, title in enumerate(['100% done', '100x done', 'Under_score']):
+                c.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                       VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s)""",
+                    (str(uuid4()), did, DEFAULT, hidden_note if idx == 0 else None, title,
+                     json.dumps({'status': 'One', 'num': 0}), idx),
+                )
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Foreign row','{}'::jsonb,0)""",
+                (str(uuid4()), foreign_did, self.wid),
+            )
+        ctx = self.ctx(self.viewer)
+        schema = self.invoke(ctx, 'get_database_schema', database_id=did)
+        self.assertEqual(schema['name'], 'Local DB')
+        self.assertEqual(len(schema['schema_stamp']), 64)
+        self.assertEqual(self.invoke(ctx, 'get_database_schema', database_id=foreign_did)['error'], 'unavailable')
+        rows = self.invoke(ctx, 'query_database_rows', database_id=did, query=None, limit=None, offset=None)
+        self.assertEqual([r['title'] for r in rows['rows']], ['100% done', '100x done', 'Under_score'])
+        self.assertEqual(len(rows['schema_stamp']), 64)
+        for row in rows['rows']:
+            self.assertNotIn('note_id', row)
+            self.assertEqual(len(row['row_stamp']), 64)
+        self.assertNotIn(hidden_note, json.dumps(rows))
+        self.assertNotIn(hidden_note, json.dumps(ctx.steps))
+        # literal wildcard search
+        wild = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='%', limit=None, offset=None)
+        self.assertEqual([r['title'] for r in wild['rows']], ['100% done'])
+        under = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='_', limit=None, offset=None)
+        self.assertEqual([r['title'] for r in under['rows']], ['Under_score'])
+        self.assertEqual(self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=foreign_did, query=None, limit=None, offset=None)['error'], 'unavailable')
+        # pagination
+        p1 = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query=None, limit=2, offset=None)
+        self.assertEqual(len(p1['rows']), 2)
+        self.assertEqual(p1['next_offset'], 2)
+        # row stamp includes hidden note link internally and changes on value change
+        before = rows['rows'][0]['row_stamp']
+        with self.db() as c:
+            c.execute("UPDATE database_rows SET values='{\"num\": 5}'::jsonb WHERE database_id=%s AND title='100%% done'", (did,))
+        after = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='100%', limit=None, offset=None)['rows'][0]['row_stamp']
+        self.assertNotEqual(before, after)
+        # membership loss blocks next read
+        with self.db() as c:
+            c.execute('DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s', (DEFAULT, self.uid))
+        with self.assertRaises(HTTPException):
+            self.invoke(self.ctx(self.viewer), 'get_database_schema', database_id=did)
+        # large payload returns explicit result_too_large rather than partial row/schema
+        with self.db() as c:
+            c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer')", (DEFAULT, self.uid))
+            big_props = []
+            for i in range(30):
+                big_props.append({'id': f'm{i}', 'name': f'M{i}', 'type': 'multi_select', 'options': []})
+            big_did = str(uuid4())
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties) VALUES(%s,%s,'Big',%s::jsonb)""",
+                (big_did, DEFAULT, json.dumps(big_props)),
+            )
+            big_vals = {f'm{i}': [('x' * 60) + str(j) for j in range(20)] for i in range(30)}
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Big row',%s::jsonb,0)""",
+                (str(uuid4()), big_did, DEFAULT, json.dumps(big_vals)),
+            )
+        out = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=big_did, query=None, limit=None, offset=None)
+        self.assertEqual(out.get('error'), 'result_too_large')
+
     def test_note_only_unsaved(self):
         with patch.object(agent,'_completion_turn',return_value={'text':'ok'}) as turn:
             self.ask('요약해줘',scope='note',draft_body='UNSAVED_CONTENT',draft_title='Draft')
