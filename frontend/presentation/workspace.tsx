@@ -41,6 +41,8 @@ import * as Tabs from "@radix-ui/react-tabs";
 import * as Switch from "@radix-ui/react-switch";
 import { setNonce } from "get-nonce";
 setNonce(document.querySelector<HTMLMetaElement>("meta[name=style-nonce]")?.content || "");
+import { CommandSearch, type Mode as SearchMode } from "./command-search";
+import { KnowledgeSection } from "./knowledge-section";
 import { Blocks as RowBlocks } from "./blocks";
 import { Blocks as ContinuousBlocks } from "./continuous-blocks";
 import { resetNoteScroll } from "./note-scroll";
@@ -127,12 +129,14 @@ function Modal({
   onOpenChange,
   title,
   className = "dlg",
+  onCloseFocus,
   children,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   title: string;
   className?: string;
+  onCloseFocus?: () => boolean;
   children: React.ReactNode;
 }) {
   const { t } = useTranslation();
@@ -146,9 +150,12 @@ function Modal({
         <Dialog.Overlay className="radix-overlay" />
         <Dialog.Content
           className={"radix-content " + className}
+          onEscapeKeyDown={(e) => {
+            if (isComposing(e)) e.preventDefault();
+          }}
           onCloseAutoFocus={(e) => {
             e.preventDefault();
-            focus.current?.focus();
+            if (!onCloseFocus?.()) focus.current?.focus();
           }}
         >
           <Dialog.Title className="vh">{title}</Dialog.Title>
@@ -272,18 +279,6 @@ function Flow({
     </div>
   );
 }
-function Literal({ text, query, enabled }: { text: string; query: string; enabled?: boolean }) {
-  let i = enabled && query ? text.toLocaleLowerCase().indexOf(query.toLocaleLowerCase()) : -1;
-  return i < 0 ? (
-    text
-  ) : (
-    <>
-      {text.slice(0, i)}
-      <mark>{text.slice(i, i + query.length)}</mark>
-      {text.slice(i + query.length)}
-    </>
-  );
-}
 function readShareTokenFromLocation(): string | null {
   try {
     const match = location.pathname.match(/^\/s\/([A-Za-z0-9_-]{16,128})\/?$/);
@@ -297,7 +292,7 @@ function readShareTokenFromLocation(): string | null {
 function scrollToHeadingInBlocks(target: { index?: number; text?: string; anchor?: string }) {
   const headingsEl = [
     ...document.querySelectorAll<HTMLElement>(
-      "#blocks h1, #blocks h2, #blocks h3, #blocks h4, #blocks h5, #blocks h6",
+      "#blocks h1, #blocks h2, #blocks h3, #blocks h4, #blocks h5, #blocks h6, .m3-preview h1, .m3-preview h2, .m3-preview h3, .m3-preview h4, .m3-preview h5, .m3-preview h6",
     ),
   ];
   if (!headingsEl.length) return false;
@@ -433,11 +428,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [agentSettingsVersion, setAgentSettingsVersion] = useState(0),
     [settingsOpen, setSettingsOpen] = useState(false),
     [query, setQuery] = useState(""),
-    [searchMode, setSearchMode] = useState("hybrid"),
-    [results, setResults] = useState<Citation[]>([]),
-    [citation, setCitation] = useState<Citation | null>(null),
-    [searchError, setSearchError] = useState(""),
-    [semantic, setSemantic] = useState(true),
+    [searchMode, setSearchMode] = useState<SearchMode>("hybrid"),
+    [searchRequest, setSearchRequest] = useState(0),
+    [mode, setMode] = useState("block"),
+    [preview, setPreview] = useState(""),
     [contextTab, setContextTab] = useState("agent"),
     [section, setSection] = useState(""),
     [toast, setToast] = useState(""),
@@ -460,10 +454,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     workspaceIdRef = useRef(workspaceId),
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
-    searchSequence = useRef(0);
+    source = useRef<HTMLTextAreaElement>(null),
+    modeRef = useRef(mode),
+    pendingToc = useRef<{
+      id: string | null | undefined;
+      epoch: number;
+      start: number;
+      end: number;
+      button: HTMLElement;
+    } | null>(null);
   csrfRef.current = csrf;
   workspaceIdRef.current = workspaceId;
   state.current = { note, raw, dirty };
+  modeRef.current = mode;
   function notify(text: string) {
     setToast(text);
     clearTimeout(toastTimer.current);
@@ -479,7 +482,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         setUser(null);
         clearContext();
       },
-      onSemantic: setSemantic,
     });
   const api = client.current;
   const agentChat = useAgentChat();
@@ -511,15 +513,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setClosedPages(new Set());
     contextEpoch.current++;
     clearEpoch.current++;
-    searchSequence.current++;
+    pendingToc.current = null;
+    setPreview("");
+    setMode("block");
+    setSearchOpen(false);
     state.current = { note: null, raw: "", dirty: false };
     setNote(null);
     setRawState("");
     setDirty(false);
     setConflict(false);
     setNotes([]);
-    setResults([]);
-    setCitation(null);
     setGraph({ nodes: [], edges: [] });
     setBacklinks([]);
     setUnlinkedMentions([]);
@@ -724,18 +727,119 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     await navigator.clipboard.writeText(meta);
     notify(t("rag.pageContextCopied"));
   }
-  async function copySearchRagContext() {
-    if (!results.length) return;
-    const blocks = results
-      .slice(0, 8)
-      .map(
-        (r, idx) =>
-          `### [${idx + 1}] ${r.title} § ${r.heading} (v${r.revision}, L${r.start_line}–${r.end_line})\n` +
-          `Citation: \`${citationLink(r)}\`\n\n${r.passage || r.snippet}`,
-      );
-    await navigator.clipboard.writeText(blocks.join("\n\n---\n\n"));
-    notify(t("rag.searchContextCopied", { count: Math.min(results.length, 8) }));
+  function openCommandSearch(value = "", valueMode: SearchMode = "hybrid") {
+    setQuery(value);
+    setSearchMode(valueMode);
+    setSearchRequest((n) => n + 1);
+    setSearchOpen(true);
   }
+  async function validateSearchContext(signal?: AbortSignal) {
+    const epoch = contextEpoch.current,
+      wid = workspaceIdRef.current,
+      id = state.current.note?.id;
+    if (!wid) return false;
+    if (id) await api<Note>("/notes/" + id, { signal });
+    const current = await api<WorkspaceSummary[]>("/workspaces", { signal });
+    if (
+      epoch !== contextEpoch.current ||
+      wid !== workspaceIdRef.current ||
+      id !== state.current.note?.id
+    )
+      return false;
+    if (!current.some((item) => item.id === wid)) {
+      clearContext();
+      return false;
+    }
+    return true;
+  }
+  function changeMode(value: string) {
+    const current = window.wikiFlushBlock?.() ?? state.current.raw;
+    if (current !== state.current.raw) setRaw(current);
+    setMode(value);
+  }
+  function focusTocSelection(): boolean {
+    const pending = pendingToc.current;
+    if (!pending) return false;
+    if (
+      state.current.note?.id !== pending.id ||
+      contextEpoch.current !== pending.epoch ||
+      modeRef.current !== "source" ||
+      document.querySelector('[role="dialog"][data-state="open"]')
+    ) {
+      pendingToc.current = null;
+      return false;
+    }
+    const active = document.activeElement;
+    if (active !== document.body && active !== pending.button) {
+      pendingToc.current = null;
+      return false;
+    }
+    if (!source.current) {
+      requestAnimationFrame(focusTocSelection);
+      return true;
+    }
+    pendingToc.current = null;
+    source.current.focus();
+    source.current.setSelectionRange(pending.start, pending.end);
+    return true;
+  }
+  useEffect(() => {
+    if (!csrf || !note || mode === "block") return;
+    let cancelled = false;
+    const epoch = contextEpoch.current;
+    api<{ html: string }>("/preview", { method: "POST", body: { body: raw } })
+      .then((result) => {
+        if (!cancelled && epoch === contextEpoch.current) setPreview(result.html);
+      })
+      .catch((error) => {
+        if (!cancelled) notify(formatError(error));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [raw, note?.id, csrf, mode]);
+  useEffect(() => {
+    if (!jump.current || mode === "block") return;
+    const epoch = contextEpoch.current,
+      id = note?.id,
+      anchor = jump.current;
+    const frame = requestAnimationFrame(() => {
+      if (
+        epoch !== contextEpoch.current ||
+        id !== state.current.note?.id ||
+        document.querySelector('[role="dialog"][data-state="open"]')
+      )
+        return;
+      if (mode === "source") {
+        const active = document.activeElement;
+        if (active !== document.body && active !== document.getElementById("main")) {
+          jump.current = null;
+          return;
+        }
+        const slug = (text: string) =>
+          text
+            .trim()
+            .toLowerCase()
+            .replace(/[^\p{L}\p{N}\s-]/gu, "")
+            .replace(/\s+/g, "-");
+        const heading = MD.parse(raw).find(
+          (block) =>
+            /^h[1-6]$/.test(block.type) &&
+            slug(MD.plain(raw.slice(block.start, block.end))) ===
+              anchor.replace(/^#/, "").toLowerCase(),
+        );
+        if (heading && source.current) {
+          source.current.focus();
+          source.current.setSelectionRange(
+            raw.slice(0, heading.start).replace(/\r\n?/g, "\n").length,
+            raw.slice(0, heading.end).replace(/\r\n?/g, "\n").length,
+          );
+          jump.current = null;
+        }
+      } else if (preview && scrollToHeadingInBlocks({ anchor })) jump.current = null;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [mode, preview, note?.id]);
   useEffect(() => {
     api("/setup/status")
       .then((s) => {
@@ -791,9 +895,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         if (epoch !== contextEpoch.current) return;
         setStatus(status);
         setNotes(notes);
-        const visible = new Set(notes.map((item) => item.id));
-        setResults((items) => items.filter((item) => visible.has(item.id)));
-        setCitation((item) => (item && visible.has(item.id) ? item : null));
         if (detail) {
           setGraph(detail[1]);
           setBacklinks(detail[2]);
@@ -866,6 +967,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         api<Annotations>("/notes/" + id + "/annotations"),
       ]);
       if (epoch !== contextEpoch.current) return;
+      setPreview("");
       setNote(n);
       setOpenTabs((prev) => {
         const idx = prev.findIndex((item) => item.id === n.id);
@@ -902,8 +1004,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           return { stack: trimmed, index: trimmed.length - 1 };
         });
       }
-      setResults([]);
-      setCitation(null);
       setView("doc");
       setDrawer(false);
       setSearchOpen(false);
@@ -917,13 +1017,21 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           }
         }, 160);
       } else
-        requestAnimationFrame(() =>
+        requestAnimationFrame(() => {
+          const main = document.getElementById("main"),
+            active = document.activeElement;
+          if (
+            active instanceof HTMLElement &&
+            main?.contains(active) &&
+            active.closest("#blocks,.source-live")
+          )
+            return;
           resetNoteScroll(
             document.getElementById("main"),
             { noteId: n.id, epoch },
             { noteId: state.current.note?.id ?? null, epoch: contextEpoch.current },
-          ),
-        );
+          );
+        });
       document.getElementById("main")?.focus();
     } catch (error) {
       if (epoch === contextEpoch.current && losesContext(error, id, state.current.note?.id))
@@ -951,33 +1059,29 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       throw error;
     }
   }
-  function citationFailed(error: unknown, id: string) {
-    if (losesContext(error, id, state.current.note?.id)) clearContext();
-    else if (accessFailure(error)) {
-      // Drop only the unavailable note's cached passages.
-      setResults((items) => items.filter((item) => item.id !== id));
-      setCitation((item) => (item?.id === id ? null : item));
+  function forgetUnavailableNote(id: string) {
+    if (state.current.note?.id === id) {
+      clearContext();
+      return;
     }
+    setNotes((items) => items.filter((item) => item.id !== id));
+    setOpenTabs((items) => items.filter((item) => item.id !== id));
+    setGraph((value) => ({
+      ...value,
+      nodes: value.nodes.filter((item) => item.id !== id),
+      edges: value.edges.filter((edge) => edge.source !== id && edge.target !== id),
+    }));
+    setBacklinks((items) => items.filter((item) => item.id !== id));
+    setUnlinkedMentions((items) => items.filter((item) => item.id !== id));
   }
-  async function chooseCitation(item: Citation) {
-    const epoch = contextEpoch.current;
+  async function openInspectedNote(
+    id: string,
+    options: { anchor?: string | null; revision?: number } = {},
+  ) {
     try {
-      const current = await api<Note>("/notes/" + item.id);
-      if (epoch === contextEpoch.current) setCitation({ ...item, title: current.title });
+      await openNote(id, options);
     } catch (error) {
-      if (epoch === contextEpoch.current) citationFailed(error, item.id);
-      throw error;
-    }
-  }
-  async function copyCitation(item: Citation) {
-    const epoch = contextEpoch.current;
-    try {
-      const current = await api<Note>("/notes/" + item.id);
-      if (epoch !== contextEpoch.current) return;
-      await navigator.clipboard.writeText(citationLink({ ...item, title: current.title }));
-      notify(t("toasts.copiedCitation"));
-    } catch (error) {
-      if (epoch === contextEpoch.current) citationFailed(error, item.id);
+      if (accessFailure(error)) forgetUnavailableNote(id);
       throw error;
     }
   }
@@ -1084,30 +1188,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     h[other].push(raw);
     setRaw(h[direction].pop()!, { record: false });
   }
-  async function runSearch() {
-    if (!query.trim()) {
-      setResults([]);
-      setSearchError(t("search.emptyQuery"));
-      return;
-    }
-    setSearchError("");
-    const epoch = contextEpoch.current,
-      sequence = ++searchSequence.current;
-    try {
-      let r = await api<Citation[]>(
-        "/search?q=" + encodeURIComponent(query) + "&mode=" + searchMode,
-      );
-      if (epoch !== contextEpoch.current || sequence !== searchSequence.current) return;
-      setResults(r);
-      setCitation(r[0] || null);
-    } catch (e) {
-      if (epoch !== contextEpoch.current || sequence !== searchSequence.current) return;
-      if (accessFailure(e)) clearContext();
-      setResults([]);
-      setCitation(null);
-      setSearchError(formatError(e));
-    }
-  }
   async function toggleLocal(value: boolean) {
     setPolicy(
       await api("/organization/settings", {
@@ -1181,7 +1261,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        setSearchOpen(true);
+        openCommandSearch();
       }
       if (mod && e.key.toLowerCase() === "p") {
         e.preventDefault();
@@ -1239,12 +1319,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         panes[(i + (e.shiftKey ? panes.length - 1 : 1)) % panes.length]
           ?.querySelector<HTMLElement>('button,input,[tabindex="0"]')
           ?.focus();
-      }
-      if (searchOpen && e.altKey && e.key.toLowerCase() === "m") {
-        e.preventDefault();
-        setSearchMode((m) =>
-          m === "hybrid" ? "keyword" : m === "keyword" ? "semantic" : "hybrid",
-        );
       }
     };
     document.addEventListener("keydown", key);
@@ -1920,7 +1994,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             className="nav-quick-item"
             onClick={() => {
               setDrawer(false);
-              setSearchOpen(true);
+              openCommandSearch();
             }}
           >
             <Icon name="search" />
@@ -2612,67 +2686,103 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             {agentPanel(false)}
           </Tabs.Content>
           <Tabs.Content value="toc">
-            <ul className="toc">
-              {headings.map((b, headingIndex) => {
-                const level = Math.max(0, Number(b.type.slice(1)) - 1);
-                const headingText = MD.plain(raw.slice(b.start, b.end));
-                return (
-                  <li key={b.start}>
-                    <button
-                      style={{ "--d": level } as React.CSSProperties}
-                      onClick={() => {
-                        setSheet(false);
-                        setView("doc");
-                        requestAnimationFrame(() =>
-                          scrollToHeadingInBlocks({ index: headingIndex, text: headingText }),
-                        );
-                      }}
-                    >
-                      {headingText}
-                    </button>
-                  </li>
-                );
-              })}
-              {!headings.length && <li className="none">{t("context.emptyToc")}</li>}
-            </ul>
+            <KnowledgeSection title={t("context.toc")} count={headings.length}>
+              <ul className="toc">
+                {headings.map((b) => {
+                  const level = Math.max(0, Number(b.type.slice(1)) - 1);
+                  const headingText = MD.plain(raw.slice(b.start, b.end));
+                  return (
+                    <li key={b.start}>
+                      <button
+                        style={{ "--d": level } as React.CSSProperties}
+                        onClick={(event) => {
+                          pendingToc.current = {
+                            button: event.currentTarget,
+                            id: note?.id,
+                            epoch: contextEpoch.current,
+                            start: raw.slice(0, b.start).replace(/\r\n?/g, "\n").length,
+                            end: raw.slice(0, b.end).replace(/\r\n?/g, "\n").length,
+                          };
+                          changeMode("source");
+                          setView("doc");
+                          setSheet(false);
+                          if (!sheet) requestAnimationFrame(focusTocSelection);
+                        }}
+                      >
+                        {headingText}
+                      </button>
+                    </li>
+                  );
+                })}
+                {!headings.length && <li className="none">{t("context.emptyToc")}</li>}
+              </ul>
+            </KnowledgeSection>
           </Tabs.Content>
           <Tabs.Content value="links">
-            <ObsidianGraph
-              graph={graph}
-              notes={notes}
-              activeNoteId={note?.id}
-              mode="local"
-              onOpenNote={safe(openNote)}
-            />
-            <Button
-              icon="open"
-              className="line full-width"
-              onClick={() => {
-                setView("graph");
-                setSheet(false);
-              }}
-            >
-              {t("context.openFullGraph")}
-            </Button>
-            <h3>
-              <Icon name="in" />
-              {section
-                ? t("context.backlinksWithSection", { section })
-                : t("context.backlinksHeading")}{" "}
-              <span className="n">{backlinks.length}</span>
-            </h3>
-            {backlinks.map((b) => (
-              <button
-                className="bl"
-                data-note-id={b.id}
-                key={b.id}
-                onClick={safe(() => openNote(b.id, { anchor: b.anchor }))}
+            <KnowledgeSection title={t("context.connections")} initiallyOpen={false}>
+              <ObsidianGraph
+                graph={graph}
+                notes={notes}
+                activeNoteId={note?.id}
+                mode="local"
+                onOpenNote={safe(openNote)}
+              />
+              <Button
+                icon="open"
+                className="line full-width"
+                onClick={() => {
+                  setView("graph");
+                  setSheet(false);
+                }}
               >
-                <b>{b.title}</b>
-                <span>{b.context || t("context.defaultBacklinkContext")}</span>
-              </button>
-            ))}
-            {!backlinks.length && <p className="none">{t("context.noBacklinks")}</p>}
+                {t("context.openFullGraph")}
+              </Button>
+            </KnowledgeSection>
+            <KnowledgeSection
+              title={lang === "ko" ? "나간 링크" : "Outgoing links"}
+              count={
+                graph.nodes.filter((target) =>
+                  graph.edges.some((edge) => edge.source === note?.id && edge.target === target.id),
+                ).length
+              }
+            >
+              {graph.nodes
+                .filter((target) =>
+                  graph.edges.some((edge) => edge.source === note?.id && edge.target === target.id),
+                )
+                .map((target) => (
+                  <button
+                    className="bl"
+                    data-note-id={target.id}
+                    key={target.id}
+                    onClick={safe(() => openInspectedNote(target.id))}
+                  >
+                    <b lang="">{target.title}</b>
+                    <span>{lang === "ko" ? "연결된 문서 열기" : "Open linked page"}</span>
+                  </button>
+                ))}
+            </KnowledgeSection>
+            <KnowledgeSection title={t("context.backlinksHeading")} count={backlinks.length}>
+              <h3>
+                <Icon name="in" />
+                {section
+                  ? t("context.backlinksWithSection", { section })
+                  : t("context.backlinksHeading")}{" "}
+                <span className="n">{backlinks.length}</span>
+              </h3>
+              {backlinks.map((b) => (
+                <button
+                  className="bl"
+                  data-note-id={b.id}
+                  key={b.id}
+                  onClick={safe(() => openInspectedNote(b.id, { anchor: b.anchor }))}
+                >
+                  <b>{b.title}</b>
+                  <span>{b.context || t("context.defaultBacklinkContext")}</span>
+                </button>
+              ))}
+              {!backlinks.length && <p className="none">{t("context.noBacklinks")}</p>}
+            </KnowledgeSection>
 
             {pluginUnlinkedMentions && note?.id && (
               <>
@@ -2712,9 +2822,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       type="button"
                       className="tag-explorer-item"
                       onClick={() => {
-                        setQuery(item.tag);
-                        setSearchMode("keyword");
-                        setSearchOpen(true);
+                        openCommandSearch(item.tag, "keyword");
                       }}
                     >
                       <span className="tag-explorer-name">#{item.tag}</span>
@@ -3090,6 +3198,21 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         <p role="alert">{loginError}</p>
       </main>
     );
+  const sourceEditor = (
+    <div className="srcwrap source-live" lang="">
+      <label className="vh" htmlFor="m3-source" lang={lang}>
+        {lang === "ko" ? "Markdown 원문" : "Markdown source"}
+      </label>
+      <textarea
+        id="m3-source"
+        ref={source}
+        readOnly={!canEditWorkspace}
+        spellCheck={false}
+        value={raw.replace(/\r\n?/g, "\n")}
+        onChange={(event) => setRaw(MD.applyLf(raw, event.target.value))}
+      />
+    </div>
+  );
   function pageHeading() {
     if (!note) return null;
     const hasCover = Boolean(note.cover);
@@ -3265,7 +3388,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             className="rail-btn"
             title={t("common.search")}
             aria-label={t("common.search")}
-            onClick={() => setSearchOpen(true)}
+            onClick={() => openCommandSearch()}
           >
             <Icon name="search" />
           </button>
@@ -3546,7 +3669,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   className="icon m-only"
                   icon="search"
                   label={t("common.search")}
-                  onClick={() => setSearchOpen(true)}
+                  onClick={() => openCommandSearch()}
                 />
                 <Button
                   className="ai-top-btn"
@@ -3781,14 +3904,46 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     data-full-width={fullWidth ? "true" : undefined}
                   >
                     {pageHeading()}
-                    <Blocks
-                      key={note.id || "new"}
-                      documentKey={note.id || "new"}
-                      raw={raw}
-                      setRaw={setRaw}
-                      api={api}
-                      onSection={setSection}
-                    />
+                    <div className="m3-editor-modes">
+                      <Segment
+                        value={mode}
+                        onChange={changeMode}
+                        label={lang === "ko" ? "편집 모드" : "Editing mode"}
+                        items={[
+                          ["block", lang === "ko" ? "편집기" : "Editor"],
+                          ["source", lang === "ko" ? "원문" : "Source"],
+                          ["split", lang === "ko" ? "분할" : "Split"],
+                          ["preview", lang === "ko" ? "미리보기" : "Preview"],
+                        ]}
+                      />
+                    </div>
+                    {mode === "block" ? (
+                      <Blocks
+                        key={note.id || "new"}
+                        documentKey={note.id || "new"}
+                        raw={raw}
+                        setRaw={setRaw}
+                        api={api}
+                        onSection={setSection}
+                      />
+                    ) : mode === "source" ? (
+                      sourceEditor
+                    ) : mode === "split" ? (
+                      <div className="m3-source-split">
+                        {sourceEditor}
+                        <div
+                          className="md m3-preview"
+                          lang=""
+                          dangerouslySetInnerHTML={{ __html: preview }}
+                        />
+                      </div>
+                    ) : (
+                      <div
+                        className="md m3-preview"
+                        lang=""
+                        dangerouslySetInnerHTML={{ __html: preview }}
+                      />
+                    )}
                     <SubpageStrip
                       childrenNotes={childNotes}
                       canEdit={canEditWorkspace}
@@ -3839,6 +3994,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         open={sheet && compactSettings && view !== "agent"}
         onOpenChange={setSheet}
         title={t("context.sheetTitle")}
+        onCloseFocus={() => (pendingToc.current ? focusTocSelection() : false)}
         className="sheet"
       >
         {context()}
@@ -3849,168 +4005,32 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         title={t("search.modalTitle")}
         className="search"
       >
-        <div className="sr">
-          <form
-            className="q"
-            onSubmit={(e) => {
-              e.preventDefault();
-              safe(runSearch)();
-            }}
-          >
-            <Icon name="search" />
-            <span className="vh" id="search-field-label">
-              {t("common.search")}
-            </span>
-            <input
-              lang={query ? "" : undefined}
-              aria-labelledby="search-field-label"
-              placeholder={t("search.placeholder")}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              autoFocus
-            />
-            <Button
-              className="icon"
-              icon="x"
-              label={t("common.close")}
-              type="button"
-              onClick={() => setSearchOpen(false)}
-            />
-          </form>
-          <div className="opts">
-            <Segment
-              value={searchMode}
-              onChange={setSearchMode}
-              label={t("search.modeLabel")}
-              items={[
-                ["hybrid", t("search.modeHybrid")],
-                ["keyword", t("search.modeKeyword")],
-                ["semantic", t("search.modeSemantic")],
-              ]}
-            />
-            <Button className="line" onClick={safe(runSearch)}>
-              {t("search.submit")}
-            </Button>
-            {results.length > 0 && (
-              <Button className="line" icon="copy" onClick={safe(copySearchRagContext)}>
-                {t("rag.copySearchContext")}
-              </Button>
-            )}
-          </div>
-          <p className="hint">
-            {searchError || (!semantic ? t("search.semanticOffline") : t("search.defaultHint"))}
-          </p>
-          <div className="cols">
-            <div className="list" role="listbox" aria-label={t("search.resultsAriaLabel")}>
-              {results.map((r, i) => (
-                <div
-                  className="res"
-                  data-note-id={r.id}
-                  role="option"
-                  aria-selected={citation?.citation_id === r.citation_id}
-                  tabIndex={0}
-                  key={r.citation_id}
-                  onClick={safe(() => chooseCitation(r))}
-                  onKeyDown={(e) => {
-                    if (isComposing(e)) return;
-                    if (e.key === "Enter")
-                      safe(() =>
-                        openNote(r.id, {
-                          anchor: r.anchor,
-                          revision: r.revision,
-                        }),
-                      )();
-                    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                      e.preventDefault();
-                      (
-                        e.currentTarget.parentElement?.children[
-                          Math.max(
-                            0,
-                            Math.min(results.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)),
-                          )
-                        ] as HTMLElement | undefined
-                      )?.focus();
-                    }
-                  }}
-                >
-                  <div className="h">
-                    <b>{r.title}</b>
-                    <i>{r.heading}</i>
-                    <div className="why">
-                      {r.retrieval?.includes("lexical") && (
-                        <span className="kw">{t("search.matchLexical")}</span>
-                      )}
-                      {r.retrieval?.includes("vector") && (
-                        <span className="se">{t("search.matchVector")}</span>
-                      )}
-                      {r.retrieval?.includes("graph_neighbor") && (
-                        <span className="se">{t("search.matchGraph")}</span>
-                      )}
-                    </div>
-                  </div>
-                  <p>
-                    <Literal
-                      text={r.snippet}
-                      query={query}
-                      enabled={r.retrieval?.includes("lexical")}
-                    />
-                  </p>
-                  <div className="src">
-                    <span>#{r.anchor}</span>
-                    <span>{t("search.indexedVersion", { rev: r.revision })}</span>
-                    <span>
-                      L{r.start_line}–{r.end_line}
-                    </span>
-                  </div>
-                </div>
-              ))}
-              {query && !results.length && !searchError && (
-                <p className="none">{t("search.noResults")}</p>
-              )}
-            </div>
-            {citation && (
-              <aside className="cite">
-                <h3>
-                  {citation.title} <span className="n">v{citation.revision}</span>
-                </h3>
-                <p>#{citation.anchor}</p>
-                <blockquote>{citation.passage || citation.snippet}</blockquote>
-                <dl>
-                  <div>
-                    <dt>{t("search.citationSource")}</dt>
-                    <dd>Markdown · {citation.heading}</dd>
-                  </div>
-                  <div>
-                    <dt>{t("search.citationRange")}</dt>
-                    <dd>
-                      L{citation.start_line}–{citation.end_line}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt>{t("search.citationVersion")}</dt>
-                    <dd>{citation.revision}</dd>
-                  </div>
-                </dl>
-                <div className="acts">
-                  <Button
-                    className="pri"
-                    onClick={safe(() =>
-                      openNote(citation.id, {
-                        anchor: citation.anchor,
-                        revision: citation.revision,
-                      }),
-                    )}
-                  >
-                    {t("search.openPassage")}
-                  </Button>
-                  <Button className="line" onClick={safe(() => copyCitation(citation))}>
-                    {t("search.copyCitationLink")}
-                  </Button>
-                </div>
-              </aside>
-            )}
-          </div>
-        </div>
+        <CommandSearch
+          key={`${workspaceId}:${clearEpoch.current}:${searchRequest}`}
+          api={api}
+          notes={notes}
+          language={lang}
+          labels={{
+            copyRag: t("rag.copySearchContext"),
+            lexical: t("search.matchLexical"),
+            vector: t("search.matchVector"),
+            graph: t("search.matchGraph"),
+          }}
+          seed={{ query, mode: searchMode, scope: query ? "content" : "pages" }}
+          getContextKey={() =>
+            `${workspaceIdRef.current}:${contextEpoch.current}:${state.current.note?.id ?? ""}`
+          }
+          revalidateContext={validateSearchContext}
+          enableRagCopy
+          formatError={formatError}
+          onOpen={openInspectedNote}
+          onClose={() => setSearchOpen(false)}
+          onAccessDenied={clearContext}
+          onUnavailable={forgetUnavailableNote}
+          onCopied={notify}
+          searchIcon={<Icon name="search" />}
+          closeIcon={<Icon name="x" />}
+        />
       </Modal>
       <Modal
         open={settingsOpen}
