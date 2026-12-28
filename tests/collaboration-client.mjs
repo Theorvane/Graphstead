@@ -14,6 +14,7 @@ const result = await build({
   stdin: {
     contents: `export * from './frontend/adapters/web/collaboration-source.ts';
       export * from './frontend/adapters/web/collaboration-session.ts';
+      export * from './frontend/adapters/web/collaboration-block-transactions.ts';
       export * from './frontend/adapters/web/collaboration-codec.ts';
       export * from './frontend/adapters/web/collaboration-socket.ts';
       export * from './frontend/application/collaboration-lifecycle.ts';
@@ -59,6 +60,7 @@ function ready(session, bytes = seed(), head = 0, writable = true) {
   session.receive(JSON.stringify({ type: "ready", epoch, head, revision: head + 1, writable }));
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+const { AnchoredSourceTransaction } = await import(pathToFileURL(output));
 
 test("source deltas preserve BOM, astral scalars, normalization, mixed seams and unsupported syntax", () => {
   const prefix = "\ufeff---\r\nkey: Cafe\u0301\r\n---\r\n\r\n";
@@ -530,4 +532,143 @@ test('deferred cancellation failure during factory reentry still waits for late 
   purge.resolve();await denied;assert.equal(await replacement,'failed');
   assert.equal(cancelled,1);assert.equal(late.closed,1);assert.equal(late.invalidated,1);
   assert.equal(lifecycle.current,null);assert.equal(nextStarted,false);
+});
+
+test('atomic source batch validates every patch before mutation and creates one local undo unit',()=>{
+  const replica=new SourceReplica();replica.merge(seed('Alpha\r\n\r\nBeta'));
+  let updates=0;replica.doc.on('update',()=>updates++);
+  assert.equal(replica.editBatch([{from:9,to:13,insert:'BETA'},{from:0,to:5,insert:'ALPHA'}]),true);
+  assert.equal(replica.body.toString(),'ALPHA\r\n\r\nBETA');assert.equal(updates,1);
+  assert.equal(replica.undo.undoStack.length,1);replica.undo.undo();
+  assert.equal(replica.body.toString(),'Alpha\r\n\r\nBeta');replica.undo.redo();
+  assert.equal(replica.body.toString(),'ALPHA\r\n\r\nBETA');
+});
+
+test('invalid scalar, overlapping, ambiguous and over-capacity batches never partially apply',()=>{
+  const initial='A👩 Cafe\u0301\r\nBeta',replica=new SourceReplica();replica.merge(seed(initial));
+  const bad=[
+    [{from:0,to:1,insert:'X'},{from:2,to:2,insert:'broken'}],
+    [{from:0,to:1,insert:'X'},{from:3,to:3,insert:'\ud800'}],
+    [{from:0,to:3,insert:'X'},{from:1,to:3,insert:'Y'}],
+    [{from:0,to:0,insert:'X'},{from:0,to:0,insert:'Y'}],
+    [{from:0,to:1,insert:'X'},{from:4.5,to:5,insert:'Y'}],
+    [{from:0,to:1,insert:'X'},{from:-1,to:0,insert:'Y'}],
+    [{from:0,to:1,insert:'X'},{from:5,to:4,insert:'Y'}],
+    Array.from({length:129},()=>({from:0,to:0,insert:'X'})),
+  ];
+  const state=Y.encodeStateAsUpdate(replica.doc);
+  for(const edits of bad){assert.throws(()=>replica.editBatch(edits));assert.equal(replica.body.toString(),initial);}
+  assert.deepEqual(Y.encodeStateAsUpdate(replica.doc),state);assert.equal(replica.undo.undoStack.length,0);
+});
+
+test('no-op batches preserve CRDT identity and title batches stay within the title root',()=>{
+  const replica=new SourceReplica();replica.merge(seed('Body'));
+  const state=Y.encodeStateAsUpdate(replica.doc);
+  assert.equal(replica.editBatch([]),false);
+  assert.equal(replica.editBatch([{from:0,to:4,insert:'Body'}]),false);
+  assert.deepEqual(Y.encodeStateAsUpdate(replica.doc),state);assert.equal(replica.undo.undoStack.length,0);
+  assert.equal(replica.editBatch([{from:0,to:1,insert:'s'},{from:8,to:9,insert:'C'}],'title'),true);
+  assert.equal(replica.title.toString(),'synthetiC');assert.equal(replica.body.toString(),'Body');
+  assert.deepEqual([...replica.doc.share.keys()].sort(),['body','title']);
+});
+
+test('anchored multi-patch formatting preserves exact BOM frontmatter mixed seams wiki and unsupported neighbors',()=>{
+  const prefix='\ufeff---\r\nlabel: Cafe\u0301\r\n---\r\n\r\n',word='👩‍💻 Alpha',suffix='\r\n\r\n[[Wiki|별]]\n<Component />\rLast';
+  const replica=new SourceReplica();replica.merge(seed(prefix+word+suffix));
+  const from=prefix.length,to=from+word.length;
+  const plan=new AnchoredSourceTransaction(replica,[{from:to,to,insert:'**'},{from,to:from,insert:'**'}],[{from,to}]);
+  assert.equal(plan.apply(),true);assert.equal(replica.body.toString(),prefix+'**'+word+'**'+suffix);
+  assert.equal(plan.apply(),false);assert.equal(replica.undo.undoStack.length,1);
+  replica.undo.undo();assert.equal(replica.body.toString(),prefix+word+suffix);
+});
+
+test('anchored patches rebase through remote edits outside their read set, including within one block',()=>{
+  const initial=seed('Alpha and Beta\r\n\r\nTail'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  const caret=a.anchor(12);
+  const plan=new AnchoredSourceTransaction(a,[{from:10,to:14,insert:'BETA'}],[{from:10,to:14}]);
+  b.edit({from:0,to:5,insert:'Longer alpha'});a.merge(Y.encodeStateAsUpdate(b.doc));
+  assert.equal(plan.apply(),true);assert.equal(a.body.toString(),'Longer alpha and BETA\r\n\r\nTail');
+  assert.equal(a.resolve(caret),17);
+});
+
+test('a conflicting patch rejects the entire transaction without updating other valid patches or undo history',()=>{
+  const initial=seed('Alpha\r\n\r\nBeta'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  const plan=new AnchoredSourceTransaction(a,[{from:0,to:5,insert:'ALPHA'},{from:9,to:13,insert:'BETA'}]);
+  b.edit({from:1,to:2,insert:'x'});a.merge(Y.encodeStateAsUpdate(b.doc));
+  const state=Y.encodeStateAsUpdate(a.doc),source=a.body.toString();
+  assert.equal(plan.apply(),false);assert.equal(plan.apply(),false);
+  assert.equal(a.body.toString(),source);assert.deepEqual(Y.encodeStateAsUpdate(a.doc),state);
+  assert.equal(a.undo.undoStack.length,0);
+});
+
+test('declared structural read dependencies reject changes outside edited ranges and block deletion',()=>{
+  for(const edit of [{from:0,to:5,insert:'Other'},{from:0,to:14,insert:''}]) {
+    const initial=seed('Alpha and Beta'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+    const plan=new AnchoredSourceTransaction(a,[{from:10,to:10,insert:'**'},{from:14,to:14,insert:'**'}],[{from:0,to:14}]);
+    b.edit(edit);a.merge(Y.encodeStateAsUpdate(b.doc));const before=a.body.toString();
+    assert.equal(plan.apply(),false);assert.equal(a.body.toString(),before);assert.equal(a.undo.undoStack.length,0);
+  }
+});
+
+test('concurrent insertion at a captured point rejects observed stale intent rather than swallowing peer text',()=>{
+  const initial=seed('Alpha'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  const plan=new AnchoredSourceTransaction(a,[{from:2,to:2,insert:'Local'}]);
+  b.edit({from:2,to:2,insert:'Remote'});a.merge(Y.encodeStateAsUpdate(b.doc));
+  assert.equal(plan.apply(),false);assert.equal(a.body.toString(),'AlRemotepha');
+});
+
+test('independent concurrent same-block transactions converge and local batch undo retains remote changes',()=>{
+  const initial=seed('Alpha and Beta'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  const left=new AnchoredSourceTransaction(a,[{from:0,to:0,insert:'**'},{from:5,to:5,insert:'**'}],[{from:0,to:5}]);
+  const right=new AnchoredSourceTransaction(b,[{from:10,to:14,insert:'BETA'}]);
+  assert.equal(left.apply(),true);assert.equal(right.apply(),true);
+  const ua=Y.encodeStateAsUpdate(a.doc),ub=Y.encodeStateAsUpdate(b.doc);a.merge(ub);b.merge(ua);
+  assert.equal(a.body.toString(),b.body.toString());assert.equal(a.body.toString(),'**Alpha** and BETA');
+  a.undo.undo();assert.equal(a.body.toString(),'Alpha and BETA');a.undo.redo();
+  assert.equal(a.body.toString(),'**Alpha** and BETA');
+});
+
+test('plan input is captured immutably and disposed replicas cannot accept pending transactions',()=>{
+  const replica=new SourceReplica();replica.merge(seed('Alpha'));
+  const edits=[{from:0,to:5,insert:'ALPHA'}],reads=[{from:0,to:5}];
+  const plan=new AnchoredSourceTransaction(replica,edits,reads);edits[0].insert='WRONG';reads[0].to=0;
+  assert.equal(plan.apply(),true);assert.equal(replica.body.toString(),'ALPHA');
+  const pending=new AnchoredSourceTransaction(replica,[{from:0,to:5,insert:'Later'}]);replica.destroy();
+  assert.equal(pending.apply(),false);assert.throws(()=>replica.editBatch([{from:0,to:0,insert:'x'}]),/disposed/);
+});
+
+test('source changed by a reentrant transaction listener is not overwritten by stale projection offsets',()=>{
+  const replica=new SourceReplica();replica.merge(seed('Alpha'));
+  const listener=()=>{replica.doc.off('beforeTransaction',listener);replica.body.insert(0,'Remote ');};
+  replica.doc.on('beforeTransaction',listener);
+  assert.equal(replica.editBatch([{from:0,to:5,insert:'ALPHA'}]),false);
+  assert.equal(replica.body.toString(),'Remote Alpha');
+});
+
+test('remote deletion collapsing separate insertion anchors rejects the entire rebased batch',()=>{
+  const initial=seed('ABCD'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  const plan=new AnchoredSourceTransaction(a,[{from:1,to:1,insert:'x'},{from:3,to:3,insert:'y'}]);
+  b.edit({from:1,to:3,insert:''});a.merge(Y.encodeStateAsUpdate(b.doc));
+  const state=Y.encodeStateAsUpdate(a.doc);
+  assert.equal(plan.apply(),false);assert.equal(a.body.toString(),'AD');
+  assert.deepEqual(Y.encodeStateAsUpdate(a.doc),state);assert.equal(a.undo.undoStack.length,0);
+});
+
+test('source read guards reject malformed scalar ranges and excessive dependencies before mutation',()=>{
+  const replica=new SourceReplica();replica.merge(seed('👩 Alpha'));
+  assert.throws(()=>new AnchoredSourceTransaction(replica,[],[{from:1,to:2}]));
+  assert.throws(()=>new AnchoredSourceTransaction(replica,[],[{from:4,to:3}]));
+  assert.throws(()=>new AnchoredSourceTransaction(replica,[],Array.from({length:129},()=>({from:0,to:0}))));
+  assert.equal(replica.body.toString(),'👩 Alpha');assert.equal(replica.undo.undoStack.length,0);
+});
+
+test('legacy source slices accept no-ops but propagate a transaction-listener conflict',()=>{
+  const replica=new SourceReplica();replica.merge(seed('Alpha'));
+  const slice=new SourceSlice(replica,0,5),state=Y.encodeStateAsUpdate(replica.doc);
+  assert.equal(slice.apply('Alpha',{from:0,to:5,insert:'Alpha'}),true);
+  assert.deepEqual(Y.encodeStateAsUpdate(replica.doc),state);
+  const listener=()=>{replica.doc.off('beforeTransaction',listener);replica.body.insert(0,'Remote ');};
+  replica.doc.on('beforeTransaction',listener);
+  assert.equal(slice.apply('Alpha',{from:0,to:5,insert:'ALPHA'}),false);
+  assert.equal(replica.body.toString(),'Remote Alpha');
 });

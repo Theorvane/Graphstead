@@ -2,6 +2,9 @@
 
 Tracking #25; #46 remains separately blocked. Base:
 `80d2fecf58fd55434753106c523359b593a8bf5f` (approved dev with merged lifecycle).
+Before implementation, the branch reconciled newly approved dev
+`d993eb2c7292504085600b44746050fbbbebff24`; its A2 mock-only/default-off files
+are inherited unchanged and never executed through a provider/runtime here.
 This is a source-transaction primitive milestone, not a rich-editor binding or
 application composition. Default-off and all identity/persistence/presence gates
 remain unchanged.
@@ -27,7 +30,7 @@ reservation is required: blocks.tsx, block-session.ts, continuous-blocks.tsx,
 workspace/shell, backend, PR44/52/A2, themes/vendor, dependencies and shared
 harnesses remain untouched. The merged lifecycle implementation is untouched.
 
-## Proposed transaction contract
+## Transaction contract
 
 Patches are disjoint scalar-safe UTF-16 edits against one immutable source
 projection. Validate the whole batch before mutation, then apply descending
@@ -36,6 +39,48 @@ anchors retain edited/read ranges across unrelated remote changes; expected
 source verifies that touched ranges and declared read dependencies still match.
 Any conflict rejects the entire plan without partial source/history mutation.
 Structural/formatting operations must declare the source context they read.
+
+`SourceReplica.editBatch(edits, field = "body")` accepts up to 128 patches
+against the same pre-edit string, validates every range and insertion before
+mutation, sorts without changing caller input, and commits descending offsets in
+one standalone local-origin Yjs transaction. `title` batches target only the
+existing title root; server title/source policy remains authoritative. Overlap,
+duplicate starts, malformed scalar boundaries, reversed/fractional/out-of-range
+offsets and unpaired surrogate insertions throw before applying patches. Adjacent
+ranges are allowed. Empty or byte-identical patches do not create CRDT identities
+or phantom undo entries. Legacy `SourceSlice.apply` retains successful no-op
+semantics while propagating a declined transaction-listener conflict.
+
+`AnchoredSourceTransaction(replica, edits, readRanges = [])` captures immutable
+insertions, expected source and relative start/end anchors. It supports at most
+128 explicit read guards as well as 128 patches. `apply()` resolves anchors in
+the current body, verifies all edit/read ranges, rejects collapsed/overlapping
+rebased patches, then calls the atomic batch. Plans are single-use, including
+failed/no-op plans. `false` means no patches from that plan were committed; it
+is not an authorization, durability or sync-state signal. Disposed replicas are
+rejected. A Yjs beforeTransaction listener can reenter before commit; the batch
+checks that its projection still matches before applying offsets, and declines
+instead of overwriting that listener's source change.
+
+These are canonical UTF-16 source offsets, not ProseMirror positions or normalized
+textarea LF offsets. Scalar-safe does not mean grapheme-aware, and no Unicode,
+line-ending or Markdown normalization is performed. Call standalone batches
+outside an existing host-owned Yjs transaction to obtain an independent local
+undo unit. Yjs transactions do not roll back arbitrary observer exceptions; an
+unexpected host observer error must enter recovery rather than be called a
+successful no-op or rollback.
+
+Boundary insertions are conservative: peer text arriving at a captured insertion
+point or range boundary can make its expected range conflict. Insertions that
+depend on a block's continued existence must include a read guard for that block;
+a bare relative point alone is not a block-existence assertion. Likewise,
+formatting/structural transforms must declare every source range their decision
+read. The helper cannot infer this dependency set from arbitrary rich content.
+Unrelated changes outside declared dependencies rebase, including disjoint edits
+within the same block. Concurrent operations applied before either peer observes
+the other merge through Yjs; these local read checks are not a distributed CAS
+or serializable semantic transaction. Markdown semantics under unseen concurrent
+formatting still require separate mapping/conflict evidence.
 
 This API will accept actual source edits, not infer rich intent from serialized
 Markdown. A later renderer mapping adapter must produce those edits and prove its
@@ -46,10 +91,17 @@ contract. No adoption receipt or caller identity assertion is used.
 
 ## Acceptance and limits
 
-Scaffold only; implementation/checks and independent exact-head review pending.
-Tests will cover scalar/range validation, atomic undo/redo, relative rebasing,
-concurrent replicas, conflict rejection, source-only constructs and original
-BOM/frontmatter/CRLF/Unicode bytes. Full rich-step mapping, structural moves,
+Draft [PR #58](https://github.com/Theorvane/Graphstead/pull/58) records exact-head
+checks and CI. Dedicated tests cover scalar/range validation and capacity,
+all-or-nothing rejection, atomic local undo/redo, relative rebasing, concurrent
+replicas, read-set conflict/deletion, collapsed point anchors, no-op/repeated
+application, input immutability, replica disposal and reentrant transaction
+listeners. Source-only constructs and original BOM/frontmatter/CRLF/Unicode bytes
+are compared directly; existing renderer source/row tests remain unchanged.
+No editor UI changed, so no new integrated/browser/visual claim is made.
+
+Independent exact-head COMMENT, full rich-step mapping, semantic structural
+transforms/native identity-preserving block moves, renderer lifecycle/selection,
 application identity/persistence, awareness and actual WSS remain incomplete.
 No runtime/model/Docker build, provider/live calls, approval, merge, enablement
 or deployment. Task-only generated test caches must be removed. #25/#46 stay open.

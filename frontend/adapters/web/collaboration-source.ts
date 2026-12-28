@@ -20,6 +20,28 @@ export function scalarText(text: string): boolean {
   return true;
 }
 
+/** Validate one immutable projection before any Yjs mutation. Ambiguous patches
+ * at the same start and overlapping replacements are rejected. Adjacent ranges
+ * are allowed; offsets never depend on caller iteration order.
+ */
+export function orderedSourceEdits(raw: string, edits: readonly SourceEdit[]): SourceEdit[] {
+  if (edits.length > 128) throw new Error("Source transaction capacity exceeded");
+  const ordered = edits.map((edit) => ({ ...edit })).sort((a, b) => a.from - b.from);
+  for (let index = 0; index < ordered.length; index++) {
+    const edit = ordered[index];
+    const previous = ordered[index - 1];
+    if (
+      !scalarBoundary(raw, edit.from) ||
+      !scalarBoundary(raw, edit.to) ||
+      edit.to < edit.from ||
+      !scalarText(edit.insert) ||
+      (previous && (previous.to > edit.from || previous.from === edit.from))
+    )
+      throw new Error("Invalid source transaction");
+  }
+  return ordered;
+}
+
 /** Minimal scalar-safe delta; no Markdown parsing or newline normalization. */
 export function sourceDelta(before: string, after: string): SourceEdit {
   let from = 0;
@@ -55,19 +77,32 @@ export class SourceReplica {
   }
 
   edit(edit: SourceEdit, field: "body" | "title" = "body"): void {
+    this.editBatch([edit], field);
+  }
+
+  /** Atomic local undo unit. All offsets refer to the same pre-edit source.
+   * This is not a rich-text serializer or a permission/epoch capability.
+   */
+  editBatch(edits: readonly SourceEdit[], field: "body" | "title" = "body"): boolean {
+    if (this.doc.isDestroyed) throw new Error("Source replica disposed");
     const text = this[field];
     const raw = text.toString();
-    if (
-      !scalarBoundary(raw, edit.from) ||
-      !scalarBoundary(raw, edit.to) ||
-      edit.to < edit.from ||
-      !scalarText(edit.insert)
-    )
-      throw new Error("Invalid source range");
+    const ordered = orderedSourceEdits(raw, edits).filter(
+      (edit) => raw.slice(edit.from, edit.to) !== edit.insert,
+    );
+    if (!ordered.length) return false;
+    let applied = false;
     this.doc.transact(() => {
-      text.delete(edit.from, edit.to - edit.from);
-      text.insert(edit.from, edit.insert);
+      // Yjs beforeTransaction listeners can reenter before this callback runs.
+      // Never apply projection offsets to source changed by that listener.
+      if (text.toString() !== raw) return;
+      for (const edit of ordered.reverse()) {
+        text.delete(edit.from, edit.to - edit.from);
+        text.insert(edit.from, edit.insert);
+      }
+      applied = true;
     }, this.localOrigin);
+    return applied;
   }
 
   anchor(index: number, assoc = 0): Y.RelativePosition {
@@ -113,7 +148,10 @@ export class SourceSlice {
     const range = this.range();
     if (!range || range.text !== expected) return false;
     if (edit.from < 0 || edit.to > expected.length) throw new Error("Invalid slice edit");
-    this.replica.edit({ ...edit, from: range.from + edit.from, to: range.from + edit.to });
-    return true;
+    const patch = { ...edit, from: range.from + edit.from, to: range.from + edit.to };
+    // Preserve the legacy slice API's successful no-op result, but propagate a
+    // declined batch when a transaction listener changed the source projection.
+    const noOp = this.replica.body.toString().slice(patch.from, patch.to) === patch.insert;
+    return this.replica.editBatch([patch]) || noOp;
   }
 }
