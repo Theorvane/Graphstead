@@ -143,6 +143,14 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
             self.assertTrue(reply.json()['source_truncated'])
             self.assertFalse(reply.json()['replace_allowed'])
             self.assertEqual(reply.json()['answer'],'Reply')
+            model.side_effect=None
+            model.return_value=agent_api.UnconfirmedText('Unconfirmed')
+            payload['draft_body']='short'
+            result=client.post('/api/agent/run',json=payload).json()
+            self.assertEqual(result['answer'],'Unconfirmed')
+            self.assertFalse(result['replace_allowed'])
+            model.return_value='Complete'
+            self.assertTrue(client.post('/api/agent/run',json=payload).json()['replace_allowed'])
             model.side_effect=leave
             denied=client.post('/api/agent/run',json=payload)
             self.assertEqual(denied.status_code,403)
@@ -206,3 +214,10 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
             workspace_api.name('name\0')
         with self.assertRaises(ValueError):
             self.main.save('Test','bad\0',scope=self.scope)
+
+    def test_user_cleanup_with_live_page_invitation(self):
+        link = self.routes['create_note_share_link'](self.nid,{'role':'editor','access_mode':'invite'},self.owner)
+        self.routes['accept_share_invite'](link['token'],self.other)
+        with self.db() as c:
+            c.execute('DELETE FROM app_users WHERE id=%s',(self.uid,))
+            self.assertIsNone(c.execute('SELECT 1 FROM blocked_invite_recipients WHERE user_id=%s',(self.uid,)).fetchone())

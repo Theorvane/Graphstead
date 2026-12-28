@@ -28,8 +28,8 @@ class Provider(BaseHTTPRequestHandler):
             return
         self.send_response(200)
         self.end_headers()
-        reply = 'ORBIT-42' if payload['model'] == 'fixture-model' else 'wrong answer'
-        reason = 'length' if payload['model'] == 'partial' else 'stop'
+        reply = 'wrong answer' if payload['model'] == 'bad' else 'ORBIT-42'
+        reason = {'partial':'length','empty':'','upper':'STOP','end':'eos'}.get(payload['model'],'stop')
         self.wfile.write(json.dumps({'choices': [{'message': {'content': reply},'finish_reason':reason}]}).encode())
 
 
@@ -49,6 +49,16 @@ class ConnectionTests(unittest.TestCase):
             self.assertEqual(agent._prepare_key(existing, 'https://other.invalid', None), '')
             self.assertEqual(agent._prepare_key(existing, existing['base_url'], ''), '')
 
+    def test_finish_reason_requires_a_confirmed_stop_for_replace(self):
+        choice = {'message': {'content': 'Example'}}
+        for reason in (False, 0, [], {}):
+            with self.assertRaises(agent.ModelFailure):
+                agent._choice_text(dict(choice, finish_reason=reason))
+        for data in (choice, dict(choice, finish_reason=None), dict(choice, finish_reason='')):
+            self.assertIsInstance(agent._choice_text(data), agent.UnconfirmedText)
+        for reason in ('STOP', 'eos', 'end_turn'):
+            self.assertIs(type(agent._choice_text(dict(choice, finish_reason=reason))), str)
+
     def test_probe_http_and_error_sanitization(self):
         with HTTPServer(('127.0.0.1', 0), Provider) as server:
             thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -63,6 +73,8 @@ class ConnectionTests(unittest.TestCase):
                     self.assertTrue(agent._probe(cfg)['ok'])
                     self.assertEqual(len(server.last['messages']), 2)
                     self.assertNotIn('fixture', str(server.last['messages']))
+                    for alias in ('upper','empty','end'):
+                        self.assertTrue(agent._probe({**cfg, 'model': alias})['ok'])
                     self.assertEqual(agent._probe({**cfg, 'model': 'partial'})['error'], 'incomplete')
                     self.assertEqual(agent._probe({**cfg, 'model': 'bad'})['error'], 'mismatch')
                     self.assertEqual(agent._probe({**cfg, 'api_key': ''}), {'ok': False, 'error': 'auth'})
