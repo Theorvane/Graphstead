@@ -102,17 +102,23 @@ def validate(c, generation):
     states = {str(x['note_id']): x for x in c.execute(f'SELECT * FROM {target}.knowledge_state')}
     if set(manifests) != {str(n['id']) for n in notes}: return False
     if not set(states)<=set(manifests) or any(str(row['workspace_id'])!=str(generation['workspace_id']) for row in states.values()): return False
+    # A candidate cannot cut over while any workspace source still has pending,
+    # cancelled or failed projection work in the durable queue.
+    if c.execute('SELECT 1 FROM jobs j JOIN notes n ON n.id=j.note_id WHERE n.workspace_id=%s LIMIT 1',
+                 (generation['workspace_id'],)).fetchone(): return False
     for note in notes:
         nid = str(note['id']); item = identity(note, 0); saved = manifests[nid]
         if any(saved[key] != item[key] for key in ('revision', 'content_sha256', 'projection_sha256')) or saved['deleted'] != note['deleted']:
             return False
-        if not note['deleted']:
-            state = states.get(nid)
-            if not state or str(state['workspace_id']) != str(note['workspace_id']) or state['model_version'] != generation['model_version']:
-                return False
-            if any(state[key] != item[key] for key in ('revision', 'content_sha256', 'projection_sha256')): return False
+        state = states.get(nid)
+        if note['deleted']:
+            if state is not None: return False
+            continue
+        if not state or str(state['workspace_id']) != str(note['workspace_id']) or state['model_version'] != generation['model_version']:
+            return False
+        if any(state[key] != item[key] for key in ('revision', 'content_sha256', 'projection_sha256')): return False
     allowed = [str(n['id']) for n in notes if not n['deleted']]
-    for table in ('chunks', 'retrieval_chunks'):
+    for table in ('chunks', 'knowledge_legacy_inputs', 'retrieval_chunks'):
         found={str(row['note_id']) for row in c.execute(f'SELECT DISTINCT note_id FROM {target}.{table}')}
         if found!=set(allowed):return False
     if c.execute(f'SELECT 1 FROM {target}.retrieval_chunks WHERE model_version<>%s LIMIT 1', (generation['model_version'],)).fetchone(): return False
