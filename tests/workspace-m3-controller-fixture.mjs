@@ -85,7 +85,8 @@ const server=createServer({key:readFileSync(join(tls,"server.key")),cert:readFil
       const id=randomUUID(),database={id,workspace_id:"fixture-workspace",name:body.name,icon:"table",description:"",properties:[],default_view:"table",row_count:0,created:"2026-12-27T00:00:00Z",updated:"2026-12-27T00:00:00Z"};databases.set(id,database);reply(200,database);return;
     }
     if(path.startsWith("/api/databases/")){const database=databases.get(path.split('/')[3]);reply(database?200:404,database?{database,rows:[],page:1}:{detail:"Not found"});return;}
-    if(path==="/api/agent/settings"){reply(200,{enabled:false,base_url:"",model:"",has_api_key:false});return;}
+    if(path==="/api/agent/settings"){reply(200,{enabled:false,provider_id:null,config_id:null,base_url:"",model:"",has_api_key:false,reasoning_effort:null,providers:[]});return;}
+    if(path==="/api/agent/models"){reply(200,{config_id:null,groups:[]});return;}
     if(path==="/api/status"){reply(200,{total:list(user).length,indexed:list(user).length,jobs:[],embedding:"injected fixture; no inference",revision});return;}
     if(path==="/api/organization/settings"||path==="/api/jev/settings"){
       if(user.role!=="owner"){reply(403,{detail:"Owner required"});return;}

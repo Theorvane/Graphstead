@@ -567,6 +567,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     savingRef = useRef(false),
     conflictRef = useRef(false),
     actionsReturnFocusRef = useRef<HTMLElement | null>(null),
+    accountReturnRef = useRef<HTMLElement | null>(null),
+    accountMenuHandoffRef = useRef(false),
+    drawerSettingsHandoffRef = useRef(false),
+    designFocusRef = useRef(false),
+    shareOpenRef = useRef(false),
     composingRef = useRef(false),
     jump = useRef<string | null>(null),
     toastTimer = useRef<number | undefined>(undefined),
@@ -587,6 +592,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     } | null>(null);
   csrfRef.current = csrf;
   workspaceIdRef.current = workspaceId;
+  shareOpenRef.current = shareOpen;
   state.current = { note, raw, dirty };
   modeRef.current = mode;
   function notify(text: string, action?: { label: string; run: () => void }) {
@@ -698,6 +704,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     pendingShare.current = null;
     pendingTocAction.current = null;
     pendingCopySource.current = null;
+    accountReturnRef.current = null;
+    accountMenuHandoffRef.current = false;
+    drawerSettingsHandoffRef.current = false;
+    designFocusRef.current = false;
     landingConsumedWs.current = null;
     manualNavDone.current = false;
     clearHistoryUrl();
@@ -794,14 +804,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setSessionTabs((prev) => pruneSessionTabs(prev, allowedIds));
   }
   async function switchWorkspace(nextId: string) {
-    if (!nextId || nextId === workspaceIdRef.current) return;
+    if (!nextId || nextId === workspaceIdRef.current) return false;
     const previousRaw = state.current.raw,
       flushed = window.wikiFlushBlock?.() ?? previousRaw;
     if (
       (state.current.dirty || flushed !== previousRaw) &&
       !confirm(t("dialogs.discardBeforeNavigate"))
     )
-      return;
+      return false;
     workspaceIdRef.current = nextId;
     setWorkspaceId(nextId);
     try {
@@ -813,6 +823,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setFilterOpen(false);
     clearContext();
     await refresh();
+    return true;
   }
   async function createNewWorkspace(wsName: string) {
     const trimmed = wsName.trim();
@@ -2390,6 +2401,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   ]);
   useEffect(() => {
     setPendingSettingJump(null);
+    accountReturnRef.current = null;
+    accountMenuHandoffRef.current = false;
+    drawerSettingsHandoffRef.current = false;
+    designFocusRef.current = false;
   }, [workspaceId, user?.id]);
   useEffect(() => {
     if (!settingsOpen || !pendingSettingJump) return;
@@ -2743,9 +2758,43 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   function openDesign() {
     const flushed = window.wikiFlushBlock?.();
     if (flushed !== undefined && flushed !== state.current.raw) setRaw(flushed);
+    setSettingsSearchQuery("");
+    setSettingsSearchComposing(false);
+    setPendingSettingJump(null);
+    designFocusRef.current = true;
+    accountReturnRef.current = null;
+    setSettingsOpen(false);
     setView("design");
     setDrawer(false);
     setSheet(false);
+  }
+  function openSettingsFromAccount(
+    tab: SettingsTab,
+    jump?: { id: string; nestedTab?: "members" | "groups" },
+  ) {
+    const selector = compactSettings ? '[data-sidebar-toggle="true"]' : "#side .account";
+    const visible = Array.from(document.querySelectorAll<HTMLElement>(selector)).find(
+      (el) => el.getClientRects().length > 0,
+    );
+    accountReturnRef.current = visible ?? null;
+    accountMenuHandoffRef.current = true;
+    if (compactSettings) drawerSettingsHandoffRef.current = true;
+    setSettingsSearchQuery("");
+    setSettingsSearchComposing(false);
+    setPendingSettingJump(null);
+    setSettingsTab(tab);
+    if (jump) {
+      const serial = ++settingJumpSerial.current;
+      if (jump.nestedTab) setPeopleSubTabReq({ tab: jump.nestedTab, serial });
+      setPendingSettingJump({
+        id: jump.id,
+        tab,
+        nestedTab: jump.nestedTab,
+        serial,
+      });
+    }
+    setDrawer(false);
+    setSettingsOpen(true);
   }
   /** Leaving the design view for the page already open must not reload or discard edits. */
   function visit(id: string) {
@@ -3185,14 +3234,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             activeId={workspaceId}
             onSwitch={(id) => void safe(() => switchWorkspace(id))()}
             onCreate={(wsName) => createNewWorkspace(wsName)}
-            onOpenShare={() => {
-              setDrawer(false);
-              openShareModal("workspace");
-            }}
-            onImport={() => {
-              setDrawer(false);
-              document.getElementById("file")?.click();
-            }}
           />
           <Button
             icon="panelLeft"
@@ -3293,17 +3334,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               <Icon name="plugin" />
             </span>
             <span>{t("plugins.sidebarTrigger")}</span>
-          </button>
-          <button
-            className="nav-quick-item"
-            title={t("common.settings")}
-            onClick={() => {
-              setDrawer(false);
-              setSettingsOpen(true);
-            }}
-          >
-            <Icon name="gear" />
-            <span>{t("common.settings")}</span>
           </button>
         </div>
 
@@ -3873,14 +3903,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             </span>
             <span>{t("trash.title")}</span>
           </button>
-          <Button
-            icon="palette"
-            className="org"
-            aria-current={designing ? "page" : undefined}
-            onClick={openDesign}
-          >
-            <span>{t("sidebar.designSystem")}</span>
-          </Button>
           <div className="account-strip">
             <Button
               icon={theme === "dark" ? "sun" : "moon"}
@@ -3908,62 +3930,149 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </Menu.Content>
               </Menu.Portal>
             </Menu.Root>
-            <Menu.Root>
-              <Menu.Trigger className="btn account" aria-label={t("sidebar.accountMenuLabel")}>
-                <Icon name="account" />
-                <span className="account-name">{user?.display_name || t("common.account")}</span>
-              </Menu.Trigger>
-              <Menu.Portal>
-                <Menu.Content className="pop" side="top" align="end">
-                  <Menu.Label className="lab">
-                    {user
-                      ? `@${user.username}${user.is_admin ? ` · ${t("roles.admin")}` : ""}`
-                      : t("sidebar.currentSession")}
-                  </Menu.Label>
-                  <Menu.Item
-                    className="it"
-                    onSelect={() => {
-                      setDrawer(false);
-                      setSettingsOpen(true);
-                    }}
-                  >
-                    <Icon name="gear" /> {t("common.settings")}
-                  </Menu.Item>
-                  <hr />
-                  <Menu.Item
-                    className="it del"
-                    onSelect={safe(async () => {
-                      const flushed = window.wikiFlushBlock?.() ?? state.current.raw;
-                      if (
-                        (state.current.dirty || flushed !== state.current.raw) &&
-                        !confirm(t("dialogs.discardBeforeSignOut"))
-                      )
-                        return;
-                      await api("/logout", { method: "POST" });
-                      chatSessions.clearAllPending();
-                      setCsrf(null);
-                      setUser(null);
-                      workspaceIdRef.current = null;
-                      setWorkspaceId(null);
-                      try {
-                        localStorage.removeItem("graphstead-workspace");
-                      } catch {}
-                      setWorkspaces([]);
-                      setSharedNotes([]);
-                      clearContext();
-                      api("/setup/status")
-                        .then((s) => {
-                          setSetupEnabled(s.enabled);
-                          setSignupEnabled(Boolean(s.signup_enabled));
-                        })
-                        .catch(() => {});
-                    })}
-                  >
-                    {t("common.signOut")}
-                  </Menu.Item>
-                </Menu.Content>
-              </Menu.Portal>
-            </Menu.Root>
+            {(() => {
+              const displayName = (user?.display_name || "").trim();
+              const username = (user?.username || "").trim();
+              const accountNameText = displayName || username || t("common.account");
+              const initialSource = displayName || username || "G";
+              const accountInitial = (Array.from(initialSource)[0] || "G").toUpperCase();
+              const accountRole =
+                workspaceRole ?? workspaces.find((w) => w.id === workspaceId)?.role ?? null;
+              return (
+                <Menu.Root>
+                  <Menu.Trigger className="btn account" aria-label={t("sidebar.accountMenuLabel")}>
+                    <span className="settings-avatar" aria-hidden="true">
+                      {accountInitial}
+                    </span>
+                    <span className="account-trigger-text">
+                      <span className="account-trigger-ws">{activeWorkspaceName}</span>
+                      <span className="account-trigger-user">{accountNameText}</span>
+                    </span>
+                    <span className="account-trigger-chev" aria-hidden="true">
+                      <Icon name="chev" />
+                    </span>
+                  </Menu.Trigger>
+                  <Menu.Portal>
+                    <Menu.Content
+                      className="pop account-menu"
+                      side="top"
+                      align="start"
+                      sideOffset={6}
+                      collisionPadding={8}
+                      onCloseAutoFocus={(e) => {
+                        if (accountMenuHandoffRef.current) {
+                          e.preventDefault();
+                          accountMenuHandoffRef.current = false;
+                        }
+                      }}
+                    >
+                      <Menu.Label className="account-menu-head">
+                        <span className="settings-avatar" aria-hidden="true">
+                          {accountInitial}
+                        </span>
+                        <div className="account-menu-head-text">
+                          <b>{activeWorkspaceName}</b>
+                          {accountRole && <span>{t(`roles.${accountRole}`)}</span>}
+                        </div>
+                      </Menu.Label>
+                      <Menu.Item className="it" onSelect={() => openSettingsFromAccount("general")}>
+                        <Icon name="gear" /> {t("common.settings")}
+                      </Menu.Item>
+                      {settingsCapabilities.owner && (
+                        <Menu.Item
+                          className="it"
+                          onSelect={() =>
+                            openSettingsFromAccount("members", {
+                              id: "members.invite",
+                              nestedTab: "members",
+                            })
+                          }
+                        >
+                          <Icon name="link" /> {t("sidebar.inviteMembers")}
+                        </Menu.Item>
+                      )}
+                      <Menu.Separator className="sep" />
+                      <Menu.Label className="account-menu-identity">
+                        {!displayName && !username ? (
+                          <span>{t("sidebar.currentSession")}</span>
+                        ) : (
+                          <>
+                            {displayName && <b>{displayName}</b>}
+                            {username && username !== displayName && <span>@{username}</span>}
+                          </>
+                        )}
+                      </Menu.Label>
+                      <Menu.RadioGroup value={workspaceId ?? ""}>
+                        {workspaces.map((w) => (
+                          <Menu.RadioItem
+                            key={w.id}
+                            value={w.id}
+                            textValue={w.name}
+                            className="it ws-item"
+                            onSelect={() => {
+                              if (w.id === workspaceId) return;
+                              void safe(async () => {
+                                const switched = await switchWorkspace(w.id);
+                                if (switched) setDrawer(false);
+                              })();
+                            }}
+                          >
+                            <span className="ws-item-name">{w.name}</span>
+                            <span className="ws-role-pill">{t(`roles.${w.role}`)}</span>
+                            <Menu.ItemIndicator className="ws-check">
+                              <Icon name="ok" />
+                            </Menu.ItemIndicator>
+                          </Menu.RadioItem>
+                        ))}
+                      </Menu.RadioGroup>
+                      {settingsCapabilities.signedIn && (
+                        <Menu.Item
+                          className="it"
+                          onSelect={() =>
+                            openSettingsFromAccount("workspace", { id: "workspace.create" })
+                          }
+                        >
+                          <Icon name="plus" /> {t("sidebar.newWorkspaceAction")}
+                        </Menu.Item>
+                      )}
+                      <Menu.Separator className="sep" />
+                      <Menu.Item
+                        className="it del"
+                        onSelect={safe(async () => {
+                          const flushed = window.wikiFlushBlock?.() ?? state.current.raw;
+                          if (
+                            (state.current.dirty || flushed !== state.current.raw) &&
+                            !confirm(t("dialogs.discardBeforeSignOut"))
+                          )
+                            return;
+                          await api("/logout", { method: "POST" });
+                          setDrawer(false);
+                          chatSessions.clearAllPending();
+                          setCsrf(null);
+                          setUser(null);
+                          workspaceIdRef.current = null;
+                          setWorkspaceId(null);
+                          try {
+                            localStorage.removeItem("graphstead-workspace");
+                          } catch {}
+                          setWorkspaces([]);
+                          setSharedNotes([]);
+                          clearContext();
+                          api("/setup/status")
+                            .then((s) => {
+                              setSetupEnabled(s.enabled);
+                              setSignupEnabled(Boolean(s.signup_enabled));
+                            })
+                            .catch(() => {});
+                        })}
+                      >
+                        {t("common.signOut")}
+                      </Menu.Item>
+                    </Menu.Content>
+                  </Menu.Portal>
+                </Menu.Root>
+              );
+            })()}
           </div>
         </footer>
       </div>
@@ -5244,18 +5353,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   onClick={() => openCommandSearch()}
                 />
                 <Button
-                  className="ai-top-btn"
-                  label={t("agent.railAgent")}
-                  onClick={() => {
-                    setFocusMode(false);
-                    setContextTab("agent");
-                    if (matchMedia("(max-width:699px)").matches) setSheet((prev) => !prev);
-                    else setContextClosed((prev) => (contextTab === "agent" ? !prev : false));
-                  }}
-                >
-                  <Icon name="spark" /> {t("agent.tabLabel")}
-                </Button>
-                <Button
                   className="icon"
                   icon="panelRight"
                   data-context-toggle="true"
@@ -5432,6 +5529,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         onOpenChange={setDrawer}
         title={t("sidebar.drawerTitle")}
         className="drawer"
+        onCloseFocus={() => {
+          if (pendingToc.current) return focusTocSelection();
+          if (drawerSettingsHandoffRef.current) {
+            drawerSettingsHandoffRef.current = false;
+            return true;
+          }
+          return false;
+        }}
       >
         {navigation("drawer")}
       </Modal>
@@ -5535,6 +5640,32 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             e.preventDefault();
             setSettingsSearchQuery("");
           }
+        }}
+        onCloseFocus={() => {
+          if (designFocusRef.current) {
+            designFocusRef.current = false;
+            accountReturnRef.current = null;
+            const heading = document.querySelector<HTMLElement>(".ds h1");
+            if (heading) {
+              heading.focus({ preventScroll: true });
+            } else {
+              requestAnimationFrame(() =>
+                document.querySelector<HTMLElement>(".ds h1")?.focus({ preventScroll: true }),
+              );
+            }
+            return true;
+          }
+          if (shareOpenRef.current) {
+            accountReturnRef.current = null;
+            return true;
+          }
+          const target = accountReturnRef.current;
+          accountReturnRef.current = null;
+          if (target && target.isConnected && target.getClientRects().length > 0) {
+            target.focus();
+            return true;
+          }
+          return false;
         }}
         title={t("settings.modalTitle")}
         className="dlg settings-dlg"
@@ -5668,14 +5799,28 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   <b>{t("settings.appearanceHeading")}</b>
                   <p>{t("settings.appearanceDescription")}</p>
                 </div>
-                <Button
-                  className="line"
-                  data-setting-id="general.theme"
-                  icon={theme === "dark" ? "sun" : "moon"}
-                  onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
-                >
-                  {theme === "dark" ? t("theme.useLight") : t("theme.useDark")}
-                </Button>
+                <div className="settings-inline-actions">
+                  <div className="lang-seg" data-setting-id="general.theme" tabIndex={-1}>
+                    <Segment
+                      value={theme}
+                      onChange={(value) => setTheme(value as "light" | "dark")}
+                      label={t("settings.appearanceHeading")}
+                      items={[
+                        ["light", t("theme.light")],
+                        ["dark", t("theme.dark")],
+                      ]}
+                    />
+                  </div>
+                  <Button
+                    type="button"
+                    className="line"
+                    icon="palette"
+                    data-setting-id="general.designSystem"
+                    onClick={openDesign}
+                  >
+                    {t("sidebar.designSystem")}
+                  </Button>
+                </div>
               </div>
             </Tabs.Content>
 

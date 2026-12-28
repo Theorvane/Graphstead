@@ -28,16 +28,54 @@ class AgentApiTests(unittest.TestCase):
         self.assertIn("Summary", insertable)
 
     def test_validate_provider_settings_bounds_and_schemes(self):
-        self.assertEqual(
-            validate_provider_settings(
-                {"enabled": True, "base_url": "http://localhost:11434/v1/", "api_key": ""}
-            ),
-            (True, "http://localhost:11434/v1", ""),
+        local = validate_provider_settings(
+            {
+                "kind": "ollama",
+                "base_url": "http://localhost:11434/v1/",
+                "api_key": "",
+                "expected_config_id": None,
+            }
         )
+        self.assertEqual(local["kind"], "ollama")
+        self.assertEqual(local["name"], "Ollama")
+        self.assertEqual(local["base_url"], "http://localhost:11434/v1")
+        self.assertEqual(local["api_key"], "")
+        self.assertIsNone(local["provider_id"])
+        fixed = validate_provider_settings(
+            {"kind": "openai", "api_key": "fixture-key", "expected_config_id": None}
+        )
+        self.assertEqual(fixed["name"], "OpenAI")
+        self.assertEqual(fixed["base_url"], "https://api.openai.com/v1")
+        self.assertEqual(fixed["api_key"], "fixture-key")
+        with self.assertRaises(ValueError):
+            validate_provider_settings(
+                {
+                    "kind": "openai",
+                    "api_key": "fixture-key",
+                    "base_url": "https://api.openai.com/v1",
+                    "expected_config_id": None,
+                }
+            )
         with self.assertRaises(ValueError):
             validate_provider_settings({"enabled": True, "base_url": "", "model": "gpt"})
         with self.assertRaises(ValueError):
-            validate_provider_settings({"enabled": True, "base_url": "file:///etc/passwd"})
+            validate_provider_settings(
+                {
+                    "kind": "custom",
+                    "name": "Team",
+                    "base_url": "file:///etc/passwd",
+                    "expected_config_id": None,
+                }
+            )
+        with self.assertRaises(ValueError):
+            validate_provider_settings(
+                {
+                    "kind": "custom",
+                    "name": "OpenAI",
+                    "base_url": "https://example.invalid/v1",
+                    "expected_config_id": None,
+                }
+            )
 
 
 if __name__ == "__main__":

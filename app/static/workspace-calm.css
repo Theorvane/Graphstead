@@ -30,11 +30,6 @@ a.btn:hover { color: var(--ink); }
 .tree [aria-current=page] > .r > span:has(> .ic):not(.folder-chevron):not(.page-emoji) .ic { color: var(--out); }
 .row-action, .page-expander { color: var(--ink-2); }
 .nav-footer-bar { flex-direction: column; align-items: stretch; gap: 4px; }
-.nav-footer-bar .org { flex: 0 0 auto; width: 100%; min-height: 30px; padding-inline: 8px; border-radius: 6px; font-size: 13px; font-weight: 450; justify-content: flex-start; color: var(--ink-2); }
-.nav-footer-bar .org:hover { background: var(--hover); color: var(--ink); }
-.nav-footer-bar .org .ic { width: 16px; height: 16px; color: var(--ink-2); }
-.nav-footer-bar .org[aria-current=page] { background: var(--active); color: var(--ink); font-weight: 600; border-radius: 2px 6px 6px 2px; box-shadow: inset 2px 0 var(--out); }
-.nav-footer-bar .org[aria-current=page] .ic { color: var(--out); }
 .sidebar-resize:hover, .sidebar-resize:focus-visible { background: linear-gradient(var(--out), var(--out)) center / 2px 100% no-repeat; }
 
 /* Document chrome */
@@ -122,9 +117,6 @@ a.btn:hover { color: var(--ink); }
 @media (pointer: coarse) {
   .blk:not(.edit) > .block-gutter { margin-block: -8px; }
   .block-gutter button, .blk .block-gutter .kind { width: 40px; min-width: 40px; height: 44px; }
-}
-@media (pointer: coarse), (max-width: 699px) {
-  .nav-footer-bar .org { min-height: 40px; }
 }
 @media (max-width: 699px) {
   .drawer .nav { padding-inline: 12px; }

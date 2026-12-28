@@ -284,7 +284,16 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
     def test_response_gate_allows_unrelated_write_but_rechecks_membership(self):
         with self.db() as c:
             c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer')", (DEFAULT,self.uid))
-            c.execute("INSERT INTO user_agent_settings(user_id,base_url,model) VALUES(%s,'https://example.invalid','sample')", (self.uid,))
+            pid = c.execute(
+                "INSERT INTO user_agent_providers(user_id,kind,name,base_url) "
+                "VALUES(%s,'custom','Custom 1','https://example.invalid') RETURNING provider_id",
+                (self.uid,),
+            ).fetchone()['provider_id']
+            c.execute(
+                "INSERT INTO user_agent_settings(user_id,base_url,model,provider_id) "
+                "VALUES(%s,'https://example.invalid','sample',%s)",
+                (self.uid, pid),
+            )
 
         def user(request: Request):
             return {'scope': AccessScope(Principal(self.uid,DEFAULT),state=request.scope['state'])}

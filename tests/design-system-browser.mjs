@@ -53,19 +53,28 @@ await Promise.all([[1440, 900], [390, 844]].flatMap(([width, height]) => ["light
   };
   const openDesign = async () => {
     if (mobile) await page.click('[aria-label="Toggle sidebar"]');
-    await page.locator(`${mobile ? ".drawer" : "#side"} button:has-text("Design system")`).click();
+    await page.locator(`${mobile ? ".drawer" : "#side"} .account:visible`).first().click();
+    await page.locator('.pop.account-menu [role="menuitem"]').filter({ hasText: "Settings" }).click();
+    await page.waitForSelector(".settings-dlg");
+    await page.getByRole("tab", { name: "Preferences", exact: true }).click();
+    await page.locator('.settings-dlg [data-setting-id="general.designSystem"]').click();
+    await page.waitForSelector(".settings-dlg", { state: "hidden" });
+    if (mobile) await page.waitForSelector(".drawer", { state: "hidden" });
     await page.waitForSelector(".ds");
   };
   await page.goto(`${origin}/?note=${note}`);
   await page.waitForSelector(".blk [data-block-body]");
   await page.waitForTimeout(400);
   await sweep("workspace");
+  check(`${name} no direct footer design action`, await page.locator('.nav footer button:has-text("Design system")').count() === 0);
 
   // Unsaved title edits must survive a visit to the design view.
   const draft = (await page.inputValue("#note-title")) + " draft";
   await page.fill("#note-title", draft);
   await openDesign();
-  check(`${name} design entry is current`, await page.locator('.nav footer [aria-current="page"]').count() >= 1 || mobile);
+  check(`${name} design entry is current`, (await page.locator('.crumb-title[aria-current="page"]').textContent())?.trim() === "Design system");
+  check(`${name} design heading owns focus`, await page.evaluate(() => document.activeElement?.matches(".ds h1")));
+  check(`${name} focus left hidden dialog`, await page.evaluate(() => !document.activeElement?.closest(".settings-dlg")));
   check(`${name} pages are not marked current`, await page.locator('.doc[aria-current="page"]').count() === 0);
   check(`${name} unsaved Save stays reachable`, await page.locator(".save").isVisible());
   await page.getByRole("button", { name: "Back to page" }).click();

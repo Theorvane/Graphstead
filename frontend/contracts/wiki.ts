@@ -452,23 +452,41 @@ export interface AgentModelItem {
   default_effort: ReasoningEffort | null;
   efforts: ReasoningEffort[];
 }
+export type AgentProviderKind = "openai" | "gemini" | "ollama" | "lmstudio" | "codex" | "custom";
+export interface AgentProvider {
+  provider_id: string;
+  provider_rev: string;
+  kind: AgentProviderKind;
+  name: string;
+  base_url: string;
+  has_api_key: boolean;
+}
 export interface AgentSettings {
   enabled: boolean;
-  base_url: string;
-  model: string;
-  has_api_key: boolean;
-  reasoning_effort: ReasoningEffort | null;
+  provider_id: string | null;
   config_id: string | null;
+  base_url: string;
+  has_api_key: boolean;
+  model: string;
+  reasoning_effort: ReasoningEffort | null;
+  providers: AgentProvider[];
 }
 export interface AgentSelectionUpdate {
   expected_config_id: string;
+  provider_id: string;
+  expected_provider_rev: string;
   model: string;
   reasoning_effort: ReasoningEffort | null;
 }
-/** Live chat models selectable for the account connection; the saved model is first if listed. */
 export interface AgentModelList {
-  models: string[];
-  items: AgentModelItem[];
+  config_id: string | null;
+  groups: {
+    provider_id: string;
+    provider_rev: string;
+    name: string;
+    items: AgentModelItem[];
+    error: string | null;
+  }[];
 }
 /** Per-request model choice; explicit engine keeps UI and server in sync. */
 export type AgentModelChoice =

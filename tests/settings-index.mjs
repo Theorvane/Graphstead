@@ -19,3 +19,14 @@ test("bilingual keywords and normalization",()=>{
  assert(searchSettings(q.normalize("NFD"),{...owner,global:true},labels).some(x=>x.id===id),q);
  assert.deepEqual(searchSettings("invite",viewer,labels),[]);
 });
+test("design system search and original theme order",()=>{
+ const caps={signedIn:true,member:true};
+ assert(!allowedSettings({}).some(e=>e.id==="general.designSystem"));
+ assert(ids(caps).includes("general.designSystem"));
+ for(const q of ["디자인 시스템","디자인시스템","Design system","design"]){
+  for(const form of [q,q.normalize("NFD")])
+   assert(searchSettings(form,caps,labels).some(x=>x.id==="general.designSystem"),form);
+ }
+ for(const q of ["theme","테마","외관","appearance"])
+  assert.equal(searchSettings(q,caps,labels)[0].id,"general.theme",q);
+});

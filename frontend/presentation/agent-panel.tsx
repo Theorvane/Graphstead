@@ -7,6 +7,8 @@ import type {
   AgentModelChoice,
   AgentModelItem,
   AgentModelList,
+  AgentProvider,
+  AgentProviderKind,
   AgentRecoverResponse,
   AgentRunResponse,
   AgentSettings,
@@ -293,54 +295,129 @@ export function AgentPanel({
     if (code === "limit") return t("agent.sessionLimit");
     return code ? t("agent.sessionsUnavailable") : "";
   };
+  const savedProviderId = agentCfg?.enabled ? (agentCfg.provider_id ?? "") : "";
   const savedModel = agentCfg?.enabled && agentCfg.model ? agentCfg.model : "";
   const savedEffort: ReasoningEffort | null = savedModel
     ? (agentCfg?.reasoning_effort ?? null)
     : null;
-  const providerReady = Boolean(agentCfg?.enabled && agentCfg.config_id);
-  const [items, setItems] = useState<AgentModelItem[] | null>(null);
+  const providerReady = Boolean(agentCfg?.enabled && agentCfg.config_id && savedProviderId);
+  const [groups, setGroups] = useState<AgentModelList["groups"] | null>(null);
   const [modelsLoading, setModelsLoading] = useState(false);
-  const [modelsError, setModelsError] = useState(false);
+  const [modelsError, setModelsError] = useState("");
   const [selectionBusy, setSelectionBusy] = useState(false);
   const [selectionError, setSelectionError] = useState("");
   const [modelQuery, setModelQuery] = useState("");
   const [previewEffort, setPreviewEffort] = useState<ReasoningEffort | "" | null>(null);
   const modelsKeyRef = useRef("");
   const modelsAbort = useRef<AbortController | null>(null);
+  const modelsInFlightRef = useRef(false);
+  const pendingModelsKeyRef = useRef<string | null>(null);
+  const settingsReloadRef = useRef(false);
+  const mismatchReloadKeyRef = useRef("");
   const selectionAbort = useRef<AbortController | null>(null);
   const selectionSeq = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const cfgKey = agentCfg?.enabled ? `${settingsVersion}:${agentCfg.config_id ?? ""}` : "";
+  const cfgRef = useRef<AgentSettings | null>(agentCfg);
+  cfgRef.current = agentCfg;
 
-  const activeItem = items?.find((it) => it.id === savedModel) ?? null;
-  const duplicateLabels = new Set<string>();
-  if (items) {
-    const counts = new Map<string, number>();
-    for (const it of items) counts.set(it.label, (counts.get(it.label) ?? 0) + 1);
-    for (const [label, count] of counts) if (count > 1) duplicateLabels.add(label);
-  }
-  const formatItemLabel = (item: AgentModelItem) =>
-    duplicateLabels.has(item.label) ? `${item.label} (${item.id})` : item.label;
+  const modelKeyErrorText = (err: unknown) =>
+    err instanceof Error && err.message === "agent_encryption_key_unavailable"
+      ? t("agent.serverKeyUnavailable")
+      : err instanceof Error && err.message === "agent_credential_unreadable"
+        ? t("agent.credentialUnreadable")
+        : "";
+  const providerDisplayName = (provider: { kind?: AgentProviderKind; name: string }) =>
+    provider.kind === "codex" ? t("agent.codexProvider") : provider.name;
+  const providerLabelFor = (providerId: string) => {
+    const known = (agentCfg?.providers || []).find((p) => p.provider_id === providerId);
+    if (known) return providerDisplayName(known);
+    const group = (groups || []).find((g) => g.provider_id === providerId);
+    if (group) return group.name === "ChatGPT" ? t("agent.codexProvider") : group.name;
+    return t("agent.compatible");
+  };
+  const modelsKeyFor = (cfg: AgentSettings | null) => {
+    if (!cfg?.enabled) return "";
+    const pairs = (cfg.providers || [])
+      .map((p) => `${p.provider_id}:${p.provider_rev}`)
+      .sort()
+      .join(",");
+    return `${settingsVersion}:${cfg.config_id ?? ""}:${cfg.provider_id ?? ""}:${cfg.model ?? ""}:${pairs}`;
+  };
+  const savedProvider =
+    (agentCfg?.providers || []).find((p) => p.provider_id === savedProviderId) ?? null;
+  const activeGroup = savedProviderId
+    ? ((groups || []).find((g) => g.provider_id === savedProviderId) ?? null)
+    : null;
+  const activeItem = savedModel
+    ? (activeGroup?.items.find((it) => it.id === savedModel) ?? null)
+    : null;
+  const formatItemLabel = (group: AgentModelList["groups"][number], item: AgentModelItem) => {
+    const count = group.items.filter((it) => it.label === item.label).length;
+    return count > 1 ? `${item.label} (${item.id})` : item.label;
+  };
   const effortLabel = (eff: ReasoningEffort) => t(`agent.effort_${eff}`);
+  const selectedProviderLabel = savedModel
+    ? savedProvider
+      ? providerDisplayName(savedProvider)
+      : providerLabelFor(savedProviderId)
+    : "";
   const modelBaseLabel = !savedModel
     ? t("agent.noModel")
-    : activeItem
-      ? formatItemLabel(activeItem)
+    : activeItem && activeGroup
+      ? formatItemLabel(activeGroup, activeItem)
       : savedModel;
+  const comboLabel = savedModel ? `${selectedProviderLabel} · ${modelBaseLabel}` : modelBaseLabel;
   const visibleEffortLabel =
     savedModel && savedEffort && (!activeItem || activeItem.efforts.includes(savedEffort))
       ? effortLabel(savedEffort)
       : "";
-  const model = visibleEffortLabel ? `${modelBaseLabel} ${visibleEffortLabel}` : modelBaseLabel;
-  const modelValue = savedModel ? "m:" + savedModel : "";
+  const model = visibleEffortLabel ? `${comboLabel} ${visibleEffortLabel}` : comboLabel;
+  const modelValue =
+    savedModel && savedProviderId ? JSON.stringify([savedProviderId, savedModel]) : "";
   const normalizedQuery = modelQuery.trim().toLowerCase();
-  const filteredItems = (items ?? []).filter((item) => {
-    if (!normalizedQuery) return true;
-    return (
-      item.label.toLowerCase().includes(normalizedQuery) ||
-      item.id.toLowerCase().includes(normalizedQuery)
-    );
-  });
+  const groupRows = (groups || [])
+    .map((group) => {
+      const label = providerLabelFor(group.provider_id);
+      const providerHit =
+        !normalizedQuery ||
+        label.toLowerCase().includes(normalizedQuery) ||
+        group.name.toLowerCase().includes(normalizedQuery) ||
+        group.provider_id.toLowerCase().includes(normalizedQuery);
+      const visibleItems =
+        !normalizedQuery || providerHit
+          ? group.items
+          : group.items.filter(
+              (item) =>
+                item.label.toLowerCase().includes(normalizedQuery) ||
+                item.id.toLowerCase().includes(normalizedQuery),
+            );
+      return { group, label, providerHit, items: visibleItems };
+    })
+    .filter((row) => !normalizedQuery || row.items.length > 0 || row.providerHit);
+  const totalModels = (groups || []).reduce((sum, g) => sum + g.items.length, 0);
+  const matchCount = groupRows.reduce((sum, row) => sum + row.items.length, 0);
+  const groupErrorText = (code: string) => {
+    if (code === "agent_encryption_key_unavailable") return t("agent.serverKeyUnavailable");
+    if (code === "agent_credential_unreadable") return t("agent.credentialUnreadable");
+    const reasons: Record<string, string> = {
+      bridge: t("agent.bridgeOffline"),
+      login: t("agent.codexLogin"),
+      auth: t("agent.testAuth"),
+      quota: t("agent.testQuota"),
+      unavailable: t("agent.unavailable"),
+      timeout: t("agent.testTimeout"),
+      network: t("agent.testNetwork"),
+      provider: t("agent.discoveryFailed"),
+      model: t("agent.noModels"),
+      format: t("agent.testMismatch"),
+      endpoint: t("agent.testNetwork"),
+      ineligible: t("agent.ineligible"),
+      incomplete: t("agent.incomplete"),
+      request: t("agent.testModel"),
+      effort: t("agent.effortUnavailable"),
+    };
+    return reasons[code] || t("agent.discoveryFailed");
+  };
   const effortStops: (ReasoningEffort | null)[] =
     activeItem && activeItem.efforts.length > 0 ? [null, ...activeItem.efforts] : [];
   const committedEffort =
@@ -349,79 +426,123 @@ export function AgentPanel({
     previewEffort === null ? committedEffort : previewEffort === "" ? null : previewEffort;
   const activeStopIdx = Math.max(0, effortStops.indexOf(displayedEffort));
   const displayedEffortText = displayedEffort ? effortLabel(displayedEffort) : t("agent.automatic");
+  const changesLocked = running || selectionBusy || recoveringPending || Boolean(activePending);
 
-  useEffect(() => {
-    let active = true;
-    modelsAbort.current?.abort();
-    modelsAbort.current = null;
-    selectionAbort.current?.abort();
-    selectionAbort.current = null;
-    selectionSeq.current++;
-    setSelectionBusy(false);
-    setSelectionError("");
-    setItems(null);
-    setModelsLoading(false);
-    setModelsError(false);
-    modelsKeyRef.current = "";
-    if (settingsVersion !== settingsSeenRef.current) {
-      settingsSeenRef.current = settingsVersion;
-      setModelChoice(null);
+  async function reloadSettingsOnce() {
+    if (settingsReloadRef.current) return;
+    settingsReloadRef.current = true;
+    try {
+      const fresh = await api<AgentSettings>("/agent/settings");
+      cfgRef.current = fresh;
+      setAgentCfg(fresh);
+      if (fresh.enabled) {
+        loadModelsFor(modelsKeyFor(fresh), true);
+      } else {
+        setGroups(null);
+        setModelsError("");
+      }
+    } catch {
+      setModelsError("discovery");
+    } finally {
+      settingsReloadRef.current = false;
     }
-    void api<AgentSettings>("/agent/settings")
-      .then((next) => {
-        if (!active) return;
-        setAgentCfg(next);
-        if (next.enabled) {
-          void loadModelsFor(`${settingsVersion}:${next.config_id ?? ""}`, true);
-        }
-      })
-      .catch(() => {});
-    return () => {
-      active = false;
-      modelsAbort.current?.abort();
-      selectionAbort.current?.abort();
-    };
-  }, [settingsVersion]);
+  }
 
   function loadModelsFor(key: string, force = false) {
     if (!key) return;
-    if (!force && (modelsKeyRef.current === key || modelsLoading)) return;
-    modelsAbort.current?.abort();
+    if (modelsInFlightRef.current) {
+      pendingModelsKeyRef.current = key;
+      return;
+    }
+    if (!force && modelsKeyRef.current === key) return;
+    if (modelsKeyFor(cfgRef.current) !== key) return;
+    modelsInFlightRef.current = true;
+    modelsKeyRef.current = key;
+    pendingModelsKeyRef.current = null;
     const ctrl = new AbortController();
     modelsAbort.current = ctrl;
-    modelsKeyRef.current = key;
     setModelsLoading(true);
-    setModelsError(false);
+    setModelsError("");
     void api<AgentModelList>("/agent/models", { signal: ctrl.signal })
       .then((next) => {
-        if (ctrl.signal.aborted || modelsKeyRef.current !== key) return;
-        const list = Array.isArray(next.items)
-          ? next.items
-          : (next.models || []).map((id) => ({
-              id,
-              label: id,
-              default_effort: null,
-              efforts: [],
-            }));
-        setItems(list);
-        setModelsLoading(false);
+        if (ctrl.signal.aborted) return;
+        const snap = cfgRef.current;
+        if (modelsKeyFor(snap) !== key) return;
+        const providers = snap?.providers || [];
+        const providerMap = new Map(providers.map((p) => [p.provider_id, p]));
+        const nextGroups = Array.isArray(next?.groups) ? next.groups : [];
+        const mismatch =
+          (next?.config_id ?? null) !== (snap?.config_id ?? null) ||
+          nextGroups.length !== providers.length ||
+          nextGroups.some((g) => {
+            const p = providerMap.get(g.provider_id);
+            return !p || p.provider_rev !== g.provider_rev || p.name !== g.name;
+          });
+        if (mismatch) {
+          setGroups(null);
+          modelsKeyRef.current = "";
+          if (mismatchReloadKeyRef.current !== key) {
+            mismatchReloadKeyRef.current = key;
+            void reloadSettingsOnce();
+          } else {
+            setModelsError("discovery");
+          }
+          return;
+        }
+        setGroups(nextGroups);
       })
-      .catch(() => {
-        if (ctrl.signal.aborted || modelsKeyRef.current !== key) return;
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        if (modelsKeyFor(cfgRef.current) !== key) return;
         modelsKeyRef.current = "";
-        setItems(null);
+        setGroups(null);
+        if (err instanceof Error && err.message === "agent_encryption_key_unavailable") {
+          setModelsError("agent_encryption_key_unavailable");
+        } else if (err instanceof Error && err.message === "agent_credential_unreadable") {
+          setModelsError("agent_credential_unreadable");
+        } else if (
+          err &&
+          typeof err === "object" &&
+          "status" in err &&
+          (err as { status?: number }).status === 429
+        ) {
+          setModelsError("busy");
+        } else {
+          setModelsError("discovery");
+        }
+      })
+      .finally(() => {
+        modelsInFlightRef.current = false;
+        if (modelsAbort.current === ctrl) modelsAbort.current = null;
         setModelsLoading(false);
-        setModelsError(true);
+        const pending = pendingModelsKeyRef.current;
+        pendingModelsKeyRef.current = null;
+        if (pending && pending !== key && pending === modelsKeyFor(cfgRef.current)) {
+          loadModelsFor(pending, true);
+        }
       });
   }
 
   function loadModels(force = false) {
-    if (!providerReady) return;
-    loadModelsFor(cfgKey, force);
+    const key = modelsKeyFor(cfgRef.current);
+    if (!key) return;
+    loadModelsFor(key, force);
   }
 
-  async function saveSelection(nextModel: string, nextEffort: ReasoningEffort | null) {
-    if (!agentCfg?.config_id || selectionBusy) return;
+  async function saveSelection(
+    providerId: string,
+    nextModel: string,
+    nextEffort: ReasoningEffort | null,
+  ) {
+    const cfgNow = cfgRef.current;
+    if (!cfgNow?.config_id || selectionBusy || !providerId) return;
+    const provider = (cfgNow.providers || []).find((p) => p.provider_id === providerId);
+    if (!provider) {
+      setSelectionError(t("agent.settingsChanged"));
+      void reloadSettingsOnce();
+      return;
+    }
+    if (!nextModel && (cfgNow.provider_id !== providerId || nextEffort !== null)) return;
     const seq = ++selectionSeq.current;
     selectionAbort.current?.abort();
     const ctrl = new AbortController();
@@ -433,26 +554,40 @@ export function AgentPanel({
         method: "PUT",
         signal: ctrl.signal,
         body: {
-          expected_config_id: agentCfg.config_id,
+          expected_config_id: cfgNow.config_id,
+          provider_id: providerId,
+          expected_provider_rev: provider.provider_rev,
           model: nextModel,
           reasoning_effort: nextEffort,
         },
       });
       if (ctrl.signal.aborted || seq !== selectionSeq.current) return;
+      cfgRef.current = updated;
       setAgentCfg(updated);
       setModelChoice(null);
     } catch (err) {
       if (ctrl.signal.aborted || seq !== selectionSeq.current) return;
       const status =
         err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      const keyText = modelKeyErrorText(err);
+      setSelectionError(
+        keyText ||
+          (err instanceof Error && err.message === "agent_settings_changed"
+            ? t("agent.settingsChanged")
+            : t("agent.selectionFailed")),
+      );
       if (status === 409) {
         void api<AgentSettings>("/agent/settings")
           .then((fresh) => {
-            if (seq === selectionSeq.current) setAgentCfg(fresh);
+            if (seq !== selectionSeq.current) return;
+            cfgRef.current = fresh;
+            setAgentCfg(fresh);
+            modelsKeyRef.current = "";
+            mismatchReloadKeyRef.current = "";
+            if (fresh.enabled) loadModelsFor(modelsKeyFor(fresh), true);
           })
           .catch(() => {});
       }
-      setSelectionError(t("agent.selectionFailed"));
     } finally {
       if (seq === selectionSeq.current) {
         selectionAbort.current = null;
@@ -462,18 +597,30 @@ export function AgentPanel({
   }
 
   function chooseModel(value: string) {
-    if (!value.startsWith("m:")) return;
-    const id = value.slice(2);
-    if (!id || id === savedModel) return;
-    void saveSelection(id, null);
+    if (!value || selectionBusy) return;
+    let providerId = "";
+    let modelId = "";
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) {
+        providerId = String(parsed[0] || "");
+        modelId = String(parsed[1] || "");
+      }
+    } catch {
+      return;
+    }
+    if (!providerId || !modelId) return;
+    if (providerId === savedProviderId && modelId === savedModel) return;
+    setPreviewEffort(null);
+    void saveSelection(providerId, modelId, null);
   }
 
   function chooseEffort(value: string) {
-    if (!savedModel) return;
+    if (!savedModel || !savedProviderId) return;
     const nextEffort = (value || null) as ReasoningEffort | null;
     setPreviewEffort(null);
     if (nextEffort === savedEffort) return;
-    void saveSelection(savedModel, nextEffort);
+    void saveSelection(savedProviderId, savedModel, nextEffort);
   }
 
   function commitSliderIndex(index: number) {
@@ -482,6 +629,49 @@ export function AgentPanel({
     const nextEffort = effortStops[clamped] ?? null;
     chooseEffort(nextEffort ?? "");
   }
+
+  useEffect(() => {
+    let active = true;
+    selectionAbort.current?.abort();
+    selectionAbort.current = null;
+    selectionSeq.current++;
+    setSelectionBusy(false);
+    setSelectionError("");
+    setGroups(null);
+    setModelsError("");
+    setPreviewEffort(null);
+    modelsKeyRef.current = "";
+    mismatchReloadKeyRef.current = "";
+    pendingModelsKeyRef.current = null;
+    if (!modelsInFlightRef.current) setModelsLoading(false);
+    if (settingsVersion !== settingsSeenRef.current) {
+      settingsSeenRef.current = settingsVersion;
+      setModelChoice(null);
+    }
+    void api<AgentSettings>("/agent/settings")
+      .then((next) => {
+        if (!active) return;
+        cfgRef.current = next;
+        setAgentCfg(next);
+        if (next.enabled) {
+          void loadModelsFor(modelsKeyFor(next), true);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [settingsVersion]);
+
+  useEffect(
+    () => () => {
+      modelsAbort.current?.abort();
+      selectionAbort.current?.abort();
+      modelsInFlightRef.current = false;
+      pendingModelsKeyRef.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -550,11 +740,20 @@ export function AgentPanel({
       if (!stillCurrent()) return;
       const status =
         err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      const keyText = modelKeyErrorText(err);
       if (status === 409) {
         void sessions.openSession(sid);
-        setPendingRecoveryError(t("agent.sessionStale"));
+        const changed =
+          err instanceof Error &&
+          (err.message.includes("Agent settings changed") ||
+            err.message === "agent_settings_changed");
+        setPendingRecoveryError(
+          changed ? t("agent.recoveryConfigChanged") : t("agent.sessionStale"),
+        );
       } else if (status === 404) {
         setPendingRecoveryError(t("agent.sessionExpired"));
+      } else if (keyText) {
+        setPendingRecoveryError(keyText);
       } else {
         setPendingRecoveryError(t("agent.pendingRecoveryFailed"));
       }
@@ -1007,19 +1206,35 @@ export function AgentPanel({
             ? (err as { status?: number }).status
             : 0;
         const rawMsg = errorMessage(err, (k) => t(k));
+        const keyText = modelKeyErrorText(err);
         if (status === 409) {
           void sessions.openSession(sidAtStart);
+          mismatchReloadKeyRef.current = "";
+          void api<AgentSettings>("/agent/settings")
+            .then((fresh) => {
+              if (pending.current !== controller) return;
+              cfgRef.current = fresh;
+              setAgentCfg(fresh);
+              modelsKeyRef.current = "";
+              if (fresh.enabled) loadModelsFor(modelsKeyFor(fresh), true);
+            })
+            .catch(() => {});
         }
         const error =
           controller.signal.aborted || stopRequestedRef.current === controller
             ? t("agent.interrupted")
-            : rawMsg === "session_busy"
-              ? t("agent.sessionBusy")
-              : rawMsg === "session_stale"
-                ? t("agent.sessionStale")
-                : rawMsg === "chat_unavailable"
-                  ? t("agent.sessionsUnavailable")
-                  : rawMsg;
+            : keyText
+              ? keyText
+              : rawMsg === "session_busy"
+                ? t("agent.sessionBusy")
+                : rawMsg === "session_stale"
+                  ? t("agent.sessionStale")
+                  : rawMsg === "chat_unavailable"
+                    ? t("agent.sessionsUnavailable")
+                    : rawMsg === "agent_settings_changed" ||
+                        rawMsg.includes("Agent settings changed")
+                      ? t("agent.settingsChanged")
+                      : rawMsg;
         setMessages((prev) => [
           ...prev.filter((m) => !(m.turnId === turnId && m.error)),
           { id: `err-${Date.now()}-${turnId}`, turnId, role: "assistant", error, createdAt: "" },
@@ -1027,10 +1242,11 @@ export function AgentPanel({
       }
     } catch (err) {
       if (pending.current !== controller) return;
+      const keyText = modelKeyErrorText(err);
       const error =
         controller.signal.aborted || stopRequestedRef.current === controller
           ? t("agent.interrupted")
-          : errorMessage(err, (k) => t(k));
+          : keyText || errorMessage(err, (k) => t(k));
       setMessages((prev) => [
         ...prev,
         { id: "err-" + Date.now(), role: "assistant", error, createdAt: "" },
@@ -1648,6 +1864,7 @@ export function AgentPanel({
               onOpenChange={(open) => {
                 if (open) {
                   setPreviewEffort(null);
+                  mismatchReloadKeyRef.current = "";
                   loadModels();
                   requestAnimationFrame(() => searchInputRef.current?.focus());
                 } else {
@@ -1658,11 +1875,11 @@ export function AgentPanel({
             >
               <Menu.Trigger
                 className="agent-composer-model"
-                disabled={running || selectionBusy}
+                disabled={changesLocked}
                 title={t("agent.modelMenu")}
                 aria-label={`${t("agent.modelMenu")}: ${model}`}
               >
-                <span className="agent-composer-model-name">{modelBaseLabel}</span>
+                <span className="agent-composer-model-name">{comboLabel}</span>
                 {visibleEffortLabel && (
                   <span className="agent-composer-model-effort">{visibleEffortLabel}</span>
                 )}
@@ -1689,14 +1906,18 @@ export function AgentPanel({
                       type="text"
                       className="agent-model-search-input"
                       value={modelQuery}
-                      placeholder={t("agent.searchModels")}
-                      aria-label={t("agent.searchModels")}
+                      placeholder={t("agent.searchProvidersModels")}
+                      aria-label={t("agent.searchProvidersModels")}
                       onChange={(e) => setModelQuery(e.target.value)}
                       onKeyDown={(e) => {
                         if (isComposing(e)) return;
-                        if (e.key === "Enter" && filteredItems.length === 1) {
-                          e.preventDefault();
-                          chooseModel("m:" + filteredItems[0].id);
+                        if (e.key === "Enter" && matchCount === 1) {
+                          const only = groupRows.find((row) => row.items.length === 1);
+                          if (only) {
+                            e.preventDefault();
+                            const item = only.items[0];
+                            chooseModel(JSON.stringify([only.group.provider_id, item.id]));
+                          }
                         }
                       }}
                     />
@@ -1732,38 +1953,76 @@ export function AgentPanel({
                         {selectionError}
                       </Menu.Item>
                     )}
-                    <Menu.RadioGroup value={modelValue} onValueChange={chooseModel}>
-                      {filteredItems.map((item) => (
-                        <Menu.RadioItem
-                          key={item.id}
-                          className={
-                            "it agent-model-row" + (item.id === savedModel ? " is-selected" : "")
-                          }
-                          value={"m:" + item.id}
-                          disabled={selectionBusy}
-                        >
-                          <Icon name="spark" />
-                          <span>{formatItemLabel(item)}</span>
-                          <Menu.ItemIndicator className="agent-model-check">
-                            <Icon name="ok" />
-                          </Menu.ItemIndicator>
-                        </Menu.RadioItem>
-                      ))}
-                    </Menu.RadioGroup>
-                    {modelsLoading && (
+                    {!providerReady && (
+                      <Menu.Item className="it agent-model-status" disabled>
+                        {t("agent.noModels")}
+                      </Menu.Item>
+                    )}
+                    {providerReady && (
+                      <Menu.RadioGroup value={modelValue} onValueChange={chooseModel}>
+                        {groupRows.map(({ group, label, items: groupItems }) => (
+                          <React.Fragment key={group.provider_id}>
+                            <Menu.Label className="agent-model-group-label">{label}</Menu.Label>
+                            {groupItems.map((item) => {
+                              const rowValue = JSON.stringify([group.provider_id, item.id]);
+                              const selected =
+                                group.provider_id === savedProviderId && item.id === savedModel;
+                              return (
+                                <Menu.RadioItem
+                                  key={rowValue}
+                                  textValue={`${label} ${formatItemLabel(group, item)}`}
+                                  className={
+                                    "it agent-model-row" + (selected ? " is-selected" : "")
+                                  }
+                                  value={rowValue}
+                                  disabled={changesLocked}
+                                >
+                                  <Icon name="spark" />
+                                  <span>{formatItemLabel(group, item)}</span>
+                                  <Menu.ItemIndicator className="agent-model-check">
+                                    <Icon name="ok" />
+                                  </Menu.ItemIndicator>
+                                </Menu.RadioItem>
+                              );
+                            })}
+                            {group.error && (
+                              <Menu.Item className="it agent-model-status" disabled>
+                                {groupErrorText(group.error)}
+                              </Menu.Item>
+                            )}
+                            {group.error && (
+                              <Menu.Item
+                                className="it agent-model-retry"
+                                onSelect={(e) => {
+                                  e.preventDefault();
+                                  loadModels(true);
+                                }}
+                              >
+                                <Icon name="undo" />
+                                {t("agent.retryModels")}
+                              </Menu.Item>
+                            )}
+                          </React.Fragment>
+                        ))}
+                      </Menu.RadioGroup>
+                    )}
+                    {providerReady && modelsLoading && (
                       <Menu.Item className="it agent-model-status" disabled>
                         {t("agent.modelsLoading")}
                       </Menu.Item>
                     )}
-                    {modelsError && (
+                    {providerReady && !modelsLoading && modelsError && (
                       <>
                         <Menu.Item className="it agent-model-status" disabled>
-                          {t("agent.discoveryFailed")}
+                          {modelsError === "busy"
+                            ? t("agent.sessionBusy")
+                            : groupErrorText(modelsError)}
                         </Menu.Item>
                         <Menu.Item
                           className="it"
                           onSelect={(e) => {
                             e.preventDefault();
+                            mismatchReloadKeyRef.current = "";
                             loadModels(true);
                           }}
                         >
@@ -1772,30 +2031,38 @@ export function AgentPanel({
                         </Menu.Item>
                       </>
                     )}
-                    {!modelsLoading &&
+                    {providerReady &&
+                      !modelsLoading &&
                       !modelsError &&
-                      providerReady &&
-                      items !== null &&
-                      items.length === 0 && (
+                      groups !== null &&
+                      groups.length === 0 && (
                         <Menu.Item className="it agent-model-status" disabled>
                           {t("agent.noModels")}
                         </Menu.Item>
                       )}
-                    {!modelsLoading &&
+                    {providerReady &&
+                      !modelsLoading &&
                       !modelsError &&
-                      providerReady &&
-                      items !== null &&
-                      items.length > 0 &&
-                      filteredItems.length === 0 && (
+                      groups !== null &&
+                      groups.length > 0 &&
+                      totalModels === 0 &&
+                      !groups.some((g) => g.error) && (
+                        <Menu.Item className="it agent-model-status" disabled>
+                          {t("agent.noModels")}
+                        </Menu.Item>
+                      )}
+                    {providerReady &&
+                      !modelsLoading &&
+                      !modelsError &&
+                      groups !== null &&
+                      groups.length > 0 &&
+                      Boolean(normalizedQuery) &&
+                      matchCount === 0 &&
+                      groupRows.length === 0 && (
                         <Menu.Item className="it agent-model-status" disabled>
                           {t("agent.noModelMatches")}
                         </Menu.Item>
                       )}
-                    {!providerReady && (
-                      <Menu.Item className="it agent-model-status" disabled>
-                        {t("agent.noModels")}
-                      </Menu.Item>
-                    )}
                   </div>
                   {effortStops.length > 0 && (
                     <div
@@ -1842,7 +2109,7 @@ export function AgentPanel({
                           max={effortStops.length - 1}
                           step={1}
                           value={activeStopIdx}
-                          disabled={selectionBusy}
+                          disabled={changesLocked}
                           aria-label={t("agent.effort")}
                           aria-valuetext={displayedEffortText}
                           onChange={(e) => {
@@ -1875,10 +2142,11 @@ export function AgentPanel({
                     {savedModel && providerReady && (
                       <Menu.Item
                         className="it agent-model-footer-item"
-                        disabled={selectionBusy}
+                        disabled={changesLocked}
                         onSelect={(e) => {
                           e.preventDefault();
-                          void saveSelection("", null);
+                          if (changesLocked) return;
+                          void saveSelection(savedProviderId, "", null);
                         }}
                       >
                         <Icon name="x" />
@@ -1938,17 +2206,19 @@ export function AgentPanel({
   );
 }
 
-const providers = {
-  Codex: "codex://desktop",
-  OpenAI: "https://api.openai.com/v1",
-  Ollama: "http://host.docker.internal:11434/v1",
-  "LM Studio": "http://host.docker.internal:1234/v1",
-  Gemini: "https://generativelanguage.googleapis.com/v1beta/openai",
-  Custom: "",
+const LOCAL_DEFAULTS: Record<"ollama" | "lmstudio", string> = {
+  ollama: "http://host.docker.internal:11434/v1",
+  lmstudio: "http://host.docker.internal:1234/v1",
 };
-
-type Provider = keyof typeof providers;
+const BUILTIN_KINDS: AgentProviderKind[] = ["openai", "gemini", "ollama", "lmstudio", "codex"];
 type Probe = { ok: boolean; elapsed_ms?: number; model_count?: number; error?: string };
+type Connection = {
+  running: boolean;
+  connected: boolean;
+  pending: boolean;
+  error?: string;
+  model?: string;
+};
 
 export function AgentSettingsSection({
   api,
@@ -1965,30 +2235,48 @@ export function AgentSettingsSection({
 }) {
   const { t } = useTranslation();
   const [saved, setSaved] = useState<AgentSettings | null>(null);
-  const initial: Provider = desktopOwner ? "Codex" : "OpenAI";
-  const [provider, setProvider] = useState<Provider>(initial);
-  const codex = provider === "Codex";
-  const [baseUrl, setBaseUrl] = useState(providers[initial]);
+  const [editing, setEditing] = useState<{
+    key: string;
+    providerId: string | null;
+    kind: AgentProviderKind;
+  } | null>(null);
+  const [name, setName] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [clearKey, setClearKey] = useState(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState("");
   const [failed, setFailed] = useState(false);
   const submitAbort = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
   const opSeq = useRef(0);
-  type Connection = {
-    running: boolean;
-    connected: boolean;
-    pending: boolean;
-    error?: string;
-    model?: string;
-  };
+  const savedRef = useRef<AgentSettings | null>(null);
+  savedRef.current = saved;
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const [bridge, setBridge] = useState<Connection | null>(null);
   const [connecting, setConnecting] = useState(false);
+  const connectRequestedRef = useRef(false);
+  const rowActionRefs = useRef(new Map<string, HTMLButtonElement | null>());
 
-  const visibleProviders = (Object.keys(providers) as Provider[]).filter(
-    (k) => desktopOwner || (k !== "Codex" && k !== "Ollama" && k !== "LM Studio"),
-  );
+  const locked = !isMember || !saved || busy || connecting;
+
+  const kindDisplayName = (kind: AgentProviderKind, fallback: string) => {
+    if (kind === "codex") return t("agent.codexProvider");
+    if (kind === "openai") return "OpenAI";
+    if (kind === "gemini") return "Gemini";
+    if (kind === "ollama") return "Ollama";
+    if (kind === "lmstudio") return "LM Studio";
+    return fallback;
+  };
+  const keyErrorText = (err: unknown) =>
+    err instanceof Error && err.message === "agent_encryption_key_unavailable"
+      ? t("agent.serverKeyUnavailable")
+      : err instanceof Error && err.message === "agent_credential_unreadable"
+        ? t("agent.credentialUnreadable")
+        : "";
 
   useEffect(() => {
     mountedRef.current = true;
@@ -1997,85 +2285,17 @@ export function AgentSettingsSection({
       opSeq.current++;
       submitAbort.current?.abort();
       submitAbort.current = null;
+      connectRequestedRef.current = false;
     };
   }, []);
-
-  async function authorize(action: "login" | "logout") {
-    if (locked) return;
-    const seq = ++opSeq.current;
-    submitAbort.current?.abort();
-    const ctrl = new AbortController();
-    submitAbort.current = ctrl;
-    setConnecting(true);
-    setResult("");
-    setFailed(false);
-    try {
-      const state = await api<Connection>("/agent/desktop-oauth", {
-        method: "POST",
-        signal: ctrl.signal,
-        body: { action },
-      });
-      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
-      setBridge({ ...state, running: true });
-      if (action === "logout") {
-        setSaved((prev) =>
-          prev?.base_url === providers.Codex
-            ? {
-                enabled: false,
-                base_url: "",
-                model: "",
-                has_api_key: false,
-                reasoning_effort: null,
-                config_id: null,
-              }
-            : prev,
-        );
-        onSaved();
-      }
-    } catch {
-      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
-      setFailed(true);
-      setResult(t("agent.codexFailed"));
-    } finally {
-      if (mountedRef.current && seq === opSeq.current) {
-        submitAbort.current = null;
-        setConnecting(false);
-      }
-    }
-  }
-
-  useEffect(() => {
-    if (!codex || !desktopOwner || !isMember) return;
-    let active = true;
-    const refresh = () => {
-      void api<Connection>("/agent/desktop-status")
-        .then((status) => {
-          if (active) setBridge(status);
-        })
-        .catch(() => {
-          if (active) setBridge(null);
-        });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, bridge?.pending ? 1500 : 10000);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [codex, desktopOwner, isMember, bridge?.pending]);
 
   useEffect(() => {
     let active = true;
     void api<AgentSettings>("/agent/settings")
       .then((s) => {
         if (!active) return;
+        savedRef.current = s;
         setSaved(s);
-        if (s.base_url) {
-          const matchedProvider =
-            visibleProviders.find((k) => providers[k] === s.base_url) || "Custom";
-          setProvider(matchedProvider);
-          setBaseUrl(s.base_url);
-        }
       })
       .catch(() => {
         if (active) {
@@ -2088,23 +2308,125 @@ export function AgentSettingsSection({
     };
   }, []);
 
-  const locked = !isMember || !saved || busy || connecting;
-  const sameHost = baseUrl.trim().replace(/\/+$/, "") === saved?.base_url;
-  const hasKey = sameHost && saved?.has_api_key;
-  const incomplete =
-    (codex && (!bridge?.connected || bridge.pending)) ||
-    !baseUrl.trim() ||
-    ((provider === "OpenAI" || provider === "Gemini") && !apiKey.trim() && !hasKey);
+  function abortPendingWork() {
+    opSeq.current++;
+    submitAbort.current?.abort();
+    submitAbort.current = null;
+    setBusy(false);
+  }
 
-  const savedProviderLabel = saved?.enabled
-    ? visibleProviders.find((k) => providers[k] === saved.base_url) === "Codex"
-      ? t("agent.codexProvider")
-      : visibleProviders.find((k) => providers[k] === saved.base_url) || t("agent.compatible")
-    : "";
+  function clearEditorSecrets() {
+    setApiKey("");
+    setClearKey(false);
+  }
 
-  async function submit(kind: "test" | "save" | "remove") {
+  function clearDraftFields() {
+    setName("");
+    setBaseUrl("");
+    setApiKey("");
+    setClearKey(false);
+  }
+
+  function startEditor(kind: AgentProviderKind, provider: AgentProvider | null, key: string) {
     if (locked) return;
-    if (kind === "remove" && !window.confirm(t("agent.removeConfirm"))) return;
+    abortPendingWork();
+    setFailed(false);
+    setResult("");
+    clearDraftFields();
+    setEditing({
+      key,
+      providerId: provider?.provider_id ?? null,
+      kind,
+    });
+    if (kind === "custom") {
+      setName(provider?.name ?? "");
+      setBaseUrl(provider?.base_url ?? "");
+    } else if (kind === "ollama" || kind === "lmstudio") {
+      setBaseUrl(provider?.base_url ?? LOCAL_DEFAULTS[kind]);
+    }
+  }
+
+  function cancelEditor() {
+    const key = editingRef.current?.key;
+    abortPendingWork();
+    setFailed(false);
+    setResult("");
+    clearDraftFields();
+    setEditing(null);
+    if (key) {
+      requestAnimationFrame(() => rowActionRefs.current.get(key)?.focus());
+    }
+  }
+
+  function draftPayload(): Record<string, unknown> | null {
+    if (!editing) return null;
+    const cfg = savedRef.current;
+    const original = editing.providerId
+      ? ((cfg?.providers || []).find((p) => p.provider_id === editing.providerId) ?? null)
+      : null;
+    if (editing.providerId && !original) return null;
+    const kind = editing.kind;
+    const payload: Record<string, unknown> = {
+      kind,
+      expected_config_id: cfg?.config_id ?? null,
+    };
+    if (editing.providerId && original) {
+      payload.provider_id = editing.providerId;
+      payload.expected_provider_rev = original.provider_rev;
+    }
+    if (kind === "codex") return payload;
+    const trimmedKey = apiKey.trim();
+    if (kind === "openai" || kind === "gemini") {
+      if (trimmedKey) payload.api_key = trimmedKey;
+      else if (!original?.has_api_key) return null;
+      return payload;
+    }
+    if (kind === "custom") {
+      const trimmedName = name.trim();
+      if (!trimmedName) return null;
+      payload.name = trimmedName;
+    }
+    const nextUrl = baseUrl.trim().replace(/\/+$/, "");
+    if (!nextUrl) return null;
+    payload.base_url = nextUrl;
+    const sameUrl = Boolean(original && nextUrl === original.base_url.replace(/\/+$/, ""));
+    if (trimmedKey) {
+      payload.api_key = trimmedKey;
+    } else if (clearKey) {
+      payload.api_key = "";
+    } else if (original?.has_api_key) {
+      if (!sameUrl) return null;
+    } else if (original && !sameUrl) {
+      payload.api_key = "";
+    }
+    return payload;
+  }
+
+  const draft = editing ? draftPayload() : null;
+  const codexIncomplete = Boolean(
+    editing?.kind === "codex" && (!bridge?.running || !bridge.connected || bridge.pending),
+  );
+  const incomplete = !draft || codexIncomplete;
+
+  async function handleConflict() {
+    const seqAt = opSeq.current;
+    setFailed(true);
+    setResult(t("agent.settingsChanged"));
+    clearEditorSecrets();
+    try {
+      const fresh = await api<AgentSettings>("/agent/settings");
+      if (!mountedRef.current || opSeq.current !== seqAt) return;
+      savedRef.current = fresh;
+      setSaved(fresh);
+      clearDraftFields();
+      setEditing(null);
+    } catch {
+      // Keep the localized conflict notice visible so the user can retry.
+    }
+  }
+
+  async function writeDraft(payload: Record<string, unknown>, noticeText?: string) {
+    if (!mountedRef.current) return;
     const seq = ++opSeq.current;
     submitAbort.current?.abort();
     const ctrl = new AbortController();
@@ -2113,80 +2435,43 @@ export function AgentSettingsSection({
     setFailed(false);
     setResult("");
     try {
-      const payload =
-        kind === "remove"
-          ? { base_url: "", api_key: "" }
-          : {
-              base_url: baseUrl.trim(),
-              ...(codex
-                ? {}
-                : apiKey.trim()
-                  ? { api_key: apiKey.trim() }
-                  : sameHost
-                    ? {}
-                    : { api_key: "" }),
-            };
-      if (kind === "test") {
-        const probe = await api<Probe>("/agent/test", {
-          method: "POST",
-          signal: ctrl.signal,
-          body: payload,
-        });
-        if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
-        if (!probe.ok) {
-          setFailed(true);
-          const reasons: Record<string, string> = {
-            bridge: t("agent.bridgeOffline"),
-            login: t("agent.codexLogin"),
-            auth: t("agent.testAuth"),
-            quota: t("agent.testQuota"),
-            incomplete: t("agent.incomplete"),
-            ineligible: t("agent.ineligible"),
-            unavailable: t("agent.unavailable"),
-            model: t("agent.noModels"),
-            request: t("agent.testModel"),
-            network: t("agent.testNetwork"),
-            timeout: t("agent.testTimeout"),
-            endpoint: t("agent.testNetwork"),
-            format: t("agent.testMismatch"),
-          };
-          setResult(
-            reasons[probe.error || ""] || (codex ? t("agent.codexFailed") : t("agent.testFailed")),
-          );
-          return;
-        }
-        setResult(
-          t("agent.testCatalogPassed", {
-            count: probe.model_count ?? 0,
-            ms: probe.elapsed_ms ?? 0,
-          }),
-        );
-        return;
-      }
-      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
       const next = await api<AgentSettings>("/agent/settings", {
         method: "POST",
         signal: ctrl.signal,
         body: payload,
       });
       if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      savedRef.current = next;
       setSaved(next);
-      setApiKey("");
-      if (!next.base_url) {
-        const fallbackProvider = visibleProviders[0] || "OpenAI";
-        setProvider(fallbackProvider);
-        setBaseUrl(providers[fallbackProvider]);
-      } else {
-        setBaseUrl(next.base_url);
-      }
+      clearDraftFields();
+      setEditing(null);
       onSaved();
-      const notice = kind === "remove" ? t("agent.removed") : t("agent.settingsSavedToast");
+      const notice = noticeText ?? t("agent.settingsSavedToast");
       setResult(notice);
       onNotify(notice);
     } catch (err) {
       if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      const msg = err instanceof Error ? err.message : "";
+      if (status === 409 && msg === "agent_provider_exists") {
+        setFailed(true);
+        setResult(t("agent.providerExists"));
+        clearEditorSecrets();
+        return;
+      }
+      if (status === 409) {
+        await handleConflict();
+        return;
+      }
       setFailed(true);
-      setResult(errorMessage(err, (key) => t(key)));
+      const keyText = keyErrorText(err);
+      setResult(
+        keyText ||
+          (msg && msg !== "Invalid agent request" && msg !== "Invalid model discovery payload"
+            ? msg
+            : t("agent.loadFailed")),
+      );
     } finally {
       if (mountedRef.current && seq === opSeq.current) {
         submitAbort.current = null;
@@ -2195,98 +2480,321 @@ export function AgentSettingsSection({
     }
   }
 
-  return (
-    <form
-      className="settings-section agent-management"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void submit("save");
-      }}
-      onChange={() => setResult("")}
-    >
-      <strong>
-        {saved?.enabled ? `${savedProviderLabel} · ${t("agent.active")}` : t("agent.register")}
-      </strong>
-      <label className="agent-field-label">
-        <span>{t("agent.provider")}</span>
-        <select
-          className="field"
-          data-setting-id="agent.provider"
-          value={provider}
-          disabled={locked}
-          onChange={(e) => {
-            const next = e.target.value as Provider;
-            setProvider(next);
-            setBaseUrl(providers[next]);
-            setApiKey("");
-          }}
-        >
-          {visibleProviders.map((k) => (
-            <option key={k} value={k}>
-              {k === "Custom"
-                ? t("agent.compatible")
-                : k === "Codex"
-                  ? t("agent.codexProvider")
-                  : k}
-            </option>
-          ))}
-        </select>
-      </label>
-      {codex ? (
-        <div className="codex-summary">
-          <div role="status" className="bridge-state" data-online={!!bridge?.connected}>
-            {!bridge
-              ? "…"
-              : !bridge.running
-                ? t("agent.bridgeOffline")
-                : bridge.pending
-                  ? t("agent.oauthPending")
-                  : bridge.connected
-                    ? t("agent.oauthConnected")
-                    : t("agent.codexLogin")}
-          </div>
-          <p className="share-desc">{t("agent.codexInfo")}</p>
-          {bridge?.error && (
-            <p role="alert" className="agent-warning">
-              {bridge.error === "revoke" ? t("agent.oauthRevoke") : t("agent.codexFailed")}
-            </p>
-          )}
-          <button
-            type="button"
-            className="btn pri"
-            disabled={locked || !bridge?.running}
-            onClick={() =>
-              void authorize(bridge?.connected || bridge?.pending ? "logout" : "login")
-            }
-          >
-            {bridge?.pending
-              ? t("common.cancel")
-              : bridge?.connected
-                ? t("agent.oauthLogout")
-                : "Continue with ChatGPT"}
-          </button>
-        </div>
-      ) : (
-        <>
+  async function testDraft() {
+    const payload = draftPayload();
+    if (locked || !payload || !editing || incomplete) return;
+    const seq = ++opSeq.current;
+    submitAbort.current?.abort();
+    const ctrl = new AbortController();
+    submitAbort.current = ctrl;
+    setBusy(true);
+    setFailed(false);
+    setResult("");
+    try {
+      const probe = await api<Probe>("/agent/test", {
+        method: "POST",
+        signal: ctrl.signal,
+        body: payload,
+      });
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      if (!probe.ok) {
+        setFailed(true);
+        const reasons: Record<string, string> = {
+          bridge: t("agent.bridgeOffline"),
+          login: t("agent.codexLogin"),
+          auth: t("agent.testAuth"),
+          quota: t("agent.testQuota"),
+          incomplete: t("agent.incomplete"),
+          ineligible: t("agent.ineligible"),
+          unavailable: t("agent.unavailable"),
+          model: t("agent.noModels"),
+          request: t("agent.testModel"),
+          network: t("agent.testNetwork"),
+          timeout: t("agent.testTimeout"),
+          endpoint: t("agent.testNetwork"),
+          format: t("agent.testMismatch"),
+          effort: t("agent.effortUnavailable"),
+        };
+        setResult(
+          reasons[probe.error || ""] ||
+            (editing.kind === "codex" ? t("agent.codexFailed") : t("agent.testFailed")),
+        );
+        return;
+      }
+      setResult(
+        t("agent.testCatalogPassed", {
+          count: probe.model_count ?? 0,
+          ms: probe.elapsed_ms ?? 0,
+        }),
+      );
+    } catch (err) {
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      const keyText = keyErrorText(err);
+      const msg = err instanceof Error ? err.message : "";
+      if (status === 409) {
+        await handleConflict();
+        return;
+      }
+      setFailed(true);
+      setResult(keyText || (msg && msg !== "Invalid agent request" ? msg : t("agent.testFailed")));
+    } finally {
+      if (mountedRef.current && seq === opSeq.current) {
+        submitAbort.current = null;
+        setBusy(false);
+      }
+    }
+  }
+
+  async function submitSave() {
+    const payload = draftPayload();
+    if (locked || !payload || !editing || incomplete) return;
+    await writeDraft(payload);
+  }
+
+  async function removeProvider(provider: AgentProvider, rowLabel: string) {
+    if (locked || provider.kind === "codex") return;
+    if (!window.confirm(t("agent.removeConfirm", { name: rowLabel }))) return;
+    abortPendingWork();
+    const cfg = savedRef.current;
+    await writeDraft(
+      {
+        remove: true,
+        provider_id: provider.provider_id,
+        expected_provider_rev: provider.provider_rev,
+        expected_config_id: cfg?.config_id ?? null,
+      },
+      t("agent.removed"),
+    );
+  }
+
+  function maybeAutoRegister(status: Connection | null) {
+    if (!connectRequestedRef.current || !status) return;
+    if (status.error && !status.connected) {
+      connectRequestedRef.current = false;
+      return;
+    }
+    if (!status.connected || status.pending) {
+      if (!status.running && !status.pending) connectRequestedRef.current = false;
+      return;
+    }
+    const savedNow = savedRef.current;
+    if (!savedNow) return;
+    if ((savedNow.providers || []).some((p) => p.kind === "codex")) {
+      connectRequestedRef.current = false;
+      return;
+    }
+    if (busyRef.current || editingRef.current) return;
+    connectRequestedRef.current = false;
+    void writeDraft({ kind: "codex", expected_config_id: savedNow.config_id ?? null });
+  }
+
+  async function authorize(action: "login" | "logout") {
+    if (locked) return;
+    const seq = ++opSeq.current;
+    submitAbort.current?.abort();
+    const ctrl = new AbortController();
+    submitAbort.current = ctrl;
+    if (action === "login") connectRequestedRef.current = true;
+    setConnecting(true);
+    setResult("");
+    setFailed(false);
+    try {
+      const state = await api<Connection>("/agent/desktop-oauth", {
+        method: "POST",
+        signal: ctrl.signal,
+        body: { action },
+      });
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      const nextState: Connection = { ...state, running: state.running ?? true };
+      setBridge(nextState);
+      if (action === "login") maybeAutoRegister(nextState);
+      if (action === "logout") {
+        if (!nextState.connected) {
+          if (nextState.error === "revoke") {
+            setFailed(true);
+            setResult(t("agent.oauthRevoke"));
+          }
+          try {
+            const fresh = await api<AgentSettings>("/agent/settings");
+            if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+            savedRef.current = fresh;
+            setSaved(fresh);
+            clearDraftFields();
+            setEditing(null);
+            onSaved();
+          } catch {
+            // The bridge confirmed logout; settings will refresh on the next interaction.
+          }
+        }
+      }
+    } catch {
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      if (action === "logout") {
+        try {
+          const status = await api<Connection>("/agent/desktop-status");
+          if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+          setBridge(status);
+          if (!status.connected && status.error === "revoke") {
+            setFailed(true);
+            setResult(t("agent.oauthRevoke"));
+            return;
+          }
+        } catch {
+          if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+          setBridge(null);
+        }
+      } else {
+        connectRequestedRef.current = false;
+      }
+      setFailed(true);
+      setResult(t("agent.codexFailed"));
+    } finally {
+      if (mountedRef.current && seq === opSeq.current) {
+        submitAbort.current = null;
+        setConnecting(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!desktopOwner || !isMember) return;
+    let active = true;
+    const refresh = () => {
+      void api<Connection>("/agent/desktop-status")
+        .then((status) => {
+          if (!active) return;
+          setBridge(status);
+          maybeAutoRegister(status);
+        })
+        .catch(() => {
+          if (!active) return;
+          setBridge(null);
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, bridge?.pending ? 1500 : 10000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [desktopOwner, isMember, bridge?.pending]);
+
+  const rows: {
+    key: string;
+    kind: AgentProviderKind;
+    provider: AgentProvider | null;
+    name: string;
+  }[] = [];
+  for (const kind of BUILTIN_KINDS) {
+    if ((kind === "ollama" || kind === "lmstudio" || kind === "codex") && !desktopOwner) continue;
+    const provider = (saved?.providers || []).find((p) => p.kind === kind) ?? null;
+    rows.push({
+      key: provider ? provider.provider_id : `builtin:${kind}`,
+      kind,
+      provider,
+      name: kindDisplayName(kind, ""),
+    });
+  }
+  for (const provider of (saved?.providers || []).filter((p) => p.kind === "custom")) {
+    rows.push({
+      key: provider.provider_id,
+      kind: "custom",
+      provider,
+      name: provider.name,
+    });
+  }
+
+  function providerStatus(row: { kind: AgentProviderKind; provider: AgentProvider | null }): {
+    text: string;
+    connected: boolean;
+  } {
+    if (row.kind === "codex") {
+      if (!bridge) return { text: "…", connected: false };
+      if (!bridge.running) return { text: t("agent.bridgeOffline"), connected: false };
+      if (bridge.pending) return { text: t("agent.oauthPending"), connected: false };
+      if (bridge.connected) return { text: t("agent.oauthConnected"), connected: true };
+      return { text: t("agent.disconnected"), connected: false };
+    }
+    if (!row.provider) return { text: t("agent.disconnected"), connected: false };
+    if ((row.kind === "openai" || row.kind === "gemini") && !row.provider.has_api_key) {
+      return { text: t("agent.disconnected"), connected: false };
+    }
+    return { text: t("agent.connected"), connected: true };
+  }
+
+  function rowRef(key: string) {
+    return (el: HTMLButtonElement | null) => {
+      if (el) rowActionRefs.current.set(key, el);
+    };
+  }
+
+  function renderEditor() {
+    if (!editing) return null;
+    const cfg = savedRef.current;
+    const original = editing.providerId
+      ? ((cfg?.providers || []).find((p) => p.provider_id === editing.providerId) ?? null)
+      : null;
+    const kind = editing.kind;
+    const keyOptional = kind === "custom" || kind === "ollama" || kind === "lmstudio";
+    const nextUrl = baseUrl.trim().replace(/\/+$/, "");
+    const sameUrl = Boolean(original && nextUrl === original.base_url.replace(/\/+$/, ""));
+    const keepable =
+      Boolean(original?.has_api_key) && (kind === "openai" || kind === "gemini" || sameUrl);
+    return (
+      <div
+        className="agent-provider-editor"
+        role="group"
+        aria-label={t("agent.provider")}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !isComposing(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+            cancelEditor();
+          }
+        }}
+      >
+        {kind === "codex" && (
+          <>
+            <p className="share-desc">{t("agent.codexInfo")}</p>
+            <p className="share-desc">{t("agent.codexConsent")}</p>
+          </>
+        )}
+        {kind === "custom" && (
+          <label className="agent-field-label">
+            <span>{t("agent.providerName")}</span>
+            <input
+              className="field"
+              type="text"
+              maxLength={80}
+              value={name}
+              disabled={locked}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
+        )}
+        {(kind === "custom" || kind === "ollama" || kind === "lmstudio") && (
           <label className="agent-field-label">
             <span>{t("agent.baseUrlLabel")}</span>
             <input
               className="field"
               type="url"
+              maxLength={256}
               value={baseUrl}
               disabled={locked}
-              readOnly={provider !== "Custom"}
-              placeholder="https://example.invalid/v1"
+              placeholder={kind === "custom" ? "https://example.invalid/v1" : undefined}
               onChange={(e) => {
                 setBaseUrl(e.target.value);
                 setApiKey("");
+                setClearKey(false);
               }}
             />
           </label>
+        )}
+        {kind !== "codex" && (
           <label className="agent-field-label">
-            <span>
-              {t("agent.apiKeyLabel")} {hasKey && "(" + t("agent.apiKeyConfigured") + ")"}
-            </span>
+            <span>{t("agent.apiKeyLabel")}</span>
             <input
               className="field"
               type="password"
@@ -2294,41 +2802,216 @@ export function AgentSettingsSection({
               maxLength={512}
               value={apiKey}
               disabled={locked}
-              placeholder={hasKey ? t("agent.keepKey") : t("agent.apiKeyPlaceholder")}
-              onChange={(e) => setApiKey(e.target.value)}
+              placeholder={keepable ? t("agent.keepKey") : t("agent.apiKeyPlaceholder")}
+              onChange={(e) => {
+                setApiKey(e.target.value);
+                if (e.target.value) setClearKey(false);
+              }}
             />
           </label>
-        </>
-      )}
-      <p className="share-desc">{t("agent.selectInChatHint")}</p>
-      <p className="share-desc">{codex ? t("agent.codexConsent") : t("agent.accountConsent")}</p>
-      <p className="share-desc">{t("agent.catalogOnlyTestNotice")}</p>
-      <div className="agent-registration-actions">
-        <button
-          type="button"
-          className="btn"
-          disabled={locked || incomplete}
-          onClick={() => void submit("test")}
-        >
-          {t("agent.test")}
-        </button>
-        <button type="submit" className="btn pri" disabled={locked || incomplete}>
-          {saved?.enabled ? t("common.save") : t("agent.register")}
-        </button>
-        {saved?.enabled && (
+        )}
+        {keyOptional && original?.has_api_key && (
+          <label className="agent-check">
+            <input
+              type="checkbox"
+              checked={clearKey}
+              disabled={locked}
+              onChange={(e) => {
+                setClearKey(e.target.checked);
+                if (e.target.checked) setApiKey("");
+              }}
+            />
+            <span>{t("agent.clearKey")}</span>
+          </label>
+        )}
+        <div className="agent-registration-actions">
           <button
             type="button"
             className="btn"
-            disabled={locked}
-            onClick={() => void submit("remove")}
+            disabled={locked || incomplete}
+            onClick={() => void testDraft()}
           >
-            {t("agent.remove")}
+            {t("agent.test")}
           </button>
-        )}
+          <button type="submit" className="btn pri" disabled={locked || incomplete}>
+            {editing.providerId ? t("common.save") : t("agent.register")}
+          </button>
+          <button type="button" className="btn" onClick={cancelEditor}>
+            {t("common.cancel")}
+          </button>
+        </div>
+        <div role={failed ? "alert" : "status"} className={failed ? "agent-warning" : "share-desc"}>
+          {busy ? t("agent.testing") : result}
+        </div>
       </div>
-      <div role="status" className={failed ? "agent-warning" : "share-desc"}>
-        {busy ? t("agent.testing") : result}
+    );
+  }
+
+  return (
+    <form
+      className="settings-section agent-management"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submitSave();
+      }}
+      onChange={() => {
+        setResult("");
+        setFailed(false);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && isComposing(e)) e.preventDefault();
+      }}
+    >
+      <strong tabIndex={-1} data-setting-id="agent.provider">
+        {t("agent.provider")}
+      </strong>
+      <p className="share-desc">{t("agent.accountConsent")}</p>
+      <p className="share-desc">{t("agent.catalogOnlyTestNotice")}</p>
+      <div className="agent-provider-list">
+        {rows.map((row) => {
+          const provider = row.provider;
+          const status = providerStatus(row);
+          const isSelected = Boolean(
+            saved?.enabled && saved.model && provider && saved.provider_id === provider.provider_id,
+          );
+          const editingHere = editing?.key === row.key;
+          return (
+            <React.Fragment key={row.key}>
+              <div className="agent-provider-row">
+                <span className="agent-provider-name">
+                  <span>{row.name}</span>
+                  {isSelected && (
+                    <span className="agent-provider-selected">{t("agent.active")}</span>
+                  )}
+                </span>
+                <span
+                  className="agent-provider-status"
+                  data-connected={status.connected ? "true" : "false"}
+                  role="status"
+                >
+                  {status.text}
+                </span>
+                <div className="agent-provider-actions">
+                  {row.kind === "codex" ? (
+                    <>
+                      {row.provider && !bridge?.pending && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={locked}
+                          ref={rowRef(row.key)}
+                          onClick={() => startEditor("codex", row.provider, row.key)}
+                        >
+                          {t("agent.editProvider")}
+                        </button>
+                      )}
+                      {bridge?.pending ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={locked}
+                          ref={!row.provider ? rowRef(row.key) : undefined}
+                          onClick={() => void authorize("logout")}
+                        >
+                          {t("common.cancel")}
+                        </button>
+                      ) : (
+                        <>
+                          {!bridge?.connected && (
+                            <button
+                              type="button"
+                              className="btn pri"
+                              disabled={locked || connecting}
+                              ref={!row.provider ? rowRef(row.key) : undefined}
+                              onClick={() => void authorize("login")}
+                            >
+                              {t("agent.connect")}
+                            </button>
+                          )}
+                          {!row.provider && bridge?.connected && (
+                            <button
+                              type="button"
+                              className="btn pri"
+                              disabled={locked}
+                              ref={rowRef(row.key)}
+                              onClick={() =>
+                                void writeDraft({
+                                  kind: "codex",
+                                  expected_config_id: saved?.config_id ?? null,
+                                })
+                              }
+                            >
+                              {t("agent.register")}
+                            </button>
+                          )}
+                          {(row.provider || bridge?.connected) && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={locked}
+                              onClick={() => void authorize("logout")}
+                            >
+                              {t("agent.oauthLogout")}
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </>
+                  ) : provider ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={locked}
+                        ref={rowRef(row.key)}
+                        onClick={() => startEditor(row.kind, provider, row.key)}
+                      >
+                        {t("agent.editProvider")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={locked}
+                        onClick={() => void removeProvider(provider, row.name)}
+                      >
+                        {t("agent.remove")}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn pri"
+                      disabled={locked}
+                      ref={rowRef(row.key)}
+                      onClick={() => startEditor(row.kind, null, row.key)}
+                    >
+                      {t("agent.connect")}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {editingHere && renderEditor()}
+            </React.Fragment>
+          );
+        })}
       </div>
+      <div className="agent-provider-add">
+        <button
+          type="button"
+          className="btn line"
+          disabled={locked}
+          ref={rowRef("new:custom")}
+          onClick={() => startEditor("custom", null, "new:custom")}
+        >
+          <Icon name="plus" /> {t("agent.addCompatible")}
+        </button>
+      </div>
+      {editing?.key === "new:custom" && renderEditor()}
+      {!editing && (
+        <div role={failed ? "alert" : "status"} className={failed ? "agent-warning" : "share-desc"}>
+          {busy ? t("agent.testing") : result}
+        </div>
+      )}
     </form>
   );
 }

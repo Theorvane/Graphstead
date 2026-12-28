@@ -42,7 +42,21 @@ class ChatSQL(_KnowledgeDatabaseFixture):
             c.execute("INSERT INTO workspaces VALUES(%s,'other')",(self.wid,))
             c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer'),(%s,%s,'editor')",
                       (DEFAULT,self.uid,self.wid,self.uid))
-            c.execute("INSERT INTO user_agent_settings(user_id,base_url,model) VALUES(%s,'https://example.invalid','one'),(%s,'codex://desktop','one')",(self.uid,OWNER))
+            uid_pid = c.execute(
+                "INSERT INTO user_agent_providers(user_id,kind,name,base_url) "
+                "VALUES(%s,'custom','Custom 1','https://example.invalid') RETURNING provider_id",
+                (self.uid,),
+            ).fetchone()['provider_id']
+            owner_pid = c.execute(
+                "INSERT INTO user_agent_providers(user_id,kind,name,base_url) "
+                "VALUES(%s,'codex','ChatGPT','codex://desktop') RETURNING provider_id",
+                (OWNER,),
+            ).fetchone()['provider_id']
+            c.execute(
+                "INSERT INTO user_agent_settings(user_id,base_url,model,provider_id) "
+                "VALUES(%s,'https://example.invalid','one',%s),(%s,'codex://desktop','one',%s)",
+                (self.uid, uid_pid, OWNER, owner_pid),
+            )
         self.patches.enter_context(patch.object(agent,'_discover_catalog',return_value=[dict(id='one',efforts=[])]))
         def current(request:Request):
             return {'csrf':'ok','scope':AccessScope(Principal(*self.identity),state=request.scope['state'])}

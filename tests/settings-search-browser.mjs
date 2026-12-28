@@ -15,6 +15,25 @@ await suite({
  export:c=>jump(c,"내보내기","workspace.export"),
  inviteJump:c=>jump(c,"invite","members.invite"),
  codex:c=>jump(c,"공급자","agent.provider"),
+ designEn:c=>jump(c,"design system","general.designSystem"),
+ designKo:c=>jump(c,"디자인 시스템","general.designSystem"),
+ async designEnter({settings,input,page}){
+  await settings();await input.fill("design system");
+  await page.waitForFunction(()=>document.querySelector(".settings-search-item")?.getAttribute("id")?.endsWith("general.designSystem"));
+  await input.press("Enter");
+  await page.waitForFunction(()=>document.activeElement?.matches('[data-setting-id="general.designSystem"]'));
+  assert.equal(await page.locator(".ds").count(),0);
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".settings-dlg",{state:"hidden"});
+  await page.waitForFunction(()=>document.activeElement?.matches(".ds h1"));
+  await page.keyboard.press("Escape");
+ },
+ async workspaceCreate({settings,input,page,l}){
+  await settings();await input.fill("create workspace");await input.press("Enter");
+  await page.waitForFunction(()=>document.activeElement?.matches('[data-setting-id="workspace.create"]'));
+  assert.equal(await page.locator('[data-setting-id="workspace.create"]').first().evaluate(el=>el.tagName),"INPUT");
+  assert.equal(await page.locator('[data-setting-id="workspace.create"]').first().isDisabled(),false);
+ },
  viewer:c=>gate(c,[["invite","members.invite",false],["provider","agent.provider",true],["model","agent.model",false],["effort","agent.effort",false],["external","agent.external",false],["signup","admin.signup",false],["export","workspace.export",true]]),
  editor:c=>gate(c,[["import","workspace.import",true],["groups","members.groups",false]]),
  owner:c=>gate(c,[["invite","members.invite",true],["jev","organization.jev",false],["signup","admin.signup",false]]),

@@ -65,6 +65,12 @@ export function SettingsSearch({
       tabLabel: tabLabel(tab),
       extra: [koLabel, enLabel, tabLabel(tab, koT), tabLabel(tab, enT)],
     });
+    const providerBase = entry(
+      "agent.provider",
+      "agent",
+      koT("agent.provider"),
+      enT("agent.provider"),
+    );
     return {
       "general.language": entry(
         "general.language",
@@ -77,6 +83,12 @@ export function SettingsSearch({
         "general",
         koT("settings.appearanceHeading"),
         enT("settings.appearanceHeading"),
+      ),
+      "general.designSystem": entry(
+        "general.designSystem",
+        "general",
+        koT("sidebar.designSystem"),
+        enT("sidebar.designSystem"),
       ),
       "workspace.name": entry(
         "workspace.name",
@@ -150,12 +162,23 @@ export function SettingsSearch({
         koT("settings.groupsTab"),
         enT("settings.groupsTab"),
       ),
-      "agent.provider": entry(
-        "agent.provider",
-        "agent",
-        koT("agent.provider"),
-        enT("agent.provider"),
-      ),
+      "agent.provider": {
+        ...providerBase,
+        extra: [
+          ...(providerBase.extra ?? []),
+          "OpenAI",
+          "Anthropic",
+          "Gemini",
+          "Ollama",
+          "API key",
+          "base URL",
+          "Custom URL",
+          "제공자 추가",
+          "커스텀 URL",
+          "모델",
+          "추론",
+        ],
+      },
       "organization.local": entry(
         "organization.local",
         "organization",
