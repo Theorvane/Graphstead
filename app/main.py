@@ -105,7 +105,7 @@ async def invalid_request(request,error):
     # Framework errors include raw input/body by default. Never serialize or log
     # those error objects on credential routes, even before route admission.
     is_agent_path = (
-        request.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run')
+        request.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run','/api/agent/desktop-oauth')
         or request.url.path.startswith('/api/agent/sessions')
     )
     if credential_route(request) or is_agent_path:
@@ -115,7 +115,7 @@ async def invalid_request(request,error):
 @app.exception_handler(ValueError)
 async def bad_value(r,e):
     is_agent_path = (
-        r.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run')
+        r.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run','/api/agent/desktop-oauth')
         or r.url.path.startswith('/api/agent/sessions')
     )
     safe_msg = 'Invalid authentication request' if credential_route(r) else (

@@ -107,7 +107,7 @@ h1,h2,h3,p,ul,ol,dl,dd,figure,blockquote{margin:0;padding:0}
 
 
 .flow path.auto{stroke:var(--ink-2);stroke-dasharray:1.5 4;stroke-linecap:round}
-.nav footer{flex-wrap:wrap}.nav footer .org{flex:1 0 100%;justify-content:flex-start;color:var(--ink-2)}.nav .org span{overflow:hidden;text-overflow:ellipsis}
+.nav footer{flex-wrap:wrap}
 .ctx h3 .ic{width:16px;height:16px;align-self:center;color:var(--ink-2)}.cite dt{display:flex;align-items:center;gap:6px;min-width:58px}.cite dt .ic,.res .src .ic{width:13px;height:13px}.res .src span{display:inline-flex;align-items:center;gap:3px}.save{display:inline-flex;align-items:center;gap:4px}.save .ic{width:14px;height:14px}.crumb{align-items:center}.crumb>.ic{width:16px;height:16px}
 .tabs button{display:inline-flex;align-items:center;gap:6px}.tabs .ic{width:16px;height:16px}
 /* Pane corners are rounded in place; pane sizes do not change. */

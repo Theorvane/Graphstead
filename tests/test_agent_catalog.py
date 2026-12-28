@@ -66,11 +66,23 @@ class Catalog(unittest.TestCase):
 
     def test_registration_and_overrides(self):
         payload = dict(base_url='https://example.invalid',model='example')
-        candidate = dict(base_url=payload['base_url'])
-        self.assertTrue(agent.validate_provider_settings(candidate)[0])
-        for extra in [dict(model='example'),dict(reasoning_effort='high'),dict(enabled=False),dict(user_id='other'),dict(api_key=None),dict(reasoning_effort='persistent')]:
+        candidate = dict(kind='custom',name='Team',base_url='https://example.invalid',expected_config_id=None)
+        draft = agent.validate_provider_settings(candidate)
+        self.assertEqual((draft['kind'],draft['name'],draft['base_url'],draft['api_key']),
+                         ('custom','Team','https://example.invalid',None))
+        for extra in [dict(model='example'),dict(reasoning_effort='high'),dict(enabled=False),
+                      dict(user_id='other'),dict(api_key=None),dict(remove=True),
+                      dict(name='OpenAI'),dict(name=''),dict(name='x'*81),
+                      dict(base_url='http://example.invalid')]:
             self.assertRaises(ValueError,agent.validate_provider_settings,{**candidate,**extra})
-        self.assertFalse(agent.validate_provider_settings(dict(base_url='',model='',enabled=False))[0])
+        self.assertRaises(ValueError,agent.validate_provider_settings,dict(base_url='',model='',enabled=False))
+        fixed = dict(kind='openai',api_key='fixture',expected_config_id=None)
+        self.assertEqual(agent.validate_provider_settings(fixed)['base_url'],'https://api.openai.com/v1')
+        for extra in [dict(base_url='https://api.openai.com/v1'),dict(name='OpenAI'),
+                      dict(api_key=None),dict(api_key='')]:
+            self.assertRaises(ValueError,agent.validate_provider_settings,{**fixed,**extra})
+        self.assertRaises(ValueError,agent.validate_provider_settings,
+                          dict(kind='codex',api_key='',expected_config_id=None))
         with patch.object(agent,'_discover_catalog',return_value=[self.item]):
             self.assertRaises(agent.HTTPException,agent._select_model,dict(reasoning_effort='low'),payload)
             self.assertEqual(agent._select_model(dict(reasoning_effort='high'),payload)['reasoning_effort'],'high')

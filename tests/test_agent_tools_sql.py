@@ -40,7 +40,16 @@ class ToolSQL(_KnowledgeDatabaseFixture):
 
         self.other = str(uuid4())
         with self.db() as c:
-            c.execute("INSERT INTO user_agent_settings(user_id,base_url,model) VALUES(%s,'https://example.invalid','one')",(self.uid,))
+            pid = c.execute(
+                "INSERT INTO user_agent_providers(user_id,kind,name,base_url) "
+                "VALUES(%s,'custom','Custom 1','https://example.invalid') RETURNING provider_id",
+                (self.uid,),
+            ).fetchone()['provider_id']
+            c.execute(
+                "INSERT INTO user_agent_settings(user_id,base_url,model,provider_id) "
+                "VALUES(%s,'https://example.invalid','one',%s)",
+                (self.uid, pid),
+            )
             c.execute("INSERT INTO notes(id,title,body) VALUES(%s,'OffGraph','- [ ] Work')",(self.other,))
             c.execute("INSERT INTO workspace_databases(id,workspace_id,name) VALUES(%s,%s,'Here'),(%s,%s,'Elsewhere')",
                       (uuid4(),DEFAULT,uuid4(),self.wid))

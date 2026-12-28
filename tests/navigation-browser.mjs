@@ -58,5 +58,27 @@ await suite({
   assert.equal(gets.filter(k=>k==="/notes/b").length,2);
  },
  async dirty({l,page}){await l("#note-title").fill("Dirty");page.once("dialog",d=>d.dismiss());await l(".doc-tab-close:not(.doc-tab-more)").first().click();assert.equal(await l("#note-title").inputValue(),"Dirty")},
+ async footerAccount({page,l,side}){
+  await side();
+  await l(".account:visible").first().click();
+  const menu2=l(".pop.account-menu");
+  await menu2.waitFor();
+  assert.equal(await menu2.locator('[role="menuitem"]').filter({hasText:"Settings"}).count(),1);
+  assert.equal(await menu2.locator('[role="menuitem"]').filter({hasText:"Invite members"}).count(),1);
+  assert.equal(await menu2.locator('[role="menuitemradio"]').count(),1);
+  assert.equal(await menu2.locator('[role="menuitemradio"][aria-checked="true"]').count(),1);
+  assert.equal(await menu2.locator(".ws-check").count(),1);
+  assert.equal(await menu2.locator('[role="menuitem"]').filter({hasText:"New workspace"}).count(),1);
+  await page.keyboard.press("Escape");
+  await menu2.waitFor({state:"hidden"});
+  await l(".account:visible").first().click();
+  await menu2.waitFor();
+  await menu2.locator('[role="menuitem"]').filter({hasText:"Invite members"}).click();
+  await l(".settings-dlg").waitFor();
+  await page.waitForFunction(()=>document.activeElement?.closest('[data-setting-id]')?.dataset.settingId==="members.invite");
+  await page.keyboard.press("Escape");
+  await l(".settings-dlg").waitFor({state:"hidden"});
+  await page.waitForFunction(()=>document.activeElement?.closest('.account,[data-sidebar-toggle="true"]')!==null,{timeout:1000});
+ },
  async logout({l,side}){await side();await l(".account:visible").first().click();await l(".pop .del").click();await l("#note-title").waitFor({state:"hidden"});assert.equal(await l(".doc-tab").count(),0)}
 });

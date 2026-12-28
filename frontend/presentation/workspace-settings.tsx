@@ -198,14 +198,10 @@ export function WorkspaceGeneralSection({
               placeholder={t("settings.newWorkspacePlaceholder")}
               value={newName}
               maxLength={100}
+              data-setting-id="workspace.create"
               onChange={(e) => setNewName(e.target.value)}
             />
-            <button
-              type="submit"
-              className="btn line"
-              data-setting-id="workspace.create"
-              disabled={busy || !newName.trim()}
-            >
+            <button type="submit" className="btn line" disabled={busy || !newName.trim()}>
               <Icon name="plus" /> {t("common.create")}
             </button>
           </form>

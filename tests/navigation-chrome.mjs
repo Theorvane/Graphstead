@@ -32,7 +32,7 @@ export async function suite(cases){
     return nav.serve(route);
    }
    if(req.method()==="GET")gets.push(k);else if(!k.startsWith("/preview"))writes.push(k);
-   const data={"/session":{csrf:"fixture",workspace_id:wid,role,user:{id:"u",display_name:"User",is_admin:["global","legacy","codex"].includes(name)}},"/workspaces":[{id:wid,role,name:"Alpha"}],"/notes":ids.map(note),"/graph":{nodes:[],edges:[]},"/status":{jobs:[],indexed:2,total:2},"/organization/settings":{enabled:false},"/setup/status":{enabled:false},"/preview-blocks":{html:["<p>Body</p>"]},"/agent/settings":{enabled:false,base_url:"",model:"",has_api_key:false,reasoning_effort:null,config_id:null},"/agent/models":{models:[],items:[]},"/agent/desktop-status":{running:true,connected:false,pending:false}};
+   const data={"/session":{csrf:"fixture",workspace_id:wid,role,user:{id:"u",display_name:"User",is_admin:["global","legacy","codex"].includes(name)}},"/workspaces":[{id:wid,role,name:"Alpha"}],"/notes":ids.map(note),"/graph":{nodes:[],edges:[]},"/status":{jobs:[],indexed:2,total:2},"/organization/settings":{enabled:false},"/setup/status":{enabled:false},"/preview-blocks":{html:["<p>Body</p>"]},"/agent/settings":{enabled:false,provider_id:null,config_id:null,base_url:"",model:"",has_api_key:false,reasoning_effort:null,providers:[]},"/agent/models":{config_id:null,groups:[]},"/agent/desktop-status":{running:true,connected:false,pending:false}};
    for(const id of ids){
     const base="/notes/"+id;
     data[base]=note(id);
@@ -45,7 +45,7 @@ export async function suite(cases){
   });
   async function side(){if(width===390&&!await l(".drawer").isVisible())await l("[data-sidebar-toggle=true]:visible").first().click()}
   const input=l(".settings-search-input");
-  async function settings(){await side();await l('.nav-quick-item[title="Settings"]:visible').first().click();await input.waitFor()}
+  async function settings(){await side();await l('.account:visible').first().click();const menu=l('.pop.account-menu');await menu.waitFor();await menu.locator('[role="menuitem"]').filter({hasText:'Settings'}).click();await input.waitFor()}
   try{
    const suffix=name==="landing"?"/":name==="invite"?"/s/synthetic_example_12345":"/?workspace="+wid+"&note=a"+(name==="history"?"&history=1":"");
    await page.goto("https://example.invalid"+suffix);

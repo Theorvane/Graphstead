@@ -314,3 +314,71 @@ def migrate(c):
           ALTER TABLE chat_session_deletions ADD COLUMN IF NOT EXISTS last_attempt_at timestamptz;
           INSERT INTO schema_migrations(version) VALUES (30) ON CONFLICT DO NOTHING;
         """)
+    if 31 not in done:
+        c.execute(r"""
+CREATE TABLE IF NOT EXISTS user_agent_providers (
+    user_id uuid NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    provider_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    kind text NOT NULL CHECK (kind IN
+        ('openai','gemini','ollama','lmstudio','codex','custom')),
+    name text NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 80),
+    base_url text NOT NULL CHECK (length(btrim(base_url)) BETWEEN 1 AND 256),
+    api_key text NOT NULL DEFAULT '' CHECK (api_key='' OR api_key LIKE 'enc:v1:%'),
+    provider_rev uuid NOT NULL DEFAULT gen_random_uuid(),
+    updated timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, provider_id),
+    CHECK (kind <> 'openai' OR base_url='https://api.openai.com/v1'),
+    CHECK (kind <> 'gemini' OR base_url='https://generativelanguage.googleapis.com/v1beta/openai'),
+    CHECK ((kind='codex') = (base_url='codex://desktop')),
+    CHECK (kind <> 'codex' OR api_key=''),
+    CHECK (kind NOT IN ('codex','ollama','lmstudio') OR
+           user_id='00000000-0000-0000-0000-000000000001'::uuid)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS user_agent_builtin_idx
+    ON user_agent_providers(user_id, kind) WHERE kind <> 'custom';
+CREATE UNIQUE INDEX IF NOT EXISTS user_agent_custom_name_idx
+    ON user_agent_providers(user_id, lower(btrim(name))) WHERE kind='custom';
+
+ALTER TABLE user_agent_settings ADD COLUMN IF NOT EXISTS provider_id uuid;
+UPDATE user_agent_settings SET provider_id=gen_random_uuid() WHERE provider_id IS NULL;
+
+WITH legacy AS (
+    SELECT s.*,
+           CASE
+             WHEN base_url='https://api.openai.com/v1' THEN 'openai'
+             WHEN base_url='https://generativelanguage.googleapis.com/v1beta/openai' THEN 'gemini'
+             WHEN base_url='codex://desktop' THEN 'codex'
+             WHEN user_id='00000000-0000-0000-0000-000000000001'::uuid AND
+                  base_url ~* '^https?://(localhost|127[.]0[.]0[.]1|host[.]docker[.]internal|\[::1\]):11434(/|$)'
+               THEN 'ollama'
+             WHEN user_id='00000000-0000-0000-0000-000000000001'::uuid AND
+                  base_url ~* '^https?://(localhost|127[.]0[.]0[.]1|host[.]docker[.]internal|\[::1\]):1234(/|$)'
+               THEN 'lmstudio'
+             ELSE 'custom'
+           END AS provider_kind
+      FROM user_agent_settings s
+)
+INSERT INTO user_agent_providers(user_id,provider_id,kind,name,base_url,api_key,updated)
+SELECT user_id,provider_id,provider_kind,
+       CASE provider_kind
+         WHEN 'openai' THEN 'OpenAI' WHEN 'gemini' THEN 'Gemini'
+         WHEN 'codex' THEN 'ChatGPT' WHEN 'ollama' THEN 'Ollama'
+         WHEN 'lmstudio' THEN 'LM Studio' ELSE 'Custom 1'
+       END,base_url,api_key,updated
+  FROM legacy
+ON CONFLICT (user_id,provider_id) DO NOTHING;
+
+ALTER TABLE user_agent_settings ALTER COLUMN provider_id SET NOT NULL;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint WHERE conrelid='user_agent_settings'::regclass
+      AND conname='user_agent_selected_provider_fk'
+  ) THEN
+    ALTER TABLE user_agent_settings ADD CONSTRAINT user_agent_selected_provider_fk
+      FOREIGN KEY (user_id,provider_id)
+      REFERENCES user_agent_providers(user_id,provider_id);
+  END IF;
+END $$;
+INSERT INTO schema_migrations(version) VALUES(31) ON CONFLICT DO NOTHING;
+""")

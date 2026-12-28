@@ -24,8 +24,8 @@ async function check(width, ko) {
     "/notes":notes, "/notes/a":notes[0], "/notes/b":notes[1],
     "/graph":{nodes:[],edges:[]}, "/status":{jobs:[],indexed:0,total:0},
     "/organization/settings":{enabled:false}, "/setup/status":{enabled:false},
-    "/agent/settings":{enabled:true,config_id:"cfg",base_url:"https://fixture.invalid",model:"one",reasoning_effort:null,has_api_key:true},
-    "/agent/models":{models:["one"],items:[{id:"one",label:"One",efforts:[],default_effort:null}]},
+    "/agent/settings":{enabled:true,provider_id:"p1",config_id:"cfg",base_url:"https://fixture.invalid",model:"one",reasoning_effort:null,has_api_key:true,providers:[{provider_id:"p1",provider_rev:"r1",kind:"custom",name:"Fixture",base_url:"https://fixture.invalid",has_api_key:true}]},
+    "/agent/models":{config_id:"cfg",groups:[{provider_id:"p1",provider_rev:"r1",name:"Fixture",items:[{id:"one",label:"One",efforts:[],default_effort:null}],error:null}]},
   };
   page.on("pageerror", e=>errors.push(e.message));
   const chats=chatFixture();
@@ -128,7 +128,7 @@ async function check(width, ko) {
     await l("#note-title").waitFor();
     if(width===390) await l("[data-sidebar-toggle=true]:visible").click();
     await page.locator(".nav-quick-item:visible").getByText(ko?"AI 에이전트":"AI agent",{exact:true}).click();
-    await l(".agent-composer-model:visible").getByText("One",{exact:true}).waitFor();
+    await l(".agent-composer-model:visible").getByText(/One/).waitFor();
     };
     const menu=l(".chat-sessions-pop"), row=l(".chat-session-row"), input=l(".chat-session-rename-input");
     const open=async()=>{
