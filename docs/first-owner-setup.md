@@ -13,7 +13,13 @@ existing Argon2id profile (64 MiB, three iterations, four lanes, 16-byte salt,
 creates a normal authenticated session. The password is never written to an
 access file or logged. Use a password manager; there is no password recovery UI.
 
-`GET /api/setup/status` is read-only and returns only `{ "enabled": boolean }`.
+`GET /api/setup/status` is read-only and returns exactly
+`{ "enabled": boolean, "signup_enabled": boolean }` with status200 and
+`Cache-Control: no-store`. These are public enrollment choices, not account,
+workspace, session or credential metadata. While initial owner setup is open,
+`signup_enabled` is always false; after closure it follows the admin signup
+setting (default false). Issue #59 tracks exact contract acceptance and preserves
+the earlier M3 failure whose actual response body/header were not logged.
 The same-origin setup form obtains a short-lived HttpOnly Secure SameSite=Strict
 control cookie and CSRF challenge from `POST /api/setup/bootstrap`. Enrollment
 requires exact Origin/Host and matching CSRF. Login and setup share a serialized
