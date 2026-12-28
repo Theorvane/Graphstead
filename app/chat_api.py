@@ -184,108 +184,135 @@ def _cleanup_best_effort(uid: str, wid: str, deadline: float) -> None:
             )
         if stop():
             return
-        with db() as c:
-            if not set_limits(c):
-                return
-            old_pending = c.execute(
-                """SELECT t.user_id, t.workspace_id, t.session_id
-                   FROM chat_turn_commits t
-                   WHERE t.user_id=%s AND t.workspace_id=%s
-                     AND t.status='pending_projection'
-                     AND t.created_at < clock_timestamp()-interval '30 days'
-                     AND NOT EXISTS (
-                       SELECT 1 FROM chat_turn_commits p
-                       WHERE p.user_id=t.user_id AND p.workspace_id=t.workspace_id
-                         AND p.session_id=t.session_id
-                         AND p.status='pending_projection'
-                         AND p.created_at >= clock_timestamp()-interval '30 days'
-                     )
-                   GROUP BY t.user_id, t.workspace_id, t.session_id
-                   ORDER BY min(t.created_at)
-                   LIMIT 16""",
-                (uid, wid),
-            ).fetchall()
-        for row in old_pending:
-            if stop() or time.monotonic() + 1.5 >= deadline:
-                return
-            row_uid, row_wid, sid = str(row['user_id']), str(row['workspace_id']), str(row['session_id'])
+        scan_deadline = deadline - 1.5
+        cursor_created, cursor_sid = 'epoch', '00000000-0000-0000-0000-000000000000'
+        while time.monotonic() < scan_deadline:
+            with db() as c:
+                if not set_limits(c):
+                    return
+                old_pending = c.execute(
+                    """SELECT t.user_id, t.workspace_id, t.session_id,
+                              min(t.created_at) AS first_created
+                       FROM chat_turn_commits t
+                       WHERE t.user_id=%s AND t.workspace_id=%s
+                         AND t.status='pending_projection'
+                         AND t.created_at < clock_timestamp()-interval '30 days'
+                         AND NOT EXISTS (
+                           SELECT 1 FROM chat_turn_commits p
+                           WHERE p.user_id=t.user_id AND p.workspace_id=t.workspace_id
+                             AND p.session_id=t.session_id
+                             AND p.status='pending_projection'
+                             AND p.created_at >= clock_timestamp()-interval '30 days'
+                         )
+                       GROUP BY t.user_id, t.workspace_id, t.session_id
+                       HAVING (min(t.created_at), t.session_id) > (%s::timestamptz, %s::uuid)
+                       ORDER BY min(t.created_at), t.session_id
+                       LIMIT 16""",
+                    (uid, wid, cursor_created, cursor_sid),
+                ).fetchall()
+            if not old_pending:
+                break
             try:
-                if chat_store.session_exists(row_uid, row_wid, sid):
-                    continue
+                existing = chat_store.existing_session_ids(
+                    uid, wid, [str(row['session_id']) for row in old_pending]
+                )
             except chat_store.ChatStoreError:
-                continue
-            if stop():
-                return
-            try:
-                with db() as c:
-                    if not set_limits(c):
-                        return
-                    chat_outbox.insertion_lock(c, sid)
-                    fresh = c.execute(
-                        """SELECT 1 FROM chat_turn_commits
-                           WHERE user_id=%s AND workspace_id=%s AND session_id=%s
-                             AND status='pending_projection'
-                             AND created_at >= clock_timestamp()-interval '30 days'
-                           LIMIT 1""",
-                        (row_uid, row_wid, sid),
-                    ).fetchone()
-                    if fresh:
-                        continue
-                    chat_outbox.mark_deleted(c, row_uid, row_wid, sid)
-            except Exception:
-                continue
+                break
+            stop_scan = False
+            for row in old_pending:
+                cursor_created = row['first_created']
+                cursor_sid = str(row['session_id'])
+                if time.monotonic() >= scan_deadline:
+                    stop_scan = True
+                    break
+                row_uid, row_wid, sid = str(row['user_id']), str(row['workspace_id']), cursor_sid
+                if sid in existing:
+                    continue
+                try:
+                    with db() as c:
+                        if not set_limits(c):
+                            return
+                        chat_outbox.insertion_lock(c, sid)
+                        fresh = c.execute(
+                            """SELECT 1 FROM chat_turn_commits
+                               WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                 AND status='pending_projection'
+                                 AND created_at >= clock_timestamp()-interval '30 days'
+                               LIMIT 1""",
+                            (row_uid, row_wid, sid),
+                        ).fetchone()
+                        if fresh:
+                            continue
+                        chat_outbox.mark_deleted(c, row_uid, row_wid, sid)
+                except Exception:
+                    continue
+            if stop_scan:
+                break
         if stop():
             return
-        with db() as c:
-            if not set_limits(c):
-                return
-            unexpired = c.execute(
-                """SELECT t.user_id, t.workspace_id, t.session_id
-                   FROM chat_turn_commits t
-                   WHERE t.user_id=%s AND t.workspace_id=%s
-                     AND t.status IN ('projected','legacy')
-                     AND t.settled_at >= clock_timestamp()-interval '30 days'
-                     AND NOT EXISTS (
-                       SELECT 1 FROM chat_turn_commits p
-                       WHERE p.user_id=t.user_id AND p.workspace_id=t.workspace_id
-                         AND p.session_id=t.session_id
-                         AND p.status='pending_projection'
-                         AND p.created_at >= clock_timestamp()-interval '30 days'
-                     )
-                   GROUP BY t.user_id, t.workspace_id, t.session_id
-                   ORDER BY min(t.created_at)
-                   LIMIT 16""",
-                (uid, wid),
-            ).fetchall()
-        for row in unexpired:
-            if stop() or time.monotonic() + 1.5 >= deadline:
-                return
-            row_uid, row_wid, sid = str(row['user_id']), str(row['workspace_id']), str(row['session_id'])
+        cursor_created, cursor_sid = 'epoch', '00000000-0000-0000-0000-000000000000'
+        while time.monotonic() < scan_deadline:
+            with db() as c:
+                if not set_limits(c):
+                    return
+                unexpired = c.execute(
+                    """SELECT t.user_id, t.workspace_id, t.session_id,
+                              min(t.created_at) AS first_created
+                       FROM chat_turn_commits t
+                       WHERE t.user_id=%s AND t.workspace_id=%s
+                         AND t.status IN ('projected','legacy')
+                         AND t.settled_at >= clock_timestamp()-interval '30 days'
+                         AND NOT EXISTS (
+                           SELECT 1 FROM chat_turn_commits p
+                           WHERE p.user_id=t.user_id AND p.workspace_id=t.workspace_id
+                             AND p.session_id=t.session_id
+                             AND p.status='pending_projection'
+                             AND p.created_at >= clock_timestamp()-interval '30 days'
+                         )
+                       GROUP BY t.user_id, t.workspace_id, t.session_id
+                       HAVING (min(t.created_at), t.session_id) > (%s::timestamptz, %s::uuid)
+                       ORDER BY min(t.created_at), t.session_id
+                       LIMIT 16""",
+                    (uid, wid, cursor_created, cursor_sid),
+                ).fetchall()
+            if not unexpired:
+                break
             try:
-                if chat_store.session_exists(row_uid, row_wid, sid):
-                    continue
+                existing = chat_store.existing_session_ids(
+                    uid, wid, [str(row['session_id']) for row in unexpired]
+                )
             except chat_store.ChatStoreError:
-                continue
-            if stop():
-                return
-            try:
-                with db() as c:
-                    if not set_limits(c):
-                        return
-                    chat_outbox.insertion_lock(c, sid)
-                    fresh = c.execute(
-                        """SELECT 1 FROM chat_turn_commits
-                           WHERE user_id=%s AND workspace_id=%s AND session_id=%s
-                             AND status='pending_projection'
-                             AND created_at >= clock_timestamp()-interval '30 days'
-                           LIMIT 1""",
-                        (row_uid, row_wid, sid),
-                    ).fetchone()
-                    if fresh:
-                        continue
-                    chat_outbox.mark_deleted(c, row_uid, row_wid, sid)
-            except Exception:
-                continue
+                break
+            stop_scan = False
+            for row in unexpired:
+                cursor_created = row['first_created']
+                cursor_sid = str(row['session_id'])
+                if time.monotonic() >= scan_deadline:
+                    stop_scan = True
+                    break
+                row_uid, row_wid, sid = str(row['user_id']), str(row['workspace_id']), cursor_sid
+                if sid in existing:
+                    continue
+                try:
+                    with db() as c:
+                        if not set_limits(c):
+                            return
+                        chat_outbox.insertion_lock(c, sid)
+                        fresh = c.execute(
+                            """SELECT 1 FROM chat_turn_commits
+                               WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                 AND status='pending_projection'
+                                 AND created_at >= clock_timestamp()-interval '30 days'
+                               LIMIT 1""",
+                            (row_uid, row_wid, sid),
+                        ).fetchone()
+                        if fresh:
+                            continue
+                        chat_outbox.mark_deleted(c, row_uid, row_wid, sid)
+                except Exception:
+                    continue
+            if stop_scan:
+                break
         if stop():
             return
         with db() as c:
@@ -296,17 +323,30 @@ def _cleanup_best_effort(uid: str, wid: str, deadline: float) -> None:
                    FROM chat_session_deletions
                    WHERE user_id=%s AND workspace_id=%s
                      AND redis_cleaned_at IS NULL
-                   ORDER BY deleted_at
+                   ORDER BY COALESCE(last_attempt_at, 'epoch'::timestamptz), deleted_at
                    LIMIT 16""",
                 (uid, wid),
             ).fetchall()
         for row in markers:
-            if stop() or time.monotonic() + 1.5 >= deadline:
+            if stop() or time.monotonic() + 0.25 >= deadline:
                 return
             row_uid, row_wid, sid = str(row['user_id']), str(row['workspace_id']), str(row['session_id'])
             try:
                 chat_store.delete_session(row_uid, row_wid, sid)
             except chat_store.ChatStoreError:
+                try:
+                    with db() as c:
+                        if not set_limits(c):
+                            return
+                        c.execute(
+                            """UPDATE chat_session_deletions
+                               SET last_attempt_at=clock_timestamp()
+                               WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                 AND redis_cleaned_at IS NULL""",
+                            (row_uid, row_wid, sid),
+                        )
+                except Exception:
+                    pass
                 continue
             if stop():
                 return
@@ -396,7 +436,25 @@ def register_chat_api(app, current, write_guard):
             raise chat_store.http_for_store_error(exc) from None
         safe_meta = _safe_title(meta, title_sources, allowed_ids, clean_lang)
         safe_msgs = filter_messages_for_display(msgs, allowed_ids, clean_lang)
-        return {'session': safe_meta, 'messages': safe_msgs}
+        pending_turn = None
+        with db() as c:
+            pending_row = c.execute(
+                """SELECT turn_id, expected_rev, status FROM chat_turn_commits
+                   WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                     AND (status='pending_projection'
+                          OR (status='legacy' AND expected_rev=%s))
+                   ORDER BY CASE WHEN status='pending_projection' THEN 0 ELSE 1 END,
+                            created_at, turn_id
+                   LIMIT 1""",
+                (uid, wid, sid, meta['rev']),
+            ).fetchone()
+            if pending_row is not None:
+                pending_turn = {
+                    'turn_id': str(pending_row['turn_id']),
+                    'expected_session_rev': int(pending_row['expected_rev']),
+                    'status': pending_row['status'],
+                }
+        return {'session': safe_meta, 'messages': safe_msgs, 'pending_turn': pending_turn}
 
     @app.patch('/api/agent/sessions/{sid}')
     def patch_session_route(sid: str, body: dict, lang: str = 'ko', row=Depends(write_guard)):
@@ -488,8 +546,15 @@ def register_chat_api(app, current, write_guard):
             chat_store.get_session_meta(uid, wid, sid)
         except chat_store.ChatNotFound:
             with db() as c:
-                rows = chat_outbox.scoped_rows(c, uid, wid, sid)
-            if rows:
+                row = c.execute(
+                    """SELECT EXISTS(
+                         SELECT 1 FROM chat_turn_commits
+                         WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                       ) AS present""",
+                    (uid, wid, sid),
+                ).fetchone()
+                has_rows = bool(row and row['present'])
+            if has_rows:
                 try:
                     with mutation(scope, False) as c:
                         scope.member(c)
@@ -505,7 +570,7 @@ def register_chat_api(app, current, write_guard):
                 chat_store.delete_session(uid, wid, sid)
             except (chat_store.ChatStoreError, chat_store.ChatConflict, chat_store.ChatNotFound) as exc:
                 raise chat_store.http_for_store_error(exc) from None
-            if rows:
+            if has_rows:
                 try:
                     with db() as c:
                         c.execute(
@@ -527,7 +592,12 @@ def register_chat_api(app, current, write_guard):
                 c.execute("SET LOCAL lock_timeout = '3000ms'")
                 c.execute("SET LOCAL statement_timeout = '4000ms'")
                 stage_turn_ids = [
-                    str(row['turn_id']) for row in chat_outbox.scoped_rows(c, uid, wid, sid)
+                    str(row['turn_id']) for row in c.execute(
+                        """SELECT turn_id FROM chat_turn_commits
+                           WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                           ORDER BY expected_rev, created_at""",
+                        (uid, wid, sid),
+                    ).fetchall()
                 ]
                 chat_outbox.mark_deleted(c, uid, wid, sid)
                 c.execute('UPDATE access_version SET version=version+1 WHERE id=1')
@@ -594,3 +664,119 @@ def register_chat_api(app, current, write_guard):
         except Exception:
             pass
         return {'session': response['session']}
+
+    @app.post('/api/agent/sessions/{sid}/pending/discard')
+    def discard_pending_route(sid: str, body: dict, lang: str = 'ko', row=Depends(write_guard)):
+        if not isinstance(body, dict) or set(body.keys()) != {'turn_id', 'expected_session_rev'}:
+            raise ValueError('Invalid agent request')
+        try:
+            sid = chat_store._canon_uuid(sid)
+        except ValueError:
+            raise HTTPException(404, 'Session not found') from None
+        raw_turn = body.get('turn_id')
+        if not isinstance(raw_turn, str) or not raw_turn.strip():
+            raise ValueError('Invalid turn_id')
+        try:
+            turn_id = chat_store._canon_uuid(raw_turn)
+        except ValueError:
+            raise ValueError('Invalid turn_id') from None
+        if raw_turn != turn_id:
+            raise ValueError('Invalid turn_id')
+        expected_rev = body.get('expected_session_rev')
+        if type(expected_rev) is not int or expected_rev < 1 or expected_rev > chat_outbox.MAX_SESSION_REV:
+            raise ValueError('expected_session_rev is required')
+        scope = row['scope']
+        uid = str(scope.principal.user_id)
+        wid = str(scope.principal.workspace_id)
+        clean_lang = 'en' if lang == 'en' else 'ko'
+        with db() as c:
+            allowed_ids = _local_ids(scope, c)
+        lease_token = None
+        try:
+            lease_token = chat_store.acquire_lease(uid, wid, sid)
+            meta, title_sources, last_turn_id = chat_store.get_session_state(uid, wid, sid)
+            outcome = None
+            with db() as c:
+                c.execute("SET LOCAL lock_timeout = '3000ms'")
+                c.execute("SET LOCAL statement_timeout = '4000ms'")
+                scope.member(c)
+                c.execute(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('chat:' || %s::text, 0))",
+                    (sid,),
+                )
+                if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                    raise HTTPException(404, 'Session not found')
+                commit = c.execute(
+                    """SELECT turn_id, expected_rev, status FROM chat_turn_commits
+                       WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s
+                       FOR UPDATE""",
+                    (uid, wid, sid, turn_id),
+                ).fetchone()
+                if not commit:
+                    cur_rev = int(meta['rev'])
+                    blocking = c.execute(
+                        """SELECT 1 FROM chat_turn_commits
+                           WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                             AND (status='pending_projection'
+                                  OR (expected_rev=%s AND status <> 'deleted'))
+                           LIMIT 1""",
+                        (uid, wid, sid, expected_rev),
+                    ).fetchone()
+                    if blocking or cur_rev != expected_rev:
+                        raise chat_store.ChatConflict('session_stale')
+                    outcome = 'no_commit'
+                else:
+                    if int(commit['expected_rev']) != expected_rev:
+                        if commit['status'] in ('pending_projection', 'legacy'):
+                            raise chat_store.ChatConflict('session_stale')
+                        raise HTTPException(404, 'Session not found')
+                    status = commit['status']
+                    if status == 'projected':
+                        outcome = 'projected'
+                    elif status == 'deleted':
+                        outcome = 'discarded'
+                    elif status in ('pending_projection', 'legacy'):
+                        cur_rev = int(meta['rev'])
+                        if last_turn_id == turn_id and cur_rev >= expected_rev + 1:
+                            if status == 'pending_projection':
+                                c.execute(
+                                    """UPDATE chat_turn_commits
+                                       SET status='projected', settled_at=clock_timestamp()
+                                       WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s
+                                         AND status='pending_projection'""",
+                                    (uid, wid, sid, turn_id),
+                                )
+                            outcome = 'already_applied'
+                        elif cur_rev == expected_rev:
+                            updated = c.execute(
+                                """UPDATE chat_turn_commits
+                                   SET status='deleted', payload=NULL, settled_at=clock_timestamp()
+                                   WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s
+                                     AND status IN ('pending_projection','legacy')
+                                   RETURNING turn_id""",
+                                (uid, wid, sid, turn_id),
+                            ).fetchone()
+                            if not updated:
+                                raise chat_store.ChatConflict('session_stale')
+                            outcome = 'discarded'
+                        else:
+                            raise chat_store.ChatConflict('session_stale')
+                    else:
+                        raise chat_outbox.OutboxCorrupt()
+            if outcome in ('discarded', 'no_commit'):
+                chat_store.discard_staged_pair(uid, wid, sid, turn_id)
+            safe_meta = _safe_title(meta, title_sources, allowed_ids, clean_lang)
+            return {'outcome': outcome, 'session': safe_meta}
+        except (HTTPException, ValueError):
+            raise
+        except (TimeoutError, LockNotAvailable, QueryCanceled, OperationalError):
+            if scope.state is not None:
+                scope.state['policy_lock_deadline'] = 0.0
+            raise HTTPException(503, 'chat_unavailable', headers={'Retry-After': '5'}) from None
+        except (chat_outbox.OutboxUnavailable, chat_outbox.OutboxCorrupt, chat_outbox.OutboxDataError):
+            raise HTTPException(503, 'chat_unavailable', headers={'Retry-After': '5'}) from None
+        except (chat_store.ChatStoreError, chat_store.ChatConflict, chat_store.ChatNotFound) as exc:
+            raise chat_store.http_for_store_error(exc) from None
+        finally:
+            if lease_token:
+                chat_store.release_lease(uid, wid, sid, lease_token)

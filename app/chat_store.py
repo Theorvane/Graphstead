@@ -652,6 +652,24 @@ def session_exists(uid: str, wid: str, sid: str) -> bool:
         raise ChatStoreError('chat_unavailable') from exc
 
 
+def existing_session_ids(uid: str, wid: str, sids: list[str]) -> set[str]:
+    """Batch-check which session ids have live Redis metadata in one round-trip."""
+    if not sids:
+        return set()
+    canonical = [_canon_uuid(sid) for sid in sids]
+    try:
+        r = _get_client()
+        pipe = r.pipeline(transaction=False)
+        for sid in canonical:
+            pipe.exists(_meta_key(uid, wid, sid))
+        results = pipe.execute()
+        return {sid for sid, present in zip(canonical, results) if present}
+    except ChatStoreError:
+        raise
+    except (RedisError, OSError, ValueError, TypeError) as exc:
+        raise ChatStoreError('chat_unavailable') from exc
+
+
 def get_session_meta(uid: str, wid: str, sid: str) -> tuple[dict, list[str]]:
     sid = _canon_uuid(sid)
     try:
@@ -662,6 +680,30 @@ def get_session_meta(uid: str, wid: str, sid: str) -> tuple[dict, list[str]]:
             raise ChatNotFound()
         title_sources = _parse_title_sources(meta.get(b'title_sources'))
         return _public_meta(meta), title_sources
+    except (ChatNotFound, ChatStoreError):
+        raise
+    except (RedisError, OSError, ValueError, TypeError) as exc:
+        raise ChatStoreError('chat_unavailable') from exc
+
+
+def get_session_state(uid: str, wid: str, sid: str) -> tuple[dict, list[str], str]:
+    """Return (public_meta, title_source_ids, last_turn_id) from Redis metadata."""
+    sid = _canon_uuid(sid)
+    try:
+        r = _get_client()
+        raw_hash = r.hgetall(_meta_key(uid, wid, sid))
+        meta = _meta_from_hash(raw_hash)
+        if not meta:
+            raise ChatNotFound()
+        title_sources = _parse_title_sources(meta.get(b'title_sources'))
+        last_turn_id = ''
+        raw_last = meta.get(b'last_turn_id')
+        if raw_last is not None:
+            try:
+                last_turn_id = _canon_uuid(_b(raw_last))
+            except ValueError:
+                last_turn_id = ''
+        return _public_meta(meta), title_sources, last_turn_id
     except (ChatNotFound, ChatStoreError):
         raise
     except (RedisError, OSError, ValueError, TypeError) as exc:

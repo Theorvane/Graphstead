@@ -11,7 +11,31 @@ export function chatFixture(){
       const found=entry.messages.some(m=>m.turn_id===body.turn_id);
       if(!found||typeof body.expected_session_rev!=="number"||body.expected_session_rev>=entry.session.rev)
         return route.fulfill({status:404,json:{}});
+      if(entry.pending&&entry.pending.turn_id===body.turn_id)entry.pending=null;
       return route.fulfill({json:{session:entry.session}});
+    }
+    if(method==="POST"&&segments[5]==="pending"&&segments[6]==="discard"){
+      const entry=id?all.get(id):null;
+      if(!entry)return route.fulfill({status:404,json:{}});
+      const rev=body.expected_session_rev;
+      if(entry.messages.some(m=>m.turn_id===body.turn_id)){
+        if(entry.pending&&entry.pending.turn_id===body.turn_id){
+          if(entry.pending.expected_session_rev!==rev)
+            return route.fulfill({status:409,json:{detail:"session_stale"}});
+          entry.pending=null;
+          return route.fulfill({json:{outcome:"already_applied",session:entry.session}});
+        }
+        return route.fulfill({json:{outcome:"projected",session:entry.session}});
+      }
+      if(entry.pending&&entry.pending.turn_id===body.turn_id){
+        if(entry.pending.expected_session_rev!==rev)
+          return route.fulfill({status:409,json:{detail:"session_stale"}});
+        entry.pending=null;
+        return route.fulfill({json:{outcome:"discarded",session:entry.session}});
+      }
+      if((entry.pending&&(entry.pending.status==="pending_projection"||entry.pending.expected_session_rev===rev))||entry.session.rev!==rev)
+        return route.fulfill({status:409,json:{detail:"session_stale"}});
+      return route.fulfill({json:{outcome:"no_commit",session:entry.session}});
     }
     if(method==="POST"){
       const session={id:randomUUID(),scope:body.scope,title:"New chat",created_at:date,updated_at:date,rev:1,msg_count:0};
@@ -27,7 +51,7 @@ export function chatFixture(){
       entry.session.title=body.title;entry.session.rev++;
       return route.fulfill({json:entry.session});
     }
-    return route.fulfill({json:entry});
+    return route.fulfill({json:{session:entry.session,messages:entry.messages,pending_turn:entry.pending??null}});
   }
   function append(body,answer){
     const {session,messages}=all.get(body.session_id);

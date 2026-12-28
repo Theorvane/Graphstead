@@ -417,8 +417,17 @@ export interface ChatSessionListResponse {
 export interface ChatSessionDetailResponse {
   session: ChatSessionMeta;
   messages: ChatSessionMessage[];
+  pending_turn?: {
+    turn_id: string;
+    expected_session_rev: number;
+    status: "pending_projection" | "legacy";
+  } | null;
 }
 export interface AgentRecoverResponse {
+  session: ChatSessionMeta;
+}
+export interface AgentDiscardPendingResponse {
+  outcome: "discarded" | "projected" | "already_applied" | "no_commit";
   session: ChatSessionMeta;
 }
 export interface AgentRunResponse {

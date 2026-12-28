@@ -149,6 +149,12 @@ export function useChatSessions({
     items: ChatSessionMessage[];
     seq: number;
   } | null>(null);
+  const [detailPending, setDetailPending] = useState<{
+    sessionId: string;
+    turnId: string;
+    rev: number;
+    status: "pending_projection" | "legacy";
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [detailLoading, setDetailLoading] = useState(false);
   const [error, setError] = useState("");
@@ -157,6 +163,8 @@ export function useChatSessions({
 
   const epochRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const selectionSeqRef = useRef(0);
+  const intendedSessionIdRef = useRef<string | null>(null);
   const listAbortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
   const activeSessionRef = useRef<ChatSessionMeta | null>(null);
@@ -198,9 +206,15 @@ export function useChatSessions({
       if (!key || !sid) return;
       const storage = pendingStorageKey(key, sid);
       const existing = pendingRead(storage);
-      if (turnId && (!existing || existing.id !== turnId)) return;
-      pendingRemove(storage);
-      bumpPending();
+      if (!turnId || (existing && existing.id === turnId)) {
+        pendingRemove(storage);
+        bumpPending();
+      }
+      setDetailPending((cur) => {
+        if (!cur || cur.sessionId !== sid) return cur;
+        if (turnId && cur.turnId !== turnId) return cur;
+        return null;
+      });
     },
     [bumpPending],
   );
@@ -224,8 +238,31 @@ export function useChatSessions({
     [],
   );
 
+  const getSelection = useCallback(
+    () => ({
+      seq: selectionSeqRef.current,
+      sid: intendedSessionIdRef.current,
+    }),
+    [],
+  );
+
+  const pendingDescriptorFor = useCallback(
+    (sid: string): { id: string; rev: number; status: "pending_projection" | "legacy" } | null => {
+      if (!sid) return null;
+      if (detailPending && detailPending.sessionId === sid) {
+        return { id: detailPending.turnId, rev: detailPending.rev, status: detailPending.status };
+      }
+      const local = pendingFor(sid);
+      if (!local) return null;
+      return { id: local.id, rev: local.rev, status: "pending_projection" };
+    },
+    [detailPending, pendingFor],
+  );
+
   const reset = useCallback(() => {
     epochRef.current++;
+    selectionSeqRef.current++;
+    intendedSessionIdRef.current = null;
     listAbortRef.current?.abort();
     listAbortRef.current = null;
     detailAbortRef.current?.abort();
@@ -234,6 +271,7 @@ export function useChatSessions({
     activeSessionRef.current = null;
     setActiveSession(null);
     setLoadedMessages(null);
+    setDetailPending(null);
     setLoading(false);
     setDetailLoading(false);
     setError("");
@@ -260,6 +298,8 @@ export function useChatSessions({
       const key = activeKeyRef.current;
       if (!key || !sid) return false;
       const epoch = epochRef.current;
+      selectionSeqRef.current++;
+      intendedSessionIdRef.current = sid;
       const seq = ++detailSeqRef.current;
       detailAbortRef.current?.abort();
       const ctrl = new AbortController();
@@ -282,6 +322,17 @@ export function useChatSessions({
           return [detail.session, ...rest].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
         });
         setLoadedMessages({ sessionId: detail.session.id, items: detail.messages, seq });
+        const pendingTurn = detail.pending_turn;
+        setDetailPending(
+          pendingTurn
+            ? {
+                sessionId: detail.session.id,
+                turnId: pendingTurn.turn_id,
+                rev: pendingTurn.expected_session_rev,
+                status: pendingTurn.status,
+              }
+            : null,
+        );
         writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, detail.session.id);
         return true;
       } catch (err) {
@@ -296,6 +347,7 @@ export function useChatSessions({
           setSessions((prev) => prev.filter((s) => s.id !== sid));
           if (activeSessionRef.current?.id === sid) activeSessionRef.current = null;
           setActiveSession((cur) => (cur?.id === sid ? null : cur));
+          setDetailPending((cur) => (cur?.sessionId === sid ? null : cur));
           if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
             writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
           }
@@ -303,6 +355,7 @@ export function useChatSessions({
         } else {
           setError("unavailable");
         }
+        intendedSessionIdRef.current = activeSessionRef.current?.id ?? null;
         return false;
       } finally {
         if (epoch === epochRef.current && seq === detailSeqRef.current) {
@@ -372,6 +425,8 @@ export function useChatSessions({
         setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
         activeSessionRef.current = created;
         setActiveSession(created);
+        selectionSeqRef.current++;
+        intendedSessionIdRef.current = created.id;
         writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, created.id);
         return created;
       } catch (err) {
@@ -484,12 +539,15 @@ export function useChatSessions({
   }, []);
 
   const startNewDraft = useCallback(() => {
+    selectionSeqRef.current++;
+    intendedSessionIdRef.current = null;
     detailSeqRef.current++;
     detailAbortRef.current?.abort();
     detailAbortRef.current = null;
     activeSessionRef.current = null;
     setActiveSession(null);
     setLoadedMessages(null);
+    setDetailPending(null);
     setDetailLoading(false);
     setError("");
     writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
@@ -524,9 +582,11 @@ export function useChatSessions({
     clearError: () => setError(""),
     pendingVersion,
     pendingFor,
+    pendingDescriptorFor,
     rememberPending,
     clearPending,
     clearAllPending,
     getContext,
+    getSelection,
   };
 }

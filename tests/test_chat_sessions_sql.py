@@ -1,5 +1,6 @@
 """Tool authorization using the disposable PostgreSQL fixture."""
 import asyncio
+import contextlib
 import os
 import time
 from unittest.mock import patch
@@ -300,17 +301,21 @@ class ChatSQL(_KnowledgeDatabaseFixture):
                    FROM generate_series(1,16)""",
                 self.identity,
             )
+        calls = []
+
         def slow(*args, **kwargs):
+            calls.append(args)
             time.sleep(0.76)
             raise store.ChatStoreError('chat_unavailable')
         start = time.monotonic()
         with patch.object(agent, '_completion_turn', return_value={'text': 'answer'}), \
-                patch.object(store, 'session_exists', side_effect=slow):
+                patch.object(store, 'existing_session_ids', side_effect=slow):
             res = self.ask(sid, 1, 'question')
         elapsed = time.monotonic() - start
         self.assertEqual(res.status_code, 200, res.text)
         self.assertLess(elapsed, 11.0)
         self.assertEqual(self.commit_row(sid)['status'], 'projected')
+        self.assertGreaterEqual(len(calls), 1)
 
     def test_cleanup_progresses_past_cleaned_deletion_markers(self):
         sid = self.create()
@@ -354,3 +359,542 @@ class ChatSQL(_KnowledgeDatabaseFixture):
         self.assertEqual(res.json().get('detail'), 'chat_unavailable')
         uid, wid = self.identity
         self.assertFalse(store._get_client().exists(store._lease_key(uid, wid, sid)))
+
+    def discard(self, sid, turn_id, rev):
+        return self.client.post(
+            self.base + '/' + sid + '/pending/discard?lang=en',
+            json={'turn_id': turn_id, 'expected_session_rev': rev},
+        )
+
+    def test_pending_discard_after_settings_change_frees_rev_without_replay(self):
+        sid = self.create()
+        turn_id = str(uuid4())
+        with patch.object(agent, '_completion_turn', return_value={'text': 'answer'}), \
+                patch.object(store, 'commit_staged_pair', side_effect=store.ChatStoreError('chat_unavailable')):
+            failed = self.ask(sid, 1, 'rejected question', turn_id=turn_id)
+        self.assertEqual(failed.status_code, 503, failed.text)
+        row = self.commit_row(sid)
+        self.assertEqual(row['status'], 'pending_projection')
+        with self.db() as c:
+            c.execute("UPDATE user_agent_settings SET config_id=gen_random_uuid() WHERE user_id=%s", (self.uid,))
+        with patch.object(agent, '_completion_turn', return_value={'text': 'must not run'}):
+            self.assertEqual(
+                self.client.post(
+                    self.base + '/' + sid + '/recover',
+                    json={'turn_id': turn_id, 'expected_session_rev': 1},
+                ).status_code,
+                409,
+            )
+            self.assertEqual(self.ask(sid, 1, 'another question').status_code, 409)
+            self.assertEqual(
+                self.client.patch(
+                    self.base + '/' + sid, json={'expected_rev': 1, 'title': 'Renamed'}
+                ).status_code,
+                409,
+            )
+        res = self.discard(sid, turn_id, 1)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['outcome'], 'discarded')
+        retired = self.commit_row(sid)
+        self.assertEqual(retired['status'], 'deleted')
+        self.assertIsNone(retired['payload'])
+        self.assertIsNotNone(retired['settled_at'])
+        new_turn_id = str(uuid4())
+        with patch.object(agent, '_completion_turn', return_value={'text': 'fresh answer'}):
+            ok = self.ask(sid, 1, 'fresh question', turn_id=new_turn_id)
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(ok.json()['turn_id'], new_turn_id)
+        detail = self.client.get(self.base + '/' + sid + '?lang=en').json()
+        self.assertEqual(
+            [m['content'] for m in detail['messages']], ['fresh question', 'fresh answer']
+        )
+        replay = self.ask(sid, 2, 'rejected question', turn_id=turn_id)
+        self.assertEqual(replay.status_code, 404, replay.text)
+        patched = self.client.patch(
+            self.base + '/' + sid, json={'expected_rev': 2, 'title': 'Renamed'}
+        )
+        self.assertEqual(patched.status_code, 200, patched.text)
+        self.assertEqual(patched.json()['title'], 'Renamed')
+
+    def test_detail_exposes_pending_turn_for_fresh_client_and_discards(self):
+        sid = self.create()
+        turn_id = str(uuid4())
+        with patch.object(agent, '_completion_turn', return_value={'text': 'answer'}), \
+                patch.object(store, 'commit_staged_pair', side_effect=store.ChatStoreError('chat_unavailable')):
+            failed = self.ask(sid, 1, 'SECRET pending prompt', turn_id=turn_id)
+        self.assertEqual(failed.status_code, 503, failed.text)
+        with self.db() as c:
+            c.execute("UPDATE user_agent_settings SET config_id=gen_random_uuid() WHERE user_id=%s", (self.uid,))
+        detail = self.client.get(self.base + '/' + sid + '?lang=en')
+        self.assertEqual(detail.status_code, 200, detail.text)
+        body = detail.json()
+        self.assertEqual(
+            body['pending_turn'],
+            {'turn_id': turn_id, 'expected_session_rev': 1, 'status': 'pending_projection'},
+        )
+        self.assertEqual(set(body['pending_turn'].keys()), {'turn_id', 'expected_session_rev', 'status'})
+        self.assertNotIn('SECRET pending prompt', detail.text)
+        self.assertNotIn('answer', [m['content'] for m in body['messages']])
+        pending = body['pending_turn']
+        res = self.discard(sid, pending['turn_id'], pending['expected_session_rev'])
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['outcome'], 'discarded')
+        self.assertIsNone(self.client.get(self.base + '/' + sid).json()['pending_turn'])
+        with patch.object(agent, '_completion_turn', return_value={'text': 'fresh answer'}):
+            ok = self.ask(sid, 1, 'fresh question')
+        self.assertEqual(ok.status_code, 200, ok.text)
+        patched = self.client.patch(self.base + '/' + sid, json={'expected_rev': 2, 'title': 'Renamed'})
+        self.assertEqual(patched.status_code, 200, patched.text)
+
+    def test_detail_exposes_stranded_legacy_pending_turn_for_fresh_client(self):
+        sid = self.create()
+        legacy_tid = str(uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp(),'legacy',clock_timestamp())""",
+                (legacy_tid, *self.identity, sid),
+            )
+        body = self.client.get(self.base + '/' + sid + '?lang=en').json()
+        self.assertEqual(
+            body['pending_turn'],
+            {'turn_id': legacy_tid, 'expected_session_rev': 1, 'status': 'legacy'},
+        )
+        pending = body['pending_turn']
+        res = self.discard(sid, pending['turn_id'], pending['expected_session_rev'])
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['outcome'], 'discarded')
+        with patch.object(agent, '_completion_turn', return_value={'text': 'new answer'}):
+            ok = self.ask(sid, 1, 'new question')
+        self.assertEqual(ok.status_code, 200, ok.text)
+        patched = self.client.patch(self.base + '/' + sid, json={'expected_rev': 2, 'title': 'Renamed'})
+        self.assertEqual(patched.status_code, 200, patched.text)
+
+    def test_pending_discard_no_commit_for_live_session_without_sql_row(self):
+        sid = self.create()
+        turn_id = str(uuid4())
+        with patch.object(agent, '_completion_turn', return_value={'text': 'never committed'}), \
+                patch.object(store, 'stage_pair', side_effect=store.ChatStoreError('chat_unavailable')):
+            failed = self.ask(sid, 1, 'precommit question', turn_id=turn_id)
+        self.assertEqual(failed.status_code, 503, failed.text)
+        with self.db() as c:
+            self.assertIsNone(
+                c.execute('SELECT 1 FROM chat_turn_commits WHERE session_id=%s', (sid,)).fetchone()
+            )
+        self.assertIsNone(self.client.get(self.base + '/' + sid).json()['pending_turn'])
+        res = self.discard(sid, turn_id, 1)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['outcome'], 'no_commit')
+        again = self.discard(sid, turn_id, 1)
+        self.assertEqual(again.status_code, 200, again.text)
+        self.assertEqual(again.json()['outcome'], 'no_commit')
+
+        occupied_sid = self.create()
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp(),'legacy',clock_timestamp())""",
+                (str(uuid4()), *self.identity, occupied_sid),
+            )
+        stale = self.discard(occupied_sid, str(uuid4()), 1)
+        self.assertEqual(stale.status_code, 409, stale.text)
+        self.assertEqual(stale.json()['detail'], 'session_stale')
+
+        advanced_sid = self.create()
+        with patch.object(agent, '_completion_turn', return_value={'text': 'answer'}):
+            self.assertEqual(self.ask(advanced_sid, 1, 'question').status_code, 200)
+        advanced = self.discard(advanced_sid, str(uuid4()), 1)
+        self.assertEqual(advanced.status_code, 409, advanced.text)
+        self.assertEqual(advanced.json()['detail'], 'session_stale')
+
+        missing = self.discard(str(uuid4()), str(uuid4()), 1)
+        self.assertEqual(missing.status_code, 404, missing.text)
+
+    def test_discard_newer_id_rejected_while_lost_ack_pending_blocks(self):
+        sid = self.create()
+        turn_a = str(uuid4())
+        with patch.object(agent, '_completion_turn', return_value={'text': 'applied answer'}), \
+                patch.object(store, 'commit_staged_pair', side_effect=store.ChatStoreError('chat_unavailable')):
+            failed = self.ask(sid, 1, 'applied question', turn_id=turn_a)
+        self.assertEqual(failed.status_code, 503, failed.text)
+        with patch.object(chat_outbox, 'settle', return_value=False):
+            self.assertEqual(
+                self.client.post(
+                    self.base + '/' + sid + '/recover',
+                    json={'turn_id': turn_a, 'expected_session_rev': 1},
+                ).status_code,
+                503,
+            )
+        self.assertEqual(store.get_session_meta(*self.identity, sid)[0]['rev'], 2)
+        before = self.commit_row(sid)
+        self.assertEqual(before['status'], 'pending_projection')
+        self.assertIsNotNone(before['payload'])
+        with self.db() as c:
+            c.execute("UPDATE user_agent_settings SET config_id=gen_random_uuid() WHERE user_id=%s", (self.uid,))
+        turn_b = str(uuid4())
+        with patch.object(agent, '_completion_turn', return_value={'text': 'must not run'}):
+            self.assertEqual(self.ask(sid, 2, 'replacement', turn_id=turn_b).status_code, 409)
+        res = self.discard(sid, turn_b, 2)
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(res.json()['detail'], 'session_stale')
+        after = self.commit_row(sid)
+        self.assertEqual(str(after['turn_id']), turn_a)
+        self.assertEqual(after['status'], 'pending_projection')
+        self.assertEqual(after['payload'], before['payload'])
+        resolved = self.discard(sid, turn_a, 1)
+        self.assertEqual(resolved.status_code, 200, resolved.text)
+        self.assertEqual(resolved.json()['outcome'], 'already_applied')
+        detail = self.client.get(self.base + '/' + sid + '?lang=en').json()
+        self.assertEqual(
+            [m['content'] for m in detail['messages']],
+            ['applied question', 'applied answer'],
+        )
+
+    def test_discard_known_pending_or_legacy_wrong_rev_is_stale(self):
+        pending_sid = self.create()
+        pending_tid = str(uuid4())
+        with patch.object(agent, '_completion_turn', return_value={'text': 'answer'}), \
+                patch.object(store, 'commit_staged_pair', side_effect=store.ChatStoreError('chat_unavailable')):
+            self.assertEqual(
+                self.ask(pending_sid, 1, 'pending question', turn_id=pending_tid).status_code, 503
+            )
+        res = self.discard(pending_sid, pending_tid, 2)
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(res.json()['detail'], 'session_stale')
+        self.assertEqual(self.commit_row(pending_sid)['status'], 'pending_projection')
+
+        legacy_sid = self.create()
+        legacy_tid = str(uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp(),'legacy',clock_timestamp())""",
+                (legacy_tid, *self.identity, legacy_sid),
+            )
+        res = self.discard(legacy_sid, legacy_tid, 2)
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(res.json()['detail'], 'session_stale')
+        self.assertEqual(self.commit_row(legacy_sid)['status'], 'legacy')
+
+    def test_pending_discard_detects_projected_lost_ack_and_keeps_work(self):
+        sid = self.create()
+        turn_id = str(uuid4())
+        with patch.object(agent, '_completion_turn', return_value={'text': 'durable answer'}), \
+                patch.object(store, 'commit_staged_pair', side_effect=store.ChatStoreError('chat_unavailable')):
+            failed = self.ask(sid, 1, 'durable question', turn_id=turn_id)
+        self.assertEqual(failed.status_code, 503, failed.text)
+        with patch.object(chat_outbox, 'settle', return_value=False):
+            res = self.client.post(
+                self.base + '/' + sid + '/recover',
+                json={'turn_id': turn_id, 'expected_session_rev': 1},
+            )
+        self.assertEqual(res.status_code, 503, res.text)
+        self.assertEqual(self.commit_row(sid)['status'], 'pending_projection')
+        self.assertEqual(store.get_session_meta(*self.identity, sid)[0]['rev'], 2)
+        res = self.discard(sid, turn_id, 1)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['outcome'], 'already_applied')
+        settled = self.commit_row(sid)
+        self.assertEqual(settled['status'], 'projected')
+        self.assertIsNotNone(settled['settled_at'])
+        self.assertIsNotNone(settled['payload'])
+        detail = self.client.get(self.base + '/' + sid + '?lang=en').json()
+        self.assertEqual(
+            [m['content'] for m in detail['messages']], ['durable question', 'durable answer']
+        )
+
+    def test_discard_retires_stranded_legacy_and_keeps_applied_legacy_non_replayable(self):
+        sid = self.create()
+        legacy_tid = str(uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp(),'legacy',clock_timestamp())""",
+                (legacy_tid, *self.identity, sid),
+            )
+        self.assertEqual(self.client.get(self.base + '/' + sid).json()['messages'], [])
+        res = self.discard(sid, legacy_tid, 1)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['outcome'], 'discarded')
+        row = self.commit_row(sid)
+        self.assertEqual(row['status'], 'deleted')
+        self.assertIsNone(row['payload'])
+        self.assertEqual(self.client.get(self.base + '/' + sid).json()['messages'], [])
+        with patch.object(agent, '_completion_turn', return_value={'text': 'new answer'}):
+            ok = self.ask(sid, 1, 'new question')
+        self.assertEqual(ok.status_code, 200, ok.text)
+        replay = self.ask(sid, 2, 'new question', turn_id=legacy_tid)
+        self.assertEqual(replay.status_code, 404, replay.text)
+
+        applied_sid = self.create()
+        applied_tid = str(uuid4())
+        uid, wid = self.identity
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp(),'legacy',clock_timestamp())""",
+                (applied_tid, uid, wid, applied_sid),
+            )
+        lease = store.acquire_lease(uid, wid, applied_sid)
+        store.append_pair_with_sources(
+            uid,
+            wid,
+            applied_sid,
+            1,
+            lease,
+            scope='workspace',
+            user_prompt='legacy question',
+            assistant_res={'answer': 'legacy answer'},
+            anchor_note_id=None,
+            source_ids=[],
+            config_id=None,
+        )
+        store._get_client().hset(store._meta_key(uid, wid, applied_sid), 'last_turn_id', applied_tid)
+        res = self.discard(applied_sid, applied_tid, 1)
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['outcome'], 'already_applied')
+        with self.db() as c:
+            still = c.execute(
+                'SELECT status, payload FROM chat_turn_commits WHERE session_id=%s',
+                (applied_sid,),
+            ).fetchone()
+        self.assertEqual(still['status'], 'legacy')
+        self.assertIsNone(still['payload'])
+        self.assertEqual(
+            self.client.post(
+                self.base + '/' + applied_sid + '/recover',
+                json={'turn_id': applied_tid, 'expected_session_rev': 1},
+            ).status_code,
+            409,
+        )
+        self.assertEqual(
+            self.ask(applied_sid, 2, 'legacy question', turn_id=applied_tid).status_code,
+            409,
+        )
+
+    def test_deletion_marker_retry_rotates_past_failing_sixteen(self):
+        sid = self.create()
+        with patch.object(agent, '_completion_turn', return_value={'text': 'answer'}):
+            self.assertEqual(self.ask(sid, 1, 'question').status_code, 200)
+        uid, wid = self.identity
+        keys = (uid, wid, sid)
+        redis = store._get_client()
+        self.assertTrue(redis.exists(store._msgs_key(*keys)))
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO chat_session_deletions(user_id,workspace_id,session_id,deleted_at)
+                   SELECT %s,%s,gen_random_uuid(),clock_timestamp()-interval '1 day'
+                   FROM generate_series(1,16)""",
+                (uid, wid),
+            )
+            c.execute(
+                """INSERT INTO chat_session_deletions(user_id,workspace_id,session_id,deleted_at)
+                   VALUES (%s,%s,%s,clock_timestamp())""",
+                (uid, wid, sid),
+            )
+            bad = {
+                str(row['session_id'])
+                for row in c.execute(
+                    """SELECT session_id FROM chat_session_deletions
+                       WHERE user_id=%s AND workspace_id=%s AND session_id<>%s""",
+                    (uid, wid, sid),
+                ).fetchall()
+            }
+        real_delete = store.delete_session
+
+        def failing_delete(row_uid, row_wid, row_sid):
+            if row_sid in bad:
+                raise store.ChatStoreError('chat_unavailable')
+            return real_delete(row_uid, row_wid, row_sid)
+
+        with patch.object(store, 'delete_session', side_effect=failing_delete):
+            for _ in range(3):
+                chat._cleanup_best_effort(uid, wid, time.monotonic() + 5.0)
+        self.assertFalse(redis.exists(store._msgs_key(*keys)))
+        with self.db() as c:
+            marker = c.execute(
+                'SELECT redis_cleaned_at FROM chat_session_deletions WHERE session_id=%s',
+                (sid,),
+            ).fetchone()
+            self.assertIsNotNone(marker['redis_cleaned_at'])
+            attempted = c.execute(
+                """SELECT count(*) AS n FROM chat_session_deletions
+                   WHERE user_id=%s AND workspace_id=%s AND session_id<>%s
+                     AND last_attempt_at IS NOT NULL""",
+                (uid, wid, sid),
+            ).fetchone()['n']
+        self.assertGreaterEqual(attempted, 16)
+
+    def test_missing_metadata_check_not_starved_by_sixteen_live_sessions(self):
+        uid, wid = self.identity
+        live_ids = []
+        for _ in range(16):
+            session = store.create_session(uid, wid)
+            live_ids.append(session['id'])
+            self.ids.append((uid, wid, session['id']))
+        stale_sid = store.create_session(uid, wid)['id']
+        self.ids.append((uid, wid, stale_sid))
+        with self.db() as c:
+            for sid in live_ids:
+                c.execute(
+                    """INSERT INTO chat_turn_commits(
+                         turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                         created_at,status,settled_at)
+                       VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '2 days','legacy',
+                         clock_timestamp()-interval '2 days')""",
+                    (str(uuid4()), uid, wid, sid),
+                )
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '1 day','legacy',
+                     clock_timestamp()-interval '1 day')""",
+                (str(uuid4()), uid, wid, stale_sid),
+            )
+        store._get_client().delete(store._meta_key(uid, wid, stale_sid))
+        chat._cleanup_best_effort(uid, wid, time.monotonic() + 5.0)
+        with self.db() as c:
+            stale_row = c.execute(
+                'SELECT status FROM chat_turn_commits WHERE session_id=%s',
+                (stale_sid,),
+            ).fetchone()
+            live_statuses = [
+                row['status']
+                for row in c.execute(
+                    'SELECT status FROM chat_turn_commits WHERE session_id=ANY(%s::uuid[])',
+                    (live_ids,),
+                ).fetchall()
+            ]
+        self.assertEqual(stale_row['status'], 'deleted')
+        self.assertEqual(live_statuses, ['legacy'] * 16)
+
+    def test_create_cleanup_pipeline_beats_latency_and_touches_marker(self):
+        uid, wid = self.identity
+        live_ids = []
+        for _ in range(16):
+            session = store.create_session(uid, wid)
+            live_ids.append(session['id'])
+            self.ids.append((uid, wid, session['id']))
+        stale_sid = store.create_session(uid, wid)['id']
+        self.ids.append((uid, wid, stale_sid))
+        marker_sid = store.create_session(uid, wid)['id']
+        self.ids.append((uid, wid, marker_sid))
+        with self.db() as c:
+            for sid in live_ids:
+                c.execute(
+                    """INSERT INTO chat_turn_commits(
+                         turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                         created_at,status,settled_at)
+                       VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '2 days','legacy',
+                         clock_timestamp()-interval '2 days')""",
+                    (str(uuid4()), uid, wid, sid),
+                )
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     created_at,status,settled_at)
+                   VALUES (%s,%s,%s,%s,1,2,clock_timestamp()-interval '1 day','legacy',
+                     clock_timestamp()-interval '1 day')""",
+                (str(uuid4()), uid, wid, stale_sid),
+            )
+            c.execute(
+                """INSERT INTO chat_session_deletions(user_id,workspace_id,session_id,deleted_at)
+                   VALUES (%s,%s,%s,clock_timestamp()-interval '1 hour')""",
+                (uid, wid, marker_sid),
+            )
+        store._get_client().delete(store._meta_key(uid, wid, stale_sid))
+        real_client = store._get_client()
+
+        class SlowPipeline:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def exists(self, *args):
+                return self.inner.exists(*args)
+
+            def execute(self):
+                time.sleep(0.04)
+                return self.inner.execute()
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+        class SlowClient:
+            def __getattr__(self, name):
+                return getattr(real_client, name)
+
+            def exists(self, key):
+                time.sleep(0.04)
+                return real_client.exists(key)
+
+            def pipeline(self, *args, **kwargs):
+                return SlowPipeline(real_client.pipeline(*args, **kwargs))
+
+        with patch.object(store, '_get_client', return_value=SlowClient()):
+            for _ in range(3):
+                created = self.client.post(self.base, json={})
+                self.assertEqual(created.status_code, 201, created.text)
+                self.ids.append((*self.identity, created.json()['id']))
+        with self.db() as c:
+            stale_row = c.execute(
+                'SELECT status FROM chat_turn_commits WHERE session_id=%s', (stale_sid,)
+            ).fetchone()
+            marker = c.execute(
+                'SELECT redis_cleaned_at FROM chat_session_deletions WHERE session_id=%s',
+                (marker_sid,),
+            ).fetchone()
+        self.assertEqual(stale_row['status'], 'deleted')
+        self.assertIsNotNone(marker['redis_cleaned_at'])
+        self.assertFalse(store.session_exists(uid, wid, marker_sid))
+
+    def test_delete_uses_scoped_exists_and_turn_id_queries(self):
+        sid = self.create()
+        with patch.object(agent, '_completion_turn', return_value={'text': 'answer'}):
+            self.assertEqual(self.ask(sid, 1, 'question').status_code, 200)
+        statements = []
+        real_db = self.db
+
+        @contextlib.contextmanager
+        def recording_db():
+            with real_db() as conn:
+                class Recording:
+                    def execute(self, sql, args=None):
+                        statements.append(sql)
+                        return conn.execute(sql, args)
+
+                    def __getattr__(self, name):
+                        return getattr(conn, name)
+
+                yield Recording()
+
+        with patch.object(chat, 'db', recording_db), patch.object(workspace_api, 'db', recording_db):
+            res = self.client.delete(self.base + '/' + sid)
+        self.assertEqual(res.status_code, 204, res.text)
+        normalized = [' '.join(sql.split()) for sql in statements if 'chat_turn_commits' in sql]
+        self.assertTrue(any('SELECT turn_id FROM chat_turn_commits' in sql for sql in normalized))
+        self.assertFalse(any('SELECT * FROM chat_turn_commits' in sql for sql in normalized))
+
+        sid2 = self.create()
+        with patch.object(agent, '_completion_turn', return_value={'text': 'answer'}):
+            self.assertEqual(self.ask(sid2, 1, 'question').status_code, 200)
+        store._get_client().delete(store._meta_key(*self.identity, sid2))
+        statements.clear()
+        with patch.object(chat, 'db', recording_db), patch.object(workspace_api, 'db', recording_db):
+            res = self.client.delete(self.base + '/' + sid2)
+        self.assertIn(res.status_code, (204, 404), res.text)
+        normalized = [' '.join(sql.split()) for sql in statements if 'chat_turn_commits' in sql]
+        self.assertTrue(
+            any('SELECT EXISTS(' in sql and 'chat_turn_commits' in sql for sql in normalized)
+        )
+        self.assertFalse(any('SELECT * FROM chat_turn_commits' in sql for sql in normalized))

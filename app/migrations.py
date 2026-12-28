@@ -285,3 +285,32 @@ def migrate(c):
             ON chat_session_deletions(deleted_at) WHERE redis_cleaned_at IS NULL;
           INSERT INTO schema_migrations(version) VALUES(29) ON CONFLICT DO NOTHING;
         """)
+    if 30 not in done:
+        c.execute("""
+          DO $$
+          DECLARE con record;
+          BEGIN
+            -- Drop only the original four-column unique constraint by lookup;
+            -- its generated name may be truncated. Deleted rows must free the rev.
+            FOR con IN
+              SELECT conname FROM pg_constraint
+              WHERE conrelid='chat_turn_commits'::regclass
+                AND contype='u'
+                AND conkey = ARRAY(
+                  SELECT a.attnum
+                  FROM unnest(ARRAY['user_id','workspace_id','session_id','expected_rev'])
+                    WITH ORDINALITY AS cols(name, ord)
+                  JOIN pg_attribute a
+                    ON a.attrelid='chat_turn_commits'::regclass AND a.attname=cols.name
+                  ORDER BY cols.ord
+                )
+            LOOP
+              EXECUTE format('ALTER TABLE chat_turn_commits DROP CONSTRAINT %I', con.conname);
+            END LOOP;
+          END $$;
+          CREATE UNIQUE INDEX IF NOT EXISTS chat_turn_active_rev_uq
+            ON chat_turn_commits(user_id, workspace_id, session_id, expected_rev)
+            WHERE status IN ('pending_projection', 'projected', 'legacy');
+          ALTER TABLE chat_session_deletions ADD COLUMN IF NOT EXISTS last_attempt_at timestamptz;
+          INSERT INTO schema_migrations(version) VALUES (30) ON CONFLICT DO NOTHING;
+        """)

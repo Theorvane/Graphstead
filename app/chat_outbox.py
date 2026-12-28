@@ -529,7 +529,8 @@ def lookup(c, key: TurnKey, rev: int):
     ).fetchone()
     by_rev = c.execute(
         """SELECT * FROM chat_turn_commits
-           WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND expected_rev=%s""",
+           WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND expected_rev=%s
+             AND status <> 'deleted'""",
         (key.uid, key.wid, key.sid, rev),
     ).fetchone()
     return by_id, by_rev
@@ -627,15 +628,6 @@ def pending_rows(c, uid: str, wid: str, sid: str):
         """SELECT * FROM chat_turn_commits
            WHERE user_id=%s AND workspace_id=%s AND session_id=%s
              AND status='pending_projection'
-           ORDER BY expected_rev, created_at""",
-        (uid, wid, sid),
-    ).fetchall()
-
-
-def scoped_rows(c, uid: str, wid: str, sid: str):
-    return c.execute(
-        """SELECT * FROM chat_turn_commits
-           WHERE user_id=%s AND workspace_id=%s AND session_id=%s
            ORDER BY expected_rev, created_at""",
         (uid, wid, sid),
     ).fetchall()

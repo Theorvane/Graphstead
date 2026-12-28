@@ -1,4 +1,4 @@
-import base64, contextlib, hashlib, html, io, json, os, re, secrets, time, uuid, zipfile
+import base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, time, uuid, zipfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 from argon2 import PasswordHasher
@@ -18,6 +18,7 @@ from . import auth_settings
 from . import share_links
 from . import plugins_api
 from . import agent_api
+from . import chat_outbox
 from . import databases_api
 from . import knowledge_service
 from . import generation_service
@@ -35,6 +36,12 @@ from .store import (
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
+    try:
+        chat_outbox._fernet()
+    except chat_outbox.OutboxUnavailable:
+        logging.getLogger('graphstead.chat').warning(
+            'CHAT_OUTBOX_KEY is missing or invalid; chat history and pending turns fail closed with 503.'
+        )
     # Startup waits for all stores, including Neo4j, without exposing errors.
     for _ in range(90):
         try:

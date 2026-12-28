@@ -14,7 +14,8 @@ async function check(width, ko) {
   await page.addInitScript(theme=>localStorage.setItem("wiki-theme",theme),ko?"light":"dark");
   page.setDefaultTimeout(5500);
   const errors = [], nav = navigationFixture(), runs = [];
-  let failRun = false, heldRecovery = null, failedRunBody = null;
+  let failRun = false, heldRecovery = null, failedRunBody = null, heldDetail = null, heldDiscard = null, failDetailSid = null;
+  const discardBodies = [];
   const notes = ["a","b"].map(id => ({id, title:"Page "+id, body:"Fixture", rev:1, workspace_id:"w"}));
   const data = {
     "/session": {csrf:"fixture", workspace_id:"w",role:"owner",user:{id:"admin",display_name:"User",is_admin:true}},
@@ -40,6 +41,23 @@ async function check(width, ko) {
           chats.append(failedRunBody,"Recovered response");
           failedRunBody=null;
         }
+      }
+      if(k.endsWith("/pending/discard")){
+        discardBodies.push({path:k,body:req.postDataJSON()});
+        if(heldDiscard){
+          const held=heldDiscard;heldDiscard=null;
+          held.started();
+          await held.release;
+        }
+      }
+      if(failDetailSid&&req.method()==="GET"&&k===`/agent/sessions/${failDetailSid}`){
+        failDetailSid=null;
+        return route.fulfill({status:503,json:{detail:"chat_unavailable"}});
+      }
+      if(heldDetail&&req.method()==="GET"&&k===`/agent/sessions/${heldDetail.sid}`){
+        const held=heldDetail;heldDetail=null;
+        held.started();
+        await held.release;
       }
       return chats.serve(route);
     }
@@ -160,16 +178,24 @@ async function check(width, ko) {
     const gate=new Promise(r=>{releaseRecovery=r});
     heldRecovery={started:()=>recoverStarted(),release:gate};
     const recoverResponse=page.waitForResponse(r=>r.request().method()==="POST"&&r.url().endsWith("/recover"));
+    let detailStarted, releaseDetail;
+    const detailHeld=new Promise(r=>{detailStarted=r});
+    const detailGate=new Promise(r=>{releaseDetail=r});
+    heldDetail={sid:sessionA,started:()=>detailStarted(),release:detailGate};
     await recoveryNotice.locator("button").first().click();
     await started;
     await open();
     await page.locator(".chat-session-row").filter({hasText:"Alpha session"}).locator(".chat-session-main").click();
     await close();
-    await page.getByText("Answer 3",{exact:true}).first().waitFor();
-    assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),sessionA);
+    await detailHeld;
     releaseRecovery();
     assert.equal((await recoverResponse).status(),200);
     await page.waitForTimeout(250);
+    assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),sessionB);
+    assert(await page.evaluate(key=>sessionStorage.getItem(key)!==null,pendingKey));
+    assert.equal(await page.getByText("Recovered response",{exact:true}).count(),0);
+    releaseDetail();
+    await page.getByText("Answer 3",{exact:true}).first().waitFor();
     assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),sessionA);
     assert.equal(await page.locator(".chat-toolbar .chat-title:visible").innerText(),"Alpha session");
     assert.equal(await page.getByText("Recovered response",{exact:true}).count(),0);
@@ -193,6 +219,110 @@ async function check(width, ko) {
     assert.equal(runs.length,runsBeforeFollowUp+1);
     assert.equal(runs.at(-1).prompt,"Follow-up prompt");
     assert.equal(runs.at(-1).expected_session_rev,3);
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    failRun=true;
+    await l(".agent-composer-input:visible").fill("Pending to discard");
+    await l(".agent-send-btn:visible").click();
+    const discardNotice=l(".chat-pending-recovery");
+    await discardNotice.waitFor();
+    const sessionD=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(sessionD&&sessionD!==sessionA);
+    const discardKey=`gs:chat:pending:v1:admin:w:${sessionD}`;
+    assert(await page.evaluate(key=>sessionStorage.getItem(key)!==null,discardKey));
+    let discardStarted, releaseDiscard;
+    const discardHeld=new Promise(r=>{discardStarted=r});
+    const discardGate=new Promise(r=>{releaseDiscard=r});
+    heldDiscard={started:()=>discardStarted(),release:discardGate};
+    const discardResponse=page.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).pathname.endsWith("/pending/discard"));
+    await discardNotice.locator("button").nth(1).click();
+    await discardHeld;
+    assert(await page.evaluate(key=>sessionStorage.getItem(key)!==null,discardKey));
+    assert.equal(discardBodies.length,1);
+    assert.equal(discardBodies[0].path,`/agent/sessions/${sessionD}/pending/discard`);
+    const discardPendingBody=JSON.parse(await page.evaluate(key=>sessionStorage.getItem(key),discardKey));
+    assert.equal(discardBodies[0].body.turn_id,discardPendingBody.id);
+    assert.equal(discardBodies[0].body.expected_session_rev,discardPendingBody.rev);
+    releaseDiscard();
+    const discardResult=await discardResponse;
+    assert.equal(discardResult.status(),200);
+    assert.equal((await discardResult.json()).outcome,"no_commit");
+    await page.waitForFunction(key=>sessionStorage.getItem(key)===null,discardKey);
+    await discardNotice.waitFor({state:"hidden"});
+    assert.equal(await page.getByText("Pending to discard",{exact:true}).count(),0);
+    const expiredText=ko?"이 대화는 만료되었거나 삭제되었습니다.":"This conversation expired or was deleted.";
+    assert.equal(await page.getByText(expiredText,{exact:true}).count(),0);
+    failRun=false;
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    await send("Server pending source",6);
+    const serverPendingSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(serverPendingSid&&serverPendingSid!==sessionD);
+    const serverEntry=chats.all.get(serverPendingSid);
+    assert(serverEntry);
+    const pendingTurnId=await page.evaluate(()=>crypto.randomUUID());
+    serverEntry.pending={turn_id:pendingTurnId,expected_session_rev:serverEntry.session.rev,status:"pending_projection"};
+    await page.evaluate(()=>sessionStorage.clear());
+    await page.reload();
+    await openAI();
+    const serverNotice=l(".chat-pending-recovery:visible");
+    await serverNotice.waitFor();
+    const serverPendingKey=`gs:chat:pending:v1:admin:w:${serverPendingSid}`;
+    assert.equal(await page.evaluate(key=>sessionStorage.getItem(key),serverPendingKey),null);
+    assert.equal(await serverNotice.locator("button").count(),2);
+    const beforeServerDiscard=discardBodies.length;
+    const serverDiscardResponse=page.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).pathname.endsWith("/pending/discard"));
+    await serverNotice.locator("button").last().click();
+    assert.equal((await serverDiscardResponse).status(),200);
+    assert.equal(discardBodies.length,beforeServerDiscard+1);
+    assert.equal(discardBodies.at(-1).body.turn_id,pendingTurnId);
+    assert.equal(discardBodies.at(-1).body.expected_session_rev,serverEntry.session.rev);
+    await serverNotice.waitFor({state:"hidden"});
+    assert.equal(serverEntry.pending,null);
+    assert.equal(await page.evaluate(key=>sessionStorage.getItem(key),serverPendingKey),null);
+    const legacyTurnId=await page.evaluate(()=>crypto.randomUUID());
+    serverEntry.pending={turn_id:legacyTurnId,expected_session_rev:serverEntry.session.rev,status:"legacy"};
+    await page.reload();
+    await openAI();
+    const legacyNotice=l(".chat-pending-recovery:visible");
+    await legacyNotice.waitFor();
+    assert.equal(await legacyNotice.locator("button").count(),1);
+    const legacyDiscardResponse=page.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).pathname.endsWith("/pending/discard"));
+    await legacyNotice.locator("button").click();
+    assert.equal((await legacyDiscardResponse).status(),200);
+    await legacyNotice.waitFor({state:"hidden"});
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    failRun=true;
+    await l(".agent-composer-input:visible").fill("Switch pending B");
+    await l(".agent-send-btn:visible").click();
+    const switchNotice=l(".chat-pending-recovery:visible");
+    await switchNotice.waitFor();
+    const switchSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(switchSid&&switchSid!==serverPendingSid);
+    const switchKey=`gs:chat:pending:v1:admin:w:${switchSid}`;
+    assert(await page.evaluate(key=>sessionStorage.getItem(key)!==null,switchKey));
+    failDetailSid=serverPendingSid;
+    await open();
+    await page.locator(".chat-session-row").filter({hasText:"Server pending source"}).locator(".chat-session-main").click();
+    await close();
+    await switchNotice.waitFor();
+    assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),switchSid);
+    assert(await page.evaluate(key=>sessionStorage.getItem(key)!==null,switchKey));
+    const switchPendingBody=JSON.parse(await page.evaluate(key=>sessionStorage.getItem(key),switchKey));
+    const switchDiscardResponse=page.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).pathname.endsWith("/pending/discard"));
+    await switchNotice.locator("button").last().click();
+    assert.equal((await switchDiscardResponse).status(),200);
+    assert.equal(discardBodies.at(-1).body.turn_id,switchPendingBody.id);
+    assert.equal(discardBodies.at(-1).body.expected_session_rev,switchPendingBody.rev);
+    await page.waitForFunction(key=>sessionStorage.getItem(key)===null,switchKey);
+    await switchNotice.waitFor({state:"hidden"});
+    assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),switchSid);
+    assert.equal(await page.getByText(expiredText,{exact:true}).count(),0);
+    failRun=false;
     assert.deepEqual(errors,[]);
     console.log("PASS",width,ko?"ko":"en");
   }catch(e){console.error(width,ko,e.message,errors,(await page.locator("body").innerText()).slice(-300));process.exitCode=1}

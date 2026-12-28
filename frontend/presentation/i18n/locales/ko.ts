@@ -797,6 +797,7 @@ export const ko = {
     pendingRecoveryNotice:
       "이전 요청이 아직 확인되지 않았습니다. 모델을 다시 실행하지 않고 마지막 응답을 복구할 수 있습니다.",
     pendingRecoveryFailed: "이전 응답을 복구하지 못했습니다. 새로고침 후 다시 시도하세요.",
+    pendingDiscardFailed: "보류 요청을 버리지 못했습니다. 새로고침 후 다시 시도하세요.",
     discardPending: "보류 요청 버리기",
     renameSession: "대화 이름 변경",
     renameSessionPlaceholder: "대화 제목 입력…",

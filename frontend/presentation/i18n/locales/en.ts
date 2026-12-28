@@ -807,6 +807,7 @@ export const en: TranslationResources = {
     pendingRecoveryNotice:
       "A previous request may not be confirmed yet. Recover the last turn without running the model again.",
     pendingRecoveryFailed: "Could not recover the last turn. Refresh and try again.",
+    pendingDiscardFailed: "Could not discard the pending turn. Refresh and try again.",
     discardPending: "Discard pending turn",
     renameSession: "Rename chat",
     renameSessionPlaceholder: "Conversation title…",

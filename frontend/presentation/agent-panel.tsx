@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import type {
   AgentActionType,
+  AgentDiscardPendingResponse,
   AgentModelChoice,
   AgentModelItem,
   AgentModelList,
@@ -216,7 +217,7 @@ export function AgentPanel({
   const input = useRef<HTMLTextAreaElement>(null);
   const title = sessions.activeSession?.title || messages[0]?.prompt || t("agent.newChat");
   const activeSessionId = sessions.activeSession?.id ?? "";
-  const activePending = activeSessionId ? sessions.pendingFor(activeSessionId) : null;
+  const activePending = activeSessionId ? sessions.pendingDescriptorFor(activeSessionId) : null;
   const scrollRef = useRef<HTMLDivElement>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
@@ -496,17 +497,21 @@ export function AgentPanel({
   async function handleRecoverPending() {
     const sid = sessions.activeSession?.id;
     if (!sid || recoveringPending) return;
-    const pendingEntry = sessions.pendingFor(sid);
-    if (!pendingEntry) return;
+    const pendingEntry = sessions.pendingDescriptorFor(sid);
+    if (!pendingEntry || pendingEntry.status === "legacy") return;
     const before = sessions.getContext();
+    const selection = sessions.getSelection();
     const stillCurrent = () => {
       const ctx = sessions.getContext();
+      const sel = sessions.getSelection();
       return (
         ctx.userId === before.userId &&
         ctx.workspaceId === before.workspaceId &&
         ctx.epoch === before.epoch &&
         ctx.active?.id === sid &&
-        sessions.pendingFor(sid)?.id === pendingEntry.id
+        sel.seq === selection.seq &&
+        sel.sid === sid &&
+        sessions.pendingDescriptorFor(sid)?.id === pendingEntry.id
       );
     };
     setRecoveringPending(true);
@@ -541,16 +546,56 @@ export function AgentPanel({
     }
   }
 
-  function discardPendingEntry() {
+  async function discardPendingEntry() {
     const sid = sessions.activeSession?.id;
-    if (!sid) return;
-    const pendingEntry = sessions.pendingFor(sid);
-    if (pendingEntry) {
+    if (!sid || recoveringPending) return;
+    const pendingEntry = sessions.pendingDescriptorFor(sid);
+    if (!pendingEntry) return;
+    const before = sessions.getContext();
+    const selection = sessions.getSelection();
+    const stillCurrent = () => {
+      const ctx = sessions.getContext();
+      const sel = sessions.getSelection();
+      return (
+        ctx.userId === before.userId &&
+        ctx.workspaceId === before.workspaceId &&
+        ctx.epoch === before.epoch &&
+        ctx.active?.id === sid &&
+        sel.seq === selection.seq &&
+        sel.sid === sid &&
+        sessions.pendingDescriptorFor(sid)?.id === pendingEntry.id
+      );
+    };
+    setRecoveringPending(true);
+    setPendingRecoveryError("");
+    try {
+      const discarded = await api<AgentDiscardPendingResponse>(
+        `/agent/sessions/${encodeURIComponent(sid)}/pending/discard?lang=${currentLanguage()}`,
+        {
+          method: "POST",
+          body: { turn_id: pendingEntry.id, expected_session_rev: pendingEntry.rev },
+        },
+      );
+      if (!stillCurrent()) return;
       sessions.clearPending(sid, pendingEntry.id);
       setMessages((prev) => prev.filter((m) => m.turnId !== pendingEntry.id));
+      if (discarded?.session) sessions.commitMeta(discarded.session);
+      await sessions.openSession(sid);
+    } catch (err) {
+      if (!stillCurrent()) return;
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      if (status === 409) {
+        void sessions.openSession(sid);
+        setPendingRecoveryError(t("agent.sessionStale"));
+      } else if (status === 404) {
+        setPendingRecoveryError(t("agent.sessionExpired"));
+      } else {
+        setPendingRecoveryError(t("agent.pendingDiscardFailed"));
+      }
+    } finally {
+      setRecoveringPending(false);
     }
-    setPendingRecoveryError("");
-    void sessions.openSession(sid);
   }
 
   function stopRunningAgent() {
@@ -701,13 +746,17 @@ export function AgentPanel({
       if (existingPending && existingPending.fingerprint !== fingerprint) {
         const previousPending = existingPending;
         const recoveryContext = sessions.getContext();
+        let recoverySelection = sessions.getSelection();
         const sameContext = () => {
           const ctx = sessions.getContext();
+          const sel = sessions.getSelection();
           return (
             ctx.userId === recoveryContext.userId &&
             ctx.workspaceId === recoveryContext.workspaceId &&
             ctx.epoch === recoveryContext.epoch &&
             ctx.active?.id === recoveryContext.active?.id &&
+            sel.seq === recoverySelection.seq &&
+            sel.sid === recoverySelection.sid &&
             pending.current === controller &&
             !controller.signal.aborted
           );
@@ -732,7 +781,12 @@ export function AgentPanel({
           sessions.clearPending(sidAtStart, previousPending.id);
           setMessages((prev) => prev.filter((m) => m.turnId !== previousPending.id));
           if (recovered?.session) sessions.commitMeta(recovered.session);
-          await sessions.openSession(sidAtStart);
+          const reopened = await sessions.openSession(sidAtStart);
+          if (!reopened) {
+            cleanupUnstarted();
+            return;
+          }
+          recoverySelection = sessions.getSelection();
           await new Promise<void>((resolve) => setTimeout(() => resolve(), 0));
           if (!sameContext()) {
             cleanupUnstarted();
@@ -794,7 +848,16 @@ export function AgentPanel({
         cleanupUnstarted();
         return;
       }
+      const localPending = sessions.pendingFor(sidAtStart);
+      const serverPending = sessions.pendingDescriptorFor(sidAtStart);
+      const blockedByServerOnly = Boolean(
+        !localPending &&
+          serverPending &&
+          serverPending.id !== turnId &&
+          serverPending.rev === revAtStart,
+      );
       if (
+        !blockedByServerOnly &&
         !sessions.rememberPending(sidAtStart, {
           id: turnId,
           rev: revAtStart,
@@ -1196,19 +1259,21 @@ export function AgentPanel({
         <div className="chat-pending-recovery" role="status">
           <span>{pendingRecoveryError || t("agent.pendingRecoveryNotice")}</span>
           <div className="chat-pending-recovery-actions">
+            {activePending.status === "pending_projection" && (
+              <button
+                type="button"
+                className="btn"
+                disabled={recoveringPending}
+                onClick={() => void handleRecoverPending()}
+              >
+                {t("agent.recoverLastTurn")}
+              </button>
+            )}
             <button
               type="button"
               className="btn"
               disabled={recoveringPending}
-              onClick={() => void handleRecoverPending()}
-            >
-              {t("agent.recoverLastTurn")}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={recoveringPending}
-              onClick={discardPendingEntry}
+              onClick={() => void discardPendingEntry()}
             >
               {t("agent.discardPending")}
             </button>
