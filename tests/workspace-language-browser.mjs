@@ -13,6 +13,11 @@ const click=s=>run('click','--selector',s),key=k=>run('keypress','--key',k),wait
 const check=(name,value)=>{assert.ok(value,name);report.checks.push(name);};
 const lang=(selector,expected,name)=>check(name,read(`document.querySelector(${JSON.stringify(selector)})?.closest('[lang]')?.getAttribute('lang')`)===expected);
 const note=()=>JSON.parse(run('eval','--expression',`(async()=>{const r=await fetch('/api/notes/${noteId}');if(!r.ok)throw Error('Synthetic note denied');return JSON.stringify(await r.json())})()`).result);
+function previewParagraphProbe(expected){
+  const root=document.querySelector('.m3-preview'),paragraphs=Array.from(root.querySelectorAll('p'));
+  const matches=paragraphs.filter(n=>n.textContent===expected);
+  return {matches:matches.length,visible:matches.filter(n=>n.getClientRects().length&&getComputedStyle(n).visibility!=='hidden').length,hasHeadingText:root.textContent.includes('다국어'),legacyFirstMatches:paragraphs[0]?.textContent===expected};
+}
 const labels={en:{modes:['Editor','Source','Split','Preview'],source:'Markdown source',page:'Page menu',quick:'Quick switch'},ko:{modes:['편집기','원문','분할','미리보기'],source:'Markdown 원문',page:'문서 메뉴',quick:'빠른 이동'}};
 try{
   run('snapshot','--interactive');check('target is loopback',read('location.hostname==="127.0.0.1"'));
@@ -42,7 +47,12 @@ try{
         check(prefix+'source BOM Unicode CRLF projection exact',read('document.querySelector(".source-live textarea").value')===before.body.replace(/\r\n?/g,'\n'));
         check(prefix+'source label translated',read('document.querySelector("label[for=m3-source]")?.textContent.trim()')===L.source);
         lang('label[for=m3-source]',locale,prefix+'source accessible label locale');}
-      if(index===2||index===3){wait('.m3-preview p');lang('.m3-preview','',prefix+'rendered user Markdown neutral');check(prefix+'preview renders the actual mixed-language fixture',read('document.querySelector(".m3-preview").textContent').includes('다국어')&&read('document.querySelector(".m3-preview p").textContent').includes('Café 日本語 English.'));}
+      if(index===2||index===3){wait('.m3-preview p');lang('.m3-preview','',prefix+'rendered user Markdown neutral');
+        const expected='Café 日本語 English.';
+        if(process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE==='preview-duplicate')run('eval','--expression',`(()=>{const matches=Array.from(document.querySelectorAll('.m3-preview p')).filter(n=>n.textContent===${JSON.stringify(expected)});if(matches.length===1)matches[0].after(matches[0].cloneNode(true))})()`);
+        const probe=read(`(${previewParagraphProbe.toString()})(${JSON.stringify(expected)})`);
+        check(prefix+'preview renders the actual mixed-language fixture',process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE==='legacy-first-paragraph'?probe.legacyFirstMatches:probe.matches===1&&probe.visible===1&&probe.hasHeadingText);
+      }
       if(index===3)check(prefix+'Preview not editable',read('!document.querySelector(".source-live textarea")'));
       if(index===0){wait('#blocks');check(prefix+'renderer retained after modes',read(`document.querySelector('#blocks').classList.contains('notion-canvas')===${continuous}`));}
       const after=note();check(prefix+L.modes[index]+' canonical bytes title revision exact',after.body===before.body&&after.title===before.title&&after.rev===before.rev);

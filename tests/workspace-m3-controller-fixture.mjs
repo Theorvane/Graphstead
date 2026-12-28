@@ -34,7 +34,11 @@ const edges=user=>{
   const allowed=list(user),ids=new Set(allowed.map(n=>n.id));
   return allowed.flatMap(n=>[...n.body.matchAll(/\[\[id:([0-9a-f-]+)/g)].filter(m=>ids.has(m[1])).map(m=>({source:n.id,target:m[1],kind:"wikilink"})));
 };
-const html=body=>MD.parse(body).map(block=>MD.render(body,block,()=>false,true)).join("");
+const html=body=>{
+  // Pure approved backend rendering, including BOM paragraph behavior; no stores/providers.
+  const result=spawnSync('.venv/bin/python',['-c','import json,sys;from app.domain.preview import render_preview;print(json.dumps(render_preview(json.load(sys.stdin))))'],{input:JSON.stringify({body}),encoding:'utf8',timeout:5000});
+  assert.equal(result.status,0,'Pure preview renderer fixture');return JSON.parse(result.stdout).html;
+};
 const server=createServer({key:readFileSync(join(tls,"server.key")),cert:readFileSync(join(tls,"ca.crt"))},async(req,res)=>{
   const url=new URL(req.url,"https://127.0.0.1"),path=url.pathname;
   res.setHeader("Cache-Control","no-store");
@@ -118,7 +122,7 @@ try{
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));origin=`https://127.0.0.1:${server.address().port}`;
   writeFileSync(join(root,"receipt.json"),JSON.stringify({origin,root,project:"graphstead-acceptance-isolated-controller-"+randomUUID()}),{mode:0o600});
   writeFileSync(join(secrets,"owner-access.json"),JSON.stringify({url:origin,username:"owner",password}),{mode:0o600});
-  if(process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE)assert.ok(["missing-username","wrong-locale","content-mistag","mode-transition"].includes(process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE),"Known source-only negative control");
+  if(process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE)assert.ok(["missing-username","wrong-locale","content-mistag","mode-transition","preview-duplicate","legacy-first-paragraph"].includes(process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE),"Known source-only negative control");
   const languageNegative=process.env.GRAPHSTEAD_LANGUAGE_NEGATIVE,negative=process.env.GRAPHSTEAD_M3_LEGACY_MODE_NEGATIVE==="1"||Boolean(languageNegative),runDir=output+(languageNegative?"/language-negative-"+languageNegative:negative?"/negative":"/positive");mkdirSync(runDir,{recursive:true});
   const child=spawn(process.execPath,["tests/workspace-m3-browser.mjs"],{env:{...process.env,GRAPHSTEAD_ACCEPTANCE_RECEIPT:join(root,"receipt.json"),GRAPHSTEAD_M3_REPORT_DIR:runDir},stdio:["ignore","pipe","pipe"]});
   let log="";child.stdout.on("data",b=>{log+=b});child.stderr.on("data",b=>{log+=b});const code=await new Promise(resolve=>child.on("exit",resolve));writeFileSync(runDir+"/controller.log",log);
@@ -128,7 +132,7 @@ try{
   result.mockLoginAttempts=logins;result.mockRequestCount=trace.length;result.mockTrace=trace;result.processExit=code;
   for(const capture of result.captures){if(!capture.capture.native){const source=capture.capture.path;assert.equal(basename(dirname(source)),"orca-browser-screenshots");assert.match(basename(source),/^[0-9a-f-]+-screenshot\.png$/);const target=join(runDir,basename(source));writeFileSync(target,readFileSync(source));rmSync(source);capture.capture.path=target;}}
   writeFileSync(runDir+"/report.json",JSON.stringify(result,null,2));
-  if(negative){assert.notEqual(code,0);const expected={"missing-username":"genuine supplied owner username","wrong-locale":"selected document locale","content-mistag":"user title is neutral","mode-transition":"Source selected explicitly"}[languageNegative];if(languageNegative){assert.ok(expected);assert.ok((result.language?.failure||result.failures.join(" " )).includes(expected));}else assert.ok(result.failures.some(s=>s.includes("negative control: legacy Blocks assumption")));}
+  if(negative){assert.notEqual(code,0);const expected={"missing-username":"genuine supplied owner username","wrong-locale":"selected document locale","content-mistag":"user title is neutral","mode-transition":"Source selected explicitly","preview-duplicate":"preview renders the actual mixed-language fixture","legacy-first-paragraph":"preview renders the actual mixed-language fixture"}[languageNegative];if(languageNegative){assert.ok(expected);assert.ok((result.language?.failure||result.failures.join(" " )).includes(expected));}else assert.ok(result.failures.some(s=>s.includes("negative control: legacy Blocks assumption")));}
   else{assert.equal(code,0,log.slice(-2500));assert.equal(result.passed,true);if(process.env.GRAPHSTEAD_M3_LANGUAGE_ONLY==="1"){assert.equal(result.language.pass,true);assert.equal(result.language.cases.length,16);assert.equal(logins.length,2);}else{assert.equal(result.tocKeyboard.length,4);assert.equal(result.keyboardFocus.length,8);assert.equal(logins.length,3);}assert.ok(logins.every(x=>x.status===200));assert.equal([...notes.values()].filter(n=>!n.deleted).length,0,"Controller cleans all created fixtures");}
   console.log(JSON.stringify({negative,checks:result.checks.length,tocCases:result.tocKeyboard?.length,focusCases:result.keyboardFocus?.length,logins:logins.length,exit:code,expected:true}));
 }finally{
