@@ -1001,6 +1001,155 @@ class TtlExpiryAndRevocationCleanupTests(unittest.TestCase):
         self.assertEqual(noop.action, "noop")
         self.assertIsNone(noop.handle)
 
+    def test_purge_all_clears_doc_seq_and_all_sibling_maps(self):
+        # Reproduce publishing from two tabs in each of two documents, plus
+        # subscriptions and scoped access-version floors, then expiring and resetting.
+        d1_t1 = make_actor(note_id=NOTE_1, user_id="u-alice", session_id="s-a", connection_id="d1-t1")
+        d1_t2 = make_actor(note_id=NOTE_1, user_id="u-alice", session_id="s-a", connection_id="d1-t2")
+        d2_t1 = make_actor(note_id=NOTE_2, user_id="u-alice", session_id="s-a", connection_id="d2-t1")
+        d2_t2 = make_actor(note_id=NOTE_2, user_id="u-alice", session_id="s-a", connection_id="d2-t2")
+        bob = make_actor(note_id=NOTE_1, user_id="u-bob", session_id="s-b", connection_id="bob-1")
+
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, "u-alice", "s-a", role="editor")
+        self.policy.grant(TENANT_A, WS_1, NOTE_2, "u-alice", "s-a", role="editor")
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, "u-bob", "s-b", role="editor")
+
+        self.registry.opt_in(d1_t1, consent_granted=True)
+        self.registry.opt_in(d2_t1, consent_granted=True)
+        self.registry.subscribe(bob)
+
+        self.assertEqual(self.registry.publish(d1_t1, valid_frame(clock=1)).seq, 1)
+        self.assertEqual(self.registry.publish(d1_t2, valid_frame(clock=2)).seq, 2)
+        self.assertEqual(self.registry.publish(d2_t1, valid_frame(clock=3)).seq, 1)
+        self.assertEqual(self.registry.publish(d2_t2, valid_frame(clock=4)).seq, 2)
+
+        self.registry.on_access_version_bump(1, tenant_id=TENANT_A)
+        self.registry.on_access_version_bump(1, workspace_id=WS_1)
+        self.registry.on_access_version_bump(1, note_id=NOTE_1)
+        self.registry.on_access_version_bump(1, user_id="u-alice")
+        self.registry.subscribe(bob)
+
+        # Expire entries and perform full reset.
+        self.clock.advance(31.0)
+        self.registry.purge_expired()
+        # Room 1 still has subscriber bob before purge_all, so room 1 stays monotonic
+        # while unobserved room 2 was already reclaimed on TTL expiry.
+        self.assertIn(d1_t1.document_key, self.registry._doc_seq)
+        self.assertNotIn(d2_t1.document_key, self.registry._doc_seq)
+
+        self.registry.purge_all()
+
+        # Every internal state dict in the registry must be completely empty.
+        for attr in (
+            "_entries",
+            "_subscribers",
+            "_consents",
+            "_doc_seq",
+            "_conn_rates",
+            "_user_rates",
+            "_doc_rates",
+            "_tenant_rates",
+            "_tenant_min_access_version",
+            "_workspace_min_access_version",
+            "_note_min_access_version",
+            "_user_min_access_version",
+        ):
+            self.assertEqual(getattr(self.registry, attr), {}, f"Expected empty {attr} after purge_all()")
+
+        snap = self.registry.read_snapshot(bob)
+        self.assertEqual(snap["participants"], [])
+        self.assertEqual(snap["seq"], 0)
+
+    def test_retired_epoch_keys_pruned_across_rotation_and_expiry_while_preserving_live_rooms(self):
+        # Keep NOTE_2 live with a subscriber throughout NOTE_1's multi-epoch rotation.
+        live_pub = make_actor(note_id=NOTE_2, epoch=EPOCH_1, user_id="u-live", session_id="s-live", connection_id="live-p")
+        live_sub = make_actor(note_id=NOTE_2, epoch=EPOCH_1, user_id="u-sub", session_id="s-sub", connection_id="live-s")
+        self.policy.grant(TENANT_A, WS_1, NOTE_2, "u-live", "s-live", role="editor")
+        self.policy.grant(TENANT_A, WS_1, NOTE_2, "u-sub", "s-sub", role="editor")
+        self.registry.opt_in(live_pub, consent_granted=True)
+        self.registry.subscribe(live_sub)
+        self.assertEqual(self.registry.publish(live_pub, valid_frame(epoch=EPOCH_1, clock=1)).seq, 1)
+        self.assertEqual(self.registry.publish(live_pub, valid_frame(epoch=EPOCH_1, clock=2)).seq, 2)
+
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, "u-rot", "s-rot", role="editor")
+        retired_keys: list[DocumentKey] = []
+
+        for idx in range(8):
+            ep = str(uuid.uuid4())
+            t1 = make_actor(note_id=NOTE_1, epoch=ep, user_id="u-rot", session_id="s-rot", connection_id=f"rot-{idx}-1")
+            t2 = make_actor(note_id=NOTE_1, epoch=ep, user_id="u-rot", session_id="s-rot", connection_id=f"rot-{idx}-2")
+            self.registry.opt_in(t1, consent_granted=True)
+            self.assertEqual(self.registry.publish(t1, valid_frame(epoch=ep, clock=1)).seq, 1)
+            self.assertEqual(self.registry.publish(t2, valid_frame(epoch=ep, clock=2)).seq, 2)
+            retired_keys.append(t1.document_key)
+
+            if idx % 2 == 0:
+                # Explicit epoch retirement (even with an active subscriber attached).
+                self.registry.subscribe(t1)
+                self.registry.on_epoch_changed(TENANT_A, WS_1, NOTE_1, old_epoch=ep)
+                self.assertNotIn(t1.document_key, self.registry._doc_seq)
+                self.assertNotIn(t1.document_key, self.registry._doc_rates)
+                self.assertNotIn(t1.document_key, self.registry._entries)
+                self.assertNotIn(t1.document_key, self.registry._subscribers)
+            else:
+                # Natural TTL expiry with no subscribers must also reclaim _doc_seq and rate buckets.
+                self.clock.advance(31.0)
+                self.registry.purge_expired()
+                self.assertNotIn(t1.document_key, self.registry._doc_seq)
+                self.assertNotIn(t1.document_key, self.registry._doc_rates)
+                self.assertNotIn(t1.document_key, self.registry._entries)
+
+        # None of the retired epochs remain in _doc_seq; only live NOTE_2 remains.
+        for rk in retired_keys:
+            self.assertNotIn(rk, self.registry._doc_seq)
+        self.assertEqual(set(self.registry._doc_seq.keys()), {live_pub.document_key})
+
+        # Even though live_pub expired during the clock advances, live_sub kept the
+        # room live so sequence ordering never regressed and continues monotonically.
+        self.assertEqual(self.registry.read_snapshot(live_sub)["seq"], 2)
+        self.assertEqual(self.registry.publish(live_pub, valid_frame(epoch=EPOCH_1, clock=3)).seq, 3)
+
+        # Once the publisher clears and the last subscriber unsubscribes, _doc_seq is reclaimed.
+        self.assertEqual(self.registry.publish(live_pub, valid_frame(epoch=EPOCH_1, state="clear")).seq, 4)
+        self.assertEqual(self.registry._doc_seq.get(live_pub.document_key), 4)
+        self.registry.unsubscribe(live_sub.connection_id)
+        self.assertEqual(self.registry._doc_seq, {})
+
+    def test_revocation_and_access_version_bump_prune_empty_doc_seq_and_subsumed_floors(self):
+        alice_d1 = make_actor(note_id=NOTE_1, user_id="u-alice", session_id="s-a", connection_id="a-d1")
+        alice_d2 = make_actor(note_id=NOTE_2, user_id="u-alice", session_id="s-a", connection_id="a-d2")
+        bob_d2 = make_actor(note_id=NOTE_2, user_id="u-bob", session_id="s-b", connection_id="b-d2")
+
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, "u-alice", "s-a", role="editor")
+        self.policy.grant(TENANT_A, WS_1, NOTE_2, "u-alice", "s-a", role="editor")
+        self.policy.grant(TENANT_A, WS_1, NOTE_2, "u-bob", "s-b", role="editor")
+
+        self.registry.opt_in(alice_d1, consent_granted=True)
+        self.registry.opt_in(alice_d2, consent_granted=True)
+        self.registry.opt_in(bob_d2, consent_granted=True)
+
+        self.assertEqual(self.registry.publish(alice_d1, valid_frame(clock=1)).seq, 1)
+        self.assertEqual(self.registry.publish(alice_d2, valid_frame(clock=1)).seq, 1)
+        self.assertEqual(self.registry.publish(bob_d2, valid_frame(clock=2)).seq, 2)
+
+        # Revoke Alice across NOTE_1 and NOTE_2 and reauthorize on bump:
+        # NOTE_1 becomes empty and is pruned from _doc_seq; NOTE_2 stays live with Bob.
+        self.policy.revoke_note(TENANT_A, WS_1, NOTE_1, "u-alice")
+        self.policy.revoke_note(TENANT_A, WS_1, NOTE_2, "u-alice")
+        self.registry.on_access_version_bump(self.policy.access_version, reauthorize=True)
+
+        self.assertNotIn(alice_d1.document_key, self.registry._doc_seq)
+        self.assertEqual(self.registry._doc_seq.get(bob_d2.document_key), 2)
+        self.assertEqual(self.registry.publish(bob_d2, valid_frame(clock=3)).seq, 3)
+
+        # Add a scoped version floor, then a higher global bump: scoped floor is pruned
+        # and Bob's room is purged (reauthorize=False), leaving _doc_seq empty.
+        self.registry.on_access_version_bump(self.policy.access_version, note_id=NOTE_2)
+        self.assertIn((None, None, NOTE_2), self.registry._note_min_access_version)
+        self.registry.on_access_version_bump(self.policy.access_version + 1, reauthorize=False)
+        self.assertEqual(self.registry._doc_seq, {})
+        self.assertEqual(self.registry._note_min_access_version, {})
+
 
 class ZeroPersistenceAndC1UntouchedTests(unittest.TestCase):
     def test_zero_persistence_imports_and_non_serializable_registry(self):

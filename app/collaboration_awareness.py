@@ -39,7 +39,7 @@ import math
 import secrets
 import threading
 import time
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterable, Literal
 from uuid import UUID
 
 AWARENESS_PROTOCOL = "graphstead-awareness-v1"
@@ -783,6 +783,12 @@ class EphemeralAwarenessRegistry:
         self._doc_seq[doc_key] = seq
         return seq
 
+    def _prune_inactive_doc_seq_locked(self, candidates: Iterable[DocumentKey] | None = None) -> None:
+        keys = list(self._doc_seq) if candidates is None else list(candidates)
+        for doc_key in keys:
+            if doc_key not in self._entries and doc_key not in self._subscribers:
+                self._doc_seq.pop(doc_key, None)
+
     def _entry_to_view(self, entry: _PresenceEntry, now: float) -> ParticipantView:
         remaining_ms = max(0, min(int(round(self._config.ttl_seconds * 1000)), int(round((entry.expires_at - now) * 1000))))
         return ParticipantView(
@@ -807,6 +813,7 @@ class EphemeralAwarenessRegistry:
                 empty_docs.append(doc_key)
         for doc_key in empty_docs:
             self._entries.pop(doc_key, None)
+        self._prune_inactive_doc_seq_locked()
 
         # Prune stale rate-limit buckets to keep memory bounded.
         cutoff = now - float(self._config.rate_window_seconds)
@@ -887,6 +894,7 @@ class EphemeralAwarenessRegistry:
                 room.pop(conn_id, None)
             if not room:
                 self._entries.pop(doc_key, None)
+                self._prune_inactive_doc_seq_locked((doc_key,))
         for ckey in [k for k in self._consents if k[0] == doc_key and k[1] == user_id]:
             self._consents.pop(ckey, None)
 
@@ -962,6 +970,7 @@ class EphemeralAwarenessRegistry:
                         evicted.append((entry.actor.connection_id, popped.handle))
                         if not room:
                             self._entries.pop(doc_key, None)
+                            self._prune_inactive_doc_seq_locked((doc_key,))
                     self._consents.pop(entry.actor.consent_key, None)
             else:
                 with self._lock:
@@ -1030,6 +1039,7 @@ class EphemeralAwarenessRegistry:
                 room.pop(recipient.connection_id, None)
                 if not room:
                     self._entries.pop(doc_key, None)
+            self._prune_inactive_doc_seq_locked((doc_key,))
 
     def opt_in(
         self,
@@ -1102,6 +1112,7 @@ class EphemeralAwarenessRegistry:
                     removed_conns.append(conn_id)
                 if not room:
                     self._entries.pop(doc_key, None)
+                    self._prune_inactive_doc_seq_locked((doc_key,))
             purged_map = {doc_key: tuple(removed_handles)} if removed_handles else {}
             return PurgeResult(
                 purged_handles=purged_map,
@@ -1142,6 +1153,7 @@ class EphemeralAwarenessRegistry:
                     empty_docs.append(doc_key)
             for doc_key in empty_docs:
                 self._subscribers.pop(doc_key, None)
+            self._prune_inactive_doc_seq_locked(empty_docs)
 
     def publish(
         self,
@@ -1206,6 +1218,7 @@ class EphemeralAwarenessRegistry:
                         fanout=FanoutResult(deliveries=(), evicted_connections=()),
                     )
                 seq = self._next_seq_locked(doc_key)
+                self._prune_inactive_doc_seq_locked((doc_key,))
                 event_payload: dict[str, Any] = {
                     "type": "awareness_event",
                     "version": AWARENESS_SCHEMA_VERSION,
@@ -1460,6 +1473,8 @@ class EphemeralAwarenessRegistry:
         for ckey in matched_consents:
             self._consents.pop(ckey, None)
 
+        self._prune_inactive_doc_seq_locked(set(empty_entry_docs) | set(empty_sub_docs))
+
         return PurgeResult(
             purged_handles=purged_handles,
             purged_connections=tuple(sorted(purged_conns)),
@@ -1569,11 +1584,21 @@ class EphemeralAwarenessRegistry:
             )
 
         with self._lock:
-            return self._purge_matching_locked(
+            result = self._purge_matching_locked(
                 entry_predicate=lambda e: match_actor(e.actor),
                 sub_predicate=match_actor,
                 consent_predicate=match_consent,
             )
+            matching_seq_docs = [
+                dkey
+                for dkey in self._doc_seq
+                if (tid is None or dkey.tenant_id == tid)
+                and (wid is None or dkey.workspace_id == wid)
+                and (nid is None or dkey.note_id == nid)
+                and (ep is None or dkey.epoch == ep)
+            ]
+            self._prune_inactive_doc_seq_locked(matching_seq_docs)
+            return result
 
     def on_epoch_changed(
         self,
@@ -1584,12 +1609,36 @@ class EphemeralAwarenessRegistry:
         old_epoch: str | None = None,
     ) -> PurgeResult:
         """Immediately purge awareness state bound to a superseded document epoch."""
-        return self.on_access_revoked(
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            note_id=note_id,
-            epoch=old_epoch,
-        )
+        tid = _validate_identifier(tenant_id)
+        wid = _validate_uuid(workspace_id)
+        nid = _validate_uuid(note_id)
+        ep = _validate_uuid(old_epoch) if old_epoch is not None else None
+        with self._lock:
+            result = self.on_access_revoked(
+                tenant_id=tid,
+                workspace_id=wid,
+                note_id=nid,
+                epoch=ep,
+            )
+            for dkey in [
+                k
+                for k in self._doc_seq
+                if k.tenant_id == tid
+                and k.workspace_id == wid
+                and k.note_id == nid
+                and (ep is None or k.epoch == ep)
+            ]:
+                self._doc_seq.pop(dkey, None)
+            for dkey in [
+                k
+                for k in self._doc_rates
+                if k.tenant_id == tid
+                and k.workspace_id == wid
+                and k.note_id == nid
+                and (ep is None or k.epoch == ep)
+            ]:
+                self._doc_rates.pop(dkey, None)
+            return result
 
     def on_access_version_bump(
         self,
@@ -1622,6 +1671,16 @@ class EphemeralAwarenessRegistry:
         with self._lock:
             if tid is None and wid is None and nid is None and uid is None:
                 self._global_min_access_version = max(self._global_min_access_version, new_version)
+                # Prune scoped floors now subsumed by the global monotonic floor.
+                gver = self._global_min_access_version
+                for floor_map in (
+                    self._tenant_min_access_version,
+                    self._workspace_min_access_version,
+                    self._note_min_access_version,
+                    self._user_min_access_version,
+                ):
+                    for k in [key for key, ver in floor_map.items() if ver <= gver]:
+                        floor_map.pop(k, None)
             elif uid is not None:
                 key_u = (tid, uid)
                 self._user_min_access_version[key_u] = max(self._user_min_access_version.get(key_u, 0), new_version)
@@ -1732,6 +1791,8 @@ class EphemeralAwarenessRegistry:
             for ckey in stale_consents:
                 if ckey not in verified_consents and self._consents.pop(ckey, None) is not None:
                     purged_consents += 1
+            touched_docs = {d for d, _ in evict_entries} | {d for d, _ in evict_subs}
+            self._prune_inactive_doc_seq_locked(touched_docs)
             return PurgeResult(
                 purged_handles={k: tuple(v) for k, v in purged_handles.items()},
                 purged_connections=tuple(sorted(purged_conns)),
@@ -1741,10 +1802,15 @@ class EphemeralAwarenessRegistry:
     def purge_all(self) -> PurgeResult:
         """Clear all in-memory awareness state."""
         with self._lock:
+            self._doc_seq.clear()
             self._conn_rates.clear()
             self._user_rates.clear()
             self._doc_rates.clear()
             self._tenant_rates.clear()
+            self._tenant_min_access_version.clear()
+            self._workspace_min_access_version.clear()
+            self._note_min_access_version.clear()
+            self._user_min_access_version.clear()
             return self._purge_matching_locked(
                 entry_predicate=lambda _e: True,
                 sub_predicate=lambda _a: True,
