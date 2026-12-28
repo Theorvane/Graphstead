@@ -20,6 +20,41 @@ workspace, session or credential metadata. While initial owner setup is open,
 `signup_enabled` is always false; after closure it follows the admin signup
 setting (default false). Issue #59 tracks exact contract acceptance and preserves
 the earlier M3 failure whose actual response body/header were not logged.
+
+## Setup contract acceptance (#59)
+
+The staged harness requires status200, exactly `no-store`, and exactly the two
+boolean fields at its fresh/legacy and all post-enrollment/latch status checks.
+Missing/extra keys, numeric boolean substitutes, wrong state values, invalid JSON,
+wrong HTTP status or caching fail. Failure output includes only fixed schema and
+cache classifications, HTTP status and an expected-value match flag; raw response
+bodies, unknown key names, headers and cookies are never printed by this helper.
+The original M3 `boolean_only_no_store` failure remains undiagnosed at runtime:
+the old one-key assertion disagrees with approved source, but its actual response
+was not retained. New evidence must not be labeled as that missing response.
+
+Static audit and dedicated test mapping:
+
+| Harness stage | Retained checks and evidence |
+| --- | --- |
+| Fresh | Public schema/no-store and private notes denial; challenge/session cookie flags; malformed credential/JSON log redaction; Host/Origin/CSRF; 11-character rejection, confirmation mismatch and shared rate budgets; four parallel contenders/one winner; Argon2 profile, default owner membership and session; closed status, repeat denial, DB login; durable latch after credential deletion/reinitialization and SQL mutation guards |
+| Legacy | Exact closed status; NULL placeholder and existing 11-character environment-password login; no bootstrap and durable closure after environment removal |
+| Failed startup | Database/latch commit before optional S3 failure; retry without environment never reopens setup |
+| Malformed state | Canonical PHC inner fields rejected before initialization and subprocess startup without echo; invalid input never opens/closes the wrong latch and existing closure persists |
+| Signup states | Actual anonymous production ASGI status with real PostgreSQL: fresh setup hides a true stored signup setting; closed setup returns each false/true setting; status reads leave setup/auth/users/sessions/challenges/notes/revisions/jobs unchanged |
+
+`tests/test_owner_setup_contract.py` executes the standalone harness's scenario
+function itself, loading definitions without its database-creating entrypoint.
+Production main routes, security middleware, policy boundary and setup SQL run
+against a new private Unix-socket PostgreSQL cluster. SQL is real; vector columns
+are text and the vector extension is skipped. Optional S3/Neo4j adapters are
+injected, static-directory existence checking bypassed, and each isolated app gets
+a fresh unused MCP lifecycle manager. These are explicit source-fixture limits,
+not real pgvector/S3/Neo4j/MCP/TLS service acceptance. The independent top-level
+real-service database-creation/cleanup orchestration and invalid-environment loop
+remain unchanged; existing configuration tests cover those invalid formats.
+No CSRF, origin, throttle, enrollment, authentication or privacy mechanism changes.
+No new runtime stack or model call is authorized by these tests.
 The same-origin setup form obtains a short-lived HttpOnly Secure SameSite=Strict
 control cookie and CSRF challenge from `POST /api/setup/bootstrap`. Enrollment
 requires exact Origin/Host and matching CSRF. Login and setup share a serialized
