@@ -1,24 +1,52 @@
 import { ContentIcon, databaseIcon } from "./content-icon";
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
+import * as Tabs from "@radix-ui/react-tabs";
+import * as Dialog from "@radix-ui/react-dialog";
 import type {
   DatabaseDetail,
+  DatabaseFilterClause,
+  DatabaseFilterOp,
+  DatabaseGroupTotal,
+  DatabaseOptionColor,
   DatabaseProperty,
   DatabasePropertyType,
+  DatabaseQueryResponse,
   DatabaseRow,
-  DatabaseSummary,
+  DatabaseSelectOption,
+  DatabaseSort,
+  DatabaseView as DatabaseViewConfig,
+  DatabaseViewKind,
   DatabaseViewType,
   WikiClient,
 } from "../contracts/wiki";
 import { COVER_PRESETS, IconPickerMenu } from "./page-cover";
-import { errorMessage } from "./events";
+import { errorMessage, isComposing } from "./events";
+import { databaseRequests } from "./database-requests";
+import {
+  FILTER_OPS_BY_TYPE,
+  addMonths,
+  buildQueryPayload,
+  calendarMonthCells,
+  clampColumnWidth,
+  defaultColumnWidth,
+  fieldRefKey,
+  freshViewId,
+  isValidDateString,
+  materializeViews,
+  parseDateParts,
+  parseFieldRefKey,
+  serializeCellValue,
+  titleValidation,
+  todayLocalDate,
+} from "./database-model";
 
 function Icon({ name }: { name: string }) {
   return <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon(name) }} />;
 }
 
-const OPTION_COLORS = [
+const OPTION_COLORS: DatabaseOptionColor[] = [
   "gray",
   "blue",
   "green",
@@ -27,44 +55,172 @@ const OPTION_COLORS = [
   "purple",
   "pink",
   "orange",
-] as const;
+];
+const VIEW_KIND_ICONS: Record<DatabaseViewKind, string> = {
+  table: "table",
+  board: "board",
+  gallery: "grid",
+  list: "list",
+  calendar: "calendar",
+};
+const VIEW_TYPES: DatabaseViewType[] = ["table", "board", "gallery", "list"];
+const BUILTIN_FIELDS = ["title", "created", "updated", "position"] as const;
+const NON_CONFLICT_409 = new Set([
+  "linked_page_unavailable",
+  "schema_rewrite_too_large",
+  "property_id_in_use",
+  "option_remap_required",
+  "type_change_requires_remap",
+  "view_dependency",
+]);
 
-function colorForOption(prop: DatabaseProperty, val: string): string {
-  const found = (prop.options || []).find((o) => o.value === val);
-  return found?.color || "gray";
+type MutationResult = { ok: boolean; status?: number; message?: string };
+type SaveState = {
+  state: "idle" | "saving" | "saved" | "rejected" | "refresh-failed";
+  message?: string;
+};
+type CommitRegistry = { current: Map<string, () => Promise<boolean>> };
+
+function errorStatus(error: unknown): number {
+  return error && typeof error === "object" && "status" in error
+    ? Number((error as { status?: number }).status)
+    : 0;
 }
-
+function rawError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "");
+}
+function isViewType(kind: DatabaseViewKind): kind is DatabaseViewType {
+  return kind === "table" || kind === "board" || kind === "gallery" || kind === "list";
+}
+function colorForOption(prop: DatabaseProperty, val: string): DatabaseOptionColor {
+  return (prop.options || []).find((o) => o.value === val)?.color || "gray";
+}
 function coverCssFor(cover?: string): string | undefined {
   if (!cover) return undefined;
   return COVER_PRESETS.find((c) => c.id === cover)?.bg;
 }
+function rawDisplay(prop: DatabaseProperty, value: unknown): string {
+  if (prop.type === "multi_select") return Array.isArray(value) ? value.join(", ") : "";
+  if (value === undefined || value === null) return "";
+  if (typeof value === "boolean") return String(value);
+  return String(value);
+}
+function useIme() {
+  const composing = useRef(false);
+  const deferred = useRef<(() => void) | null>(null);
+  return {
+    composing,
+    onCompositionStart: () => {
+      composing.current = true;
+    },
+    onCompositionEnd: () => {
+      composing.current = false;
+      const fn = deferred.current;
+      deferred.current = null;
+      fn?.();
+    },
+    enterBlocked: (e: React.KeyboardEvent) => isComposing(e) || composing.current,
+    blur: (fn: () => void) => {
+      if (composing.current) {
+        deferred.current = fn;
+        return;
+      }
+      fn();
+    },
+  };
+}
+function useCommitRegistration(
+  registry: CommitRegistry | undefined,
+  key: string,
+  commit: () => Promise<boolean>,
+) {
+  const commitRef = useRef(commit);
+  commitRef.current = commit;
+  useEffect(() => {
+    if (!registry) return;
+    const fn = () => commitRef.current();
+    registry.current.set(key, fn);
+    return () => {
+      if (registry.current.get(key) === fn) registry.current.delete(key);
+    };
+  }, [registry, key]);
+}
+
+function translateDbError(
+  error: unknown,
+  t: (key: string) => string,
+  fallback: (error: unknown) => string,
+): string {
+  const code = rawError(error);
+  const key =
+    code === "schema_rewrite_too_large"
+      ? "database.errors.rewriteTooLarge"
+      : code === "property_id_in_use"
+        ? "database.errors.propertyIdInUse"
+        : code === "option_remap_required"
+          ? "database.errors.optionRemapRequired"
+          : code === "type_change_requires_remap"
+            ? "database.errors.typeChangeRequiresRemap"
+            : code === "view_dependency"
+              ? "database.errors.viewDependency"
+              : code === "linked_page_unavailable"
+                ? "database.linkedPageUnavailable"
+                : "";
+  return key ? t(key as never) : fallback(error);
+}
+
+/* ----------------------------- Create database ----------------------------- */
 
 export function CreateDatabasePanel({
   onCreate,
   onClose,
 }: {
-  onCreate: (payload: { name: string; template: "tasks" | "wiki_hub" | "blank" }) => Promise<void>;
+  onCreate: (payload: {
+    name: string;
+    template: "tasks" | "wiki_hub" | "blank";
+    description?: string;
+    seed_samples?: boolean;
+    default_view?: DatabaseViewType;
+  }) => Promise<void>;
   onClose: () => void;
 }) {
   const { t } = useTranslation();
   const [name, setName] = useState("");
+  const [description, setDescription] = useState("");
   const [template, setTemplate] = useState<"tasks" | "wiki_hub" | "blank">("tasks");
+  const [seedSamples, setSeedSamples] = useState(true);
   const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const ime = useIme();
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
-    if (!name.trim() || busy) return;
+    if (ime.composing.current || !name.trim() || busy) return;
     setBusy(true);
+    setError(null);
     try {
-      await onCreate({ name: name.trim(), template });
+      await onCreate({
+        name: name.trim(),
+        template,
+        description: description.trim(),
+        seed_samples: seedSamples,
+      });
       onClose();
+    } catch (err) {
+      setError(
+        translateDbError(
+          err,
+          (k) => t(k as never),
+          (e2) => errorMessage(e2, (k) => t(k)),
+        ),
+      );
     } finally {
       setBusy(false);
     }
   }
 
   return (
-    <form className="share-panel" onSubmit={submit}>
+    <form className="share-panel db-create-panel" onSubmit={submit}>
       <header className="share-modal-head">
         <h2>{t("database.createModalTitle")}</h2>
         <button type="button" className="btn icon" aria-label={t("common.close")} onClick={onClose}>
@@ -77,33 +233,76 @@ export function CreateDatabasePanel({
           className="field"
           autoFocus
           required
+          aria-label={t("database.nameLabel")}
           placeholder={t("database.namePlaceholder")}
           value={name}
           onChange={(e) => setName(e.target.value)}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && ime.enterBlocked(e)) e.preventDefault();
+          }}
         />
       </label>
-      <div className="db-tpl-grid" role="radiogroup" aria-label={t("database.templateLabel")}>
-        {(
-          [
-            ["tasks", "check", t("database.tplTasks"), t("database.tplTasksDesc")],
-            ["wiki_hub", "book", t("database.tplWikiHub"), t("database.tplWikiHubDesc")],
-            ["blank", "table", t("database.tplBlank"), t("database.tplBlankDesc")],
-          ] as const
-        ).map(([key, symbol, title, desc]) => (
-          <button
-            key={key}
-            type="button"
-            className={"db-tpl-card" + (template === key ? " active" : "")}
-            onClick={() => setTemplate(key)}
-          >
-            <span className="db-tpl-emoji">
-              <Icon name={symbol} />
-            </span>
-            <b>{title}</b>
-            <span className="share-sub">{desc}</span>
-          </button>
-        ))}
-      </div>
+      <label className="agent-field-label">
+        <span>{t("database.descriptionLabel")}</span>
+        <input
+          className="field"
+          aria-label={t("database.descriptionLabel")}
+          placeholder={t("database.descriptionPlaceholder")}
+          value={description}
+          onChange={(e) => setDescription(e.target.value)}
+          onCompositionStart={ime.onCompositionStart}
+          onCompositionEnd={ime.onCompositionEnd}
+        />
+      </label>
+      <fieldset className="db-tpl-fieldset" aria-label={t("database.templateLabel")}>
+        <legend>{t("database.templateLabel")}</legend>
+        <div className="db-tpl-grid">
+          {(
+            [
+              ["tasks", "check", t("database.tplTasks"), t("database.tplTasksDesc")],
+              ["wiki_hub", "book", t("database.tplWikiHub"), t("database.tplWikiHubDesc")],
+              ["blank", "table", t("database.tplBlank"), t("database.tplBlankDesc")],
+            ] as const
+          ).map(([key, symbol, title, desc]) => (
+            <label
+              key={key}
+              className={"db-tpl-card" + (template === key ? " active" : "")}
+              data-template={key}
+            >
+              <input
+                type="radio"
+                name="database-template"
+                value={key}
+                checked={template === key}
+                onChange={() => setTemplate(key)}
+              />
+              <span className="db-tpl-emoji">
+                <Icon name={symbol} />
+              </span>
+              <b>{title}</b>
+              <span className="share-sub">{desc}</span>
+            </label>
+          ))}
+        </div>
+      </fieldset>
+      <label className="db-checkbox-line">
+        <input
+          type="checkbox"
+          checked={seedSamples}
+          onChange={(e) => setSeedSamples(e.target.checked)}
+        />
+        <span>
+          <b>{t("database.seedSamplesLabel")}</b>
+          <span className="share-sub">{t("database.seedSamplesHint")}</span>
+        </span>
+      </label>
+      {error && (
+        <div className="db-inline-error" role="alert" aria-live="assertive">
+          {error}
+        </div>
+      )}
       <div className="ws-create-actions">
         <button type="button" className="btn line" onClick={onClose}>
           {t("common.cancel")}
@@ -116,10 +315,1143 @@ export function CreateDatabasePanel({
   );
 }
 
+/* ---------------------------- Cell and title editors ------------------------ */
+
+function CellEditor({
+  row,
+  prop,
+  canEdit,
+  resetToken,
+  onCommit,
+  registry,
+  commitKey,
+}: {
+  row: DatabaseRow;
+  prop: DatabaseProperty;
+  canEdit: boolean;
+  resetToken: number;
+  onCommit: (row: DatabaseRow, prop: DatabaseProperty, value: unknown) => Promise<MutationResult>;
+  registry?: CommitRegistry;
+  commitKey?: string;
+}) {
+  const { t } = useTranslation();
+  const serverText = rawDisplay(prop, row.values[prop.id]);
+  const serverChecked = Boolean(row.values[prop.id]);
+  const [draft, setDraft] = useState(serverText);
+  const [checked, setChecked] = useState(serverChecked);
+  const [dirty, setDirty] = useState(false);
+  const [status, setStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
+  const [error, setError] = useState<string | null>(null);
+  const inFlight = useRef<Promise<boolean> | null>(null);
+  const ime = useIme();
+
+  useEffect(() => {
+    setDraft(serverText);
+    setChecked(serverChecked);
+    setDirty(false);
+    setStatus("idle");
+    setError(null);
+  }, [resetToken]);
+  useEffect(() => {
+    if (dirty) return;
+    setDraft(serverText);
+    setChecked(serverChecked);
+  }, [serverText, serverChecked, dirty]);
+
+  async function commitRaw(raw: unknown): Promise<boolean> {
+    if (!canEdit) return true;
+    const serialized = serializeCellValue(prop, raw);
+    if (!serialized.ok) {
+      setStatus("rejected");
+      setError(t(`database.cellErrors.${serialized.error}` as never));
+      return false;
+    }
+    setStatus("saving");
+    setError(null);
+    const result = await onCommit(row, prop, serialized.value);
+    if (result.ok) {
+      setDirty(false);
+      setStatus("saved");
+      return true;
+    }
+    setStatus("rejected");
+    setError(result.message || t("errors.requestFailed"));
+    return false;
+  }
+
+  function commitValue(raw: unknown): Promise<boolean> {
+    if (inFlight.current) return inFlight.current;
+    const pending = commitRaw(raw).finally(() => {
+      inFlight.current = null;
+    });
+    inFlight.current = pending;
+    return pending;
+  }
+
+  async function commitDraft(): Promise<boolean> {
+    if (!dirty) return true;
+    return commitValue(prop.type === "checkbox" ? checked : draft);
+  }
+
+  useCommitRegistration(registry, commitKey ?? "", commitDraft);
+
+  function clearToServer() {
+    setDraft(serverText);
+    setChecked(serverChecked);
+    setDirty(false);
+    setStatus("idle");
+    setError(null);
+  }
+
+  let control: React.ReactNode;
+  if (prop.type === "checkbox") {
+    control = (
+      <input
+        type="checkbox"
+        aria-label={prop.name}
+        checked={checked}
+        disabled={!canEdit}
+        onChange={(e) => {
+          const next = e.target.checked;
+          setChecked(next);
+          setDirty(true);
+          setStatus("idle");
+          void commitValue(next);
+        }}
+      />
+    );
+  } else if (prop.type === "select") {
+    const options = prop.options || [];
+    const known = options.some((o) => o.value === draft);
+    control = (
+      <select
+        className={`db-pill-select color-${colorForOption(prop, draft)}`}
+        aria-label={prop.name}
+        value={draft}
+        disabled={!canEdit}
+        onChange={(e) => {
+          const next = e.target.value;
+          setDraft(next);
+          setDirty(true);
+          setStatus("idle");
+          void commitValue(next);
+        }}
+      >
+        <option value="">—</option>
+        {options.map((opt) => (
+          <option key={opt.value} value={opt.value}>
+            {opt.value}
+          </option>
+        ))}
+        {draft && !known && <option value={draft}>{draft}</option>}
+      </select>
+    );
+  } else {
+    control = (
+      <input
+        className={"db-cell-input" + (prop.type === "date" ? " db-cell-date" : "")}
+        aria-label={prop.name}
+        type={prop.type === "date" ? "date" : prop.type === "url" ? "url" : "text"}
+        inputMode={prop.type === "number" ? "decimal" : undefined}
+        value={draft}
+        disabled={!canEdit}
+        placeholder={
+          prop.type === "url" ? "https://…" : prop.type === "multi_select" ? "a, b" : "—"
+        }
+        onChange={(e) => {
+          setDraft(e.target.value);
+          setDirty(true);
+          setStatus("idle");
+        }}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
+        onBlur={() => ime.blur(() => void commitDraft())}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            if (ime.enterBlocked(e)) {
+              e.preventDefault();
+              return;
+            }
+            e.preventDefault();
+            void commitDraft();
+          } else if (e.key === "Escape") {
+            clearToServer();
+          }
+        }}
+      />
+    );
+  }
+  return (
+    <div className="db-cell-editor" data-save-state={status} data-prop={prop.id}>
+      {control}
+      {status !== "idle" && (
+        <span className={`db-cell-state ${status}`} aria-live="polite">
+          {status === "saving"
+            ? t("common.saving")
+            : status === "saved"
+              ? t("common.saved")
+              : t("database.rejected")}
+        </span>
+      )}
+      {status === "rejected" && (
+        <span className="db-cell-error" role="alert">
+          {error}{" "}
+          <button type="button" className="db-cell-retry" onClick={() => void commitDraft()}>
+            {t("database.retry")}
+          </button>
+        </span>
+      )}
+    </div>
+  );
+}
+
+function TitleEditor({
+  row,
+  canEdit,
+  resetToken,
+  onCommit,
+  registry,
+  commitKey,
+  onDraftChange,
+  className = "db-cell-input title",
+}: {
+  row: DatabaseRow;
+  canEdit: boolean;
+  resetToken: number;
+  onCommit: (row: DatabaseRow, title: string) => Promise<MutationResult>;
+  registry?: CommitRegistry;
+  commitKey?: string;
+  onDraftChange?: (value: string) => void;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState(row.title);
+  const [dirty, setDirty] = useState(false);
+  const [status, setStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
+  const [error, setError] = useState<string | null>(null);
+  const inFlight = useRef<Promise<boolean> | null>(null);
+  const ime = useIme();
+
+  useEffect(() => {
+    setDraft(row.title);
+    setDirty(false);
+    setStatus("idle");
+    setError(null);
+    onDraftChange?.(row.title);
+  }, [resetToken]);
+  useEffect(() => {
+    if (dirty) return;
+    setDraft(row.title);
+    onDraftChange?.(row.title);
+  }, [row.title, dirty]);
+
+  async function performCommit(): Promise<boolean> {
+    if (!canEdit) return true;
+    if (!dirty) return true;
+    const title = draft.trim();
+    if (!title) {
+      setStatus("rejected");
+      setError(t("database.titleRequired"));
+      return false;
+    }
+    if (title === row.title) {
+      setDirty(false);
+      return true;
+    }
+    setStatus("saving");
+    setError(null);
+    const result = await onCommit(row, title);
+    if (result.ok) {
+      setDirty(false);
+      setStatus("saved");
+      return true;
+    }
+    setStatus("rejected");
+    setError(result.message || t("errors.requestFailed"));
+    return false;
+  }
+  function commit(): Promise<boolean> {
+    if (inFlight.current) return inFlight.current;
+    const pending = performCommit().finally(() => {
+      inFlight.current = null;
+    });
+    inFlight.current = pending;
+    return pending;
+  }
+  useCommitRegistration(registry, commitKey ?? "", commit);
+
+  return (
+    <div className="db-title-editor" data-save-state={status}>
+      <input
+        className={className}
+        aria-label={t("database.colTitle")}
+        value={draft}
+        disabled={!canEdit}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          onDraftChange?.(e.target.value);
+          setDirty(true);
+          setStatus("idle");
+          setError(null);
+        }}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
+        onBlur={() => ime.blur(() => void commit())}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            if (ime.enterBlocked(e)) {
+              e.preventDefault();
+              return;
+            }
+            e.preventDefault();
+            void commit();
+          } else if (e.key === "Escape") {
+            setDraft(row.title);
+            onDraftChange?.(row.title);
+            setDirty(false);
+            setStatus("idle");
+            setError(null);
+          }
+        }}
+      />
+      {status === "saving" && (
+        <span className="db-cell-state saving" aria-live="polite">
+          {t("common.saving")}
+        </span>
+      )}
+      {status === "saved" && (
+        <span className="db-cell-state saved" aria-live="polite">
+          {t("common.saved")}
+        </span>
+      )}
+      {status === "rejected" && (
+        <span className="db-cell-error" role="alert">
+          {error}{" "}
+          <button type="button" className="db-cell-retry" onClick={() => void commit()}>
+            {t("database.retry")}
+          </button>
+        </span>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------- Confirm dialog ----------------------------- */
+
+function ConfirmDialog({
+  open,
+  title,
+  body,
+  confirmLabel,
+  error,
+  busy,
+  onConfirm,
+  onCancel,
+}: {
+  open: boolean;
+  title: string;
+  body: string;
+  confirmLabel: string;
+  error?: string | null;
+  busy?: boolean;
+  onConfirm: () => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next && !busy) onCancel();
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="radix-overlay" />
+        <Dialog.Content className="radix-content dlg db-confirm-dlg">
+          <Dialog.Title className="db-confirm-title">{title}</Dialog.Title>
+          <Dialog.Description className="db-confirm-body">{body}</Dialog.Description>
+          {error && (
+            <div className="db-inline-error" role="alert">
+              {error}
+            </div>
+          )}
+          <div className="db-confirm-actions">
+            <button type="button" className="btn line" onClick={onCancel} disabled={busy}>
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              className="btn danger"
+              onClick={onConfirm}
+              disabled={busy}
+              data-confirm-action="true"
+            >
+              {confirmLabel}
+            </button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+/* --------------------------------- Row menu --------------------------------- */
+
+function RowMenu({
+  row,
+  canEdit,
+  canMoveUp,
+  canMoveDown,
+  onOpen,
+  onDuplicate,
+  onMove,
+  onDelete,
+}: {
+  row: DatabaseRow;
+  canEdit: boolean;
+  canMoveUp: boolean;
+  canMoveDown: boolean;
+  onOpen: () => void;
+  onDuplicate: () => void;
+  onMove: (direction: "up" | "down") => void;
+  onDelete: () => void;
+}) {
+  const { t } = useTranslation();
+  return (
+    <Menu.Root>
+      <Menu.Trigger
+        className="db-row-menu-btn"
+        aria-label={t("database.rowActions")}
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+      >
+        <Icon name="more" />
+      </Menu.Trigger>
+      <Menu.Portal>
+        <Menu.Content
+          className="pop db-row-menu"
+          align="end"
+          sideOffset={4}
+          onClick={(e) => e.stopPropagation()}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <Menu.Item className="it" onSelect={onOpen}>
+            {t("database.openInspector")}
+          </Menu.Item>
+          {canEdit && (
+            <>
+              <Menu.Item className="it" onSelect={onDuplicate}>
+                {t("database.duplicateRow")}
+              </Menu.Item>
+              <Menu.Item className="it" disabled={!canMoveUp} onSelect={() => onMove("up")}>
+                {t("database.moveRowUp")}
+              </Menu.Item>
+              <Menu.Item className="it" disabled={!canMoveDown} onSelect={() => onMove("down")}>
+                {t("database.moveRowDown")}
+              </Menu.Item>
+              <Menu.Separator className="sep" />
+              <Menu.Item className="it del" onSelect={onDelete}>
+                {t("database.deleteRow")}
+              </Menu.Item>
+            </>
+          )}
+        </Menu.Content>
+      </Menu.Portal>
+    </Menu.Root>
+  );
+}
+
+/* ------------------------------ Value display ------------------------------- */
+
+function PropValueDisplay({ prop, value }: { prop: DatabaseProperty; value: unknown }) {
+  if (prop.type === "select") {
+    if (typeof value !== "string" || !value) return <span className="db-muted">—</span>;
+    return <span className={`db-pill color-${colorForOption(prop, value)}`}>{value}</span>;
+  }
+  if (prop.type === "multi_select") {
+    const items = Array.isArray(value) ? value.map(String) : [];
+    if (!items.length) return <span className="db-muted">—</span>;
+    return (
+      <span className="db-pill-row">
+        {items.map((tag) => (
+          <span key={tag} className={`db-pill color-${colorForOption(prop, tag)}`}>
+            {tag}
+          </span>
+        ))}
+      </span>
+    );
+  }
+  if (prop.type === "checkbox") {
+    return <span className={value ? "db-check-on" : "db-muted"}>{value ? "✓" : "—"}</span>;
+  }
+  if (value === undefined || value === null || value === "") {
+    return <span className="db-muted">—</span>;
+  }
+  if (prop.type === "url" && typeof value === "string") {
+    return (
+      <a className="db-url" href={value} target="_blank" rel="noreferrer">
+        {value}
+      </a>
+    );
+  }
+  if (Array.isArray(value)) return <span>{value.join(", ")}</span>;
+  return <span>{String(value)}</span>;
+}
+
+/* --------------------------- Property/option manager ------------------------ */
+
+function nextPropertyId(name: string, existing: DatabaseProperty[]): string {
+  const base =
+    name
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "_")
+      .replace(/^_+|_+$/g, "") || "prop";
+  const safeBase = /^[a-z0-9]/.test(base) ? base : `p_${base}`;
+  let candidate = safeBase.slice(0, 40);
+  let suffix = 1;
+  while (existing.some((p) => p.id === candidate)) {
+    const tail = `_${suffix}`;
+    candidate = `${safeBase.slice(0, 40 - tail.length)}${tail}`;
+    suffix += 1;
+  }
+  return candidate;
+}
+
+function PropertyManagerDialog({
+  open,
+  onOpenChange,
+  properties,
+  onSave,
+  onNotify,
+}: {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  properties: DatabaseProperty[];
+  onSave: (
+    nextProps: DatabaseProperty[],
+    optionRemaps?: Record<string, Record<string, string | null>>,
+  ) => Promise<MutationResult>;
+  onNotify: (message: string) => void;
+}) {
+  const { t } = useTranslation();
+  const [draftProps, setDraftProps] = useState<DatabaseProperty[]>(() =>
+    properties.map((p) => ({ ...p, options: p.options ? [...p.options] : undefined })),
+  );
+  const [propNames, setPropNames] = useState<Record<string, string>>({});
+  const [optionEdits, setOptionEdits] = useState<Record<string, string>>({});
+  const [optionColors, setOptionColors] = useState<Record<string, DatabaseOptionColor>>({});
+  const [optionNewValue, setOptionNewValue] = useState<Record<string, string>>({});
+  const [optionNewColor, setOptionNewColor] = useState<Record<string, DatabaseOptionColor>>({});
+  const [removeTarget, setRemoveTarget] = useState<Record<string, string>>({});
+  const [removingOption, setRemovingOption] = useState<{ propId: string; value: string } | null>(
+    null,
+  );
+  const [deletingPropId, setDeletingPropId] = useState<string | null>(null);
+  const [newName, setNewName] = useState("");
+  const [newType, setNewType] = useState<DatabasePropertyType>("text");
+  const [newOptions, setNewOptions] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const nameIme = useIme();
+  const optionIme = useIme();
+
+  useEffect(() => {
+    if (!open) return;
+    const cloned = properties.map((p) => ({
+      ...p,
+      options: p.options ? [...p.options] : undefined,
+    }));
+    setDraftProps(cloned);
+    setPropNames(Object.fromEntries(cloned.map((p) => [p.id, p.name])));
+    setError(null);
+    setDeletingPropId(null);
+    setRemovingOption(null);
+  }, [open, properties]);
+
+  async function save(
+    nextProps: DatabaseProperty[],
+    optionRemaps?: Record<string, Record<string, string | null>>,
+  ): Promise<boolean> {
+    setBusy(true);
+    setError(null);
+    const result = await onSave(nextProps, optionRemaps);
+    setBusy(false);
+    if (!result.ok) {
+      setError(result.message || t("errors.requestFailed"));
+      return false;
+    }
+    setDraftProps(
+      nextProps.map((p) => ({ ...p, options: p.options ? [...p.options] : undefined })),
+    );
+    onNotify(t("database.propertySavedToast"));
+    return true;
+  }
+
+  function parseOptionList(raw: string): DatabaseSelectOption[] {
+    const seen = new Set<string>();
+    const out: DatabaseSelectOption[] = [];
+    for (const part of raw.split(",")) {
+      const value = part.trim();
+      if (!value || seen.has(value)) continue;
+      seen.add(value);
+      out.push({ value, color: OPTION_COLORS[out.length % OPTION_COLORS.length] });
+    }
+    return out;
+  }
+
+  async function addProperty(e: React.FormEvent) {
+    e.preventDefault();
+    if (nameIme.composing.current || busy) return;
+    const name = newName.trim();
+    if (!name) {
+      setError(t("database.propertyNameRequired"));
+      return;
+    }
+    const id = nextPropertyId(name, draftProps);
+    const prop: DatabaseProperty = { id, name, type: newType };
+    if (newType === "select" || newType === "multi_select") {
+      prop.options = parseOptionList(newOptions);
+    }
+    if (await save([...draftProps, prop])) {
+      setNewName("");
+      setNewOptions("");
+    }
+  }
+
+  async function renameProperty(prop: DatabaseProperty) {
+    const raw = (propNames[prop.id] ?? prop.name).trim();
+    if (!raw || raw === prop.name) return;
+    const next = draftProps.map((p) => (p.id === prop.id ? { ...p, name: raw } : p));
+    if (await save(next)) setPropNames((prev) => ({ ...prev, [prop.id]: raw }));
+  }
+
+  async function moveProperty(index: number, delta: number) {
+    const target = index + delta;
+    if (target < 0 || target >= draftProps.length) return;
+    const next = [...draftProps];
+    const [item] = next.splice(index, 1);
+    next.splice(target, 0, item);
+    await save(next);
+  }
+
+  async function deleteProperty(propId: string) {
+    const next = draftProps.filter((p) => p.id !== propId);
+    if (await save(next)) setDeletingPropId(null);
+  }
+
+  async function moveOption(prop: DatabaseProperty, index: number, delta: number) {
+    const target = index + delta;
+    const options = [...(prop.options || [])];
+    if (target < 0 || target >= options.length) return;
+    const [item] = options.splice(index, 1);
+    options.splice(target, 0, item);
+    const next = draftProps.map((p) => (p.id === prop.id ? { ...p, options } : p));
+    await save(next);
+  }
+
+  async function applyOption(prop: DatabaseProperty, index: number) {
+    const options = [...(prop.options || [])];
+    const current = options[index];
+    const editKey = `${prop.id}:${current.value}`;
+    const nextValue = (optionEdits[editKey] ?? current.value).trim();
+    const nextColor = optionColors[editKey] ?? current.color;
+    if (!nextValue) {
+      setError(t("database.optionValueRequired"));
+      return;
+    }
+    if (nextValue !== current.value && options.some((o) => o.value === nextValue)) {
+      setError(t("database.optionDuplicate"));
+      return;
+    }
+    options[index] = { value: nextValue, color: nextColor };
+    const next = draftProps.map((p) => (p.id === prop.id ? { ...p, options } : p));
+    const remaps =
+      nextValue !== current.value ? { [prop.id]: { [current.value]: nextValue } } : undefined;
+    if (await save(next, remaps)) {
+      setOptionEdits((prev) => {
+        const copy = { ...prev };
+        delete copy[editKey];
+        delete copy[`${prop.id}:${nextValue}`];
+        return copy;
+      });
+      setOptionColors((prev) => {
+        const copy = { ...prev };
+        delete copy[editKey];
+        return copy;
+      });
+    }
+  }
+
+  async function addOption(prop: DatabaseProperty) {
+    if (optionIme.composing.current || busy) return;
+    const value = (optionNewValue[prop.id] ?? "").trim();
+    if (!value) {
+      setError(t("database.optionValueRequired"));
+      return;
+    }
+    const options = [...(prop.options || [])];
+    if (options.some((o) => o.value === value)) {
+      setError(t("database.optionDuplicate"));
+      return;
+    }
+    options.push({ value, color: optionNewColor[prop.id] ?? "gray" });
+    const next = draftProps.map((p) => (p.id === prop.id ? { ...p, options } : p));
+    if (await save(next)) {
+      setOptionNewValue((prev) => ({ ...prev, [prop.id]: "" }));
+    }
+  }
+
+  async function confirmRemoveOption(prop: DatabaseProperty, value: string) {
+    const options = [...(prop.options || [])].filter((o) => o.value !== value);
+    const target = removeTarget[`${prop.id}:${value}`] ?? "__clear__";
+    const remapTarget = target === "__clear__" ? null : target;
+    const next = draftProps.map((p) => (p.id === prop.id ? { ...p, options } : p));
+    if (await save(next, { [prop.id]: { [value]: remapTarget } })) {
+      setRemovingOption(null);
+    }
+  }
+
+  return (
+    <Dialog.Root open={open} onOpenChange={(next) => !busy && onOpenChange(next)}>
+      <Dialog.Portal>
+        <Dialog.Overlay className="radix-overlay" />
+        <Dialog.Content className="radix-content dlg db-prop-manager">
+          <Dialog.Title className="db-sheet-title">{t("database.propertiesTitle")}</Dialog.Title>
+          <Dialog.Description className="db-sheet-desc">
+            {t("database.propertiesDescription")}
+          </Dialog.Description>
+          {error && (
+            <div className="db-prop-error" role="alert" aria-live="assertive">
+              {error}
+            </div>
+          )}
+          <div className="db-prop-list">
+            {draftProps.map((prop, index) => {
+              const typeLabel = t(`database.propTypes.${prop.type}`);
+              const renameValue = propNames[prop.id] ?? prop.name;
+              return (
+                <section key={prop.id} className="db-prop-row" data-prop-id={prop.id}>
+                  <div className="db-prop-row-head">
+                    <label className="db-prop-name-field">
+                      <span className="db-field-caption">{t("database.propertyNameLabel")}</span>
+                      <input
+                        className="field"
+                        aria-label={t("database.propertyNameLabel")}
+                        value={renameValue}
+                        onChange={(e) =>
+                          setPropNames((prev) => ({ ...prev, [prop.id]: e.target.value }))
+                        }
+                        onCompositionStart={nameIme.onCompositionStart}
+                        onCompositionEnd={nameIme.onCompositionEnd}
+                        onBlur={() => nameIme.blur(() => void renameProperty(prop))}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            if (nameIme.enterBlocked(e)) {
+                              e.preventDefault();
+                              return;
+                            }
+                            e.preventDefault();
+                            void renameProperty(prop);
+                          }
+                        }}
+                      />
+                    </label>
+                    <label className="db-prop-type-field">
+                      <span className="db-field-caption">{t("database.propertyTypeLabel")}</span>
+                      <select
+                        className="field"
+                        value={prop.type}
+                        disabled
+                        aria-label={t("database.propertyTypeLabel")}
+                      >
+                        <option value={prop.type}>{typeLabel}</option>
+                      </select>
+                    </label>
+                    <span className="db-prop-id" title={prop.id}>
+                      ID: {prop.id}
+                    </span>
+                    <div className="db-prop-row-actions">
+                      <button
+                        type="button"
+                        className="btn icon"
+                        aria-label={t("database.moveUp")}
+                        disabled={index === 0 || busy}
+                        onClick={() => void moveProperty(index, -1)}
+                      >
+                        ↑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn icon"
+                        aria-label={t("database.moveDown")}
+                        disabled={index === draftProps.length - 1 || busy}
+                        onClick={() => void moveProperty(index, 1)}
+                      >
+                        ↓
+                      </button>
+                      <button
+                        type="button"
+                        className="btn icon"
+                        aria-label={t("database.deleteProperty")}
+                        disabled={busy}
+                        onClick={() => setDeletingPropId(prop.id)}
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    </div>
+                  </div>
+                  <p className="db-type-immutable">{t("database.typeImmutable")}</p>
+                  {deletingPropId === prop.id && (
+                    <div
+                      className="db-inline-confirm"
+                      role="alertdialog"
+                      aria-label={t("database.deleteProperty")}
+                    >
+                      <span>{t("database.confirmDeleteProperty", { name: prop.name })}</span>
+                      <button
+                        type="button"
+                        className="btn line"
+                        onClick={() => setDeletingPropId(null)}
+                      >
+                        {t("common.cancel")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger"
+                        disabled={busy}
+                        onClick={() => void deleteProperty(prop.id)}
+                      >
+                        {t("database.deleteProperty")}
+                      </button>
+                    </div>
+                  )}
+                  {(prop.type === "select" || prop.type === "multi_select") && (
+                    <div className="db-option-manager">
+                      {(prop.options || []).map((option, optIndex) => {
+                        const editKey = `${prop.id}:${option.value}`;
+                        const editValue = optionEdits[editKey] ?? option.value;
+                        const editColor = optionColors[editKey] ?? option.color;
+                        const isRemoving =
+                          removingOption?.propId === prop.id &&
+                          removingOption.value === option.value;
+                        return (
+                          <div key={option.value} className="db-option-row">
+                            <span className={`db-pill color-${editColor}`}>
+                              {editValue || option.value}
+                            </span>
+                            <input
+                              className="field db-option-input"
+                              aria-label={t("database.optionValueLabel")}
+                              value={editValue}
+                              onChange={(e) =>
+                                setOptionEdits((prev) => ({ ...prev, [editKey]: e.target.value }))
+                              }
+                              onCompositionStart={optionIme.onCompositionStart}
+                              onCompositionEnd={optionIme.onCompositionEnd}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  if (optionIme.enterBlocked(e)) {
+                                    e.preventDefault();
+                                    return;
+                                  }
+                                  e.preventDefault();
+                                  void applyOption(prop, optIndex);
+                                }
+                              }}
+                            />
+                            <select
+                              className="field db-color-select"
+                              aria-label={t("database.optionColorLabel")}
+                              value={editColor}
+                              onChange={(e) =>
+                                setOptionColors((prev) => ({
+                                  ...prev,
+                                  [editKey]: e.target.value as DatabaseOptionColor,
+                                }))
+                              }
+                            >
+                              {OPTION_COLORS.map((color) => (
+                                <option key={color} value={color}>
+                                  {t(`database.colors.${color}`)}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              className="btn line"
+                              disabled={busy}
+                              onClick={() => void applyOption(prop, optIndex)}
+                            >
+                              {t("database.applyOption")}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn icon"
+                              aria-label={t("database.moveOptionUp")}
+                              disabled={optIndex === 0 || busy}
+                              onClick={() => void moveOption(prop, optIndex, -1)}
+                            >
+                              ↑
+                            </button>
+                            <button
+                              type="button"
+                              className="btn icon"
+                              aria-label={t("database.moveOptionDown")}
+                              disabled={optIndex === (prop.options || []).length - 1 || busy}
+                              onClick={() => void moveOption(prop, optIndex, 1)}
+                            >
+                              ↓
+                            </button>
+                            <button
+                              type="button"
+                              className="btn icon"
+                              aria-label={t("database.removeOption")}
+                              disabled={busy}
+                              onClick={() =>
+                                setRemovingOption(
+                                  isRemoving ? null : { propId: prop.id, value: option.value },
+                                )
+                              }
+                            >
+                              <Icon name="trash" />
+                            </button>
+                            {isRemoving && (
+                              <div className="db-option-remove">
+                                <label>
+                                  <span>{t("database.removeOptionTarget")}</span>
+                                  <select
+                                    className="field"
+                                    aria-label={t("database.removeOptionTarget")}
+                                    value={removeTarget[editKey] ?? "__clear__"}
+                                    onChange={(e) =>
+                                      setRemoveTarget((prev) => ({
+                                        ...prev,
+                                        [editKey]: e.target.value,
+                                      }))
+                                    }
+                                  >
+                                    <option value="__clear__">{t("database.clearValue")}</option>
+                                    {(prop.options || [])
+                                      .filter((o) => o.value !== option.value)
+                                      .map((o) => (
+                                        <option key={o.value} value={o.value}>
+                                          {o.value}
+                                        </option>
+                                      ))}
+                                  </select>
+                                </label>
+                                <button
+                                  type="button"
+                                  className="btn danger"
+                                  disabled={busy}
+                                  onClick={() => void confirmRemoveOption(prop, option.value)}
+                                >
+                                  {t("database.confirmRemoveOption")}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn line"
+                                  onClick={() => setRemovingOption(null)}
+                                >
+                                  {t("common.cancel")}
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                      <div className="db-option-add">
+                        <input
+                          className="field"
+                          aria-label={t("database.optionAddPlaceholder")}
+                          placeholder={t("database.optionAddPlaceholder")}
+                          value={optionNewValue[prop.id] ?? ""}
+                          onChange={(e) =>
+                            setOptionNewValue((prev) => ({ ...prev, [prop.id]: e.target.value }))
+                          }
+                          onCompositionStart={optionIme.onCompositionStart}
+                          onCompositionEnd={optionIme.onCompositionEnd}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") {
+                              if (optionIme.enterBlocked(e)) {
+                                e.preventDefault();
+                                return;
+                              }
+                              e.preventDefault();
+                              void addOption(prop);
+                            }
+                          }}
+                        />
+                        <select
+                          className="field"
+                          aria-label={t("database.optionColorLabel")}
+                          value={optionNewColor[prop.id] ?? "gray"}
+                          onChange={(e) =>
+                            setOptionNewColor((prev) => ({
+                              ...prev,
+                              [prop.id]: e.target.value as DatabaseOptionColor,
+                            }))
+                          }
+                        >
+                          {OPTION_COLORS.map((color) => (
+                            <option key={color} value={color}>
+                              {t(`database.colors.${color}`)}
+                            </option>
+                          ))}
+                        </select>
+                        <button
+                          type="button"
+                          className="btn line"
+                          disabled={busy}
+                          onClick={() => void addOption(prop)}
+                        >
+                          {t("database.addOption")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </section>
+              );
+            })}
+          </div>
+          <form className="db-add-prop-form" onSubmit={addProperty}>
+            <h3>{t("database.addProperty")}</h3>
+            <div className="db-add-prop-fields">
+              <input
+                className="field"
+                aria-label={t("database.propertyNameLabel")}
+                placeholder={t("database.propertyNamePlaceholder")}
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                onCompositionStart={nameIme.onCompositionStart}
+                onCompositionEnd={nameIme.onCompositionEnd}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && nameIme.enterBlocked(e)) e.preventDefault();
+                }}
+              />
+              <select
+                className="field"
+                aria-label={t("database.propertyTypeLabel")}
+                value={newType}
+                onChange={(e) => setNewType(e.target.value as DatabasePropertyType)}
+              >
+                {(
+                  ["text", "select", "multi_select", "date", "number", "checkbox", "url"] as const
+                ).map((type) => (
+                  <option key={type} value={type}>
+                    {t(`database.propTypes.${type}`)}
+                  </option>
+                ))}
+              </select>
+              {(newType === "select" || newType === "multi_select") && (
+                <input
+                  className="field"
+                  aria-label={t("database.propertyOptionsPlaceholder")}
+                  placeholder={t("database.propertyOptionsPlaceholder")}
+                  value={newOptions}
+                  onChange={(e) => setNewOptions(e.target.value)}
+                  onCompositionStart={nameIme.onCompositionStart}
+                  onCompositionEnd={nameIme.onCompositionEnd}
+                />
+              )}
+              <button type="submit" className="btn pri" disabled={busy || !newName.trim()}>
+                {t("database.addPropertyButton")}
+              </button>
+            </div>
+          </form>
+          <div className="db-sheet-actions">
+            <button type="button" className="btn line" onClick={() => onOpenChange(false)}>
+              {t("common.close")}
+            </button>
+          </div>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+function ColumnResizer({
+  propId,
+  width,
+  label,
+  onResize,
+}: {
+  propId: string;
+  width: number;
+  label: string;
+  onResize: (propId: string, width: number) => void;
+}) {
+  const { t } = useTranslation();
+  const drag = useRef<{ startX: number; startWidth: number } | null>(null);
+  return (
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={t("database.resizeColumn", { name: label })}
+      aria-valuenow={width}
+      aria-valuemin={propId === "title" ? 180 : 96}
+      aria-valuemax={640}
+      tabIndex={0}
+      className="db-col-resize"
+      onPointerDown={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        drag.current = { startX: e.clientX, startWidth: width };
+        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+      }}
+      onPointerMove={(e) => {
+        if (!drag.current) return;
+        onResize(propId, drag.current.startWidth + (e.clientX - drag.current.startX));
+      }}
+      onPointerUp={(e) => {
+        if (!drag.current) return;
+        drag.current = null;
+        try {
+          (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+        } catch {}
+      }}
+      onPointerCancel={() => {
+        drag.current = null;
+      }}
+      onDoubleClick={() => onResize(propId, defaultColumnWidth(propId))}
+      onKeyDown={(e) => {
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          onResize(propId, width - 16);
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          onResize(propId, width + 16);
+        } else if (e.key === "Home") {
+          e.preventDefault();
+          onResize(propId, defaultColumnWidth(propId));
+        }
+      }}
+    />
+  );
+}
+
+/* --------------------------------- Main view -------------------------------- */
+
+type ConfirmRequest =
+  | { kind: "deleteDatabase" }
+  | { kind: "deleteRow"; rowId: string }
+  | { kind: "deleteView"; viewId: string };
+
+type ViewDialogState =
+  | { mode: "new"; name: string; kind: DatabaseViewKind; datePropertyId: string }
+  | { mode: "rename"; viewId: string; name: string }
+  | { mode: "duplicate"; viewId: string; name: string }
+  | null;
+
 export function DatabaseView({
   api,
   detail,
   canEdit,
+  workspaceId,
+  lang = "ko",
+  initialViewId = null,
+  initialQuery = "",
   onReload,
   onDeleteDatabase,
   onOpenRowPage,
@@ -128,747 +1460,2831 @@ export function DatabaseView({
   api: WikiClient;
   detail: DatabaseDetail;
   canEdit: boolean;
-  onReload: (dbId: string, page?: number) => Promise<void>;
-  onDeleteDatabase: (dbId: string) => Promise<void>;
+  workspaceId: string;
+  lang?: "ko" | "en";
+  initialViewId?: string | null;
+  initialQuery?: string;
+  onReload: (dbId: string, page?: number) => Promise<DatabaseDetail | null | void>;
+  onDeleteDatabase: (dbId: string, expected: { rev: number; content_rev: number }) => Promise<void>;
   onOpenRowPage: (noteId: string) => Promise<void>;
   onNotify: (msg: string) => void;
 }) {
   const { t } = useTranslation();
-  const { database, rows } = detail;
-  const [activeView, setActiveView] = useState<DatabaseViewType>(database.default_view);
-  const [search, setSearch] = useState("");
-  const [filterSelectVal, setFilterSelectVal] = useState<string>("");
-  const [sortBy, setSortBy] = useState<"position" | "title" | "updated">("position");
-  const [addingProp, setAddingProp] = useState(false);
-  const [newPropName, setNewPropName] = useState("");
-  const [newPropType, setNewPropType] = useState<DatabasePropertyType>("text");
-  const [newPropOptions, setNewPropOptions] = useState("");
-  const [dragRowId, setDragRowId] = useState<string | null>(null);
-  const [dropColumn, setDropColumn] = useState<string | null>(null);
-  const [editingTitle, setEditingTitle] = useState(database.name);
+  const { database } = detail;
+  const properties = database.properties;
+  const propMap = useMemo(() => new Map(properties.map((p) => [p.id, p])), [properties]);
 
-  React.useEffect(() => {
-    setActiveView(database.default_view);
-    setEditingTitle(database.name);
-    setFilterSelectVal("");
-  }, [database.id]);
+  const [beginQueryRequest] = useState(databaseRequests);
+  const [views, setViews] = useState<DatabaseViewConfig[]>(database.views);
+  const [viewsDirty, setViewsDirty] = useState(false);
+  const initialActive =
+    (initialViewId && database.views.find((v) => v.id === initialViewId)?.id) ||
+    (database.default_view_id &&
+      database.views.find((v) => v.id === database.default_view_id)?.id) ||
+    database.views[0]?.id ||
+    "";
+  const [activeViewId, setActiveViewId] = useState(initialActive);
+  const activeView = views.find((v) => v.id === activeViewId) ?? views[0] ?? null;
+  const activeKind: DatabaseViewKind = activeView?.kind ?? database.default_view_kind ?? "table";
 
-  const formatErr = (e: unknown) => errorMessage(e, (k) => t(k));
-  const groupProp = useMemo(
-    () => database.properties.find((p) => p.type === "select") ?? null,
-    [database.properties],
+  const [queryResult, setQueryResult] = useState<DatabaseQueryResponse | null>(null);
+  const [queryState, setQueryState] = useState<"loading" | "ready" | "error">("loading");
+  const [queryError, setQueryError] = useState("");
+  const [queryNonce, setQueryNonce] = useState(0);
+  const [page, setPage] = useState(1);
+  const [searchInput, setSearchInput] = useState(initialQuery);
+  const [searchQ, setSearchQ] = useState(initialQuery.trim());
+  const [searchComposing, setSearchComposing] = useState(false);
+  const [filterMatch, setFilterMatch] = useState<"and" | "or">("and");
+  const [openPanel, setOpenPanel] = useState<"none" | "filters" | "sorts" | "group" | "columns">(
+    "none",
   );
 
-  const visibleRows = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    const list = rows.filter((r) => {
-      if (q) {
-        const hitTitle = r.title.toLowerCase().includes(q);
-        const hitVal = Object.values(r.values).some((v) =>
-          String(v ?? "")
-            .toLowerCase()
-            .includes(q),
-        );
-        if (!hitTitle && !hitVal) return false;
-      }
-      if (filterSelectVal && groupProp) {
-        if (String(r.values[groupProp.id] || "") !== filterSelectVal) return false;
-      }
-      return true;
-    });
-    if (sortBy === "title") return [...list].sort((a, b) => a.title.localeCompare(b.title));
-    if (sortBy === "updated") return [...list].sort((a, b) => b.updated.localeCompare(a.updated));
-    return list;
-  }, [rows, search, filterSelectVal, groupProp, sortBy]);
+  const [saveState, setSaveState] = useState<SaveState>({ state: "idle" });
+  const [conflict, setConflict] = useState<{ message: string } | null>(null);
+  const [resetToken, setResetToken] = useState(0);
+  const rowQueuesRef = useRef<Map<string, Promise<MutationResult>>>(new Map());
+  const [titleDraft, setTitleDraft] = useState(database.name);
+  const [titleStatus, setTitleStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
+  const [titleError, setTitleError] = useState<string | null>(null);
+  const titleIme = useIme();
 
-  async function saveDbPatch(patch: Partial<DatabaseSummary>) {
+  const [inspectorRowId, setInspectorRowId] = useState<string | null>(null);
+  const [inspectorSnapshot, setInspectorSnapshot] = useState<DatabaseRow | null>(null);
+  const [inspectorTitle, setInspectorTitle] = useState("");
+  const [linkStatus, setLinkStatus] = useState<
+    Record<string, "available" | "unavailable" | "none">
+  >({});
+  const [linkWarning, setLinkWarning] = useState<string | null>(null);
+  const [createPageError, setCreatePageError] = useState<string | null>(null);
+  const [createPageBusy, setCreatePageBusy] = useState(false);
+
+  const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
+  const [confirmError, setConfirmError] = useState<string | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [viewDialog, setViewDialog] = useState<ViewDialogState>(null);
+  const [viewDialogError, setViewDialogError] = useState<string | null>(null);
+  const [propManagerOpen, setPropManagerOpen] = useState(false);
+
+  const [calYear, setCalYear] = useState(() => parseDateParts(todayLocalDate())!.year);
+  const [calMonth, setCalMonth] = useState(() => parseDateParts(todayLocalDate())!.month);
+  const [expandedDays, setExpandedDays] = useState<Set<string>>(new Set());
+  const [hiddenRow, setHiddenRow] = useState<{ id: string; title: string } | null>(null);
+  const [createdRow, setCreatedRow] = useState<{ id: string; title: string } | null>(null);
+
+  const latestRef = useRef<{
+    rev: number;
+    content_rev: number;
+    rows: Map<string, DatabaseRow>;
+  }>({
+    rev: database.rev,
+    content_rev: database.content_rev,
+    rows: new Map(detail.rows.map((r) => [r.id, r])),
+  });
+  const pendingCommits = useRef<Map<string, () => Promise<boolean>>>(new Map());
+  const inflightRef = useRef<Set<Promise<unknown>>>(new Set());
+
+  if (queryResult) {
+    for (const row of queryResult.rows) latestRef.current.rows.set(row.id, row);
+  }
+  latestRef.current.rev = Math.max(latestRef.current.rev, database.rev, queryResult?.rev ?? 0);
+  latestRef.current.content_rev = Math.max(
+    latestRef.current.content_rev,
+    database.content_rev,
+    queryResult?.content_rev ?? 0,
+  );
+
+  const liveRows = queryResult?.rows ?? detail.rows;
+  const rowCount = queryResult?.row_count ?? database.row_count ?? 0;
+  const matchedCount = queryResult?.matched_count ?? liveRows.length;
+  const hasCriteria = searchQ.length > 0 || (activeView?.filters?.length ?? 0) > 0;
+  const dbRef = useRef({ database, detail, views });
+  dbRef.current = { database, detail, views };
+
+  useEffect(() => {
+    if (viewsDirty) return;
+    setViews(database.views);
+    setActiveViewId((prev) => {
+      if (database.views.some((v) => v.id === prev)) return prev;
+      if (initialViewId && database.views.some((v) => v.id === initialViewId)) return initialViewId;
+      if (
+        database.default_view_id &&
+        database.views.some((v) => v.id === database.default_view_id)
+      ) {
+        return database.default_view_id;
+      }
+      return database.views[0]?.id ?? "";
+    });
+  }, [database.views, database.default_view_id, viewsDirty, initialViewId]);
+
+  useEffect(() => {
+    if (!viewsDirty) setTitleDraft(database.name);
+  }, [database.name, viewsDirty]);
+  useEffect(() => {
+    setTitleDraft(database.name);
+    setTitleStatus("idle");
+    setTitleError(null);
+  }, [resetToken]);
+
+  useEffect(() => {
+    if (searchComposing) return;
+    const handle = window.setTimeout(() => {
+      setSearchQ(searchInput.trim());
+      setPage(1);
+    }, 200);
+    return () => window.clearTimeout(handle);
+  }, [searchInput, searchComposing]);
+
+  function applyFresh(fresh: DatabaseDetail) {
+    latestRef.current.rev = Math.max(latestRef.current.rev, fresh.database.rev);
+    latestRef.current.content_rev = Math.max(
+      latestRef.current.content_rev,
+      fresh.database.content_rev,
+    );
+    for (const row of fresh.rows) latestRef.current.rows.set(row.id, row);
+  }
+
+  function dbErrorText(error: unknown): string {
+    return translateDbError(
+      error,
+      (k) => t(k as never),
+      (e) => errorMessage(e, (k) => t(k)),
+    );
+  }
+  function isConflict(error: unknown): boolean {
+    return errorStatus(error) === 409 && !NON_CONFLICT_409.has(rawError(error));
+  }
+
+  async function refreshAfterConflict() {
     try {
-      await api(`/databases/${database.id}`, {
-        method: "PUT",
-        body: patch.properties ? { ...patch, expected_properties: database.properties } : patch,
-      });
-      await onReload(database.id, detail.page);
-      return true;
-    } catch (e) {
-      onNotify(formatErr(e));
-      return false;
+      const fresh = await onReload(database.id, detail.page);
+      if (fresh) applyFresh(fresh);
+    } catch {}
+  }
+
+  function handleConflict(error: unknown) {
+    const message = dbErrorText(error);
+    setConflict({ message });
+    setSaveState({ state: "rejected", message });
+    void refreshAfterConflict();
+  }
+
+  async function runMutation(fn: () => Promise<unknown>): Promise<MutationResult> {
+    setSaveState({ state: "saving", message: t("database.savingState") });
+    const operation = (async (): Promise<MutationResult> => {
+      try {
+        await fn();
+      } catch (error) {
+        const status = errorStatus(error);
+        const message = dbErrorText(error);
+        setSaveState({ state: "rejected", message });
+        if (isConflict(error)) handleConflict(error);
+        return { ok: false, status, message };
+      }
+      try {
+        const fresh = await onReload(database.id, detail.page);
+        if (!fresh) throw new Error(t("database.refreshFailedShort"));
+        applyFresh(fresh);
+      } catch (error) {
+        const message = t("database.refreshFailed", { message: dbErrorText(error) });
+        setSaveState({ state: "refresh-failed", message });
+        return { ok: true, message };
+      }
+      setSaveState({ state: "saved", message: t("common.saved") });
+      return { ok: true };
+    })();
+    inflightRef.current.add(operation);
+    try {
+      return await operation;
+    } finally {
+      inflightRef.current.delete(operation);
     }
+  }
+
+  function resolveRow(rowId: string): DatabaseRow | null {
+    return (
+      latestRef.current.rows.get(rowId) ??
+      queryResult?.rows.find((r) => r.id === rowId) ??
+      detail.rows.find((r) => r.id === rowId) ??
+      null
+    );
+  }
+
+  function performRowPatch(
+    rowId: string,
+    patch: Record<string, unknown>,
+    move?: { beforeRowId: string | null },
+  ): Promise<MutationResult> {
+    const originRow = resolveRow(rowId);
+    const originRev = originRow?.rev ?? null;
+    const originDbRev = latestRef.current.rev;
+    const originContentRev = latestRef.current.content_rev;
+    const previous = rowQueuesRef.current.get(rowId);
+    const run = (async (): Promise<MutationResult> => {
+      const prior = previous ? await previous.catch(() => null) : null;
+      const canAdvance = prior === null || prior.ok;
+      const currentRow = resolveRow(rowId);
+      if (!currentRow && originRev === null) {
+        return { ok: false, status: 404, message: t("database.errors.rowNotFound") };
+      }
+      const expectedRev = canAdvance ? (currentRow?.rev ?? originRev) : originRev;
+      const expectedDbRev = canAdvance ? latestRef.current.rev : originDbRev;
+      const body: Record<string, unknown> = {
+        ...patch,
+        expected_rev: expectedRev,
+        expected_db_rev: expectedDbRev,
+      };
+      if (move) {
+        body.before_row_id = move.beforeRowId;
+        body.expected_content_rev = canAdvance ? latestRef.current.content_rev : originContentRev;
+      }
+      return runMutation(async () => {
+        const updated = await api<DatabaseRow>(`/databases/${database.id}/rows/${rowId}`, {
+          method: "PUT",
+          body,
+        });
+        if (updated?.id) latestRef.current.rows.set(updated.id, updated);
+      });
+    })();
+    rowQueuesRef.current.set(rowId, run);
+    void run.finally(() => {
+      if (rowQueuesRef.current.get(rowId) === run) rowQueuesRef.current.delete(rowId);
+    });
+    return run;
+  }
+
+  async function updateCell(
+    row: DatabaseRow,
+    prop: DatabaseProperty,
+    value: unknown,
+  ): Promise<MutationResult> {
+    if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
+    return performRowPatch(row.id, { values: { [prop.id]: value } });
+  }
+
+  async function updateTitle(row: DatabaseRow, title: string): Promise<MutationResult> {
+    if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
+    return performRowPatch(row.id, { title });
+  }
+
+  async function updateMetaValue(row: DatabaseRow, patch: { icon?: string; cover?: string }) {
+    if (!canEdit) return;
+    await performRowPatch(row.id, patch);
   }
 
   async function addRow(initialValues: Record<string, unknown> = {}) {
     if (!canEdit) return;
-    try {
-      await api(`/databases/${database.id}/rows`, {
+    let newRow: DatabaseRow | null = null;
+    const result = await runMutation(async () => {
+      newRow = await api<DatabaseRow>(`/databases/${database.id}/rows`, {
         method: "POST",
-        body: { title: t("database.untitledRow"), values: initialValues },
+        body: {
+          title: t("database.untitledRow"),
+          values: initialValues,
+          expected_db_rev: latestRef.current.rev,
+        },
       });
-      await onReload(database.id, Math.floor((database.row_count ?? 0) / 500) + 1);
-    } catch (e) {
-      onNotify(formatErr(e));
-    }
+      if (newRow?.id) latestRef.current.rows.set(newRow.id, newRow);
+    });
+    if (result.ok && newRow)
+      setCreatedRow({ id: (newRow as DatabaseRow).id, title: (newRow as DatabaseRow).title });
   }
 
-  async function updateRow(
-    rowId: string,
-    patch: { title?: string; icon?: string; values?: Record<string, unknown> },
-  ) {
+  async function duplicateRow(row: DatabaseRow) {
     if (!canEdit) return;
-    try {
-      await api(`/databases/${database.id}/rows/${rowId}`, {
-        method: "PUT",
-        body: patch,
+    await runMutation(async () => {
+      const created = await api<DatabaseRow>(`/databases/${database.id}/rows/${row.id}/duplicate`, {
+        method: "POST",
+        body: {
+          expected_rev: resolveRow(row.id)?.rev ?? row.rev,
+          expected_db_rev: latestRef.current.rev,
+        },
       });
-      await onReload(database.id, detail.page);
-    } catch (e) {
-      onNotify(formatErr(e));
-    }
+      if (created?.id) latestRef.current.rows.set(created.id, created);
+    });
   }
 
   async function deleteRow(rowId: string) {
     if (!canEdit) return;
-    try {
-      await api(`/databases/${database.id}/rows/${rowId}`, { method: "DELETE" });
-      await onReload(database.id, detail.page);
-    } catch (e) {
-      onNotify(formatErr(e));
+    const row = resolveRow(rowId);
+    if (!row) return;
+    const result = await runMutation(async () => {
+      await api(`/databases/${database.id}/rows/${rowId}`, {
+        method: "DELETE",
+        body: { expected_rev: row.rev, expected_db_rev: latestRef.current.rev },
+      });
+      latestRef.current.rows.delete(rowId);
+    });
+    if (result.ok) {
+      if (inspectorRowId === rowId) closeInspector();
+      setConfirm(null);
     }
   }
 
-  async function openAsWikiPage(row: DatabaseRow) {
+  async function moveRow(row: DatabaseRow, direction: "up" | "down") {
+    if (!canEdit) return;
+    const rows = liveRows;
+    const index = rows.findIndex((r) => r.id === row.id);
+    if (index < 0) return;
+    let before: string | null;
+    if (direction === "up") {
+      if (index <= 0) return;
+      before = rows[index - 1].id;
+    } else {
+      if (index >= rows.length - 1) return;
+      before = rows[index + 2]?.id ?? null;
+    }
+    await performRowPatch(row.id, {}, { beforeRowId: before });
+  }
+
+  async function saveTitle() {
+    if (!canEdit) return;
+    const name = titleDraft.trim();
+    if (!name) {
+      setTitleStatus("rejected");
+      setTitleError(t("database.nameRequired"));
+      return;
+    }
+    if (name === database.name) {
+      setTitleDraft(name);
+      setTitleStatus("idle");
+      setTitleError(null);
+      return;
+    }
+    setTitleStatus("saving");
+    setTitleError(null);
+    const result = await runMutation(async () => {
+      await api(`/databases/${database.id}`, {
+        method: "PUT",
+        body: {
+          name,
+          expected_rev: latestRef.current.rev,
+          expected_content_rev: latestRef.current.content_rev,
+          lang,
+        },
+      });
+    });
+    if (result.ok) {
+      setTitleStatus("saved");
+    } else {
+      setTitleStatus("rejected");
+      setTitleError(result.message || t("errors.requestFailed"));
+    }
+  }
+
+  function sanitizeViewsForSave(source: DatabaseViewConfig[]): DatabaseViewConfig[] {
+    return source.map((view) => ({
+      ...view,
+      visible_properties: view.visible_properties.filter((pid) => propMap.has(pid)),
+      widths: Object.fromEntries(
+        Object.entries(view.widths)
+          .filter(([pid]) => pid === "title" || propMap.has(pid))
+          .map(([pid, width]) => [pid, clampColumnWidth(pid, width)]),
+      ),
+      filters: view.filters.filter((clause) => clauseIsComplete(clause)),
+      sorts: view.sorts.slice(0, 3),
+      date_property_id:
+        view.kind === "calendar" && view.date_property_id && propMap.has(view.date_property_id)
+          ? view.date_property_id
+          : view.kind === "calendar"
+            ? null
+            : view.date_property_id && propMap.has(view.date_property_id)
+              ? view.date_property_id
+              : null,
+      group_by: view.group_by && propMap.has(view.group_by) ? view.group_by : null,
+    }));
+  }
+
+  async function persistViews(
+    nextViews: DatabaseViewConfig[],
+    nextDefaultId: string | null,
+    activeAfter?: string | null,
+  ): Promise<{ ok: boolean; idMap: Record<string, string> }> {
+    const clean = sanitizeViewsForSave(nextViews);
+    if (clean.some((v) => v.kind === "calendar" && !v.date_property_id)) {
+      const message = t("database.calendarNeedsDate");
+      setSaveState({ state: "rejected", message });
+      return { ok: false, idMap: {} };
+    }
+    const materialized = materializeViews(clean, nextDefaultId);
+    let defaultId = materialized.defaultViewId;
+    if (!defaultId || !materialized.views.some((v) => v.id === defaultId)) {
+      defaultId =
+        materialized.views.find((v) => isViewType(v.kind))?.id ?? materialized.views[0]?.id ?? null;
+    }
+    const defaultView = materialized.views.find((v) => v.id === defaultId) ?? null;
+    const defaultCol: DatabaseViewType =
+      defaultView && isViewType(defaultView.kind) ? defaultView.kind : "table";
+    const body = {
+      views: materialized.views,
+      default_view_id: defaultId,
+      default_view: defaultCol,
+      expected_rev: latestRef.current.rev,
+      expected_content_rev: latestRef.current.content_rev,
+      lang,
+    };
+    setSaveState({ state: "saving", message: t("database.savingState") });
     try {
+      await api(`/databases/${database.id}`, { method: "PUT", body });
+    } catch (error) {
+      const message = dbErrorText(error);
+      setSaveState({ state: "rejected", message });
+      if (isConflict(error)) handleConflict(error);
+      return { ok: false, idMap: materialized.idMap };
+    }
+    const wantedActive = activeAfter ?? activeViewId;
+    const mappedActive = materialized.idMap[wantedActive] ?? wantedActive;
+    setViewsDirty(false);
+    setViews(materialized.views);
+    try {
+      const fresh = await onReload(database.id, detail.page);
+      if (!fresh) throw new Error(t("database.refreshFailedShort"));
+      applyFresh(fresh);
+    } catch (error) {
+      const message = t("database.refreshFailed", { message: dbErrorText(error) });
+      setSaveState({ state: "refresh-failed", message });
+      if (materialized.views.some((v) => v.id === mappedActive)) setActiveViewId(mappedActive);
+      return { ok: true, idMap: materialized.idMap };
+    }
+    if (materialized.views.some((v) => v.id === mappedActive)) setActiveViewId(mappedActive);
+    else if (defaultId) setActiveViewId(defaultId);
+    setSaveState({ state: "saved", message: t("common.saved") });
+    return { ok: true, idMap: materialized.idMap };
+  }
+
+  async function saveProperties(
+    nextProps: DatabaseProperty[],
+    optionRemaps?: Record<string, Record<string, string | null>>,
+  ): Promise<MutationResult> {
+    if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
+    const body: Record<string, unknown> = {
+      properties: nextProps,
+      expected_properties: database.properties,
+      expected_rev: latestRef.current.rev,
+      expected_content_rev: latestRef.current.content_rev,
+      lang,
+    };
+    if (optionRemaps) body.option_remaps = optionRemaps;
+    const result = await runMutation(async () => {
+      await api(`/databases/${database.id}`, { method: "PUT", body });
+    });
+    if (result.ok) {
+      setViewsDirty(false);
+    }
+    return result;
+  }
+
+  function updateActiveView(updater: (view: DatabaseViewConfig) => DatabaseViewConfig) {
+    if (!activeView) return;
+    setViews((prev) => prev.map((v) => (v.id === activeView.id ? updater(v) : v)));
+    setViewsDirty(true);
+  }
+
+  /* ------------------------------ Query effect ----------------------------- */
+
+  const boardCandidates = useMemo(
+    () => properties.filter((p) => p.type === "select" || p.type === "checkbox"),
+    [properties],
+  );
+  const boardGroupProp = useMemo(() => {
+    if (activeKind !== "board") return null;
+    return (
+      boardCandidates.find((p) => p.id === activeView?.group_by) ??
+      boardCandidates.find((p) => p.type === "select") ??
+      boardCandidates.find((p) => p.type === "checkbox") ??
+      null
+    );
+  }, [activeKind, activeView?.group_by, boardCandidates]);
+  const calendarDateProp = useMemo(() => {
+    if (activeKind !== "calendar") return null;
+    return (
+      properties.find((p) => p.id === activeView?.date_property_id && p.type === "date") ??
+      properties.find((p) => p.type === "date") ??
+      null
+    );
+  }, [activeKind, activeView?.date_property_id, properties]);
+
+  const queryConfigKey = JSON.stringify({
+    viewId: activeViewId,
+    kind: activeKind,
+    filters: activeView?.filters ?? [],
+    sorts: activeView?.sorts ?? [],
+    groupBy: activeKind === "board" ? (boardGroupProp?.id ?? null) : (activeView?.group_by ?? null),
+    dateProp: calendarDateProp?.id ?? null,
+    filterMatch,
+  });
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const applyResponse = beginQueryRequest(
+      database.id,
+      "query",
+      `${workspaceId}:${queryConfigKey}:${page}:${searchQ}:${detail.page}`,
+    );
+    setQueryState("loading");
+    setQueryError("");
+    const limit =
+      activeKind === "board" || activeKind === "calendar" || activeKind === "gallery" ? 200 : 50;
+    const config = JSON.parse(queryConfigKey) as {
+      filters: DatabaseFilterClause[];
+      sorts: DatabaseSort[];
+      groupBy: string | null;
+      dateProp: string | null;
+    };
+    const payload = buildQueryPayload({
+      q: searchQ,
+      filters: config.filters.filter((clause) => clauseIsComplete(clause)),
+      filterMatch,
+      sorts: config.sorts.filter((sort) => sortFieldExists(sort.field, propMap)),
+      groupBy: config.groupBy,
+      datePropertyId: config.dateProp,
+      page,
+      limit,
+      lang,
+    });
+    api<DatabaseQueryResponse>(`/databases/${database.id}/query`, {
+      method: "POST",
+      body: payload,
+      signal: controller.signal,
+    })
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        if (!applyResponse()) return;
+        setQueryResult(res);
+        setQueryState("ready");
+        latestRef.current.rev = Math.max(latestRef.current.rev, res.rev);
+        latestRef.current.content_rev = Math.max(latestRef.current.content_rev, res.content_rev);
+        for (const row of res.rows) latestRef.current.rows.set(row.id, row);
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
+        if ((error as { name?: string })?.name === "AbortError") return;
+        setQueryError(dbErrorText(error));
+        setQueryState("error");
+        if (isConflict(error)) handleConflict(error);
+      });
+    return () => controller.abort();
+  }, [
+    database.id,
+    detail.database.rev,
+    detail.database.content_rev,
+    database.name,
+    activeViewId,
+    queryConfigKey,
+    page,
+    searchQ,
+    lang,
+    queryNonce,
+    propMap,
+  ]);
+
+  useEffect(() => {
+    if (!createdRow) return;
+    if (queryState !== "ready" || !queryResult) return;
+    if (!hasCriteria) {
+      setCreatedRow(null);
+      setHiddenRow(null);
+      return;
+    }
+    if (queryResult.rows.some((r) => r.id === createdRow.id)) {
+      setCreatedRow(null);
+      setHiddenRow(null);
+      return;
+    }
+    setHiddenRow(createdRow);
+    setCreatedRow(null);
+  }, [createdRow, queryResult, queryState, hasCriteria]);
+
+  /* ------------------------------ View actions ----------------------------- */
+
+  async function saveView() {
+    if (!canEdit || !activeView) return;
+    await persistViews(views, database.default_view_id ?? activeViewId);
+  }
+
+  function openNewViewDialog() {
+    const name = t(`database.viewNames.${activeKind}`);
+    const dateProp = properties.find((p) => p.type === "date")?.id ?? "";
+    setViewDialogError(null);
+    setViewDialog({ mode: "new", name: `${name} 2`, kind: activeKind, datePropertyId: dateProp });
+  }
+
+  async function submitViewDialog() {
+    if (!viewDialog) return;
+    const name = viewDialog.name.trim();
+    if (!name) {
+      setViewDialogError(t("database.viewNameRequired"));
+      return;
+    }
+    setViewDialogError(null);
+    if (viewDialog.mode === "rename") {
+      const next = views.map((v) => (v.id === viewDialog.viewId ? { ...v, name } : v));
+      const res = await persistViews(
+        next,
+        database.default_view_id ?? activeViewId,
+        viewDialog.viewId,
+      );
+      if (res.ok) setViewDialog(null);
+      return;
+    }
+    const existing = new Set(views.map((v) => v.id));
+    const kind =
+      viewDialog.mode === "new"
+        ? viewDialog.kind
+        : (views.find((v) => v.id === viewDialog.viewId)?.kind ?? activeKind);
+    const dialogDatePropertyId =
+      viewDialog.mode === "new"
+        ? viewDialog.datePropertyId
+        : (views.find((v) => v.id === viewDialog.viewId)?.date_property_id ?? "");
+    if (kind === "calendar" && !dialogDatePropertyId) {
+      setViewDialogError(t("database.calendarNeedsDate"));
+      return;
+    }
+    const id = freshViewId(kind, existing);
+    if (viewDialog.mode === "duplicate") {
+      const source = views.find((v) => v.id === viewDialog.viewId);
+      if (!source) return;
+      const copy: DatabaseViewConfig = {
+        ...source,
+        id,
+        name,
+        visible_properties: [...source.visible_properties],
+        widths: { ...source.widths },
+        filters: source.filters.map((c) => ({
+          ...c,
+          field: { ...c.field },
+          value: Array.isArray(c.value) ? [...c.value] : c.value,
+        })),
+        sorts: source.sorts.map((s) => ({ ...s, field: { ...s.field } })),
+      };
+      const res = await persistViews(
+        [...views, copy],
+        database.default_view_id ?? activeViewId,
+        id,
+      );
+      if (res.ok) {
+        setActiveViewId(id);
+        setPage(1);
+        setViewDialog(null);
+      } else setViewDialogError(t("errors.requestFailed"));
+      return;
+    }
+    const newView: DatabaseViewConfig = {
+      id,
+      name,
+      kind,
+      visible_properties: properties.map((p) => p.id),
+      widths: {},
+      filters: [],
+      sorts: [],
+      group_by:
+        kind === "board"
+          ? (properties.find((p) => p.type === "select" || p.type === "checkbox")?.id ?? null)
+          : null,
+      date_property_id: kind === "calendar" ? dialogDatePropertyId : null,
+    };
+    const res = await persistViews(
+      [...views, newView],
+      database.default_view_id ?? activeViewId,
+      id,
+    );
+    if (res.ok) {
+      setActiveViewId(id);
+      setPage(1);
+      setViewDialog(null);
+    }
+  }
+
+  async function duplicateView() {
+    if (!canEdit || !activeView) return;
+    const existing = new Set(views.map((v) => v.id));
+    const id = freshViewId(activeView.kind, existing);
+    const copy: DatabaseViewConfig = {
+      ...activeView,
+      id,
+      name: `${activeView.name} ${t("database.copySuffix")}`,
+      visible_properties: [...activeView.visible_properties],
+      widths: { ...activeView.widths },
+      filters: activeView.filters.map((c) => ({
+        ...c,
+        field: { ...c.field },
+        value: Array.isArray(c.value) ? [...c.value] : c.value,
+      })),
+      sorts: activeView.sorts.map((s) => ({ ...s, field: { ...s.field } })),
+    };
+    const res = await persistViews([...views, copy], database.default_view_id ?? activeViewId, id);
+    if (res.ok) {
+      setActiveViewId(id);
+      setPage(1);
+      onNotify(t("database.viewDuplicatedToast"));
+    }
+  }
+
+  async function deleteView(viewId: string) {
+    if (!canEdit || views.length <= 1) return;
+    const remaining = views.filter((v) => v.id !== viewId);
+    const nextDefault =
+      database.default_view_id === viewId ? (remaining[0]?.id ?? null) : database.default_view_id;
+    const fallbackActive = remaining[0]?.id ?? null;
+    const res = await persistViews(remaining, nextDefault, fallbackActive);
+    if (res.ok) setConfirm(null);
+  }
+
+  async function confirmAction() {
+    if (!confirm) return;
+    setConfirmBusy(true);
+    setConfirmError(null);
+    try {
+      if (confirm.kind === "deleteDatabase") {
+        await onDeleteDatabase(database.id, {
+          rev: latestRef.current.rev,
+          content_rev: latestRef.current.content_rev,
+        });
+        setConfirm(null);
+      } else if (confirm.kind === "deleteRow") {
+        await deleteRow(confirm.rowId);
+        setConfirm(null);
+      } else if (confirm.kind === "deleteView") {
+        await deleteView(confirm.viewId);
+      }
+    } catch (error) {
+      const message = dbErrorText(error);
+      setConfirmError(message);
+      if (isConflict(error)) handleConflict(error);
+    } finally {
+      setConfirmBusy(false);
+    }
+  }
+
+  /* ------------------------------ Inspector -------------------------------- */
+
+  const liveInspectorRow = inspectorRowId
+    ? (liveRows.find((r) => r.id === inspectorRowId) ??
+      detail.rows.find((r) => r.id === inspectorRowId) ??
+      latestRef.current.rows.get(inspectorRowId) ??
+      null)
+    : null;
+  const inspectorRow = liveInspectorRow ?? inspectorSnapshot;
+  const effectiveInspectorRow = inspectorRow;
+  const inspectorRowRev = effectiveInspectorRow?.id
+    ? (latestRef.current.rows.get(effectiveInspectorRow.id)?.rev ?? effectiveInspectorRow.rev)
+    : 0;
+
+  function openInspector(row: DatabaseRow) {
+    setInspectorRowId(row.id);
+    setInspectorSnapshot(row);
+    setInspectorTitle(row.title);
+    setLinkWarning(null);
+    setCreatePageError(null);
+  }
+  function closeInspector() {
+    setInspectorRowId(null);
+    setInspectorSnapshot(null);
+    setLinkWarning(null);
+    setCreatePageError(null);
+  }
+  useEffect(() => {
+    if (inspectorRow) setInspectorTitle(inspectorRow.title);
+  }, [inspectorRow?.id]);
+
+  const titleCheck = titleValidation(inspectorTitle);
+  const titleErrorMessage = !titleCheck.ok
+    ? titleCheck.reason === "empty"
+      ? t("database.titleInvalidEmpty")
+      : titleCheck.reason === "length"
+        ? t("database.titleInvalidLength")
+        : titleCheck.reason === "path"
+          ? t("database.titleInvalidPath")
+          : t("database.titleInvalidControl")
+    : null;
+
+  const getLinkStatus = (row: DatabaseRow): "available" | "unavailable" | "none" => {
+    const explicit = linkStatus[row.id];
+    if (explicit) return explicit;
+    return row.note_id ? "available" : "none";
+  };
+
+  async function flushPendingForRow(rowId: string): Promise<boolean> {
+    const prefix = `${rowId}:inspector:`;
+    const commits = [...pendingCommits.current.entries()]
+      .filter(([key]) => key.startsWith(prefix))
+      .map(([, fn]) => fn());
+    if (commits.length === 0) return true;
+    const results = await Promise.all(commits);
+    return results.every(Boolean);
+  }
+
+  async function createLinkedPage(row: DatabaseRow) {
+    if (!canEdit) return;
+    const check = titleValidation(inspectorTitle);
+    if (!check.ok) {
+      setCreatePageError(titleErrorMessage);
+      return;
+    }
+    setCreatePageBusy(true);
+    setCreatePageError(null);
+    setLinkWarning(null);
+    try {
+      const flushed = await flushPendingForRow(row.id);
+      if (flushed) await Promise.allSettled([...inflightRef.current]);
+      if (!flushed) {
+        setCreatePageError(t("database.pendingEditsBlocked"));
+        return;
+      }
+      const latest = resolveRow(row.id) ?? row;
+      if (!titleValidation(latest.title).ok) {
+        setCreatePageError(titleErrorMessage ?? t("database.titleInvalidEmpty"));
+        return;
+      }
+      setSaveState({ state: "saving", message: t("database.savingState") });
       const res = await api<{ note_id: string }>(
         `/databases/${database.id}/rows/${row.id}/open-page`,
         {
           method: "POST",
+          body: {
+            expected_rev: resolveRow(row.id)?.rev ?? row.rev,
+            expected_db_rev: latestRef.current.rev,
+          },
         },
       );
+      setLinkStatus((prev) => ({ ...prev, [row.id]: "available" }));
+      try {
+        const fresh = await onReload(database.id, detail.page);
+        if (fresh) applyFresh(fresh);
+      } catch {}
+      setSaveState({ state: "saved", message: t("common.saved") });
       await onOpenRowPage(res.note_id);
-    } catch (e) {
-      onNotify(formatErr(e));
+      setCreatePageBusy(false);
+    } catch (error) {
+      setCreatePageBusy(false);
+      const raw = rawError(error);
+      if (errorStatus(error) === 409 && raw === "linked_page_unavailable") {
+        setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
+        setLinkWarning(t("database.linkedPageUnavailable"));
+        setSaveState({ state: "rejected", message: t("database.linkedPageUnavailable") });
+      } else if (isConflict(error)) {
+        handleConflict(error);
+        setCreatePageError(dbErrorText(error));
+      } else {
+        setCreatePageError(dbErrorText(error));
+        setSaveState({ state: "rejected", message: dbErrorText(error) });
+      }
     }
   }
 
-  async function submitNewProperty(e: React.FormEvent) {
-    e.preventDefault();
-    if (!newPropName.trim()) return;
-    const baseId = newPropName
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_|_$/g, "");
-    const propId = (
-      baseId && !database.properties.some((p) => p.id === baseId)
-        ? baseId
-        : `prop_${Date.now().toString(36)}`
-    ).slice(0, 40);
-    const nextProp: DatabaseProperty = {
-      id: propId,
-      name: newPropName.trim(),
-      type: newPropType,
-    };
-    if (newPropType === "select" || newPropType === "multi_select") {
-      nextProp.options = newPropOptions
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((value, idx) => ({ value, color: OPTION_COLORS[idx % OPTION_COLORS.length] }));
-    }
-    if (!(await saveDbPatch({ properties: [...database.properties, nextProp] }))) return;
-    setNewPropName("");
-    setNewPropOptions("");
-    setAddingProp(false);
-    onNotify(t("database.propertyAddedToast"));
-  }
+  /* ---------------------------- Filter/sort helpers ------------------------ */
 
-  function renderCellEditor(row: DatabaseRow, prop: DatabaseProperty) {
-    const val = row.values[prop.id];
-    if (prop.type === "checkbox") {
+  function fieldOptions(): { key: string; label: string }[] {
+    return [
+      ...BUILTIN_FIELDS.map((name) => ({
+        key: `builtin:${name}`,
+        label: t(`database.builtin.${name}`),
+      })),
+      ...properties.map((p) => ({ key: `property:${p.id}`, label: p.name })),
+    ];
+  }
+  function fieldType(ref: DatabaseFilterClause["field"]): string {
+    if (ref.kind === "builtin") {
+      if (ref.name === "title") return "title";
+      if (ref.name === "position") return "position";
+      return ref.name;
+    }
+    return propMap.get(ref.id)?.type ?? "text";
+  }
+  function sortFieldExists(
+    ref: DatabaseSort["field"],
+    map: Map<string, DatabaseProperty>,
+  ): boolean {
+    return ref.kind === "property" ? map.has(ref.id) : BUILTIN_FIELDS.includes(ref.name);
+  }
+  function clauseIsComplete(clause: DatabaseFilterClause): boolean {
+    if (clause.op === "is_empty" || clause.op === "is_not_empty") return true;
+    const type = fieldType(clause.field);
+    const value = clause.value;
+    if (clause.op === "between") {
       return (
-        <input
-          type="checkbox"
-          checked={Boolean(val)}
-          disabled={!canEdit}
-          onChange={(e) => void updateRow(row.id, { values: { [prop.id]: e.target.checked } })}
-        />
+        Array.isArray(value) && value.length === 2 && value.every((v) => String(v ?? "").length > 0)
       );
     }
-    if (prop.type === "select") {
-      const strVal = String(val ?? "");
-      const color = colorForOption(prop, strVal);
+    if (clause.op === "in" || clause.op === "any" || clause.op === "all") {
+      return (
+        Array.isArray(value) &&
+        value.length > 0 &&
+        value.every((v) => typeof v === "string" && v.trim().length > 0)
+      );
+    }
+    if (type === "checkbox") return typeof value === "boolean";
+    if (type === "number" || type === "position") {
+      return typeof value === "number" && Number.isFinite(value);
+    }
+    if (type === "date" || type === "created" || type === "updated") {
+      return typeof value === "string" && isValidDateString(value);
+    }
+    return typeof value === "string" && value.trim().length > 0;
+  }
+
+  function addFilterClause() {
+    if (!activeView || activeView.filters.length >= 12) return;
+    updateActiveView((view) => ({
+      ...view,
+      filters: [
+        ...view.filters,
+        { field: { kind: "builtin", name: "title" }, op: "contains", value: "" },
+      ],
+    }));
+    setPage(1);
+  }
+  function changeFilterClause(index: number, next: DatabaseFilterClause) {
+    updateActiveView((view) => ({
+      ...view,
+      filters: view.filters.map((clause, i) => (i === index ? next : clause)),
+    }));
+    setPage(1);
+  }
+  function removeFilterClause(index: number) {
+    updateActiveView((view) => ({ ...view, filters: view.filters.filter((_, i) => i !== index) }));
+    setPage(1);
+  }
+  function parseFilterValue(type: string, op: DatabaseFilterOp, raw: string): unknown {
+    if (op === "is_empty" || op === "is_not_empty") return null;
+    if (op === "between") return [raw.split("|")[0] ?? "", raw.split("|")[1] ?? ""];
+    if (op === "in" || op === "any" || op === "all") {
+      return raw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+    if (type === "checkbox") return raw === "true";
+    if (type === "number" || type === "position") return raw === "" ? "" : Number(raw);
+    return raw;
+  }
+  function filterValueInput(clause: DatabaseFilterClause, setValue: (value: unknown) => void) {
+    const type = fieldType(clause.field);
+    const prop = clause.field.kind === "property" ? propMap.get(clause.field.id) : undefined;
+    if (clause.op === "is_empty" || clause.op === "is_not_empty") return null;
+    if (type === "checkbox") {
       return (
         <select
-          className={`db-pill-select color-${color}`}
-          value={strVal}
-          disabled={!canEdit}
-          onChange={(e) =>
-            void updateRow(row.id, { values: { [prop.id]: e.target.value || null } })
-          }
+          className="field"
+          aria-label={t("database.filterValue")}
+          value={clause.value === true ? "true" : "false"}
+          onChange={(e) => setValue(e.target.value === "true")}
         >
-          <option value="">—</option>
-          {(prop.options || []).map((opt) => (
-            <option key={opt.value} value={opt.value}>
-              {opt.value}
+          <option value="true">{t("database.checked")}</option>
+          <option value="false">{t("database.unchecked")}</option>
+        </select>
+      );
+    }
+    if (clause.op === "between") {
+      const pair = Array.isArray(clause.value) ? clause.value.map(String) : ["", ""];
+      const inputType =
+        type === "number" || type === "position"
+          ? "number"
+          : type === "date" || type === "created" || type === "updated"
+            ? "date"
+            : "text";
+      return (
+        <span className="db-between-inputs">
+          <input
+            className="field"
+            type={inputType}
+            aria-label={t("database.filterFrom")}
+            value={pair[0] ?? ""}
+            onChange={(e) => setValue([e.target.value, pair[1] ?? ""])}
+          />
+          <input
+            className="field"
+            type={inputType}
+            aria-label={t("database.filterTo")}
+            value={pair[1] ?? ""}
+            onChange={(e) => setValue([pair[0] ?? "", e.target.value])}
+          />
+        </span>
+      );
+    }
+    if (prop && prop.type === "select" && (clause.op === "equals" || clause.op === "not_equals")) {
+      return (
+        <select
+          className="field"
+          aria-label={t("database.filterValue")}
+          value={typeof clause.value === "string" ? clause.value : ""}
+          onChange={(e) => setValue(e.target.value)}
+        >
+          <option value="">{t("database.chooseOption")}</option>
+          {(prop.options || []).map((o) => (
+            <option key={o.value} value={o.value}>
+              {o.value}
             </option>
           ))}
         </select>
       );
     }
-    if (prop.type === "multi_select") {
-      const arr = Array.isArray(val) ? val.map(String) : [];
+    if (clause.op === "in" || clause.op === "any" || clause.op === "all") {
+      const list = Array.isArray(clause.value)
+        ? clause.value.map(String).join(", ")
+        : String(clause.value ?? "");
+      if (prop && (prop.type === "select" || prop.type === "multi_select")) {
+        const selected = Array.isArray(clause.value) ? clause.value.map(String) : [];
+        return (
+          <span className="db-multi-filter">
+            {(prop.options || []).map((o) => (
+              <label key={o.value} className="db-check-inline">
+                <input
+                  type="checkbox"
+                  checked={selected.includes(o.value)}
+                  onChange={(e) => {
+                    const next = e.target.checked
+                      ? [...selected, o.value]
+                      : selected.filter((v) => v !== o.value);
+                    setValue(next);
+                  }}
+                />
+                <span>{o.value}</span>
+              </label>
+            ))}
+          </span>
+        );
+      }
       return (
         <input
-          className="db-cell-input"
-          defaultValue={arr.join(", ")}
-          key={`${row.id}-${prop.id}-${arr.join(",")}`}
-          disabled={!canEdit}
-          placeholder="a, b"
-          onBlur={(e) => {
-            const next = e.target.value
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean);
-            if (next.join(",") !== arr.join(",")) {
-              void updateRow(row.id, { values: { [prop.id]: next } });
-            }
-          }}
+          className="field"
+          aria-label={t("database.filterValue")}
+          placeholder={t("database.filterListPlaceholder")}
+          value={list}
+          onChange={(e) => setValue(parseFilterValue(type, clause.op, e.target.value))}
         />
       );
     }
-    if (prop.type === "date") {
-      return (
-        <input
-          type="date"
-          className="db-cell-input"
-          value={String(val ?? "")}
-          disabled={!canEdit}
-          onChange={(e) =>
-            void updateRow(row.id, { values: { [prop.id]: e.target.value || null } })
-          }
-        />
-      );
-    }
-    if (prop.type === "number") {
-      return (
-        <input
-          type="number"
-          className="db-cell-input"
-          defaultValue={val === undefined || val === null ? "" : String(val)}
-          key={`${row.id}-${prop.id}-${String(val ?? "")}`}
-          disabled={!canEdit}
-          onBlur={(e) => {
-            if (e.target.value !== String(val ?? "")) {
-              void updateRow(row.id, {
-                values: { [prop.id]: e.target.value === "" ? null : Number(e.target.value) },
-              });
-            }
-          }}
-        />
-      );
-    }
+    const inputType =
+      type === "number" || type === "position"
+        ? "number"
+        : type === "date" || type === "created" || type === "updated"
+          ? "date"
+          : "text";
     return (
       <input
-        className="db-cell-input"
-        defaultValue={String(val ?? "")}
-        key={`${row.id}-${prop.id}-${String(val ?? "")}`}
-        disabled={!canEdit}
-        placeholder={prop.type === "url" ? "https://…" : "—"}
-        onBlur={(e) => {
-          if (e.target.value !== String(val ?? "")) {
-            void updateRow(row.id, { values: { [prop.id]: e.target.value || null } });
-          }
-        }}
+        className="field"
+        type={inputType}
+        aria-label={t("database.filterValue")}
+        value={clause.value === null || clause.value === undefined ? "" : String(clause.value)}
+        onChange={(e) => setValue(parseFilterValue(type, clause.op, e.target.value))}
       />
     );
   }
+
+  function addSort() {
+    if (!activeView || activeView.sorts.length >= 3) return;
+    updateActiveView((view) => ({
+      ...view,
+      sorts: [...view.sorts, { field: { kind: "builtin", name: "position" }, direction: "asc" }],
+    }));
+    setPage(1);
+  }
+  function changeSort(index: number, next: DatabaseSort) {
+    updateActiveView((view) => ({
+      ...view,
+      sorts: view.sorts.map((s, i) => (i === index ? next : s)),
+    }));
+    setPage(1);
+  }
+  function moveSort(index: number, delta: number) {
+    if (!activeView) return;
+    const target = index + delta;
+    if (target < 0 || target >= activeView.sorts.length) return;
+    const sorts = [...activeView.sorts];
+    const [item] = sorts.splice(index, 1);
+    sorts.splice(target, 0, item);
+    updateActiveView((view) => ({ ...view, sorts }));
+    setPage(1);
+  }
+  function removeSort(index: number) {
+    updateActiveView((view) => ({ ...view, sorts: view.sorts.filter((_, i) => i !== index) }));
+    setPage(1);
+  }
+  function changeGroupBy(value: string) {
+    updateActiveView((view) => ({ ...view, group_by: value || null }));
+    setPage(1);
+  }
+  function changeCalendarDateProp(value: string) {
+    updateActiveView((view) => ({ ...view, date_property_id: value || null }));
+    setPage(1);
+  }
+  function toggleVisibleProp(propId: string, visible: boolean) {
+    updateActiveView((view) => ({
+      ...view,
+      visible_properties: visible
+        ? view.visible_properties.includes(propId)
+          ? view.visible_properties
+          : [...view.visible_properties, propId]
+        : view.visible_properties.filter((id) => id !== propId),
+    }));
+  }
+  function resetFilters() {
+    setSearchInput("");
+    setSearchQ("");
+    setPage(1);
+    setHiddenRow(null);
+    setFilterMatch("and");
+    if (activeView?.filters.length) {
+      updateActiveView((view) => ({ ...view, filters: [] }));
+    }
+  }
+
+  /* ------------------------- Column width resize --------------------------- */
+
+  function setColumnWidth(propId: string, width: number) {
+    const clamped = clampColumnWidth(propId, width);
+    updateActiveView((view) => ({
+      ...view,
+      widths: { ...view.widths, [propId]: clamped },
+    }));
+  }
+
+  /* ------------------------------- Rendering ------------------------------- */
+
+  const visibleProps = useMemo(() => {
+    if (!activeView) return properties;
+    const visible = new Set(activeView.visible_properties ?? []);
+    return properties.filter((p) => visible.has(p.id));
+  }, [activeView, properties]);
 
   const boardColumns = useMemo(() => {
-    if (!groupProp) return [];
-    const cols = [
-      ...(groupProp.options || []).map((o) => ({ key: o.value, label: o.value, color: o.color })),
-      { key: "", label: t("database.noStatusColumn"), color: "gray" as const },
-    ];
-    return cols.map((col) => ({
-      ...col,
-      items: visibleRows.filter((r) => String(r.values[groupProp.id] || "") === col.key),
+    if (!boardGroupProp) return [];
+    const rowsForBoard = liveRows;
+    const totals: DatabaseGroupTotal[] = queryResult?.group_totals ?? [];
+    if (boardGroupProp.type === "checkbox") {
+      const columns = [
+        {
+          key: true as boolean | null,
+          label: t("database.checked"),
+          color: "green" as DatabaseOptionColor,
+          unknown: false,
+        },
+        {
+          key: false as boolean | null,
+          label: t("database.unchecked"),
+          color: "gray" as DatabaseOptionColor,
+          unknown: false,
+        },
+        {
+          key: null as boolean | null,
+          label: t("database.emptyColumn"),
+          color: "gray" as DatabaseOptionColor,
+          unknown: false,
+        },
+      ];
+      return columns.map((col) => {
+        const items = rowsForBoard.filter((r) => {
+          const v = r.values[boardGroupProp.id];
+          return col.key === null ? typeof v !== "boolean" : v === col.key;
+        });
+        const total =
+          totals.find((g) => g.key === col.key)?.count ?? (col.key === null ? items.length : 0);
+        return { ...col, items, total, key: col.key };
+      });
+    }
+    const optionValues = new Set((boardGroupProp.options || []).map((o) => o.value));
+    const unknownKeys = new Set<string>();
+    for (const row of rowsForBoard) {
+      const v = row.values[boardGroupProp.id];
+      if (typeof v === "string" && v && !optionValues.has(v)) unknownKeys.add(v);
+    }
+    for (const total of totals) {
+      if (typeof total.key === "string" && total.key && !optionValues.has(total.key)) {
+        unknownKeys.add(total.key);
+      }
+    }
+    const columns: {
+      key: string | null;
+      label: string;
+      color: DatabaseOptionColor;
+      unknown: boolean;
+      items: DatabaseRow[];
+      total: number;
+    }[] = (boardGroupProp.options || []).map((o) => ({
+      key: o.value,
+      label: o.value,
+      color: o.color,
+      unknown: false,
+      items: rowsForBoard.filter((r) => r.values[boardGroupProp.id] === o.value),
+      total: totals.find((g) => g.key === o.value)?.count ?? 0,
     }));
-  }, [groupProp, visibleRows, t]);
+    columns.push({
+      key: null,
+      label: t("database.emptyColumn"),
+      color: "gray",
+      unknown: false,
+      items: rowsForBoard.filter((r) => {
+        const v = r.values[boardGroupProp.id];
+        return v === undefined || v === null || v === "";
+      }),
+      total: totals.find((g) => g.key === null)?.count ?? 0,
+    });
+    if (unknownKeys.size > 0) {
+      const unknownItems = rowsForBoard.filter((r) => {
+        const v = r.values[boardGroupProp.id];
+        return typeof v === "string" && unknownKeys.has(v);
+      });
+      const unknownTotal = totals
+        .filter((g) => typeof g.key === "string" && unknownKeys.has(g.key))
+        .reduce((sum, g) => sum + g.count, 0);
+      columns.push({
+        key: "__unknown__",
+        label: t("database.unknownColumn"),
+        color: "red",
+        unknown: true,
+        items: unknownItems,
+        total: unknownTotal || unknownItems.length,
+      });
+    }
+    return columns;
+  }, [boardGroupProp, liveRows, queryResult?.group_totals, t]);
 
-  function iconControl(value: string, onChange: (next: string) => void, row = false) {
-    const selected = databaseIcon(value);
-    const content = <ContentIcon value={selected} fallback={row ? "note" : "table"} />;
-    const cls = row ? "page-emoji" : "db-hero-icon";
-    if (!canEdit) return <span className={cls}>{content}</span>;
-    return (
-      <IconPickerMenu
-        icon={selected.startsWith("e:") ? selected.slice(2) : selected}
-        onSelect={(next) => onChange(databaseIcon(next) === next ? next : "e:" + next)}
-        trigger={
-          <button type="button" className={cls} aria-label={t("notion.chooseIcon")}>
-            {content}
-          </button>
-        }
-      />
-    );
+  const calendarRowsByDate = useMemo(() => {
+    const map = new Map<string, DatabaseRow[]>();
+    const undated: DatabaseRow[] = [];
+    if (!calendarDateProp) return { map, undated: liveRows };
+    for (const row of liveRows) {
+      const raw = row.values[calendarDateProp.id];
+      if (typeof raw === "string" && isValidDateString(raw)) {
+        const list = map.get(raw) ?? [];
+        list.push(row);
+        map.set(raw, list);
+      } else undated.push(row);
+    }
+    return { map, undated };
+  }, [calendarDateProp, liveRows]);
+
+  const showEmpty = queryState === "ready" && matchedCount === 0 && rowCount === 0 && !hasCriteria;
+  const showNoMatch = queryState === "ready" && matchedCount === 0 && (rowCount > 0 || hasCriteria);
+  const showLoading = queryState === "loading" && !queryResult;
+  const showError = queryState === "error";
+  const displayReady = queryState === "ready" || (queryState === "loading" && queryResult !== null);
+
+  function rowIndex(rowId: string): number {
+    return liveRows.findIndex((r) => r.id === rowId);
+  }
+  function rowMenuProps(row: DatabaseRow) {
+    const idx = rowIndex(row.id);
+    return {
+      row,
+      canEdit,
+      canMoveUp: idx > 0,
+      canMoveDown: idx >= 0 && idx < liveRows.length - 1,
+      onOpen: () => openInspector(row),
+      onDuplicate: () => void duplicateRow(row),
+      onMove: (direction: "up" | "down") => void moveRow(row, direction),
+      onDelete: () => {
+        setConfirmError(null);
+        setConfirm({ kind: "deleteRow", rowId: row.id });
+      },
+    };
+  }
+  function openRowOnKey(e: React.KeyboardEvent, row: DatabaseRow) {
+    if ((e.target as HTMLElement).closest("button,input,select,textarea,a")) return;
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      openInspector(row);
+    }
   }
 
-  return (
-    <div className="db-shell">
-      <header className="db-header">
-        <div className="db-title-row">
-          {iconControl(database.icon, (icon) => void saveDbPatch({ icon }))}
-          <input
-            className="db-title-input"
-            value={editingTitle}
-            disabled={!canEdit}
-            onChange={(e) => setEditingTitle(e.target.value)}
-            onBlur={() => {
-              if (editingTitle.trim() && editingTitle.trim() !== database.name) {
-                void saveDbPatch({ name: editingTitle.trim() });
-              }
+  const defaultGroupSelectable = boardCandidates;
+  const dateProps = properties.filter((p) => p.type === "date");
+
+  function renderCalendar() {
+    const cells = calendarMonthCells(calYear, calMonth, 0);
+    const monthLabel = `${calYear}-${String(calMonth).padStart(2, "0")}`;
+    const weekdays = [
+      t("database.weekdays.sun"),
+      t("database.weekdays.mon"),
+      t("database.weekdays.tue"),
+      t("database.weekdays.wed"),
+      t("database.weekdays.thu"),
+      t("database.weekdays.fri"),
+      t("database.weekdays.sat"),
+    ];
+    return (
+      <div className="db-calendar" data-cal-month={monthLabel}>
+        <div className="db-cal-toolbar">
+          <button
+            type="button"
+            className="btn line"
+            aria-label={t("database.previousMonth")}
+            onClick={() => {
+              const next = addMonths(calYear, calMonth, -1);
+              setCalYear(next.year);
+              setCalMonth(next.month);
             }}
-          />
-          {canEdit && (
-            <Menu.Root>
-              <Menu.Trigger className="btn icon" aria-label={t("topbar.pageMenuLabel")}>
-                <Icon name="more" />
-              </Menu.Trigger>
-              <Menu.Portal>
-                <Menu.Content className="pop" align="end">
-                  <Menu.Item
-                    className="it del"
-                    onSelect={() => {
-                      if (confirm(t("database.confirmDelete"))) {
-                        void onDeleteDatabase(database.id);
+          >
+            ‹
+          </button>
+          <b className="db-cal-month-label">{monthLabel}</b>
+          <button
+            type="button"
+            className="btn line"
+            aria-label={t("database.nextMonth")}
+            onClick={() => {
+              const next = addMonths(calYear, calMonth, 1);
+              setCalYear(next.year);
+              setCalMonth(next.month);
+            }}
+          >
+            ›
+          </button>
+          <button
+            type="button"
+            className="btn line"
+            onClick={() => {
+              const today = parseDateParts(todayLocalDate())!;
+              setCalYear(today.year);
+              setCalMonth(today.month);
+            }}
+          >
+            {t("database.today")}
+          </button>
+          <label className="db-cal-date-picker">
+            <span>{t("database.datePropertyLabel")}</span>
+            <select
+              className="field"
+              aria-label={t("database.datePropertyLabel")}
+              value={calendarDateProp?.id ?? ""}
+              disabled={dateProps.length === 0}
+              onChange={(e) => changeCalendarDateProp(e.target.value)}
+            >
+              {dateProps.length === 0 && <option value="">{t("database.noDateProperty")}</option>}
+              {dateProps.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+        {!calendarDateProp ? (
+          <p className="db-state-note">{t("database.calendarNeedsDate")}</p>
+        ) : (
+          <div className="db-cal-grid-wrap">
+            <div className="db-cal-weekdays" aria-hidden="true">
+              {weekdays.map((day) => (
+                <div key={day} className="db-cal-weekday">
+                  {day}
+                </div>
+              ))}
+            </div>
+            <div className="db-cal-grid" role="grid" aria-label={monthLabel}>
+              {cells.map((cell, idx) => {
+                if (!cell)
+                  return <div key={`empty-${idx}`} className="db-cal-cell db-cal-outside" />;
+                const day = parseDateParts(cell)!.day;
+                const items = calendarRowsByDate.map.get(cell) ?? [];
+                const expanded = expandedDays.has(cell);
+                const shown = expanded ? items : items.slice(0, 2);
+                const overflow = items.length - shown.length;
+                return (
+                  <div
+                    key={cell}
+                    className="db-cal-cell"
+                    role="gridcell"
+                    data-date={cell}
+                    onDragOver={(e) => {
+                      if (!canEdit) return;
+                      e.preventDefault();
+                    }}
+                    onDrop={(e) => {
+                      if (!canEdit || !calendarDateProp) return;
+                      e.preventDefault();
+                      const rowId = e.dataTransfer.getData("text/plain");
+                      if (rowId) {
+                        void performRowPatch(rowId, {
+                          values: { [calendarDateProp.id]: cell },
+                        });
                       }
                     }}
                   >
-                    <Icon name="trash" /> {t("database.deleteDatabase")}
-                  </Menu.Item>
-                </Menu.Content>
-              </Menu.Portal>
-            </Menu.Root>
-          )}
-        </div>
-
-        {(database.row_count ?? 0) > 500 && (
-          <div className="db-toolbar">
-            <button
-              className="btn"
-              disabled={detail.page <= 1}
-              onClick={() => void onReload(database.id, detail.page - 1)}
-            >
-              {t("database.previousPage")}
-            </button>
-            <span>
-              {detail.page} / {Math.ceil((database.row_count ?? 0) / 500)} ·{" "}
-              {t("database.pageScope")}
-            </span>
-            <button
-              className="btn"
-              disabled={detail.page * 500 >= (database.row_count ?? 0)}
-              onClick={() => void onReload(database.id, detail.page + 1)}
-            >
-              {t("database.nextPage")}
-            </button>
+                    <div className="db-cal-cell-head">
+                      <span className="db-cal-day">{day}</span>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          className="db-cal-add"
+                          aria-label={`${t("database.newRow")} ${cell}`}
+                          onClick={() => void addRow({ [calendarDateProp.id]: cell })}
+                        >
+                          +
+                        </button>
+                      )}
+                    </div>
+                    <div className="db-cal-items">
+                      {shown.map((row) => (
+                        <div
+                          key={row.id}
+                          className="db-cal-chip"
+                          role="button"
+                          tabIndex={0}
+                          draggable={canEdit}
+                          onDragStart={(e) => {
+                            e.dataTransfer.setData("text/plain", row.id);
+                          }}
+                          onClick={() => openInspector(row)}
+                          onKeyDown={(e) => openRowOnKey(e, row)}
+                        >
+                          <span className="db-cal-chip-title">{row.title}</span>
+                          <RowMenu {...rowMenuProps(row)} />
+                        </div>
+                      ))}
+                      {overflow > 0 && (
+                        <button
+                          type="button"
+                          className="db-cal-more"
+                          onClick={() =>
+                            setExpandedDays((prev) => {
+                              const next = new Set(prev);
+                              next.add(cell);
+                              return next;
+                            })
+                          }
+                        >
+                          +{overflow}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
           </div>
         )}
-        <div className="db-toolbar">
-          <div className="db-view-tabs" role="tablist" aria-label={t("database.viewsLabel")}>
-            {(
-              [
-                ["table", "table", t("database.viewTable")],
-                ["board", "board", t("database.viewBoard")],
-                ["gallery", "grid", t("database.viewGallery")],
-                ["list", "list", t("database.viewList")],
-              ] as const
-            ).map(([v, ic, label]) => (
-              <button
-                key={v}
-                type="button"
-                role="tab"
-                aria-selected={activeView === v}
-                className={"db-view-tab" + (activeView === v ? " active" : "")}
-                onClick={() => {
-                  setActiveView(v);
-                  if (canEdit && v !== database.default_view) {
-                    void saveDbPatch({ default_view: v });
+        <section className="db-cal-undated" aria-label={t("database.undated")}>
+          <h3>{t("database.undated")}</h3>
+          {calendarRowsByDate.undated.length === 0 ? (
+            <p className="db-cal-undated-empty">{t("database.undatedEmpty")}</p>
+          ) : (
+            <div className="db-cal-undated-list">
+              {calendarRowsByDate.undated.map((row) => (
+                <div
+                  key={row.id}
+                  className="db-cal-chip db-cal-undated-chip"
+                  role="button"
+                  tabIndex={0}
+                  draggable={canEdit}
+                  onDragStart={(e) => e.dataTransfer.setData("text/plain", row.id)}
+                  onClick={() => openInspector(row)}
+                  onKeyDown={(e) => openRowOnKey(e, row)}
+                >
+                  <span className="db-cal-chip-title">{row.title}</span>
+                  <RowMenu {...rowMenuProps(row)} />
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      </div>
+    );
+  }
+
+  function renderRowCardProps(row: DatabaseRow, excludeId?: string) {
+    return visibleProps
+      .filter((p) => p.id !== excludeId)
+      .filter(
+        (p) =>
+          row.values[p.id] !== undefined && row.values[p.id] !== null && row.values[p.id] !== "",
+      )
+      .slice(0, 4)
+      .map((p) => (
+        <span key={p.id} className="db-card-prop">
+          <PropValueDisplay prop={p} value={row.values[p.id]} />
+        </span>
+      ));
+  }
+
+  return (
+    <Tabs.Root
+      value={activeView?.id ?? ""}
+      onValueChange={(value) => {
+        setActiveViewId(value);
+        setPage(1);
+        setOpenPanel("none");
+      }}
+      className="db-shell"
+      onKeyDown={(e) => {
+        if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!canEdit) return;
+          if (viewsDirty) void saveView();
+          else void Promise.all([...pendingCommits.current.values()].map((fn) => fn()));
+        }
+      }}
+    >
+      <header className="db-header">
+        <div className="db-title-row">
+          {canEdit ? (
+            <IconPickerMenu
+              icon={
+                databaseIcon(database.icon).startsWith("e:")
+                  ? databaseIcon(database.icon).slice(2)
+                  : databaseIcon(database.icon)
+              }
+              onSelect={(next) => {
+                const value = databaseIcon(next) === next ? next : `e:${next}`;
+                void runMutation(async () => {
+                  await api(`/databases/${database.id}`, {
+                    method: "PUT",
+                    body: {
+                      icon: value,
+                      expected_rev: latestRef.current.rev,
+                      expected_content_rev: latestRef.current.content_rev,
+                      lang,
+                    },
+                  });
+                });
+              }}
+              trigger={
+                <button type="button" className="db-hero-icon" aria-label={t("notion.chooseIcon")}>
+                  <ContentIcon value={databaseIcon(database.icon)} fallback="table" />
+                </button>
+              }
+            />
+          ) : (
+            <span className="db-hero-icon">
+              <ContentIcon value={databaseIcon(database.icon)} fallback="table" />
+            </span>
+          )}
+          <div className="db-title-editor" data-save-state={titleStatus}>
+            <input
+              className="db-title-input"
+              aria-label={t("database.nameLabel")}
+              value={titleDraft}
+              disabled={!canEdit}
+              onChange={(e) => {
+                setTitleDraft(e.target.value);
+                setTitleStatus("idle");
+                setTitleError(null);
+              }}
+              onCompositionStart={titleIme.onCompositionStart}
+              onCompositionEnd={titleIme.onCompositionEnd}
+              onBlur={() => titleIme.blur(() => void saveTitle())}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  if (titleIme.enterBlocked(e)) {
+                    e.preventDefault();
+                    return;
                   }
+                  e.preventDefault();
+                  void saveTitle();
+                }
+              }}
+            />
+            {titleStatus === "rejected" && (
+              <span className="db-cell-error" role="alert">
+                {titleError}
+              </span>
+            )}
+          </div>
+          {!canEdit && <span className="db-readonly-badge">{t("database.readOnlyBadge")}</span>}
+          <div className="db-header-actions">
+            {canEdit && (
+              <button
+                type="button"
+                className="btn line db-manage-props-btn"
+                onClick={() => setPropManagerOpen(true)}
+              >
+                {t("database.manageProperties")}
+              </button>
+            )}
+            {canEdit && (
+              <Menu.Root>
+                <Menu.Trigger className="btn icon" aria-label={t("topbar.pageMenuLabel")}>
+                  <Icon name="more" />
+                </Menu.Trigger>
+                <Menu.Portal>
+                  <Menu.Content className="pop" align="end" sideOffset={4}>
+                    <Menu.Item className="it" onSelect={() => setPropManagerOpen(true)}>
+                      {t("database.manageProperties")}
+                    </Menu.Item>
+                    <Menu.Separator className="sep" />
+                    <Menu.Item
+                      className="it del"
+                      onSelect={() => {
+                        setConfirmError(null);
+                        setConfirm({ kind: "deleteDatabase" });
+                      }}
+                    >
+                      <Icon name="trash" /> {t("database.deleteDatabase")}
+                    </Menu.Item>
+                  </Menu.Content>
+                </Menu.Portal>
+              </Menu.Root>
+            )}
+          </div>
+        </div>
+        {database.description && <p className="db-description">{database.description}</p>}
+        {!canEdit && <p className="db-readonly-notice">{t("database.readOnlyNotice")}</p>}
+        {(saveState.state !== "idle" || conflict) && (
+          <div className="db-status-bar">
+            <div
+              className={`db-save-state ${conflict ? "rejected" : saveState.state}`}
+              role="status"
+              aria-live="polite"
+            >
+              {conflict
+                ? t("database.conflictBanner")
+                : saveState.state === "saving"
+                  ? t("database.savingState")
+                  : saveState.state === "saved"
+                    ? t("database.savedState")
+                    : saveState.message}
+              {saveState.state === "refresh-failed" && !conflict && (
+                <button
+                  type="button"
+                  className="db-retry-btn"
+                  onClick={() => {
+                    void (async () => {
+                      try {
+                        const fresh = await onReload(database.id, detail.page);
+                        if (!fresh) throw new Error(t("database.refreshFailedShort"));
+                        applyFresh(fresh);
+                        setSaveState({ state: "saved", message: t("common.saved") });
+                      } catch (error) {
+                        setSaveState({
+                          state: "refresh-failed",
+                          message: t("database.refreshFailed", { message: dbErrorText(error) }),
+                        });
+                      }
+                    })();
+                  }}
+                >
+                  {t("database.retryReload")}
+                </button>
+              )}
+            </div>
+            {titleStatus === "rejected" && titleError && (
+              <span className="db-inline-error" role="alert">
+                {titleError}
+              </span>
+            )}
+          </div>
+        )}
+        {conflict && (
+          <div className="db-conflict-banner" role="alert">
+            <div className="db-conflict-text">
+              <b>{t("database.conflictTitle")}</b>
+              <span>
+                {t("database.conflictDescription")} ({conflict.message})
+              </span>
+            </div>
+            <div className="db-conflict-actions">
+              <button
+                type="button"
+                className="btn pri"
+                onClick={() => {
+                  setConflict(null);
+                  setResetToken((n) => n + 1);
+                  setTitleDraft(database.name);
+                  setTitleStatus("idle");
+                  setTitleError(null);
+                  setSaveState({ state: "saving", message: t("database.savingState") });
+                  void onReload(database.id, detail.page)
+                    .then((fresh) => {
+                      if (fresh) applyFresh(fresh);
+                      setSaveState({ state: "saved", message: t("common.saved") });
+                    })
+                    .catch((error) => {
+                      setSaveState({
+                        state: "refresh-failed",
+                        message: t("database.refreshFailed", { message: dbErrorText(error) }),
+                      });
+                    });
                 }}
               >
-                <Icon name={ic} /> {label}
+                {t("database.reload")}
               </button>
-            ))}
+              <button
+                type="button"
+                className="btn line"
+                onClick={() => {
+                  setConflict(null);
+                  setResetToken((n) => n + 1);
+                  setTitleDraft(database.name);
+                  setTitleStatus("idle");
+                  setTitleError(null);
+                  setSaveState({ state: "idle" });
+                }}
+              >
+                {t("database.discardDraft")}
+              </button>
+            </div>
           </div>
-
-          <div className="db-toolbar-actions">
+        )}
+        <div className="db-toolbar db-view-toolbar">
+          <Tabs.List className="db-view-tabs" aria-label={t("database.viewsLabel")}>
+            {views.map((view) => (
+              <Tabs.Trigger
+                key={view.id}
+                value={view.id}
+                className="db-view-tab"
+                data-view-kind={view.kind}
+              >
+                <Icon name={VIEW_KIND_ICONS[view.kind] ?? "table"} /> {view.name}
+                {database.default_view_id === view.id && (
+                  <span className="db-default-dot" aria-label={t("database.defaultViewBadge")}>
+                    ★
+                  </span>
+                )}
+              </Tabs.Trigger>
+            ))}
+          </Tabs.List>
+          {canEdit && (
+            <div className="db-view-actions">
+              <button type="button" className="btn line" onClick={() => void saveView()}>
+                {t("database.saveView")}
+              </button>
+              <Menu.Root>
+                <Menu.Trigger className="btn line" aria-label={t("database.viewActions")}>
+                  {t("database.viewActions")} ▾
+                </Menu.Trigger>
+                <Menu.Portal>
+                  <Menu.Content className="pop" align="end" sideOffset={4}>
+                    <Menu.Item className="it" onSelect={openNewViewDialog}>
+                      {t("database.saveAsNewView")}
+                    </Menu.Item>
+                    <Menu.Item
+                      className="it"
+                      onSelect={() =>
+                        setViewDialog({
+                          mode: "rename",
+                          viewId: activeViewId,
+                          name: activeView?.name ?? "",
+                        })
+                      }
+                    >
+                      {t("database.renameView")}
+                    </Menu.Item>
+                    <Menu.Item className="it" onSelect={() => void duplicateView()}>
+                      {t("database.duplicateView")}
+                    </Menu.Item>
+                    <Menu.Item
+                      className="it"
+                      disabled={!activeView || database.default_view_id === activeView.id}
+                      onSelect={() => {
+                        if (!activeView) return;
+                        void persistViews(views, activeView.id, activeView.id).then((res) => {
+                          if (res.ok) onNotify(t("database.defaultViewSetToast"));
+                        });
+                      }}
+                    >
+                      {t("database.setAsDefault")}
+                    </Menu.Item>
+                    <Menu.Separator className="sep" />
+                    <Menu.Item
+                      className="it del"
+                      disabled={views.length <= 1 || !activeView}
+                      onSelect={() => {
+                        if (!activeView) return;
+                        setConfirmError(null);
+                        setConfirm({ kind: "deleteView", viewId: activeView.id });
+                      }}
+                    >
+                      {t("database.deleteView")}
+                    </Menu.Item>
+                  </Menu.Content>
+                </Menu.Portal>
+              </Menu.Root>
+            </div>
+          )}
+        </div>
+        <div className="db-toolbar db-toolbar-actions">
+          <div className="db-search-wrap">
             <input
               className="db-filter-input"
               type="search"
-              placeholder={t("database.filterPlaceholder")}
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
+              aria-label={t("database.searchLabel")}
+              placeholder={t("database.searchPlaceholder")}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              onCompositionStart={() => setSearchComposing(true)}
+              onCompositionEnd={(e) => {
+                setSearchComposing(false);
+                setSearchInput((e.target as HTMLInputElement).value);
+              }}
             />
-            {groupProp && (
-              <select
-                className="db-sort-select"
-                value={filterSelectVal}
-                aria-label={groupProp.name}
-                onChange={(e) => setFilterSelectVal(e.target.value)}
+          </div>
+          <button
+            type="button"
+            className={"btn line" + (openPanel === "filters" ? " active" : "")}
+            aria-expanded={openPanel === "filters"}
+            onClick={() => setOpenPanel((p) => (p === "filters" ? "none" : "filters"))}
+          >
+            {t("database.filtersLabel")}
+            {(activeView?.filters.length ?? 0) > 0 ? ` (${activeView?.filters.length})` : ""}
+          </button>
+          <button
+            type="button"
+            className={"btn line" + (openPanel === "sorts" ? " active" : "")}
+            aria-expanded={openPanel === "sorts"}
+            onClick={() => setOpenPanel((p) => (p === "sorts" ? "none" : "sorts"))}
+          >
+            {t("database.sortsLabel")}
+            {(activeView?.sorts.length ?? 0) > 0 ? ` (${activeView?.sorts.length})` : ""}
+          </button>
+          <button
+            type="button"
+            className={"btn line" + (openPanel === "group" ? " active" : "")}
+            aria-expanded={openPanel === "group"}
+            onClick={() => setOpenPanel((p) => (p === "group" ? "none" : "group"))}
+          >
+            {t("database.groupLabel")}
+          </button>
+          <button
+            type="button"
+            className={"btn line" + (openPanel === "columns" ? " active" : "")}
+            aria-expanded={openPanel === "columns"}
+            onClick={() => setOpenPanel((p) => (p === "columns" ? "none" : "columns"))}
+          >
+            {t("database.columnsLabel")}
+          </button>
+          {canEdit && (
+            <>
+              <button
+                type="button"
+                className="btn line db-manage-props-btn"
+                onClick={() => setPropManagerOpen(true)}
               >
-                <option value="">
-                  {groupProp.name}: {t("plugins.categories.all")}
-                </option>
-                {(groupProp.options || []).map((o) => (
-                  <option key={o.value} value={o.value}>
-                    {o.value}
-                  </option>
-                ))}
-              </select>
-            )}
-            <select
-              className="db-sort-select"
-              value={sortBy}
-              aria-label={t("database.sortLabel")}
-              onChange={(e) => setSortBy(e.target.value as "position" | "title" | "updated")}
-            >
-              <option value="position">{t("database.sortManual")}</option>
-              <option value="title">{t("database.sortTitle")}</option>
-              <option value="updated">{t("database.sortUpdated")}</option>
-            </select>
-            {canEdit && (
-              <>
+                + {t("database.addProperty")}
+              </button>
+              <button type="button" className="btn pri" onClick={() => void addRow()}>
+                + {t("database.newRow")}
+              </button>
+            </>
+          )}
+        </div>
+        {openPanel !== "none" && (
+          <div className="db-builder-panel">
+            {openPanel === "filters" && (
+              <div className="db-filters-builder">
+                <div className="db-builder-head">
+                  <b>{t("database.filtersLabel")}</b>
+                  <div
+                    className="db-match-toggle"
+                    role="group"
+                    aria-label={t("database.filterMatchLabel")}
+                  >
+                    <button
+                      type="button"
+                      className={"btn line" + (filterMatch === "and" ? " active" : "")}
+                      aria-pressed={filterMatch === "and"}
+                      onClick={() => {
+                        setFilterMatch("and");
+                        setPage(1);
+                      }}
+                    >
+                      {t("database.filterMatchAnd")}
+                    </button>
+                    <button
+                      type="button"
+                      className={"btn line" + (filterMatch === "or" ? " active" : "")}
+                      aria-pressed={filterMatch === "or"}
+                      onClick={() => {
+                        setFilterMatch("or");
+                        setPage(1);
+                      }}
+                    >
+                      {t("database.filterMatchOr")}
+                    </button>
+                  </div>
+                </div>
+                {(activeView?.filters ?? []).map((clause, index) => {
+                  const refKey = fieldRefKey(clause.field);
+                  const type = fieldType(clause.field);
+                  const ops = FILTER_OPS_BY_TYPE[type] ?? FILTER_OPS_BY_TYPE.text;
+                  return (
+                    <div key={index} className="db-filter-row">
+                      <select
+                        className="field"
+                        aria-label={t("database.filterField")}
+                        value={refKey}
+                        onChange={(e) => {
+                          const ref = parseFieldRefKey(e.target.value);
+                          if (!ref) return;
+                          const nextType = fieldType(ref);
+                          const op = (FILTER_OPS_BY_TYPE[nextType] ?? FILTER_OPS_BY_TYPE.text)[0];
+                          changeFilterClause(index, {
+                            field: ref,
+                            op,
+                            value: op === "is_empty" || op === "is_not_empty" ? null : "",
+                          });
+                        }}
+                      >
+                        {fieldOptions().map((field) => (
+                          <option key={field.key} value={field.key}>
+                            {field.label}
+                          </option>
+                        ))}
+                      </select>
+                      <select
+                        className="field"
+                        aria-label={t("database.filterOperator")}
+                        value={clause.op}
+                        onChange={(e) => {
+                          const op = e.target.value as DatabaseFilterOp;
+                          changeFilterClause(index, {
+                            ...clause,
+                            op,
+                            value:
+                              op === "is_empty" || op === "is_not_empty"
+                                ? null
+                                : op === "between"
+                                  ? ["", ""]
+                                  : op === "in" || op === "any" || op === "all"
+                                    ? []
+                                    : "",
+                          });
+                        }}
+                      >
+                        {ops.map((op) => (
+                          <option key={op} value={op}>
+                            {t(`database.ops.${op}`)}
+                          </option>
+                        ))}
+                      </select>
+                      {filterValueInput(clause, (value) =>
+                        changeFilterClause(index, { ...clause, value }),
+                      )}
+                      <button
+                        type="button"
+                        className="btn icon"
+                        aria-label={t("database.removeFilter")}
+                        onClick={() => removeFilterClause(index)}
+                      >
+                        <Icon name="x" />
+                      </button>
+                    </div>
+                  );
+                })}
                 <button
                   type="button"
                   className="btn line"
-                  onClick={() => setAddingProp((prev) => !prev)}
+                  disabled={(activeView?.filters.length ?? 0) >= 12}
+                  onClick={addFilterClause}
                 >
-                  + {t("database.addProperty")}
+                  + {t("database.addFilter")}
                 </button>
-                <button type="button" className="btn pri" onClick={() => void addRow()}>
-                  + {t("database.newRow")}
+              </div>
+            )}
+            {openPanel === "sorts" && (
+              <div className="db-sorts-builder">
+                <div className="db-builder-head">
+                  <b>{t("database.sortsLabel")}</b>
+                </div>
+                {(activeView?.sorts ?? []).map((sort, index) => (
+                  <div key={index} className="db-sort-row">
+                    <select
+                      className="field"
+                      aria-label={t("database.sortField")}
+                      value={fieldRefKey(sort.field)}
+                      onChange={(e) => {
+                        const ref = parseFieldRefKey(e.target.value);
+                        if (ref) changeSort(index, { ...sort, field: ref });
+                      }}
+                    >
+                      {fieldOptions().map((field) => (
+                        <option key={field.key} value={field.key}>
+                          {field.label}
+                        </option>
+                      ))}
+                    </select>
+                    <select
+                      className="field"
+                      aria-label={t("database.sortDirection")}
+                      value={sort.direction}
+                      onChange={(e) =>
+                        changeSort(index, {
+                          ...sort,
+                          direction: e.target.value as "asc" | "desc",
+                        })
+                      }
+                    >
+                      <option value="asc">{t("database.sortAsc")}</option>
+                      <option value="desc">{t("database.sortDesc")}</option>
+                    </select>
+                    <button
+                      type="button"
+                      className="btn icon"
+                      aria-label={t("database.sortMoveUp")}
+                      disabled={index === 0}
+                      onClick={() => moveSort(index, -1)}
+                    >
+                      ↑
+                    </button>
+                    <button
+                      type="button"
+                      className="btn icon"
+                      aria-label={t("database.sortMoveDown")}
+                      disabled={index === (activeView?.sorts.length ?? 0) - 1}
+                      onClick={() => moveSort(index, 1)}
+                    >
+                      ↓
+                    </button>
+                    <button
+                      type="button"
+                      className="btn icon"
+                      aria-label={t("database.removeSort")}
+                      onClick={() => removeSort(index)}
+                    >
+                      <Icon name="x" />
+                    </button>
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  className="btn line"
+                  disabled={(activeView?.sorts.length ?? 0) >= 3}
+                  onClick={addSort}
+                >
+                  + {t("database.addSort")}
                 </button>
-              </>
+              </div>
+            )}
+            {openPanel === "group" && (
+              <div className="db-group-builder">
+                <label className="agent-field-label">
+                  <span>{t("database.groupLabel")}</span>
+                  <select
+                    className="field"
+                    aria-label={t("database.groupLabel")}
+                    value={
+                      activeKind === "board"
+                        ? (boardGroupProp?.id ?? "")
+                        : (activeView?.group_by ?? "")
+                    }
+                    onChange={(e) => changeGroupBy(e.target.value)}
+                  >
+                    <option value="">{t("database.groupNone")}</option>
+                    {(activeKind === "board" ? defaultGroupSelectable : boardCandidates).map(
+                      (p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.name}
+                        </option>
+                      ),
+                    )}
+                  </select>
+                </label>
+              </div>
+            )}
+            {openPanel === "columns" && (
+              <div className="db-columns-builder">
+                <b>{t("database.columnsLabel")}</b>
+                <div className="db-columns-list">
+                  {properties.map((p) => {
+                    const checked = activeView?.visible_properties.includes(p.id) ?? true;
+                    return (
+                      <label key={p.id} className="db-check-inline">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={(e) => toggleVisibleProp(p.id, e.target.checked)}
+                        />
+                        <span>{p.name}</span>
+                      </label>
+                    );
+                  })}
+                </div>
+              </div>
             )}
           </div>
-        </div>
-
-        {addingProp && canEdit && (
-          <form className="db-add-prop-bar" onSubmit={submitNewProperty}>
-            <input
-              className="field"
-              placeholder={t("database.propertyNamePlaceholder")}
-              value={newPropName}
-              onChange={(e) => setNewPropName(e.target.value)}
-              required
-            />
-            <select
-              className="field"
-              value={newPropType}
-              onChange={(e) => setNewPropType(e.target.value as DatabasePropertyType)}
-            >
-              <option value="text">{t("database.propTypes.text")}</option>
-              <option value="select">{t("database.propTypes.select")}</option>
-              <option value="multi_select">{t("database.propTypes.multi_select")}</option>
-              <option value="date">{t("database.propTypes.date")}</option>
-              <option value="number">{t("database.propTypes.number")}</option>
-              <option value="checkbox">{t("database.propTypes.checkbox")}</option>
-              <option value="url">{t("database.propTypes.url")}</option>
-            </select>
-            {(newPropType === "select" || newPropType === "multi_select") && (
-              <input
-                className="field"
-                placeholder={t("database.propertyOptionsPlaceholder")}
-                value={newPropOptions}
-                onChange={(e) => setNewPropOptions(e.target.value)}
-              />
-            )}
-            <button type="submit" className="btn pri">
-              {t("common.create")}
-            </button>
-            <button type="button" className="btn line" onClick={() => setAddingProp(false)}>
-              {t("common.cancel")}
-            </button>
-          </form>
         )}
+        <div className="db-query-summary">
+          <span className="db-query-counts" aria-live="polite">
+            {t("database.resultCount", { matched: matchedCount, total: rowCount })}
+          </span>
+          {(page > 1 || queryResult?.has_more) && (
+            <span className="db-pagination">
+              <button
+                type="button"
+                className="btn line"
+                disabled={page <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                {t("database.previousPage")}
+              </button>
+              <span className="db-page-number">{t("database.pageNumber", { page })}</span>
+              <button
+                type="button"
+                className="btn line"
+                disabled={!queryResult?.has_more}
+                onClick={() => setPage((p) => p + 1)}
+              >
+                {t("database.nextPage")}
+              </button>
+            </span>
+          )}
+          {queryState === "loading" && queryResult && (
+            <span className="db-query-loading" role="status">
+              {t("database.loading")}
+            </span>
+          )}
+        </div>
       </header>
 
-      <div className="db-canvas">
-        {activeView === "table" && (
-          <div className="db-table-wrap">
-            <table className="db-table">
-              <thead>
-                <tr>
-                  <th className="db-col-title">{t("database.colTitle")}</th>
-                  {database.properties.map((p) => (
-                    <th key={p.id}>{p.name}</th>
-                  ))}
-                  {canEdit && <th className="db-col-act" />}
-                </tr>
-              </thead>
-              <tbody>
-                {visibleRows.map((row) => (
-                  <tr key={row.id}>
-                    <td className="db-cell-title">
-                      <div className="db-title-cell-inner">
-                        {iconControl(row.icon, (icon) => void updateRow(row.id, { icon }), true)}
-                        <input
-                          className="db-cell-input title"
-                          defaultValue={row.title}
-                          key={`${row.id}-title-${row.title}`}
-                          disabled={!canEdit}
-                          onBlur={(e) => {
-                            if (e.target.value.trim() && e.target.value.trim() !== row.title) {
-                              void updateRow(row.id, { title: e.target.value.trim() });
-                            }
-                          }}
-                        />
-                        <button
-                          type="button"
-                          className="db-open-page-btn"
-                          onClick={() => void openAsWikiPage(row)}
-                        >
-                          {t("database.openPage")} <Icon name="open" />
-                        </button>
-                      </div>
-                    </td>
-                    {database.properties.map((p) => (
-                      <td key={p.id}>{renderCellEditor(row, p)}</td>
-                    ))}
-                    {canEdit && (
-                      <td className="db-col-act">
-                        <button
-                          type="button"
-                          className="btn icon"
-                          aria-label={t("pageActions.deletePage")}
-                          onClick={() => void deleteRow(row.id)}
-                        >
-                          <Icon name="trash" />
-                        </button>
-                      </td>
-                    )}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            {canEdit && (
-              <button type="button" className="db-table-add-row" onClick={() => void addRow()}>
-                + {t("database.newRow")}
-              </button>
-            )}
-          </div>
-        )}
+      {hiddenRow && (
+        <div className="db-hidden-row-notice" role="status">
+          <span>{t("database.hiddenByFilters")}</span>
+          <button type="button" className="btn line" onClick={resetFilters}>
+            {t("database.resetFilters")}
+          </button>
+        </div>
+      )}
 
-        {activeView === "board" && (
-          <div className="db-board">
-            {!groupProp ? (
-              <p className="none">{t("database.boardNeedsSelect")}</p>
-            ) : (
-              boardColumns.map((col) => (
-                <section
-                  key={col.key || "__empty__"}
-                  className={"db-board-col" + (dropColumn === col.key ? " drop-over" : "")}
-                  onDragOver={(e) => {
-                    if (!canEdit || !dragRowId) return;
-                    e.preventDefault();
-                    setDropColumn(col.key);
-                  }}
-                  onDragLeave={() => {
-                    if (dropColumn === col.key) setDropColumn(null);
-                  }}
-                  onDrop={(e) => {
-                    e.preventDefault();
-                    const rid = e.dataTransfer.getData("text/plain") || dragRowId;
-                    setDragRowId(null);
-                    setDropColumn(null);
-                    if (rid && groupProp) {
-                      void updateRow(rid, { values: { [groupProp.id]: col.key || null } });
-                    }
-                  }}
-                >
-                  <header className="db-board-col-head">
-                    <span className={`db-pill color-${col.color}`}>{col.label}</span>
-                    <span className="nav-count">{col.items.length}</span>
-                  </header>
-                  <div className="db-board-cards">
-                    {col.items.map((row) => (
-                      <article
-                        key={row.id}
-                        className="db-card"
-                        draggable={canEdit}
-                        onDragStart={(e) => {
-                          e.dataTransfer.setData("text/plain", row.id);
-                          setDragRowId(row.id);
-                        }}
-                        onDragEnd={() => {
-                          setDragRowId(null);
-                          setDropColumn(null);
-                        }}
-                      >
-                        <div className="db-card-title-row">
-                          <span>
+      <div className="db-canvas">
+        <Tabs.Content className="db-tabs-content" value={activeView?.id ?? ""}>
+          {showLoading && (
+            <div className="db-state db-state-loading" role="status">
+              {t("database.loading")}
+            </div>
+          )}
+          {showError && (
+            <div className="db-state db-state-error" role="alert">
+              <b>{t("database.loadFailed")}</b>
+              <span>{queryError}</span>
+              <button
+                type="button"
+                className="btn line"
+                onClick={() => {
+                  setQueryState("loading");
+                  setQueryNonce((n) => n + 1);
+                }}
+              >
+                {t("database.retry")}
+              </button>
+            </div>
+          )}
+          {showEmpty && (
+            <div className="db-state db-state-empty">
+              <b>{t("database.emptyRows")}</b>
+              <span>{t("database.emptyRowsHint")}</span>
+              {canEdit ? (
+                <button type="button" className="btn pri" onClick={() => void addRow({})}>
+                  + {t("database.newRow")}
+                </button>
+              ) : (
+                <span className="db-readonly-note">{t("database.readOnlyNotice")}</span>
+              )}
+            </div>
+          )}
+          {showNoMatch && (
+            <div className="db-state db-state-nomatch">
+              <b>{t("database.noMatches")}</b>
+              <span>{t("database.noMatchesHint")}</span>
+              <button type="button" className="btn line" onClick={resetFilters}>
+                {t("database.resetFilters")}
+              </button>
+            </div>
+          )}
+          {displayReady && !showEmpty && !showNoMatch && activeKind === "table" && (
+            <div className="db-table-wrap">
+              <table className="db-table">
+                <colgroup>
+                  {["title", ...visibleProps.map((p) => p.id)].map((pid) => (
+                    <col
+                      key={pid}
+                      style={{
+                        width: `${activeView?.widths[pid] ?? defaultColumnWidth(pid)}px`,
+                      }}
+                    />
+                  ))}
+                  <col style={{ width: "76px" }} />
+                </colgroup>
+                <thead>
+                  <tr>
+                    <th className="db-col-title">
+                      <span className="db-th-inner">
+                        {t("database.colTitle")}
+                        <ColumnResizer
+                          propId="title"
+                          width={activeView?.widths.title ?? defaultColumnWidth("title")}
+                          label={t("database.colTitle")}
+                          onResize={setColumnWidth}
+                        />
+                      </span>
+                    </th>
+                    {visibleProps.map((p) => (
+                      <th key={p.id} data-prop={p.id}>
+                        <span className="db-th-inner">
+                          {p.name}
+                          <ColumnResizer
+                            propId={p.id}
+                            width={activeView?.widths[p.id] ?? defaultColumnWidth(p.id)}
+                            label={p.name}
+                            onResize={setColumnWidth}
+                          />
+                        </span>
+                      </th>
+                    ))}
+                    <th className="db-col-act" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {liveRows.map((row) => (
+                    <tr
+                      key={row.id}
+                      data-row-id={row.id}
+                      onClick={(e) => {
+                        if (
+                          (e.target as HTMLElement).closest(
+                            "input,select,button,textarea,a,label,[role=menu]",
+                          )
+                        ) {
+                          return;
+                        }
+                        openInspector(row);
+                      }}
+                    >
+                      <td className="db-cell-title">
+                        <div className="db-title-cell-inner">
+                          <span className="page-emoji">
                             <ContentIcon value={databaseIcon(row.icon)} />
-                            <b>{row.title}</b>
                           </span>
+                          {canEdit ? (
+                            <TitleEditor
+                              row={row}
+                              canEdit={canEdit}
+                              resetToken={resetToken}
+                              onCommit={updateTitle}
+                            />
+                          ) : (
+                            <span className="db-cell-readonly">{row.title}</span>
+                          )}
+                        </div>
+                      </td>
+                      {visibleProps.map((p) => (
+                        <td key={p.id}>
+                          {canEdit ? (
+                            <CellEditor
+                              row={row}
+                              prop={p}
+                              canEdit={canEdit}
+                              resetToken={resetToken}
+                              onCommit={updateCell}
+                            />
+                          ) : (
+                            <PropValueDisplay prop={p} value={row.values[p.id]} />
+                          )}
+                        </td>
+                      ))}
+                      <td className="db-col-act">
+                        <div className="db-row-actions">
                           <button
                             type="button"
-                            className="db-open-page-btn always"
-                            onClick={() => void openAsWikiPage(row)}
+                            className="db-row-open-btn"
+                            aria-label={t("database.openInspector")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              openInspector(row);
+                            }}
                           >
                             <Icon name="open" />
                           </button>
+                          <RowMenu {...rowMenuProps(row)} />
                         </div>
-                        <div className="db-card-props">
-                          {database.properties
-                            .filter((p) => p.id !== groupProp.id && row.values[p.id] !== undefined)
-                            .slice(0, 3)
-                            .map((p) => {
-                              const v = row.values[p.id];
-                              if (p.type === "select") {
-                                return (
-                                  <span
-                                    key={p.id}
-                                    className={`db-pill color-${colorForOption(p, String(v))}`}
-                                  >
-                                    {String(v)}
-                                  </span>
-                                );
-                              }
-                              if (p.type === "checkbox") {
-                                return (
-                                  <span key={p.id} className="share-sub">
-                                    <Icon name={v ? "check" : "box"} /> {p.name}
-                                  </span>
-                                );
-                              }
-                              return (
-                                <span key={p.id} className="share-sub">
-                                  {Array.isArray(v) ? v.join(", ") : String(v)}
-                                </span>
-                              );
-                            })}
-                        </div>
-                      </article>
-                    ))}
-                    {canEdit && (
-                      <button
-                        type="button"
-                        className="db-board-add"
-                        onClick={() =>
-                          void addRow(col.key && groupProp ? { [groupProp.id]: col.key } : {})
-                        }
-                      >
-                        + {t("database.newRow")}
-                      </button>
-                    )}
-                  </div>
-                </section>
-              ))
-            )}
-          </div>
-        )}
-
-        {activeView === "gallery" && (
-          <div className="db-gallery">
-            {visibleRows.map((row) => {
-              const bg = coverCssFor(row.cover);
-              return (
-                <article
-                  key={row.id}
-                  className="db-gallery-card"
-                  onClick={() => void openAsWikiPage(row)}
-                >
-                  <div className="db-gallery-cover" style={bg ? { background: bg } : undefined}>
-                    <span className="db-gallery-emoji">
-                      <ContentIcon value={databaseIcon(row.icon)} />
-                    </span>
-                  </div>
-                  <div className="db-gallery-body">
-                    <b>{row.title}</b>
-                    <div className="db-card-props">
-                      {database.properties
-                        .filter((p) => row.values[p.id] !== undefined)
-                        .slice(0, 3)
-                        .map((p) => {
-                          const v = row.values[p.id];
-                          if (p.type === "select") {
-                            return (
-                              <span
-                                key={p.id}
-                                className={`db-pill color-${colorForOption(p, String(v))}`}
-                              >
-                                {String(v)}
-                              </span>
-                            );
-                          }
-                          if (Array.isArray(v)) {
-                            return v.slice(0, 3).map((tag) => (
-                              <span key={`${p.id}-${tag}`} className="db-pill color-blue">
-                                {String(tag)}
-                              </span>
-                            ));
-                          }
-                          return (
-                            <span key={p.id} className="share-sub">
-                              {p.name}: {String(v)}
-                            </span>
-                          );
-                        })}
-                    </div>
-                  </div>
-                </article>
-              );
-            })}
-            {canEdit && (
-              <button type="button" className="db-gallery-add" onClick={() => void addRow()}>
-                + {t("database.newRow")}
-              </button>
-            )}
-          </div>
-        )}
-
-        {activeView === "list" && (
-          <ul className="db-list">
-            {visibleRows.map((row) => (
-              <li key={row.id} className="db-list-row" onClick={() => void openAsWikiPage(row)}>
-                <span className="page-emoji">
-                  <ContentIcon value={databaseIcon(row.icon)} />
-                </span>
-                <b className="db-list-title">{row.title}</b>
-                <div className="db-list-meta">
-                  {database.properties
-                    .filter((p) => row.values[p.id] !== undefined)
-                    .slice(0, 3)
-                    .map((p) => {
-                      const v = row.values[p.id];
-                      if (p.type === "select") {
-                        return (
-                          <span
-                            key={p.id}
-                            className={`db-pill color-${colorForOption(p, String(v))}`}
-                          >
-                            {String(v)}
-                          </span>
-                        );
-                      }
-                      return (
-                        <span key={p.id} className="share-sub">
-                          {Array.isArray(v) ? v.join(", ") : String(v)}
-                        </span>
-                      );
-                    })}
-                </div>
-              </li>
-            ))}
-            {canEdit && (
-              <li>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {canEdit && (
                 <button type="button" className="db-table-add-row" onClick={() => void addRow()}>
                   + {t("database.newRow")}
                 </button>
-              </li>
-            )}
-          </ul>
-        )}
+              )}
+            </div>
+          )}
+
+          {displayReady && !showEmpty && !showNoMatch && activeKind === "board" && (
+            <div className="db-board-wrap">
+              <div className="db-board-toolbar">
+                <label className="db-board-group">
+                  <span>{t("database.groupLabel")}</span>
+                  <select
+                    className="field"
+                    aria-label={t("database.boardGroupLabel")}
+                    value={boardGroupProp?.id ?? ""}
+                    onChange={(e) => changeGroupBy(e.target.value)}
+                  >
+                    {defaultGroupSelectable.length === 0 && (
+                      <option value="">{t("database.groupNone")}</option>
+                    )}
+                    {defaultGroupSelectable.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              {!boardGroupProp ? (
+                <p className="db-state-note">{t("database.boardNeedsSelect")}</p>
+              ) : (
+                <div className="db-board">
+                  {boardColumns.map((col) => (
+                    <section
+                      key={col.key === null ? "__empty__" : String(col.key)}
+                      className={
+                        "db-board-col" +
+                        (col.unknown ? " db-board-unknown" : "") +
+                        (col.key === null ? " db-board-empty" : "")
+                      }
+                      data-column={
+                        col.unknown ? "unknown" : col.key === null ? "empty" : String(col.key)
+                      }
+                      onDragOver={(e) => {
+                        if (!canEdit || col.unknown || !boardGroupProp) return;
+                        e.preventDefault();
+                      }}
+                      onDrop={(e) => {
+                        if (!canEdit || col.unknown || !boardGroupProp) return;
+                        e.preventDefault();
+                        const rowId = e.dataTransfer.getData("text/plain");
+                        if (!rowId) return;
+                        let value: unknown = col.key;
+                        if (boardGroupProp.type === "select") value = col.key;
+                        else if (boardGroupProp.type === "checkbox") value = col.key;
+                        void performRowPatch(rowId, { values: { [boardGroupProp.id]: value } });
+                      }}
+                    >
+                      <header className="db-board-col-head">
+                        <span className={`db-pill color-${col.color}`}>{col.label}</span>
+                        <span className="nav-count">
+                          {col.total > col.items.length
+                            ? t("database.shownOfTotal", {
+                                shown: col.items.length,
+                                total: col.total,
+                              })
+                            : col.items.length}
+                        </span>
+                      </header>
+                      <div className="db-board-cards">
+                        {col.items.map((row) => (
+                          <article
+                            key={row.id}
+                            className="db-card"
+                            role="button"
+                            tabIndex={0}
+                            draggable={canEdit}
+                            data-row-id={row.id}
+                            onDragStart={(e) => e.dataTransfer.setData("text/plain", row.id)}
+                            onKeyDown={(e) => openRowOnKey(e, row)}
+                            onClick={() => openInspector(row)}
+                          >
+                            <div className="db-card-title-row">
+                              <span className="db-card-title">
+                                <ContentIcon value={databaseIcon(row.icon)} />
+                                <b>{row.title}</b>
+                              </span>
+                              <RowMenu {...rowMenuProps(row)} />
+                            </div>
+                            <div className="db-card-props">
+                              {renderRowCardProps(row, boardGroupProp.id)}
+                            </div>
+                          </article>
+                        ))}
+                        {canEdit && !col.unknown && (
+                          <button
+                            type="button"
+                            className="db-board-add"
+                            onClick={() =>
+                              void addRow(col.key === null ? {} : { [boardGroupProp.id]: col.key })
+                            }
+                          >
+                            + {t("database.newRow")}
+                          </button>
+                        )}
+                      </div>
+                    </section>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {displayReady && !showEmpty && !showNoMatch && activeKind === "gallery" && (
+            <div className="db-gallery">
+              {liveRows.map((row) => {
+                const bg = coverCssFor(row.cover);
+                return (
+                  <article
+                    key={row.id}
+                    className="db-gallery-card"
+                    role="button"
+                    tabIndex={0}
+                    data-row-id={row.id}
+                    onClick={() => openInspector(row)}
+                    onKeyDown={(e) => openRowOnKey(e, row)}
+                  >
+                    <div className="db-gallery-cover" style={bg ? { background: bg } : undefined}>
+                      <span className="db-gallery-emoji">
+                        <ContentIcon value={databaseIcon(row.icon)} />
+                      </span>
+                      <RowMenu {...rowMenuProps(row)} />
+                    </div>
+                    <div className="db-gallery-body">
+                      <b>{row.title}</b>
+                      <div className="db-card-props">{renderRowCardProps(row)}</div>
+                    </div>
+                  </article>
+                );
+              })}
+              {canEdit && (
+                <button type="button" className="db-gallery-add" onClick={() => void addRow()}>
+                  + {t("database.newRow")}
+                </button>
+              )}
+            </div>
+          )}
+
+          {displayReady && !showEmpty && !showNoMatch && activeKind === "list" && (
+            <ul className="db-list">
+              {liveRows.map((row) => (
+                <li
+                  key={row.id}
+                  className="db-list-row"
+                  role="button"
+                  tabIndex={0}
+                  data-row-id={row.id}
+                  onClick={() => openInspector(row)}
+                  onKeyDown={(e) => openRowOnKey(e, row)}
+                >
+                  <span className="page-emoji">
+                    <ContentIcon value={databaseIcon(row.icon)} />
+                  </span>
+                  <b className="db-list-title">{row.title}</b>
+                  <div className="db-list-meta">{renderRowCardProps(row)}</div>
+                  <RowMenu {...rowMenuProps(row)} />
+                </li>
+              ))}
+              {canEdit && (
+                <li className="db-list-add">
+                  <button type="button" className="db-table-add-row" onClick={() => void addRow()}>
+                    + {t("database.newRow")}
+                  </button>
+                </li>
+              )}
+            </ul>
+          )}
+
+          {displayReady && activeKind === "calendar" && renderCalendar()}
+        </Tabs.Content>
       </div>
-    </div>
+
+      {/* Property & option manager */}
+      <PropertyManagerDialog
+        open={propManagerOpen}
+        onOpenChange={setPropManagerOpen}
+        properties={properties}
+        onSave={saveProperties}
+        onNotify={onNotify}
+      />
+
+      {/* Confirmations */}
+      <ConfirmDialog
+        open={!!confirm}
+        title={
+          confirm?.kind === "deleteDatabase"
+            ? t("database.deleteDatabase")
+            : confirm?.kind === "deleteRow"
+              ? t("database.deleteRow")
+              : t("database.deleteView")
+        }
+        body={
+          confirm?.kind === "deleteDatabase"
+            ? t("database.confirmDelete")
+            : confirm?.kind === "deleteRow"
+              ? `${t("database.confirmDeleteRow")} ${t("database.deleteRowLinkedPageNote")}`
+              : t("database.confirmDeleteView")
+        }
+        confirmLabel={
+          confirm?.kind === "deleteDatabase"
+            ? t("database.deleteDatabase")
+            : confirm?.kind === "deleteRow"
+              ? t("database.deleteRow")
+              : t("database.deleteView")
+        }
+        error={confirmError}
+        busy={confirmBusy}
+        onCancel={() => {
+          if (!confirmBusy) {
+            setConfirm(null);
+            setConfirmError(null);
+          }
+        }}
+        onConfirm={() => void confirmAction()}
+      />
+      {/* View dialog */}
+      <Dialog.Root
+        open={!!viewDialog}
+        onOpenChange={(next) => {
+          if (!next) setViewDialog(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="radix-overlay" />
+          <Dialog.Content className="radix-content dlg db-view-dlg">
+            <Dialog.Title className="db-sheet-title">
+              {viewDialog?.mode === "new"
+                ? t("database.saveAsNewView")
+                : viewDialog?.mode === "duplicate"
+                  ? t("database.duplicateView")
+                  : t("database.renameView")}
+            </Dialog.Title>
+            <Dialog.Description className="db-sheet-desc">
+              {t("database.viewDialogDescription")}
+            </Dialog.Description>
+            {viewDialog && (
+              <form
+                className="db-view-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitViewDialog();
+                }}
+              >
+                <label className="agent-field-label">
+                  <span>{t("database.viewNameLabel")}</span>
+                  <input
+                    className="field"
+                    aria-label={t("database.viewNameLabel")}
+                    value={viewDialog.name}
+                    onChange={(e) =>
+                      setViewDialog((prev) => (prev ? { ...prev, name: e.target.value } : prev))
+                    }
+                    onCompositionStart={titleIme.onCompositionStart}
+                    onCompositionEnd={titleIme.onCompositionEnd}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && titleIme.enterBlocked(e)) e.preventDefault();
+                    }}
+                  />
+                </label>
+                {viewDialog.mode === "new" && (
+                  <>
+                    <label className="agent-field-label">
+                      <span>{t("database.viewKindLabel")}</span>
+                      <select
+                        className="field"
+                        aria-label={t("database.viewKindLabel")}
+                        value={viewDialog.kind}
+                        onChange={(e) => {
+                          const kind = e.target.value as DatabaseViewKind;
+                          setViewDialog((prev) =>
+                            prev && prev.mode === "new"
+                              ? {
+                                  ...prev,
+                                  kind,
+                                  datePropertyId:
+                                    kind === "calendar"
+                                      ? prev.datePropertyId || dateProps[0]?.id || ""
+                                      : prev.datePropertyId,
+                                }
+                              : prev,
+                          );
+                        }}
+                      >
+                        {(["table", "board", "gallery", "list", "calendar"] as const).map(
+                          (kind) => (
+                            <option key={kind} value={kind}>
+                              {t(`database.viewNames.${kind}`)}
+                            </option>
+                          ),
+                        )}
+                      </select>
+                    </label>
+                    {viewDialog.kind === "calendar" && (
+                      <label className="agent-field-label">
+                        <span>{t("database.datePropertyLabel")}</span>
+                        <select
+                          className="field"
+                          aria-label={t("database.datePropertyLabel")}
+                          value={viewDialog.datePropertyId}
+                          onChange={(e) =>
+                            setViewDialog((prev) =>
+                              prev && prev.mode === "new"
+                                ? { ...prev, datePropertyId: e.target.value }
+                                : prev,
+                            )
+                          }
+                        >
+                          <option value="">{t("database.noDateProperty")}</option>
+                          {dateProps.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                  </>
+                )}
+                {viewDialogError && (
+                  <div className="db-inline-error" role="alert">
+                    {viewDialogError}
+                  </div>
+                )}
+                <div className="db-confirm-actions">
+                  <button type="button" className="btn line" onClick={() => setViewDialog(null)}>
+                    {t("common.cancel")}
+                  </button>
+                  <button type="submit" className="btn pri">
+                    {t("common.save")}
+                  </button>
+                </div>
+              </form>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+
+      {/* Row inspector */}
+      <Dialog.Root
+        open={!!inspectorRowId}
+        onOpenChange={(next) => {
+          if (!next) closeInspector();
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="radix-overlay" />
+          <Dialog.Content className="radix-content db-inspector" data-row-id={inspectorRowId ?? ""}>
+            <div className="db-inspector-head">
+              <Dialog.Title className="db-sheet-title">{t("database.inspectorTitle")}</Dialog.Title>
+              <button
+                type="button"
+                className="btn icon"
+                aria-label={t("database.closeInspector")}
+                onClick={closeInspector}
+              >
+                <Icon name="x" />
+              </button>
+            </div>
+            <Dialog.Description className="db-sheet-desc">
+              {t("database.inspectorDescription")}
+            </Dialog.Description>
+            {effectiveInspectorRow && (
+              <div className="db-inspector-body">
+                {canEdit ? (
+                  <div className="db-inspector-icon-cover">
+                    <IconPickerMenu
+                      icon={
+                        databaseIcon(effectiveInspectorRow.icon).startsWith("e:")
+                          ? databaseIcon(effectiveInspectorRow.icon).slice(2)
+                          : databaseIcon(effectiveInspectorRow.icon)
+                      }
+                      onSelect={(next) => {
+                        const value = databaseIcon(next) === next ? next : `e:${next}`;
+                        void updateMetaValue(effectiveInspectorRow, { icon: value });
+                      }}
+                      trigger={
+                        <button
+                          type="button"
+                          className="db-inspector-icon"
+                          aria-label={t("database.iconLabel")}
+                        >
+                          <ContentIcon value={databaseIcon(effectiveInspectorRow.icon)} />
+                        </button>
+                      }
+                    />
+                  </div>
+                ) : (
+                  <span className="db-inspector-icon">
+                    <ContentIcon value={databaseIcon(effectiveInspectorRow.icon)} />
+                  </span>
+                )}
+                {canEdit && (
+                  <div className="db-cover-editor">
+                    <span className="db-field-caption">{t("database.coverLabel")}</span>
+                    <div className="db-cover-choices">
+                      {COVER_PRESETS.map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={
+                            "cover-swatch" +
+                            (effectiveInspectorRow.cover === preset.id ? " active" : "")
+                          }
+                          style={{ background: preset.bg }}
+                          aria-label={preset.id}
+                          onClick={() =>
+                            void updateMetaValue(effectiveInspectorRow, { cover: preset.id })
+                          }
+                        />
+                      ))}
+                      <button
+                        type="button"
+                        className="btn line"
+                        onClick={() => void updateMetaValue(effectiveInspectorRow, { cover: "" })}
+                      >
+                        {t("database.removeCover")}
+                      </button>
+                    </div>
+                  </div>
+                )}
+                <div className="db-inspector-fields">
+                  <label className="db-inspector-field">
+                    <span className="db-field-caption">{t("database.colTitle")}</span>
+                    {canEdit ? (
+                      <TitleEditor
+                        row={effectiveInspectorRow}
+                        canEdit={canEdit}
+                        resetToken={resetToken}
+                        onCommit={updateTitle}
+                        registry={pendingCommits}
+                        commitKey={`${effectiveInspectorRow.id}:inspector:title`}
+                        onDraftChange={setInspectorTitle}
+                        className="field db-inspector-title-input"
+                      />
+                    ) : (
+                      <span className="db-inspector-value">{effectiveInspectorRow.title}</span>
+                    )}
+                  </label>
+                  {properties.map((prop) => (
+                    <div key={prop.id} className="db-inspector-field">
+                      <span className="db-field-caption">{prop.name}</span>
+                      {canEdit ? (
+                        <CellEditor
+                          row={effectiveInspectorRow}
+                          prop={prop}
+                          canEdit={canEdit}
+                          resetToken={resetToken}
+                          onCommit={updateCell}
+                          registry={pendingCommits}
+                          commitKey={`${effectiveInspectorRow.id}:inspector:${prop.id}`}
+                        />
+                      ) : (
+                        <span className="db-inspector-value">
+                          <PropValueDisplay
+                            prop={prop}
+                            value={effectiveInspectorRow.values[prop.id]}
+                          />
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+                <div className="db-inspector-link">
+                  <div
+                    className="db-link-status"
+                    data-link-status={getLinkStatus(effectiveInspectorRow)}
+                  >
+                    <span className="db-field-caption">{t("database.linkStatusLabel")}</span>
+                    <b>
+                      {getLinkStatus(effectiveInspectorRow) === "available"
+                        ? t("database.linkAvailable")
+                        : getLinkStatus(effectiveInspectorRow) === "unavailable"
+                          ? t("database.linkUnavailable")
+                          : t("database.linkNone")}
+                    </b>
+                  </div>
+                  {getLinkStatus(effectiveInspectorRow) === "available" &&
+                    effectiveInspectorRow.note_id && (
+                      <button
+                        type="button"
+                        className="btn pri"
+                        onClick={() => void onOpenRowPage(effectiveInspectorRow.note_id!)}
+                      >
+                        {t("database.openLinkedPage")}
+                      </button>
+                    )}
+                  {canEdit && getLinkStatus(effectiveInspectorRow) !== "available" && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn line db-create-page-btn"
+                        disabled={!titleCheck.ok || createPageBusy}
+                        onClick={() => void createLinkedPage(effectiveInspectorRow)}
+                      >
+                        {t("database.createWikiPage")}
+                      </button>
+                      <span className="db-create-page-hint">
+                        {t("database.createWikiPageHint")}
+                      </span>
+                      {titleErrorMessage && (
+                        <span className="db-title-warning" role="alert">
+                          {titleErrorMessage}
+                        </span>
+                      )}
+                    </>
+                  )}
+                  {linkWarning && (
+                    <div className="db-link-warning" role="alert">
+                      {linkWarning}
+                    </div>
+                  )}
+                  {createPageError && (
+                    <div className="db-inline-error" role="alert">
+                      {createPageError}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
+    </Tabs.Root>
   );
 }

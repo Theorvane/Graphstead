@@ -541,15 +541,59 @@ export type AgentModelChoice =
 export type DatabasePropertyType =
   "text" | "select" | "multi_select" | "number" | "date" | "checkbox" | "url";
 export type DatabaseViewType = "table" | "board" | "gallery" | "list";
+export type DatabaseViewKind = DatabaseViewType | "calendar";
+export type DatabaseOptionColor =
+  "gray" | "blue" | "green" | "yellow" | "red" | "purple" | "pink" | "orange";
 export interface DatabaseSelectOption {
   value: string;
-  color: "gray" | "blue" | "green" | "yellow" | "red" | "purple" | "pink" | "orange";
+  color: DatabaseOptionColor;
 }
 export interface DatabaseProperty {
   id: string;
   name: string;
   type: DatabasePropertyType;
   options?: DatabaseSelectOption[];
+}
+export type DatabaseFieldRef =
+  | { kind: "property"; id: string }
+  | { kind: "builtin"; name: "title" | "created" | "updated" | "position" };
+export type DatabaseFilterOp =
+  | "contains"
+  | "equals"
+  | "not_equals"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "between"
+  | "in"
+  | "any"
+  | "all"
+  | "is_empty"
+  | "is_not_empty";
+export interface DatabaseFilterClause {
+  field: DatabaseFieldRef;
+  op: DatabaseFilterOp;
+  value: unknown;
+}
+export interface DatabaseFilters {
+  match: "and" | "or";
+  clauses: DatabaseFilterClause[];
+}
+export interface DatabaseSort {
+  field: DatabaseFieldRef;
+  direction: "asc" | "desc";
+}
+export interface DatabaseView {
+  id: string;
+  name: string;
+  kind: DatabaseViewKind;
+  visible_properties: string[];
+  widths: Record<string, number>;
+  filters: DatabaseFilterClause[];
+  sorts: DatabaseSort[];
+  group_by: string | null;
+  date_property_id: string | null;
 }
 export interface DatabaseSummary {
   id: string;
@@ -559,6 +603,11 @@ export interface DatabaseSummary {
   description: string;
   properties: DatabaseProperty[];
   default_view: DatabaseViewType;
+  default_view_id: string | null;
+  default_view_kind: DatabaseViewKind;
+  views: DatabaseView[];
+  rev: number;
+  content_rev: number;
   row_count?: number;
   created: string;
   updated: string;
@@ -572,6 +621,7 @@ export interface DatabaseRow {
   cover: string;
   values: Record<string, unknown>;
   position: number;
+  rev: number;
   created: string;
   updated: string;
 }
@@ -579,6 +629,40 @@ export interface DatabaseDetail {
   page: number;
   database: DatabaseSummary;
   rows: DatabaseRow[];
+}
+export interface DatabaseGroupTotal {
+  key: string | boolean | null;
+  count: number;
+}
+export interface DatabaseQueryRequest {
+  view_id?: string | null;
+  page?: number;
+  limit?: number;
+  q?: string;
+  filters?: DatabaseFilters | DatabaseFilterClause[];
+  filter_match?: "and" | "or";
+  sorts?: DatabaseSort[];
+  group_by?: string | null;
+  group_key?: string | boolean | null;
+  date_property_id?: string | null;
+  date_from?: string;
+  date_to?: string;
+  expected_rev?: number;
+  expected_content_rev?: number;
+  lang?: "ko" | "en";
+}
+export interface DatabaseQueryResponse {
+  database: DatabaseSummary;
+  rows: DatabaseRow[];
+  page: number;
+  page_size: number;
+  limit: number;
+  row_count: number;
+  matched_count: number;
+  has_more: boolean;
+  group_totals: DatabaseGroupTotal[];
+  rev: number;
+  content_rev: number;
 }
 export interface AuthSettings {
   signup_enabled: boolean;

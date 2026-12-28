@@ -173,9 +173,13 @@ def _exact_keys(args, keys):
 
 def _schema_stamp(row) -> str:
     props = row['properties'] if isinstance(row['properties'], list) else []
+    views = row.get('views') if hasattr(row, 'get') else row['views']
     return _sha256_json([
         str(row['workspace_id']), str(row['id']), row['name'], row['icon'],
-        row['description'], row['default_view'], props, _iso_z(row['updated']),
+        row['description'], row['default_view'], props,
+        int(row.get('rev') or 1), int(row.get('content_rev') or 1),
+        views if isinstance(views, list) else [],
+        row.get('default_view_id'), _iso_z(row['updated']),
     ])
 
 
@@ -184,6 +188,7 @@ def _row_stamp(row) -> str:
     return _sha256_json([
         str(row['workspace_id']), str(row['database_id']), str(row['id']),
         row['title'], row['icon'], row['cover'], values, int(row['position']),
+        int(row.get('rev') or 1),
         str(row['note_id']) if row['note_id'] else None, _iso_z(row['updated']),
     ])
 
@@ -888,8 +893,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             raise ValueError('Invalid expected_schema')
         prop = _normalize_property(args['property'])
         drow = c.execute(
-            """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
-               FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            """SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
             (database_id, wid),
         ).fetchone()
         if not drow:
@@ -912,6 +916,8 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         })
         guard = {
             'database_id': database_id,
+            'db_rev': int(drow['rev']),
+            'content_rev': int(drow['content_rev']),
             'schema_stamp': stamp,
             'old_properties': old_props,
             'new_properties': new_props,
@@ -931,8 +937,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         icon = '' if args['icon'] is None else _check_label(args['icon'], minimum=0, maximum=16, label='icon')
         cover = '' if args['cover'] is None else _check_label(args['cover'], minimum=0, maximum=64, label='cover')
         drow = c.execute(
-            """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
-               FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            """SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
             (database_id, wid),
         ).fetchone()
         if not drow:
@@ -964,6 +969,8 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         })
         guard = {
             'database_id': database_id,
+            'db_rev': int(drow['rev']),
+            'content_rev': int(drow['content_rev']),
             'schema_stamp': stamp,
             'row_id': new_entity_id,
             'title': title,
@@ -988,8 +995,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         if not isinstance(expected_row, str) or not STAMP_RE.fullmatch(expected_row):
             raise ValueError('Invalid expected_row')
         drow = c.execute(
-            """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
-               FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            """SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
             (database_id, wid),
         ).fetchone()
         if not drow:
@@ -998,7 +1004,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
         rrow = c.execute(
-            """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, updated
+            """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, rev, updated
                FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s""",
             (row_id, database_id, wid),
         ).fetchone()
@@ -1049,6 +1055,9 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             'schema_stamp': stamp,
             'row_stamp': current_row_stamp,
             'row_id': row_id,
+            'db_rev': int(drow['rev']),
+            'content_rev': int(drow['content_rev']),
+            'row_rev': int(rrow['rev']),
             'old_title': rrow['title'],
             'old_icon': rrow['icon'],
             'old_cover': rrow['cover'],
@@ -1073,8 +1082,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         if not isinstance(expected_row, str) or not STAMP_RE.fullmatch(expected_row):
             raise ValueError('Invalid expected_row')
         drow = c.execute(
-            """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
-               FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            """SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
             (database_id, wid),
         ).fetchone()
         if not drow:
@@ -1083,7 +1091,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
         rrow = c.execute(
-            """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, updated
+            """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, rev, updated
                FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s""",
             (row_id, database_id, wid),
         ).fetchone()
@@ -1107,6 +1115,9 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             'schema_stamp': stamp,
             'row_stamp': current_row_stamp,
             'row_id': row_id,
+            'db_rev': int(drow['rev']),
+            'content_rev': int(drow['content_rev']),
+            'row_rev': int(rrow['rev']),
             'old_title': rrow['title'],
             'old_icon': rrow['icon'],
             'old_cover': rrow['cover'],
@@ -1841,9 +1852,12 @@ def register_agent_actions(app, current, write_guard):
                                 except (TypeError, ValueError):
                                     raise HTTPException(409, 'proposal_stale') from None
                                 updated_db = c.execute(
-                                    """UPDATE workspace_databases SET properties=%s::jsonb, updated=now()
-                                       WHERE workspace_id=%s AND id=%s AND properties=%s::jsonb RETURNING id""",
-                                    (new_props_json, wid, guard['database_id'], old_props_json),
+                                    """UPDATE workspace_databases
+                                       SET properties=%s::jsonb, rev=rev+1, updated=now()
+                                       WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
+                                         AND properties=%s::jsonb RETURNING id""",
+                                    (new_props_json, wid, guard['database_id'], guard['db_rev'],
+                                     guard['content_rev'], old_props_json),
                                 ).fetchone()
                                 if not updated_db:
                                     raise HTTPException(409, 'proposal_stale')
@@ -1861,16 +1875,19 @@ def register_agent_actions(app, current, write_guard):
                                     raise HTTPException(409, 'proposal_stale') from None
                                 created_row = c.execute(
                                     """INSERT INTO database_rows(
-                                         id, database_id, workspace_id, title, icon, cover, values, position)
-                                       VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s) RETURNING id""",
+                                         id, database_id, workspace_id, title, icon, cover, values, position, rev)
+                                       VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s,1) RETURNING id""",
                                     (guard['row_id'], guard['database_id'], wid, guard['title'],
                                      guard['icon'], guard['cover'], vals_json, guard['position']),
                                 ).fetchone()
                                 if not created_row:
                                     raise HTTPException(409, 'proposal_stale')
                                 touched = c.execute(
-                                    'UPDATE workspace_databases SET updated=now() WHERE workspace_id=%s AND id=%s RETURNING id',
-                                    (wid, guard['database_id']),
+                                    """UPDATE workspace_databases
+                                       SET content_rev=content_rev+1, updated=now()
+                                       WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
+                                       RETURNING id""",
+                                    (wid, guard['database_id'], guard['db_rev'], guard['content_rev']),
                                 ).fetchone()
                                 if not touched:
                                     raise HTTPException(409, 'proposal_stale')
@@ -1881,26 +1898,41 @@ def register_agent_actions(app, current, write_guard):
                                     raise HTTPException(409, 'proposal_stale') from None
                                 updated_row = c.execute(
                                     """UPDATE database_rows
-                                       SET title=%s, icon=%s, cover=%s, values=%s::jsonb, updated=now()
-                                       WHERE id=%s AND database_id=%s AND workspace_id=%s RETURNING id""",
+                                       SET title=%s, icon=%s, cover=%s, values=%s::jsonb,
+                                           rev=rev+1, updated=now()
+                                       WHERE id=%s AND database_id=%s AND workspace_id=%s AND rev=%s
+                                       RETURNING id""",
                                     (guard['title'], guard['icon'], guard['cover'], vals_json,
-                                     guard['row_id'], guard['database_id'], wid),
+                                     guard['row_id'], guard['database_id'], wid, guard['row_rev']),
                                 ).fetchone()
                                 if not updated_row:
                                     raise HTTPException(409, 'proposal_stale')
                                 touched = c.execute(
-                                    'UPDATE workspace_databases SET updated=now() WHERE workspace_id=%s AND id=%s RETURNING id',
-                                    (wid, guard['database_id']),
+                                    """UPDATE workspace_databases
+                                       SET content_rev=content_rev+1, updated=now()
+                                       WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
+                                       RETURNING id""",
+                                    (wid, guard['database_id'], guard['db_rev'], guard['content_rev']),
                                 ).fetchone()
                                 if not touched:
                                     raise HTTPException(409, 'proposal_stale')
                             elif kind == 'delete_database_row':
                                 deleted_row = c.execute(
                                     """DELETE FROM database_rows
-                                       WHERE id=%s AND database_id=%s AND workspace_id=%s RETURNING id""",
-                                    (guard['row_id'], guard['database_id'], wid),
+                                       WHERE id=%s AND database_id=%s AND workspace_id=%s AND rev=%s
+                                       RETURNING id""",
+                                    (guard['row_id'], guard['database_id'], wid, guard['row_rev']),
                                 ).fetchone()
                                 if not deleted_row:
+                                    raise HTTPException(409, 'proposal_stale')
+                                touched = c.execute(
+                                    """UPDATE workspace_databases
+                                       SET content_rev=content_rev+1, updated=now()
+                                       WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
+                                       RETURNING id""",
+                                    (wid, guard['database_id'], guard['db_rev'], guard['content_rev']),
+                                ).fetchone()
+                                if not touched:
                                     raise HTTPException(409, 'proposal_stale')
                             else:
                                 raise HTTPException(503, 'action_unavailable')

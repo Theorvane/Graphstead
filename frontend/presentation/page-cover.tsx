@@ -4,16 +4,41 @@ import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 
 export const COVER_PRESETS: { id: string; bg: string }[] = [
-  { id: "gradient-slate", bg: "linear-gradient(135deg, #2c3e50 0%, #4ca1af 100%)" },
-  { id: "gradient-dawn", bg: "linear-gradient(135deg, #f6d365 0%, #fda085 100%)" },
-  { id: "gradient-ocean", bg: "linear-gradient(135deg, #1d4350 0%, #a43931 100%)" },
-  { id: "gradient-forest", bg: "linear-gradient(135deg, #134e5e 0%, #71b280 100%)" },
-  { id: "gradient-lavender", bg: "linear-gradient(135deg, #667eea 0%, #764ba2 100%)" },
-  { id: "gradient-mist", bg: "linear-gradient(135deg, #d7d2cc 0%, #304352 100%)" },
-  { id: "solid-sand", bg: "#e8dfd5" },
-  { id: "solid-blue", bg: "#2b5b84" },
-  { id: "solid-moss", bg: "#355e4b" },
-  { id: "solid-plum", bg: "#4a3352" },
+  {
+    id: "gradient-slate",
+    bg: "linear-gradient(135deg, var(--tv-obsidian-950) 0%, var(--tv-info) 100%)",
+  },
+  {
+    id: "gradient-dawn",
+    bg: "linear-gradient(135deg, var(--tv-warning) 0%, var(--tv-danger) 100%)",
+  },
+  {
+    id: "gradient-ocean",
+    bg: "linear-gradient(135deg, var(--tv-info) 0%, var(--tv-accent) 100%)",
+  },
+  {
+    id: "gradient-forest",
+    bg: "linear-gradient(135deg, var(--tv-success) 0%, var(--tv-obsidian-950) 100%)",
+  },
+  {
+    id: "gradient-lavender",
+    bg: "linear-gradient(135deg, var(--tv-accent) 0%, var(--tv-info) 100%)",
+  },
+  {
+    id: "gradient-mist",
+    bg: "linear-gradient(135deg, var(--tv-border) 0%, var(--tv-obsidian-950) 100%)",
+  },
+  {
+    id: "gradient-aurora",
+    bg: "linear-gradient(135deg, var(--tv-success) 0%, var(--tv-info) 50%, var(--tv-accent) 100%)",
+  },
+  { id: "solid-sand", bg: "color-mix(in srgb, var(--tv-warning) 35%, var(--tv-surface))" },
+  { id: "solid-blue", bg: "var(--tv-info)" },
+  { id: "solid-moss", bg: "var(--tv-success)" },
+  {
+    id: "solid-plum",
+    bg: "color-mix(in srgb, var(--tv-accent) 55%, var(--tv-obsidian-950))",
+  },
 ];
 
 export const EMOJI_PRESETS = [
