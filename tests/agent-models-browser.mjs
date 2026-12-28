@@ -608,7 +608,12 @@ async function checkDisconnect(width, ko, scenario) {
       assert.equal(settingsWrites, 1);
     }
     const writesBeforeDisconnect = settingsWrites;
+    const postLogoutRefresh =
+      scenario === "revoke-error" || scenario === "logout-ok" || scenario === "pre-register-disconnect"
+        ? page.waitForResponse((r) => r.request().method() === "GET" && new URL(r.url()).pathname === "/api/agent/settings")
+        : null;
     await disconnectBtn.click();
+    if (postLogoutRefresh) assert.equal((await postLogoutRefresh).status(), 200);
     if (scenario === "revoke-error" || scenario === "transport-error-revoke") {
       await page.getByText(ko ? "PC에서 로그아웃했습니다. ChatGPT 설정에서 앱 권한을 해제하세요." : "Signed out locally. Revoke access in ChatGPT settings.", { exact: true }).waitFor();
       assert.equal(await codexRow.count(), 1);
@@ -625,8 +630,12 @@ async function checkDisconnect(width, ko, scenario) {
       await codexRow.getByText("…", { exact: true }).waitFor();
       assert.equal(await codexRow.getByText(ko ? "미연결" : "Not connected", { exact: true }).count(), 0);
     } else {
-      await codexRow.getByRole("button", { name: ko ? "연결" : "Connect" }).waitFor();
+      const connectBtn = codexRow.getByRole("button", { name: ko ? "연결" : "Connect" });
+      await connectBtn.waitFor();
+      assert.equal(await connectBtn.isEnabled(), true);
       await codexRow.getByText(ko ? "미연결" : "Not connected", { exact: true }).waitFor();
+      assert.equal(await codexRow.getByRole("button", { name: ko ? "수정" : "Edit" }).count(), 0);
+      assert.equal(await disconnectBtn.count(), 0);
       if (scenario === "pre-register-disconnect") assert.equal(settingsWrites, writesBeforeDisconnect);
     }
     assert.equal(logoutCalls, 1);
