@@ -552,20 +552,25 @@ export function useChatSessions({
         if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
           writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
         }
-        if (detailTargetIdRef.current === sid) {
+        const cancellingDetail = detailTargetIdRef.current === sid;
+        if (cancellingDetail) {
           detailSeqRef.current++;
           detailAbortRef.current?.abort();
           detailAbortRef.current = null;
           detailTargetIdRef.current = null;
           detailLoadingRef.current = false;
           setDetailLoading(false);
-          if (
-            wasActive ||
-            (activeSessionRef.current === null && deletedActiveSidRef.current !== null)
-          ) {
-            deletedActiveSidRef.current = null;
-            setTranscriptResetVersion((version) => version + 1);
-          }
+        }
+        const otherDetailPending =
+          detailTargetIdRef.current !== null && detailTargetIdRef.current !== sid;
+        if (
+          (wasActive && !otherDetailPending) ||
+          (cancellingDetail &&
+            activeSessionRef.current === null &&
+            deletedActiveSidRef.current !== null)
+        ) {
+          deletedActiveSidRef.current = null;
+          setTranscriptResetVersion((version) => version + 1);
         }
         if (intendedSessionIdRef.current === sid) {
           selectionSeqRef.current++;
@@ -593,20 +598,25 @@ export function useChatSessions({
           if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
             writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
           }
-          if (detailTargetIdRef.current === sid) {
+          const cancellingDetail = detailTargetIdRef.current === sid;
+          if (cancellingDetail) {
             detailSeqRef.current++;
             detailAbortRef.current?.abort();
             detailAbortRef.current = null;
             detailTargetIdRef.current = null;
             detailLoadingRef.current = false;
             setDetailLoading(false);
-            if (
-              wasActive ||
-              (activeSessionRef.current === null && deletedActiveSidRef.current !== null)
-            ) {
-              deletedActiveSidRef.current = null;
-              setTranscriptResetVersion((version) => version + 1);
-            }
+          }
+          const otherDetailPending =
+            detailTargetIdRef.current !== null && detailTargetIdRef.current !== sid;
+          if (
+            (wasActive && !otherDetailPending) ||
+            (cancellingDetail &&
+              activeSessionRef.current === null &&
+              deletedActiveSidRef.current !== null)
+          ) {
+            deletedActiveSidRef.current = null;
+            setTranscriptResetVersion((version) => version + 1);
           }
           if (intendedSessionIdRef.current === sid) {
             selectionSeqRef.current++;

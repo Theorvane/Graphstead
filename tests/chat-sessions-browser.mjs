@@ -1206,6 +1206,109 @@ async function check(width, ko) {
     assert.equal(await l(".agent-composer-input:visible").inputValue(),"");
     assert.equal(await page.locator(".agent-stream .agent-user-bubble").filter({hasText:"alpha"}).count(),2);
     assert.equal(await page.locator(".agent-stream").getByText("Answer "+p3Run2,{exact:true}).count(),1);
+
+    for(const sourceMode of ["retained","adeleted"]){
+      for(const deleteBStatus of [204,404]){
+        const tag=`${sourceMode}-${deleteBStatus}`;
+        const targetLabel=`Live target ${tag}`, sourceLabel=`Live source ${tag}`;
+        await open();
+        await l(".chat-sessions-head-actions button").click();
+        await close();
+        const targetRun=runs.length+1;
+        await send(targetLabel,targetRun);
+        const targetSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+        assert(targetSid);
+        await open();
+        await l(".chat-sessions-head-actions button").click();
+        await close();
+        const sourceRun=runs.length+1;
+        await send(sourceLabel,sourceRun);
+        const sourceSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+        assert(sourceSid&&sourceSid!==targetSid);
+        await l(".agent-stream .agent-steps-toggle").click();
+        await l(".agent-stream .agent-steps-list").waitFor();
+        const draftLabel=`Live draft ${tag}`;
+        await l(".agent-composer-input:visible").fill(draftLabel);
+        await open();
+        let releaseTargetDetail;
+        if(sourceMode==="adeleted"){
+          page.once("dialog",d=>d.accept());
+          let sourceDeleteStarted, releaseSourceDelete;
+          const sourceDeleteStartedP=new Promise(r=>{sourceDeleteStarted=r});
+          const sourceDeleteGate=new Promise(r=>{releaseSourceDelete=r});
+          heldDelete={sid:sourceSid,started:()=>sourceDeleteStarted(),release:sourceDeleteGate};
+          const sourceDeleteP=page.waitForResponse(r=>r.request().method()==="DELETE"&&r.url().endsWith(sourceSid));
+          await l(".chat-session-row.is-active .del").click();
+          await sourceDeleteStartedP;
+          let targetDetailStarted;
+          const targetDetailStartedP=new Promise(r=>{targetDetailStarted=r});
+          const targetDetailGate=new Promise(r=>{releaseTargetDetail=r});
+          heldDetail={sid:targetSid,snapshot:true,started:()=>targetDetailStarted(),release:targetDetailGate};
+          await page.locator(".chat-session-row").filter({hasText:targetLabel}).locator(".chat-session-main").click();
+          await targetDetailStartedP;
+          releaseSourceDelete();
+          assert.equal((await sourceDeleteP).status(),204);
+          await page.waitForFunction(()=>localStorage.getItem("gs:chat:active:admin:w")===null);
+          assert.equal(chats.all.has(sourceSid),false);
+          assert.equal(await page.locator(".agent-stream .agent-msg-user").filter({hasText:sourceLabel}).count(),1);
+          await page.waitForFunction(label=>{
+            const row=[...document.querySelectorAll(".chat-sessions-pop .chat-session-row")].find(r=>r.textContent.includes(label));
+            const btn=row&&row.querySelector(".del");
+            return Boolean(btn&&!btn.disabled);
+          },targetLabel);
+        }else{
+          let targetDetailStarted;
+          const targetDetailStartedP=new Promise(r=>{targetDetailStarted=r});
+          const targetDetailGate=new Promise(r=>{releaseTargetDetail=r});
+          heldDetail={sid:targetSid,snapshot:true,started:()=>targetDetailStarted(),release:targetDetailGate};
+          await page.locator(".chat-session-row").filter({hasText:targetLabel}).locator(".chat-session-main").click();
+          await targetDetailStartedP;
+        }
+        const targetDel=page.locator(".chat-session-row").filter({hasText:targetLabel}).locator(".del");
+        page.once("dialog",d=>d.accept());
+        let targetDeleteStarted, releaseTargetDelete;
+        const targetDeleteStartedP=new Promise(r=>{targetDeleteStarted=r});
+        const targetDeleteGate=new Promise(r=>{releaseTargetDelete=r});
+        heldDelete={sid:targetSid,started:()=>targetDeleteStarted(),release:targetDeleteGate};
+        const targetDeleteP=page.waitForResponse(r=>r.request().method()==="DELETE"&&r.url().endsWith(targetSid));
+        if(deleteBStatus===404) delete404Sid=targetSid;
+        await targetDel.click();
+        await targetDeleteStartedP;
+        await close();
+        releaseTargetDetail();
+        await page.waitForFunction(sid=>localStorage.getItem("gs:chat:active:admin:w")===sid,targetSid);
+        await page.locator(".agent-stream").getByText("Answer "+targetRun,{exact:true}).waitFor();
+        assert.equal(await l(".agent-composer-input:visible").inputValue(),draftLabel);
+        releaseTargetDelete();
+        assert.equal((await targetDeleteP).status(),deleteBStatus);
+        assert.equal(delete404Sid,null);
+        await page.waitForFunction(()=>document.querySelectorAll(".agent-stream .agent-msg-user").length===0);
+        assert.equal(await page.locator(".agent-stream .agent-steps-list").count(),0);
+        assert.equal(await page.locator(".agent-stream").getByText(targetLabel,{exact:true}).count(),0);
+        assert.equal(await page.locator(".agent-stream").getByText("Answer "+targetRun,{exact:true}).count(),0);
+        assert.equal(await page.locator(".agent-stream").getByText(sourceLabel,{exact:true}).count(),0);
+        assert.equal(await page.locator(".agent-stream").getByText("Answer "+sourceRun,{exact:true}).count(),0);
+        assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),null);
+        assert.equal(await l(".agent-composer-input:visible").inputValue(),draftLabel);
+        const newRun=runs.length+1;
+        await l(".agent-composer-input:visible").press("Enter");
+        await page.getByText("Answer "+newRun,{exact:true}).first().waitFor();
+        const newSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+        assert(newSid&&newSid!==sourceSid&&newSid!==targetSid);
+        assert.equal(runs.at(-1).session_id,newSid);
+        assert.equal(runs.at(-1).prompt,draftLabel);
+        assert.equal(runs.at(-1).expected_session_rev,1);
+        assert.equal(await l(".chat-toolbar .chat-title:visible").innerText(),draftLabel);
+        assert.equal(await page.locator(".agent-stream .agent-msg-user").count(),1);
+        assert.equal(await page.locator(".agent-stream .agent-msg-user").innerText(),draftLabel);
+        assert.equal(await page.locator(".agent-stream").getByText("Answer "+newRun,{exact:true}).count(),1);
+        assert.equal(await page.locator(".agent-stream").getByText(targetLabel,{exact:true}).count(),0);
+        assert.equal(await page.locator(".agent-stream").getByText("Answer "+targetRun,{exact:true}).count(),0);
+        assert.equal(await page.locator(".agent-stream").getByText(sourceLabel,{exact:true}).count(),0);
+        assert.equal(await page.locator(".agent-stream").getByText("Answer "+sourceRun,{exact:true}).count(),0);
+        assert.equal(await page.locator(".agent-stream .agent-steps-list").count(),0);
+      }
+    }
     assert.deepEqual(errors,[]);
     console.log("PASS",width,ko?"ko":"en");
   }catch(e){console.error(width,ko,e.message,errors,(await page.locator("body").innerText()).slice(-300));process.exitCode=1}
