@@ -75,6 +75,7 @@ test('canonical document state preserves bytes and concurrent edit dirtiness', (
   assert.equal(history.undo.length, 100); assert.equal(history.undo[0], '20'); assert.deepEqual(history.redo, []);
 });
 import "./editor-api-retry.mjs";
+import "./design-tokens.mjs";
 
 test('a slow database click cannot overwrite a later applied save reload', () => {
   const start = databaseRequests();
