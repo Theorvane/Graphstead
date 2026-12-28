@@ -95,10 +95,12 @@ async function proposalCheck(width, ko) {
   await page.addInitScript((theme) => localStorage.setItem("wiki-theme", theme), ko ? "light" : "dark");
   page.setDefaultTimeout(9000);
   const errors = [], nav = navigationFixture(), runs = [];
+  const consoleErrors = [];
   let role = "owner";
   let noteFetches = 0;
   let pendingSpec = null;
   let lastProposal = null;
+  let lastAnswer = "";
   let releasePreview = null;
   const notes = ["a", "b"].map((id) => ({ id, title: "Page " + id, body: "Fixture", rev: 1, workspace_id: "w" }));
   const data = () => ({
@@ -120,6 +122,9 @@ async function proposalCheck(width, ko) {
     if (new URL(req.url()).hostname === "evil.invalid") evilRequests.push(req.url());
   });
   page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
   const chats = chatFixture();
   const bytes = (value) => Buffer.byteLength(value, "utf8");
   const answerCounter = { n: 0 };
@@ -178,6 +183,7 @@ async function proposalCheck(width, ko) {
     await l(".agent-composer-input:visible").fill(prompt);
     await l(".agent-send-btn:visible").click();
     await page.waitForFunction((n) => document.querySelectorAll(".agent-proposal").length > n, before);
+    lastAnswer = "Proposal answer " + answerCounter.n;
     return lastProposal;
   };
   const openAI = async () => {
@@ -476,13 +482,140 @@ async function proposalCheck(width, ko) {
     assert.equal(await card.locator(".agent-proposal-reject").isDisabled(), true);
     await page.keyboard.press("Escape");
 
+    // 9. Exact integer previews preserve unsafe integers verbatim for create/update/delete.
+    const bigRow = (title, position) => ({
+      title, icon: "", cover: "", position,
+      cells: [{ property_id: "big", name: "Big", type: "number", value: "9007199254740993" }],
+    });
+    const bigBase = {
+      workspace: { id: "w", name: "Alpha" }, database: { id: "db1", name: "Tasks" },
+      from_path: null, to_path: null, expected_rev: null, mode: null,
+    };
+    for (const [prompt, preview] of [
+      ["proposal big create", {
+        kind: "create_database_row", ...bigBase, target_id: "row-big-create",
+        before: null, after: bigRow("Big create", 3), warnings: [],
+      }],
+      ["proposal big update", {
+        kind: "update_database_row", ...bigBase, target_id: "row-big-update",
+        before: bigRow("Big update", 4), after: bigRow("Big update next", 4), warnings: [],
+      }],
+      ["proposal big delete", {
+        kind: "delete_database_row", ...bigBase, target_id: "row-big-delete",
+        before: bigRow("Big delete", 5), after: null,
+        warnings: ["permanent_row_delete", "linked_page_unchanged"],
+      }],
+    ]) {
+      await sendProposal(prompt, preview);
+      card = cardFor(lastAnswer);
+      await card.locator(".agent-proposal-toggle").click();
+      await card.locator(".agent-proposal-cells").first().waitFor();
+      const bigText = await card.innerText();
+      assert.ok(bigText.includes("9007199254740993"), "exact integer rendered: " + bigText);
+      assert.ok(!bigText.includes("9007199254740992"), "rounded integer absent: " + bigText);
+      await page.keyboard.press("Escape");
+      await card.locator(".agent-proposal-body").waitFor({ state: "hidden" });
+    }
+
+    // 10. Delayed approve crossing local expires_at still applies the real receipt.
+    const pExpiry = await sendProposal("proposal delayed expiry", updatePreview("delayed before", "delayed after", { warnings: [] }));
+    pExpiry.expires_at = new Date(Date.now() + 700).toISOString();
+    pExpiry.onApprove = () => { notes[0] = { ...notes[0], body: "delayed applied", rev: 2 }; };
+    card = cardFor(lastAnswer);
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-pre").first().waitFor();
+    let releaseExpiry;
+    pExpiry.delayDecisionAfterApply = new Promise((resolve) => { releaseExpiry = resolve; });
+    const expiryPosts = chats.decisionBodies.filter((d) => d.proposal_id === pExpiry.proposal_id).length;
+    const expiryFetches = noteFetches;
+    await card.locator(".agent-proposal-approve").click();
+    while (chats.decisionBodies.filter((d) => d.proposal_id === pExpiry.proposal_id).length === expiryPosts) await new Promise((r) => setTimeout(r, 10));
+    await page.waitForTimeout(1000);
+    assert.equal(await card.getAttribute("data-status"), "pending");
+    assert.ok(!/(Expired|만료)/.test(await card.locator(".agent-proposal-status").innerText()));
+    releaseExpiry();
+    await card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
+    for (let i = 0; i < 100 && noteFetches <= expiryFetches; i++) await page.waitForTimeout(20);
+    assert.equal(await card.getAttribute("data-status"), "approved");
+    assert.ok(noteFetches > expiryFetches);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pExpiry.proposal_id).length, 1);
+
+    // 11. Escape collapse during an in-flight approve still settles the real receipt.
+    const pCollapse = await sendProposal("proposal collapse escape", updatePreview("collapse before", "collapse after", { warnings: [] }));
+    pCollapse.onApprove = () => { notes[0] = { ...notes[0], body: "collapse applied", rev: 2 }; };
+    card = cardFor(lastAnswer);
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-pre").first().waitFor();
+    let releaseCollapse;
+    pCollapse.delayDecision = new Promise((resolve) => { releaseCollapse = resolve; });
+    const collapsePosts = chats.decisionBodies.filter((d) => d.proposal_id === pCollapse.proposal_id).length;
+    const collapseFetches = noteFetches;
+    await card.locator(".agent-proposal-approve").click();
+    while (chats.decisionBodies.filter((d) => d.proposal_id === pCollapse.proposal_id).length === collapsePosts) await new Promise((r) => setTimeout(r, 10));
+    await page.keyboard.press("Escape");
+    await card.locator(".agent-proposal-body").waitFor({ state: "hidden" });
+    assert.equal(await card.locator(".agent-proposal-toggle").getAttribute("aria-expanded"), "false");
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pCollapse.proposal_id).length, 1);
+    releaseCollapse();
+    await card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
+    for (let i = 0; i < 100 && noteFetches <= collapseFetches; i++) await page.waitForTimeout(20);
+    assert.ok(noteFetches > collapseFetches);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pCollapse.proposal_id).length, 1);
+
+    // 12. Toggle collapse during an in-flight approve reconciles a 503 via GET receipt.
+    const pReconcile = await sendProposal("proposal collapse reconcile", updatePreview("reconcile before", "reconcile after", { warnings: [] }));
+    pReconcile.dropNextDecisionAfterApply = true;
+    card = cardFor(lastAnswer);
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-pre").first().waitFor();
+    let releaseReconcile;
+    pReconcile.delayDecision = new Promise((resolve) => { releaseReconcile = resolve; });
+    const reconcileGets = chats.previewGets.filter((g) => g.proposal_id === pReconcile.proposal_id).length;
+    await card.locator(".agent-proposal-approve").click();
+    while (chats.decisionBodies.filter((d) => d.proposal_id === pReconcile.proposal_id).length === 0) await new Promise((r) => setTimeout(r, 10));
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-body").waitFor({ state: "hidden" });
+    releaseReconcile();
+    await card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
+    assert.ok(chats.previewGets.filter((g) => g.proposal_id === pReconcile.proposal_id).length > reconcileGets);
+    assert.equal(await card.locator(".agent-proposal-body").count(), 0);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pReconcile.proposal_id).length, 1);
+
+    // 13. Dirty guard: rendering never invokes wikiFlushBlock; approval still blocks on unflushed edits.
+    const pDirty = await sendProposal("proposal dirty guard", updatePreview("dirty before", "dirty after", { warnings: [] }));
+    card = cardFor(lastAnswer);
+    await page.evaluate(() => {
+      window.__flushCalls = 0;
+      window.__previousFlush = window.wikiFlushBlock;
+      window.wikiFlushBlock = () => {
+        window.__flushCalls++;
+        return "unflushed edit body";
+      };
+    });
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-pre").first().waitFor();
+    assert.equal(await page.evaluate(() => window.__flushCalls), 0);
+    assert.equal(await card.locator(".agent-proposal-approve").isDisabled(), false);
+    const dirtyPosts = chats.decisionBodies.filter((d) => d.proposal_id === pDirty.proposal_id).length;
+    await card.locator(".agent-proposal-approve").click();
+    await card.getByText(ko ? "문서에 저장하지 않은 편집 내용이 있습니다" : "This page has unsaved edits", { exact: false }).waitFor();
+    assert.ok((await page.evaluate(() => window.__flushCalls)) >= 1);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === pDirty.proposal_id).length, dirtyPosts);
+    assert.equal(await card.getAttribute("data-status"), "pending");
+    await page.evaluate(() => {
+      if (window.__previousFlush) window.wikiFlushBlock = window.__previousFlush;
+      else delete window.wikiFlushBlock;
+    });
+    await page.keyboard.press("Escape");
+    await card.locator(".agent-proposal-body").waitFor({ state: "hidden" });
+
     const p10 = await sendProposal("proposal viewer", updatePreview("v", "w", { warnings: [] }));
     p10.previewError = { status: 403, detail: "Editor access required" };
     p10.decisionDenied = true;
+    const answer10 = lastAnswer;
     role = "viewer";
     await page.reload();
     await openAI();
-    const answer10 = "Proposal answer 11";
     await cardFor(answer10).waitFor();
     card = cardFor(answer10);
     assert.equal(await card.locator(".agent-proposal-toggle").count(), 1);
@@ -492,6 +625,7 @@ async function proposalCheck(width, ko) {
     assert.equal(await card.locator(".agent-proposal-reject").isDisabled(), true);
     assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === p10.proposal_id).length, 0);
     await assertNoLeak(p10.review_token);
+    assert.deepEqual(consoleErrors.filter((text) => /Cannot update a component|while rendering/i.test(text)), []);
     assert.deepEqual(errors, []);
     console.log("PASS proposal", width, ko ? "ko" : "en");
   } catch (e) {

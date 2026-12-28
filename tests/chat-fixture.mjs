@@ -61,7 +61,8 @@ export function chatFixture(){
         const status=logicalStatus(p);
         if(status!=="pending"){
           if(status==="approved"||status==="rejected"){
-            if(body.decision===status)return route.fulfill({json:publicRef(p,status)});
+            const decided=body.decision==="approve"?"approved":body.decision==="reject"?"rejected":null;
+            if(decided===status)return route.fulfill({json:publicRef(p,status)});
             return route.fulfill({status:409,json:{detail:"proposal_already_decided"}});
           }
           return route.fulfill({status:410,json:{detail:"proposal_expired"}});
@@ -75,6 +76,7 @@ export function chatFixture(){
           if(p.decisionDenied)return route.fulfill({status:403,json:{detail:"Forbidden"}});
           p.status="approved";p.decided_at=new Date().toISOString();
           if(typeof p.onApprove==="function")p.onApprove(p);
+          if(p.delayDecisionAfterApply){const d=p.delayDecisionAfterApply;p.delayDecisionAfterApply=null;await d;}
           if(p.dropNextDecisionAfterApply){
             p.dropNextDecisionAfterApply=false;
             return route.fulfill({status:503,json:{detail:"action_unavailable"}});
@@ -86,6 +88,7 @@ export function chatFixture(){
             return route.fulfill({status:400,json:{detail:"invalid_action_request"}});
           if(p.decisionDenied)return route.fulfill({status:403,json:{detail:"Forbidden"}});
           p.status="rejected";p.decided_at=new Date().toISOString();
+          if(p.delayDecisionAfterApply){const d=p.delayDecisionAfterApply;p.delayDecisionAfterApply=null;await d;}
           if(p.dropNextDecisionAfterApply){
             p.dropNextDecisionAfterApply=false;
             return route.fulfill({status:503,json:{detail:"action_unavailable"}});

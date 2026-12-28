@@ -105,6 +105,7 @@ interface ProposalReviewState {
   loading: boolean;
   busy: "" | "approve" | "reject";
   checking: boolean;
+  collapsed: boolean;
   preview: ProposalPreview | null;
   reviewToken: string;
   expiresAt: string;
@@ -362,6 +363,15 @@ export function AgentPanel({
     decisionBusyRef.current = false;
     setReview(null);
   }
+  function collapseProposalReview(key: string) {
+    const cur = reviewRef.current;
+    if (!cur || cur.key !== key) return;
+    if (cur.busy || cur.checking || decisionBusyRef.current) {
+      setReview((prev) => (prev && prev.key === key ? { ...prev, collapsed: true } : prev));
+      return;
+    }
+    clearProposalReview();
+  }
   function captureProposalGuard(sid: string): ProposalGuard | null {
     const ctx = sessions.getContext();
     const sel = sessions.getSelection();
@@ -422,13 +432,19 @@ export function AgentPanel({
   function proposalDirtyBlocked(preview: ProposalPreview): boolean {
     if (!note?.id || note.id !== preview.target_id) return false;
     if (!["update_page", "move_page", "trash_page"].includes(preview.kind)) return false;
+    return dirty || saving || conflict;
+  }
+  function proposalFlushBlocked(preview: ProposalPreview): boolean {
+    if (!note?.id || note.id !== preview.target_id) return false;
+    if (!["update_page", "move_page", "trash_page"].includes(preview.kind)) return false;
+    if (dirty || saving || conflict) return true;
     let flushed = raw;
     try {
       flushed = window.wikiFlushBlock?.() ?? raw;
     } catch {
       return true;
     }
-    return dirty || saving || conflict || flushed !== raw;
+    return flushed !== raw;
   }
   function statusOfError(err: unknown): { status: number; message: string } {
     const status =
@@ -440,10 +456,21 @@ export function AgentPanel({
   async function toggleProposal(proposal: ProposalRef, sid: string) {
     const key = `${sid}:${proposal.turn_id}:${proposal.proposal_id}`;
     if (reviewRef.current?.key === key) {
+      const cur = reviewRef.current;
+      if (cur.busy || cur.checking || decisionBusyRef.current) {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, collapsed: !prev.collapsed } : prev,
+        );
+        return;
+      }
+      if (cur.collapsed) {
+        setReview((prev) => (prev && prev.key === key ? { ...prev, collapsed: false } : prev));
+        return;
+      }
       clearProposalReview();
       return;
     }
-    if (decisionBusyRef.current) return;
+    if (decisionBusyRef.current || reviewRef.current?.busy || reviewRef.current?.checking) return;
     const guard = captureProposalGuard(sid);
     if (!guard) return;
     clearProposalReview();
@@ -458,6 +485,7 @@ export function AgentPanel({
       loading: true,
       busy: "",
       checking: false,
+      collapsed: false,
       preview: null,
       reviewToken: "",
       expiresAt: proposal.expires_at,
@@ -645,7 +673,7 @@ export function AgentPanel({
     }
     if (decision === "approve") {
       if (!cur.preview || !cur.reviewToken) return;
-      if (proposalDirtyBlocked(cur.preview)) {
+      if (proposalDirtyBlocked(cur.preview) || proposalFlushBlocked(cur.preview)) {
         setReview({ ...cur, errorKey: "dirty" });
         return;
       }
@@ -803,7 +831,9 @@ export function AgentPanel({
     const turnId = review.turnId;
     const proposalId = review.proposalId;
     const expire = () => {
-      if (reviewRef.current?.key !== key) return;
+      const current = reviewRef.current;
+      if (!current || current.key !== key) return;
+      if (current.busy || current.checking) return;
       reviewSeqRef.current++;
       reviewAbortRef.current?.abort();
       reviewAbortRef.current = null;
@@ -2220,8 +2250,12 @@ export function AgentPanel({
               : "";
           const showProposal = Boolean(proposalValid && sessionReady && proposal && proposalKey);
           const activeReview = showProposal && review && review.key === proposalKey ? review : null;
+          const proposalInFlight = Boolean(
+            activeReview && (activeReview.busy || activeReview.checking),
+          );
           const proposalStatusVal: ProposalStatus = proposal
             ? proposal.status === "pending" &&
+              !proposalInFlight &&
               Number.isFinite(Date.parse(proposal.expires_at)) &&
               Date.parse(proposal.expires_at) <= Date.now()
               ? "expired"
@@ -2385,7 +2419,7 @@ export function AgentPanel({
                     if (e.key === "Escape" && activeReview) {
                       e.preventDefault();
                       e.stopPropagation();
-                      clearProposalReview();
+                      collapseProposalReview(proposalKey);
                       requestAnimationFrame(() => toggleRefs.current.get(proposalKey)?.focus());
                     }
                   }}
@@ -2415,7 +2449,7 @@ export function AgentPanel({
                       <button
                         type="button"
                         className="btn line agent-proposal-toggle"
-                        aria-expanded={Boolean(activeReview)}
+                        aria-expanded={Boolean(activeReview && !activeReview.collapsed)}
                         aria-controls={panelId}
                         aria-busy={Boolean(
                           activeReview &&
@@ -2431,7 +2465,7 @@ export function AgentPanel({
                       </button>
                     )}
                   </div>
-                  {activeReview && (
+                  {activeReview && !activeReview.collapsed && (
                     <div
                       id={panelId}
                       className="agent-proposal-body"

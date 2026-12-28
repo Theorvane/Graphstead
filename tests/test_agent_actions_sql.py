@@ -1182,3 +1182,104 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
             self.assertIsNone(row['payload'])
             self.assertIsNotNone(row['decided_at'])
         self.assertEqual(self.client.get(f'{self.base}/{sid4}/proposals/{ref4["proposal_id"]}').status_code, 404)
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_database_row_unsafe_integer_preview_is_exact(self):
+        props = [
+            {'id': 'big', 'name': 'Big', 'type': 'number', 'options': None},
+            {'id': 'note', 'name': 'Note', 'type': 'text', 'options': None},
+        ]
+        db_id = self.insert_database('Big Numbers', props)
+        sid = self.create_session()
+        big = 9007199254740993
+        with self.db() as c:
+            stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
+        ref = self.propose(sid, 'create_database_row', dict(
+            database_id=db_id, expected_schema=stamp, title='Big Row', icon=None, cover=None,
+            values=[{'property_id': 'big', 'value': big}],
+        ))
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        create_cell = detail['preview']['after']['cells'][0]
+        self.assertEqual(create_cell['value'], '9007199254740993')
+        self.assertIsInstance(create_cell['value'], str)
+        self.assertNotIn('9007199254740992', json.dumps(detail))
+        res = self.approve(sid, ref, detail['review_token'])
+        self.assertEqual(res.status_code, 200, res.text)
+        with self.db() as c:
+            row = c.execute('SELECT * FROM database_rows WHERE id=%s', (detail['preview']['target_id'],)).fetchone()
+            self.assertEqual(row['values']['big'], big)
+            stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
+            row_stamp = agent_actions._row_stamp(row)
+        ref = self.propose(sid, 'update_database_row', dict(
+            database_id=db_id, expected_schema=stamp, row_id=str(row['id']), expected_row=row_stamp,
+            title='Big Row Updated', icon=None, cover=None,
+            values=[{'property_id': 'note', 'value': 'kept exact'}],
+        ))
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        self.assertEqual(detail['preview']['before']['cells'][0]['value'], '9007199254740993')
+        self.assertEqual(detail['preview']['after']['cells'][0]['value'], '9007199254740993')
+        self.assertIsInstance(detail['preview']['after']['cells'][0]['value'], str)
+        self.assertNotIn('9007199254740992', json.dumps(detail))
+        res = self.approve(sid, ref, detail['review_token'])
+        self.assertEqual(res.status_code, 200, res.text)
+        with self.db() as c:
+            row = c.execute('SELECT * FROM database_rows WHERE id=%s', (row['id'],)).fetchone()
+            self.assertEqual(row['values']['big'], big)
+            stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
+            row_stamp = agent_actions._row_stamp(row)
+        ref = self.propose(sid, 'delete_database_row', dict(
+            database_id=db_id, expected_schema=stamp, row_id=str(row['id']), expected_row=row_stamp,
+        ))
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        self.assertEqual(detail['preview']['before']['cells'][0]['value'], '9007199254740993')
+        self.assertIsInstance(detail['preview']['before']['cells'][0]['value'], str)
+        self.assertNotIn('9007199254740992', json.dumps(detail))
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_decision_does_not_block_event_loop(self):
+        import asyncio
+        import threading
+        import httpx
+        sid = self.create_session()
+        ref = self.propose(sid, 'create_page', dict(
+            parent_id=None, title='Async Page', body='async body', icon=None))
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        token = detail['review_token']
+        loop_holder = {}
+        callbacks = []
+        finished = threading.Event()
+        original_upload = store.upload_note_object
+
+        def slow_upload(*args, **kwargs):
+            result = original_upload(*args, **kwargs)
+            loop_holder['loop'].call_soon_threadsafe(lambda: callbacks.append(time.monotonic()))
+            time.sleep(0.15)
+            finished.set()
+            return result
+
+        async def run():
+            loop_holder['loop'] = asyncio.get_running_loop()
+            transport = httpx.ASGITransport(app=self.main.app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url=self.main.ORIGIN,
+                headers={'origin': self.main.ORIGIN, 'x-csrf': 'ok'},
+            ) as client:
+                task = asyncio.create_task(client.post(
+                    f'{self.base}/{sid}/proposals/{ref["proposal_id"]}',
+                    json={'decision': 'approve', 'turn_id': ref['turn_id'], 'review_token': token},
+                ))
+                while not callbacks:
+                    await asyncio.sleep(0.002)
+                callback_at = callbacks[0]
+                while not finished.is_set():
+                    await asyncio.sleep(0.002)
+                finished_at = time.monotonic()
+                res = await task
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(res.json()['status'], 'approved')
+            self.assertLess(callback_at, finished_at - 0.03)
+
+        with patch.object(store, 'upload_note_object', side_effect=slow_upload):
+            asyncio.run(run())
+        self.assertEqual(self.count('notes', "title='Async Page'"), 1)
+        self.assertEqual(len(self.objects), 1)

@@ -1,6 +1,7 @@
 """Canonical agent proposal preparation and the human-only proposal API."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -387,11 +388,14 @@ def _row_snapshot(row, properties) -> dict:
     cells = []
     for prop in ordered:
         if prop['id'] in values:
+            value = values[prop['id']]
+            if type(value) is int and abs(value) > MAX_SAFE_INT:
+                value = str(value)
             cells.append({
                 'property_id': prop['id'],
                 'name': prop['name'],
                 'type': prop['type'],
-                'value': values[prop['id']],
+                'value': value,
             })
     return {
         'title': row['title'],
@@ -1509,66 +1513,21 @@ def register_agent_actions(app, current, write_guard):
         wid = str(scope.principal.workspace_id)
         sid = _canon_route_uuid(sid)
         pid = _canon_route_uuid(proposal_id)
-        _verify_session_meta(uid, wid, sid)
 
-        uploads = []
-        uploaded_key = None
-        commit_attempted = False
-        linked_applied = False
-        result_ref = None
-        try:
-            env = None
-            turn_payload = None
-            preflight_snapshot = None
-            preflight_spec = None
-            preflight_digest = None
-            with db() as c:
-                c.execute("SET LOCAL lock_timeout = '3000ms'")
-                c.execute("SET LOCAL statement_timeout = '4000ms'")
-                scope.authenticate(c)
-                scope.member(c)
-                if chat_outbox.has_deletion_marker(c, uid, wid, sid):
-                    raise HTTPException(404, 'Proposal not found')
-                prow = _load_scoped_proposal(c, uid, wid, sid, pid, turn_id)
-                if not prow:
-                    raise HTTPException(404, 'Proposal not found')
-                if prow['turn_status'] == 'pending_projection':
-                    raise HTTPException(409, 'proposal_not_projected')
-                if prow['turn_status'] in ('deleted', 'legacy') or prow['turn_status'] != 'projected':
-                    raise HTTPException(404, 'Proposal not found')
-                now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
-                status = _logical_status(prow['status'], prow['expires_at'], now_row['now'])
-                if status in ('expired', 'cancelled'):
-                    raise HTTPException(410, 'proposal_expired')
-                if status == 'approved':
-                    if decision == 'approve':
-                        scope.stamp(c)
-                        return _proposal_ref(prow, 'approved')
-                    raise HTTPException(409, 'proposal_already_decided')
-                if status == 'rejected':
-                    if decision == 'reject':
-                        scope.stamp(c)
-                        return _proposal_ref(prow, 'rejected')
-                    raise HTTPException(409, 'proposal_already_decided')
-                if status != 'pending':
-                    raise HTTPException(503, 'action_unavailable')
-                scope.can_create(c)
-                if decision == 'approve':
-                    preflight_snapshot = _snapshot_key(prow)
-                    raw_payload = _as_bytes(prow['payload'])
-                    turn_payload_cipher = _as_bytes(prow['turn_payload'])
-                    row_hash = _as_bytes(prow['request_hash'])
-                else:
-                    raw_payload = turn_payload_cipher = row_hash = None
-            if decision == 'approve':
-                if raw_payload is None or turn_payload_cipher is None or row_hash is None or len(row_hash) != 32:
-                    raise HTTPException(503, 'action_unavailable')
-                key = chat_outbox.TurnKey(uid, wid, sid, turn_id)
-                turn_payload = chat_outbox.open_turn(key, row_hash, turn_payload_cipher)
-                env = _decrypt_proposal_envelope(raw_payload, prow, turn_payload)
-                _turn_binding(env, prow, turn_payload)
-                if not hmac.compare_digest(review_token.encode('utf-8'), env['review_token'].encode('utf-8')):
-                    raise HTTPException(403, 'invalid_review_token')
+        def decide():
+            _verify_session_meta(uid, wid, sid)
+
+            uploads = []
+            uploaded_key = None
+            commit_attempted = False
+            linked_applied = False
+            result_ref = None
+            try:
+                env = None
+                turn_payload = None
+                preflight_snapshot = None
+                preflight_spec = None
+                preflight_digest = None
                 with db() as c:
                     c.execute("SET LOCAL lock_timeout = '3000ms'")
                     c.execute("SET LOCAL statement_timeout = '4000ms'")
@@ -1576,379 +1535,427 @@ def register_agent_actions(app, current, write_guard):
                     scope.member(c)
                     if chat_outbox.has_deletion_marker(c, uid, wid, sid):
                         raise HTTPException(404, 'Proposal not found')
-                    fresh = _load_scoped_proposal(c, uid, wid, sid, pid, turn_id)
-                    if not fresh:
+                    prow = _load_scoped_proposal(c, uid, wid, sid, pid, turn_id)
+                    if not prow:
                         raise HTTPException(404, 'Proposal not found')
-                    if fresh['turn_status'] == 'pending_projection':
+                    if prow['turn_status'] == 'pending_projection':
                         raise HTTPException(409, 'proposal_not_projected')
-                    if fresh['turn_status'] in ('deleted', 'legacy') or fresh['turn_status'] != 'projected':
+                    if prow['turn_status'] in ('deleted', 'legacy') or prow['turn_status'] != 'projected':
                         raise HTTPException(404, 'Proposal not found')
                     now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
-                    current_status = _logical_status(fresh['status'], fresh['expires_at'], now_row['now'])
-                    if current_status in ('expired', 'cancelled'):
+                    status = _logical_status(prow['status'], prow['expires_at'], now_row['now'])
+                    if status in ('expired', 'cancelled'):
                         raise HTTPException(410, 'proposal_expired')
-                    if current_status in ('approved', 'rejected'):
-                        if (current_status == 'approved' and decision == 'approve') or (
-                                current_status == 'rejected' and decision == 'reject'):
+                    if status == 'approved':
+                        if decision == 'approve':
                             scope.stamp(c)
-                            return _proposal_ref(fresh, current_status)
+                            return _proposal_ref(prow, 'approved')
                         raise HTTPException(409, 'proposal_already_decided')
-                    if current_status != 'pending':
+                    if status == 'rejected':
+                        if decision == 'reject':
+                            scope.stamp(c)
+                            return _proposal_ref(prow, 'rejected')
+                        raise HTTPException(409, 'proposal_already_decided')
+                    if status != 'pending':
                         raise HTTPException(503, 'action_unavailable')
-                    if _snapshot_key(fresh) != preflight_snapshot:
-                        raise HTTPException(409, 'proposal_stale')
                     scope.can_create(c)
-                    _validate_turn_authorization(scope, c, turn_payload)
-                    try:
-                        plan = prepare_action(c, scope, env['kind'], env['args'], env['new_entity_id'])
-                    except ValueError:
-                        raise HTTPException(409, 'proposal_stale') from None
-                    preflight_digest = plan_digest(plan)
-                    if not hmac.compare_digest(preflight_digest, env['preview_sha256']):
-                        raise HTTPException(409, 'proposal_stale')
-                    if plan['source_ids'] != env['source_ids']:
-                        raise HTTPException(409, 'proposal_stale')
-                    preflight_spec = _upload_spec(env['kind'], plan)
-                if preflight_spec is not None:
-                    try:
-                        _, uploaded_key = store.upload_note_object(
-                            preflight_spec['target_id'], preflight_spec['rev'],
-                            preflight_spec['body'], ledger=uploads,
-                        )
-                    except Exception:
-                        if uploads:
-                            store.cleanup_note_objects(uploads)
-                            uploads = []
-                        raise HTTPException(503, 'action_unavailable') from None
-
-            with db() as c:
-                c.execute("SET LOCAL lock_timeout = '3000ms'")
-                c.execute("SET LOCAL statement_timeout = '4000ms'")
-                c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
-                scope.authenticate(c)
-                scope.member(c)
-                scope.can_create(c)
-                chat_outbox.insertion_lock(c, sid)
-                if chat_outbox.has_deletion_marker(c, uid, wid, sid):
-                    raise HTTPException(404, 'Proposal not found')
-                parent_row = c.execute(
-                    """SELECT * FROM chat_turn_commits
-                       WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s
-                       FOR UPDATE""",
-                    (uid, wid, sid, turn_id),
-                ).fetchone()
-                if not parent_row:
-                    raise HTTPException(404, 'Proposal not found')
-                if parent_row['status'] == 'pending_projection':
-                    raise HTTPException(409, 'proposal_not_projected')
-                if parent_row['status'] in ('deleted', 'legacy') or parent_row['status'] != 'projected':
-                    raise HTTPException(404, 'Proposal not found')
-                locked = c.execute(
-                    """SELECT * FROM agent_action_proposals
-                       WHERE user_id=%s AND workspace_id=%s AND session_id=%s
-                         AND turn_id=%s AND proposal_id=%s FOR UPDATE""",
-                    (uid, wid, sid, turn_id, pid),
-                ).fetchone()
-                if not locked:
-                    raise HTTPException(404, 'Proposal not found')
-                now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
-                status = _logical_status(locked['status'], locked['expires_at'], now_row['now'])
-                if status in ('expired', 'cancelled'):
-                    raise HTTPException(410, 'proposal_expired')
-                if status in ('approved', 'rejected'):
-                    if (status == 'approved' and decision == 'approve') or (
-                            status == 'rejected' and decision == 'reject'):
-                        result_ref = _proposal_ref(locked, status)
-                        scope.stamp(c)
+                    if decision == 'approve':
+                        preflight_snapshot = _snapshot_key(prow)
+                        raw_payload = _as_bytes(prow['payload'])
+                        turn_payload_cipher = _as_bytes(prow['turn_payload'])
+                        row_hash = _as_bytes(prow['request_hash'])
                     else:
-                        raise HTTPException(409, 'proposal_already_decided')
-                elif status != 'pending':
-                    raise HTTPException(503, 'action_unavailable')
-                else:
-                    if decision == 'reject':
-                        updated = c.execute(
-                            """UPDATE agent_action_proposals
-                               SET status='rejected', decided_at=clock_timestamp(), payload=NULL
-                               WHERE user_id=%s AND workspace_id=%s AND session_id=%s
-                                 AND turn_id=%s AND proposal_id=%s AND status='pending'
-                                 AND expires_at>clock_timestamp()
-                               RETURNING proposal_id""",
-                            (uid, wid, sid, turn_id, pid),
-                        ).fetchone()
-                        if not updated:
+                        raw_payload = turn_payload_cipher = row_hash = None
+                if decision == 'approve':
+                    if raw_payload is None or turn_payload_cipher is None or row_hash is None or len(row_hash) != 32:
+                        raise HTTPException(503, 'action_unavailable')
+                    key = chat_outbox.TurnKey(uid, wid, sid, turn_id)
+                    turn_payload = chat_outbox.open_turn(key, row_hash, turn_payload_cipher)
+                    env = _decrypt_proposal_envelope(raw_payload, prow, turn_payload)
+                    _turn_binding(env, prow, turn_payload)
+                    if not hmac.compare_digest(review_token.encode('utf-8'), env['review_token'].encode('utf-8')):
+                        raise HTTPException(403, 'invalid_review_token')
+                    with db() as c:
+                        c.execute("SET LOCAL lock_timeout = '3000ms'")
+                        c.execute("SET LOCAL statement_timeout = '4000ms'")
+                        scope.authenticate(c)
+                        scope.member(c)
+                        if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                            raise HTTPException(404, 'Proposal not found')
+                        fresh = _load_scoped_proposal(c, uid, wid, sid, pid, turn_id)
+                        if not fresh:
+                            raise HTTPException(404, 'Proposal not found')
+                        if fresh['turn_status'] == 'pending_projection':
+                            raise HTTPException(409, 'proposal_not_projected')
+                        if fresh['turn_status'] in ('deleted', 'legacy') or fresh['turn_status'] != 'projected':
+                            raise HTTPException(404, 'Proposal not found')
+                        now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
+                        current_status = _logical_status(fresh['status'], fresh['expires_at'], now_row['now'])
+                        if current_status in ('expired', 'cancelled'):
+                            raise HTTPException(410, 'proposal_expired')
+                        if current_status in ('approved', 'rejected'):
+                            if (current_status == 'approved' and decision == 'approve') or (
+                                    current_status == 'rejected' and decision == 'reject'):
+                                scope.stamp(c)
+                                return _proposal_ref(fresh, current_status)
                             raise HTTPException(409, 'proposal_already_decided')
-                        scope.stamp(c)
-                        commit_attempted = True
-                        linked_applied = True
-                        result_ref = _proposal_ref(locked, 'rejected')
-                    else:
-                        locked_joined = _load_scoped_proposal(c, uid, wid, sid, pid, turn_id)
-                        if not locked_joined or _snapshot_key(locked_joined) != preflight_snapshot:
+                        if current_status != 'pending':
+                            raise HTTPException(503, 'action_unavailable')
+                        if _snapshot_key(fresh) != preflight_snapshot:
                             raise HTTPException(409, 'proposal_stale')
-                        if _as_bytes(locked['payload']) != (preflight_snapshot[6] if preflight_snapshot else None):
-                            raise HTTPException(409, 'proposal_stale')
+                        scope.can_create(c)
                         _validate_turn_authorization(scope, c, turn_payload)
-                        kind = env['kind']
-                        args = env['args']
-                        if kind == 'create_page':
-                            parent_id = args['parent_id']
-                            if parent_id is not None:
-                                c.execute(
-                                    'SELECT id FROM notes WHERE workspace_id=%s AND id=%s FOR UPDATE',
-                                    (wid, parent_id),
-                                ).fetchone()
-                        elif kind in ('update_page', 'trash_page'):
-                            c.execute(
-                                'SELECT id FROM notes WHERE workspace_id=%s AND id=%s FOR UPDATE',
-                                (wid, args['note_id']),
-                            ).fetchone()
-                        elif kind == 'move_page':
-                            ids = [args['note_id']]
-                            if args['parent_id'] is not None:
-                                ids.append(args['parent_id'])
-                            c.execute(
-                                'SELECT id FROM notes WHERE workspace_id=%s AND id=ANY(%s::uuid[]) ORDER BY id FOR UPDATE',
-                                (wid, ids),
-                            ).fetchall()
-                        elif kind in ('add_database_property', 'create_database_row'):
-                            c.execute(
-                                'SELECT id FROM workspace_databases WHERE workspace_id=%s AND id=%s FOR UPDATE',
-                                (wid, args['database_id']),
-                            ).fetchone()
-                        elif kind in ('update_database_row', 'delete_database_row'):
-                            c.execute(
-                                'SELECT id FROM workspace_databases WHERE workspace_id=%s AND id=%s FOR UPDATE',
-                                (wid, args['database_id']),
-                            ).fetchone()
-                            c.execute(
-                                """SELECT id FROM database_rows
-                                   WHERE workspace_id=%s AND database_id=%s AND id=%s FOR UPDATE""",
-                                (wid, args['database_id'], args['row_id']),
-                            ).fetchone()
                         try:
-                            plan = prepare_action(c, scope, kind, args, env['new_entity_id'])
+                            plan = prepare_action(c, scope, env['kind'], env['args'], env['new_entity_id'])
                         except ValueError:
                             raise HTTPException(409, 'proposal_stale') from None
-                        locked_digest = plan_digest(plan)
-                        if not hmac.compare_digest(locked_digest, env['preview_sha256']):
+                        preflight_digest = plan_digest(plan)
+                        if not hmac.compare_digest(preflight_digest, env['preview_sha256']):
                             raise HTTPException(409, 'proposal_stale')
                         if plan['source_ids'] != env['source_ids']:
                             raise HTTPException(409, 'proposal_stale')
-                        locked_spec = _upload_spec(kind, plan)
-                        if locked_spec != preflight_spec:
-                            raise HTTPException(409, 'proposal_stale')
-                        if locked_spec is not None:
-                            if not uploads or len(uploads) != 1 or not uploaded_key:
-                                raise HTTPException(503, 'action_unavailable')
-                        guard = plan['guard']
-                        if kind == 'create_page':
-                            try:
-                                store.commit_uploaded_note(
-                                    guard['title'], guard['body'], uploaded_key,
-                                    connection=c, scope=scope, parent_id=guard['parent_id'],
-                                    new_note_id=guard['target_id'], acquire_lock=False,
-                                    stamp_scope=False,
-                                )
-                            except RuntimeError as exc:
-                                if str(exc) == 'collaboration_required':
-                                    raise HTTPException(409, 'collaboration_required') from None
-                                raise HTTPException(409, 'proposal_stale') from None
-                            except LookupError:
-                                raise HTTPException(404, 'Note not found or outside permitted scope') from None
-                            if guard.get('icon'):
-                                icon_row = c.execute(
-                                    'UPDATE notes SET icon=%s WHERE workspace_id=%s AND id=%s RETURNING id',
-                                    (guard['icon'], wid, guard['target_id']),
-                                ).fetchone()
-                                if not icon_row:
-                                    raise HTTPException(409, 'proposal_stale')
-                        elif kind == 'update_page':
-                            try:
-                                store.commit_uploaded_note(
-                                    guard['new_title'], guard['new_body'], uploaded_key,
-                                    connection=c, note_id=guard['note_id'],
-                                    expected=guard['expected_rev'], deleted=False,
-                                    scope=scope, acquire_lock=False, verify_scope=True,
-                                    stamp_scope=False,
-                                )
-                            except RuntimeError as exc:
-                                if str(exc) == 'collaboration_required':
-                                    raise HTTPException(409, 'collaboration_required') from None
-                                raise HTTPException(409, 'proposal_stale') from None
-                            except LookupError:
-                                raise HTTPException(404, 'Note not found or outside permitted scope') from None
-                        elif kind == 'trash_page':
-                            try:
-                                store.commit_uploaded_note(
-                                    guard['title'], guard['body'], uploaded_key,
-                                    connection=c, note_id=guard['note_id'],
-                                    expected=guard['expected_rev'], deleted=True,
-                                    scope=scope, acquire_lock=False, verify_scope=True,
-                                    stamp_scope=False,
-                                )
-                            except RuntimeError as exc:
-                                if str(exc) == 'collaboration_required':
-                                    raise HTTPException(409, 'collaboration_required') from None
-                                raise HTTPException(409, 'proposal_stale') from None
-                            except LookupError:
-                                raise HTTPException(404, 'Note not found or outside permitted scope') from None
-                            meta_row = c.execute(
-                                """UPDATE notes SET deleted_at=now(), deleted_by=%s
-                                   WHERE workspace_id=%s AND id=%s RETURNING id""",
-                                (uid, wid, guard['note_id']),
-                            ).fetchone()
-                            if not meta_row:
-                                raise HTTPException(409, 'proposal_stale')
-                            c.execute(
-                                'UPDATE share_links SET revoked=true WHERE note_id=%s AND NOT revoked',
-                                (guard['note_id'],),
+                        preflight_spec = _upload_spec(env['kind'], plan)
+                    if preflight_spec is not None:
+                        try:
+                            _, uploaded_key = store.upload_note_object(
+                                preflight_spec['target_id'], preflight_spec['rev'],
+                                preflight_spec['body'], ledger=uploads,
                             )
-                        elif kind == 'move_page':
-                            moved = c.execute(
-                                """UPDATE notes SET parent_id=%s
-                                   WHERE workspace_id=%s AND id=%s AND NOT deleted AND rev=%s
-                                     AND parent_id IS NOT DISTINCT FROM %s RETURNING id""",
-                                (guard['new_parent_id'], wid, guard['note_id'],
-                                 guard['expected_rev'], guard['old_parent_id']),
-                            ).fetchone()
-                            if not moved:
-                                raise HTTPException(409, 'proposal_stale')
-                        elif kind == 'create_database':
-                            try:
-                                props_json = _json_dump(guard['properties'])
-                            except (TypeError, ValueError):
-                                raise HTTPException(409, 'proposal_stale') from None
-                            created_db = c.execute(
-                                """INSERT INTO workspace_databases(
-                                     id, workspace_id, name, icon, description, properties,
-                                     default_view, created_by)
-                                   VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s) RETURNING id""",
-                                (guard['new_database_id'], wid, guard['name'], guard['icon'],
-                                 guard['description'], props_json, guard['default_view'], uid),
-                            ).fetchone()
-                            if not created_db:
-                                raise HTTPException(409, 'proposal_stale')
-                        elif kind == 'add_database_property':
-                            try:
-                                new_props_json = _json_dump(guard['new_properties'])
-                                old_props_json = _json_dump(guard['old_properties'])
-                            except (TypeError, ValueError):
-                                raise HTTPException(409, 'proposal_stale') from None
-                            updated_db = c.execute(
-                                """UPDATE workspace_databases SET properties=%s::jsonb, updated=now()
-                                   WHERE workspace_id=%s AND id=%s AND properties=%s::jsonb RETURNING id""",
-                                (new_props_json, wid, guard['database_id'], old_props_json),
-                            ).fetchone()
-                            if not updated_db:
-                                raise HTTPException(409, 'proposal_stale')
-                        elif kind == 'create_database_row':
-                            pos_row = c.execute(
-                                """SELECT COALESCE(MAX(position), -1) + 1 AS next_pos
-                                   FROM database_rows WHERE database_id=%s AND workspace_id=%s""",
-                                (guard['database_id'], wid),
-                            ).fetchone()
-                            if int(pos_row['next_pos']) != guard['position']:
-                                raise HTTPException(409, 'proposal_stale')
-                            try:
-                                vals_json = _json_dump(guard['values'])
-                            except (TypeError, ValueError):
-                                raise HTTPException(409, 'proposal_stale') from None
-                            created_row = c.execute(
-                                """INSERT INTO database_rows(
-                                     id, database_id, workspace_id, title, icon, cover, values, position)
-                                   VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s) RETURNING id""",
-                                (guard['row_id'], guard['database_id'], wid, guard['title'],
-                                 guard['icon'], guard['cover'], vals_json, guard['position']),
-                            ).fetchone()
-                            if not created_row:
-                                raise HTTPException(409, 'proposal_stale')
-                            touched = c.execute(
-                                'UPDATE workspace_databases SET updated=now() WHERE workspace_id=%s AND id=%s RETURNING id',
-                                (wid, guard['database_id']),
-                            ).fetchone()
-                            if not touched:
-                                raise HTTPException(409, 'proposal_stale')
-                        elif kind == 'update_database_row':
-                            try:
-                                vals_json = _json_dump(guard['values'])
-                            except (TypeError, ValueError):
-                                raise HTTPException(409, 'proposal_stale') from None
-                            updated_row = c.execute(
-                                """UPDATE database_rows
-                                   SET title=%s, icon=%s, cover=%s, values=%s::jsonb, updated=now()
-                                   WHERE id=%s AND database_id=%s AND workspace_id=%s RETURNING id""",
-                                (guard['title'], guard['icon'], guard['cover'], vals_json,
-                                 guard['row_id'], guard['database_id'], wid),
-                            ).fetchone()
-                            if not updated_row:
-                                raise HTTPException(409, 'proposal_stale')
-                            touched = c.execute(
-                                'UPDATE workspace_databases SET updated=now() WHERE workspace_id=%s AND id=%s RETURNING id',
-                                (wid, guard['database_id']),
-                            ).fetchone()
-                            if not touched:
-                                raise HTTPException(409, 'proposal_stale')
-                        elif kind == 'delete_database_row':
-                            deleted_row = c.execute(
-                                """DELETE FROM database_rows
-                                   WHERE id=%s AND database_id=%s AND workspace_id=%s RETURNING id""",
-                                (guard['row_id'], guard['database_id'], wid),
-                            ).fetchone()
-                            if not deleted_row:
-                                raise HTTPException(409, 'proposal_stale')
+                        except Exception:
+                            if uploads:
+                                store.cleanup_note_objects(uploads)
+                                uploads = []
+                            raise HTTPException(503, 'action_unavailable') from None
+
+                with db() as c:
+                    c.execute("SET LOCAL lock_timeout = '3000ms'")
+                    c.execute("SET LOCAL statement_timeout = '4000ms'")
+                    c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+                    scope.authenticate(c)
+                    scope.member(c)
+                    scope.can_create(c)
+                    chat_outbox.insertion_lock(c, sid)
+                    if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                        raise HTTPException(404, 'Proposal not found')
+                    parent_row = c.execute(
+                        """SELECT * FROM chat_turn_commits
+                           WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s
+                           FOR UPDATE""",
+                        (uid, wid, sid, turn_id),
+                    ).fetchone()
+                    if not parent_row:
+                        raise HTTPException(404, 'Proposal not found')
+                    if parent_row['status'] == 'pending_projection':
+                        raise HTTPException(409, 'proposal_not_projected')
+                    if parent_row['status'] in ('deleted', 'legacy') or parent_row['status'] != 'projected':
+                        raise HTTPException(404, 'Proposal not found')
+                    locked = c.execute(
+                        """SELECT * FROM agent_action_proposals
+                           WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                             AND turn_id=%s AND proposal_id=%s FOR UPDATE""",
+                        (uid, wid, sid, turn_id, pid),
+                    ).fetchone()
+                    if not locked:
+                        raise HTTPException(404, 'Proposal not found')
+                    now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
+                    status = _logical_status(locked['status'], locked['expires_at'], now_row['now'])
+                    if status in ('expired', 'cancelled'):
+                        raise HTTPException(410, 'proposal_expired')
+                    if status in ('approved', 'rejected'):
+                        if (status == 'approved' and decision == 'approve') or (
+                                status == 'rejected' and decision == 'reject'):
+                            result_ref = _proposal_ref(locked, status)
+                            scope.stamp(c)
                         else:
-                            raise HTTPException(503, 'action_unavailable')
-                        terminal_update = c.execute(
-                            """UPDATE agent_action_proposals
-                               SET status='approved', decided_at=clock_timestamp(), payload=NULL
-                               WHERE user_id=%s AND workspace_id=%s AND session_id=%s
-                                 AND turn_id=%s AND proposal_id=%s AND status='pending'
-                                 AND expires_at>clock_timestamp()
-                               RETURNING proposal_id""",
-                            (uid, wid, sid, turn_id, pid),
-                        ).fetchone()
-                        if not terminal_update:
                             raise HTTPException(409, 'proposal_already_decided')
-                        scope.stamp(c)
-                        commit_attempted = True
-                        linked_applied = True
-                        result_ref = _proposal_ref(locked, 'approved')
-            if not linked_applied and uploads:
-                store.cleanup_note_objects(uploads)
-                uploads = []
-            return result_ref
-        except HTTPException:
-            if commit_attempted and uploads:
-                store.log_ambiguous_commit('policy_lock_proposal_apply')
-            elif uploads:
-                store.cleanup_note_objects(uploads)
-            if scope.state is not None and commit_attempted:
-                scope.state['policy_lock_deadline'] = 0.0
-            raise
-        except (TimeoutError, LockNotAvailable, QueryCanceled, OperationalError, DatabaseError):
-            if commit_attempted and uploads:
-                store.log_ambiguous_commit('policy_lock_proposal_apply')
-            elif uploads:
-                store.cleanup_note_objects(uploads)
-            if scope.state is not None:
-                scope.state['policy_lock_deadline'] = 0.0
-            raise HTTPException(503, 'action_unavailable', headers={'Retry-After': '5'}) from None
-        except (chat_outbox.OutboxUnavailable, chat_outbox.OutboxCorrupt,
-                chat_outbox.OutboxDataError, InvalidToken):
-            if commit_attempted and uploads:
-                store.log_ambiguous_commit('policy_lock_proposal_apply')
-            elif uploads:
-                store.cleanup_note_objects(uploads)
-            raise HTTPException(503, 'action_unavailable') from None
-        except ValueError:
-            if commit_attempted and uploads:
-                store.log_ambiguous_commit('policy_lock_proposal_apply')
-            elif uploads:
-                store.cleanup_note_objects(uploads)
-            raise HTTPException(409, 'proposal_stale') from None
-        except Exception:
-            if commit_attempted and uploads:
-                store.log_ambiguous_commit('policy_lock_proposal_apply')
-            elif uploads:
-                store.cleanup_note_objects(uploads)
-            raise HTTPException(503, 'action_unavailable') from None
+                    elif status != 'pending':
+                        raise HTTPException(503, 'action_unavailable')
+                    else:
+                        if decision == 'reject':
+                            updated = c.execute(
+                                """UPDATE agent_action_proposals
+                                   SET status='rejected', decided_at=clock_timestamp(), payload=NULL
+                                   WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                     AND turn_id=%s AND proposal_id=%s AND status='pending'
+                                     AND expires_at>clock_timestamp()
+                                   RETURNING proposal_id""",
+                                (uid, wid, sid, turn_id, pid),
+                            ).fetchone()
+                            if not updated:
+                                raise HTTPException(409, 'proposal_already_decided')
+                            scope.stamp(c)
+                            commit_attempted = True
+                            linked_applied = True
+                            result_ref = _proposal_ref(locked, 'rejected')
+                        else:
+                            locked_joined = _load_scoped_proposal(c, uid, wid, sid, pid, turn_id)
+                            if not locked_joined or _snapshot_key(locked_joined) != preflight_snapshot:
+                                raise HTTPException(409, 'proposal_stale')
+                            if _as_bytes(locked['payload']) != (preflight_snapshot[6] if preflight_snapshot else None):
+                                raise HTTPException(409, 'proposal_stale')
+                            _validate_turn_authorization(scope, c, turn_payload)
+                            kind = env['kind']
+                            args = env['args']
+                            if kind == 'create_page':
+                                parent_id = args['parent_id']
+                                if parent_id is not None:
+                                    c.execute(
+                                        'SELECT id FROM notes WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                        (wid, parent_id),
+                                    ).fetchone()
+                            elif kind in ('update_page', 'trash_page'):
+                                c.execute(
+                                    'SELECT id FROM notes WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                    (wid, args['note_id']),
+                                ).fetchone()
+                            elif kind == 'move_page':
+                                ids = [args['note_id']]
+                                if args['parent_id'] is not None:
+                                    ids.append(args['parent_id'])
+                                c.execute(
+                                    'SELECT id FROM notes WHERE workspace_id=%s AND id=ANY(%s::uuid[]) ORDER BY id FOR UPDATE',
+                                    (wid, ids),
+                                ).fetchall()
+                            elif kind in ('add_database_property', 'create_database_row'):
+                                c.execute(
+                                    'SELECT id FROM workspace_databases WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                    (wid, args['database_id']),
+                                ).fetchone()
+                            elif kind in ('update_database_row', 'delete_database_row'):
+                                c.execute(
+                                    'SELECT id FROM workspace_databases WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                    (wid, args['database_id']),
+                                ).fetchone()
+                                c.execute(
+                                    """SELECT id FROM database_rows
+                                       WHERE workspace_id=%s AND database_id=%s AND id=%s FOR UPDATE""",
+                                    (wid, args['database_id'], args['row_id']),
+                                ).fetchone()
+                            try:
+                                plan = prepare_action(c, scope, kind, args, env['new_entity_id'])
+                            except ValueError:
+                                raise HTTPException(409, 'proposal_stale') from None
+                            locked_digest = plan_digest(plan)
+                            if not hmac.compare_digest(locked_digest, env['preview_sha256']):
+                                raise HTTPException(409, 'proposal_stale')
+                            if plan['source_ids'] != env['source_ids']:
+                                raise HTTPException(409, 'proposal_stale')
+                            locked_spec = _upload_spec(kind, plan)
+                            if locked_spec != preflight_spec:
+                                raise HTTPException(409, 'proposal_stale')
+                            if locked_spec is not None:
+                                if not uploads or len(uploads) != 1 or not uploaded_key:
+                                    raise HTTPException(503, 'action_unavailable')
+                            guard = plan['guard']
+                            if kind == 'create_page':
+                                try:
+                                    store.commit_uploaded_note(
+                                        guard['title'], guard['body'], uploaded_key,
+                                        connection=c, scope=scope, parent_id=guard['parent_id'],
+                                        new_note_id=guard['target_id'], acquire_lock=False,
+                                        stamp_scope=False,
+                                    )
+                                except RuntimeError as exc:
+                                    if str(exc) == 'collaboration_required':
+                                        raise HTTPException(409, 'collaboration_required') from None
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                except LookupError:
+                                    raise HTTPException(404, 'Note not found or outside permitted scope') from None
+                                if guard.get('icon'):
+                                    icon_row = c.execute(
+                                        'UPDATE notes SET icon=%s WHERE workspace_id=%s AND id=%s RETURNING id',
+                                        (guard['icon'], wid, guard['target_id']),
+                                    ).fetchone()
+                                    if not icon_row:
+                                        raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'update_page':
+                                try:
+                                    store.commit_uploaded_note(
+                                        guard['new_title'], guard['new_body'], uploaded_key,
+                                        connection=c, note_id=guard['note_id'],
+                                        expected=guard['expected_rev'], deleted=False,
+                                        scope=scope, acquire_lock=False, verify_scope=True,
+                                        stamp_scope=False,
+                                    )
+                                except RuntimeError as exc:
+                                    if str(exc) == 'collaboration_required':
+                                        raise HTTPException(409, 'collaboration_required') from None
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                except LookupError:
+                                    raise HTTPException(404, 'Note not found or outside permitted scope') from None
+                            elif kind == 'trash_page':
+                                try:
+                                    store.commit_uploaded_note(
+                                        guard['title'], guard['body'], uploaded_key,
+                                        connection=c, note_id=guard['note_id'],
+                                        expected=guard['expected_rev'], deleted=True,
+                                        scope=scope, acquire_lock=False, verify_scope=True,
+                                        stamp_scope=False,
+                                    )
+                                except RuntimeError as exc:
+                                    if str(exc) == 'collaboration_required':
+                                        raise HTTPException(409, 'collaboration_required') from None
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                except LookupError:
+                                    raise HTTPException(404, 'Note not found or outside permitted scope') from None
+                                meta_row = c.execute(
+                                    """UPDATE notes SET deleted_at=now(), deleted_by=%s
+                                       WHERE workspace_id=%s AND id=%s RETURNING id""",
+                                    (uid, wid, guard['note_id']),
+                                ).fetchone()
+                                if not meta_row:
+                                    raise HTTPException(409, 'proposal_stale')
+                                c.execute(
+                                    'UPDATE share_links SET revoked=true WHERE note_id=%s AND NOT revoked',
+                                    (guard['note_id'],),
+                                )
+                            elif kind == 'move_page':
+                                moved = c.execute(
+                                    """UPDATE notes SET parent_id=%s
+                                       WHERE workspace_id=%s AND id=%s AND NOT deleted AND rev=%s
+                                         AND parent_id IS NOT DISTINCT FROM %s RETURNING id""",
+                                    (guard['new_parent_id'], wid, guard['note_id'],
+                                     guard['expected_rev'], guard['old_parent_id']),
+                                ).fetchone()
+                                if not moved:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'create_database':
+                                try:
+                                    props_json = _json_dump(guard['properties'])
+                                except (TypeError, ValueError):
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                created_db = c.execute(
+                                    """INSERT INTO workspace_databases(
+                                         id, workspace_id, name, icon, description, properties,
+                                         default_view, created_by)
+                                       VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s) RETURNING id""",
+                                    (guard['new_database_id'], wid, guard['name'], guard['icon'],
+                                     guard['description'], props_json, guard['default_view'], uid),
+                                ).fetchone()
+                                if not created_db:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'add_database_property':
+                                try:
+                                    new_props_json = _json_dump(guard['new_properties'])
+                                    old_props_json = _json_dump(guard['old_properties'])
+                                except (TypeError, ValueError):
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                updated_db = c.execute(
+                                    """UPDATE workspace_databases SET properties=%s::jsonb, updated=now()
+                                       WHERE workspace_id=%s AND id=%s AND properties=%s::jsonb RETURNING id""",
+                                    (new_props_json, wid, guard['database_id'], old_props_json),
+                                ).fetchone()
+                                if not updated_db:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'create_database_row':
+                                pos_row = c.execute(
+                                    """SELECT COALESCE(MAX(position), -1) + 1 AS next_pos
+                                       FROM database_rows WHERE database_id=%s AND workspace_id=%s""",
+                                    (guard['database_id'], wid),
+                                ).fetchone()
+                                if int(pos_row['next_pos']) != guard['position']:
+                                    raise HTTPException(409, 'proposal_stale')
+                                try:
+                                    vals_json = _json_dump(guard['values'])
+                                except (TypeError, ValueError):
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                created_row = c.execute(
+                                    """INSERT INTO database_rows(
+                                         id, database_id, workspace_id, title, icon, cover, values, position)
+                                       VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s) RETURNING id""",
+                                    (guard['row_id'], guard['database_id'], wid, guard['title'],
+                                     guard['icon'], guard['cover'], vals_json, guard['position']),
+                                ).fetchone()
+                                if not created_row:
+                                    raise HTTPException(409, 'proposal_stale')
+                                touched = c.execute(
+                                    'UPDATE workspace_databases SET updated=now() WHERE workspace_id=%s AND id=%s RETURNING id',
+                                    (wid, guard['database_id']),
+                                ).fetchone()
+                                if not touched:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'update_database_row':
+                                try:
+                                    vals_json = _json_dump(guard['values'])
+                                except (TypeError, ValueError):
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                updated_row = c.execute(
+                                    """UPDATE database_rows
+                                       SET title=%s, icon=%s, cover=%s, values=%s::jsonb, updated=now()
+                                       WHERE id=%s AND database_id=%s AND workspace_id=%s RETURNING id""",
+                                    (guard['title'], guard['icon'], guard['cover'], vals_json,
+                                     guard['row_id'], guard['database_id'], wid),
+                                ).fetchone()
+                                if not updated_row:
+                                    raise HTTPException(409, 'proposal_stale')
+                                touched = c.execute(
+                                    'UPDATE workspace_databases SET updated=now() WHERE workspace_id=%s AND id=%s RETURNING id',
+                                    (wid, guard['database_id']),
+                                ).fetchone()
+                                if not touched:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'delete_database_row':
+                                deleted_row = c.execute(
+                                    """DELETE FROM database_rows
+                                       WHERE id=%s AND database_id=%s AND workspace_id=%s RETURNING id""",
+                                    (guard['row_id'], guard['database_id'], wid),
+                                ).fetchone()
+                                if not deleted_row:
+                                    raise HTTPException(409, 'proposal_stale')
+                            else:
+                                raise HTTPException(503, 'action_unavailable')
+                            terminal_update = c.execute(
+                                """UPDATE agent_action_proposals
+                                   SET status='approved', decided_at=clock_timestamp(), payload=NULL
+                                   WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                     AND turn_id=%s AND proposal_id=%s AND status='pending'
+                                     AND expires_at>clock_timestamp()
+                                   RETURNING proposal_id""",
+                                (uid, wid, sid, turn_id, pid),
+                            ).fetchone()
+                            if not terminal_update:
+                                raise HTTPException(409, 'proposal_already_decided')
+                            scope.stamp(c)
+                            commit_attempted = True
+                            linked_applied = True
+                            result_ref = _proposal_ref(locked, 'approved')
+                if not linked_applied and uploads:
+                    store.cleanup_note_objects(uploads)
+                    uploads = []
+                return result_ref
+            except HTTPException:
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                if scope.state is not None and commit_attempted:
+                    scope.state['policy_lock_deadline'] = 0.0
+                raise
+            except (TimeoutError, LockNotAvailable, QueryCanceled, OperationalError, DatabaseError):
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                if scope.state is not None:
+                    scope.state['policy_lock_deadline'] = 0.0
+                raise HTTPException(503, 'action_unavailable', headers={'Retry-After': '5'}) from None
+            except (chat_outbox.OutboxUnavailable, chat_outbox.OutboxCorrupt,
+                    chat_outbox.OutboxDataError, InvalidToken):
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                raise HTTPException(503, 'action_unavailable') from None
+            except ValueError:
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                raise HTTPException(409, 'proposal_stale') from None
+            except Exception:
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                raise HTTPException(503, 'action_unavailable') from None
+        return await asyncio.to_thread(decide)
