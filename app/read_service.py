@@ -44,11 +44,6 @@ def read_note(nid,ids=None):
     if hasattr(ids,'require'):ids.require(nid)
     return n
 def graph_data(ids=None):
-    with graph() as g:
-        visible=ids.ids() if hasattr(ids,'ids') else list(ids or [])
-        ns,_,_=g.execute_query('MATCH (n:Note) WHERE n.id IN $ids RETURN n.id AS id,n.title AS title LIMIT 5000',ids=visible)
-        es,_,_=g.execute_query('MATCH (a:Note)-[:LINKS]->(b:Note) WHERE a.id IN $ids AND b.id IN $ids RETURN a.id AS source,b.id AS target,a.rev AS source_rev,b.rev AS target_rev LIMIT 20000',ids=visible)
-        extras,_,_=g.execute_query('MATCH (a:Note)-[r:RELATED|MANUAL_RELATED]->(b:Note) WHERE a.id IN $ids AND b.id IN $ids RETURN a.id AS source,b.id AS target,type(r) AS kind,r.policy_rev AS policy_rev,r.manual_rev AS manual_rev LIMIT 20000',ids=visible)
     suffix,params=allowed_sql(ids)
     with db() as c:
         canonical=visible_notes(c,ids)
@@ -59,15 +54,19 @@ def graph_data(ids=None):
     valid={}
     for d in derived:
         source,target=str(d['source']),str(d['target']);sm=manual.get(source,{});tm=manual.get(target,{})
-        if live[source]==d['source_rev'] and live[target]==d['target_rev'] and d['provenance'].get('manual_rev',0)==sm.get('rev',0) and d['provenance'].get('target_manual_rev',0)==tm.get('rev',0) and target not in sm.get('suppressions',{}).get('related',[]):valid[(source,target)]=d
-    indexed={(e['source'],e['target']) for e in es if live.get(e['source'])==e['source_rev'] and live.get(e['target'])==e['target_rev']}
-    edges=[edge for edge in scoped_wikilinks(canonical) if (edge['source'],edge['target']) in indexed]
-    for e in extras:
-        a,b=e['source'],e['target']
-        if a not in live or b not in live:continue
-        if e['kind']=='RELATED' and (a,b) in valid and e['policy_rev']==policy['rev']:edges.append({'source':a,'target':b,'kind':'automatic','provenance':valid[(a,b)]['provenance']})
-        if e['kind']=='MANUAL_RELATED' and e['manual_rev']==manual.get(a,{}).get('rev') and b in {str(x) for x in manual.get(a,{}).get('related',[])}:edges.append({'source':a,'target':b,'kind':'manual_related'})
-    return {'nodes':[{'id':n['id'],'title':canonical[n['id']]['title']} for n in ns if n['id'] in live],'edges':edges}
+        if canonical[source]['workspace_id']==canonical[target]['workspace_id'] and live[source]==d['source_rev'] and live[target]==d['target_rev'] and d['provenance'].get('manual_rev',0)==sm.get('rev',0) and d['provenance'].get('target_manual_rev',0)==tm.get('rev',0) and target not in sm.get('suppressions',{}).get('related',[]):valid[(source,target)]=d
+    # Source wiki graph does not depend on worker progress, a model or Neo4j.
+    edges=scoped_wikilinks(canonical)
+    for (a,b),relation in valid.items():
+        edges.append({'source':a,'target':b,'kind':'automatic','provenance':relation['provenance']})
+    for a,annotation in manual.items():
+        for b in annotation['related']:
+            b=str(b)
+            if b in live and canonical[a]['workspace_id']==canonical[b]['workspace_id']:
+                edges.append({'source':a,'target':b,'kind':'manual_related'})
+    node_ids=set(list(canonical)[:5000])
+    return {'nodes':[{'id':nid,'title':note['title']} for nid,note in canonical.items() if nid in node_ids],
+            'edges':[edge for edge in edges if edge['source'] in node_ids and edge['target'] in node_ids][:20000]}
 def backlinks(nid,ids=None):
     read_note(nid,ids)
     data=graph_data(ids);sources={e['source'] for e in data['edges'] if e['target']==str(nid)}
@@ -93,6 +92,12 @@ def baseline_search(q,mode='keyword',ids=None):
     q=normalize(q)
     if not q or len(q)>500:raise ValueError('Search requires 1–500 characters')
     if mode not in ['keyword','semantic','hybrid']:raise ValueError('Unknown search mode')
+    if mode!='keyword':
+        hits=search_notes(q,mode,ids,expand=False)
+        unique={}
+        for hit in hits:
+            if hit['id'] not in unique:unique[hit['id']]={k:hit[k] for k in ('id','title','score')}
+        return list(unique.values())
     results={};suffix,params=allowed_sql(ids)
     with db() as c:
         if mode in ['keyword','hybrid']:
@@ -110,19 +115,73 @@ def baseline_search(q,mode='keyword',ids=None):
 
 class SearchResults(list):
     semantic_available=True
+
+def generation_ready(c,ids,model):
+    suffix,params=allowed_sql(ids,'n.id')
+    return not c.execute('''SELECT EXISTS(SELECT 1 FROM notes n LEFT JOIN knowledge_state k ON k.note_id=n.id
+      LEFT JOIN index_generation_heads h ON h.workspace_id=n.workspace_id LEFT JOIN index_generations g ON g.id=h.generation_id
+      WHERE NOT n.deleted'''+suffix+''' AND (n.indexed<>n.rev OR k.revision IS DISTINCT FROM n.rev OR k.model_version IS DISTINCT FROM %s
+      OR g.model_version IS DISTINCT FROM %s OR g.status IS DISTINCT FROM 'published')) AS incomplete''',params+[model,model]).fetchone()['incomplete']
+
+def published_heads(c,ids):
+    suffix,params=allowed_sql(ids,'n.id')
+    return {str(r['workspace_id']):str(r['generation_id']) for r in c.execute('''SELECT DISTINCT n.workspace_id,h.generation_id
+      FROM notes n JOIN index_generation_heads h ON h.workspace_id=n.workspace_id WHERE NOT n.deleted'''+suffix,params)}
+
+def query_profile(c,ids):
+    suffix,params=allowed_sql(ids,'n.id')
+    profiles=[r['batch_size'] for r in c.execute('''SELECT DISTINCT g.batch_size FROM notes n
+      JOIN index_generation_heads h ON h.workspace_id=n.workspace_id JOIN index_generations g ON g.id=h.generation_id
+      WHERE NOT n.deleted AND g.status='published' '''+suffix,params)]
+    if len(profiles)>1:raise RuntimeError('mixed_query_profiles')
+    return profiles[0] if profiles else None
+
+def canonical_lexical(q,ids):
+    """Cold-cache lexical fallback. Filter canonical sources before scoring."""
+    from .chunking import sections
+    tokens=re.findall(r'\w+',q.lower())[:12] or [q.lower()]
+    suffix,params=allowed_sql(ids)
+    patterns=['%'+t.replace('\\','\\\\').replace('%','\\%').replace('_','\\_')+'%' for t in tokens]
+    with db() as c:
+        notes=c.execute("SELECT id,title,body,rev,workspace_id FROM notes WHERE NOT deleted"+suffix+" AND lower(title || ' ' || body) LIKE ANY(%s) ORDER BY id LIMIT 200",params+[patterns]).fetchall()
+    ranked=[]
+    for note in notes:
+        for part,chunk in enumerate(sections(note['body'])):
+            score=sum(chunk['content'].lower().count(t)+2*chunk['heading'].lower().count(t)+3*note['title'].lower().count(t) for t in tokens)
+            if not score:continue
+            nid=str(note['id'])
+            ranked.append({'id':nid,'title':note['title'],'score':score,'snippet':chunk['content'][:420],'passage':chunk['content'],
+                'revision':note['rev'],'anchor':chunk['anchor'],'heading':chunk['heading'],'start_line':chunk['start_line'],'end_line':chunk['end_line'],
+                'citation_id':f"wiki:{nid}:r{note['rev']}:{chunk['anchor']}:{part}:{chunk['content_hash'][:12]}",
+                'content_hash':chunk['content_hash'],'model_version':'canonical-source-v1','retrieval':['lexical'],
+                'url':'/?'+('workspace='+ids.principal.workspace_id+'&' if hasattr(ids,'principal') else '')+'note='+nid+'&rev='+str(note['rev'])+'&anchor='+quote(chunk['anchor'])})
+    with db() as c:
+        live={str(n['id']):n['rev'] for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted'+allowed_sql(ids)[0],allowed_sql(ids)[1])}
+    result=SearchResults([hit for hit in sorted(ranked,key=lambda h:(-h['score'],h['id'],h['start_line'])) if live.get(hit['id'])==hit['revision']][:20])
+    result.semantic_available=False
+    return result
+
 def search_notes(q,mode='keyword',ids=None,expand=True):
     q=normalize(q)
     if not q or len(q)>500:raise ValueError('Search requires 1–500 characters')
     if mode not in ['keyword','semantic','hybrid']:raise ValueError('Unknown search mode')
+    if mode=='keyword':return canonical_lexical(q,ids)
+    fallback=canonical_lexical(q,ids) if mode=='hybrid' else []
     available=True
     try:
-        query_vector=vector(embed(q,query=True)) if mode!='keyword' else None
-        version=embedding_version()
+        with db() as c:profile=query_profile(c,ids)
+        if profile is None:raise RuntimeError('published_generation_unavailable')
+        version=embedding_version(profile=profile)
+        with db() as c:
+            ready=generation_ready(c,ids,version)
+            heads=published_heads(c,ids)
+        if not ready:raise RuntimeError('index_generation_unavailable')
+        query_vector=vector(embed(q,query=True,model_version=version,profile=profile))
     except Exception:
         if mode=='semantic':raise HTTPException(503,'Local semantic index unavailable')
-        available=False;query_vector=None;version=None;mode='keyword'
+        return canonical_lexical(q,ids)
     suffix,params=allowed_sql(ids,'n.id');ranked={}
-    select='SELECT r.*,n.title FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id WHERE NOT n.deleted AND r.rev=n.rev AND (%s::text IS NULL OR r.model_version=%s)'+suffix
+    select='SELECT r.*,n.title,n.workspace_id FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id WHERE NOT n.deleted AND r.rev=n.rev AND (%s::text IS NULL OR r.model_version=%s)'+suffix
     model_params=[version,version]
     with db() as c:
         if mode in ['keyword','hybrid']:
@@ -165,6 +224,9 @@ def search_notes(q,mode='keyword',ids=None,expand=True):
     # A concurrent edit/delete can only remove a result, never expose old snippets.
     result=SearchResults();result.semantic_available=available
     with db() as c:
+        if not generation_ready(c,ids,version) or published_heads(c,ids)!=heads:
+            if mode=='semantic':raise HTTPException(503,'Local semantic index unavailable')
+            return canonical_lexical(q,ids)
         live={str(n['id']):n['rev'] for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted'+allowed_sql(ids)[0],allowed_sql(ids)[1])}
     for hit in sorted(ranked.values(),key=lambda r:r['score'],reverse=True):
         r=hit['row'];nid=str(r['note_id'])
@@ -172,7 +234,13 @@ def search_notes(q,mode='keyword',ids=None,expand=True):
         content=r['content'];pos=content.lower().find(q.lower());start=max(0,pos-70) if pos>=0 else 0
         result.append({'id':nid,'title':r['title'],'score':hit['score'],'snippet':content[start:start+420],'passage':content,
             'revision':r['rev'],'anchor':r['anchor'],'heading':r['heading'],'start_line':r['start_line'],'end_line':r['end_line'],
-            'citation_id':r['citation_id'],'content_hash':r['content_hash'],'model_version':r['model_version'],'retrieval':hit['methods'],
+            'citation_id':r['citation_id'],'content_hash':r['content_hash'],'model_version':r['model_version'],'index_generation':heads.get(str(r['workspace_id'])),'retrieval':hit['methods'],
             'url':'/?'+('workspace='+ids.principal.workspace_id+'&' if hasattr(ids,'principal') else '')+'note='+nid+'&rev='+str(r['rev'])+'&anchor='+quote(r['anchor'])})
         if len(result)==20:break
+    present={hit['citation_id'] for hit in result}
+    for i,hit in enumerate(fallback):
+        if hit['citation_id'] not in present:
+            result.append(dict(hit,score=.75/(61+i)))
+    result.sort(key=lambda hit:hit['score'],reverse=True)
+    del result[20:]
     return result

@@ -49,3 +49,104 @@ def migrate(c):
         from .owner_setup import migrate_owner_setup
         migrate_owner_setup(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(8)')
+    if 9 not in done:
+        from .collaboration_migration import migrate as migrate_collaboration
+        migrate_collaboration(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(9)')
+    if 10 not in done:
+        from .knowledge_migration import migrate as migrate_knowledge
+        migrate_knowledge(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(10)')
+    # Earlier workspace previews used version 11 for sharing instead of indexes.
+    if 17 not in done:
+        if not c.execute("SELECT to_regclass('index_generations') AS present").fetchone()['present']:
+            from .index_generations import migrate as migrate_generations
+            migrate_generations(c)
+        if 11 not in done:
+            c.execute('INSERT INTO schema_migrations(version) VALUES(11)')
+        from .auth_settings import migrate_auth_and_sharing
+        migrate_auth_and_sharing(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(17)')
+    # Version 12 belongs to artifacts on dev. Older workspace previews
+    # recorded 12 for note appearance, without creating artifact tables.
+    if 12 not in done or 18 not in done:
+        if not c.execute("SELECT to_regclass('artifact_identifiers') AS present").fetchone()['present']:
+            from .artifact_migration import migrate as migrate_artifacts
+            migrate_artifacts(c)
+        if 12 not in done:
+            c.execute('INSERT INTO schema_migrations(version) VALUES(12)')
+    if 13 not in done:
+        from .share_links import migrate_share_links
+        migrate_share_links(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(13)')
+    if 14 not in done:
+        from .plugins_api import migrate_plugins
+        migrate_plugins(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(14)')
+    if 15 not in done:
+        from .agent_api import migrate_agent_settings
+        migrate_agent_settings(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(15)')
+    if 16 not in done:
+        from .databases_api import migrate_databases
+        migrate_databases(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(16)')
+    if 18 not in done:
+        c.execute("""
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS icon text NOT NULL DEFAULT '';
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS cover text NOT NULL DEFAULT '';
+        """)
+        c.execute('INSERT INTO schema_migrations(version) VALUES(18)')
+    if 19 not in done:
+        c.execute('''ALTER TABLE auth_settings ALTER COLUMN signup_enabled SET DEFAULT false;
+          UPDATE auth_settings SET signup_enabled=false WHERE rev=1 AND signup_enabled;
+          CREATE TABLE workspace_plugin_initialization(workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE);
+          INSERT INTO workspace_plugin_initialization SELECT DISTINCT workspace_id FROM workspace_plugins;''')
+        c.execute('INSERT INTO schema_migrations(version) VALUES(19)')
+    if 20 not in done:
+        # Remember the exact invite IDs already issued at removal or demotion.
+        # A reset creates a fresh ID. Other recipients can still use the old link.
+        c.execute("""
+          CREATE TABLE blocked_invite_recipients(
+            link_id uuid REFERENCES share_links(id) ON DELETE CASCADE,
+            user_id uuid REFERENCES app_users(id) ON DELETE CASCADE,
+            PRIMARY KEY(link_id,user_id)
+          );
+        """)
+    if 20 not in done or 21 not in done:
+        c.execute("""
+          CREATE OR REPLACE FUNCTION block_previous_invites() RETURNS trigger LANGUAGE plpgsql AS $$
+          BEGIN
+            -- ON DELETE CASCADE from app_users has no remaining recipient.
+            IF NOT EXISTS(SELECT 1 FROM app_users WHERE id=OLD.user_id) THEN
+              RETURN NULL;
+            END IF;
+            IF TG_OP='UPDATE' THEN
+              IF NEW.role=OLD.role OR NEW.role='owner' OR OLD.role='viewer' THEN
+                RETURN NULL;
+              END IF;
+            END IF;
+            IF TG_TABLE_NAME='workspace_members' THEN
+              INSERT INTO blocked_invite_recipients
+                SELECT id,OLD.user_id FROM share_links WHERE workspace_id=OLD.workspace_id
+                  AND access_mode='invite' AND NOT revoked
+                ON CONFLICT DO NOTHING;
+            ELSE
+              INSERT INTO blocked_invite_recipients
+                SELECT id,OLD.user_id FROM share_links WHERE note_id=OLD.note_id
+                  AND access_mode='invite' AND NOT revoked
+                ON CONFLICT DO NOTHING;
+            END IF;
+            RETURN NULL;
+          END $$;
+        """)
+    if 20 not in done:
+        c.execute("""
+          CREATE TRIGGER block_old_workspace_invites AFTER DELETE OR UPDATE OF role ON workspace_members
+            FOR EACH ROW EXECUTE FUNCTION block_previous_invites();
+          CREATE TRIGGER block_old_page_invites AFTER DELETE OR UPDATE OF role ON note_shares
+            FOR EACH ROW EXECUTE FUNCTION block_previous_invites();
+          INSERT INTO schema_migrations(version) VALUES(20);
+        """)
+    if 21 not in done:
+        c.execute('INSERT INTO schema_migrations(version) VALUES(21)')

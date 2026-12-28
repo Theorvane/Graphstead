@@ -15,5 +15,5 @@
   <rect x="0.75" y="0.75" width="126.5" height="126.5" rx="27.25" stroke="url(#graphstead-favicon-rim)" stroke-width="1.5"/>
   <path d="M28 64L64 28M28 100L100 28M64 100L100 64" stroke="#FFFFFF" stroke-width="13.6" stroke-linecap="round"/>
   <circle cx="28" cy="28" r="7.2" fill="#FFFFFF"/>
-  <circle cx="100" cy="100" r="7.2" fill="#FF6A4D"/>
+  <circle cx="100" cy="100" r="7.2" fill="#FF4D94"/>
 </svg>

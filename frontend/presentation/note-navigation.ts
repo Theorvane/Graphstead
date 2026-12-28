@@ -5,7 +5,11 @@ export function citationLink(citation: Pick<Citation, "id" | "anchor" | "title">
   const target = `id:${citation.id}${citation.anchor ? `#${citation.anchor}` : ""}`;
   // The existing wire parser bounds a wikilink payload to 252 characters.
   // Do not truncate identity/anchor, which would silently change the destination.
-  if (target.length > 249) throw new Error("출처의 섹션 주소가 너무 깁니다.");
+  if (target.length > 249) {
+    throw Object.assign(new Error("Citation anchor is too long"), {
+      code: "CITATION_ANCHOR_TOO_LONG",
+    });
+  }
   const label = citation.title.replace(/[\\\[\]]/g, "\\$&").replace(/[\r\n]/g, " ");
   const budget = 251 - target.length;
   let escaped = "";
