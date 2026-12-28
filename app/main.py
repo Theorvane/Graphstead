@@ -29,7 +29,8 @@ from .workspace_api import mutation
 from psycopg.errors import UniqueViolation
 from .store import (
     db, graph, initialize, save, reindex, embed, vector, normalize, s3, title_ok,
-    s3_client, upload_note_object, commit_uploaded_note, cleanup_note_objects, log_storage_timing,
+    s3_client, upload_note_object, commit_uploaded_note, cleanup_note_objects,
+    log_storage_timing, log_ambiguous_commit,
 )
 
 @contextlib.asynccontextmanager
@@ -226,9 +227,11 @@ def duplicate_note(nid:str,body:dict,row=Depends(write_guard)):
             scope.require(source['parent_id'],'write',c)
     title_ok(source['title'][:200-len(suffix)]+suffix)
     new_id=str(uuid.uuid4())
-    uploaded_client,uploaded_key=upload_note_object(new_id,1,source['body'])
-    lock_started=None
+    uploaded_ledger=[]
+    commit_attempted=False
     try:
+        _uploaded_client,uploaded_key=upload_note_object(new_id,1,source['body'],ledger=uploaded_ledger)
+        lock_started=None
         try:
             with mutation(scope,False) as c:
                 lock_started=time.monotonic()
@@ -259,11 +262,15 @@ def duplicate_note(nid:str,body:dict,row=Depends(write_guard)):
                           (live_source['icon'],live_source['cover'],live_source['restricted'],new_id))
                 c.execute("""INSERT INTO note_grants(note_id,subject_kind,subject_id)
                              SELECT %s,subject_kind,subject_id FROM note_grants WHERE note_id=%s""",(new_id,nid))
+                commit_attempted=True
         finally:
             if lock_started is not None:
                 log_storage_timing('policy_lock_duplicate',lock_started)
     except BaseException:
-        cleanup_note_objects([(uploaded_client,uploaded_key)])
+        if commit_attempted:
+            log_ambiguous_commit('policy_lock_duplicate')
+        else:
+            cleanup_note_objects(uploaded_ledger)
         raise
     return {'id':new_id}
 @app.post('/api/preview')
@@ -427,11 +434,13 @@ async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
         scope.authenticate(c)
         scope.can_create(c)
     client=s3_client()
+    uploaded_ledger=[]
     staged=[]
+    commit_attempted=False
     try:
         for t,b in docs:
             note_id=str(uuid.uuid4())
-            uploaded_client,key=upload_note_object(note_id,1,b,client=client)
+            uploaded_client,key=upload_note_object(note_id,1,b,client=client,ledger=uploaded_ledger)
             staged.append((note_id,t,b,uploaded_client,key))
         lock_started=None
         try:
@@ -450,11 +459,15 @@ async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
                 if c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
                     c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
                 scope.stamp(c)
+                commit_attempted=True
         finally:
             if lock_started is not None:
                 log_storage_timing('policy_lock_import',lock_started)
     except BaseException:
-        cleanup_note_objects([(uploaded_client,key) for _nid,_t,_b,uploaded_client,key in staged])
+        if commit_attempted:
+            log_ambiguous_commit('policy_lock_import')
+        else:
+            cleanup_note_objects(uploaded_ledger)
         raise
     return {'created':ids}
 

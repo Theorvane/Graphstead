@@ -57,6 +57,7 @@ class _UnitDB:
         self.org_enabled = False
         self.access_version = 1
         self.commit_error = None
+        self.commit_exit_error = None
         self.fail_auth_on_commit = False
         self.fail_on_insert_count = 0
 
@@ -93,12 +94,18 @@ class _UnitConnection:
                 self._db.grants,
                 self._db.access_version,
             ) = self._snapshot
+        ambiguous_error = None
+        if exc_type is None and self._is_write and self._db.commit_exit_error is not None:
+            # Simulate server-side COMMIT succeeding before connection drops and driver raises.
+            ambiguous_error = self._db.commit_exit_error
         if self._holds_lock:
             self._db.lock_held = False
             self._holds_lock = False
         if self._entered:
             self._db.open_connections -= 1
             self._entered = False
+        if ambiguous_error is not None:
+            raise ambiguous_error
         return False
 
     @contextlib.contextmanager
@@ -413,28 +420,101 @@ class PolicyLockLifetimeUnitTests(unittest.TestCase):
         self.assertEqual(self.objects, {})
         self.assertEqual(self.unit_db.notes, {})
 
-    def test_import_route_cleans_prior_orphans_on_mid_batch_s3_error(self):
+    def test_import_route_cleans_prior_and_failing_orphans_on_mid_batch_s3_timeout(self):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w') as zf:
             zf.writestr('One.md', 'Body 1')
             zf.writestr('Two.md', 'Body 2')
         archive = buf.getvalue()
 
-        def fail_second(_kw):
+        def store_then_timeout_second(kwargs):
             if len(self.put_events) == 2:
-                raise RuntimeError('s3 transient failure')
+                # Simulate S3 accepting the second PUT before a read timeout drops the response.
+                self.objects[kwargs['Key']] = kwargs['Body']
+                raise TimeoutError('s3 read timeout after server accept')
 
-        self.on_put = fail_second
+        self.on_put = store_then_timeout_second
         with patch.object(store, 'db', self.unit_db.connect), \
                 patch.object(self.main, 'db', self.unit_db.connect), \
                 patch.object(store, 's3', side_effect=self.fake_s3):
             upload = UploadFile(filename='bundle.zip', file=io.BytesIO(archive))
-            with self.assertRaisesRegex(RuntimeError, 's3 transient failure'):
+            with self.assertRaisesRegex(TimeoutError, 's3 read timeout after server accept'):
                 asyncio.run(self.main.import_notes(file=upload, row={'scope': self.scope}))
 
-        self.assertEqual(len(self.deleted_keys), 1)
+        self.assertEqual(len(self.put_events), 2)
+        self.assertEqual(self.deleted_keys, [e['key'] for e in self.put_events])
         self.assertEqual(self.objects, {})
         self.assertEqual(self.unit_db.notes, {})
+
+    def test_save_put_object_accepted_then_timeout_cleans_key_and_preserves_error(self):
+        def store_then_timeout(kwargs):
+            self.objects[kwargs['Key']] = kwargs['Body']
+            raise TimeoutError('s3 response lost after write')
+
+        self.on_put = store_then_timeout
+        self.delete_error = RuntimeError('delete NoSuchKey or network blip')
+        with patch.object(store, 'db', self.unit_db.connect), \
+                patch.object(store, 's3', side_effect=self.fake_s3):
+            with self.assertRaisesRegex(TimeoutError, 's3 response lost after write'):
+                store.save('Timeout Write', 'Body bytes', scope=self.scope)
+
+        self.assertEqual(len(self.put_events), 1)
+        self.assertEqual(self.deleted_keys, [self.put_events[0]['key']])
+        self.assertEqual(self.unit_db.notes, {})
+        self.assertEqual(self.unit_db.versions, [])
+
+    def test_ambiguous_commit_failure_preserves_committed_s3_objects_for_save_duplicate_and_import(self):
+        # 1. Ordinary save(): server commits versions row, then connection drops at COMMIT exit.
+        self.unit_db.commit_exit_error = psycopg.OperationalError('connection lost during COMMIT')
+        with patch.object(store, 'db', self.unit_db.connect), \
+                patch.object(store, 's3', side_effect=self.fake_s3):
+            with self.assertLogs('graphstead.store', level='WARNING') as logs:
+                with self.assertRaisesRegex(psycopg.OperationalError, 'connection lost during COMMIT'):
+                    store.save('Ambiguous Save', 'SECRET_BODY_AMBIGUOUS', scope=self.scope)
+
+        self.assertEqual(self.deleted_keys, [])
+        self.assertEqual(len(self.unit_db.versions), 1)
+        committed_key = self.unit_db.versions[0][3]
+        self.assertIn(committed_key, self.objects)
+        joined = '\n'.join(logs.output)
+        self.assertIn('storage_cleanup_skipped operation=policy_lock_save reason=ambiguous_commit', joined)
+        self.assertNotIn('SECRET_BODY_AMBIGUOUS', joined)
+        self.assertNotIn(committed_key, joined)
+
+        # 2. duplicate_note(): server commits duplicate versions row, then drops at COMMIT exit.
+        src_id = self.unit_db.versions[0][0]
+        with patch.object(store, 'db', self.unit_db.connect), \
+                patch.object(self.main, 'db', self.unit_db.connect), \
+                patch.object(workspace_api, 'db', self.unit_db.connect), \
+                patch.object(store, 's3', side_effect=self.fake_s3):
+            with self.assertLogs('graphstead.store', level='WARNING') as dup_logs:
+                with self.assertRaisesRegex(psycopg.OperationalError, 'connection lost during COMMIT'):
+                    self.main.duplicate_note(src_id, {}, {'scope': self.scope})
+
+        self.assertEqual(self.deleted_keys, [])
+        self.assertEqual(len(self.unit_db.versions), 2)
+        dup_key = self.unit_db.versions[1][3]
+        self.assertIn(dup_key, self.objects)
+        self.assertIn('storage_cleanup_skipped operation=policy_lock_duplicate reason=ambiguous_commit', '\n'.join(dup_logs.output))
+
+        # 3. import_notes(): server commits imported versions rows, then drops at COMMIT exit.
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, 'w') as zf:
+            zf.writestr('ImpA.md', 'Body A')
+            zf.writestr('ImpB.md', 'Body B')
+        with patch.object(store, 'db', self.unit_db.connect), \
+                patch.object(self.main, 'db', self.unit_db.connect), \
+                patch.object(store, 's3', side_effect=self.fake_s3):
+            upload = UploadFile(filename='ambiguous.zip', file=io.BytesIO(buf.getvalue()))
+            with self.assertLogs('graphstead.store', level='WARNING') as imp_logs:
+                with self.assertRaisesRegex(psycopg.OperationalError, 'connection lost during COMMIT'):
+                    asyncio.run(self.main.import_notes(file=upload, row={'scope': self.scope}))
+
+        self.assertEqual(self.deleted_keys, [])
+        self.assertEqual(len(self.unit_db.versions), 4)
+        for row in self.unit_db.versions:
+            self.assertIn(row[3], self.objects)
+        self.assertIn('storage_cleanup_skipped operation=policy_lock_import reason=ambiguous_commit', '\n'.join(imp_logs.output))
 
     def test_policy_boundary_denial_send_times_out_and_closes_connection(self):
         self.assertEqual(access.SEND_TIMEOUT_SECONDS, 30)
@@ -689,6 +769,55 @@ class PolicyLockLifetimePostgresTests(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(deleted_keys, uploaded_keys)
         with self.db() as c:
             self.assertEqual(c.execute('SELECT rev FROM notes WHERE id=%s', (self.nid,)).fetchone()['rev'], 1)
+
+    def test_real_pg_ambiguous_commit_preserves_live_version_and_object(self):
+        real_db = self.db
+        call_count = 0
+        deleted_keys = []
+        uploaded_keys = []
+        base_objects = self.objects
+
+        class TrackingS3:
+            def put_object(self, **kwargs):
+                uploaded_keys.append(kwargs['Key'])
+                base_objects[kwargs['Key']] = kwargs['Body']
+
+            def delete_object(self, **kwargs):
+                deleted_keys.append(kwargs['Key'])
+                base_objects.pop(kwargs['Key'], None)
+
+        class DropAfterCommit:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self._inner
+
+            def __exit__(self, exc_type, exc, tb):
+                result = self._inner.__exit__(exc_type, exc, tb)
+                if exc_type is None:
+                    raise psycopg.OperationalError('connection dropped after server COMMIT')
+                return result
+
+        def flaky_commit_db():
+            nonlocal call_count
+            call_count += 1
+            conn = real_db()
+            # Call 1 is Phase 1 preflight read; Call 2 is Phase 3 SQL commit.
+            return DropAfterCommit(conn) if call_count == 2 else conn
+
+        with patch.object(store, 'db', flaky_commit_db), patch.object(store, 's3', return_value=TrackingS3()):
+            with self.assertRaisesRegex(psycopg.OperationalError, 'connection dropped after server COMMIT'):
+                store.save('Synthetic', 'Committed despite drop', self.nid, 1, scope=self.scope)
+
+        self.assertEqual(len(uploaded_keys), 1)
+        self.assertEqual(deleted_keys, [])
+        self.assertIn(uploaded_keys[0], self.objects)
+        with self.db() as c:
+            row = c.execute('SELECT rev, object_key FROM versions WHERE note_id=%s AND rev=2', (self.nid,)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row['object_key'], uploaded_keys[0])
 
     def test_real_pg_idle_in_transaction_session_timeout_applied(self):
         timeout_ms = storage.idle_in_tx_timeout_ms()

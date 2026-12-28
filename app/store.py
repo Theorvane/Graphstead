@@ -34,6 +34,10 @@ def log_storage_timing(operation, started):
         logger.debug('storage_timing operation=%s elapsed_ms=%.2f', operation, elapsed_ms)
 
 
+def log_ambiguous_commit(operation):
+    logger.warning('storage_cleanup_skipped operation=%s reason=ambiguous_commit', operation)
+
+
 def s3_client(_source_writer=None):
     config = _COLLABORATION_S3_CONFIG if _source_writer is _COLLABORATION_WRITER else _DEFAULT_S3_CONFIG
     return s3(config=config)
@@ -71,16 +75,29 @@ def _validate_note_input(title, body):
     return title
 
 
-def upload_note_object(note_id, rev, body, _source_writer=None, client=None):
-    """Upload immutable note content to a unique S3 key outside any DB lock."""
+def upload_note_object(note_id, rev, body, _source_writer=None, client=None, ledger=None):
+    """Upload immutable note content to a unique S3 key outside any DB lock.
+
+    When `ledger` is provided, `(target_client, key)` is appended BEFORE calling
+    `put_object` so callers retain key ownership if `put_object` raises after
+    the server accepted the write (e.g. read timeout / dropped response).
+    """
     payload = body.encode()
     if len(payload) > 262144:
         raise ValueError('Note exceeds 256 KiB')
     key = f'notes/{note_id}/{rev}-{uuid.uuid4()}.md'
     target_client = client if client is not None else s3_client(_source_writer)
+    if ledger is not None:
+        ledger.append((target_client, key))
     started = time.monotonic()
-    target_client.put_object(Bucket='wiki', Key=key, Body=payload, ContentType='text/markdown; charset=utf-8')
-    log_storage_timing('s3_put_object', started)
+    try:
+        target_client.put_object(Bucket='wiki', Key=key, Body=payload, ContentType='text/markdown; charset=utf-8')
+    except BaseException:
+        if ledger is None:
+            _cleanup_orphan_object(target_client, key)
+        raise
+    finally:
+        log_storage_timing('s3_put_object', started)
     return target_client, key
 
 
@@ -261,11 +278,18 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
         planned_rev = 1
 
     # Phase 2: Write immutable content to a unique key outside any DB transaction/lock.
-    uploaded_client, uploaded_key = upload_note_object(target_id, planned_rev, body, _source_writer=_source_writer)
-
-    # Phase 3: Short SQL-only commit transaction under ExclusiveLock(POLICY_LOCK).
-    lock_started = None
+    # Register key in ledger BEFORE put_object so accepted-then-timed-out writes
+    # are still cleaned up on certain rollback, while ambiguous COMMIT failures
+    # never delete potentially live committed objects.
+    uploaded_ledger = []
+    commit_attempted = False
     try:
+        _uploaded_client, uploaded_key = upload_note_object(
+            target_id, planned_rev, body, _source_writer=_source_writer, ledger=uploaded_ledger
+        )
+
+        # Phase 3: Short SQL-only commit transaction under ExclusiveLock(POLICY_LOCK).
+        lock_started = None
         try:
             with db() as c:
                 if note_id or scope is not None:
@@ -287,12 +311,16 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
                     acquire_lock=False,
                     has_external_connection=False,
                 )
+                commit_attempted = True
             return saved_id
         finally:
             if lock_started is not None:
                 log_storage_timing('policy_lock_save', lock_started)
     except BaseException:
-        cleanup_note_objects([(uploaded_client, uploaded_key)])
+        if commit_attempted:
+            log_ambiguous_commit('policy_lock_save')
+        else:
+            cleanup_note_objects(uploaded_ledger)
         raise
 def reindex():
     with db() as c:
