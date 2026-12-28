@@ -613,11 +613,19 @@ async function checkDisconnect(width, ko, scenario) {
         ? page.waitForResponse((r) => r.request().method() === "GET" && new URL(r.url()).pathname === "/api/agent/settings")
         : null;
     await disconnectBtn.click();
-    if (postLogoutRefresh) assert.equal((await postLogoutRefresh).status(), 200);
+    if (postLogoutRefresh) {
+      assert.equal((await postLogoutRefresh).status(), 200);
+      const connectName = ko ? "연결" : "Connect";
+      await page.waitForFunction((label) => {
+        const row = [...document.querySelectorAll(".agent-provider-row")].find((r) => r.textContent.includes("ChatGPT"));
+        const btn = row && [...row.querySelectorAll("button")].find((b) => b.textContent?.trim() === label);
+        return Boolean(btn && !btn.disabled);
+      }, connectName);
+    }
     if (scenario === "revoke-error" || scenario === "transport-error-revoke") {
       await page.getByText(ko ? "PC에서 로그아웃했습니다. ChatGPT 설정에서 앱 권한을 해제하세요." : "Signed out locally. Revoke access in ChatGPT settings.", { exact: true }).waitFor();
       assert.equal(await codexRow.count(), 1);
-      await codexRow.getByRole("button", { name: ko ? "수정" : "Edit" }).waitFor();
+      await codexRow.getByRole("button", { name: ko ? "수정" : "Edit", exact: true }).waitFor();
       assert.equal(settingsWrites, writesBeforeDisconnect);
     } else if (scenario === "transport-error-still-connected") {
       await page.getByText(ko ? "Codex 호출에 실패했습니다. 로그인과 구독 사용 한도를 확인하세요." : "Check your Codex sign-in and usage limits.", { exact: true }).waitFor();
@@ -630,11 +638,11 @@ async function checkDisconnect(width, ko, scenario) {
       await codexRow.getByText("…", { exact: true }).waitFor();
       assert.equal(await codexRow.getByText(ko ? "미연결" : "Not connected", { exact: true }).count(), 0);
     } else {
-      const connectBtn = codexRow.getByRole("button", { name: ko ? "연결" : "Connect" });
+      const connectBtn = codexRow.getByRole("button", { name: ko ? "연결" : "Connect", exact: true });
       await connectBtn.waitFor();
       assert.equal(await connectBtn.isEnabled(), true);
       await codexRow.getByText(ko ? "미연결" : "Not connected", { exact: true }).waitFor();
-      assert.equal(await codexRow.getByRole("button", { name: ko ? "수정" : "Edit" }).count(), 0);
+      assert.equal(await codexRow.getByRole("button", { name: ko ? "수정" : "Edit", exact: true }).count(), 0);
       assert.equal(await disconnectBtn.count(), 0);
       if (scenario === "pre-register-disconnect") assert.equal(settingsWrites, writesBeforeDisconnect);
     }
