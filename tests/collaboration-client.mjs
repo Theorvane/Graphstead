@@ -27,6 +27,10 @@ const result = await build({
       export {SourceReplica as LocalAdmissionReplica} from './frontend/adapters/web/collaboration-source.ts?local-admission';
       export {reduceSyncState as DropRejectedOnReconnectReducer} from './frontend/application/collaboration-sync-state.ts?drop-rejected';
       export {OfflineOutboxCoordinator as UnleasedOutboxCoordinator} from './frontend/application/collaboration-outbox-service.ts?skip-lease';
+      export {OfflineOutboxCoordinator as SerializedEpochOutboxCoordinator} from './frontend/application/collaboration-outbox-service.ts?serialized-epoch';
+      export {OfflineOutboxCoordinator as UncaughtTransportOutboxCoordinator} from './frontend/application/collaboration-outbox-service.ts?uncaught-transport';
+      export {OfflineOutboxCoordinator as PrematureDismissOutboxCoordinator} from './frontend/application/collaboration-outbox-service.ts?premature-dismiss';
+      export {OfflineOutboxCoordinator as UncheckedPostSaveLeaseCoordinator} from './frontend/application/collaboration-outbox-service.ts?skip-post-save-lease';
       export {createCollaborationFeatureGuard as RelaxedViewerGuard} from './frontend/application/collaboration-feature-guard.ts?relax-viewer';
       export * as Y from 'yjs';`,
     resolveDir: root,
@@ -67,6 +71,56 @@ const result = await build({
       source=source.replace(
         'if (this.tabs && this.guard.canUseMultiTabLease().allowed) {',
         'if (false && this.tabs && this.guard.canUseMultiTabLease().allowed) {',
+      );
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?serialized-epoch$/},args=>({path:resolve(root,args.path.replace(/\?serialized-epoch$/,'')),namespace:'serialized-epoch'}));
+    builder.onLoad({filter:/.*/,namespace:'serialized-epoch'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      const target = '  async handleEpochChanged(\n    reason: string,\n    canonicalRevision?: number,\n    broadcast = true,\n  ): Promise<SyncStateSnapshot> {\n    this.markEpochChangedSynchronously(reason, canonicalRevision, broadcast);';
+      assert.ok(source.includes(target));
+      source=source.replace(
+        target,
+        '  async handleEpochChanged(\n    reason: string,\n    canonicalRevision?: number,\n    broadcast = true,\n  ): Promise<SyncStateSnapshot> {\n    return this.serialize(async () => {\n    this.markEpochChangedSynchronously(reason, canonicalRevision, broadcast);',
+      );
+      const endTarget = '    if (!this.isPermissionLost() && this.guard.flags.offlineOutboxEnabled && this.consented()) {\n      await this.persistCurrent().catch(() => undefined);\n    }\n    return this.stateSnapshot;\n  }';
+      assert.ok(source.includes(endTarget));
+      source=source.replace(
+        endTarget,
+        '    if (!this.isPermissionLost() && this.guard.flags.offlineOutboxEnabled && this.consented()) {\n      await this.persistCurrent().catch(() => undefined);\n    }\n    return this.stateSnapshot;\n    });\n  }',
+      );
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?uncaught-transport$/},args=>({path:resolve(root,args.path.replace(/\?uncaught-transport$/,'')),namespace:'uncaught-transport'}));
+    builder.onLoad({filter:/.*/,namespace:'uncaught-transport'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      const target = '          let outcome: OutboxTransportOutcome;\n          try {\n            outcome = await this.transport.sendOperation(inFlightEntry.operation, leaseToken);\n          } catch (error) {';
+      assert.ok(source.includes(target));
+      source=source.replace(
+        target,
+        '          let outcome: OutboxTransportOutcome;\n          try {\n            outcome = await this.transport.sendOperation(inFlightEntry.operation, leaseToken);\n          } catch (error) {\n            throw error;',
+      );
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?premature-dismiss$/},args=>({path:resolve(root,args.path.replace(/\?premature-dismiss$/,'')),namespace:'premature-dismiss'}));
+    builder.onLoad({filter:/.*/,namespace:'premature-dismiss'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      const target = '      const nextEntries = this.entries.filter(\n        (entry) => !(entry.status === "rejected" && entry.operation.operationId === operationId),\n      );\n      if (this.guard.flags.offlineOutboxEnabled && this.consented()) {\n        await this.persistRecord(this.buildRecord({ entries: nextEntries }));\n      }';
+      assert.ok(source.includes(target));
+      source=source.replace(
+        target,
+        '      const nextEntries = this.entries.filter(\n        (entry) => !(entry.status === "rejected" && entry.operation.operationId === operationId),\n      );\n      this.entries = nextEntries;\n      if (this.guard.flags.offlineOutboxEnabled && this.consented()) {\n        await this.persistRecord(this.buildRecord({ entries: nextEntries }));\n      }',
+      );
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?skip-post-save-lease$/},args=>({path:resolve(root,args.path.replace(/\?skip-post-save-lease$/,'')),namespace:'skip-post-save-lease'}));
+    builder.onLoad({filter:/.*/,namespace:'skip-post-save-lease'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      const target = '          // Recheck epoch/permission fence AND lease ownership immediately after the in-flight save\n          // and before invoking transport so an expired lease or retired epoch can never transmit.\n          if (this.stateSnapshot.halted || this.isTerminallyHalted()) {\n            return {\n              flushedCount,\n              skippedReason: "halted",\n              leaseFencingToken,\n              state: this.stateSnapshot,\n            };\n          }\n          if (!leaseStillActive()) {';
+      assert.ok(source.includes(target));
+      source=source.replace(
+        target,
+        '          if (this.stateSnapshot.halted || this.isTerminallyHalted()) {\n            return {\n              flushedCount,\n              skippedReason: "halted",\n              leaseFencingToken,\n              state: this.stateSnapshot,\n            };\n          }\n          if (false && !leaseStillActive()) {',
       );
       return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
     });
@@ -119,6 +173,10 @@ const {
   createInMemoryTabHub,
   DropRejectedOnReconnectReducer,
   UnleasedOutboxCoordinator,
+  SerializedEpochOutboxCoordinator,
+  UncaughtTransportOutboxCoordinator,
+  PrematureDismissOutboxCoordinator,
+  UncheckedPostSaveLeaseCoordinator,
   RelaxedViewerGuard,
 } = await import(pathToFileURL(output));
 
@@ -2026,4 +2084,405 @@ test("permission_lost during an in-flight flush persistence failure or stalled t
   assert.equal(coord.state.state, "permission_lost");
   assert.equal(coord.pendingOperations.length, 0);
   assert.equal(sends, 0);
+});
+
+// === PR #65 Round 1 P2 regression and mutation-control tests ===
+
+async function probeEpochDuringStalledFlush(CoordinatorCtor) {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const firstStarted = deferred();
+  const firstRelease = deferred();
+  const sentSeqs = [];
+
+  const coord = new CoordinatorCtor({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, replicaId, auth, backing),
+    guard,
+    now: () => 5000,
+    transport: {
+      async sendOperation(op) {
+        sentSeqs.push(op.clientSeq);
+        if (op.clientSeq === 1) {
+          firstStarted.resolve();
+          await firstRelease.promise;
+        }
+        return {
+          kind: "acked",
+          receipt: { operationId: op.operationId, serverSeq: op.clientSeq, canonicalRevision: op.clientSeq + 1 },
+        };
+      },
+    },
+  });
+
+  await coord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("OldEpoch1 ") });
+  await coord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("OldEpoch2 ") });
+  const flushing = coord.flush();
+  await firstStarted.promise;
+
+  // Trigger epoch invalidation while op 1 is still in flight; must halt synchronously without waiting for flush.
+  let epochResolved = false;
+  const epochPromise = coord.handleEpochChanged("Epoch rotated mid-flush", 20).then((s) => {
+    epochResolved = true;
+    return s;
+  });
+  await tick();
+  const immediateState = coord.state;
+  const epochResolvedBeforeSendRelease = epochResolved;
+
+  firstRelease.resolve();
+  const flushResult = await flushing;
+  await epochPromise;
+  const persisted = [...backing.records.values()][0];
+  return {
+    immediateState,
+    epochResolvedBeforeSendRelease,
+    sentSeqs,
+    flushResult,
+    persisted,
+  };
+}
+
+test("epoch invalidation halts synchronously outside flush mutex and prevents later old-epoch sends (P2-1)", async () => {
+  const result = await probeEpochDuringStalledFlush(OfflineOutboxCoordinator);
+  assert.equal(result.immediateState.state, "failed");
+  assert.equal(result.immediateState.halted, true);
+  assert.equal(result.immediateState.writable, false);
+  assert.equal(result.immediateState.canonicalRevision, 20);
+  assert.equal(result.epochResolvedBeforeSendRelease, true);
+  assert.deepEqual(result.sentSeqs, [1], "op 2 must never be transmitted after epoch invalidation");
+  assert.equal(result.flushResult.flushedCount, 0);
+  assert.equal(result.flushResult.skippedReason, "halted");
+  assert.equal(result.persisted.haltedReason, "epoch_changed");
+  assert.equal(result.persisted.entries.every((e) => e.status === "rejected"), true);
+
+  // Also verify cross-tab epoch_changed invalidation halts an in-progress flush immediately.
+  const scope = outboxScope();
+  const hub = createInMemoryTabHub();
+  const tabA = hub.createCoordinator({ tabId: "epoch-tab-a" });
+  const tabB = hub.createCoordinator({ tabId: "epoch-tab-b" });
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const started = deferred();
+  const release = deferred();
+  const sent = [];
+  const repA = operationId();
+  const coordA = new OfflineOutboxCoordinator({
+    scope,
+    replicaId: repA,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, repA, auth, backing),
+    tabs: tabA,
+    guard,
+    transport: {
+      async sendOperation(op) {
+        sent.push(op.clientSeq);
+        if (op.clientSeq === 1) {
+          started.resolve();
+          await release.promise;
+        }
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: op.clientSeq, canonicalRevision: op.clientSeq + 1 } };
+      },
+    },
+  });
+  await coordA.enqueue({ operationId: operationId(), payload: makeDeltaPayload("TabEpoch1 ") });
+  await coordA.enqueue({ operationId: operationId(), payload: makeDeltaPayload("TabEpoch2 ") });
+  const flushing = coordA.flush();
+  await started.promise;
+  tabB.broadcastInvalidation("epoch_changed");
+  assert.equal(coordA.state.halted, true);
+  assert.equal(coordA.state.writable, false);
+  release.resolve();
+  const outcome = await flushing;
+  assert.equal(outcome.skippedReason, "halted");
+  assert.deepEqual(sent, [1]);
+  coordA.close();
+  tabA.close();
+  tabB.close();
+
+  // Mutation control: serialized handleEpochChanged reproduces both old-epoch sends and fails.
+  const mutated = await probeEpochDuringStalledFlush(SerializedEpochOutboxCoordinator);
+  assert.equal(mutated.epochResolvedBeforeSendRelease, false);
+  assert.throws(() => assert.deepEqual(mutated.sentSeqs, [1]), assert.AssertionError);
+  assert.deepEqual(mutated.sentSeqs, [1, 2]);
+});
+
+async function probeRejectedTransportSend(CoordinatorCtor, count) {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const sentSeqs = [];
+  let failFirst = true;
+
+  const coord = new CoordinatorCtor({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, replicaId, auth, backing),
+    guard,
+    now: () => 6000,
+    transport: {
+      async sendOperation(op) {
+        sentSeqs.push(op.clientSeq);
+        if (failFirst) {
+          failFirst = false;
+          throw new Error("socket reset mid-send");
+        }
+        return {
+          kind: "acked",
+          receipt: { operationId: op.operationId, serverSeq: op.clientSeq, canonicalRevision: op.clientSeq + 1 },
+        };
+      },
+    },
+  });
+
+  for (let i = 0; i < count; i++) {
+    await coord.enqueue({ operationId: operationId(), payload: makeDeltaPayload(`Op${i + 1} `) });
+  }
+
+  let firstThrew = false;
+  let firstFlush = null;
+  try {
+    firstFlush = await coord.flush();
+  } catch {
+    firstThrew = true;
+  }
+  const persistedAfterFailure = structuredClone([...backing.records.values()][0]);
+  const secondFlush = await coord.flush();
+  return { firstThrew, firstFlush, persistedAfterFailure, secondFlush, sentSeqs };
+}
+
+test("rejected transport promise recovers head out of in_flight and preserves strict per-note FIFO (P2-2)", async () => {
+  // Two operations: first send rejects -> head returns durably to pending -> second flush sends [1, 2] in order.
+  const twoOps = await probeRejectedTransportSend(OfflineOutboxCoordinator, 2);
+  assert.equal(twoOps.firstThrew, false);
+  assert.equal(twoOps.firstFlush.flushedCount, 0);
+  assert.equal(twoOps.firstFlush.state.state, "reconnecting");
+  assert.equal(twoOps.persistedAfterFailure.entries[0].status, "pending");
+  assert.equal(twoOps.persistedAfterFailure.entries[0].attempts, 1);
+  assert.equal(twoOps.secondFlush.flushedCount, 2);
+  assert.equal(twoOps.secondFlush.state.state, "durable_committed");
+  assert.deepEqual(twoOps.sentSeqs, [1, 1, 2]);
+
+  // Single operation: first send rejects -> second flush retries and commits without requiring restore().
+  const oneOp = await probeRejectedTransportSend(OfflineOutboxCoordinator, 1);
+  assert.equal(oneOp.firstThrew, false);
+  assert.equal(oneOp.persistedAfterFailure.entries[0].status, "pending");
+  assert.equal(oneOp.secondFlush.flushedCount, 1);
+  assert.equal(oneOp.secondFlush.state.state, "durable_committed");
+  assert.deepEqual(oneOp.sentSeqs, [1, 1]);
+
+  // Mutation control: uncaught transport rejection strands op 1 in_flight in storage and breaks recovery.
+  const mutated = await probeRejectedTransportSend(UncaughtTransportOutboxCoordinator, 2);
+  assert.equal(mutated.firstThrew, true);
+  assert.equal(mutated.persistedAfterFailure.entries[0].status, "in_flight");
+  assert.throws(() => assert.equal(mutated.secondFlush.flushedCount, 2), assert.AssertionError);
+});
+
+async function probeFailedRecoveryDismissal(CoordinatorCtor) {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const op1 = operationId();
+  const op2 = operationId();
+  const payload1 = makeDeltaPayload("RetainedOp1 ");
+  const payload2 = makeDeltaPayload("QueuedOp2 ");
+  const sent = [];
+
+  const coord = new CoordinatorCtor({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, replicaId, auth, backing),
+    guard,
+    now: () => 7000,
+    transport: {
+      async sendOperation(op) {
+        sent.push(op.operationId);
+        if (op.operationId === op1) {
+          return {
+            kind: "rejected",
+            code: "conflict_requires_recovery",
+            reason: "Canonical conflict",
+            canonicalRevision: 5,
+          };
+        }
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: 6, canonicalRevision: 7 } };
+      },
+    },
+  });
+
+  await coord.enqueue({ operationId: op1, payload: payload1 });
+  await coord.enqueue({ operationId: op2, payload: payload2 });
+  await coord.flush();
+  assert.deepEqual(sent, [op1]);
+
+  // Inject persistence failure during dismissal of op1.
+  backing.failNextSaveError = new Error("quota error on dismiss");
+  let dismissFailed = false;
+  try {
+    await coord.acknowledgeRejectedOperation(op1, async () => true);
+  } catch {
+    dismissFailed = true;
+  }
+
+  const exportedAfterFailedDismiss = await coord.exportRejectedOperations(async () => true);
+  const flushAfterFailedDismiss = await coord.flush();
+  const persistedAfterFlush = structuredClone([...backing.records.values()][0]);
+
+  return {
+    op1,
+    op2,
+    payload1,
+    dismissFailed,
+    exportedAfterFailedDismiss,
+    flushAfterFailedDismiss,
+    persistedAfterFlush,
+    sent,
+    coord,
+  };
+}
+
+test("failed recovery-dismissal persistence retains rejected bytes and blocks later flush bypass (P2-3)", async () => {
+  const result = await probeFailedRecoveryDismissal(OfflineOutboxCoordinator);
+  assert.equal(result.dismissFailed, true);
+  assert.equal(result.exportedAfterFailedDismiss.length, 1);
+  assert.equal(result.exportedAfterFailedDismiss[0].operation.operationId, result.op1);
+  assert.equal(result.exportedAfterFailedDismiss[0].operation.payload, result.payload1);
+  assert.equal(result.flushAfterFailedDismiss.flushedCount, 0);
+  assert.equal(result.flushAfterFailedDismiss.skippedReason, "rejected_pending");
+  assert.deepEqual(result.sent, [result.op1], "op 2 must not be sent while op 1 dismissal failed");
+  assert.equal(result.persistedAfterFlush.entries.length, 2);
+  assert.equal(result.persistedAfterFlush.entries[0].operation.operationId, result.op1);
+  assert.equal(result.persistedAfterFlush.entries[0].status, "rejected");
+
+  // Once storage recovers, retrying dismissal succeeds durably and unblocks op 2.
+  const afterRetry = await result.coord.acknowledgeRejectedOperation(result.op1, async () => true);
+  assert.equal(afterRetry.rejectedOperations.length, 0);
+  const finalFlush = await result.coord.flush();
+  assert.equal(finalFlush.flushedCount, 1);
+  assert.deepEqual(result.sent, [result.op1, result.op2]);
+
+  // Mutation control: premature in-memory removal loses retained bytes and lets op 2 overwrite storage.
+  const mutated = await probeFailedRecoveryDismissal(PrematureDismissOutboxCoordinator);
+  assert.equal(mutated.dismissFailed, true);
+  assert.throws(() => assert.equal(mutated.exportedAfterFailedDismiss.length, 1), assert.AssertionError);
+  assert.throws(() => assert.deepEqual(mutated.sent, [mutated.op1]), assert.AssertionError);
+  assert.equal(mutated.persistedAfterFlush.entries.length, 0);
+});
+
+async function probeLeaseExpiryDuringInFlightSave(CoordinatorCtor) {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const hub = createInMemoryTabHub();
+  let clock = 20_000;
+  const timers = new Map();
+  let timerId = 1;
+  const scheduleTimeout = (cb, ms) => {
+    const id = timerId++;
+    timers.set(id, { cb, at: clock + ms });
+    return id;
+  };
+  const clearScheduledTimeout = (id) => {
+    timers.delete(id);
+  };
+  const tabA = hub.createCoordinator({ tabId: "save-lease-a", now: () => clock, scheduleTimeout, clearScheduledTimeout });
+  const tabB = hub.createCoordinator({ tabId: "save-lease-b", now: () => clock, scheduleTimeout, clearScheduledTimeout });
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true, multiTabLeaseEnabled: true });
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+
+  // Slow storage wrapper that advances fake clock past the 50ms lease TTL during the `in_flight` save.
+  const baseStorage = new InMemoryOutboxStorage(scope, replicaId, auth, backing);
+  let saveCount = 0;
+  let peerTookOver = false;
+  const slowStorage = {
+    load: () => baseStorage.load(),
+    purgeAccount: () => baseStorage.purgeAccount(),
+    purgeReplica: () => baseStorage.purgeReplica(),
+    async save(record) {
+      saveCount++;
+      await baseStorage.save(record);
+      if (saveCount === 2) {
+        // Advance clock past the 50ms lease TTL during the in_flight save and expire timers.
+        clock += 100;
+        for (const [id, entry] of [...timers]) {
+          if (entry.at <= clock) {
+            timers.delete(id);
+            entry.cb();
+          }
+        }
+        await tick();
+        const peerLease = await tabB.tryAcquireFlushLease(
+          `graphstead:outbox:${scope.workspace}:${scope.note}:${scope.epoch}`,
+          500,
+        );
+        if (peerLease.acquired) {
+          peerTookOver = true;
+          await peerLease.lease.release();
+        }
+      }
+    },
+  };
+
+  let transportCalls = 0;
+  const coord = new CoordinatorCtor({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: slowStorage,
+    tabs: tabA,
+    guard,
+    now: () => clock,
+    flushLeaseTtlMs: 50,
+    transport: {
+      async sendOperation(op) {
+        transportCalls++;
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: 1, canonicalRevision: 2 } };
+      },
+    },
+  });
+
+  await coord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("SlowSave ") });
+  const flushResult = await coord.flush();
+  const pendingAfterExpired = coord.pendingOperations;
+  coord.close();
+  tabA.close();
+  tabB.close();
+  return { flushResult, transportCalls, peerTookOver, pendingAfterExpired };
+}
+
+test("lease expiry during in_flight save prevents stale transport send and preserves pending operation (P2-4)", async () => {
+  const result = await probeLeaseExpiryDuringInFlightSave(OfflineOutboxCoordinator);
+  assert.equal(result.peerTookOver, true);
+  assert.equal(result.flushResult.skippedReason, "lease_expired");
+  assert.equal(result.flushResult.flushedCount, 0);
+  assert.equal(result.transportCalls, 0, "expired lease holder must never invoke sendOperation");
+  assert.equal(result.pendingAfterExpired.length, 1);
+
+  // Mutation control: skipping the post-save lease check transmits one stale send before observing expiry.
+  const mutated = await probeLeaseExpiryDuringInFlightSave(UncheckedPostSaveLeaseCoordinator);
+  assert.equal(mutated.peerTookOver, true);
+  assert.throws(() => assert.equal(mutated.transportCalls, 0), assert.AssertionError);
+  assert.equal(mutated.transportCalls, 1);
 });

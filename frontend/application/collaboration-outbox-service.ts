@@ -8,6 +8,7 @@ import type {
   OutboxRecord,
   OutboxScope,
   OutboxStoragePort,
+  OutboxTransportOutcome,
   OutboxTransportPort,
   RejectedOperationRecord,
   SyncStateEvent,
@@ -120,6 +121,7 @@ export class OfflineOutboxCoordinator {
 
   private unsubscribeTabs: (() => void) | null = null;
   private chain: Promise<void> = Promise.resolve();
+  private storageChain: Promise<void> = Promise.resolve();
   private stateSnapshot: SyncStateSnapshot;
   private nextClientSeq = 1;
   private committedServerSeq = 0;
@@ -127,6 +129,7 @@ export class OfflineOutboxCoordinator {
   private canonicalSnapshot = "";
   private entries: OutboxEntry[] = [];
   private receipts = new Map<string, OutboxAckReceipt>();
+  private epochInvalidated = false;
   private haltedReason?: "permission_lost" | "epoch_changed" | "storage_error";
 
   constructor(options: OfflineOutboxCoordinatorOptions) {
@@ -184,6 +187,14 @@ export class OfflineOutboxCoordinator {
     return this.stateSnapshot.state === "permission_lost";
   }
 
+  private isEpochHalted(): boolean {
+    return this.epochInvalidated || this.haltedReason === "epoch_changed";
+  }
+
+  private isTerminallyHalted(): boolean {
+    return this.isPermissionLost() || this.isEpochHalted();
+  }
+
   private get leaseResourceKey(): string {
     return `graphstead:outbox:${this.scope.workspace}:${this.scope.note}:${this.scope.epoch}`;
   }
@@ -223,25 +234,38 @@ export class OfflineOutboxCoordinator {
       }));
   }
 
-  private buildRecord(): OutboxRecord {
+  private buildRecord(
+    overrides: {
+      nextClientSeq?: number;
+      committedServerSeq?: number;
+      committedRevision?: number;
+      canonicalSnapshot?: string;
+      entries?: readonly OutboxEntry[];
+      receipts?: readonly OutboxAckReceipt[];
+      haltedReason?: "permission_lost" | "epoch_changed" | "storage_error";
+    } = {},
+  ): OutboxRecord {
+    const entries = overrides.entries ?? this.entries;
+    const receipts = overrides.receipts ?? [...this.receipts.values()];
+    const haltedReason = overrides.haltedReason ?? this.haltedReason;
     return {
       version: 1,
       scope: { ...this.scope },
       replicaId: this.replicaId,
-      nextClientSeq: this.nextClientSeq,
-      committedServerSeq: this.committedServerSeq,
-      committedRevision: this.committedRevision,
-      canonicalSnapshot: this.canonicalSnapshot,
-      entries: this.entries.map((entry) => ({
+      nextClientSeq: overrides.nextClientSeq ?? this.nextClientSeq,
+      committedServerSeq: overrides.committedServerSeq ?? this.committedServerSeq,
+      committedRevision: overrides.committedRevision ?? this.committedRevision,
+      canonicalSnapshot: overrides.canonicalSnapshot ?? this.canonicalSnapshot,
+      entries: entries.map((entry) => ({
         ...entry,
         operation: { ...entry.operation },
       })),
-      receipts: [...this.receipts.values()].map((receipt) => ({ ...receipt })),
-      ...(this.haltedReason ? { haltedReason: this.haltedReason } : {}),
+      receipts: receipts.map((receipt) => ({ ...receipt })),
+      ...(haltedReason ? { haltedReason } : {}),
     };
   }
 
-  private recordReceipt(receipt: OutboxAckReceipt): void {
+  private validateAndMergeReceipt(receipt: OutboxAckReceipt): Map<string, OutboxAckReceipt> {
     const existing = this.receipts.get(receipt.operationId);
     if (existing) {
       if (
@@ -250,21 +274,45 @@ export class OfflineOutboxCoordinator {
       ) {
         throw new Error("Conflicting acknowledgement receipt for operation");
       }
-      return;
+      return new Map(this.receipts);
     }
-    this.receipts.set(receipt.operationId, { ...receipt });
-    while (this.receipts.size > MAX_OUTBOX_RECEIPTS) {
-      const oldest = this.receipts.keys().next().value;
+    const next = new Map(this.receipts);
+    next.set(receipt.operationId, { ...receipt });
+    while (next.size > MAX_OUTBOX_RECEIPTS) {
+      const oldest = next.keys().next().value;
       if (oldest === undefined) break;
-      this.receipts.delete(oldest);
+      next.delete(oldest);
     }
+    return next;
   }
 
-  private async persistCurrent(): Promise<void> {
+  private persistRecord(record: OutboxRecord): Promise<void> {
     if (this.isPermissionLost()) {
-      throw new Error("Outbox halted after permission loss");
+      return Promise.reject(new Error("Outbox halted after permission loss"));
     }
-    await this.storage.save(this.buildRecord());
+    const run = this.storageChain.then(
+      () => {
+        if (this.isPermissionLost()) {
+          throw new Error("Outbox halted after permission loss");
+        }
+        return this.storage.save(record);
+      },
+      () => {
+        if (this.isPermissionLost()) {
+          throw new Error("Outbox halted after permission loss");
+        }
+        return this.storage.save(record);
+      },
+    );
+    this.storageChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private persistCurrent(): Promise<void> {
+    return this.persistRecord(this.buildRecord());
   }
 
   private handleTabInvalidation(event: TabInvalidationEvent): void {
@@ -290,7 +338,7 @@ export class OfflineOutboxCoordinator {
    */
   async restore(): Promise<SyncStateSnapshot> {
     return this.serialize(async () => {
-      if (this.isPermissionLost()) return this.stateSnapshot;
+      if (this.isTerminallyHalted()) return this.stateSnapshot;
       if (!this.guard.flags.offlineOutboxEnabled) {
         throw new Error("Offline outbox is disabled by default");
       }
@@ -303,13 +351,13 @@ export class OfflineOutboxCoordinator {
       try {
         record = await this.storage.load();
       } catch {
-        if (this.isPermissionLost()) return this.stateSnapshot;
+        if (this.isTerminallyHalted()) return this.stateSnapshot;
         this.haltedReason = "storage_error";
         this.dispatch({ type: "storage_failed", reason: "Failed to load persisted outbox" });
         throw new Error("Failed to load persisted outbox");
       }
 
-      if (!record || this.isPermissionLost()) {
+      if (!record || this.isTerminallyHalted()) {
         return this.stateSnapshot;
       }
 
@@ -318,11 +366,11 @@ export class OfflineOutboxCoordinator {
         !sameScope(record.scope, this.scope) ||
         record.replicaId !== this.replicaId
       ) {
-        this.haltedReason = "epoch_changed";
-        this.dispatch({
-          type: "epoch_changed",
-          reason: "Persisted outbox scope or epoch mismatch",
-        });
+        this.markEpochChangedSynchronously(
+          "Persisted outbox scope or epoch mismatch",
+          undefined,
+          false,
+        );
         throw new Error("Persisted outbox scope or epoch mismatch");
       }
 
@@ -384,20 +432,34 @@ export class OfflineOutboxCoordinator {
         base64ByteLength(record.canonicalSnapshot, 1024 * 1024);
       }
 
+      const nextReceipts = new Map<string, OutboxAckReceipt>();
+      for (const receipt of record.receipts) {
+        const existing = nextReceipts.get(receipt.operationId);
+        if (
+          existing &&
+          (existing.serverSeq !== receipt.serverSeq ||
+            existing.canonicalRevision !== receipt.canonicalRevision)
+        ) {
+          throw new Error("Conflicting acknowledgement receipt for operation");
+        }
+        nextReceipts.set(receipt.operationId, { ...receipt });
+      }
+
       this.nextClientSeq = Math.max(this.nextClientSeq, record.nextClientSeq);
       this.committedServerSeq = Math.max(this.committedServerSeq, record.committedServerSeq);
       this.committedRevision = Math.max(this.committedRevision, record.committedRevision);
       this.canonicalSnapshot = record.canonicalSnapshot;
       this.entries = recoveredEntries;
-      this.receipts.clear();
-      for (const receipt of record.receipts) {
-        this.recordReceipt(receipt);
-      }
+      this.receipts = nextReceipts;
       this.haltedReason = record.haltedReason;
+      if (record.haltedReason === "epoch_changed") {
+        this.epochInvalidated = true;
+      }
 
       if (hadInFlight && this.haltedReason !== "permission_lost") {
         await this.persistCurrent();
       }
+      if (this.isPermissionLost()) return this.stateSnapshot;
 
       return this.dispatch({
         type: "restored",
@@ -424,7 +486,7 @@ export class OfflineOutboxCoordinator {
       if (this.isPermissionLost()) {
         throw new Error("Outbox halted after permission loss");
       }
-      if (this.stateSnapshot.halted) {
+      if (this.isEpochHalted() || this.stateSnapshot.halted) {
         throw new Error("Outbox is halted and requires recovery");
       }
       if (!isUuid(input.operationId)) {
@@ -509,10 +571,7 @@ export class OfflineOutboxCoordinator {
         createdAtMs: this.now(),
       };
 
-      const previousEntries = this.entries;
-      const previousNextSeq = this.nextClientSeq;
-
-      this.entries = [
+      const nextEntries: OutboxEntry[] = [
         ...this.entries,
         {
           operation,
@@ -520,25 +579,33 @@ export class OfflineOutboxCoordinator {
           attempts: 0,
         },
       ];
-      this.nextClientSeq = clientSeq + 1;
+      const nextSeq = clientSeq + 1;
 
       try {
-        await this.persistCurrent();
+        await this.persistRecord(
+          this.buildRecord({ entries: nextEntries, nextClientSeq: nextSeq }),
+        );
       } catch {
         if (this.isPermissionLost()) {
           throw new Error("Outbox halted after permission loss");
         }
-        // Restore prior in-memory queue and halt fail-closed so no unpersisted edit claims queued.
-        this.entries = previousEntries;
-        this.nextClientSeq = previousNextSeq;
+        if (this.isEpochHalted()) {
+          throw new Error("Outbox halted after epoch change");
+        }
         this.haltedReason = "storage_error";
         this.dispatch({ type: "storage_failed", reason: "Outbox persistence write failed" });
         throw new Error("Outbox persistence write failed");
       }
+
       if (this.isPermissionLost()) {
         throw new Error("Outbox halted after permission loss");
       }
+      if (this.isEpochHalted()) {
+        throw new Error("Outbox halted after epoch change");
+      }
 
+      this.entries = nextEntries;
+      this.nextClientSeq = nextSeq;
       const state = this.dispatch({
         type: "operation_enqueued",
         pendingCount: this.pendingCount(),
@@ -556,7 +623,7 @@ export class OfflineOutboxCoordinator {
       if (!this.guard.flags.offlineOutboxEnabled) {
         return { flushedCount: 0, skippedReason: "feature_disabled", state: this.stateSnapshot };
       }
-      if (this.stateSnapshot.halted || this.isPermissionLost()) {
+      if (this.stateSnapshot.halted || this.isTerminallyHalted()) {
         return { flushedCount: 0, skippedReason: "halted", state: this.stateSnapshot };
       }
       if (!this.stateSnapshot.online) {
@@ -600,7 +667,86 @@ export class OfflineOutboxCoordinator {
       let flushedCount = 0;
       try {
         while (true) {
-          if (this.stateSnapshot.halted || this.isPermissionLost()) {
+          if (this.stateSnapshot.halted || this.isTerminallyHalted()) {
+            return {
+              flushedCount,
+              skippedReason: "halted",
+              leaseFencingToken,
+              state: this.stateSnapshot,
+            };
+          }
+          if (!leaseStillActive()) {
+            return {
+              flushedCount,
+              skippedReason: "lease_expired",
+              leaseFencingToken,
+              state: this.stateSnapshot,
+            };
+          }
+          if (this.rejectedRecords().length > 0) {
+            return {
+              flushedCount,
+              skippedReason: "rejected_pending",
+              leaseFencingToken,
+              state: this.stateSnapshot,
+            };
+          }
+
+          // Strict per-note FIFO: always inspect index 0, never bypass an unresolved head.
+          if (this.entries.length === 0) break;
+          const head = this.entries[0];
+          if (head.status === "rejected") {
+            return {
+              flushedCount,
+              skippedReason: "rejected_pending",
+              leaseFencingToken,
+              state: this.stateSnapshot,
+            };
+          }
+          if (head.status !== "pending") {
+            return {
+              flushedCount,
+              skippedReason: "halted",
+              leaseFencingToken,
+              state: this.stateSnapshot,
+            };
+          }
+
+          const inFlightEntry: OutboxEntry = {
+            ...head,
+            status: "in_flight",
+            attempts: head.attempts + 1,
+          };
+          const inFlightEntries = [inFlightEntry, ...this.entries.slice(1)];
+
+          // Persist `in_flight` BEFORE sending so crash mid-flight recovers with exact operationId.
+          try {
+            await this.persistRecord(this.buildRecord({ entries: inFlightEntries }));
+          } catch {
+            if (this.isTerminallyHalted()) {
+              return {
+                flushedCount,
+                skippedReason: "halted",
+                leaseFencingToken,
+                state: this.stateSnapshot,
+              };
+            }
+            this.haltedReason = "storage_error";
+            this.dispatch({
+              type: "storage_failed",
+              reason: "Failed to persist in-flight transition",
+            });
+            return {
+              flushedCount,
+              skippedReason: "halted",
+              leaseFencingToken,
+              state: this.stateSnapshot,
+            };
+          }
+
+          // Recheck epoch/permission fence AND lease ownership immediately after the in-flight save
+          // and before invoking transport so an expired lease or retired epoch can never transmit.
+          if (this.stateSnapshot.halted || this.isTerminallyHalted()) {
             return {
               flushedCount,
               skippedReason: "halted",
@@ -617,26 +763,19 @@ export class OfflineOutboxCoordinator {
             };
           }
 
-          const headIndex = this.entries.findIndex((entry) => entry.status === "pending");
-          if (headIndex === -1) break;
+          this.entries = inFlightEntries;
+          this.dispatch({
+            type: "flush_started",
+            operationId: inFlightEntry.operation.operationId,
+          });
 
-          const head = this.entries[headIndex];
-          const inFlightEntry: OutboxEntry = {
-            ...head,
-            status: "in_flight",
-            attempts: head.attempts + 1,
-          };
-
-          // Persist `in_flight` BEFORE sending so crash mid-flight recovers with exact operationId.
-          this.entries = [
-            ...this.entries.slice(0, headIndex),
-            inFlightEntry,
-            ...this.entries.slice(headIndex + 1),
-          ];
+          let outcome: OutboxTransportOutcome;
           try {
-            await this.persistCurrent();
-          } catch {
-            if (this.isPermissionLost()) {
+            outcome = await this.transport.sendOperation(inFlightEntry.operation, leaseToken);
+          } catch (error) {
+            const reason =
+              error instanceof Error && error.message ? error.message : "Transport send rejected";
+            if (this.isTerminallyHalted()) {
               return {
                 flushedCount,
                 skippedReason: "halted",
@@ -644,41 +783,73 @@ export class OfflineOutboxCoordinator {
                 state: this.stateSnapshot,
               };
             }
-            this.entries = [
-              ...this.entries.slice(0, headIndex),
-              head,
-              ...this.entries.slice(headIndex + 1),
-            ];
-            this.haltedReason = "storage_error";
+            const idx = this.entries.findIndex(
+              (entry) => entry.operation.operationId === inFlightEntry.operation.operationId,
+            );
+            const recoveredEntries =
+              idx !== -1 && this.entries[idx].status === "in_flight"
+                ? [
+                    ...this.entries.slice(0, idx),
+                    { ...this.entries[idx], status: "pending" as const },
+                    ...this.entries.slice(idx + 1),
+                  ]
+                : this.entries;
+            if (!leaseStillActive()) {
+              this.entries = recoveredEntries;
+              return {
+                flushedCount,
+                skippedReason: "lease_expired",
+                leaseFencingToken,
+                state: this.stateSnapshot,
+              };
+            }
+            try {
+              await this.persistRecord(this.buildRecord({ entries: recoveredEntries }));
+            } catch {
+              if (this.isTerminallyHalted()) {
+                return {
+                  flushedCount,
+                  skippedReason: "halted",
+                  leaseFencingToken,
+                  state: this.stateSnapshot,
+                };
+              }
+              this.entries = recoveredEntries;
+              this.haltedReason = "storage_error";
+              this.dispatch({
+                type: "storage_failed",
+                reason: "Failed to persist transport error recovery",
+              });
+              return {
+                flushedCount,
+                skippedReason: "halted",
+                leaseFencingToken,
+                state: this.stateSnapshot,
+              };
+            }
+            if (this.isTerminallyHalted()) {
+              return {
+                flushedCount,
+                skippedReason: "halted",
+                leaseFencingToken,
+                state: this.stateSnapshot,
+              };
+            }
+            this.entries = recoveredEntries;
             this.dispatch({
-              type: "storage_failed",
-              reason: "Failed to persist in-flight transition",
+              type: "operation_retryable_failure",
+              offline: false,
+              reason,
             });
             return {
               flushedCount,
-              skippedReason: "halted",
-              leaseFencingToken,
-              state: this.stateSnapshot,
-            };
-          }
-          if (this.isPermissionLost()) {
-            return {
-              flushedCount,
-              skippedReason: "halted",
               leaseFencingToken,
               state: this.stateSnapshot,
             };
           }
 
-          this.dispatch({
-            type: "flush_started",
-            operationId: inFlightEntry.operation.operationId,
-          });
-
-          const outcome = await this.transport.sendOperation(inFlightEntry.operation, leaseToken);
-
-          // Recheck terminal revocation or expired lease after async transport boundary.
-          if (this.isPermissionLost()) {
+          // Recheck terminal revocation/epoch fence or expired lease after transport boundary.
+          if (this.isTerminallyHalted()) {
             return {
               flushedCount,
               skippedReason: "halted",
@@ -733,20 +904,39 @@ export class OfflineOutboxCoordinator {
                 state: this.stateSnapshot,
               };
             }
-            const priorEntries = this.entries;
-            const priorSeq = this.committedServerSeq;
-            const priorRev = this.committedRevision;
+            let nextReceipts: Map<string, OutboxAckReceipt>;
             try {
-              this.recordReceipt(receipt);
-              this.committedServerSeq = Math.max(this.committedServerSeq, receipt.serverSeq);
-              this.committedRevision = Math.max(this.committedRevision, receipt.canonicalRevision);
-              this.entries = [
-                ...this.entries.slice(0, currentIndex),
-                ...this.entries.slice(currentIndex + 1),
-              ];
-              await this.persistCurrent();
+              nextReceipts = this.validateAndMergeReceipt(receipt);
             } catch {
-              if (this.isPermissionLost()) {
+              this.haltedReason = "storage_error";
+              this.dispatch({
+                type: "storage_failed",
+                reason: "Conflicting acknowledgement receipt from transport",
+              });
+              return {
+                flushedCount,
+                skippedReason: "halted",
+                leaseFencingToken,
+                state: this.stateSnapshot,
+              };
+            }
+            const nextSeq = Math.max(this.committedServerSeq, receipt.serverSeq);
+            const nextRev = Math.max(this.committedRevision, receipt.canonicalRevision);
+            const nextEntries = [
+              ...this.entries.slice(0, currentIndex),
+              ...this.entries.slice(currentIndex + 1),
+            ];
+            try {
+              await this.persistRecord(
+                this.buildRecord({
+                  committedServerSeq: nextSeq,
+                  committedRevision: nextRev,
+                  entries: nextEntries,
+                  receipts: [...nextReceipts.values()],
+                }),
+              );
+            } catch {
+              if (this.isTerminallyHalted()) {
                 return {
                   flushedCount,
                   skippedReason: "halted",
@@ -754,9 +944,6 @@ export class OfflineOutboxCoordinator {
                   state: this.stateSnapshot,
                 };
               }
-              this.entries = priorEntries;
-              this.committedServerSeq = priorSeq;
-              this.committedRevision = priorRev;
               this.haltedReason = "storage_error";
               this.dispatch({
                 type: "storage_failed",
@@ -769,7 +956,7 @@ export class OfflineOutboxCoordinator {
                 state: this.stateSnapshot,
               };
             }
-            if (this.isPermissionLost()) {
+            if (this.isTerminallyHalted()) {
               return {
                 flushedCount,
                 skippedReason: "halted",
@@ -777,6 +964,10 @@ export class OfflineOutboxCoordinator {
                 state: this.stateSnapshot,
               };
             }
+            this.receipts = nextReceipts;
+            this.committedServerSeq = nextSeq;
+            this.committedRevision = nextRev;
+            this.entries = nextEntries;
             flushedCount++;
             this.dispatch({
               type: "operation_acked",
@@ -787,15 +978,15 @@ export class OfflineOutboxCoordinator {
           }
 
           if (outcome.kind === "retryable_error") {
-            this.entries = [
+            const retryEntries = [
               ...this.entries.slice(0, currentIndex),
-              { ...this.entries[currentIndex], status: "pending" },
+              { ...this.entries[currentIndex], status: "pending" as const },
               ...this.entries.slice(currentIndex + 1),
             ];
             try {
-              await this.persistCurrent();
+              await this.persistRecord(this.buildRecord({ entries: retryEntries }));
             } catch {
-              if (this.isPermissionLost()) {
+              if (this.isTerminallyHalted()) {
                 return {
                   flushedCount,
                   skippedReason: "halted",
@@ -803,6 +994,7 @@ export class OfflineOutboxCoordinator {
                   state: this.stateSnapshot,
                 };
               }
+              this.entries = retryEntries;
               this.haltedReason = "storage_error";
               this.dispatch({ type: "storage_failed", reason: "Failed to persist retry state" });
               return {
@@ -812,7 +1004,7 @@ export class OfflineOutboxCoordinator {
                 state: this.stateSnapshot,
               };
             }
-            if (this.isPermissionLost()) {
+            if (this.isTerminallyHalted()) {
               return {
                 flushedCount,
                 skippedReason: "halted",
@@ -820,6 +1012,7 @@ export class OfflineOutboxCoordinator {
                 state: this.stateSnapshot,
               };
             }
+            this.entries = retryEntries;
             this.dispatch({
               type: "operation_retryable_failure",
               offline: outcome.offline,
@@ -837,7 +1030,7 @@ export class OfflineOutboxCoordinator {
             outcome.kind === "permission_lost" ||
             (outcome.kind === "rejected" && outcome.code === "permission_lost")
           ) {
-            await this.applyPermissionLostInternal(outcome.reason, true);
+            await this.handlePermissionLost(outcome.reason, true);
             return {
               flushedCount,
               skippedReason: "halted",
@@ -850,7 +1043,7 @@ export class OfflineOutboxCoordinator {
             outcome.kind === "epoch_changed" ||
             (outcome.kind === "rejected" && outcome.code === "epoch_changed")
           ) {
-            await this.applyEpochChangedInternal(outcome.reason, outcome.canonicalRevision, true);
+            await this.handleEpochChanged(outcome.reason, outcome.canonicalRevision, true);
             return {
               flushedCount,
               skippedReason: "halted",
@@ -861,9 +1054,10 @@ export class OfflineOutboxCoordinator {
 
           // Rejected operation: keep explicitly recoverable, never silently drop or skip ahead.
           const rejectedAtMs = this.now();
-          if (outcome.canonicalRevision !== undefined) {
-            this.committedRevision = Math.max(this.committedRevision, outcome.canonicalRevision);
-          }
+          const nextRevision =
+            outcome.canonicalRevision !== undefined
+              ? Math.max(this.committedRevision, outcome.canonicalRevision)
+              : this.committedRevision;
           const rejectedEntry: OutboxEntry = {
             ...this.entries[currentIndex],
             status: "rejected",
@@ -874,15 +1068,17 @@ export class OfflineOutboxCoordinator {
               ? { canonicalRevision: outcome.canonicalRevision }
               : {}),
           };
-          this.entries = [
+          const rejectedEntries = [
             ...this.entries.slice(0, currentIndex),
             rejectedEntry,
             ...this.entries.slice(currentIndex + 1),
           ];
           try {
-            await this.persistCurrent();
+            await this.persistRecord(
+              this.buildRecord({ committedRevision: nextRevision, entries: rejectedEntries }),
+            );
           } catch {
-            if (this.isPermissionLost()) {
+            if (this.isTerminallyHalted()) {
               return {
                 flushedCount,
                 skippedReason: "halted",
@@ -890,6 +1086,8 @@ export class OfflineOutboxCoordinator {
                 state: this.stateSnapshot,
               };
             }
+            this.committedRevision = nextRevision;
+            this.entries = rejectedEntries;
             this.haltedReason = "storage_error";
             this.dispatch({ type: "storage_failed", reason: "Failed to persist rejected state" });
             return {
@@ -899,7 +1097,7 @@ export class OfflineOutboxCoordinator {
               state: this.stateSnapshot,
             };
           }
-          if (this.isPermissionLost()) {
+          if (this.isTerminallyHalted()) {
             return {
               flushedCount,
               skippedReason: "halted",
@@ -907,6 +1105,8 @@ export class OfflineOutboxCoordinator {
               state: this.stateSnapshot,
             };
           }
+          this.committedRevision = nextRevision;
+          this.entries = rejectedEntries;
           this.dispatch({
             type: "operation_rejected",
             rejected: {
@@ -919,7 +1119,7 @@ export class OfflineOutboxCoordinator {
                 : {}),
             },
             remainingPending: this.pendingCount(),
-            halt: outcome.code === "epoch_changed",
+            halt: false,
           });
           return {
             flushedCount,
@@ -962,13 +1162,19 @@ export class OfflineOutboxCoordinator {
       if (canonicalRevision < this.committedRevision || serverSeq < this.committedServerSeq) {
         return false;
       }
+      if (this.guard.flags.offlineOutboxEnabled && this.consented()) {
+        await this.persistRecord(
+          this.buildRecord({
+            canonicalSnapshot,
+            committedServerSeq: serverSeq,
+            committedRevision: canonicalRevision,
+          }),
+        );
+      }
+      if (this.isPermissionLost()) return false;
       this.canonicalSnapshot = canonicalSnapshot;
       this.committedServerSeq = serverSeq;
       this.committedRevision = canonicalRevision;
-      if (this.guard.flags.offlineOutboxEnabled && this.consented()) {
-        await this.persistCurrent();
-      }
-      if (this.isPermissionLost()) return false;
       this.dispatch({
         type: "canonical_advanced",
         serverSeq,
@@ -1018,7 +1224,9 @@ export class OfflineOutboxCoordinator {
     return this.rejectedRecords();
   }
 
-  /** Explicitly dismiss one rejected operation only after live authorization and persistence. */
+  /** Explicitly dismiss one rejected operation only after live authorization and durable
+   * persistence succeed. Never drops retained bytes in memory when persistence fails.
+   */
   async acknowledgeRejectedOperation(
     operationId: string,
     authorize: () => Promise<boolean>,
@@ -1035,22 +1243,34 @@ export class OfflineOutboxCoordinator {
         (entry) => entry.status === "rejected" && entry.operation.operationId === operationId,
       );
       if (!exists) return this.stateSnapshot;
-      this.entries = this.entries.filter(
+
+      const wasEpochHalted = this.isEpochHalted();
+      const nextEntries = this.entries.filter(
         (entry) => !(entry.status === "rejected" && entry.operation.operationId === operationId),
       );
       if (this.guard.flags.offlineOutboxEnabled && this.consented()) {
-        await this.persistCurrent();
+        await this.persistRecord(this.buildRecord({ entries: nextEntries }));
       }
+      if (this.isPermissionLost()) {
+        throw new Error("Outbox halted after permission loss");
+      }
+      if (!wasEpochHalted && this.isEpochHalted()) {
+        return this.stateSnapshot;
+      }
+      this.entries = nextEntries;
       return this.dispatch({ type: "rejected_acknowledged", operationId });
     });
   }
 
-  private async applyEpochChangedInternal(
+  private markEpochChangedSynchronously(
     reason: string,
     canonicalRevision: number | undefined,
     broadcast: boolean,
-  ): Promise<void> {
+  ): void {
     if (this.isPermissionLost()) return;
+    const alreadyInvalidated = this.epochInvalidated;
+    this.epochInvalidated = true;
+    this.haltedReason = "epoch_changed";
     const rejectedAtMs = this.now();
     if (canonicalRevision !== undefined) {
       this.committedRevision = Math.max(this.committedRevision, canonicalRevision);
@@ -1075,43 +1295,31 @@ export class OfflineOutboxCoordinator {
       });
       return updated;
     });
-    this.haltedReason = "epoch_changed";
-    if (this.guard.flags.offlineOutboxEnabled && this.consented()) {
-      await this.persistCurrent().catch(() => undefined);
-    }
     this.dispatch({
       type: "epoch_changed",
       reason,
       canonicalRevision,
       rejectedOperations: newlyRejected,
     });
-    if (broadcast) {
+    if (broadcast && !alreadyInvalidated) {
       this.tabs?.broadcastInvalidation("epoch_changed");
     }
   }
 
+  /** Synchronously fences the retired epoch outside the flush serialization chain
+   * so active/stalled flushes cannot transmit later old-epoch operations, then
+   * durably persists the halted recovery state on the storage chain.
+   */
   async handleEpochChanged(
     reason: string,
     canonicalRevision?: number,
     broadcast = true,
   ): Promise<SyncStateSnapshot> {
-    return this.serialize(async () => {
-      await this.applyEpochChangedInternal(reason, canonicalRevision, broadcast);
-      return this.stateSnapshot;
-    });
-  }
-
-  private async applyPermissionLostInternal(reason: string, broadcast: boolean): Promise<void> {
-    // Redact in-memory state synchronously before awaiting storage purge.
-    this.haltedReason = "permission_lost";
-    this.canonicalSnapshot = "";
-    this.entries = [];
-    this.receipts.clear();
-    this.dispatch({ type: "permission_lost", reason });
-    if (broadcast) {
-      this.tabs?.broadcastInvalidation("permission_lost");
+    this.markEpochChangedSynchronously(reason, canonicalRevision, broadcast);
+    if (!this.isPermissionLost() && this.guard.flags.offlineOutboxEnabled && this.consented()) {
+      await this.persistCurrent().catch(() => undefined);
     }
-    await this.storage.purgeAccount();
+    return this.stateSnapshot;
   }
 
   /** Terminal revocation/logout handler: redacts memory synchronously, broadcasts

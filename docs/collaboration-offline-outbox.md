@@ -121,3 +121,33 @@ Remaining blockers before `#25` or `#46` can close or enable in production:
   transaction mapping, and C3 operational enablement review.
 - **#46**: server-side awareness protocol, explicit opt-in consent UX, viewer
   visibility policy, non-persistence proof and separate security review.
+
+## Review corrections (PR #65 Round 1)
+
+Independent [COMMENT 6525368792](https://github.com/Theorvane/Graphstead/pull/65#pullrequestreview-6525368792)
+at `d48d2290ac8f2cc49903a22616e8924ca3cd2a9c` reported four P2 defects in
+`frontend/application/collaboration-outbox-service.ts`:
+
+1. **Synchronous epoch fence** (`discussion_r5069867580`): `handleEpochChanged()`
+   now marks the epoch terminal and retains all unacked operations synchronously
+   outside the flush serialization chain, persists on a dedicated storage chain
+   that cannot stall behind transport I/O, and `flush()` rechecks the terminal
+   fence after every async boundary before sending or committing.
+2. **Rejected transport recovery & strict FIFO** (`discussion_r5069867583`):
+   `flush()` catches rejected/thrown `sendOperation()` calls, durably returns
+   the head operation from `in_flight` to `pending` (or halts fail-closed on
+   storage error), and always inspects index `0` so later sequences can never
+   bypass an unresolved head.
+3. **Atomic recovery dismissal** (`discussion_r5069867589`):
+   `acknowledgeRejectedOperation()` persists a candidate record before mutating
+   `this.entries`; failed persistence preserves the retained rejected bytes and
+   blocks subsequent flushes with `rejected_pending`.
+4. **Post-save lease revalidation** (`discussion_r5069867591`): `flush()`
+   rechecks lease activity and epoch/permission fences immediately after the
+   awaited `in_flight` save and before calling `sendOperation()`, avoiding stale
+   transmissions after lease TTL handoff.
+
+Four deterministic regression tests and four test-only in-memory mutation
+controls in `tests/collaboration-client.mjs` reproduce each original defect and
+verify the fixes without modifying tracked production code. Same-reviewer
+exact-head re-review remains required.
