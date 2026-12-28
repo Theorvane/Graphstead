@@ -15,6 +15,7 @@ import type {
   ChatScope,
   DatabaseProperty,
   EditorDocument,
+  ProposalAppliedTarget,
   ProposalDetail,
   ProposalPreview,
   ProposalRef,
@@ -295,7 +296,7 @@ export function AgentPanel({
   onInsertWikiLink: (id: string, title: string) => void;
   onOpenSettings: () => void;
   onNotify: (msg: string) => void;
-  onActionApplied?: (preview: ProposalPreview) => void;
+  onActionApplied?: (preview: ProposalAppliedTarget) => void;
   settingsVersion: number;
   externalTrigger?: { seq: number; action: AgentActionType; prompt?: string } | null;
 }) {
@@ -340,7 +341,8 @@ export function AgentPanel({
   const [uncertainKeys, setUncertainKeys] = useState<Set<string>>(() => new Set());
   const uncertainKeysRef = useRef<Set<string>>(new Set());
   uncertainKeysRef.current = uncertainKeys;
-  const uncertainPreviewsRef = useRef(new Map<string, ProposalPreview>());
+  const [unavailableKeys, setUnavailableKeys] = useState<Set<string>>(() => new Set());
+  const uncertainPreviewsRef = useRef(new Map<string, ProposalAppliedTarget>());
   const reviewAbortRef = useRef<AbortController | null>(null);
   const decisionBusyRef = useRef(false);
   const reviewSeqRef = useRef(0);
@@ -368,8 +370,22 @@ export function AgentPanel({
     setReview(null);
   }
   function markProposalUncertain(key: string, preview?: ProposalPreview | null) {
-    if (preview) uncertainPreviewsRef.current.set(key, preview);
+    if (preview) {
+      uncertainPreviewsRef.current.set(key, {
+        kind: preview.kind,
+        target_id: preview.target_id,
+        database: preview.database ? { id: preview.database.id, name: "" } : null,
+      });
+    }
     setUncertainKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  }
+  function markProposalUnavailable(key: string) {
+    setUnavailableKeys((prev) => {
       if (prev.has(key)) return prev;
       const next = new Set(prev);
       next.add(key);
@@ -379,6 +395,12 @@ export function AgentPanel({
   function settleProposalUncertain(key: string) {
     uncertainPreviewsRef.current.delete(key);
     setUncertainKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setUnavailableKeys((prev) => {
       if (!prev.has(key)) return prev;
       const next = new Set(prev);
       next.delete(key);
@@ -684,7 +706,7 @@ export function AgentPanel({
         expires_at: detail.expires_at,
       };
       if (detail.status !== "pending") {
-        const refreshPreview = preview ?? uncertainPreviewsRef.current.get(key);
+        const refreshPreview = uncertainPreviewsRef.current.get(key);
         updateProposalMessage(ref);
         settleProposalUncertain(key);
         setReview((prev) => (prev && prev.key === key ? null : prev));
@@ -712,22 +734,23 @@ export function AgentPanel({
       if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
         return;
       const { status, message } = statusOfError(err);
-      if (status === 404 || status === 410 || message === "proposal_expired") {
-        if (status === 410 || message === "proposal_expired") {
-          updateProposalMessage({
-            proposal_id: cur.proposalId,
-            turn_id: cur.turnId,
-            status: "expired",
-            expires_at: cur.expiresAt,
-          });
-        }
+      if (status === 410 || message === "proposal_expired") {
+        updateProposalMessage({
+          proposal_id: cur.proposalId,
+          turn_id: cur.turnId,
+          status: "expired",
+          expires_at: cur.expiresAt,
+        });
         settleProposalUncertain(key);
         setReview((prev) => (prev && prev.key === key ? null : prev));
         focusProposalStatus(key);
         return;
       }
       let errorKey = "reloadGuidance";
-      if (status === 403) errorKey = "role";
+      if (status === 404) {
+        markProposalUnavailable(key);
+        errorKey = "unavailable";
+      } else if (status === 403) errorKey = "role";
       else if (status === 409 && message === "proposal_stale") errorKey = "stale";
       setReview((prev) =>
         prev && prev.key === key ? { ...prev, checking: false, collapsed: false, errorKey } : prev,
@@ -805,8 +828,10 @@ export function AgentPanel({
               expires_at: res.expires_at,
             }
           : null;
-      if (ref) updateProposalMessage(ref);
-      settleProposalUncertain(key);
+      if (ref) {
+        updateProposalMessage(ref);
+        if (ref.status !== "pending") settleProposalUncertain(key);
+      }
       setReview((prev) => (prev && prev.key === key ? null : prev));
       if (decision === "approve" && ref?.status === "approved" && preview) {
         onActionApplied?.(preview);
@@ -908,6 +933,7 @@ export function AgentPanel({
   useEffect(() => {
     uncertainPreviewsRef.current.clear();
     setUncertainKeys(new Set());
+    setUnavailableKeys(new Set());
   }, [
     chatCtx.key,
     chatCtx.userId,
@@ -2345,6 +2371,7 @@ export function AgentPanel({
           const showProposal = Boolean(proposalValid && sessionReady && proposal && proposalKey);
           const activeReview = showProposal && review && review.key === proposalKey ? review : null;
           const proposalUncertain = Boolean(showProposal && uncertainKeys.has(proposalKey));
+          const proposalUnavailable = Boolean(showProposal && unavailableKeys.has(proposalKey));
           const proposalInFlight = Boolean(
             (activeReview && (activeReview.busy || activeReview.checking)) || proposalUncertain,
           );
@@ -2356,6 +2383,7 @@ export function AgentPanel({
               ? "expired"
               : proposal.status
             : "pending";
+          const proposalDisplayStatus = proposalUnavailable ? "unavailable" : proposalStatusVal;
           const preview = activeReview?.preview ?? null;
           const kind = preview?.kind ?? "";
           const isPage = ["create_page", "update_page", "move_page", "trash_page"].includes(kind);
@@ -2370,8 +2398,9 @@ export function AgentPanel({
             kind && PROPOSAL_KINDS.has(kind)
               ? t(`agent.operations.${kind}`)
               : t("agent.proposalHeading");
-          const statusLabel =
-            proposalStatusVal === "approved"
+          const statusLabel = proposalUnavailable
+            ? t("agent.proposalUnavailable")
+            : proposalStatusVal === "approved"
               ? t("agent.approved")
               : proposalStatusVal === "rejected"
                 ? t("agent.rejected")
@@ -2510,7 +2539,7 @@ export function AgentPanel({
                 <section
                   className={`agent-proposal${destructive ? " is-destructive" : ""}`}
                   aria-labelledby={titleId}
-                  data-status={proposalStatusVal}
+                  data-status={proposalDisplayStatus}
                   data-kind={kind || undefined}
                   onKeyDown={(e) => {
                     if (e.key === "Escape" && activeReview) {
@@ -2531,7 +2560,7 @@ export function AgentPanel({
                       </strong>
                       <span
                         className="agent-proposal-status"
-                        data-status={proposalStatusVal}
+                        data-status={proposalDisplayStatus}
                         role="status"
                         tabIndex={-1}
                         ref={(el) => {

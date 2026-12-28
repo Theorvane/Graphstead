@@ -411,6 +411,11 @@ export type ProposalKind =
   | "create_database_row"
   | "update_database_row"
   | "delete_database_row";
+export interface ProposalAppliedTarget {
+  kind: ProposalKind;
+  target_id: string;
+  database: { id: string; name: string } | null;
+}
 export interface ProposalPreview {
   kind: ProposalKind;
   workspace: { id: string; name: string };

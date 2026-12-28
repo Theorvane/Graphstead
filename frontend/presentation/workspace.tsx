@@ -25,7 +25,7 @@ import type {
   NotePermissions,
   NoteSummary,
   Policy,
-  ProposalPreview,
+  ProposalAppliedTarget,
   SharedNoteSummary,
   Status,
   UserProfile,
@@ -4079,7 +4079,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       </div>
     );
   }
-  function onAgentProposalApplied(preview: ProposalPreview) {
+  function onAgentProposalApplied(preview: ProposalAppliedTarget) {
     const kind = preview.kind;
     const noteId =
       kind === "update_page" || kind === "move_page" || kind === "trash_page"

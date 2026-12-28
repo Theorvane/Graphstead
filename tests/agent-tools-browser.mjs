@@ -202,22 +202,25 @@ async function proposalCheck(width, ko) {
       await page.waitForTimeout(20);
     }
   };
-  const startUncertainProposal = async (prompt, beforeBody, afterBody) => {
+  const startUncertainProposal = async (prompt, beforeBody, afterBody, options = {}) => {
+    const expiresIn = options.expiresIn ?? 900;
+    const waitBeforeRelease = options.waitBeforeRelease ?? 1200;
+    const getErrors = options.getErrors ?? [{ status: 503, detail: "action_unavailable" }];
     const proposal = await sendProposal(prompt, updatePreview(beforeBody, afterBody, { warnings: [] }));
-    proposal.expires_at = new Date(Date.now() + 900).toISOString();
+    proposal.expires_at = new Date(Date.now() + expiresIn).toISOString();
     proposal.onApprove = () => { notes[0] = { ...notes[0], body: afterBody, rev: 2 }; };
     proposal.dropNextDecisionAfterApply = true;
     const c = cardFor(lastAnswer);
     await c.locator(".agent-proposal-toggle").click();
     await c.locator(".agent-proposal-pre").first().waitFor();
-    proposal.getErrors = [{ status: 503, detail: "action_unavailable" }];
+    proposal.getErrors = getErrors.map((e) => ({ ...e }));
     let release;
     proposal.delayDecisionAfterApply = new Promise((resolve) => { release = resolve; });
     heldReleases.push(() => release?.());
     const posts = chats.decisionBodies.filter((d) => d.proposal_id === proposal.proposal_id).length;
     await c.locator(".agent-proposal-approve").click();
     await waitForDecisionStart(proposal.proposal_id, posts);
-    await page.waitForTimeout(1200);
+    if (waitBeforeRelease > 0) await page.waitForTimeout(waitBeforeRelease);
     release();
     await c.getByText(ko ? "결과를 확인할 수 없습니다. 페이지를 새로고침한 뒤 상태를 확인하세요." : "Could not confirm the result. Reload the page to check the status.", { exact: true }).waitFor();
     await page.waitForTimeout(150);
@@ -692,7 +695,68 @@ async function proposalCheck(width, ko) {
     assert.ok(chats.previewGets.filter((g) => g.proposal_id === uncertainA.proposal.proposal_id).length > cardAGets);
     assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === uncertainA.proposal.proposal_id).length, 1);
 
-    // 16. Dirty guard: rendering never invokes wikiFlushBlock; approval still blocks on unflushed edits.
+    // 16. Uncertain receipt retry GET 404 before the local deadline stays unavailable, not pending/expired.
+    const p404Before = await startUncertainProposal("proposal receipt 404 before", "404 before body", "404 after body", {
+      expiresIn: 60000,
+      waitBeforeRelease: 0,
+      getErrors: [{ status: 503, detail: "action_unavailable" }, { status: 404, detail: "Proposal not found" }],
+    });
+    await p404Before.card.locator(".agent-proposal-toggle").click();
+    await p404Before.card.locator(".agent-proposal-status").filter({ hasText: ko ? "변경안을 확인할 수 없습니다." : "Could not verify this proposal.", exact: true }).waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(await p404Before.card.getAttribute("data-status"), "unavailable");
+    const p404BeforeStatus = await p404Before.card.locator(".agent-proposal-status").innerText();
+    assert.ok(!/(Expired|만료|Approval required|실행 전 확인 필요)/.test(p404BeforeStatus));
+    assert.equal(await p404Before.card.locator(".agent-proposal-approve").isDisabled(), true);
+    assert.equal(await p404Before.card.locator(".agent-proposal-reject").isDisabled(), true);
+    assert.equal(await p404Before.card.locator(".agent-proposal-toggle").count(), 1);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === p404Before.proposal.proposal_id).length, 1);
+    const p404BeforeGets = chats.previewGets.filter((g) => g.proposal_id === p404Before.proposal.proposal_id).length;
+    await p404Before.card.locator(".agent-proposal-toggle").click();
+    await p404Before.card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
+    assert.equal(await p404Before.card.getAttribute("data-status"), "approved");
+    assert.ok(chats.previewGets.filter((g) => g.proposal_id === p404Before.proposal.proposal_id).length > p404BeforeGets);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === p404Before.proposal.proposal_id).length, 1);
+
+    // 17. Uncertain receipt retry GET 404 after the local deadline stays unavailable, then GET-only retry settles approved.
+    const p404After = await startUncertainProposal("proposal receipt 404 after", "404 after deadline body", "404 after deadline applied", {
+      expiresIn: 900,
+      waitBeforeRelease: 1200,
+      getErrors: [{ status: 503, detail: "action_unavailable" }, { status: 404, detail: "Proposal not found" }],
+    });
+    assert.ok(Date.parse(p404After.proposal.expires_at) <= Date.now());
+    assert.equal(await p404After.card.getAttribute("data-status"), "pending");
+    await p404After.card.locator(".agent-proposal-toggle").click();
+    await p404After.card.locator(".agent-proposal-status").filter({ hasText: ko ? "변경안을 확인할 수 없습니다." : "Could not verify this proposal.", exact: true }).waitFor();
+    await page.waitForTimeout(150);
+    assert.equal(await p404After.card.getAttribute("data-status"), "unavailable");
+    const p404AfterStatus = await p404After.card.locator(".agent-proposal-status").innerText();
+    assert.ok(!/(Expired|만료|Approval required|실행 전 확인 필요)/.test(p404AfterStatus));
+    assert.equal(await p404After.card.locator(".agent-proposal-approve").isDisabled(), true);
+    assert.equal(await p404After.card.locator(".agent-proposal-reject").isDisabled(), true);
+    assert.equal(await p404After.card.locator(".agent-proposal-toggle").count(), 1);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === p404After.proposal.proposal_id).length, 1);
+    const p404AfterGets = chats.previewGets.filter((g) => g.proposal_id === p404After.proposal.proposal_id).length;
+    await p404After.card.locator(".agent-proposal-toggle").click();
+    await p404After.card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
+    assert.equal(await p404After.card.getAttribute("data-status"), "approved");
+    assert.ok(chats.previewGets.filter((g) => g.proposal_id === p404After.proposal.proposal_id).length > p404AfterGets);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === p404After.proposal.proposal_id).length, 1);
+
+    // 18. Uncertain receipt retry GET 410 settles cleanly as expired with no second POST.
+    const p410 = await startUncertainProposal("proposal receipt 410", "410 before body", "410 after body", {
+      expiresIn: 60000,
+      waitBeforeRelease: 0,
+      getErrors: [{ status: 503, detail: "action_unavailable" }, { status: 410, detail: "proposal_expired" }],
+    });
+    await p410.card.locator(".agent-proposal-toggle").click();
+    await p410.card.locator(".agent-proposal-status").filter({ hasText: ko ? "만료됨" : "Expired" }).waitFor();
+    assert.equal(await p410.card.getAttribute("data-status"), "expired");
+    assert.equal(await p410.card.locator(".agent-proposal-approve").count(), 0);
+    assert.equal(await p410.card.locator(".agent-proposal-toggle").count(), 0);
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === p410.proposal.proposal_id).length, 1);
+
+    // 19. Dirty guard: rendering never invokes wikiFlushBlock; approval still blocks on unflushed edits.
     const pDirty = await sendProposal("proposal dirty guard", updatePreview("dirty before", "dirty after", { warnings: [] }));
     card = cardFor(lastAnswer);
     await page.evaluate(() => {
