@@ -81,10 +81,16 @@ enforce:
   pre-filter counts or hidden-source influence.
 - Two-phase barrier verification (entry + final exposure) so mid-operation
   revocation or allow-then-revoke races fail closed before returning results.
-- Zero metadata leakage: exposure denials raise a fresh detached
+- Zero metadata leakage: exposure denials — including ordinary exceptions
+  raised by `live_policy` callbacks (entry, mid-search, or final barriers) or
+  exposure-time `live_sources` lookup failures — raise a fresh detached
   `ArtifactUnavailableError` (`404`, `'Artifact unavailable'`) with
-  `__cause__ = None` and `__context__ = None`, exposing no hidden note UUIDs,
-  titles, snippets, counts, or distinguishing reasons.
+  `__cause__ = None`, `__context__ = None`, and `__suppress_context__ = True`,
+  exposing no hidden note UUIDs, titles, snippets, counts, raw provider
+  exception text, or distinguishing reasons. Process-control exceptions
+  (`BaseException` such as `KeyboardInterrupt` / `SystemExit`) are never
+  swallowed or converted. Publication-time `live_policy` failures fail closed
+  with a fresh detached `PublicationGateError('access_denied', ...)`.
 
 ### 4. Reviewable adoption-diff proposal contract (default-OFF / 404 guard)
 
@@ -106,15 +112,22 @@ pure preview and precondition contract while keeping live adoption disabled:
   `AdoptionGateConfig(allow_preview_only=True)`, preview first enforces the
   full live transitive source intersection gate and live target write
   permission, then builds a deterministic `AdoptionProposal` containing a
-  unified diff, BOM/line-ending/trailing-newline visibility, exact transitive
+  unified diff, BOM/line-ending/trailing-newline visibility, exact artifact
+  `generator_version`/`rule_version`/`schema_version`, exact transitive
   `SourcePrecondition` records, `required_access_version`,
   `requires_human_confirmation=True`, `automatic_write_allowed=False`,
   `sharing_policy_gate_pending=True`, `execution_status='deferred_404'`, and a
   deterministic `proposal_digest`.
 - **Precondition verification without execution**:
-  `verify_adoption_preconditions(...)` rejects unconfirmed proposals, digest
-  mismatches, automatic writes, stale source/target/manual-annotation revisions
-  or hashes, and revoked/changed `access_version`. Even when all preconditions
+  `verify_adoption_preconditions(...)` never trusts a caller-supplied digest
+  string or truncated source list: it recomputes `diff_sha256` and the
+  canonical confirmation digest directly from actual proposal fields, resolves
+  the authoritative artifact manifest and full transitive source closure from
+  the registry, recomputes the authoritative diff against the live canonical
+  target and authoritative artifact payload, and rejects unconfirmed proposals,
+  tampered diffs/hashes, omitted/revoked/stale authoritative sources, digest
+  mismatches, automatic writes, stale target/manual-annotation revisions or
+  hashes, and revoked/changed `access_version`. Even when all preconditions
   pass, execution remains blocked behind the `404` deferral guard and zero
   canonical writes exist.
 

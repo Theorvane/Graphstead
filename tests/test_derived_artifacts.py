@@ -178,9 +178,12 @@ class DerivedArtifactGatingTests(unittest.TestCase):
         self.assertEqual(str(error), 'Artifact unavailable')
         self.assertIsNone(error.__cause__)
         self.assertIsNone(error.__context__)
+        self.assertTrue(error.__suppress_context__)
+        self.assertEqual(error.args, ('Artifact unavailable',))
         rendered = repr(error) + '\n' + ''.join(traceback.format_exception(error))
         for marker in forbidden_markers:
             self.assertNotIn(marker, str(error))
+            self.assertNotIn(marker, ' '.join(str(arg) for arg in error.args))
             self.assertNotIn(marker, rendered)
 
     # --- Architectural purity / boundary checks ---
@@ -1102,6 +1105,357 @@ class DerivedArtifactGatingTests(unittest.TestCase):
             )
         self.assertEqual(oracle_err.exception.code, 'access_denied')
         self.assertNotIn(self.note_b_id, str(oracle_err.exception))
+
+    def test_tampered_proposal_diff_and_omitted_revoked_or_stale_source_rejected(self) -> None:
+        """P2 regression (#5069831131): recompute digest and enforce authoritative source closure."""
+        owner = self.owner_access(access_version=10)
+        two_source_art = self.gate.publish(
+            self.make_manifest(
+                source_ids=(self.note_a_id, self.note_b_id),
+                payload_markdown='Two-source derived excerpt.',
+            ),
+            expected_version=0,
+            live_sources=self.sources,
+            access=owner,
+            expected_access_version=10,
+        )
+        target = self.sources[self.target_id]
+        preview_only = AdoptionGateConfig(allow_preview_only=True)
+        proposal = self.gate.propose_adoption(
+            two_source_art.manifest.artifact_id,
+            target_note_id=target.note_id,
+            expected_target_revision=target.revision,
+            expected_target_body_sha256=target.body_sha256(),
+            live_sources=self.sources,
+            access=owner,
+            expected_access_version=10,
+            gate_config=preview_only,
+        )
+        self.assertEqual(len(proposal.source_preconditions), 2)
+        original_digest = proposal.proposal_digest
+
+        # Exact reviewer exploit: tamper unified diff/body hash and drop note_b while keeping
+        # original_digest, then revoke note_b and advance its revision.
+        tampered_diff = proposal.unified_diff + '\n+Injected unreviewed line'
+        tampered_proposal = replace(
+            proposal,
+            unified_diff=tampered_diff,
+            proposed_body_sha256=exact_utf8_sha256('tampered body'),
+            source_preconditions=tuple(sp for sp in proposal.source_preconditions if sp.note_id == self.note_a_id),
+        )
+        revoked_access = self.owner_access(
+            access_version=10,
+            readable=frozenset({self.note_a_id, self.note_c_id, self.target_id}),
+        )
+        advanced_sources = dict(self.sources)
+        advanced_sources[self.note_b_id] = replace(
+            self.sources[self.note_b_id],
+            revision=2,
+            body='# Restricted Secret\nUpdated secret revision 2.\n',
+        )
+
+        with self.assertRaises(AdoptionPolicyError) as tampered_err:
+            self.gate.verify_adoption_preconditions(
+                tampered_proposal,
+                live_sources=advanced_sources,
+                access=revoked_access,
+                expected_access_version=10,
+                human_confirmed=True,
+                confirmed_proposal_digest=original_digest,
+                check_only=True,
+            )
+        self.assertEqual(tampered_err.exception.code, 'confirmation_digest_mismatch')
+
+        # Even if an attacker recomputes a self-consistent forged digest over the truncated
+        # source_preconditions and passes that forged digest as confirmed_proposal_digest,
+        # authoritative transitive source closure MUST fail closed on the omitted revoked source.
+        from app.knowledge_artifacts import _compute_proposal_digest
+
+        truncated_sp = tuple(sp for sp in proposal.source_preconditions if sp.note_id == self.note_a_id)
+        forged_digest = _compute_proposal_digest(
+            workspace_id=proposal.workspace_id,
+            derived_artifact_id=proposal.derived_artifact_id,
+            derived_artifact_version=proposal.derived_artifact_version,
+            derived_payload_sha256=proposal.derived_payload_sha256,
+            generator_version=proposal.generator_version,
+            rule_version=proposal.rule_version,
+            schema_version=proposal.schema_version,
+            canonical_target_note_id=proposal.canonical_target_note_id,
+            expected_target_revision=proposal.expected_target_revision,
+            expected_target_body_sha256=proposal.expected_target_body_sha256,
+            expected_manual_annotations_rev=proposal.expected_manual_annotations_rev,
+            mode=proposal.mode,
+            proposed_body_sha256=proposal.proposed_body_sha256,
+            diff_sha256=proposal.diff_sha256,
+            preserves_bom=proposal.preserves_bom,
+            line_ending=proposal.line_ending,
+            ends_with_newline=proposal.ends_with_newline,
+            required_access_version=proposal.required_access_version,
+            manual_annotations_untouched=proposal.manual_annotations_untouched,
+            requires_human_confirmation=proposal.requires_human_confirmation,
+            automatic_write_allowed=proposal.automatic_write_allowed,
+            source_preconditions=truncated_sp,
+        )
+        forged_truncated = replace(
+            proposal,
+            source_preconditions=truncated_sp,
+            proposal_digest=forged_digest,
+        )
+        try:
+            self.gate.verify_adoption_preconditions(
+                forged_truncated,
+                live_sources=advanced_sources,
+                access=revoked_access,
+                expected_access_version=10,
+                human_confirmed=True,
+                confirmed_proposal_digest=forged_digest,
+                check_only=True,
+            )
+        except ArtifactUnavailableError as err:
+            self.assert_zero_leakage(err, (self.note_b_id, 'Secret-Title-Do-Not-Leak', 'TOP-SECRET-MARKER-9988'))
+        else:
+            self.fail('Expected ArtifactUnavailableError when omitted authoritative source is revoked')
+
+        # If the omitted source is still readable, advancing its revision fails precondition_stale,
+        # and even with an unchanged source, the truncated source list fails confirmation_digest_mismatch.
+        with self.assertRaises(AdoptionPolicyError) as omitted_stale:
+            self.gate.verify_adoption_preconditions(
+                forged_truncated,
+                live_sources=advanced_sources,
+                access=owner,
+                expected_access_version=10,
+                human_confirmed=True,
+                confirmed_proposal_digest=forged_digest,
+                check_only=True,
+            )
+        self.assertEqual(omitted_stale.exception.code, 'precondition_stale')
+
+        with self.assertRaises(AdoptionPolicyError) as omitted_current:
+            self.gate.verify_adoption_preconditions(
+                forged_truncated,
+                live_sources=self.sources,
+                access=owner,
+                expected_access_version=10,
+                human_confirmed=True,
+                confirmed_proposal_digest=forged_digest,
+                check_only=True,
+            )
+        self.assertEqual(omitted_current.exception.code, 'confirmation_digest_mismatch')
+
+        # Tampering diff + recomputing both diff_sha256 and forged proposal_digest still fails
+        # against the authoritative target body + artifact payload diff recomputation.
+        forged_diff_sha = exact_utf8_sha256(tampered_diff)
+        forged_body_sha = exact_utf8_sha256('tampered body')
+        forged_diff_digest = _compute_proposal_digest(
+            workspace_id=proposal.workspace_id,
+            derived_artifact_id=proposal.derived_artifact_id,
+            derived_artifact_version=proposal.derived_artifact_version,
+            derived_payload_sha256=proposal.derived_payload_sha256,
+            generator_version=proposal.generator_version,
+            rule_version=proposal.rule_version,
+            schema_version=proposal.schema_version,
+            canonical_target_note_id=proposal.canonical_target_note_id,
+            expected_target_revision=proposal.expected_target_revision,
+            expected_target_body_sha256=proposal.expected_target_body_sha256,
+            expected_manual_annotations_rev=proposal.expected_manual_annotations_rev,
+            mode=proposal.mode,
+            proposed_body_sha256=forged_body_sha,
+            diff_sha256=forged_diff_sha,
+            preserves_bom=proposal.preserves_bom,
+            line_ending=proposal.line_ending,
+            ends_with_newline=proposal.ends_with_newline,
+            required_access_version=proposal.required_access_version,
+            manual_annotations_untouched=proposal.manual_annotations_untouched,
+            requires_human_confirmation=proposal.requires_human_confirmation,
+            automatic_write_allowed=proposal.automatic_write_allowed,
+            source_preconditions=proposal.source_preconditions,
+        )
+        forged_diff_proposal = replace(
+            proposal,
+            unified_diff=tampered_diff,
+            diff_sha256=forged_diff_sha,
+            proposed_body_sha256=forged_body_sha,
+            proposal_digest=forged_diff_digest,
+        )
+        with self.assertRaises(AdoptionPolicyError) as forged_diff_err:
+            self.gate.verify_adoption_preconditions(
+                forged_diff_proposal,
+                live_sources=self.sources,
+                access=owner,
+                expected_access_version=10,
+                human_confirmed=True,
+                confirmed_proposal_digest=forged_diff_digest,
+                check_only=True,
+            )
+        self.assertEqual(forged_diff_err.exception.code, 'confirmation_digest_mismatch')
+
+    def test_live_policy_and_exposure_provider_exceptions_sanitized_without_swallowing_base_exceptions(self) -> None:
+        """P2 regression (#5069831135): sanitize provider RuntimeError on first/final calls; preserve BaseException."""
+        owner = self.owner_access(access_version=10)
+        art = self.gate.publish(
+            self.make_manifest(
+                source_ids=(self.note_a_id, self.note_b_id),
+                payload_markdown='Mixed secret summary.',
+            ),
+            expected_version=0,
+            live_sources=self.sources,
+            access=owner,
+            expected_access_version=10,
+        )
+        target = self.sources[self.target_id]
+        preview_only = AdoptionGateConfig(allow_preview_only=True)
+        proposal = self.gate.propose_adoption(
+            art.manifest.artifact_id,
+            target_note_id=target.note_id,
+            expected_target_revision=target.revision,
+            expected_target_body_sha256=target.body_sha256(),
+            live_sources=self.sources,
+            access=owner,
+            expected_access_version=10,
+            gate_config=preview_only,
+        )
+
+        secret_msg = f'Secret-Title-Do-Not-Leak {self.note_b_id} TOP-SECRET-MARKER-9988'
+        forbidden = (self.note_b_id, 'Secret-Title-Do-Not-Leak', 'TOP-SECRET-MARKER-9988')
+        viewer = self.viewer_access(access_version=10, readable=frozenset({self.note_a_id}))
+
+        def fail_on_call(fail_at: int, snapshot: LiveAccessSnapshot) -> object:
+            state = {'count': 0}
+
+            def provider() -> LiveAccessSnapshot:
+                state['count'] += 1
+                if state['count'] == fail_at:
+                    raise RuntimeError(secret_msg)
+                return snapshot
+
+            return provider
+
+        # 1. read_artifact: first-call (entry barrier) and final-call (exit barrier) failures.
+        for fail_at, caller in ((1, viewer), (1, owner), (2, owner)):
+            with self.subTest(op='read_artifact', fail_at=fail_at, role=caller.role):
+                try:
+                    self.gate.read_artifact(
+                        art.manifest.artifact_id,
+                        live_sources=self.sources,
+                        access=caller,
+                        expected_access_version=10,
+                        live_policy=fail_on_call(fail_at, caller),  # type: ignore[arg-type]
+                    )
+                except ArtifactUnavailableError as err:
+                    self.assert_zero_leakage(err, forbidden)
+                else:
+                    self.fail('Expected detached ArtifactUnavailableError from read_artifact')
+
+        # 2. search_artifacts: entry, mid-loop, and final-call provider failures.
+        for fail_at in (1, 2, 4):
+            with self.subTest(op='search_artifacts', fail_at=fail_at):
+                try:
+                    self.gate.search_artifacts(
+                        'summary',
+                        live_sources=self.sources,
+                        access=owner,
+                        expected_access_version=10,
+                        live_policy=fail_on_call(fail_at, owner),  # type: ignore[arg-type]
+                    )
+                except ArtifactUnavailableError as err:
+                    self.assert_zero_leakage(err, forbidden)
+                else:
+                    self.fail('Expected detached ArtifactUnavailableError from search_artifacts')
+
+        # 3. propose_adoption: entry and final-call provider failures.
+        for fail_at in (1, 3):
+            with self.subTest(op='propose_adoption', fail_at=fail_at):
+                try:
+                    self.gate.propose_adoption(
+                        art.manifest.artifact_id,
+                        target_note_id=target.note_id,
+                        expected_target_revision=target.revision,
+                        expected_target_body_sha256=target.body_sha256(),
+                        live_sources=self.sources,
+                        access=owner,
+                        expected_access_version=10,
+                        live_policy=fail_on_call(fail_at, owner),  # type: ignore[arg-type]
+                        gate_config=preview_only,
+                    )
+                except ArtifactUnavailableError as err:
+                    self.assert_zero_leakage(err, forbidden)
+                else:
+                    self.fail('Expected detached ArtifactUnavailableError from propose_adoption')
+
+        # 4. verify_adoption_preconditions: entry and final-call provider failures.
+        for fail_at in (1, 2):
+            with self.subTest(op='verify_adoption_preconditions', fail_at=fail_at):
+                try:
+                    self.gate.verify_adoption_preconditions(
+                        proposal,
+                        live_sources=self.sources,
+                        access=owner,
+                        expected_access_version=10,
+                        human_confirmed=True,
+                        confirmed_proposal_digest=proposal.proposal_digest,
+                        live_policy=fail_on_call(fail_at, owner),  # type: ignore[arg-type]
+                        check_only=True,
+                    )
+                except ArtifactUnavailableError as err:
+                    self.assert_zero_leakage(err, forbidden)
+                else:
+                    self.fail('Expected detached ArtifactUnavailableError from verify_adoption_preconditions')
+
+        # 5. publish: entry and final-call provider failures sanitize message and commit nothing.
+        for fail_at in (1, 2):
+            with self.subTest(op='publish', fail_at=fail_at):
+                pending_id = str(uuid4())
+                try:
+                    self.gate.publish(
+                        self.make_manifest(artifact_id=pending_id, source_ids=(self.note_a_id,)),
+                        expected_version=0,
+                        live_sources=self.sources,
+                        access=owner,
+                        expected_access_version=10,
+                        live_policy=fail_on_call(fail_at, owner),  # type: ignore[arg-type]
+                    )
+                except PublicationGateError as err:
+                    self.assertEqual(err.code, 'access_denied')
+                    self.assertIsNone(err.__cause__)
+                    self.assertIsNone(err.__context__)
+                    self.assertTrue(err.__suppress_context__)
+                    rendered = repr(err) + '\n' + ''.join(traceback.format_exception(err))
+                    for marker in forbidden:
+                        self.assertNotIn(marker, str(err))
+                        self.assertNotIn(marker, rendered)
+                    self.assertIsNone(self.gate.get_record_for_audit(pending_id))
+                else:
+                    self.fail('Expected detached PublicationGateError from publish')
+
+        # 6. Exposure-time live_sources mapping failure also sanitizes cleanly to detached 404.
+        class ExplodingSources(dict):
+            def get(self, key: object, default: object = None) -> object:
+                raise RuntimeError(secret_msg)
+
+        try:
+            self.gate.read_artifact(
+                art.manifest.artifact_id,
+                live_sources=ExplodingSources(),
+                access=owner,
+                expected_access_version=10,
+            )
+        except ArtifactUnavailableError as err:
+            self.assert_zero_leakage(err, forbidden)
+        else:
+            self.fail('Expected detached ArtifactUnavailableError on live_sources lookup failure')
+
+        # 7. Process-control BaseException (KeyboardInterrupt) MUST NOT be converted or swallowed.
+        def interrupting_policy() -> LiveAccessSnapshot:
+            raise KeyboardInterrupt()
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.gate.read_artifact(
+                art.manifest.artifact_id,
+                live_sources=self.sources,
+                access=owner,
+                expected_access_version=10,
+                live_policy=interrupting_policy,
+            )
 
 
 if __name__ == '__main__':

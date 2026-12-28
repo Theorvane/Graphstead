@@ -112,6 +112,10 @@ class AdoptionPolicyError(DerivedArtifactError):
         super().__init__(safe_code, detail, status_code=status_code)
 
 
+class _LiveProviderFailure(Exception):
+    """Internal sentinel ensuring mid-search provider failures abort the search."""
+
+
 def _raise_detached(error: DerivedArtifactError) -> None:
     """Raise a fresh sanitized error detached from any internal exception graph."""
     try:
@@ -119,6 +123,7 @@ def _raise_detached(error: DerivedArtifactError) -> None:
     except DerivedArtifactError:
         error.__context__ = None
         error.__cause__ = None
+        error.__suppress_context__ = True
         raise
 
 
@@ -515,6 +520,9 @@ class AdoptionProposal:
     derived_artifact_id: str
     derived_artifact_version: int
     derived_payload_sha256: str
+    generator_version: str
+    rule_version: str
+    schema_version: str
     canonical_target_note_id: str
     expected_target_revision: int
     expected_target_body_sha256: str
@@ -583,14 +591,166 @@ def _detect_line_ending(text: str) -> str:
     return 'none'
 
 
+def _compute_adoption_diff(
+    target_body: str,
+    payload_markdown: str,
+    *,
+    mode: str,
+    target_note_id: str,
+    target_revision: int,
+) -> tuple[str, str, str, str, bool, str, bool]:
+    line_ending = _detect_line_ending(target_body)
+    separator_nl = '\r\n' if line_ending == 'crlf' else '\n'
+    if mode == 'append':
+        if not target_body:
+            proposed_body = payload_markdown
+        elif target_body.endswith(('\r\n', '\n')):
+            proposed_body = target_body + separator_nl + payload_markdown
+        else:
+            proposed_body = target_body + separator_nl + separator_nl + payload_markdown
+    else:
+        bom = '\ufeff' if target_body.startswith('\ufeff') and not payload_markdown.startswith('\ufeff') else ''
+        proposed_body = bom + payload_markdown
+
+    proposed_body_sha256 = exact_utf8_sha256(proposed_body)
+    diff_lines = list(
+        difflib.unified_diff(
+            target_body.splitlines(keepends=True),
+            proposed_body.splitlines(keepends=True),
+            fromfile=f'canonical/{target_note_id}@r{target_revision}',
+            tofile=f'proposed/{target_note_id}@after-r{target_revision}',
+            lineterm='',
+        )
+    )
+    unified_diff = '\n'.join(diff_lines)
+    diff_sha256 = exact_utf8_sha256(unified_diff)
+    preserves_bom = proposed_body.startswith('\ufeff') == target_body.startswith('\ufeff')
+    ends_with_newline = proposed_body.endswith(('\n', '\r\n'))
+    return (
+        proposed_body,
+        proposed_body_sha256,
+        unified_diff,
+        diff_sha256,
+        preserves_bom,
+        line_ending,
+        ends_with_newline,
+    )
+
+
+def _compute_proposal_digest(
+    *,
+    workspace_id: str,
+    derived_artifact_id: str,
+    derived_artifact_version: int,
+    derived_payload_sha256: str,
+    generator_version: str,
+    rule_version: str,
+    schema_version: str,
+    canonical_target_note_id: str,
+    expected_target_revision: int,
+    expected_target_body_sha256: str,
+    expected_manual_annotations_rev: int,
+    mode: str,
+    proposed_body_sha256: str,
+    diff_sha256: str,
+    preserves_bom: bool,
+    line_ending: str,
+    ends_with_newline: bool,
+    required_access_version: int,
+    manual_annotations_untouched: bool,
+    requires_human_confirmation: bool,
+    automatic_write_allowed: bool,
+    source_preconditions: tuple[SourcePrecondition, ...],
+) -> str:
+    digest_material = {
+        'workspace_id': workspace_id,
+        'derived_artifact_id': derived_artifact_id,
+        'derived_artifact_version': derived_artifact_version,
+        'derived_payload_sha256': derived_payload_sha256,
+        'generator_version': generator_version,
+        'rule_version': rule_version,
+        'schema_version': schema_version,
+        'canonical_target_note_id': canonical_target_note_id,
+        'expected_target_revision': expected_target_revision,
+        'expected_target_body_sha256': expected_target_body_sha256,
+        'expected_manual_annotations_rev': expected_manual_annotations_rev,
+        'mode': mode,
+        'proposed_body_sha256': proposed_body_sha256,
+        'diff_sha256': diff_sha256,
+        'preserves_bom': preserves_bom,
+        'line_ending': line_ending,
+        'ends_with_newline': ends_with_newline,
+        'required_access_version': required_access_version,
+        'manual_annotations_untouched': manual_annotations_untouched,
+        'requires_human_confirmation': requires_human_confirmation,
+        'automatic_write_allowed': automatic_write_allowed,
+        'source_preconditions': [
+            {'note_id': sp.note_id, 'revision': sp.revision, 'body_sha256': sp.body_sha256}
+            for sp in sorted(source_preconditions, key=lambda item: item.note_id)
+        ],
+    }
+    return canonical_json_sha256(digest_material)
+
+
+def _invoke_live_policy(
+    live_policy: LivePolicyProvider | None,
+    fallback: LiveAccessSnapshot,
+    *,
+    fail_error_factory: Callable[[], DerivedArtifactError],
+    raise_sentinel: bool = False,
+) -> LiveAccessSnapshot:
+    """Invoke live_policy sanitizing ordinary exceptions without swallowing BaseException."""
+    if live_policy is None:
+        return fallback
+    failed = False
+    result: object = None
+    try:
+        result = live_policy()
+    except Exception:
+        failed = True
+    if failed:
+        live_policy = None
+        fallback = None  # type: ignore[assignment]
+        if raise_sentinel:
+            raise _LiveProviderFailure() from None
+        _raise_detached(fail_error_factory())
+    return result  # type: ignore[return-value]
+
+
+def _safe_lookup_source(
+    live_sources: Mapping[str, CanonicalSourceState],
+    note_id: str,
+    *,
+    fail_error_factory: Callable[[], DerivedArtifactError],
+) -> CanonicalSourceState | None:
+    """Lookup canonical source while sanitizing ordinary mapping/adapter exceptions."""
+    failed = False
+    note: object = None
+    try:
+        note = live_sources.get(note_id)
+    except Exception:
+        failed = True
+    if failed:
+        live_sources = None  # type: ignore[assignment]
+        note_id = ''
+        _raise_detached(fail_error_factory())
+    return note if type(note) is CanonicalSourceState else None
+
+
 def _verify_live_access_barrier(
     access: LiveAccessSnapshot,
     *,
     expected_access_version: int,
     workspace_id: str,
     live_policy: LivePolicyProvider | None = None,
+    propagate_provider_failure: bool = False,
 ) -> LiveAccessSnapshot:
-    current = live_policy() if live_policy is not None else access
+    current = _invoke_live_policy(
+        live_policy,
+        access,
+        fail_error_factory=ArtifactUnavailableError,
+        raise_sentinel=propagate_provider_failure,
+    )
     if (type(current) is not LiveAccessSnapshot
             or not current.is_valid_structure()
             or current.revoked
@@ -617,34 +777,50 @@ def _verify_live_source_against_canonical(
             _raise_detached(ArtifactUnavailableError())
         _raise_detached(PublicationGateError('access_denied', 'Source is outside live permitted scope', status_code=403))
 
-    note = live_sources.get(source.note_id)
-    if note is None or type(note) is not CanonicalSourceState:
+    note = _safe_lookup_source(
+        live_sources,
+        source.note_id,
+        fail_error_factory=(
+            ArtifactUnavailableError
+            if fail_with_unavailable
+            else (lambda: PublicationGateError('stale_source', 'Canonical source lookup failed', status_code=409))
+        ),
+    )
+    if note is None:
         if fail_with_unavailable:
             _raise_detached(ArtifactUnavailableError())
         _raise_detached(PublicationGateError('stale_source', 'Canonical source is missing', status_code=409))
+
+    if fail_with_unavailable:
+        failed = False
+        try:
+            note.validate()
+            valid_workspace = note.workspace_id == workspace_id
+            valid_revision = not note.deleted and note.revision == source.revision
+            valid_body = note.body_sha256() == source.body_sha256
+            valid_proj = source.projection_sha256 is None or note.projection_sha256() == source.projection_sha256
+            live_sections = note.section_index()
+            valid_sections = all(section.key() in live_sections for section in source.sections)
+        except Exception:
+            failed = True
+        if failed or not (valid_workspace and valid_revision and valid_body and valid_proj and valid_sections):
+            note = None
+            _raise_detached(ArtifactUnavailableError())
+        return note
+
     note.validate()
     if note.workspace_id != workspace_id:
-        if fail_with_unavailable:
-            _raise_detached(ArtifactUnavailableError())
         _raise_detached(PublicationGateError('access_denied', 'Cross-workspace source is forbidden', status_code=403))
     if note.deleted or note.revision != source.revision:
-        if fail_with_unavailable:
-            _raise_detached(ArtifactUnavailableError())
         _raise_detached(PublicationGateError('stale_source', 'Source revision is stale or deleted', status_code=409))
     if note.body_sha256() != source.body_sha256:
-        if fail_with_unavailable:
-            _raise_detached(ArtifactUnavailableError())
         _raise_detached(PublicationGateError('hash_mismatch', 'Source body SHA-256 does not match live canonical UTF-8 bytes', status_code=409))
     if source.projection_sha256 is not None and note.projection_sha256() != source.projection_sha256:
-        if fail_with_unavailable:
-            _raise_detached(ArtifactUnavailableError())
         _raise_detached(PublicationGateError('hash_mismatch', 'Source projection SHA-256 does not match live canonical note', status_code=409))
 
     live_sections = note.section_index()
     for section in source.sections:
         if section.key() not in live_sections:
-            if fail_with_unavailable:
-                _raise_detached(ArtifactUnavailableError())
             _raise_detached(PublicationGateError('hash_mismatch', 'Section hash/line provenance does not match live canonical body', status_code=409))
     return note
 
@@ -770,7 +946,15 @@ class DerivedArtifactGate:
             _raise_detached(PublicationGateError('version_conflict', 'expected_version must be a non-negative integer', status_code=409))
 
         # Pre-check live authorization and access_version before inspecting server state.
-        current_access = live_policy() if live_policy is not None else access
+        current_access = _invoke_live_policy(
+            live_policy,
+            access,
+            fail_error_factory=lambda: PublicationGateError(
+                'access_denied',
+                'Live owner authorization and matching access_version required',
+                status_code=403,
+            ),
+        )
         if (type(current_access) is not LiveAccessSnapshot
                 or not current_access.can_publish()
                 or type(expected_access_version) is not int
@@ -822,7 +1006,15 @@ class DerivedArtifactGate:
             _raise_detached(PublicationGateError('invalid_manifest', 'Transitive source closure must be non-empty and bounded'))
 
         # Final live policy barrier before committing to the derived store.
-        final_access = live_policy() if live_policy is not None else current_access
+        final_access = _invoke_live_policy(
+            live_policy,
+            current_access,
+            fail_error_factory=lambda: PublicationGateError(
+                'access_denied',
+                'Live policy changed before publication commit',
+                status_code=409,
+            ),
+        )
         if (type(final_access) is not LiveAccessSnapshot
                 or not final_access.can_publish()
                 or final_access.access_version != expected_access_version
@@ -949,6 +1141,7 @@ class DerivedArtifactGate:
         access: LiveAccessSnapshot,
         expected_access_version: int,
         live_policy: LivePolicyProvider | None = None,
+        propagate_provider_failure: bool = False,
     ) -> tuple[PublishedArtifactRecord, tuple[SourceProvenance, ...], LiveAccessSnapshot]:
         try:
             _validate_uuid(artifact_id, 'artifact_id')
@@ -964,6 +1157,7 @@ class DerivedArtifactGate:
             expected_access_version=expected_access_version,
             workspace_id=record.manifest.workspace_id,
             live_policy=live_policy,
+            propagate_provider_failure=propagate_provider_failure,
         )
         readable_ids = current_access.effective_readable_ids()
 
@@ -1005,6 +1199,7 @@ class DerivedArtifactGate:
             expected_access_version=expected_access_version,
             workspace_id=record.manifest.workspace_id,
             live_policy=live_policy,
+            propagate_provider_failure=propagate_provider_failure,
         )
         if not final_access.can_read_all(resolved_sources.keys()):
             _raise_detached(ArtifactUnavailableError())
@@ -1082,6 +1277,7 @@ class DerivedArtifactGate:
         )
         needle = query.casefold()
         scored: list[tuple[int, ExposedArtifactView]] = []
+        provider_failed = False
         for artifact_id in sorted(self._heads):
             rec = self._heads[artifact_id]
             if rec.manifest.workspace_id != initial_access.workspace_id:
@@ -1093,12 +1289,18 @@ class DerivedArtifactGate:
                     access=initial_access,
                     expected_access_version=expected_access_version,
                     live_policy=live_policy,
+                    propagate_provider_failure=True,
                 )
+            except _LiveProviderFailure:
+                provider_failed = True
+                break
             except ArtifactUnavailableError:
                 continue
             score = resolved_rec.manifest.payload_markdown.casefold().count(needle) if needle else 1
             if score > 0:
                 scored.append((score, self._to_exposed_view(resolved_rec, ordered_sources, resolved_access.access_version)))
+        if provider_failed:
+            _raise_detached(ArtifactUnavailableError())
 
         # Final barrier after assembling results: hidden/revoked changes never expose buffered hits.
         final_access = _verify_live_access_barrier(
@@ -1173,39 +1375,34 @@ class DerivedArtifactGate:
         if not current_access.can_write(target_note_id):
             _raise_detached(AdoptionPolicyError('write_denied', 'Live write permission on target note is required', status_code=403))
 
-        target = live_sources.get(target_note_id)
-        if target is None or type(target) is not CanonicalSourceState or target.workspace_id != record.manifest.workspace_id or target.deleted:
+        target = _safe_lookup_source(live_sources, target_note_id, fail_error_factory=ArtifactUnavailableError)
+        if target is None or target.workspace_id != record.manifest.workspace_id or target.deleted:
             _raise_detached(ArtifactUnavailableError())
-        target.validate()
+        try:
+            target.validate()
+            target_body_sha = target.body_sha256()
+        except Exception:
+            _raise_detached(ArtifactUnavailableError())
+            raise  # pragma: no cover
 
-        if target.revision != expected_target_revision or target.body_sha256() != expected_target_body_sha256:
+        if target.revision != expected_target_revision or target_body_sha != expected_target_body_sha256:
             _raise_detached(AdoptionPolicyError('precondition_stale', 'Target canonical revision or body hash changed', status_code=409))
 
-        line_ending = _detect_line_ending(target.body)
-        separator_nl = '\r\n' if line_ending == 'crlf' else '\n'
-        if mode == 'append':
-            if not target.body:
-                proposed_body = record.manifest.payload_markdown
-            elif target.body.endswith(('\r\n', '\n')):
-                proposed_body = target.body + separator_nl + record.manifest.payload_markdown
-            else:
-                proposed_body = target.body + separator_nl + separator_nl + record.manifest.payload_markdown
-        else:
-            bom = '\ufeff' if target.body.startswith('\ufeff') and not record.manifest.payload_markdown.startswith('\ufeff') else ''
-            proposed_body = bom + record.manifest.payload_markdown
-
-        proposed_body_sha256 = exact_utf8_sha256(proposed_body)
-        diff_lines = list(
-            difflib.unified_diff(
-                target.body.splitlines(keepends=True),
-                proposed_body.splitlines(keepends=True),
-                fromfile=f'canonical/{target.note_id}@r{target.revision}',
-                tofile=f'proposed/{target.note_id}@after-r{target.revision}',
-                lineterm='',
-            )
+        (
+            _proposed_body,
+            proposed_body_sha256,
+            unified_diff,
+            diff_sha256,
+            preserves_bom,
+            line_ending,
+            ends_with_newline,
+        ) = _compute_adoption_diff(
+            target.body,
+            record.manifest.payload_markdown,
+            mode=mode,
+            target_note_id=target.note_id,
+            target_revision=target.revision,
         )
-        unified_diff = '\n'.join(diff_lines)
-        diff_sha256 = exact_utf8_sha256(unified_diff)
 
         source_preconditions = tuple(
             SourcePrecondition(
@@ -1226,42 +1423,50 @@ class DerivedArtifactGate:
         if not final_access.can_write(target_note_id) or not final_access.can_read_all(src.note_id for src in ordered_sources):
             _raise_detached(ArtifactUnavailableError())
 
-        digest_material = {
-            'workspace_id': record.manifest.workspace_id,
-            'derived_artifact_id': record.manifest.artifact_id,
-            'derived_artifact_version': record.manifest.version,
-            'derived_payload_sha256': record.manifest.payload_sha256,
-            'canonical_target_note_id': target.note_id,
-            'expected_target_revision': target.revision,
-            'expected_target_body_sha256': target.body_sha256(),
-            'expected_manual_annotations_rev': target.manual_annotations_rev,
-            'mode': mode,
-            'proposed_body_sha256': proposed_body_sha256,
-            'diff_sha256': diff_sha256,
-            'required_access_version': final_access.access_version,
-            'source_preconditions': [
-                {'note_id': sp.note_id, 'revision': sp.revision, 'body_sha256': sp.body_sha256}
-                for sp in source_preconditions
-            ],
-        }
-        proposal_digest = canonical_json_sha256(digest_material)
+        proposal_digest = _compute_proposal_digest(
+            workspace_id=record.manifest.workspace_id,
+            derived_artifact_id=record.manifest.artifact_id,
+            derived_artifact_version=record.manifest.version,
+            derived_payload_sha256=record.manifest.payload_sha256,
+            generator_version=record.manifest.generator_version,
+            rule_version=record.manifest.rule_version,
+            schema_version=record.manifest.schema_version,
+            canonical_target_note_id=target.note_id,
+            expected_target_revision=target.revision,
+            expected_target_body_sha256=target_body_sha,
+            expected_manual_annotations_rev=target.manual_annotations_rev,
+            mode=mode,
+            proposed_body_sha256=proposed_body_sha256,
+            diff_sha256=diff_sha256,
+            preserves_bom=preserves_bom,
+            line_ending=line_ending,
+            ends_with_newline=ends_with_newline,
+            required_access_version=final_access.access_version,
+            manual_annotations_untouched=True,
+            requires_human_confirmation=True,
+            automatic_write_allowed=False,
+            source_preconditions=source_preconditions,
+        )
 
         return AdoptionProposal(
             workspace_id=record.manifest.workspace_id,
             derived_artifact_id=record.manifest.artifact_id,
             derived_artifact_version=record.manifest.version,
             derived_payload_sha256=record.manifest.payload_sha256,
+            generator_version=record.manifest.generator_version,
+            rule_version=record.manifest.rule_version,
+            schema_version=record.manifest.schema_version,
             canonical_target_note_id=target.note_id,
             expected_target_revision=target.revision,
-            expected_target_body_sha256=target.body_sha256(),
+            expected_target_body_sha256=target_body_sha,
             expected_manual_annotations_rev=target.manual_annotations_rev,
             mode=mode,
             proposed_body_sha256=proposed_body_sha256,
             unified_diff=unified_diff,
             diff_sha256=diff_sha256,
-            preserves_bom=proposed_body.startswith('\ufeff') == target.body.startswith('\ufeff'),
+            preserves_bom=preserves_bom,
             line_ending=line_ending,
-            ends_with_newline=proposed_body.endswith(('\n', '\r\n')),
+            ends_with_newline=ends_with_newline,
             source_preconditions=source_preconditions,
             required_access_version=final_access.access_version,
             manual_annotations_untouched=True,
@@ -1271,6 +1476,48 @@ class DerivedArtifactGate:
             execution_status='deferred_404',
             proposal_digest=proposal_digest,
         )
+
+    def _collect_authoritative_sources(
+        self,
+        record: PublishedArtifactRecord,
+    ) -> tuple[dict[str, SourceProvenance], set[tuple[str, int]]]:
+        """Collect the full authoritative transitive source and dependency closure from the immutable registry."""
+        collected: dict[str, SourceProvenance] = {}
+        for src in record.transitive_sources:
+            collected[src.note_id] = src
+        for src in record.manifest.sources:
+            if src.note_id in collected:
+                collected[src.note_id] = _merge_source_provenance(collected[src.note_id], src)
+            else:
+                collected[src.note_id] = src
+
+        visited: set[tuple[str, int]] = set()
+        stack: list[tuple[ArtifactDependency, tuple[str, ...]]] = [
+            (dep, (record.manifest.artifact_id,)) for dep in record.manifest.dependencies
+        ]
+        while stack:
+            dep, path = stack.pop()
+            if dep.artifact_id in path or len(path) >= MAX_DEPTH:
+                _raise_detached(ArtifactUnavailableError())
+            node_key = (dep.artifact_id, dep.version)
+            if node_key in visited:
+                continue
+            dep_record = self._versions.get(node_key)
+            dep_head = self._heads.get(dep.artifact_id)
+            if (dep_record is None or dep_head is None
+                    or dep_record.manifest.workspace_id != record.manifest.workspace_id):
+                _raise_detached(ArtifactUnavailableError())
+            visited.add(node_key)
+            for src in dep_record.manifest.sources:
+                if src.note_id in collected:
+                    collected[src.note_id] = _merge_source_provenance(collected[src.note_id], src)
+                else:
+                    collected[src.note_id] = src
+            for child in dep_record.manifest.dependencies:
+                stack.append((child, path + (dep.artifact_id,)))
+        if not collected:
+            _raise_detached(ArtifactUnavailableError())
+        return collected, visited
 
     def verify_adoption_preconditions(
         self,
@@ -1285,19 +1532,95 @@ class DerivedArtifactGate:
         auto_apply: bool = False,
         check_only: bool = False,
     ) -> AdoptionPreconditionResult:
-        """Verify human confirmation and live preconditions; never writes canonical Markdown.
+        """Verify human confirmation, recomputed digest, and authoritative closure; never writes canonical Markdown.
 
-        When `check_only=False` (default), enforces the unconditional 404 deferral
-        guard even after all preconditions pass. When `check_only=True`, returns a
-        typed result with `execution_allowed=False` and `guard_status_code=404`.
+        Recomputes diff/proposal digests directly from actual fields and verifies
+        against the authoritative artifact manifest and full transitive source
+        closure in this gate. When `check_only=False` (default), enforces the
+        unconditional 404 deferral guard even after all preconditions pass.
         """
         if type(proposal) is not AdoptionProposal:
             _raise_detached(AdoptionPolicyError('invalid_adoption_request', 'Invalid adoption proposal'))
-        if type(auto_apply) is not bool or auto_apply or not proposal.requires_human_confirmation or proposal.automatic_write_allowed:
+        if (type(auto_apply) is not bool or auto_apply
+                or type(proposal.requires_human_confirmation) is not bool
+                or not proposal.requires_human_confirmation
+                or type(proposal.automatic_write_allowed) is not bool
+                or proposal.automatic_write_allowed):
             _raise_detached(AdoptionPolicyError('automatic_write_forbidden', 'Automatic canonical writes are strictly forbidden'))
+        if type(proposal.manual_annotations_untouched) is not bool or not proposal.manual_annotations_untouched:
+            _raise_detached(AdoptionPolicyError('manual_annotations_protected', 'Derived adoption cannot modify manual annotations'))
         if type(human_confirmed) is not bool or not human_confirmed:
             _raise_detached(AdoptionPolicyError('human_confirmation_required', 'Explicit human confirmation is required'))
-        if type(confirmed_proposal_digest) is not str or confirmed_proposal_digest != proposal.proposal_digest:
+        if (type(proposal.mode) is not str or proposal.mode not in ALLOWED_ADOPTION_MODES
+                or type(proposal.unified_diff) is not str
+                or type(proposal.preserves_bom) is not bool
+                or type(proposal.line_ending) is not str
+                or type(proposal.ends_with_newline) is not bool
+                or type(proposal.source_preconditions) is not tuple
+                or not proposal.source_preconditions
+                or len(proposal.source_preconditions) > MAX_SOURCES
+                or type(proposal.expected_manual_annotations_rev) is not int
+                or proposal.expected_manual_annotations_rev < 0):
+            _raise_detached(AdoptionPolicyError('invalid_adoption_request', 'Invalid adoption proposal fields'))
+        try:
+            _validate_uuid(proposal.workspace_id, 'proposal.workspace_id')
+            _validate_uuid(proposal.derived_artifact_id, 'proposal.derived_artifact_id')
+            _validate_positive_int(proposal.derived_artifact_version, 'proposal.derived_artifact_version')
+            _validate_sha256(proposal.derived_payload_sha256, 'proposal.derived_payload_sha256')
+            _validate_version_token(proposal.generator_version, 'proposal.generator_version')
+            _validate_version_token(proposal.rule_version, 'proposal.rule_version')
+            _validate_version_token(proposal.schema_version, 'proposal.schema_version')
+            _validate_uuid(proposal.canonical_target_note_id, 'proposal.canonical_target_note_id')
+            _validate_positive_int(proposal.expected_target_revision, 'proposal.expected_target_revision')
+            _validate_sha256(proposal.expected_target_body_sha256, 'proposal.expected_target_body_sha256')
+            _validate_sha256(proposal.proposed_body_sha256, 'proposal.proposed_body_sha256')
+            _validate_sha256(proposal.diff_sha256, 'proposal.diff_sha256')
+            _validate_positive_int(proposal.required_access_version, 'proposal.required_access_version')
+            _validate_sha256(proposal.proposal_digest, 'proposal.proposal_digest')
+            _validate_sha256(confirmed_proposal_digest, 'confirmed_proposal_digest')
+            seen_sp: set[str] = set()
+            for sp in proposal.source_preconditions:
+                if type(sp) is not SourcePrecondition:
+                    raise ValueError('bad source precondition')
+                _validate_uuid(sp.note_id, 'source_precondition.note_id')
+                _validate_positive_int(sp.revision, 'source_precondition.revision')
+                _validate_sha256(sp.body_sha256, 'source_precondition.body_sha256')
+                if sp.note_id in seen_sp:
+                    raise ValueError('duplicate source precondition')
+                seen_sp.add(sp.note_id)
+        except (DerivedArtifactError, ValueError):
+            _raise_detached(AdoptionPolicyError('invalid_adoption_request', 'Invalid adoption proposal fields'))
+
+        # Recompute diff hash and proposal digest directly from the supplied proposal fields
+        # before trusting any caller-supplied digest string.
+        if exact_utf8_sha256(proposal.unified_diff) != proposal.diff_sha256:
+            _raise_detached(AdoptionPolicyError('confirmation_digest_mismatch', 'Proposal diff hash does not match unified diff', status_code=409))
+
+        recomputed_supplied_digest = _compute_proposal_digest(
+            workspace_id=proposal.workspace_id,
+            derived_artifact_id=proposal.derived_artifact_id,
+            derived_artifact_version=proposal.derived_artifact_version,
+            derived_payload_sha256=proposal.derived_payload_sha256,
+            generator_version=proposal.generator_version,
+            rule_version=proposal.rule_version,
+            schema_version=proposal.schema_version,
+            canonical_target_note_id=proposal.canonical_target_note_id,
+            expected_target_revision=proposal.expected_target_revision,
+            expected_target_body_sha256=proposal.expected_target_body_sha256,
+            expected_manual_annotations_rev=proposal.expected_manual_annotations_rev,
+            mode=proposal.mode,
+            proposed_body_sha256=proposal.proposed_body_sha256,
+            diff_sha256=proposal.diff_sha256,
+            preserves_bom=proposal.preserves_bom,
+            line_ending=proposal.line_ending,
+            ends_with_newline=proposal.ends_with_newline,
+            required_access_version=proposal.required_access_version,
+            manual_annotations_untouched=proposal.manual_annotations_untouched,
+            requires_human_confirmation=proposal.requires_human_confirmation,
+            automatic_write_allowed=proposal.automatic_write_allowed,
+            source_preconditions=proposal.source_preconditions,
+        )
+        if recomputed_supplied_digest != proposal.proposal_digest or recomputed_supplied_digest != confirmed_proposal_digest:
             _raise_detached(AdoptionPolicyError('confirmation_digest_mismatch', 'Confirmation digest does not match reviewed proposal', status_code=409))
 
         current_access = _verify_live_access_barrier(
@@ -1311,27 +1634,135 @@ class DerivedArtifactGate:
         if not current_access.can_write(proposal.canonical_target_note_id):
             _raise_detached(AdoptionPolicyError('write_denied', 'Live write permission on target note is required', status_code=403))
 
-        # Re-verify every transitive source permission, revision, and exact body hash.
+        # Resolve the authoritative artifact record and full transitive source closure from the
+        # registry so a caller can never drop a revoked, hidden, or stale source precondition.
+        record = self._versions.get((proposal.derived_artifact_id, proposal.derived_artifact_version))
+        head = self._heads.get(proposal.derived_artifact_id)
+        if (record is None or head is None
+                or record.manifest.workspace_id != proposal.workspace_id
+                or head.manifest.workspace_id != proposal.workspace_id):
+            _raise_detached(ArtifactUnavailableError())
+
+        authoritative_sources_map, authoritative_deps = self._collect_authoritative_sources(record)
+        authoritative_sources = tuple(authoritative_sources_map[nid] for nid in sorted(authoritative_sources_map))
+
+        # Check live readability across EVERY authoritative transitive source FIRST to prevent
+        # hidden-source existence, staleness, or digest oracles.
         readable_ids = current_access.effective_readable_ids()
-        for sp in proposal.source_preconditions:
-            if sp.note_id not in readable_ids:
+        for auth_src in authoritative_sources:
+            if auth_src.note_id not in readable_ids:
                 _raise_detached(ArtifactUnavailableError())
-            src_note = live_sources.get(sp.note_id)
-            if (src_note is None or type(src_note) is not CanonicalSourceState
-                    or src_note.workspace_id != proposal.workspace_id or src_note.deleted):
+
+        # Check artifact head liveness and full transitive dependency head liveness.
+        if head.manifest.version != proposal.derived_artifact_version or head.status != ArtifactStatus.CURRENT:
+            _raise_detached(AdoptionPolicyError('precondition_stale', 'Derived artifact version is stale or invalidated; renewed preview required', status_code=409))
+        for dep_id, dep_version in authoritative_deps:
+            dep_head = self._heads.get(dep_id)
+            if dep_head is None or dep_head.status != ArtifactStatus.CURRENT or dep_head.manifest.version != dep_version:
+                _raise_detached(AdoptionPolicyError('precondition_stale', 'Artifact dependency changed; renewed preview required', status_code=409))
+
+        # Verify manifest identity matches the authoritative published artifact.
+        if (record.manifest.payload_sha256 != proposal.derived_payload_sha256
+                or record.manifest.generator_version != proposal.generator_version
+                or record.manifest.rule_version != proposal.rule_version
+                or record.manifest.schema_version != proposal.schema_version):
+            _raise_detached(AdoptionPolicyError('confirmation_digest_mismatch', 'Proposal does not match authoritative artifact manifest', status_code=409))
+
+        # Re-verify every authoritative transitive source against live canonical state.
+        for auth_src in authoritative_sources:
+            src_note = _safe_lookup_source(live_sources, auth_src.note_id, fail_error_factory=ArtifactUnavailableError)
+            if src_note is None or src_note.workspace_id != proposal.workspace_id or src_note.deleted:
                 _raise_detached(ArtifactUnavailableError())
-            if src_note.revision != sp.revision or src_note.body_sha256() != sp.body_sha256:
+            try:
+                src_note.validate()
+                src_body_sha = src_note.body_sha256()
+                src_proj_sha = src_note.projection_sha256()
+                src_sections = src_note.section_index()
+            except Exception:
+                _raise_detached(ArtifactUnavailableError())
+                raise  # pragma: no cover
+            if (src_note.revision != auth_src.revision
+                    or src_body_sha != auth_src.body_sha256
+                    or (auth_src.projection_sha256 is not None and src_proj_sha != auth_src.projection_sha256)
+                    or any(section.key() not in src_sections for section in auth_src.sections)):
                 _raise_detached(AdoptionPolicyError('precondition_stale', 'Supporting source changed; renewed preview required', status_code=409))
 
+        authoritative_preconditions = tuple(
+            SourcePrecondition(
+                note_id=auth_src.note_id,
+                revision=auth_src.revision,
+                body_sha256=auth_src.body_sha256,
+            )
+            for auth_src in authoritative_sources
+        )
+        if tuple(sorted(proposal.source_preconditions, key=lambda item: item.note_id)) != authoritative_preconditions:
+            _raise_detached(AdoptionPolicyError('confirmation_digest_mismatch', 'Proposal source closure does not match authoritative artifact sources', status_code=409))
+
         # Re-verify target note revision, body hash, and manual annotations revision.
-        target = live_sources.get(proposal.canonical_target_note_id)
-        if (target is None or type(target) is not CanonicalSourceState
-                or target.workspace_id != proposal.workspace_id or target.deleted):
+        target = _safe_lookup_source(live_sources, proposal.canonical_target_note_id, fail_error_factory=ArtifactUnavailableError)
+        if target is None or target.workspace_id != proposal.workspace_id or target.deleted:
             _raise_detached(ArtifactUnavailableError())
+        try:
+            target.validate()
+            target_body_sha = target.body_sha256()
+        except Exception:
+            _raise_detached(ArtifactUnavailableError())
+            raise  # pragma: no cover
         if (target.revision != proposal.expected_target_revision
-                or target.body_sha256() != proposal.expected_target_body_sha256
+                or target_body_sha != proposal.expected_target_body_sha256
                 or target.manual_annotations_rev != proposal.expected_manual_annotations_rev):
             _raise_detached(AdoptionPolicyError('precondition_stale', 'Canonical target or manual annotations changed; renewed preview required', status_code=409))
+
+        # Recompute the authoritative diff and confirmation digest from live target + authoritative payload.
+        (
+            _expected_body,
+            auth_proposed_body_sha256,
+            auth_unified_diff,
+            auth_diff_sha256,
+            auth_preserves_bom,
+            auth_line_ending,
+            auth_ends_with_newline,
+        ) = _compute_adoption_diff(
+            target.body,
+            record.manifest.payload_markdown,
+            mode=proposal.mode,
+            target_note_id=target.note_id,
+            target_revision=target.revision,
+        )
+        if (proposal.proposed_body_sha256 != auth_proposed_body_sha256
+                or proposal.unified_diff != auth_unified_diff
+                or proposal.diff_sha256 != auth_diff_sha256
+                or proposal.preserves_bom != auth_preserves_bom
+                or proposal.line_ending != auth_line_ending
+                or proposal.ends_with_newline != auth_ends_with_newline):
+            _raise_detached(AdoptionPolicyError('confirmation_digest_mismatch', 'Proposal diff does not match authoritative target and artifact payload', status_code=409))
+
+        authoritative_digest = _compute_proposal_digest(
+            workspace_id=record.manifest.workspace_id,
+            derived_artifact_id=record.manifest.artifact_id,
+            derived_artifact_version=record.manifest.version,
+            derived_payload_sha256=record.manifest.payload_sha256,
+            generator_version=record.manifest.generator_version,
+            rule_version=record.manifest.rule_version,
+            schema_version=record.manifest.schema_version,
+            canonical_target_note_id=target.note_id,
+            expected_target_revision=target.revision,
+            expected_target_body_sha256=target_body_sha,
+            expected_manual_annotations_rev=target.manual_annotations_rev,
+            mode=proposal.mode,
+            proposed_body_sha256=auth_proposed_body_sha256,
+            diff_sha256=auth_diff_sha256,
+            preserves_bom=auth_preserves_bom,
+            line_ending=auth_line_ending,
+            ends_with_newline=auth_ends_with_newline,
+            required_access_version=current_access.access_version,
+            manual_annotations_untouched=True,
+            requires_human_confirmation=True,
+            automatic_write_allowed=False,
+            source_preconditions=authoritative_preconditions,
+        )
+        if authoritative_digest != confirmed_proposal_digest or authoritative_digest != proposal.proposal_digest:
+            _raise_detached(AdoptionPolicyError('confirmation_digest_mismatch', 'Confirmation digest does not match authoritative proposal', status_code=409))
 
         # Final live barrier before concluding precondition check.
         final_access = _verify_live_access_barrier(
@@ -1342,7 +1773,7 @@ class DerivedArtifactGate:
         )
         if (final_access.access_version != proposal.required_access_version
                 or not final_access.can_write(proposal.canonical_target_note_id)
-                or not final_access.can_read_all(sp.note_id for sp in proposal.source_preconditions)):
+                or not final_access.can_read_all(sp.note_id for sp in authoritative_preconditions)):
             _raise_detached(ArtifactUnavailableError())
 
         # Even after all preconditions pass, live adoption execution remains gated behind 404.
@@ -1353,5 +1784,5 @@ class DerivedArtifactGate:
             execution_allowed=False,
             guard_status_code=404,
             guard_reason='adoption_deferred_404',
-            proposal_digest=proposal.proposal_digest,
+            proposal_digest=authoritative_digest,
         )
