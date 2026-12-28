@@ -638,6 +638,91 @@ class SecretCustodyAndRedactionTests(unittest.TestCase):
         self.assertNotIn(secret_bytes.decode(), str(health))
         self.assertNotIn('opaque-handle', str(health))
 
+    def test_rotation_audit_failure_leaves_original_usable_and_retry_succeeds(self):
+        secret_bytes = b'synthetic-api-secret-rotate-retry-88'
+        fail_allow_rotate = True
+
+        def flaky_audit_sink(record: AuditRecord) -> None:
+            if fail_allow_rotate and record.action == 'secret_rotate' and record.outcome == 'allow':
+                raise OSError('transient audit sink failure')
+
+        service = SecretCustodyService(
+            self.kms,
+            ciphertext_location='postgres://primary-db/a2_secret_envelopes',
+            wrapping_key_location='kms://vault-custody/kek-ring-a2',
+            audit_sink=flaky_audit_sink,
+            clock=lambda: 1700000000.0,
+        )
+        env_v1, meta_v1 = service.wrap_secret(
+            secret_id=self.secret_id,
+            plaintext=bytearray(secret_bytes),
+            key_id=self.key_id_v1,
+            aad=self.aad,
+        )
+        self.assertEqual(meta_v1.version, 1)
+
+        with self.assertRaises(SecurityError) as audit_err:
+            service.rotate_secret(env_v1, new_key_id=self.key_id_v2, rotated_at='2026-12-28T05:00:00Z')
+        self.assertEqual(audit_err.exception.code, 'audit')
+        self.assertIsNone(audit_err.exception.__context__)
+        self.assertIsNone(audit_err.exception.__cause__)
+
+        # Failed audit must not supersede v1: it remains usable and unwraps exact bytes.
+        with service.unwrap_secret(env_v1) as active:
+            self.assertEqual(bytes(active.view()), secret_bytes)
+
+        # Retry succeeds once the transient audit failure clears and then supersedes v1.
+        fail_allow_rotate = False
+        rotated, rotated_meta = service.rotate_secret(
+            env_v1,
+            new_key_id=self.key_id_v2,
+            rotated_at='2026-12-28T05:00:00Z',
+        )
+        self.assertEqual(rotated_meta.version, 2)
+        self.assertEqual(rotated_meta.key_id, self.key_id_v2)
+        with self.assertRaises(SecurityError) as old_unwrap:
+            with service.unwrap_secret(env_v1):
+                pass
+        self.assertEqual(old_unwrap.exception.code, 'revoked')
+        with service.unwrap_secret(rotated) as active:
+            self.assertEqual(bytes(active.view()), secret_bytes)
+
+    def test_custody_audit_clock_failure_is_sanitized_and_detached(self):
+        secret = 'synthetic-clock-secret-654'
+        clock_calls = 0
+
+        def failing_clock() -> float:
+            nonlocal clock_calls
+            clock_calls += 1
+            raise RuntimeError(f'injected clock leak {secret}')
+
+        service = SecretCustodyService(
+            self.kms,
+            ciphertext_location='postgres://primary-db/a2_secret_envelopes',
+            wrapping_key_location='kms://vault-custody/kek-ring-a2',
+            audit_sink=self.audits.append,
+            clock=failing_clock,
+        )
+        raw = b'synthetic-custody-clock-failure-secret'
+        buf = bytearray(raw)
+        try:
+            service.wrap_secret(
+                secret_id=self.secret_id,
+                plaintext=buf,
+                key_id=self.key_id_v1,
+                aad=self.aad,
+            )
+        except SecurityError as error:
+            self.assertEqual(error.code, 'audit')
+            self.assertIsNone(error.__context__)
+            self.assertIsNone(error.__cause__)
+            self.assertNotIn(secret, repr(error))
+            self.assertNotIn(secret, ''.join(traceback.format_exception(error)))
+        else:
+            self.fail('expected audit SecurityError')
+        self.assertEqual(clock_calls, 1)
+        self.assertEqual(len(buf), 0)
+
     def test_strict_redaction_across_dicts_logs_health_and_audit(self):
         secret = 'sk-syntheticSecretValue987654321'
         bearer = f'Bearer {secret}'
@@ -1000,6 +1085,176 @@ class MultiLayerEgressGateTests(unittest.TestCase):
             self.assertNotIn(secret, repr(audit_err))
         else:
             self.fail('expected audit SecurityError')
+
+    def test_clock_failure_triggers_one_a1_fallback_without_reinvoking_clock_or_a2(self):
+        secret = 'synthetic-clock-secret-321'
+        clock_calls = 0
+
+        def failing_clock() -> float:
+            nonlocal clock_calls
+            clock_calls += 1
+            raise RuntimeError(f'clock failure {secret}')
+
+        gate = EgressGate(
+            allowlist=self.allowlist,
+            resolver=self._resolver,
+            live_authorizer=lambda _req, _ep: True,
+            audit_sink=self.audits.append,
+            clock=failing_clock,
+        )
+        req = self._request()
+        consents = (self._consent(self.source_a),)
+
+        # Direct authorize raises a detached fixed-code SecurityError and calls the clock once.
+        try:
+            gate.authorize(
+                req,
+                instance_approval=self._approval(),
+                workspace_slot=self._slot(),
+                source_consents=consents,
+            )
+        except SecurityError as error:
+            self.assertEqual(error.code, 'callback_error')
+            self.assertIsNone(error.__context__)
+            self.assertIsNone(error.__cause__)
+            self.assertNotIn(secret, repr(error))
+            self.assertNotIn(secret, ''.join(traceback.format_exception(error)))
+        else:
+            self.fail('expected SecurityError from failing clock')
+        self.assertEqual(clock_calls, 1)
+
+        # evaluate_with_a1_fallback performs exactly one local A1 fallback and zero A2 calls.
+        clock_calls = 0
+        self.resolver_calls = 0
+        a1_calls = 0
+        a2_calls = 0
+
+        def local_a1():
+            nonlocal a1_calls
+            a1_calls += 1
+            return 'a1-local'
+
+        def invoke(_ep):
+            nonlocal a2_calls
+            a2_calls += 1
+            return 'a2-remote'
+
+        used_a2, result = gate.evaluate_with_a1_fallback(
+            req,
+            instance_approval=self._approval(),
+            workspace_slot=self._slot(),
+            source_consents=consents,
+            invoke=invoke,
+            local_a1_fallback=local_a1,
+        )
+        self.assertFalse(used_a2)
+        self.assertEqual(result, 'a1-local')
+        self.assertEqual(a1_calls, 1)
+        self.assertEqual(a2_calls, 0)
+        self.assertEqual(self.resolver_calls, 0)
+        self.assertEqual(clock_calls, 1)
+
+    def test_audit_timestamp_clock_failure_triggers_one_a1_fallback_without_clock_retry(self):
+        secret = 'synthetic-clock-audit-secret-987'
+        clock_calls = 0
+
+        def second_call_failing_clock() -> float:
+            nonlocal clock_calls
+            clock_calls += 1
+            if clock_calls == 1:
+                return self.now
+            raise RuntimeError(f'clock audit timestamp leak {secret}')
+
+        gate = EgressGate(
+            allowlist=self.allowlist,
+            resolver=self._resolver,
+            audit_sink=self.audits.append,
+            clock=second_call_failing_clock,
+        )
+        req = self._request()
+        consents = (self._consent(self.source_a),)
+
+        try:
+            gate.authorize(
+                req,
+                instance_approval=self._approval(),
+                workspace_slot=self._slot(),
+                source_consents=consents,
+            )
+        except SecurityError as error:
+            self.assertEqual(error.code, 'audit')
+            self.assertIsNone(error.__context__)
+            self.assertIsNone(error.__cause__)
+            self.assertNotIn(secret, repr(error))
+            self.assertNotIn(secret, ''.join(traceback.format_exception(error)))
+        else:
+            self.fail('expected audit SecurityError from clock failure')
+        self.assertEqual(clock_calls, 2)
+
+        clock_calls = 0
+        a1_calls = 0
+        a2_calls = 0
+
+        def local_a1():
+            nonlocal a1_calls
+            a1_calls += 1
+            return 'a1-local'
+
+        def invoke(_ep):
+            nonlocal a2_calls
+            a2_calls += 1
+            return 'a2-remote'
+
+        used_a2, result = gate.evaluate_with_a1_fallback(
+            req,
+            instance_approval=self._approval(),
+            workspace_slot=self._slot(),
+            source_consents=consents,
+            invoke=invoke,
+            local_a1_fallback=local_a1,
+        )
+        self.assertFalse(used_a2)
+        self.assertEqual(result, 'a1-local')
+        self.assertEqual(a1_calls, 1)
+        self.assertEqual(a2_calls, 0)
+        # First call supplies 'now'; second fails at audit timestamp and is not retried.
+        self.assertEqual(clock_calls, 2)
+
+    def test_clock_interrupts_propagate_unchanged_without_a1_fallback_or_a2(self):
+        req = self._request()
+        for interrupt in (KeyboardInterrupt('operator stop'), SystemExit(3)):
+            with self.subTest(interrupt=type(interrupt).__name__):
+                clock_calls = 0
+
+                def interrupting_clock(exc=interrupt):
+                    nonlocal clock_calls
+                    clock_calls += 1
+                    raise exc
+
+                gate = EgressGate(
+                    allowlist=self.allowlist,
+                    resolver=self._resolver,
+                    audit_sink=self.audits.append,
+                    clock=interrupting_clock,
+                )
+                a1_calls = 0
+
+                def local_a1():
+                    nonlocal a1_calls
+                    a1_calls += 1
+                    return 'a1'
+
+                with self.assertRaises(type(interrupt)):
+                    gate.evaluate_with_a1_fallback(
+                        req,
+                        instance_approval=self._approval(),
+                        workspace_slot=self._slot(),
+                        source_consents=(self._consent(self.source_a),),
+                        invoke=lambda _ep: self.fail('must not call A2'),
+                        local_a1_fallback=local_a1,
+                    )
+                self.assertEqual(clock_calls, 1)
+                self.assertEqual(a1_calls, 0)
 
     def test_audit_record_rejects_unvalidated_content_or_non_uuid_sources(self):
         with self.assertRaises(SecurityError):

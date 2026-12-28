@@ -925,9 +925,13 @@ class SecretCustodyService:
         key_id: str | None = None,
         secret_version: int | None = None,
     ) -> AuditRecord:
+        try:
+            timestamp = float(self._clock())
+        except Exception:
+            raise_security_error('audit')
         record = AuditRecord(
             event_id=str(uuid4()),
-            timestamp=float(self._clock()),
+            timestamp=timestamp,
             action=action,
             outcome=outcome,
             reason_code=reason_code,
@@ -966,6 +970,8 @@ class SecretCustodyService:
         """Wrap a mutable plaintext buffer via KMS and scrub the input buffer unconditionally."""
         if type(plaintext) is not bytearray:
             raise_security_error('custody')
+        result: WrapResult | None = None
+        fail_code: str | None = None
         try:
             if not _is_valid_uuid(secret_id):
                 raise_security_error('custody')
@@ -983,49 +989,46 @@ class SecretCustodyService:
                 raise_security_error('custody')
 
             aad_items = tuple(sorted((k, v) for k, v in aad.items()))
-            result: WrapResult | None = None
-            fail_code: str | None = None
             try:
                 result = self._kms.wrap(plaintext=plaintext, key_id=key_id, aad=dict(aad_items))
             except SecurityError as error:
                 fail_code = _extract_safe_code(error, 'custody')
             except Exception:
                 fail_code = 'custody'
-            finally:
-                _scrub_bytearray(plaintext)
-
-            if fail_code is not None:
-                self._emit_audit(
-                    action='secret_wrap', outcome='error', reason_code=fail_code,
-                    secret_id=secret_id, key_id=key_id, secret_version=version,
-                )
-                result = None
-                raise_security_error(fail_code)
-
-            if type(result) is not WrapResult or type(result.ciphertext) is not bytes or not result.ciphertext:
-                raise_security_error('custody')
-            validate_key_id(result.key_id)
-
-            envelope = WrappedSecretEnvelope(
-                secret_id=secret_id,
-                key_id=result.key_id,
-                version=version,
-                ciphertext=result.ciphertext,
-                aad=aad_items,
-                ciphertext_location=self._ciphertext_location,
-                wrapping_key_location=self._wrapping_key_location,
-                rotated_at=rotated_at,
-                revoked=False,
-                revoked_at=None,
-            )
-            envelope.validate()
-            self._emit_audit(
-                action='secret_wrap', outcome='allow', reason_code='ok',
-                secret_id=secret_id, key_id=envelope.key_id, secret_version=version,
-            )
-            return envelope, envelope.metadata()
         finally:
+            # Scrub immediately after the KMS call and before any audit work.
             _scrub_bytearray(plaintext)
+
+        if fail_code is not None:
+            self._emit_audit(
+                action='secret_wrap', outcome='error', reason_code=fail_code,
+                secret_id=secret_id, key_id=key_id, secret_version=version,
+            )
+            result = None
+            raise_security_error(fail_code)
+
+        if type(result) is not WrapResult or type(result.ciphertext) is not bytes or not result.ciphertext:
+            raise_security_error('custody')
+        validate_key_id(result.key_id)
+
+        envelope = WrappedSecretEnvelope(
+            secret_id=secret_id,
+            key_id=result.key_id,
+            version=version,
+            ciphertext=result.ciphertext,
+            aad=aad_items,
+            ciphertext_location=self._ciphertext_location,
+            wrapping_key_location=self._wrapping_key_location,
+            rotated_at=rotated_at,
+            revoked=False,
+            revoked_at=None,
+        )
+        envelope.validate()
+        self._emit_audit(
+            action='secret_wrap', outcome='allow', reason_code='ok',
+            secret_id=secret_id, key_id=envelope.key_id, secret_version=version,
+        )
+        return envelope, envelope.metadata()
 
     @contextmanager
     def unwrap_secret(self, envelope: WrappedSecretEnvelope) -> Iterator[BoundedPlaintext]:
@@ -1129,8 +1132,6 @@ class SecretCustodyService:
         if result.key_id != new_key_id:
             raise_security_error('custody')
 
-        # Supersede prior version so replayed pre-rotation envelopes fail closed.
-        self._revoked_versions.add((envelope.secret_id, envelope.version))
         rotated = WrappedSecretEnvelope(
             secret_id=envelope.secret_id,
             key_id=result.key_id,
@@ -1148,6 +1149,9 @@ class SecretCustodyService:
             action='secret_rotate', outcome='allow', reason_code='ok',
             secret_id=rotated.secret_id, key_id=rotated.key_id, secret_version=rotated.version,
         )
+        # Commit supersession only after validation and audit succeed so a
+        # transient audit failure leaves the original version usable for retry.
+        self._revoked_versions.add((envelope.secret_id, envelope.version))
         return rotated, rotated.metadata()
 
     def revoke_secret(
@@ -1548,9 +1552,13 @@ class EgressGate:
         policy_version: int | None = None,
         consent_version: int | None = None,
     ) -> AuditRecord:
+        try:
+            timestamp = float(self._clock())
+        except Exception:
+            raise_security_error('audit')
         record = AuditRecord(
             event_id=str(uuid4()),
-            timestamp=float(self._clock()),
+            timestamp=timestamp,
             action='egress_check',
             outcome=outcome,
             reason_code=reason_code,
@@ -1612,7 +1620,10 @@ class EgressGate:
         if type(request) is not EgressRequest:
             raise_security_error('configuration')
         request.validate()
-        now = float(self._clock())
+        try:
+            now = float(self._clock())
+        except Exception:
+            raise_security_error('callback_error')
 
         # Layer 2: Workspace slot must exist, not be revoked, and be explicitly ENABLED.
         if type(workspace_slot) is not WorkspaceSlotConfig:

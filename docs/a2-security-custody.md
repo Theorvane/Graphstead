@@ -93,9 +93,15 @@ certificate/hostname verification in a reviewed runtime adapter.
   unconditionally on normal exit or any exception (including `BaseException`).
   `wrap_secret` also scrubs the caller's input `bytearray` in a `finally` block.
 - **Rotation and revocation:** `rotate_secret` increments `version`, requires a
-  distinct validated `new_key_id`, records `rotated_at`, and supersedes the
-  prior version so replayed pre-rotation envelopes fail closed. `revoke_secret`
-  marks the secret revoked so restored pre-revocation backups fail closed.
+  distinct validated `new_key_id`, records `rotated_at`, validates the
+  replacement envelope and completes the audit before committing supersession
+  of the prior version, so a failed audit leaves the original usable for retry.
+  `revoke_secret` marks the secret revoked. Superseded-version and
+  revoked-secret replay checks use only the live `SecretCustodyService`
+  instance's in-memory sets, so they fail closed for exactly that service
+  lifetime (as exercised by the single-service test in
+  `tests/test_llm_security.py`); cross-restart or restored-service revocation
+  recovery belongs to the deferred backend persistence work.
 - **Strict redaction:** `redact_text`, `redact_value`, `sanitize_health_output`,
   and `RedactingLogFilter` scrub Bearer/Basic/Token headers, URL userinfo,
   secret query parameters, sensitive mapping keys, token prefixes, and
