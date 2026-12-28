@@ -6,6 +6,7 @@ import { formatRatio } from "./contrast";
 import { ComponentsPanel, PatternsPanel } from "./component-panels";
 import { ColorPanel, LayoutPanel, TypePanel, useContrastSummary } from "./tokens-panels";
 import { Icon, Section } from "./ui";
+export { useThemePreset } from "./use-tokens";
 
 const SECTIONS = [
   ["themes", "Themes"],

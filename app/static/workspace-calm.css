@@ -3,7 +3,7 @@
    Colors come only from the semantic aliases in tokens.css. */
 
 /* Icons sit on the text's optical centre instead of its baseline. */
-span[aria-hidden="true"]:has(> .ic), .folder-chevron { display: inline-flex; flex: none; align-items: center; }
+span[aria-hidden="true"]:not(.page-emoji):has(> .ic), .folder-chevron { display: inline-flex; flex: none; align-items: center; }
 .ic { width: 16px; height: 16px; }
 
 /* Buttons */
@@ -23,44 +23,18 @@ a.btn:hover { color: var(--ink); }
 
 /* Sidebar */
 .nav { padding-inline: 8px; }
-.nav header { height: 52px; padding: 0 0 0 8px; }
-.nav .brand { gap: 8px; font-size: 14px; font-weight: 650; letter-spacing: -.015em; }
-.nav .brand-mark { width: 22px; height: 22px; }
-.nav header .btn { color: var(--ink-2); }
-.nav .find { min-height: var(--row); padding: 0 8px; border-radius: 6px; background: transparent; font-weight: 500; }
-.nav .find:hover { background: var(--hover); color: var(--ink); }
-.nav .find kbd { font-size: 11px; }
-.nav-section { min-height: 28px; padding-inline: 8px; border-radius: 6px; font-size: 12px; font-weight: 550; }
-button.nav-section:hover { background: var(--hover); }
-.nav-section > span:last-child { font-weight: 400; }
-.pinned { margin-top: 16px; }
-.pin-hint { padding: 2px 8px 0 28px; line-height: 1.5; }
-.pinned-page { min-height: var(--row); padding: 0 8px; font-size: 14px; }
-.pinned-page[aria-current=page] { color: var(--ink); font-weight: 600; }
+.pinned-page[aria-current=page] { color: var(--ink); font-weight: 600; background: var(--active); border-radius: 2px 6px 6px 2px; box-shadow: inset 2px 0 var(--out); }
 .pinned-page[aria-current=page] .ic { color: var(--out); }
-.workspace-section { margin-top: 16px; padding-right: 0; }
-.workspace-section .btn { min-width: 28px; min-height: 28px; }
-.nav .filter { margin: 2px 0 8px; }
-.nav .filter input { height: 30px; padding-inline: 8px; border-radius: 6px; }
-.tree { padding-inline: 0; }
-.tree .r { min-height: var(--row); gap: 6px; padding-right: 8px; font-size: 14px; }
-.tree > li > .r { font-weight: 550; }
-.tree > li + li { margin-top: 6px; }
-/* One hairline ties pages to their notebook; rows paint over it on hover. */
-.tree ul[role=group] { background: linear-gradient(var(--line), var(--line)) 15px 0 / 1px 100% no-repeat; }
 .tree [aria-current=page] > .r,
 .tree [aria-current=page] > .r:hover { border-radius: 2px 6px 6px 2px; background: var(--active); color: var(--ink); font-weight: 600; box-shadow: inset 2px 0 var(--out); }
-.tree [aria-current=page] > .r > span:has(> .ic):not(.folder-chevron) .ic { color: var(--out); }
+.tree [aria-current=page] > .r > span:has(> .ic):not(.folder-chevron):not(.page-emoji) .ic { color: var(--out); }
 .row-action, .page-expander { color: var(--ink-2); }
-.nav footer { padding-top: 6px; gap: 0 4px; }
-.nav footer .btn { min-height: 30px; padding-inline: 8px; border-radius: 6px; font-size: 13px; font-weight: 450; justify-content: flex-start; }
-.nav footer .org { font-size: 13px; min-height: 30px; }
-.nav footer .org .ic { width: 16px; height: 16px; }
-.nav footer .ic { color: var(--ink-2); }
-.nav footer .org[aria-current=page] { background: var(--active); color: var(--ink); font-weight: 600; border-radius: 2px 6px 6px 2px; box-shadow: inset 2px 0 var(--out); }
-.nav footer .org[aria-current=page] .ic { color: var(--out); }
-.account-strip { margin-top: 6px; padding-top: 6px; }
-.nav footer .account-strip .btn { font-size: 13px; padding-inline: 8px; }
+.nav-footer-bar { flex-direction: column; align-items: stretch; gap: 4px; }
+.nav-footer-bar .org { flex: 0 0 auto; width: 100%; min-height: 30px; padding-inline: 8px; border-radius: 6px; font-size: 13px; font-weight: 450; justify-content: flex-start; color: var(--ink-2); }
+.nav-footer-bar .org:hover { background: var(--hover); color: var(--ink); }
+.nav-footer-bar .org .ic { width: 16px; height: 16px; color: var(--ink-2); }
+.nav-footer-bar .org[aria-current=page] { background: var(--active); color: var(--ink); font-weight: 600; border-radius: 2px 6px 6px 2px; box-shadow: inset 2px 0 var(--out); }
+.nav-footer-bar .org[aria-current=page] .ic { color: var(--out); }
 .sidebar-resize:hover, .sidebar-resize:focus-visible { background: linear-gradient(var(--out), var(--out)) center / 2px 100% no-repeat; }
 
 /* Document chrome */
@@ -81,12 +55,10 @@ button.nav-section:hover { background: var(--hover); }
 .status { padding: 6px 16px; font-size: 11.5px; }
 .status[hidden] { display: none; }
 /* Page-only controls leave the design view; unsaved edits keep their Save button. */
-#main[data-view=design] .top > :is(.save:not([data-dirty]), .access-state, [aria-label="Toggle knowledge inspector"], [aria-label="Page menu"]) { display: none; }
+#main[data-view=design] .top > :not([data-sidebar-toggle], .crumb, .design-back, .save[data-dirty]) { display: none; }
+#main[data-view=design] .crumb > :not(.crumb-design-icon, .crumb-title) { display: none; }
 
 /* Page: 720px measure, a clear title, then even block spacing. */
-.page { padding-top: 72px; }
-.page-eyebrow { margin-bottom: 10px; font-size: 13px; }
-.page-heading { margin-bottom: 20px; }
 .page-heading #note-title { font-size: var(--t-title); line-height: 1.2; font-weight: 700; letter-spacing: -.022em; }
 .page-metadata { gap: 6px 12px; margin-top: 14px; padding-bottom: 20px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
 .page > h1 { font-weight: 700; letter-spacing: -.022em; text-wrap: balance; }
@@ -112,7 +84,8 @@ button.nav-section:hover { background: var(--hover); }
 .block-gutter button, .block-gutter .block-handle { width: 24px; min-width: 24px; height: 28px; border-radius: 5px; }
 .blk .block-gutter .kind { width: 24px; min-width: 24px; height: 28px; border-radius: 5px; }
 .block-gutter svg { width: 18px; height: 18px; }
-.blk .milkdown-slash-menu, .blk .milkdown-toolbar { border-color: var(--line); }
+.blk .milkdown-slash-menu, .blk .milkdown-toolbar,
+.rich-segment .milkdown-slash-menu, .rich-segment .milkdown-toolbar { border-color: var(--line); }
 .block-command-icon { border-color: var(--line); }
 /* Crepe resets padding inside .milkdown, so the menu restores its own. */
 .milkdown-slash-menu .block-command-list { padding: 6px; }
@@ -136,10 +109,6 @@ button.nav-section:hover { background: var(--hover); }
 .res[aria-selected=true] { background: var(--active); box-shadow: inset 2px 0 var(--out); border-radius: 2px 8px 8px 2px; }
 .sr .q input { font-size: 1.0625rem; }
 
-@media (min-width: 700px) {
-  /* The sidebar carries its own close control while it is open. */
-  #app:not([data-side=closed]) .top > [aria-label="Toggle sidebar"] { display: none; }
-}
 @media (min-width: 1000px) {
   /* Views on the left, formatting on the right, one row. */
   .editor-modes { justify-content: flex-start; }
@@ -155,15 +124,13 @@ button.nav-section:hover { background: var(--hover); }
   .block-gutter button, .blk .block-gutter .kind { width: 40px; min-width: 40px; height: 44px; }
 }
 @media (pointer: coarse), (max-width: 699px) {
-  /* The unavailable action stays documented in each row's menu. */
-  .subpage-action:disabled { display: none; }
-  .tree .doc > .r > .page-name { padding-right: 44px; }
-  .nav .filter input { height: 44px; }
-  .nav footer .btn, .nav footer .org { min-height: 40px; }
-  .workspace-section .btn { min-width: 40px; min-height: 40px; }
+  .nav-footer-bar .org { min-height: 40px; }
 }
 @media (max-width: 699px) {
   .drawer .nav { padding-inline: 12px; }
+  .top { gap: 2px; }
+  .top .history-nav { display: none; }
+  .top .save { font-size: 0; }
   .editor-modes { padding: 0 20px; }
   .editor-modes .seg { gap: 0; }
   .editor-modes .seg button { min-height: 43px; font-size: 14px; }

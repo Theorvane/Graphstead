@@ -4,6 +4,18 @@ export function isComposing(event: KeyboardEvent | ReactKeyboardEvent): boolean 
   // Some Korean IME commit keys report keyCode 229 after isComposing turns false.
   return native.isComposing || native.keyCode === 229;
 }
-export function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "요청을 처리하지 못했습니다.";
+export function errorMessage(
+  error: unknown,
+  translate?: (key: "errors.requestFailed" | "errors.citationAnchorTooLong") => string,
+): string {
+  if (error instanceof Error) {
+    if ("code" in error && error.code === "CITATION_ANCHOR_TOO_LONG" && translate) {
+      return translate("errors.citationAnchorTooLong");
+    }
+    if ("code" in error && error.code === "REQUEST_FAILED" && translate) {
+      return translate("errors.requestFailed");
+    }
+    return error.message;
+  }
+  return translate ? translate("errors.requestFailed") : "Request failed";
 }

@@ -1,6 +1,6 @@
 # Design system view and calm workspace
 
-Base: `dev` `b76b37fabaadc8cf9ed1a1b6682b9b797cdf4f52`. Upstream:
+Reconciled onto `dev` `4580a921ab607c86556d8874aa2b0afd3eb51c5e`. Upstream:
 `Theorvane/design-system` `88ae4753f86fd79d76e7835eca4fe26ce85e358b` (v2.4.0).
 
 Neither `dev` nor PR #48 contained a Design system view, so this one is new. Open it
@@ -16,9 +16,12 @@ Components and Patterns.
 | Button fill, accent text | `#C8135B` | `#FF4D94` |
 | Button label | `#FFFFFF` | `#141416` |
 
-`app/static/tokens.css` starts with the exact upstream values. Graphstead's aliases
-follow and derive only from them, so a preset reaches every surface. The six optional
-presets are in `app/static/themes.css`.
+Canonical Theorvane v2.4.0 tokens, component craft styles and the MIT license are
+vendored under `app/static/vendor/theorvane/` (merged via PR #48). `app/static/tokens.css`
+imports `./vendor/theorvane/src/styles.css` as the single upstream source without
+duplicating `--tv-*` color blocks, then defines Graphstead compatibility aliases derived
+exclusively from `--tv-*` tokens so every preset reaches every surface. The six optional
+presets from the same v2.4.0 release live in `app/static/themes.css`.
 
 Upstream stores the preset in `data-theme`. Graphstead already uses `data-theme` for
 light/dark, so presets use `data-theme-preset`; without it the Theorvane default applies.
@@ -33,29 +36,32 @@ status color into the surface.
 
 | File | Scope |
 | --- | --- |
+| `themes.css` | Six optional Theorvane v2.4.0 palette presets (`data-theme-preset`) |
 | `workspace-calm.css` | Sidebar, editor, inspector and overlay refinements |
-| `workspace-patterns.css` | Database and AI rules |
+| `workspace-patterns.css` | AA-compliant database option pills and scoped Patterns specimens |
 | `design-system.css` | Layout of the Design system view only |
 
-These load after `workspace-shell.css`, which open PRs also edit.
+`themes.css` loads right after `tokens.css`; the workspace refinement and Design system
+stylesheets load after `workspace-shell.css`, which open PRs also edit.
 
 ## Database and AI patterns
 
-`dev` has no database or AI feature and this change adds none. The Patterns section shows
-interactive specimens with sample data; nothing is sent or stored. Their class names come
-from PR #48 (`90c632c4`), so its live components pick up the same rules when both land.
-
-PR #48 also replaces `tokens.css` with a blue palette. Whichever lands second must resolve
-that file; keeping this version preserves Signal Magenta and the presets.
+The Patterns section shows interactive specimens with sample data; nothing is sent or
+stored. Shared AA-compliant option pill rules (`.db-pill`, `.db-pill-select`, `.color-*`)
+apply globally to both the live multi-view databases merged in PR #48 and the Patterns
+specimens. Specimen-only layout overrides are scoped under `.ds` so live DatabaseView
+and Codex AI chat surfaces retain their `workspace-shell.css` layouts unchanged.
 
 ## Checks
 
 ```sh
 node scripts/audit-contrast.mjs        # add --all for every preset
 node --test tests/design-tokens.mjs
+node tests/theme-browser.mjs --source-only
 node tests/design-system-browser.mjs http://127.0.0.1:PORT NOTE_ID
 ```
 
-The first two audit 44 pairs for seven presets in both modes. The third needs Playwright
-from outside the repository and measures rendered text, overflow, keyboard selection,
-preset persistence and that unsaved edits survive a visit to the view.
+The first two audit 44 pairs for seven presets in both modes. `tests/theme-browser.mjs --source-only`
+verifies the vendored upstream token hash and brand icon assets. `tests/design-system-browser.mjs`
+uses Playwright from outside the repository against a loopback synthetic fixture to measure
+rendered text, overflow, keyboard selection, preset persistence and unsaved-edit preservation.

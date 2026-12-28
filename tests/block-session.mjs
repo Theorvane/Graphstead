@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { editingRows, movementRows, emptyAnchor, insertionText, reorderRows } from "../frontend/presentation/block-session.ts";
+import {
+  reorderRows,
+  editingRows,
+  movementRows,
+  emptyAnchor,
+  insertionText,
+  buildSegments,
+  shiftSegmentsAfterEdit,
+} from "../frontend/presentation/block-session.ts";
 import { isComposing } from "../frontend/presentation/events.ts";
 import * as MD from "../frontend/domain/markdown.ts";
 import { replaceSlice } from "../frontend/domain/document.ts";
@@ -77,6 +85,49 @@ test("pending insertion movement leaves its generated separator at the seam", ()
     assert.equal(editingRows(MD.parse(raw), active)[1].start, original.length);
     assert.equal(raw.slice(0, active.start), original);
   }
+});
+
+test("buildSegments merges contiguous rich blocks and isolates unsupported raw slices", () => {
+  const isSupported = (b, source) =>
+    !["raw", "meta"].includes(b.type) && !source.slice(b.start, b.end).includes("[[");
+
+  // 1. Empty document yields one pending rich canvas after BOM
+  const bomBlank = "\ufeff   ";
+  const emptySegs = buildSegments(bomBlank, MD.parse(bomBlank), isSupported, "\n");
+  assert.equal(emptySegs.length, 1);
+  assert.equal(emptySegs[0].kind, "rich");
+  assert.equal(emptySegs[0].start, 1);
+  assert.equal(emptySegs[0].end, 1);
+  assert.equal(emptySegs[0].pending, true);
+
+  // 2. Normal Markdown with multiple blocks merges into a single continuous rich canvas
+  const normal = "# Heading\n\nFirst paragraph.\n\n- item 1\n- item 2\n\n> quote";
+  const normalSegs = buildSegments(normal, MD.parse(normal), isSupported, "\n");
+  assert.equal(normalSegs.length, 1);
+  assert.equal(normalSegs[0].kind, "rich");
+  assert.equal(normal.slice(normalSegs[0].start, normalSegs[0].end), normal);
+
+  // 3. Frontmatter + rich body + wikilink block preserves untouched raw slices and appends trailing canvas
+  const mixed = "\ufeff---\r\ntitle: demo\r\n---\r\n\r\n# Hello\r\n\r\nBody text\r\n\r\nSee [[Other Note]]";
+  const mixedSegs = buildSegments(mixed, MD.parse(mixed), isSupported, MD.eol(mixed));
+  assert.deepEqual(
+    mixedSegs.map((s) => s.kind),
+    ["raw", "rich", "raw", "rich"],
+  );
+  assert.equal(mixed.slice(mixedSegs[0].start, mixedSegs[0].end), "---\r\ntitle: demo\r\n---");
+  assert.equal(mixed.slice(mixedSegs[1].start, mixedSegs[1].end), "# Hello\r\n\r\nBody text");
+  assert.equal(mixed.slice(mixedSegs[2].start, mixedSegs[2].end), "See [[Other Note]]");
+  assert.equal(mixedSegs[3].pending, true);
+  assert.equal(mixedSegs[3].separator, "\r\n\r\n");
+
+  // 4. Editing the middle rich segment shifts later raw/trailing offsets accurately
+  const replacement = "# Hello\r\n\r\nLonger body text here";
+  const updated = replaceSlice(mixed, mixedSegs[1].start, mixedSegs[1].end, replacement);
+  const shifted = shiftSegmentsAfterEdit(mixedSegs, 1, replacement.length);
+  assert.equal(updated.slice(shifted[0].start, shifted[0].end), "---\r\ntitle: demo\r\n---");
+  assert.equal(updated.slice(shifted[1].start, shifted[1].end), replacement);
+  assert.equal(updated.slice(shifted[2].start, shifted[2].end), "See [[Other Note]]");
+  assert.equal(shifted[3].start, updated.length);
 });
 
 test("nonadjacent drag reorders whole rows, keeping BOM, Unicode and source seams", () => {

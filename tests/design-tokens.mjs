@@ -23,10 +23,20 @@ test("system dark preference matches the explicit dark mode", () => {
 test("preset previews match the shipped CSS", () => {
   for (const { id, swatches } of PRESETS)
     for (const mode of ["light", "dark"])
-      assert.deepEqual(["--tv-bg", "--tv-fg", "--tv-accent"].map((name) => tokensFor(id, mode)[name]), swatches[mode], `${id}/${mode}`);
+      assert.deepEqual(
+        ["--tv-bg", "--tv-fg", "--tv-accent"].map((name) => tokensFor(id, mode)[name].toLowerCase()),
+        swatches[mode],
+        `${id}/${mode}`,
+      );
   assert.equal(isPreset("nord"), true);
   assert.equal(isPreset("unknown"), false);
   assert.equal(isPreset(null), false);
+});
+test("tokens.css imports the vendored Theorvane stylesheet without duplicating --tv color blocks", () => {
+  const css = readFileSync(new URL("../app/static/tokens.css", import.meta.url), "utf8");
+  assert.ok(css.includes('@import "./vendor/theorvane/src/styles.css";'));
+  assert.ok(!css.includes("--tv-bg:"));
+  assert.ok(css.includes("--font-serif:"));
 });
 test("audited option mixes are the mixes the pill CSS uses", () => {
   const css = readFileSync(new URL("../app/static/workspace-patterns.css", import.meta.url), "utf8");

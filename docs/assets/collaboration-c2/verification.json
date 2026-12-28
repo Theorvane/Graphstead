@@ -1,0 +1,121 @@
+{
+  "fixture": "isolated component; simulated C1 frames/authorization, real browser and IndexedDB",
+  "checks": [
+    "two isolated browser replicas share exactly one server seed",
+    "browser A source binding applies typed scalar delta",
+    "browser B source binding applies typed scalar delta",
+    "independent browser same-position edits converge",
+    "both concurrent edits remain without overwrite",
+    "BOM frontmatter CRLF wiki and unsupported neighbors survive",
+    "browser local undo retains concurrent remote edits",
+    "disconnect status is offline without durable claim",
+    "simulated catch-up and ack produce synced with index unknown",
+    "browser relative selection follows a remote prefix through CRLF projection",
+    "simulated invalid-scalar paste retains recovery draft without canonical mutation",
+    "native history input routes to local CRDT undo instead of stale DOM replacement",
+    "real IndexedDB exact scoped roundtrip",
+    "independent-tab replica queue isolation",
+    "one replica cannot replace another queue",
+    "outbox snapshots caller data before asynchronous authorization",
+    "epoch isolation",
+    "bounded operation count fails closed",
+    "bounded bytes fail closed",
+    "consent loss denies read and purges account",
+    "all same-account replica queues purged",
+    "different account remains isolated",
+    "unverified/revoked identity cannot read",
+    "revocation erased account records",
+    "injected IndexedDB open failure is explicit",
+    "aggregate database byte budget fails closed",
+    "cross-tab invalidation reaches both tabs without source payload",
+    "1440/light no horizontal page overflow",
+    "1440/light source and accessible status labels exist",
+    "1440/light component text AA contrast",
+    "1440/dark no horizontal page overflow",
+    "1440/dark source and accessible status labels exist",
+    "1440/dark component text AA contrast",
+    "390/light no horizontal page overflow",
+    "390/light source and accessible status labels exist",
+    "390/light component text AA contrast",
+    "390/dark no horizontal page overflow",
+    "390/dark source and accessible status labels exist",
+    "390/dark component text AA contrast",
+    "simulated concurrent composition retains draft with explicit recovery",
+    "unapplied composition draft never displays synced",
+    "later remote update cannot replace recovery draft",
+    "revocation clears body title undo and visible recovery draft",
+    "invalidated session exposes no recovery export action"
+  ],
+  "screenshots": [
+    {
+      "file": "1440-light.png",
+      "sha256": "bb224fbb0bd6af9f0a02f3d845fa795dbeb585d7b9ba9c75a55a543ea0b07e9c",
+      "textContrast": [
+        17.62712669020469,
+        18.398581796359384,
+        18.398581796359384
+      ]
+    },
+    {
+      "file": "1440-dark.png",
+      "sha256": "79ffef689e76203c8cb587a54a29eb7de3a035d6c5b987908f4f64475f81374a",
+      "textContrast": [
+        17.159500250400523,
+        16.115912350592534,
+        16.115912350592534
+      ]
+    },
+    {
+      "file": "390-light.png",
+      "sha256": "ae10630baa26244857858655d2e756f2c6fa007244d07b08fddcd27a075c882e",
+      "textContrast": [
+        17.62712669020469,
+        18.398581796359384,
+        18.398581796359384
+      ]
+    },
+    {
+      "file": "390-dark.png",
+      "sha256": "c2068577d9dfd1fb06046767972785d443c15ddeeb173f91e967fc413366dbb8",
+      "textContrast": [
+        17.159500250400523,
+        16.115912350592534,
+        16.115912350592534
+      ]
+    }
+  ],
+  "unrun": [
+    "real C1 services/security/restart/index acceptance",
+    "real OS IME",
+    "rich block collaboration",
+    "authenticated identity/lifecycle integration",
+    "awareness"
+  ],
+  "sourceHead": "aaf3b09e2bc4ce3b7c623b77a4296c77c3f0f91a",
+  "sourceFiles": {
+    "frontend/contracts/collaboration.ts": "55cc4228c4999be9d5c9d9e94754ffe97af9ba2881c6ff40bfe861de615895ff",
+    "frontend/adapters/web/collaboration-codec.ts": "e679843afbe334d248edfdcf53c4dcd57bc058b239996a133fbcde19b41f46b2",
+    "frontend/adapters/web/collaboration-source.ts": "80b904d41224676808c3af24c4c49a1d7dedfabe80154a39f5e4dbb7c2aa8a69",
+    "frontend/adapters/web/collaboration-session.ts": "2552c172d6a8655cf0fb8a923d04757aa4ca659c785ac43f4c7bde5bb69d1a2b",
+    "frontend/adapters/web/collaboration-socket.ts": "a66375fa3bccc43abd8469f004f2c5e678687b4dc3c6a72c8cc77fd99d7e4fce",
+    "frontend/adapters/web/collaboration-outbox.ts": "bab0bce49f14a182f8b65be6ec237da9bbfc84b8a6e7a5d66fa0446f808a1fb4",
+    "frontend/adapters/web/collaboration-tabs.ts": "a681942dc359b530259eea37b3d56dddc68943031a87bc7f0c0a1d4210b35b76",
+    "frontend/presentation/collaboration-binding.tsx": "dfe6faaa417c475cb0671832659317f6311813df9cad0ae99ccbbff44c67ccc1",
+    "frontend/presentation/collaboration-sync-status.tsx": "5c6d61eed3cf92e122d7440d9f5d393368164aca1bb1f7475486f949081d4362",
+    "frontend/package.json": "efbad4a3d2e06677ff68c2870201c1eaacbf2e9999288221c66a03d50b892506",
+    "frontend/package-lock.json": "ce19d1a9a9780ea209b450a5a170805324183bc6055e7e861eecb677ac47b034",
+    "scripts/check-boundaries.mjs": "9e814fe4fc9cbafd1bf77e206698a28b6b223c2703ba59331465985eb04c69bc",
+    "tests/boundary-enforcement.mjs": "c27eec2d7bae5ea6f98f938a2feb376803b4fa6392735197b8c3de6a3988573d",
+    "tests/collaboration-client.mjs": "db7874600a80a75f53055e63c605425d5c81138ac9939dcec0861fd09d46e8f3",
+    "tests/collaboration-browser-server.mjs": "3de811ba8141f7cf4789163617509d3b236c63eed9268a2d70b187bfecadedb4",
+    "tests/collaboration-browser.mjs": "f31a52c9b796f8e520c1c779ffd3da04b9cfc1bdd2afc2c4ec850a60a2571f65"
+  },
+  "selection": {
+    "before": 48,
+    "after": 55
+  },
+  "console": {
+    "entries": [],
+    "truncated": false
+  }
+}

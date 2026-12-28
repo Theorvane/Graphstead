@@ -33,6 +33,8 @@ def initialize():
     with graph() as g:
         g.execute_query('CREATE CONSTRAINT note_id IF NOT EXISTS FOR (n:Note) REQUIRE n.id IS UNIQUE')
 def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None, _source_writer=None):
+    if '\x00' in title or '\x00' in body:
+        raise ValueError('Invalid character in note')
     title=title_ok(title)
     # Markdown is canonical source. Preserve Unicode composition and line endings.
     if len(body.encode())>262144: raise ValueError('Note exceeds 256 KiB')

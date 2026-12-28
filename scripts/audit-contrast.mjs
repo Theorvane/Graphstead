@@ -15,18 +15,24 @@ function rules(css) {
   const found = [];
   let depth = 0, start = 0, selector = "";
   for (let index = 0; index < css.length; index++) {
+    if (css[index] === ";" && depth === 0) { start = index + 1; continue; }
     if (css[index] === "{" && depth++ === 0) { selector = css.slice(start, index).trim(); start = index + 1; }
     if (css[index] === "}" && --depth === 0) { found.push([selector, css.slice(start, index)]); start = index + 1; }
   }
   return found;
 }
-const tokenRules = rules(read("tokens.css")), themeRules = rules(read("themes.css"));
+// Canonical Theorvane v2.4.0 tokens are vendored under vendor/theorvane/tokens/tokens.css
+// and imported via vendor/theorvane/src/styles.css at the top of app/static/tokens.css.
+const tokenRules = [...rules(read("vendor/theorvane/tokens/tokens.css")), ...rules(read("tokens.css"))];
+const themeRules = rules(read("themes.css"));
 
 export function tokensFor(preset, mode) {
   const dark = (selector) => /^(\[data-theme="dark"\],\s*\.dark|:root\[data-theme=dark\])$/.test(selector);
+  const light = (selector) => selector === '[data-theme="light"]';
   const own = `:root[data-theme-preset="${preset}"][data-theme="${mode}"]`;
   const matched = [
     ...tokenRules.filter(([selector]) => selector === ":root"),
+    ...(mode === "light" ? tokenRules.filter(([selector]) => light(selector)) : []),
     ...(mode === "dark" ? tokenRules.filter(([selector]) => dark(selector)) : []),
     ...themeRules.filter(([selector]) => selector === own),
   ];

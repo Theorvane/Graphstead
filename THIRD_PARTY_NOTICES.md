@@ -3,12 +3,13 @@
 No project-wide license has been selected for Graphstead. This file does not grant
 a license to first-party source or choose a license on the owner's behalf.
 
-The active stylesheet uses the exact color tokens of the MIT-licensed Theorvane
-Design System v2.4.0 (`Theorvane/design-system@88ae4753`); its license is retained in
-`third-party/theorvane-design-system-LICENSE`. The tokens are at the start of
-`app/static/tokens.css`; Graphstead compatibility aliases follow them. Provenance is
-recorded in `docs/design-system.md` and, for the earlier kit, `docs/signal-magenta.md`. This does not select a project license
-or grant rights beyond those provided by the owner.
+The active stylesheet imports the exact color tokens and styles of the MIT-licensed
+Theorvane Design System v2.4.0 (`Theorvane/design-system@88ae4753`) vendored under
+`app/static/vendor/theorvane/`; its upstream MIT license is retained verbatim in
+`app/static/vendor/theorvane/LICENSE`. Graphstead compatibility aliases follow the
+upstream import in `app/static/tokens.css`. Provenance is recorded in
+`docs/design-system.md` and, for the earlier kit, `docs/signal-magenta.md`. This does
+not select a project license or grant rights beyond those provided by the owner.
 
 `app/static/themes.css` contains the six optional presets from the same release. They are
 independent accessible adaptations, not official ports, affiliations or endorsements,

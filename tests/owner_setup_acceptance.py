@@ -18,6 +18,28 @@ from argon2 import PasswordHasher
 from app.infra.storage import db
 
 
+def exact_setup_status(response, *, enabled, signup_enabled=False):
+    """Exact public schema; failures expose fixed classifications, not content."""
+    shape = 'invalid_json'
+    matches = False
+    try:
+        body = response.json()
+        if not isinstance(body, dict): shape = 'not_object'
+        elif set(body) != {'enabled', 'signup_enabled'}: shape = 'unexpected_keys'
+        elif any(type(value) is not bool for value in body.values()): shape = 'not_booleans'
+        else:
+            shape = 'two_booleans'
+            matches = body == {'enabled': enabled, 'signup_enabled': signup_enabled}
+    except ValueError:
+        pass
+    no_store = response.headers.get('cache-control') == 'no-store'
+    if response.status_code != 200 or not no_store or not matches:
+        raise AssertionError('setup_status_contract ' + json.dumps({
+            'http_status': response.status_code, 'cache_policy': 'no-store' if no_store else 'unexpected_or_missing',
+            'json_shape': shape, 'matches_expected': matches}, sort_keys=True))
+    return True
+
+
 def scenario(mode):
     # A test-only connection factory points every application module at a real,
     # unique database on this disposable stack. No SQL or storage is mocked.
@@ -97,7 +119,7 @@ def scenario(mode):
 
     with client() as browser:
         status = browser.get('/api/setup/status')
-        check('boolean_only_no_store', status.json() == {'enabled': mode == 'fresh'} and status.headers['cache-control'] == 'no-store')
+        check('boolean_only_no_store', exact_setup_status(status, enabled=mode == 'fresh'))
         if mode == 'legacy':
             with db() as c:
                 check('legacy_placeholder_null', c.execute('SELECT password_hash FROM app_users WHERE id=%s', (OWNER,)).fetchone()['password_hash'] is None)
@@ -166,7 +188,7 @@ def scenario(mode):
             user = c.execute('SELECT * FROM app_users WHERE id=%s', (OWNER,)).fetchone()
             check('one_owner_argon2id', c.execute('SELECT count(*) AS n FROM app_users WHERE password_hash IS NOT NULL').fetchone()['n'] == 1 and user['password_hash'].startswith('$argon2id$v=19$m=65536,t=3,p=4$') and PasswordHasher().verify(user['password_hash'], password))
             check('default_private_workspace_owner', c.execute('SELECT role FROM workspace_members WHERE workspace_id=%s AND user_id=%s', (OWNER,OWNER)).fetchone()['role'] == 'owner')
-        check('closed_status', browser.get('/api/setup/status').json() == {'enabled': False})
+        check('closed_status', exact_setup_status(browser.get('/api/setup/status'), enabled=False))
         check('second_request_rejected', browser.post('/api/setup/owner', json=body, headers=headers).status_code == 409)
         check('database_password_login', browser.post('/api/login', json={'username': body['username'], 'password': password}).status_code == 200)
         with db() as c:
@@ -183,7 +205,7 @@ def scenario(mode):
             c.execute('DELETE FROM sessions')
             c.execute('DELETE FROM workspace_members WHERE user_id=%s', (OWNER,))
             c.execute('DELETE FROM app_users WHERE id=%s', (OWNER,))
-        check('account_deletion_never_reopens', browser.get('/api/setup/status').json() == {'enabled': False})
+        check('account_deletion_never_reopens', exact_setup_status(browser.get('/api/setup/status'), enabled=False))
         for query in ('UPDATE owner_setup SET closed=false', 'DELETE FROM owner_setup', 'TRUNCATE owner_setup'):
             try:
                 with db() as c:
@@ -193,7 +215,7 @@ def scenario(mode):
                 check('permanent_latch_guard', 'setup' in str(error).lower())
         from app.owner_setup import initialize_setup
         initialize_setup(None)
-        check('restart_and_failed_latch_mutation_stay_closed', browser.get('/api/setup/status').json() == {'enabled': False})
+        check('restart_and_failed_latch_mutation_stay_closed', exact_setup_status(browser.get('/api/setup/status'), enabled=False))
         for r in racers:
             r.close()
     return checks

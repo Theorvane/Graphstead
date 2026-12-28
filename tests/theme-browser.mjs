@@ -13,10 +13,14 @@ const run = (...args) => {
   assert.equal(result.ok, true, JSON.stringify(result.error));
   return result.result;
 };
-const css = readFileSync("app/static/tokens.css", "utf8");
-const canonical = css.slice(0, css.indexOf("\n/* Graphstead compatibility aliases."));
+const tokensCss = readFileSync("app/static/tokens.css", "utf8");
+assert.ok(
+  tokensCss.includes('@import "./vendor/theorvane/src/styles.css";'),
+  "tokens.css must import the vendored Theorvane v2.4.0 stylesheet",
+);
+const canonical = readFileSync("app/static/vendor/theorvane/tokens/tokens.css", "utf8");
 const sourceHash = createHash("sha256").update(canonical).digest("hex");
-assert.equal(sourceHash, "bcb865d1c75b4fc2f105ebc2248f561bc6738fe4a58eac25bcab1a72d7e6fa5e");
+assert.equal(sourceHash, "e78d309d2ce50635f68e32cfeb48eed333b14305e4818a30d8b76fe1e3712057");
 const base = "758c41445a69c5e17016c3b1b6389f90106e4632";
 const assets = execFileSync("git", ["ls-tree", "-r", "--name-only", base, "app/static", "docs/assets"], { encoding: "utf8" })
   .trim().split("\n").filter((name) => /\.(svg|png)$/.test(name));

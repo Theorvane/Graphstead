@@ -1,5 +1,28 @@
-import { useLayoutEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useState } from "react";
+import { DEFAULT_PRESET, isPreset } from "./catalog";
 import { contrast, type Rgb } from "./contrast";
+
+const PRESET_STORAGE_KEY = "wiki-theme-preset";
+
+/** Persist and apply the optional preset layer on <html> without touching data-theme. */
+export function useThemePreset() {
+  const [preset, setPreset] = useState(() => {
+    try {
+      const saved = localStorage.getItem(PRESET_STORAGE_KEY);
+      return isPreset(saved) ? saved : DEFAULT_PRESET;
+    } catch {
+      return DEFAULT_PRESET;
+    }
+  });
+  useEffect(() => {
+    if (preset === DEFAULT_PRESET) delete document.documentElement.dataset.themePreset;
+    else document.documentElement.dataset.themePreset = preset;
+    try {
+      localStorage.setItem(PRESET_STORAGE_KEY, preset);
+    } catch {}
+  }, [preset]);
+  return [preset, setPreset] as const;
+}
 
 /** Resolve any CSS color, including color-mix(), to the pixels the browser paints. */
 function createResolver() {
