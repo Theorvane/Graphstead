@@ -16,25 +16,26 @@ async function bounded(promise,label){let timer;try{return await Promise.race([p
 let databaseIds=[];
 let cookie='',csrf='',authenticated=false,browser,proxyProcess,noteId,lastContext,lastPage;
 function isAuthorizedReadRetry(text){
- try{return JSON.parse(text)?.detail==='Access changed; retry request';}catch{return false;}
+ try{const parsed=JSON.parse(text);return parsed!==null&&typeof parsed==='object'&&!Array.isArray(parsed)&&Object.getPrototypeOf(parsed)===Object.prototype&&Object.hasOwn(parsed,'detail')&&parsed.detail==='Access changed; retry request';}catch{return false;}
 }
 async function api(method,path,body,expectedStatus,attempt=0){return new Promise((resolve,reject)=>{
  report.canonicalGetRetryCount??=0;
  const pathClass=path.startsWith('/notes/')?'note':path.split('?')[0].replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g,':synthetic-id'),phase=report.retryPhase||'acceptance';
- let finished=false;
- const finish=(status,outcome)=>{if(finished||method!=='GET')return;finished=true;const event={method,pathClass,phase,status,outcome,retryCount:attempt};(report.readRetryResults??=[]).push(event);console.log(JSON.stringify({event:'canonical-get-complete',...event}));};
+ let settled=false;
+ const finish=(status,outcome,error,value)=>{if(settled)return;settled=true;if(method==='GET'){const event={method,pathClass,phase,status,outcome,retryCount:attempt};(report.readRetryResults??=[]).push(event);console.log(JSON.stringify({event:'canonical-get-complete',...event}));}if(error)reject(error);else resolve(value);};
  const data=body===undefined?undefined:JSON.stringify(body);
  const req=https.request(new URL('/api'+path,origin),{method,ca,headers:{Origin:origin.origin,Cookie:cookie,'X-CSRF':csrf,...(data?{'Content-Type':'application/json','Content-Length':Buffer.byteLength(data)}:{})}},res=>{
-  let text='';res.on('data',x=>text+=x);res.on('end',()=>{if(res.headers['set-cookie'])cookie=res.headers['set-cookie'][0].split(';')[0];
+  let text='';res.on('error',error=>finish(res.statusCode,'response-error',error));res.on('aborted',()=>finish(res.statusCode,'response-aborted',Error('Synthetic API response aborted')));res.on('close',()=>{if(!res.complete||!res.readableEnded)finish(res.statusCode,'response-interrupted',Error('Synthetic API response interrupted'));});
+  res.on('data',x=>{if(!settled)text+=x;});res.on('end',()=>{if(settled)return;if(res.headers['set-cookie'])cookie=res.headers['set-cookie'][0].split(';')[0];
   if(method==='GET'&&res.statusCode===409&&attempt<3&&isAuthorizedReadRetry(text)){
    const event={method,pathClass,phase,status:409,retry:attempt+1};(report.readRetries??=[]).push(event);report.canonicalGetRetryCount++;
-   console.log(JSON.stringify({event:'canonical-get-retry',...event}));setTimeout(()=>api(method,path,body,expectedStatus,attempt+1).then(resolve,reject),100);return;
+   settled=true;console.log(JSON.stringify({event:'canonical-get-retry',...event}));setTimeout(()=>api(method,path,body,expectedStatus,attempt+1).then(resolve,reject),100);return;
   }
   let value,invalidJson=false;try{value=JSON.parse(text)}catch{invalidJson=true;}
-  if(expectedStatus!==undefined){finish(res.statusCode,res.statusCode===expectedStatus&&!invalidJson?'expected-status':'unexpected-status');if(res.statusCode!==expectedStatus)return reject(Error("Planned negative status mismatch "+res.statusCode));if(invalidJson)return reject(Error('Non-JSON synthetic API response'));return resolve(value);}
-  if(res.statusCode>=400){finish(res.statusCode,'http-error');report.firstApiFailure??={method,pathClass,status:res.statusCode,detail:invalidJson?'non-JSON response':typeof value?.detail==='string'?value.detail.slice(0,120):'structured'};return reject(Error('Synthetic API failed '+res.statusCode));}
-  finish(res.statusCode,invalidJson?'invalid-json':'success');if(invalidJson)return reject(Error('Non-JSON synthetic API response'));resolve(value);});
- });req.setTimeout(15000,()=>req.destroy(Error('Bounded API deadline')));req.on('error',error=>{finish(null,'transport-error');reject(error)});req.end(data);
+  if(expectedStatus!==undefined)return finish(res.statusCode,res.statusCode===expectedStatus&&!invalidJson?'expected-status':'unexpected-status',res.statusCode!==expectedStatus?Error("Planned negative status mismatch "+res.statusCode):invalidJson?Error('Non-JSON synthetic API response'):null,value);
+  if(res.statusCode>=400){report.firstApiFailure??={method,pathClass,status:res.statusCode,detail:invalidJson?'non-JSON response':typeof value?.detail==='string'?value.detail.slice(0,120):'structured'};return finish(res.statusCode,'http-error',Error('Synthetic API failed '+res.statusCode));}
+  finish(res.statusCode,invalidJson?'invalid-json':'success',invalidJson?Error('Non-JSON synthetic API response'):null,value);});
+ });req.setTimeout(15000,()=>req.destroy(Error('Bounded API deadline')));req.on('error',error=>finish(null,'transport-error',error));req.end(data);
 });}
 async function until(read,test,label,limit=120){for(let i=0;i<limit;i++){const value=await read();if(test(value))return value;await new Promise(r=>setTimeout(r,100));}throw Error(label);}
 async function search(page,marker,id,revision,locale){
