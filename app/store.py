@@ -32,7 +32,13 @@ def initialize():
     client.put_bucket_versioning(Bucket='wiki',VersioningConfiguration={'Status':'Enabled'})
     with graph() as g:
         g.execute_query('CREATE CONSTRAINT note_id IF NOT EXISTS FOR (n:Note) REQUIRE n.id IS UNIQUE')
-def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None, _source_writer=None):
+def record_version(c, note_id, rev, title, key, deleted, scope=None):
+    actor_id = scope.principal.user_id if scope is not None else None
+    c.execute('INSERT INTO versions VALUES(%s,%s,%s,%s,%s)', (note_id, rev, title, key, deleted))
+    c.execute('INSERT INTO version_metadata(note_id,rev,actor_id) VALUES(%s,%s,%s)', (note_id, rev, actor_id))
+
+
+def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None, _source_writer=None, _s3_config=None):
     if '\x00' in title or '\x00' in body:
         raise ValueError('Invalid character in note')
     title=title_ok(title)
@@ -53,6 +59,7 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
                 scope.can_create(c)
                 if parent_id:scope.require(parent_id,'write',c)
         if note_id:
+            note_id=str(uuid.UUID(str(note_id)))
             n=c.execute('SELECT * FROM notes WHERE id=%s FOR UPDATE',(note_id,)).fetchone()
             if not n or n['deleted']: raise LookupError('Note not found')
             if c.execute('SELECT 1 FROM collaboration_documents WHERE note_id=%s',(note_id,)).fetchone():
@@ -66,7 +73,9 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
         # Write immutable content first. A failed metadata commit can only leave
         # an orphan object, never a metadata revision with missing content.
         key=f'notes/{note_id}/{rev}-{uuid.uuid4()}.md'
-        if _source_writer is _COLLABORATION_WRITER:
+        if _s3_config is not None:
+            client=s3(config=_s3_config)
+        elif _source_writer is _COLLABORATION_WRITER:
             from botocore.config import Config
             client=s3(config=Config(connect_timeout=2,read_timeout=2,retries={'total_max_attempts':1}))
         else:client=s3()
@@ -82,7 +91,7 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
             else:c.execute('INSERT INTO notes(id,title,body) VALUES(%s,%s,%s)',(note_id,title,body))
         else:
             c.execute('UPDATE notes SET title=%s,body=%s,rev=%s,deleted=%s,updated=now() WHERE id=%s',(title,body,rev,deleted,note_id))
-        c.execute('INSERT INTO versions VALUES(%s,%s,%s,%s,%s)',(note_id,rev,title,key,deleted))
+        record_version(c, note_id, rev, title, key, deleted, scope=scope)
         c.execute('INSERT INTO jobs(note_id,wanted) VALUES(%s,%s) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL',(note_id,rev))
         if c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
             c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')

@@ -55,6 +55,7 @@ python-dotenv==1.2.4
 python-multipart==0.0.37
 pytz==2026.6
 PyYAML==6.0.5
+redis==6.4.0
 referencing==0.37.0
 requests==2.34.2
 rpds-py==2026.9.1

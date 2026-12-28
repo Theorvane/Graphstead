@@ -31,7 +31,7 @@ export function PublicShareView({
   onProceedToAuth: (token: string) => void;
   onExitShare: () => void;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const lang = currentLanguage();
   const [data, setData] = useState<PublicShareResponse | null>(null);
   const [activeNoteId, setActiveNoteId] = useState<string | null>(() => {
@@ -49,6 +49,7 @@ export function PublicShareView({
 
   useEffect(() => {
     let disposed = false;
+    setData(null);
     setLoading(true);
     setError("");
     const query = activeNoteId ? `?note=${encodeURIComponent(activeNoteId)}` : "";
@@ -179,6 +180,11 @@ export function PublicShareView({
               )}
             </div>
             <h1>{t("share.inviteCardHeading")}</h1>
+            <p className="share-sub">
+              {data.scope_type === "workspace"
+                ? t("shareClarity.inviteTargetWorkspace", { role: roleLabel })
+                : t("shareClarity.inviteTargetNote", { role: roleLabel })}
+            </p>
             <p className="share-desc">
               {data.scope_type === "workspace"
                 ? t("share.inviteCardWorkspaceDesc", {
@@ -191,25 +197,45 @@ export function PublicShareView({
                     role: roleLabel,
                   })}
             </p>
+            {"expires" in data && data.expires && (
+              <p className="share-sub">
+                {t("shareClarity.inviteExpiresLine", {
+                  when: new Date(data.expires).toLocaleString(i18n.language),
+                })}
+              </p>
+            )}
             {isAuthenticated ? (
-              <button
-                type="button"
-                className="btn pri"
-                disabled={accepting}
-                onClick={async () => {
-                  setAccepting(true);
-                  setError("");
-                  try {
-                    await onAcceptInvite(token);
-                  } catch (err) {
-                    setError(errorMessage(err, (key) => t(key)));
-                  } finally {
-                    setAccepting(false);
-                  }
-                }}
-              >
-                {accepting ? t("auth.submitting") : t("share.inviteCardAcceptButton")}
-              </button>
+              <>
+                <p className="share-sub">{t("shareClarity.signedInInviteHint")}</p>
+                <div className="share-row-actions">
+                  <button
+                    type="button"
+                    className="btn line"
+                    disabled={accepting}
+                    onClick={onExitShare}
+                  >
+                    {t("shareClarity.inviteCancel")}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn pri"
+                    disabled={accepting}
+                    onClick={async () => {
+                      setAccepting(true);
+                      setError("");
+                      try {
+                        await onAcceptInvite(token);
+                      } catch (err) {
+                        setError(errorMessage(err, (key) => t(key)));
+                      } finally {
+                        setAccepting(false);
+                      }
+                    }}
+                  >
+                    {accepting ? t("auth.submitting") : t("share.inviteCardAcceptButton")}
+                  </button>
+                </div>
+              </>
             ) : (
               <>
                 <p className="share-sub">{t("share.inviteCardSignInHint")}</p>
@@ -254,8 +280,8 @@ export function PublicShareView({
               </>
             )}
           </div>
-          <span className="pub-badge">
-            <Icon name="remote" /> {t("share.publicViewerSubtitle")}
+          <span className="pub-badge" title={t("shareClarity.publicReadOnlyBanner")}>
+            <Icon name="remote" /> {t("shareClarity.publicReadOnlyBanner")}
           </span>
         </div>
         <div className="pub-top-actions">
@@ -287,6 +313,10 @@ export function PublicShareView({
           </button>
         </div>
       </header>
+      <div className="pub-mobile-banner" role="note">
+        <Icon name="remote" />
+        <span>{t("shareClarity.publicReadOnlyBanner")}</span>
+      </div>
 
       <div className="pub-body">
         {data.scope_type === "workspace" && sideOpen && (

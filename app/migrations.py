@@ -138,3 +138,66 @@ def migrate(c):
             FOR EACH ROW EXECUTE FUNCTION block_previous_invites();
           INSERT INTO schema_migrations(version) VALUES(20);
         """)
+    if 21 not in done:
+        # Additive trash metadata. Older deleted rows keep NULL actor/date.
+        c.execute("""
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES app_users(id) ON DELETE SET NULL;
+          CREATE INDEX IF NOT EXISTS notes_trash ON notes(workspace_id,deleted_at DESC) WHERE deleted;
+          INSERT INTO schema_migrations(version) VALUES(21);
+        """)
+    if 22 not in done:
+        c.execute("""
+          CREATE TABLE IF NOT EXISTS version_metadata(
+            note_id uuid NOT NULL,
+            rev bigint NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            actor_id uuid REFERENCES app_users(id) ON DELETE SET NULL,
+            PRIMARY KEY(note_id,rev),
+            FOREIGN KEY(note_id,rev) REFERENCES versions(note_id,rev) ON DELETE CASCADE
+          );
+          INSERT INTO schema_migrations(version) VALUES(22);
+        """)
+    if 23 not in done:
+        c.execute("""
+          CREATE TABLE IF NOT EXISTS workspace_navigation(
+            user_id uuid NOT NULL,
+            workspace_id uuid NOT NULL,
+            pinned_note_ids uuid[] NOT NULL DEFAULT '{}' CHECK(cardinality(pinned_note_ids)<=100),
+            recent_note_ids uuid[] NOT NULL DEFAULT '{}' CHECK(cardinality(recent_note_ids)<=50),
+            recent_enabled boolean NOT NULL DEFAULT true,
+            section_order text[] NOT NULL DEFAULT ARRAY['favorites','recent','shared','databases','pages']
+              CHECK(cardinality(section_order)=5),
+            section_collapsed text[] NOT NULL DEFAULT '{}' CHECK(cardinality(section_collapsed)<=5),
+            section_hidden text[] NOT NULL DEFAULT '{}' CHECK(cardinality(section_hidden)<=5),
+            landing_note_id uuid,
+            rev bigint NOT NULL DEFAULT 0 CHECK(rev>=0),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY(user_id,workspace_id),
+            FOREIGN KEY(workspace_id,user_id) REFERENCES workspace_members(workspace_id,user_id)
+              ON DELETE CASCADE
+          );
+          INSERT INTO schema_migrations(version) VALUES(23);
+        """)
+    if 24 not in done:
+        c.execute("""
+          CREATE TABLE IF NOT EXISTS user_agent_settings(
+            user_id uuid PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+            base_url text NOT NULL CHECK(length(btrim(base_url)) BETWEEN 1 AND 256),
+            model text NOT NULL CHECK(length(btrim(model)) BETWEEN 1 AND 128),
+            api_key text NOT NULL DEFAULT '' CHECK(api_key='' OR api_key LIKE 'enc:v1:%'),
+            reasoning_effort text CHECK(reasoning_effort IN ('low','medium','high','xhigh','max')),
+            config_id uuid NOT NULL DEFAULT gen_random_uuid(),
+            updated timestamptz NOT NULL DEFAULT now(),
+            CHECK(base_url<>'codex://desktop' OR
+                  (api_key='' AND user_id='00000000-0000-0000-0000-000000000001'::uuid))
+          );
+          INSERT INTO schema_migrations(version) VALUES(24);
+        """)
+    if 25 not in done:
+        c.execute("""
+          ALTER TABLE user_agent_settings ALTER COLUMN model DROP NOT NULL;
+          ALTER TABLE user_agent_settings ADD CONSTRAINT user_agent_effort_requires_model
+            CHECK (model IS NOT NULL OR reasoning_effort IS NULL);
+          INSERT INTO schema_migrations(version) VALUES (25);
+        """)

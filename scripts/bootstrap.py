@@ -18,4 +18,6 @@ values={
 (root/'secrets'/'owner-access.json').write_text(json.dumps({'username':'owner','password':password,'url':values['ORIGIN']})+'\n')
 (root/'secrets'/'s3.json').write_text(json.dumps({'identities':[{'name':'wiki','credentials':[{'accessKey':'wiki','secretKey':values['S3_PASSWORD']}],'actions':['Admin','Read','Write','List','Tagging']}]}))
 os.chown(root/'secrets'/'s3.json',1000,1000)
+(root/'secrets'/'redis.env').write_text('REDIS_PASSWORD='+secrets.token_hex(32)+'\n')
+os.chmod(root/'secrets'/'redis.env',0o600)
 print('Created root-only .env and secrets/owner-access.json')

@@ -2,6 +2,7 @@ import { ContentIcon } from "./content-icon";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { NoteSummary } from "../contracts/wiki";
+import { matchesPageAction } from "../domain/page-actions";
 import { isComposing } from "./events";
 
 function Icon({ name }: { name: string }) {
@@ -15,6 +16,7 @@ export interface PaletteCommand {
   shortcut?: string;
   icon?: string;
   emoji?: string;
+  searchTerms?: readonly string[];
   run: () => unknown;
 }
 
@@ -35,31 +37,38 @@ export function CommandPalettePanel({
 }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState(mode === "commands" ? ">" : "");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [activeId, setActiveId] = useState<string | null>(null);
 
   const isCommandMode = query.startsWith(">");
-  const cleanQuery = (isCommandMode ? query.slice(1) : query).trim().toLowerCase();
+  const cleanQuery = (isCommandMode ? query.slice(1) : query).trim();
 
   const items = useMemo(() => {
     if (isCommandMode) {
       return commands
-        .filter(
-          (c) =>
-            !cleanQuery ||
-            c.label.toLowerCase().includes(cleanQuery) ||
-            c.category.toLowerCase().includes(cleanQuery),
+        .filter((c) =>
+          matchesPageAction(cleanQuery, [c.label, c.category, ...(c.searchTerms ?? [])]),
         )
         .map((c) => ({ kind: "command" as const, id: c.id, command: c }));
     }
+    const lower = cleanQuery.toLowerCase();
     const matchedNotes = notes
-      .filter((n) => !cleanQuery || n.title.toLowerCase().includes(cleanQuery))
+      .filter((n) => !lower || n.title.toLowerCase().includes(lower))
       .slice(0, 30)
       .map((n) => ({ kind: "note" as const, id: n.id, note: n }));
     return matchedNotes;
   }, [isCommandMode, cleanQuery, commands, notes]);
 
+  const activeIndex = useMemo(() => {
+    if (items.length === 0) return -1;
+    if (activeId) {
+      const idx = items.findIndex((item) => item.id === activeId);
+      if (idx >= 0) return idx;
+    }
+    return 0;
+  }, [activeId, items]);
+
   useEffect(() => {
-    setActiveIndex(0);
+    setActiveId(items[0]?.id ?? null);
   }, [query]);
 
   function executeIndex(idx: number) {
@@ -95,10 +104,14 @@ export function CommandPalettePanel({
             if (isComposing(e)) return;
             if (e.key === "ArrowDown") {
               e.preventDefault();
-              setActiveIndex((i) => Math.min(Math.max(0, items.length - 1), i + 1));
+              if (items.length === 0) return;
+              const next = Math.min(items.length - 1, Math.max(0, activeIndex) + 1);
+              setActiveId(items[next]?.id ?? null);
             } else if (e.key === "ArrowUp") {
               e.preventDefault();
-              setActiveIndex((i) => Math.max(0, i - 1));
+              if (items.length === 0) return;
+              const next = Math.max(0, activeIndex - 1);
+              setActiveId(items[next]?.id ?? null);
             } else if (e.key === "Enter") {
               e.preventDefault();
               executeIndex(activeIndex);
@@ -129,7 +142,7 @@ export function CommandPalettePanel({
             <button
               type="button"
               className={"palette-item" + (idx === activeIndex ? " active" : "")}
-              onMouseEnter={() => setActiveIndex(idx)}
+              onMouseEnter={() => setActiveId(item.id)}
               onClick={() => executeIndex(idx)}
             >
               {item.kind === "command" ? (

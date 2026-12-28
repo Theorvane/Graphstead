@@ -95,12 +95,24 @@ def credential_route(request):
 async def invalid_request(request,error):
     # Framework errors include raw input/body by default. Never serialize or log
     # those error objects on credential routes, even before route admission.
-    if credential_route(request) or request.url.path in ('/api/agent/settings','/api/agent/test'):
+    is_agent_path = (
+        request.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run')
+        or request.url.path.startswith('/api/agent/sessions')
+    )
+    if credential_route(request) or is_agent_path:
         return JSONResponse({'detail':'Invalid authentication request'},422)
     return await request_validation_exception_handler(request,error)
 
 @app.exception_handler(ValueError)
-async def bad_value(r,e): return JSONResponse({'detail':'Invalid authentication request' if credential_route(r) else str(e)},400)
+async def bad_value(r,e):
+    is_agent_path = (
+        r.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run')
+        or r.url.path.startswith('/api/agent/sessions')
+    )
+    safe_msg = 'Invalid authentication request' if credential_route(r) else (
+        'Invalid agent request' if is_agent_path else str(e)
+    )
+    return JSONResponse({'detail': safe_msg}, 400)
 @app.exception_handler(UnicodeDecodeError)
 async def invalid_encoding(r,e): return JSONResponse({'detail':'Import must be UTF-8 Markdown'},400)
 @app.exception_handler(LookupError)
@@ -183,10 +195,16 @@ def update(nid:str,body:dict,row=Depends(write_guard)):
     return {'id':save(str(body.get('title','')),str(body.get('body','')),nid,body.get('rev'),scope=row['scope'])}
 @app.delete('/api/notes/{nid}')
 def delete(nid:str,body:dict,row=Depends(write_guard)):
-    n=read_service.read_note(nid,row['scope'])
-    if str(n['workspace_id'])!=row['scope'].principal.workspace_id:
+    scope=row['scope']
+    n=read_service.read_note(nid,scope)
+    if str(n['workspace_id'])!=scope.principal.workspace_id:
         raise HTTPException(403,'Only workspace members may delete this note')
-    save(n['title'],n['body'],nid,body.get('rev'),deleted=True,scope=row['scope'])
+    with db() as c:
+        save(n['title'],n['body'],nid,body.get('rev'),deleted=True,connection=c,scope=scope)
+        # Trash metadata and link revocation commit atomically with the soft delete.
+        c.execute('UPDATE notes SET deleted_at=now(),deleted_by=%s WHERE id=%s',(scope.principal.user_id,n['id']))
+        c.execute('UPDATE share_links SET revoked=true WHERE note_id=%s AND NOT revoked',(n['id'],))
+        scope.stamp(c)
     return {'ok':True}
 
 @app.put('/api/notes/{nid}/meta')
@@ -399,7 +417,13 @@ register_workspace_api(app,current,write_guard,ph)
 share_links.register_share_links(app,ORIGIN,current,write_guard)
 plugins_api.register_plugins_api(app,current,write_guard)
 agent_api.register_agent_api(app,current,write_guard)
+from . import chat_api
+chat_api.register_chat_api(app,current,write_guard)
 databases_api.register_databases_api(app,current,write_guard)
+from .trash_api import register_trash_api
+register_trash_api(app,current,write_guard)
+from .version_api import register_version_api
+register_version_api(app,current,write_guard)
 owner_setup.register(app,ORIGIN,OWNER_HASH,digest,version)
 auth_settings.register_signup(app,ORIGIN,OWNER_HASH,ph,digest,version)
 # Add last so the exposure lock surrounds security middleware's body iterator

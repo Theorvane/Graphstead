@@ -1,6 +1,7 @@
 /** Shared wire data. IDs are opaque; Markdown is an unnormalized UTF-8 string. */
 export interface NoteSummary {
   id: string;
+  workspace_id?: string;
   title: string;
   rev: number;
   indexed: number;
@@ -16,6 +17,7 @@ export interface Note extends NoteSummary {
 }
 export interface EditorDocument {
   notebook?: string;
+  workspace_id?: string;
   id: string | null;
   parent_id?: string | null;
   icon?: string;
@@ -110,7 +112,7 @@ export interface Backlink {
 }
 export interface ClientOptions {
   signal?: AbortSignal;
-  method?: "GET" | "POST" | "PUT" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   headers?: Record<string, string>;
   body?: unknown;
 }
@@ -137,6 +139,94 @@ export interface WorkspaceMember {
   display_name: string;
   disabled: boolean;
   role: "owner" | "editor" | "viewer";
+}
+export type WorkspaceRole = WorkspaceMember["role"];
+export interface WorkspaceGroup {
+  id: string;
+  name: string;
+  user_ids: string[];
+}
+export interface CreatedWorkspaceUser {
+  id: string;
+  username: string;
+  display_name: string;
+  role: WorkspaceRole;
+}
+/** Owner-only trash entry; never includes storage keys. Null actor/date = legacy delete. */
+export interface TrashItem {
+  id: string;
+  title: string;
+  rev: number;
+  icon: string;
+  restricted: boolean;
+  parent_id: string | null;
+  parent_title: string | null;
+  parent_deleted: boolean;
+  deleted_at: string | null;
+  deleted_by_name: string | null;
+  collaborative: boolean;
+}
+export interface TrashPage {
+  items: TrashItem[];
+  has_more: boolean;
+}
+export interface TrashRestoreResult {
+  id: string;
+  rev: number;
+  parent_id: string | null;
+  restricted: boolean;
+  moved_to_root: boolean;
+}
+export interface VersionRow {
+  rev: number;
+  title: string;
+  deleted: boolean;
+  created_at: string | null;
+  actor_name: string | null;
+}
+export interface VersionPage {
+  id: string;
+  current_rev: number;
+  collaborative: boolean;
+  items: VersionRow[];
+  next_before_rev: number | null;
+}
+export interface VersionDetail extends VersionRow {
+  id: string;
+  current_rev: number;
+  body: string;
+}
+export interface VersionRestoreRequest {
+  expected_rev: number;
+  confirm_current_access: true;
+}
+export interface VersionRestoreResult {
+  id: string;
+  rev: number;
+  restored_from: number;
+}
+export type SectionId = "favorites" | "recent" | "shared" | "databases" | "pages";
+export interface NavigationPreferences {
+  rev: number;
+  updated_at: string | null;
+  pinned_note_ids: string[];
+  recent_note_ids: string[];
+  recent_enabled: boolean;
+  section_order: SectionId[];
+  section_collapsed: SectionId[];
+  section_hidden: SectionId[];
+  landing_note_id: string | null;
+}
+export interface NavigationPatch {
+  expected_rev: number;
+  pinned_note_ids?: string[];
+  recent_enabled?: boolean;
+  section_order?: SectionId[];
+  section_collapsed?: SectionId[];
+  section_hidden?: SectionId[];
+  landing_note_id?: string | null;
+  visit_note_id?: string;
+  clear_recent?: true;
 }
 export interface NoteShare {
   id: string;
@@ -294,6 +384,40 @@ export type AgentActionType =
   | "translate"
   | "shorten"
   | "expand";
+export type ChatScope = "note" | "workspace" | "graph" | "chat";
+export interface ChatSessionMeta {
+  id: string;
+  title: string;
+  scope: ChatScope;
+  created_at: string;
+  updated_at: string;
+  msg_count: number;
+  rev: number;
+}
+export interface ChatSessionMessage {
+  id: string;
+  turn_id: string;
+  role: "user" | "assistant";
+  content: string;
+  scope: ChatScope;
+  created_at: string;
+  truncated?: boolean;
+  unavailable?: boolean;
+  response?: {
+    action: AgentActionType;
+    mode: "local_rag" | "llm_rag";
+    source_truncated: boolean;
+    citations: AgentCitation[];
+    steps: AgentStep[];
+  } | null;
+}
+export interface ChatSessionListResponse {
+  sessions: ChatSessionMeta[];
+}
+export interface ChatSessionDetailResponse {
+  session: ChatSessionMeta;
+  messages: ChatSessionMessage[];
+}
 export interface AgentRunResponse {
   replace_allowed: boolean;
   source_truncated: boolean;
@@ -306,13 +430,43 @@ export interface AgentRunResponse {
   citations: AgentCitation[];
   suggested_links: AgentSuggestedLink[];
   tasks: AgentTaskItem[];
+  session?: ChatSessionMeta;
+  turn_id?: string;
+}
+export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
+export interface AgentModelItem {
+  id: string;
+  label: string;
+  default_effort: ReasoningEffort | null;
+  efforts: ReasoningEffort[];
 }
 export interface AgentSettings {
   enabled: boolean;
   base_url: string;
   model: string;
   has_api_key: boolean;
+  reasoning_effort: ReasoningEffort | null;
+  config_id: string | null;
 }
+export interface AgentSelectionUpdate {
+  expected_config_id: string;
+  model: string;
+  reasoning_effort: ReasoningEffort | null;
+}
+/** Live chat models selectable for the account connection; the saved model is first if listed. */
+export interface AgentModelList {
+  models: string[];
+  items: AgentModelItem[];
+}
+/** Per-request model choice; explicit engine keeps UI and server in sync. */
+export type AgentModelChoice =
+  | { engine: "local" }
+  | {
+      engine: "llm";
+      expected_config_id?: string | null;
+      model: string;
+      reasoning_effort?: ReasoningEffort | null;
+    };
 export type DatabasePropertyType =
   "text" | "select" | "multi_select" | "number" | "date" | "checkbox" | "url";
 export type DatabaseViewType = "table" | "board" | "gallery" | "list";

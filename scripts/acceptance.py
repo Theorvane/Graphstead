@@ -67,6 +67,8 @@ access = {'username': 'owner', 'password': password, 'url': receipt['origin']}
 (directory/'secrets/owner-access.json').write_text(json.dumps(access))
 (directory/'secrets/s3.json').write_text(json.dumps({'identities':[{'name':'wiki','credentials':[{'accessKey':'wiki','secretKey':values['S3_PASSWORD']}],'actions':['Admin','Read','Write','List','Tagging']}]}))
 (directory/'secrets/s3.json').chmod(0o644)  # sandbox directory stays 0700; service UID can read mount
+(directory/'secrets/redis.env').write_text('REDIS_PASSWORD='+secrets.token_hex(32)+'\n')
+(directory/'secrets/redis.env').chmod(0o600)
 compose_path = directory/'compose.yml'
 compose_path.write_text(compose_path.read_text().replace('${BIND_IP:?}:443:443', f'127.0.0.1:{args.port}:443'))
 if args.collaboration:
