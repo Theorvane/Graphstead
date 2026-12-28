@@ -343,7 +343,6 @@ export function AgentPanel({
       .join(",");
     return `${settingsVersion}:${cfg.config_id ?? ""}:${cfg.provider_id ?? ""}:${cfg.model ?? ""}:${pairs}`;
   };
-  const cfgKey = modelsKeyFor(agentCfg);
   const savedProvider =
     (agentCfg?.providers || []).find((p) => p.provider_id === savedProviderId) ?? null;
   const activeGroup = savedProviderId
@@ -2240,7 +2239,6 @@ export function AgentSettingsSection({
     key: string;
     providerId: string | null;
     kind: AgentProviderKind;
-    providerRev: string | null;
   } | null>(null);
   const [name, setName] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
@@ -2258,9 +2256,7 @@ export function AgentSettingsSection({
   editingRef.current = editing;
   const busyRef = useRef(busy);
   busyRef.current = busy;
-  const bridgeRef = useRef<Connection | null>(null);
   const [bridge, setBridge] = useState<Connection | null>(null);
-  bridgeRef.current = bridge;
   const [connecting, setConnecting] = useState(false);
   const connectRequestedRef = useRef(false);
   const rowActionRefs = useRef(new Map<string, HTMLButtonElement | null>());
@@ -2341,7 +2337,6 @@ export function AgentSettingsSection({
       key,
       providerId: provider?.provider_id ?? null,
       kind,
-      providerRev: provider?.provider_rev ?? null,
     });
     if (kind === "custom") {
       setName(provider?.name ?? "");
@@ -2617,6 +2612,10 @@ export function AgentSettingsSection({
       if (action === "login") maybeAutoRegister(nextState);
       if (action === "logout") {
         if (!nextState.connected) {
+          if (nextState.error === "revoke") {
+            setFailed(true);
+            setResult(t("agent.oauthRevoke"));
+          }
           try {
             const fresh = await api<AgentSettings>("/agent/settings");
             if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
@@ -2633,7 +2632,14 @@ export function AgentSettingsSection({
     } catch {
       if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
       if (action === "logout") {
-        setBridge((prev) => (prev ? { ...prev, connected: false, pending: false } : prev));
+        try {
+          const status = await api<Connection>("/agent/desktop-status");
+          if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+          setBridge(status);
+        } catch {
+          if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+          setBridge(null);
+        }
       } else {
         connectRequestedRef.current = false;
       }
@@ -2933,7 +2939,7 @@ export function AgentSettingsSection({
                               {t("agent.register")}
                             </button>
                           )}
-                          {row.provider && (
+                          {(row.provider || bridge?.connected) && (
                             <button
                               type="button"
                               className="btn"

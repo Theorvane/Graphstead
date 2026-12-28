@@ -490,10 +490,148 @@ async function check(width, ko, desktop, closeDuringProbe = false) {
     await page.close();
   }
 }
+async function checkDisconnect(width, ko, scenario) {
+  const page = await browser.newPage({
+    locale: ko ? "ko-KR" : "en-US",
+    viewport: { width, height: width === 390 ? 844 : 900 },
+  });
+  await page.addInitScript(() => localStorage.setItem("wiki-theme", "light"));
+  page.setDefaultTimeout(9000);
+  const errors = [];
+  const nav = navigationFixture();
+  page.on("pageerror", (e) => errors.push(e.message));
+  let registered = scenario !== "pre-register-disconnect";
+  let bridge = { running: true, connected: true, pending: false };
+  let statusFails = false;
+  let settingsWrites = 0;
+  let logoutCalls = 0;
+  let statusCallsAfterLogout = 0;
+  let sawLogout = false;
+  const codexProvider = {
+    provider_id: "p-codex",
+    kind: "codex",
+    name: "ChatGPT",
+    base_url: "codex://desktop",
+    has_api_key: false,
+    provider_rev: "rev-1",
+    updated_at: "2026-12-28T00:00:00Z",
+  };
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    const u = new URL(req.url());
+    const k = u.pathname.slice(4);
+    if (u.pathname === "/") return route.fulfill({ path: "app/static/index.html" });
+    if (u.pathname.startsWith("/static/")) {
+      const f = join(process.argv[2], basename(u.pathname));
+      return route.fulfill({ path: existsSync(f) ? f : join("app", u.pathname) });
+    }
+    if (k === "/session")
+      return route.fulfill({
+        json: {
+          csrf: "fixture",
+          workspace_id: "w",
+          role: "owner",
+          user: { id: "u1", username: "owner", display_name: "Owner", is_admin: true },
+        },
+      });
+    if (k === "/workspaces") return route.fulfill({ json: [{ id: "w", role: "owner", name: "Work" }] });
+    if (k === "/notes") return route.fulfill({ json: [] });
+    if (k === "/graph") return route.fulfill({ json: { nodes: [], edges: [] } });
+    if (k === "/status") return route.fulfill({ json: { jobs: [], indexed: 0, total: 0 } });
+    if (k === "/organization/settings") return route.fulfill({ json: { enabled: false } });
+    if (k === "/setup/status") return route.fulfill({ json: { enabled: false } });
+    if (k === "/workspace/me/navigation") return nav.serve(route);
+    if (k === "/agent/sessions") return route.fulfill({ json: { sessions: [] } });
+    if (k === "/agent/models") return route.fulfill({ status: 502, json: { detail: "catalog_unavailable" } });
+    if (k === "/agent/settings") {
+      if (req.method() === "POST") {
+        settingsWrites++;
+        return route.fulfill({ status: 502, json: { detail: "catalog_unavailable" } });
+      }
+      return route.fulfill({
+        json: {
+          enabled: registered,
+          config_id: registered ? "cfg-1" : null,
+          provider_id: registered ? "p-codex" : null,
+          model: registered ? "gpt-5" : "",
+          reasoning_effort: null,
+          providers: registered ? [codexProvider] : [],
+        },
+      });
+    }
+    if (k === "/agent/desktop-status") {
+      if (sawLogout) statusCallsAfterLogout++;
+      if (statusFails) return route.fulfill({ status: 503, json: { detail: "bridge_down" } });
+      return route.fulfill({ json: bridge });
+    }
+    if (k === "/agent/desktop-oauth" && JSON.parse(req.postData() || "{}").action === "logout") {
+      logoutCalls++;
+      sawLogout = true;
+      if (scenario === "revoke-error") {
+        bridge = { running: true, connected: false, pending: false, error: "revoke" };
+        return route.fulfill({ json: bridge });
+      }
+      if (scenario === "transport-error-still-connected") {
+        bridge = { running: true, connected: true, pending: false };
+        return route.fulfill({ status: 502, json: { detail: "bridge_transport" } });
+      }
+      if (scenario === "transport-error-unknown") {
+        statusFails = true;
+        return route.fulfill({ status: 502, json: { detail: "bridge_transport" } });
+      }
+      registered = false;
+      bridge = { running: true, connected: false, pending: false };
+      return route.fulfill({ json: bridge });
+    }
+    return route.fulfill({ json: [] });
+  });
+  try {
+    await page.goto("https://example.invalid/?workspace=w");
+    if (width === 390) await page.locator("[data-sidebar-toggle=true]:visible").click();
+    await page.locator(`${width === 390 ? ".drawer" : "#side"} .account:visible`).first().click();
+    await page.locator('.pop.account-menu [role="menuitem"]').filter({ hasText: ko ? "설정" : "Settings" }).click();
+    await page.locator(".settings-dlg").waitFor();
+    await page.getByRole("tab", { name: ko ? "AI 에이전트" : "AI agent" }).click();
+    const codexRow = page.locator(".agent-provider-row").filter({ hasText: "ChatGPT" }).first();
+    const disconnectBtn = codexRow.getByRole("button", { name: ko ? "ChatGPT 연결 해제" : "Disconnect ChatGPT" });
+    await disconnectBtn.waitFor();
+    if (scenario === "pre-register-disconnect") {
+      await codexRow.getByRole("button", { name: ko ? "에이전트 등록" : "Register agent" }).waitFor();
+    }
+    const writesBeforeDisconnect = settingsWrites;
+    await disconnectBtn.click();
+    if (scenario === "revoke-error") {
+      await page.getByText(ko ? "PC에서 로그아웃했습니다. ChatGPT 설정에서 앱 권한을 해제하세요." : "Signed out locally. Revoke access in ChatGPT settings.", { exact: true }).waitFor();
+      assert.equal(await codexRow.count(), 1);
+      assert.equal(settingsWrites, writesBeforeDisconnect);
+    } else if (scenario === "transport-error-still-connected") {
+      await page.getByText(ko ? "Codex 호출에 실패했습니다. 로그인과 구독 사용 한도를 확인하세요." : "Check your Codex sign-in and usage limits.", { exact: true }).waitFor();
+      await disconnectBtn.waitFor();
+      assert(statusCallsAfterLogout >= 1);
+    } else if (scenario === "transport-error-unknown") {
+      await page.getByText(ko ? "Codex 호출에 실패했습니다. 로그인과 구독 사용 한도를 확인하세요." : "Check your Codex sign-in and usage limits.", { exact: true }).waitFor();
+      assert(statusCallsAfterLogout >= 1);
+      assert.equal(await codexRow.getByText(ko ? "연결되지 않음" : "Not connected", { exact: true }).count(), 0);
+    } else {
+      await codexRow.getByRole("button", { name: ko ? "연결" : "Connect" }).waitFor();
+      if (scenario === "pre-register-disconnect") assert.equal(settingsWrites, writesBeforeDisconnect);
+    }
+    assert.equal(logoutCalls, 1);
+    assert.deepEqual(errors, []);
+    console.log("PASS", width, ko ? "ko" : "en", scenario);
+  } finally {
+    await page.close();
+  }
+}
 try {
   for (const width of [1280, 390]) {
     for (const ko of [false, true]) await Promise.all([true, false].map((d) => check(width, ko, d)));
     await check(width, false, false, true);
+    for (const ko of [false, true]) {
+      for (const scenario of ["pre-register-disconnect", "revoke-error", "transport-error-still-connected", "transport-error-unknown", "logout-ok"]) {
+        await checkDisconnect(width, ko, scenario);
+      }
+    }
   }
 } finally {
   await browser.close();
