@@ -25,6 +25,7 @@ import type {
   NotePermissions,
   NoteSummary,
   Policy,
+  ProposalAppliedTarget,
   SharedNoteSummary,
   Status,
   UserProfile,
@@ -4078,6 +4079,85 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       </div>
     );
   }
+  function onAgentProposalApplied(preview: ProposalAppliedTarget) {
+    const kind = preview.kind;
+    const noteId =
+      kind === "update_page" || kind === "move_page" || kind === "trash_page"
+        ? preview.target_id
+        : "";
+    const dbId = preview.database?.id ?? "";
+    const epoch = contextEpoch.current;
+    const wsId = workspaceIdRef.current;
+    void (async () => {
+      try {
+        await refresh();
+      } catch (e) {
+        notify(formatError(e));
+        return;
+      }
+      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+      if (dbId && currentDb.current === dbId) {
+        try {
+          await openDatabase(dbId, activeDatabase?.page ?? 1, true);
+        } catch (e) {
+          notify(formatError(e));
+        }
+      }
+      if (!noteId || state.current.note?.id !== noteId) return;
+      let flushed = state.current.raw;
+      try {
+        flushed = window.wikiFlushBlock?.() ?? state.current.raw;
+      } catch {
+        flushed = "\u0000";
+      }
+      if (
+        state.current.dirty ||
+        conflictRef.current ||
+        savingRef.current ||
+        composingRef.current ||
+        flushed !== state.current.raw
+      ) {
+        notify(t("agent.proposalDirtyNote"));
+        return;
+      }
+      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+      if (kind === "trash_page") {
+        setNote(null);
+        setRawState("");
+        setDirty(false);
+        setConflict(false);
+        return;
+      }
+      try {
+        const fresh = await api<Note>(`/notes/${encodeURIComponent(noteId)}`);
+        if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+        if (state.current.note?.id !== noteId) return;
+        let freshFlush = state.current.raw;
+        try {
+          freshFlush = window.wikiFlushBlock?.() ?? state.current.raw;
+        } catch {
+          freshFlush = "\u0000";
+        }
+        if (
+          state.current.dirty ||
+          conflictRef.current ||
+          savingRef.current ||
+          composingRef.current ||
+          freshFlush !== state.current.raw
+        ) {
+          notify(t("agent.proposalDirtyNote"));
+          return;
+        }
+        setNote(fresh);
+        setRawState(fresh.body);
+        setDirty(false);
+        setConflict(false);
+      } catch (e) {
+        notify(formatError(e));
+      }
+    })();
+  }
+
   function agentPanel(full: boolean) {
     return (
       <AgentPanel
@@ -4094,6 +4174,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         note={note}
         raw={raw}
         canEdit={canEditWorkspace}
+        dirty={dirty}
+        saving={saving}
+        conflict={conflict}
+        onActionApplied={onAgentProposalApplied}
         externalTrigger={agentTrigger}
         onOpenNote={(id, opts) => void safe(() => openNote(id, opts))()}
         onInsertMarkdown={(md) => {

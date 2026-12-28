@@ -1133,3 +1133,88 @@ class ChatSQL(_KnowledgeDatabaseFixture):
             any('SELECT EXISTS(' in sql and 'chat_turn_commits' in sql for sql in normalized)
         )
         self.assertFalse(any('SELECT * FROM chat_turn_commits' in sql for sql in normalized))
+
+    def test_session_detail_proposal_refs_expiry_and_discard_cancel(self):
+        with self.db() as c:
+            c.execute("UPDATE workspace_members SET role='editor' WHERE workspace_id=%s AND user_id=%s",
+                      (DEFAULT, self.uid))
+        sid = self.create()
+        call = dict(tool_calls=[dict(call_id='abc', name='create_page', arguments=json.dumps({
+            'parent_id': None, 'title': 'Session Proposal', 'body': 'body', 'icon': None,
+        }))], assistant_message={'role': 'assistant'})
+        for attempt in range(2):
+            with patch.object(agent, '_completion_turn', side_effect=[call]) as turn:
+                res = self.ask(sid, 1, 'make a page', lang='en')
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertEqual(turn.call_count, 1 if attempt == 0 else 0)
+            ref = res.json()['proposal']
+            if attempt == 0:
+                first_ref = ref
+            else:
+                self.assertEqual(ref['proposal_id'], first_ref['proposal_id'])
+                self.assertEqual(ref['turn_id'], first_ref['turn_id'])
+        detail = self.client.get(f'{self.base}/{sid}')
+        self.assertEqual(detail.status_code, 200, detail.text)
+        assistant = [m for m in detail.json()['messages'] if m['role'] == 'assistant'][-1]
+        self.assertEqual(assistant['proposal']['proposal_id'], first_ref['proposal_id'])
+        self.assertEqual(assistant['proposal']['status'], 'pending')
+        self.assertEqual(assistant['proposal']['turn_id'], first_ref['turn_id'])
+        self.assertNotIn('preview', assistant['proposal'])
+        # logical expiry appears in detail before cleanup
+        with self.db() as c:
+            c.execute(
+                """UPDATE agent_action_proposals
+                   SET created_at=t.now-interval '20 minutes', expires_at=t.now-interval '5 minutes'
+                   FROM (SELECT clock_timestamp() AS now) t
+                   WHERE proposal_id=%s""",
+                (first_ref['proposal_id'],),
+            )
+        detail = self.client.get(f'{self.base}/{sid}').json()
+        assistant = [m for m in detail['messages'] if m['role'] == 'assistant'][-1]
+        self.assertEqual(assistant['proposal']['status'], 'expired')
+        chat._cleanup_best_effort(self.uid, DEFAULT, time.monotonic() + 5.0)
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status,payload,decided_at FROM agent_action_proposals WHERE proposal_id=%s',
+                (first_ref['proposal_id'],),
+            ).fetchone()
+        self.assertEqual(row['status'], 'expired')
+        self.assertIsNone(row['payload'])
+        self.assertIsNotNone(row['decided_at'])
+        # discard pending exact turn cancels its pending proposal
+        sid2 = self.create()
+        meta = store.get_session_meta(self.uid, DEFAULT, sid2)[0]
+        req_rev = meta['rev']
+        turn_id = str(uuid4())
+        from app import chat_outbox
+        digest = chat_outbox.request_hash({'prompt': 'pending'}, sid2, req_rev)
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO chat_turn_commits(
+                     turn_id,user_id,workspace_id,session_id,expected_rev,committed_rev,
+                     request_hash,payload,status,settled_at)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s,'pending_projection',NULL)""",
+                (turn_id, self.uid, DEFAULT, sid2, req_rev, req_rev + 1, digest, b'turn-cipher'),
+            )
+            now = c.execute('SELECT clock_timestamp() AS now').fetchone()['now']
+            proposal_id = str(uuid4())
+            c.execute(
+                """INSERT INTO agent_action_proposals(
+                     proposal_id,user_id,workspace_id,session_id,turn_id,
+                     status,payload,created_at,expires_at)
+                   VALUES(%s,%s,%s,%s,%s,'pending',%s,%s,%s+interval '15 minutes')""",
+                (proposal_id, self.uid, DEFAULT, sid2, turn_id, b'proposal-cipher', now, now),
+            )
+        res = self.client.post(f'{self.base}/{sid2}/pending/discard', json={
+            'turn_id': turn_id, 'expected_session_rev': req_rev,
+        })
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual(res.json()['outcome'], 'discarded')
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status,payload,decided_at FROM agent_action_proposals WHERE proposal_id=%s',
+                (proposal_id,),
+            ).fetchone()
+        self.assertEqual(row['status'], 'cancelled')
+        self.assertIsNone(row['payload'])
+        self.assertIsNotNone(row['decided_at'])

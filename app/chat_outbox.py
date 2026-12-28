@@ -579,6 +579,8 @@ def insert_or_load(c, key: TurnKey, rev: int, digest: bytes, sealed: bytes):
         (key.tid, key.uid, key.wid, key.sid, rev, rev + 1, bytes(digest), bytes(sealed)),
     ).fetchone()
     if row is not None:
+        row = dict(row)
+        row['_inserted'] = True
         return row
     by_id, by_rev = lookup(c, key, rev)
     return by_id or by_rev
@@ -627,6 +629,12 @@ def mark_deleted(c, uid: str, wid: str, sid: str) -> None:
         """UPDATE chat_turn_commits
            SET status='deleted', payload=NULL, settled_at=clock_timestamp()
            WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND status<>'deleted'""",
+        (uid, wid, sid),
+    )
+    c.execute(
+        """UPDATE agent_action_proposals
+           SET status='cancelled', decided_at=clock_timestamp(), payload=NULL
+           WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND status='pending'""",
         (uid, wid, sid),
     )
 

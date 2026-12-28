@@ -394,6 +394,45 @@ export interface ChatSessionMeta {
   msg_count: number;
   rev: number;
 }
+export interface ProposalRef {
+  proposal_id: string;
+  turn_id: string;
+  status: ProposalStatus;
+  expires_at: string;
+}
+export type ProposalStatus = "pending" | "approved" | "rejected" | "expired" | "cancelled";
+export type ProposalKind =
+  | "create_page"
+  | "update_page"
+  | "move_page"
+  | "trash_page"
+  | "create_database"
+  | "add_database_property"
+  | "create_database_row"
+  | "update_database_row"
+  | "delete_database_row";
+export interface ProposalAppliedTarget {
+  kind: ProposalKind;
+  target_id: string;
+  database: { id: string; name: string } | null;
+}
+export interface ProposalPreview {
+  kind: ProposalKind;
+  workspace: { id: string; name: string };
+  target_id: string;
+  database: { id: string; name: string } | null;
+  from_path: { id: string; title: string; rev: number }[] | null;
+  to_path: { id: string; title: string; rev: number }[] | null;
+  expected_rev: number | null;
+  mode: "append" | "replace" | "patch" | null;
+  before: Record<string, unknown> | null;
+  after: Record<string, unknown> | null;
+  warnings: string[];
+}
+export interface ProposalDetail extends ProposalRef {
+  preview?: ProposalPreview;
+  review_token?: string;
+}
 export interface ChatSessionMessage {
   id: string;
   turn_id?: string;
@@ -403,6 +442,7 @@ export interface ChatSessionMessage {
   created_at: string;
   truncated?: boolean;
   unavailable?: boolean;
+  proposal?: ProposalRef;
   response?: {
     action: AgentActionType;
     mode: "local_rag" | "llm_rag";
@@ -444,6 +484,7 @@ export interface AgentRunResponse {
   tasks: AgentTaskItem[];
   session?: ChatSessionMeta;
   turn_id?: string;
+  proposal?: ProposalRef;
 }
 export type ReasoningEffort = "low" | "medium" | "high" | "xhigh" | "max";
 export interface AgentModelItem {

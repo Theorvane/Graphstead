@@ -1,8 +1,10 @@
-"""Strictly AccessScope-bounded read-only tools for the Graphstead agent."""
+"""Strictly AccessScope-bounded read and human-approved proposal tools."""
 import json
 import math
 import re
-from uuid import UUID
+import unicodedata
+from datetime import datetime, timezone
+from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
@@ -16,6 +18,70 @@ MAX_BODY_CHARS = 8_000
 MAX_LIST_LIMIT = 50
 MAX_GRAPH_NOTES = 400
 MAX_GRAPH_BYTES = 2_000_000
+MAX_SAFE_INT = 9007199254740991
+UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+STAMP_RE = re.compile(r'^[0-9a-f]{64}$')
+
+_UUID_SCHEMA = {
+    'type': 'string',
+    'pattern': '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+}
+_REV_SCHEMA = {'type': 'integer', 'minimum': 1, 'maximum': MAX_SAFE_INT}
+_STAMP_SCHEMA = {'type': 'string', 'pattern': '^[0-9a-f]{64}$'}
+_PID_SCHEMA = {'type': 'string', 'pattern': '^[a-z0-9][a-z0-9_-]{0,47}$'}
+_OPTION_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'value': {'type': 'string', 'minLength': 1, 'maxLength': 60},
+        'color': {
+            'type': 'string',
+            'enum': ['gray', 'blue', 'green', 'yellow', 'red', 'purple', 'pink', 'orange'],
+        },
+    },
+    'required': ['value', 'color'],
+    'additionalProperties': False,
+}
+_PROPERTY_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'id': _PID_SCHEMA,
+        'name': {'type': 'string', 'minLength': 1, 'maxLength': 60},
+        'type': {
+            'type': 'string',
+            'enum': ['text', 'select', 'multi_select', 'number', 'date', 'checkbox', 'url'],
+        },
+        'options': {
+            'anyOf': [
+                {'type': 'array', 'items': _OPTION_SCHEMA, 'minItems': 0, 'maxItems': 40},
+                {'type': 'null'},
+            ],
+        },
+    },
+    'required': ['id', 'name', 'type', 'options'],
+    'additionalProperties': False,
+}
+_CELL_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'property_id': _PID_SCHEMA,
+        'value': {
+            'anyOf': [
+                {'type': 'string', 'minLength': 1, 'maxLength': 300},
+                {'type': 'boolean'},
+                {'type': 'number'},
+                {
+                    'type': 'array',
+                    'items': {'type': 'string', 'minLength': 1, 'maxLength': 60},
+                    'minItems': 0,
+                    'maxItems': 20,
+                },
+                {'type': 'null'},
+            ],
+        },
+    },
+    'required': ['property_id', 'value'],
+    'additionalProperties': False,
+}
 
 TASK_RE = re.compile(r'^\s*[-*]\s+\[([ xX])\]\s+(.+)$', re.MULTILINE)
 
@@ -139,13 +205,279 @@ TOOL_DEFS = [
             'additionalProperties': False,
         },
     },
+    {
+        'name': 'get_page_tree',
+        'description': 'List readable immediate child pages for roots, a visible parent UUID, or an exact NFC title path. Returns bounded pagination and visible child indicators.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'parent_id': {'anyOf': [_UUID_SCHEMA, {'type': 'null'}]},
+                'path': {
+                    'anyOf': [
+                        {
+                            'type': 'array',
+                            'items': {'type': 'string', 'minLength': 1, 'maxLength': 180},
+                            'minItems': 1,
+                            'maxItems': 32,
+                        },
+                        {'type': 'null'},
+                    ],
+                },
+                'limit': {'anyOf': [{'type': 'integer', 'minimum': 1, 'maximum': 50}, {'type': 'null'}]},
+                'offset': {'anyOf': [{'type': 'integer', 'minimum': 0, 'maximum': 10000}, {'type': 'null'}]},
+            },
+            'required': ['parent_id', 'path', 'limit', 'offset'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'get_database_schema',
+        'description': 'Inspect one workspace database schema and its opaque schema stamp.',
+        'parameters': {
+            'type': 'object',
+            'properties': {'database_id': _UUID_SCHEMA},
+            'required': ['database_id'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'query_database_rows',
+        'description': 'Query workspace database rows with an optional literal title substring and bounded pagination.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'database_id': _UUID_SCHEMA,
+                'query': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 1, 'maxLength': 240},
+                        {'type': 'null'},
+                    ],
+                },
+                'limit': {'anyOf': [{'type': 'integer', 'minimum': 1, 'maximum': 50}, {'type': 'null'}]},
+                'offset': {'anyOf': [{'type': 'integer', 'minimum': 0, 'maximum': 10000}, {'type': 'null'}]},
+            },
+            'required': ['database_id', 'query', 'limit', 'offset'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'create_page',
+        'description': 'Propose creating one page; requires explicit human approval before any change is applied.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'parent_id': {'anyOf': [_UUID_SCHEMA, {'type': 'null'}]},
+                'title': {'type': 'string', 'minLength': 1, 'maxLength': 180},
+                'body': {'type': 'string', 'minLength': 0, 'maxLength': 4096},
+                'icon': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 0, 'maxLength': 16},
+                        {'type': 'null'},
+                    ],
+                },
+            },
+            'required': ['parent_id', 'title', 'body', 'icon'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'update_page',
+        'description': 'Propose updating one page title or body; requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'note_id': _UUID_SCHEMA,
+                'expected_rev': _REV_SCHEMA,
+                'mode': {'type': 'string', 'enum': ['append', 'replace', 'patch']},
+                'title': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 1, 'maxLength': 180},
+                        {'type': 'null'},
+                    ],
+                },
+                'body': {'type': 'string', 'minLength': 0, 'maxLength': 4096},
+                'find': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 1, 'maxLength': 4096},
+                        {'type': 'null'},
+                    ],
+                },
+            },
+            'required': ['note_id', 'expected_rev', 'mode', 'title', 'body', 'find'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'move_page',
+        'description': 'Propose moving one page to a new parent; requires workspace owner and explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'note_id': _UUID_SCHEMA,
+                'expected_rev': _REV_SCHEMA,
+                'parent_id': {'anyOf': [_UUID_SCHEMA, {'type': 'null'}]},
+            },
+            'required': ['note_id', 'expected_rev', 'parent_id'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'trash_page',
+        'description': 'Propose moving one page to Trash and revoking its active share links; requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {'note_id': _UUID_SCHEMA, 'expected_rev': _REV_SCHEMA},
+            'required': ['note_id', 'expected_rev'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'create_database',
+        'description': 'Propose creating one explicit workspace database with no sample rows; requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'name': {'type': 'string', 'minLength': 1, 'maxLength': 100},
+                'description': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 0, 'maxLength': 300},
+                        {'type': 'null'},
+                    ],
+                },
+                'icon': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 0, 'maxLength': 16},
+                        {'type': 'null'},
+                    ],
+                },
+                'default_view': {'type': 'string', 'enum': ['table', 'board', 'gallery', 'list']},
+                'properties': {
+                    'type': 'array',
+                    'items': _PROPERTY_SCHEMA,
+                    'minItems': 0,
+                    'maxItems': 30,
+                },
+            },
+            'required': ['name', 'description', 'icon', 'default_view', 'properties'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'add_database_property',
+        'description': 'Propose appending one property to a database schema; requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'database_id': _UUID_SCHEMA,
+                'expected_schema': _STAMP_SCHEMA,
+                'property': _PROPERTY_SCHEMA,
+            },
+            'required': ['database_id', 'expected_schema', 'property'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'create_database_row',
+        'description': 'Propose creating one database row; requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'database_id': _UUID_SCHEMA,
+                'expected_schema': _STAMP_SCHEMA,
+                'title': {'type': 'string', 'minLength': 1, 'maxLength': 200},
+                'icon': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 0, 'maxLength': 16},
+                        {'type': 'null'},
+                    ],
+                },
+                'cover': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 0, 'maxLength': 64},
+                        {'type': 'null'},
+                    ],
+                },
+                'values': {'type': 'array', 'items': _CELL_SCHEMA, 'minItems': 0, 'maxItems': 30},
+            },
+            'required': ['database_id', 'expected_schema', 'title', 'icon', 'cover', 'values'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'update_database_row',
+        'description': 'Propose updating one database row; requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'database_id': _UUID_SCHEMA,
+                'expected_schema': _STAMP_SCHEMA,
+                'row_id': _UUID_SCHEMA,
+                'expected_row': _STAMP_SCHEMA,
+                'title': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 1, 'maxLength': 200},
+                        {'type': 'null'},
+                    ],
+                },
+                'icon': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 0, 'maxLength': 16},
+                        {'type': 'null'},
+                    ],
+                },
+                'cover': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 0, 'maxLength': 64},
+                        {'type': 'null'},
+                    ],
+                },
+                'values': {'type': 'array', 'items': _CELL_SCHEMA, 'minItems': 0, 'maxItems': 30},
+            },
+            'required': [
+                'database_id', 'expected_schema', 'row_id', 'expected_row',
+                'title', 'icon', 'cover', 'values',
+            ],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'delete_database_row',
+        'description': 'Propose permanently deleting one database row while leaving its linked page intact; requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'database_id': _UUID_SCHEMA,
+                'expected_schema': _STAMP_SCHEMA,
+                'row_id': _UUID_SCHEMA,
+                'expected_row': _STAMP_SCHEMA,
+            },
+            'required': ['database_id', 'expected_schema', 'row_id', 'expected_row'],
+            'additionalProperties': False,
+        },
+    },
 ]
 
 TOOL_BY_NAME = {t['name']: t for t in TOOL_DEFS}
 ALL_TOOL_NAMES = tuple(TOOL_BY_NAME.keys())
+WORKSPACE_READ_TOOL_NAMES = (
+    'get_workspace_info', 'list_notes', 'read_note', 'search_notes',
+    'get_graph_neighbors', 'get_backlinks', 'list_databases', 'extract_tasks',
+    'get_page_tree', 'get_database_schema', 'query_database_rows',
+)
+PROPOSAL_TOOL_NAMES = (
+    'create_page', 'update_page', 'move_page', 'trash_page',
+    'create_database', 'add_database_property', 'create_database_row',
+    'update_database_row', 'delete_database_row',
+)
+EDITOR_TOOL_NAMES = WORKSPACE_READ_TOOL_NAMES + (
+    'create_page', 'update_page', 'trash_page',
+    'create_database', 'add_database_property', 'create_database_row',
+    'update_database_row', 'delete_database_row',
+)
+OWNER_TOOL_NAMES = WORKSPACE_READ_TOOL_NAMES + PROPOSAL_TOOL_NAMES
 
 SCOPE_TOOLS = {
-    'workspace': ALL_TOOL_NAMES,
+    'workspace': WORKSPACE_READ_TOOL_NAMES,
     'note': ('read_note', 'extract_tasks'),
     'graph': ('list_notes', 'read_note', 'search_notes', 'get_graph_neighbors', 'get_backlinks', 'extract_tasks'),
     'chat': (),
@@ -160,15 +492,38 @@ STEP_LABELS = {
     'get_backlinks': ('역링크 확인', 'Inspect backlinks'),
     'list_databases': ('데이터베이스 목록 조회', 'List databases'),
     'extract_tasks': ('할 일 추출', 'Extract tasks'),
+    'get_page_tree': ('문서 트리 조회', 'Browse page tree'),
+    'get_database_schema': ('데이터베이스 구조 조회', 'Inspect database schema'),
+    'query_database_rows': ('데이터베이스 행 조회', 'Query database rows'),
+    'create_page': ('문서 만들기', 'Create page'),
+    'update_page': ('문서 수정', 'Update page'),
+    'move_page': ('문서 이동', 'Move page'),
+    'trash_page': ('휴지통으로 이동', 'Move page to Trash'),
+    'create_database': ('데이터베이스 만들기', 'Create database'),
+    'add_database_property': ('속성 추가', 'Add property'),
+    'create_database_row': ('행 만들기', 'Create row'),
+    'update_database_row': ('행 수정', 'Update row'),
+    'delete_database_row': ('행 영구 삭제', 'Permanently delete row'),
 }
 
 
-def allowed_tool_defs(scope_mode: str) -> list[dict]:
-    names = SCOPE_TOOLS.get(scope_mode, ())
+def _workspace_tool_names(role=None, durable=False):
+    if durable is True and role == 'owner':
+        return OWNER_TOOL_NAMES
+    if durable is True and role == 'editor':
+        return EDITOR_TOOL_NAMES
+    return WORKSPACE_READ_TOOL_NAMES
+
+
+def allowed_tool_defs(scope_mode: str, role=None, durable: bool = False) -> list[dict]:
+    if scope_mode == 'workspace':
+        names = _workspace_tool_names(role, durable)
+    else:
+        names = SCOPE_TOOLS.get(scope_mode, ())
     return [TOOL_BY_NAME[n] for n in names]
 
 
-def responses_tools(scope_mode: str) -> list[dict]:
+def responses_tools(scope_mode: str, role=None, durable: bool = False) -> list[dict]:
     return [
         {
             'type': 'function',
@@ -177,11 +532,11 @@ def responses_tools(scope_mode: str) -> list[dict]:
             'parameters': t['parameters'],
             'strict': True,
         }
-        for t in allowed_tool_defs(scope_mode)
+        for t in allowed_tool_defs(scope_mode, role, durable)
     ]
 
 
-def chat_completion_tools(scope_mode: str) -> list[dict]:
+def chat_completion_tools(scope_mode: str, role=None, durable: bool = False) -> list[dict]:
     return [
         {
             'type': 'function',
@@ -191,7 +546,7 @@ def chat_completion_tools(scope_mode: str) -> list[dict]:
                 'parameters': t['parameters'],
             },
         }
-        for t in allowed_tool_defs(scope_mode)
+        for t in allowed_tool_defs(scope_mode, role, durable)
     ]
 
 
@@ -204,15 +559,51 @@ def _no_dup_object(pairs):
     return out
 
 
+def _check_argument_tree(value, depth: int = 0):
+    if depth > 6:
+        raise ValueError('Nested arguments')
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str) or '\x00' in key:
+                raise ValueError('Invalid key')
+            try:
+                key.encode('utf-8')
+            except UnicodeEncodeError:
+                raise ValueError('Invalid text') from None
+            _check_argument_tree(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            _check_argument_tree(item, depth + 1)
+    elif isinstance(value, str):
+        if '\x00' in value:
+            raise ValueError('Invalid text')
+        try:
+            value.encode('utf-8')
+        except UnicodeEncodeError:
+            raise ValueError('Invalid text') from None
+    elif isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError('Non-finite number')
+    elif value is None or isinstance(value, (bool, int)):
+        return
+    else:
+        raise ValueError('Unsupported argument value')
+
+
 def parse_arguments(raw_args: str) -> dict:
     if not isinstance(raw_args, str):
         raise ValueError('Invalid arguments')
-    if len(raw_args.encode('utf-8')) > MAX_ARG_BYTES:
+    try:
+        encoded_args = raw_args.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError('Invalid text') from None
+    if len(encoded_args) > MAX_ARG_BYTES:
         raise ValueError('Arguments too large')
     stripped = raw_args.strip() or '{}'
     parsed = json.loads(stripped, object_pairs_hook=_no_dup_object, parse_constant=lambda _x: (_ for _ in ()).throw(ValueError('Non-finite number')))
     if not isinstance(parsed, dict):
         raise ValueError('Arguments must be an object')
+    _check_argument_tree(parsed)
     return parsed
 
 
@@ -263,6 +654,52 @@ def _extract_tasks(body: str) -> list[dict]:
     return out
 
 
+def _strict_uuid(value) -> str:
+    if not isinstance(value, str) or not UUID_RE.fullmatch(value):
+        raise ValueError('Invalid UUID')
+    if str(UUID(value)) != value:
+        raise ValueError('Invalid UUID')
+    return value
+
+
+def _canonical_json(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def _iso_stamp(value) -> str:
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    else:
+        parsed = value
+    if not isinstance(parsed, datetime):
+        raise ValueError('Invalid timestamp')
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    parsed = parsed.astimezone(timezone.utc)
+    return parsed.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def _schema_stamp(row) -> str:
+    props = row['properties'] if isinstance(row['properties'], list) else []
+    payload = [
+        str(row['workspace_id']), str(row['id']), row['name'], row['icon'],
+        row['description'], row['default_view'], props, _iso_stamp(row['updated']),
+    ]
+    import hashlib
+    return hashlib.sha256(_canonical_json(payload).encode('utf-8')).hexdigest()
+
+
+def _row_stamp(row) -> str:
+    values = row['values'] if isinstance(row['values'], dict) else {}
+    payload = [
+        str(row['workspace_id']), str(row['database_id']), str(row['id']),
+        row['title'], row['icon'], row['cover'], values, int(row['position']),
+        str(row['note_id']) if row['note_id'] else None, _iso_stamp(row['updated']),
+    ]
+    import hashlib
+    return hashlib.sha256(_canonical_json(payload).encode('utf-8')).hexdigest()
+
+
 class ToolContext:
     def __init__(
         self,
@@ -284,6 +721,8 @@ class ToolContext:
         sources: set[str] | None = None,
         citations: list[dict] | None = None,
         steps: list[dict] | None = None,
+        role: str | None = None,
+        durable: bool = False,
     ):
         self.scope = scope
         self.scope_mode = scope_mode
@@ -305,7 +744,11 @@ class ToolContext:
             (c.get('id'), c.get('revision'), c.get('anchor', '')) for c in self.citations
         }
         self.steps = steps if steps is not None else []
+        self.role = role
+        self.durable = durable
+        self.proposal_candidate = None
         self.total_bytes = 0
+        self._reserve = 0
 
     def _add_citation(self, nid: str, title: str, heading: str, anchor: str, snippet: str, revision: int) -> int:
         key = (nid, revision, anchor or '')
@@ -358,6 +801,32 @@ class ToolContext:
             return sorted(allowed_now)
         return sorted(live)
 
+    def _static_allowed_names(self):
+        if self.scope_mode == 'workspace':
+            return _workspace_tool_names(self.role, self.durable)
+        return SCOPE_TOOLS.get(self.scope_mode, ())
+
+    def _result_budget(self) -> int:
+        return max(0, min(MAX_RESULT_BYTES, MAX_TOTAL_RESULT_BYTES - self.total_bytes - max(0, self._reserve)))
+
+    def _fit_page(self, base: dict, list_key: str, items: list[dict], offset: int, has_more: bool) -> dict:
+        budget = self._result_budget()
+
+        def encoded_len(data):
+            return len(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+
+        if not items:
+            data = {**base, list_key: [], 'next_offset': offset if has_more else None}
+            if encoded_len(data) <= budget:
+                return data
+            return {'error': 'result_too_large'}
+        for n in range(len(items), 0, -1):
+            more = has_more or n < len(items)
+            data = {**base, list_key: items[:n], 'next_offset': offset + n if more else None}
+            if encoded_len(data) <= budget:
+                return data
+        return {'error': 'result_too_large'}
+
     def _charge(self, data: dict, reserve: int = 0) -> str:
         remaining = MAX_TOTAL_RESULT_BYTES - self.total_bytes - max(0, reserve)
         if remaining <= 0:
@@ -380,7 +849,7 @@ class ToolContext:
             self._record_step(name if name in TOOL_BY_NAME else 'unknown_tool', 'error', 'budget_exhausted')
             return self._charge({'error': 'budget_exhausted'}, reserve=reserve)
 
-        allowed_names = SCOPE_TOOLS.get(self.scope_mode, ())
+        allowed_names = self._static_allowed_names()
         if name not in allowed_names:
             self._record_step(name if name in TOOL_BY_NAME else 'unknown_tool', 'error', 'not_allowed')
             return self._charge({'error': 'tool_unavailable'}, reserve=reserve)
@@ -401,20 +870,23 @@ class ToolContext:
                 self._record_step(name, 'error', 'invalid_arguments')
                 return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
 
+        self._reserve = reserve
         try:
-            result = self._dispatch(name, args)
-        except HTTPException as exc:
-            if exc.status_code in (401, 403, 409):
-                raise
-            self._record_step(name, 'error', 'unavailable')
-            result = {'error': 'unavailable'}
-        except ValueError:
-            self._record_step(name, 'error', 'invalid_arguments')
-            result = {'error': 'invalid_arguments'}
-        except Exception:
-            self._record_step(name, 'error', 'unavailable')
-            result = {'error': 'unavailable'}
-
+            try:
+                result = self._dispatch(name, args)
+            except HTTPException as exc:
+                if exc.status_code in (401, 403, 409):
+                    raise
+                self._record_step(name, 'error', 'unavailable')
+                result = {'error': 'unavailable'}
+            except ValueError:
+                self._record_step(name, 'error', 'invalid_arguments')
+                result = {'error': 'invalid_arguments'}
+            except Exception:
+                self._record_step(name, 'error', 'unavailable')
+                result = {'error': 'unavailable'}
+        finally:
+            self._reserve = 0
         return self._charge(result, reserve=reserve)
 
     def _dispatch(self, name: str, args: dict) -> dict:
@@ -670,7 +1142,7 @@ class ToolContext:
                 self._current_bounds(c)
                 rows = c.execute(
                     """SELECT d.id, d.name, d.description, d.default_view,
-                              (SELECT count(*) FROM database_rows r WHERE r.database_id=d.id) AS row_count
+                              (SELECT count(*) FROM database_rows r WHERE r.database_id=d.id AND r.workspace_id=d.workspace_id) AS row_count
                        FROM workspace_databases d
                        WHERE d.workspace_id=%s
                        ORDER BY d.updated DESC, d.id LIMIT 30""",
@@ -688,6 +1160,337 @@ class ToolContext:
             ]
             self._record_step(name, 'done', f'{len(dbs)}개' if self.lang == 'ko' else f'{len(dbs)} db(s)')
             return {'databases': dbs, 'count': len(dbs)}
+
+        if name == 'get_page_tree':
+            parent_id = args.get('parent_id')
+            path = args.get('path')
+            if parent_id is not None:
+                parent_id = _strict_uuid(parent_id)
+            limit = args.get('limit')
+            if limit is None:
+                limit = 20
+            elif type(limit) is not int or limit < 1 or limit > MAX_LIST_LIMIT:
+                raise ValueError('Invalid limit')
+            offset = args.get('offset')
+            if offset is None:
+                offset = 0
+            elif type(offset) is not int or offset < 0 or offset > 10000:
+                raise ValueError('Invalid offset')
+            if path is not None:
+                if parent_id is not None:
+                    raise ValueError('Path and parent_id are mutually exclusive')
+                if not isinstance(path, list) or not 1 <= len(path) <= 32:
+                    raise ValueError('Invalid path')
+                cleaned_path = []
+                for segment in path:
+                    if not isinstance(segment, str) or not 1 <= len(segment) <= 180:
+                        raise ValueError('Invalid path segment')
+                    if '\x00' in segment or any(ord(ch) < 32 for ch in segment):
+                        raise ValueError('Invalid path segment')
+                    if unicodedata.normalize('NFC', segment) != segment or segment != segment.strip():
+                        raise ValueError('Invalid path segment')
+                    cleaned_path.append(segment)
+                path = cleaned_path
+            with db() as c:
+                allowed = self._current_bounds(c)
+                allowed_set = set(allowed)
+                wid = self.scope.principal.workspace_id
+                parent_obj = None
+                path_entries = []
+                path_complete = True
+                if path is not None:
+                    current_parent = None
+                    visited_path = set()
+                    for segment in path:
+                        if current_parent is None:
+                            rows = c.execute(
+                                """SELECT id, title, rev FROM notes
+                                   WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[])
+                                     AND parent_id IS NULL AND title=%s
+                                   ORDER BY title, id LIMIT 11""",
+                                (wid, allowed, segment),
+                            ).fetchall()
+                        else:
+                            rows = c.execute(
+                                """SELECT id, title, rev FROM notes
+                                   WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[])
+                                     AND parent_id=%s AND title=%s
+                                   ORDER BY title, id LIMIT 11""",
+                                (wid, allowed, current_parent, segment),
+                            ).fetchall()
+                        if not rows:
+                            self._record_step(name, 'error', 'unavailable')
+                            return {'error': 'unavailable'}
+                        if len(rows) > 1:
+                            candidates = [str(r['id']) for r in rows[:10]]
+                            self.sources.update(candidates)
+                            self._record_step(name, 'error', 'ambiguous_path')
+                            return {'error': 'ambiguous_path', 'candidates': candidates}
+                        row = rows[0]
+                        nid = str(row['id'])
+                        if nid in visited_path:
+                            self._record_step(name, 'error', 'unavailable')
+                            return {'error': 'unavailable'}
+                        visited_path.add(nid)
+                        entry = {'id': nid, 'title': row['title'], 'rev': int(row['rev'])}
+                        path_entries.append(entry)
+                        self.sources.add(nid)
+                        current_parent = nid
+                        parent_obj = entry
+                    target_parent = current_parent
+                    path_complete = True
+                elif parent_id is not None:
+                    if parent_id not in allowed_set:
+                        self._record_step(name, 'error', 'unavailable')
+                        return {'error': 'unavailable'}
+                    prow = c.execute(
+                        """SELECT id, title, rev, parent_id FROM notes
+                           WHERE workspace_id=%s AND NOT deleted AND id=%s AND id=ANY(%s::uuid[])""",
+                        (wid, parent_id, allowed),
+                    ).fetchone()
+                    if not prow:
+                        self._record_step(name, 'error', 'unavailable')
+                        return {'error': 'unavailable'}
+                    target_parent = str(prow['id'])
+                    parent_obj = {'id': target_parent, 'title': prow['title'], 'rev': int(prow['rev'])}
+                    self.sources.add(target_parent)
+                    chain = []
+                    seen = set()
+                    cursor = target_parent
+                    while cursor:
+                        if cursor in seen:
+                            path_complete = False
+                            break
+                        seen.add(cursor)
+                        row = c.execute(
+                            'SELECT id, workspace_id, parent_id, deleted, title, rev FROM notes WHERE id=%s',
+                            (cursor,),
+                        ).fetchone()
+                        if (not row or str(row['workspace_id']) != str(wid) or row['deleted']
+                                or str(row['id']) not in allowed_set):
+                            path_complete = False
+                            break
+                        chain.append({'id': str(row['id']), 'title': row['title'], 'rev': int(row['rev'])})
+                        self.sources.add(str(row['id']))
+                        cursor = str(row['parent_id']) if row['parent_id'] else None
+                    chain.reverse()
+                    path_entries = chain
+                    if len(chain) > 32:
+                        path_entries = chain[-32:]
+                        path_complete = False
+                else:
+                    target_parent = None
+                    parent_obj = None
+                    path_entries = []
+                    path_complete = True
+                if target_parent is None:
+                    rows = c.execute(
+                        """SELECT id, title, rev, icon FROM notes
+                           WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[])
+                             AND parent_id IS NULL
+                           ORDER BY title, id LIMIT %s OFFSET %s""",
+                        (wid, allowed, limit + 1, offset),
+                    ).fetchall()
+                else:
+                    rows = c.execute(
+                        """SELECT id, title, rev, icon FROM notes
+                           WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[])
+                             AND parent_id=%s
+                           ORDER BY title, id LIMIT %s OFFSET %s""",
+                        (wid, allowed, target_parent, limit + 1, offset),
+                    ).fetchall()
+                more = len(rows) > limit
+                page_rows = rows[:limit]
+                if more and offset + len(page_rows) > 10000:
+                    self._record_step(name, 'error', 'limit_exceeded')
+                    return {'error': 'limit_exceeded'}
+                child_ids = [str(r['id']) for r in page_rows]
+                witness = {}
+                if child_ids:
+                    witnesses = c.execute(
+                        """SELECT DISTINCT ON (parent_id) parent_id, id FROM notes
+                           WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[])
+                             AND parent_id=ANY(%s::uuid[])
+                           ORDER BY parent_id, title, id""",
+                        (wid, allowed, child_ids),
+                    ).fetchall()
+                    for wrow in witnesses:
+                        witness[str(wrow['parent_id'])] = str(wrow['id'])
+                children = []
+                for row in page_rows:
+                    cid = str(row['id'])
+                    self.sources.add(cid)
+                    has_children = cid in witness
+                    if has_children:
+                        self.sources.add(witness[cid])
+                    children.append({
+                        'id': cid,
+                        'title': row['title'],
+                        'rev': int(row['rev']),
+                        'icon': row['icon'] or '',
+                        'has_children': has_children,
+                    })
+            base = {'parent': parent_obj, 'path': path_entries, 'path_complete': bool(path_complete)}
+            data = self._fit_page(base, 'children', children, offset, more)
+            if 'error' in data:
+                self._record_step(name, 'error', data['error'])
+            else:
+                count = len(data.get('children') or [])
+                self._record_step(name, 'done', f'{count}건' if self.lang == 'ko' else f'{count} page(s)')
+            return data
+
+        if name == 'get_database_schema':
+            did = _strict_uuid(args['database_id'])
+            with db() as c:
+                self._current_bounds(c)
+                wid = self.scope.principal.workspace_id
+                row = c.execute(
+                    """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
+                       FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+                    (did, wid),
+                ).fetchone()
+                if not row:
+                    self._record_step(name, 'error', 'unavailable')
+                    return {'error': 'unavailable'}
+                props = row['properties'] if isinstance(row['properties'], list) else []
+                stamp = _schema_stamp(row)
+            data = {
+                'database_id': did,
+                'name': row['name'],
+                'description': row['description'],
+                'icon': row['icon'],
+                'default_view': row['default_view'],
+                'properties': props,
+                'schema_stamp': stamp,
+            }
+            if len(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > self._result_budget():
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            self._record_step(
+                name, 'done',
+                f'{len(props)}개 속성' if self.lang == 'ko' else f'{len(props)} field(s)',
+            )
+            return data
+
+        if name == 'query_database_rows':
+            did = _strict_uuid(args['database_id'])
+            query = args.get('query')
+            if query is not None:
+                if not isinstance(query, str) or not 1 <= len(query) <= 240:
+                    raise ValueError('Invalid query')
+                if '\x00' in query:
+                    raise ValueError('Invalid query')
+                try:
+                    query.encode('utf-8')
+                except UnicodeEncodeError:
+                    raise ValueError('Invalid query') from None
+            limit = args.get('limit')
+            if limit is None:
+                limit = 20
+            elif type(limit) is not int or limit < 1 or limit > MAX_LIST_LIMIT:
+                raise ValueError('Invalid limit')
+            offset = args.get('offset')
+            if offset is None:
+                offset = 0
+            elif type(offset) is not int or offset < 0 or offset > 10000:
+                raise ValueError('Invalid offset')
+            with db() as c:
+                self._current_bounds(c)
+                wid = self.scope.principal.workspace_id
+                drow = c.execute(
+                    """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
+                       FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+                    (did, wid),
+                ).fetchone()
+                if not drow:
+                    self._record_step(name, 'error', 'unavailable')
+                    return {'error': 'unavailable'}
+                stamp = _schema_stamp(drow)
+                if query is None:
+                    rows = c.execute(
+                        """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, updated
+                           FROM database_rows WHERE database_id=%s AND workspace_id=%s
+                           ORDER BY position, created, id LIMIT %s OFFSET %s""",
+                        (did, wid, limit + 1, offset),
+                    ).fetchall()
+                else:
+                    rows = c.execute(
+                        """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, updated
+                           FROM database_rows WHERE database_id=%s AND workspace_id=%s
+                             AND strpos(lower(title), lower(%s)) > 0
+                           ORDER BY position, created, id LIMIT %s OFFSET %s""",
+                        (did, wid, query, limit + 1, offset),
+                    ).fetchall()
+            more = len(rows) > limit
+            page_rows = rows[:limit]
+            if more and offset + len(page_rows) > 10000:
+                self._record_step(name, 'error', 'limit_exceeded')
+                return {'error': 'limit_exceeded'}
+            items = []
+            for row in page_rows:
+                items.append({
+                    'row_id': str(row['id']),
+                    'title': row['title'],
+                    'icon': row['icon'],
+                    'cover': row['cover'],
+                    'values': row['values'] if isinstance(row['values'], dict) else {},
+                    'position': int(row['position']),
+                    'row_stamp': _row_stamp(row),
+                })
+            base = {'database_id': did, 'schema_stamp': stamp}
+            data = self._fit_page(base, 'rows', items, offset, more)
+            if 'error' in data:
+                self._record_step(name, 'error', data['error'])
+            else:
+                count = len(data.get('rows') or [])
+                self._record_step(name, 'done', f'{count}건' if self.lang == 'ko' else f'{count} row(s)')
+            return data
+
+        if name in PROPOSAL_TOOL_NAMES:
+            with db() as c:
+                self._current_bounds(c)
+                if self.scope_mode != 'workspace' or not self.durable:
+                    self._record_step(name, 'error', 'not_allowed')
+                    return {'error': 'tool_unavailable'}
+                if getattr(self.scope.principal, 'token_id', None):
+                    self._record_step(name, 'error', 'not_allowed')
+                    return {'error': 'tool_unavailable'}
+                wid = self.scope.principal.workspace_id
+                uid = self.scope.principal.user_id
+                member = c.execute(
+                    'SELECT role FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                    (wid, uid),
+                ).fetchone()
+                live_role = member['role'] if member else None
+                if live_role not in ('editor', 'owner'):
+                    self._record_step(name, 'error', 'not_allowed')
+                    return {'error': 'tool_unavailable'}
+                if name == 'move_page' and live_role != 'owner':
+                    self._record_step(name, 'error', 'not_allowed')
+                    return {'error': 'tool_unavailable'}
+                new_entity_id = str(uuid4()) if name in ('create_page', 'create_database', 'create_database_row') else None
+                from . import agent_actions
+                try:
+                    plan = agent_actions.prepare_action(c, self.scope, name, args, new_entity_id)
+                except HTTPException as exc:
+                    if exc.status_code in (401, 403, 409):
+                        raise
+                    self._record_step(name, 'error', 'unavailable')
+                    return {'error': 'unavailable'}
+                except ValueError:
+                    self._record_step(name, 'error', 'invalid_arguments')
+                    return {'error': 'invalid_arguments'}
+                self.proposal_candidate = {
+                    'kind': name,
+                    'args': args,
+                    'new_entity_id': new_entity_id,
+                    'digest': agent_actions.plan_digest(plan),
+                    'source_ids': plan['source_ids'],
+                }
+                for source_id in plan['source_ids']:
+                    self.sources.add(source_id)
+            self._record_step(name, 'done', '검토 필요' if self.lang == 'ko' else 'review required')
+            return {'status': 'requires_review'}
 
         if name == 'extract_tasks':
             target_id = args.get('note_id')
