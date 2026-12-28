@@ -112,8 +112,15 @@ def migrate(c):
             user_id uuid REFERENCES app_users(id) ON DELETE CASCADE,
             PRIMARY KEY(link_id,user_id)
           );
-          CREATE FUNCTION block_previous_invites() RETURNS trigger LANGUAGE plpgsql AS $$
+        """)
+    if 20 not in done or 21 not in done:
+        c.execute("""
+          CREATE OR REPLACE FUNCTION block_previous_invites() RETURNS trigger LANGUAGE plpgsql AS $$
           BEGIN
+            -- ON DELETE CASCADE from app_users has no remaining recipient.
+            IF NOT EXISTS(SELECT 1 FROM app_users WHERE id=OLD.user_id) THEN
+              RETURN NULL;
+            END IF;
             IF TG_OP='UPDATE' THEN
               IF NEW.role=OLD.role OR NEW.role='owner' OR OLD.role='viewer' THEN
                 RETURN NULL;
@@ -132,9 +139,14 @@ def migrate(c):
             END IF;
             RETURN NULL;
           END $$;
+        """)
+    if 20 not in done:
+        c.execute("""
           CREATE TRIGGER block_old_workspace_invites AFTER DELETE OR UPDATE OF role ON workspace_members
             FOR EACH ROW EXECUTE FUNCTION block_previous_invites();
           CREATE TRIGGER block_old_page_invites AFTER DELETE OR UPDATE OF role ON note_shares
             FOR EACH ROW EXECUTE FUNCTION block_previous_invites();
           INSERT INTO schema_migrations(version) VALUES(20);
         """)
+    if 21 not in done:
+        c.execute('INSERT INTO schema_migrations(version) VALUES(21)')

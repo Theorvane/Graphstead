@@ -218,6 +218,23 @@ async def _admit(fn, body, row):
         raise HTTPException(504, 'Agent timed out') from None
 
 
+class UnconfirmedText(str):
+    """Displayable response without a provider signal authorizing full replacement."""
+
+
+def _choice_text(choice):
+    reason = choice.get('finish_reason')
+    if reason is not None and not isinstance(reason, str):
+        raise ModelFailure('format')
+    reason = (reason or '').strip().lower()
+    if reason and reason not in ('stop', 'eos', 'end_turn', 'eos_token'):
+        raise ModelFailure('incomplete')
+    text = choice['message']['content']
+    if not isinstance(text, str) or not text.strip():
+        raise ModelFailure('format')
+    return text.strip() if reason else UnconfirmedText(text.strip())
+
+
 async def _completion(base, headers, payload):
     url = httpx.URL(base + '/chat/completions')
     host = url.host
@@ -245,10 +262,7 @@ async def _completion(base, headers, payload):
                             if len(content) + len(part) > 2_097_152:
                                 raise ModelFailure('format')
                             content.extend(part)
-                        choice = json.loads(content)['choices'][0]
-                        if choice.get('finish_reason') not in (None, 'stop'):
-                            raise ModelFailure('incomplete')
-                        return choice['message']['content']
+                        return _choice_text(json.loads(content)['choices'][0])
                 except (httpx.ConnectError, httpx.ConnectTimeout):
                     # Only retry connection establishment, never a submitted request.
                     if index == len(targets) - 1:
@@ -293,10 +307,7 @@ def _call_external_llm(cfg, system_prompt, user_prompt):
                 {'role': 'user', 'content': user_prompt},
             ],
         }
-        reply = asyncio.run(_completion(base, headers, payload))
-        if not isinstance(reply, str) or not reply.strip():
-            raise ModelFailure('format')
-        return reply.strip()
+        return asyncio.run(_completion(base, headers, payload))
     except InvalidToken:
         raise ModelFailure('auth') from None
     except (TimeoutError, httpx.TimeoutException):
@@ -846,7 +857,8 @@ def register_agent_api(app, current, write_guard):
         return {
             'mode': mode,
             'source_truncated': mode == 'llm_rag' and len(cur_body) > 4000,
-            'replace_allowed': bool(note_id and mode == 'llm_rag' and len(cur_body) <= 4000),
+            'replace_allowed': bool(note_id and mode == 'llm_rag' and len(cur_body) <= 4000
+                                    and not isinstance(answer, UnconfirmedText)),
             'action': action,
             'steps': steps,
             'answer': answer,
