@@ -579,6 +579,10 @@ async function checkDisconnect(width, ko, scenario) {
         statusFails = true;
         return route.fulfill({ status: 502, json: { detail: "bridge_transport" } });
       }
+      if (scenario === "transport-error-revoke") {
+        bridge = { running: true, connected: false, pending: false, error: "revoke" };
+        return route.fulfill({ status: 502, json: { detail: "bridge_transport" } });
+      }
       registered = false;
       bridge = { running: true, connected: false, pending: false };
       return route.fulfill({ json: bridge });
@@ -596,24 +600,33 @@ async function checkDisconnect(width, ko, scenario) {
     const disconnectBtn = codexRow.getByRole("button", { name: ko ? "ChatGPT 연결 해제" : "Disconnect ChatGPT" });
     await disconnectBtn.waitFor();
     if (scenario === "pre-register-disconnect") {
-      await codexRow.getByRole("button", { name: ko ? "에이전트 등록" : "Register agent" }).waitFor();
+      const regBtn = codexRow.getByRole("button", { name: ko ? "에이전트 등록" : "Register agent" });
+      await regBtn.waitFor();
+      const failReg = page.waitForResponse((r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/agent/settings");
+      await regBtn.click();
+      assert.equal((await failReg).status(), 502);
+      assert.equal(settingsWrites, 1);
     }
     const writesBeforeDisconnect = settingsWrites;
     await disconnectBtn.click();
-    if (scenario === "revoke-error") {
+    if (scenario === "revoke-error" || scenario === "transport-error-revoke") {
       await page.getByText(ko ? "PC에서 로그아웃했습니다. ChatGPT 설정에서 앱 권한을 해제하세요." : "Signed out locally. Revoke access in ChatGPT settings.", { exact: true }).waitFor();
       assert.equal(await codexRow.count(), 1);
+      await codexRow.getByRole("button", { name: ko ? "수정" : "Edit" }).waitFor();
       assert.equal(settingsWrites, writesBeforeDisconnect);
     } else if (scenario === "transport-error-still-connected") {
       await page.getByText(ko ? "Codex 호출에 실패했습니다. 로그인과 구독 사용 한도를 확인하세요." : "Check your Codex sign-in and usage limits.", { exact: true }).waitFor();
+      await codexRow.getByText(ko ? "ChatGPT 연결됨" : "ChatGPT connected", { exact: true }).waitFor();
       await disconnectBtn.waitFor();
       assert(statusCallsAfterLogout >= 1);
     } else if (scenario === "transport-error-unknown") {
       await page.getByText(ko ? "Codex 호출에 실패했습니다. 로그인과 구독 사용 한도를 확인하세요." : "Check your Codex sign-in and usage limits.", { exact: true }).waitFor();
       assert(statusCallsAfterLogout >= 1);
-      assert.equal(await codexRow.getByText(ko ? "연결되지 않음" : "Not connected", { exact: true }).count(), 0);
+      await codexRow.getByText("…", { exact: true }).waitFor();
+      assert.equal(await codexRow.getByText(ko ? "미연결" : "Not connected", { exact: true }).count(), 0);
     } else {
       await codexRow.getByRole("button", { name: ko ? "연결" : "Connect" }).waitFor();
+      await codexRow.getByText(ko ? "미연결" : "Not connected", { exact: true }).waitFor();
       if (scenario === "pre-register-disconnect") assert.equal(settingsWrites, writesBeforeDisconnect);
     }
     assert.equal(logoutCalls, 1);
@@ -628,7 +641,7 @@ try {
     for (const ko of [false, true]) await Promise.all([true, false].map((d) => check(width, ko, d)));
     await check(width, false, false, true);
     for (const ko of [false, true]) {
-      for (const scenario of ["pre-register-disconnect", "revoke-error", "transport-error-still-connected", "transport-error-unknown", "logout-ok"]) {
+      for (const scenario of ["pre-register-disconnect", "revoke-error", "transport-error-revoke", "transport-error-still-connected", "transport-error-unknown", "logout-ok"]) {
         await checkDisconnect(width, ko, scenario);
       }
     }

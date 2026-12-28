@@ -2636,6 +2636,11 @@ export function AgentSettingsSection({
           const status = await api<Connection>("/agent/desktop-status");
           if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
           setBridge(status);
+          if (!status.connected && status.error === "revoke") {
+            setFailed(true);
+            setResult(t("agent.oauthRevoke"));
+            return;
+          }
         } catch {
           if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
           setBridge(null);
