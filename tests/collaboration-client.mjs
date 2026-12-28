@@ -31,6 +31,8 @@ const result = await build({
       export {OfflineOutboxCoordinator as UncaughtTransportOutboxCoordinator} from './frontend/application/collaboration-outbox-service.ts?uncaught-transport';
       export {OfflineOutboxCoordinator as PrematureDismissOutboxCoordinator} from './frontend/application/collaboration-outbox-service.ts?premature-dismiss';
       export {OfflineOutboxCoordinator as UncheckedPostSaveLeaseCoordinator} from './frontend/application/collaboration-outbox-service.ts?skip-post-save-lease';
+      export {OfflineOutboxCoordinator as DiscardRestoreOnEpochCoordinator} from './frontend/application/collaboration-outbox-service.ts?discard-restore-on-epoch';
+      export {OfflineOutboxCoordinator as StaleCanonicalCommitCoordinator} from './frontend/application/collaboration-outbox-service.ts?stale-canonical-commit';
       export {createCollaborationFeatureGuard as RelaxedViewerGuard} from './frontend/application/collaboration-feature-guard.ts?relax-viewer';
       export * as Y from 'yjs';`,
     resolveDir: root,
@@ -83,11 +85,11 @@ const result = await build({
         target,
         '  async handleEpochChanged(\n    reason: string,\n    canonicalRevision?: number,\n    broadcast = true,\n  ): Promise<SyncStateSnapshot> {\n    return this.serialize(async () => {\n    this.markEpochChangedSynchronously(reason, canonicalRevision, broadcast);',
       );
-      const endTarget = '    if (!this.isPermissionLost() && this.guard.flags.offlineOutboxEnabled && this.consented()) {\n      await this.persistCurrent().catch(() => undefined);\n    }\n    return this.stateSnapshot;\n  }';
+      const endTarget = '        if (this.isPermissionLost()) return;\n        await this.storage.save(this.buildRecord());\n      }).catch(() => undefined);\n    }\n    return this.stateSnapshot;\n  }';
       assert.ok(source.includes(endTarget));
       source=source.replace(
         endTarget,
-        '    if (!this.isPermissionLost() && this.guard.flags.offlineOutboxEnabled && this.consented()) {\n      await this.persistCurrent().catch(() => undefined);\n    }\n    return this.stateSnapshot;\n    });\n  }',
+        '        if (this.isPermissionLost()) return;\n        await this.storage.save(this.buildRecord());\n      }).catch(() => undefined);\n    }\n    return this.stateSnapshot;\n    });\n  }',
       );
       return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
     });
@@ -105,12 +107,40 @@ const result = await build({
     builder.onResolve({filter:/\?premature-dismiss$/},args=>({path:resolve(root,args.path.replace(/\?premature-dismiss$/,'')),namespace:'premature-dismiss'}));
     builder.onLoad({filter:/.*/,namespace:'premature-dismiss'},args=>{
       let source=readFileSync(args.path,'utf8');
-      const target = '      const nextEntries = this.entries.filter(\n        (entry) => !(entry.status === "rejected" && entry.operation.operationId === operationId),\n      );\n      if (this.guard.flags.offlineOutboxEnabled && this.consented()) {\n        await this.persistRecord(this.buildRecord({ entries: nextEntries }));\n      }';
+      const target = '        const nextEntries = this.entries.filter(\n          (entry) => !(entry.status === "rejected" && entry.operation.operationId === operationId),\n        );\n        if (this.guard.flags.offlineOutboxEnabled && this.consented()) {\n          await this.storage.save(this.buildRecord({ entries: nextEntries }));\n        }';
       assert.ok(source.includes(target));
       source=source.replace(
         target,
-        '      const nextEntries = this.entries.filter(\n        (entry) => !(entry.status === "rejected" && entry.operation.operationId === operationId),\n      );\n      this.entries = nextEntries;\n      if (this.guard.flags.offlineOutboxEnabled && this.consented()) {\n        await this.persistRecord(this.buildRecord({ entries: nextEntries }));\n      }',
+        '        const nextEntries = this.entries.filter(\n          (entry) => !(entry.status === "rejected" && entry.operation.operationId === operationId),\n        );\n        this.entries = nextEntries;\n        if (this.guard.flags.offlineOutboxEnabled && this.consented()) {\n          await this.storage.save(this.buildRecord({ entries: nextEntries }));\n        }',
       );
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?discard-restore-on-epoch$/},args=>({path:resolve(root,args.path.replace(/\?discard-restore-on-epoch$/,'')),namespace:'discard-restore-on-epoch'}));
+    builder.onLoad({filter:/.*/,namespace:'discard-restore-on-epoch'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      const loadGuard = '        if (this.isPermissionLost()) return this.stateSnapshot;\n\n        if (!record) {';
+      assert.ok(source.includes(loadGuard));
+      source=source.replace(loadGuard, '        if (this.isTerminallyHalted()) return this.stateSnapshot;\n\n        if (!record) {');
+      const epochPersist = '      await this.runOnStorageChain(async () => {\n        if (this.isPermissionLost()) return;\n        if (!this.hydrated) {';
+      assert.ok(source.includes(epochPersist));
+      source=source.replace(
+        epochPersist,
+        '      await this.storage.save(this.buildRecord()).catch(() => undefined);\n      if (false) await this.runOnStorageChain(async () => {\n        if (this.isPermissionLost()) return;\n        if (!this.hydrated) {',
+      );
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?stale-canonical-commit$/},args=>({path:resolve(root,args.path.replace(/\?stale-canonical-commit$/,'')),namespace:'stale-canonical-commit'}));
+    builder.onLoad({filter:/.*/,namespace:'stale-canonical-commit'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      const postSave = '        // Recheck terminal epoch/permission fences and monotonic cursors after async save\n        // so an epoch change arriving mid-save cannot be regressed by this stale candidate.\n        if (\n          this.isTerminallyHalted() ||\n          canonicalRevision < this.committedRevision ||\n          canonicalRevision < this.stateSnapshot.canonicalRevision ||\n          serverSeq < this.committedServerSeq ||\n          serverSeq < this.stateSnapshot.durableHeadSeq\n        ) {\n          return false;\n        }\n        this.canonicalSnapshot = canonicalSnapshot;\n        this.committedServerSeq = Math.max(\n          this.committedServerSeq,\n          serverSeq,\n          this.stateSnapshot.durableHeadSeq,\n        );\n        this.committedRevision = Math.max(\n          this.committedRevision,\n          canonicalRevision,\n          this.stateSnapshot.canonicalRevision,\n        );';
+      assert.ok(source.includes(postSave));
+      source=source.replace(
+        postSave,
+        '        if (this.isPermissionLost()) return false;\n        this.canonicalSnapshot = canonicalSnapshot;\n        this.committedServerSeq = serverSeq;\n        this.committedRevision = canonicalRevision;',
+      );
+      const clampRev = '    const committedRevision = Math.max(\n      overrides.committedRevision ?? this.committedRevision,\n      this.committedRevision,\n      this.stateSnapshot.canonicalRevision,\n    );';
+      assert.ok(source.includes(clampRev));
+      source=source.replace(clampRev, '    const committedRevision = overrides.committedRevision ?? this.committedRevision;');
       return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
     });
     builder.onResolve({filter:/\?skip-post-save-lease$/},args=>({path:resolve(root,args.path.replace(/\?skip-post-save-lease$/,'')),namespace:'skip-post-save-lease'}));
@@ -177,6 +207,8 @@ const {
   UncaughtTransportOutboxCoordinator,
   PrematureDismissOutboxCoordinator,
   UncheckedPostSaveLeaseCoordinator,
+  DiscardRestoreOnEpochCoordinator,
+  StaleCanonicalCommitCoordinator,
   RelaxedViewerGuard,
 } = await import(pathToFileURL(output));
 
@@ -2485,4 +2517,231 @@ test("lease expiry during in_flight save prevents stale transport send and prese
   assert.equal(mutated.peerTookOver, true);
   assert.throws(() => assert.equal(mutated.transportCalls, 0), assert.AssertionError);
   assert.equal(mutated.transportCalls, 1);
+});
+
+// === PR #65 Round 2 P2 regression and mutation-control tests ===
+
+async function probeEpochDuringFreshRestore(CoordinatorCtor) {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const op1 = operationId();
+  const op2 = operationId();
+  const payload1 = makeDeltaPayload("DurableOp1 ");
+  const payload2 = makeDeltaPayload("DurableOp2 ");
+
+  // Seed two durable operations into storage via an initial coordinator.
+  const seeder = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, replicaId, auth, backing),
+    guard,
+    now: () => 1000,
+    transport: { sendOperation: async () => ({ kind: "retryable_error", offline: true, reason: "offline" }) },
+  });
+  await seeder.enqueue({ operationId: op1, payload: payload1 });
+  await seeder.enqueue({ operationId: op2, payload: payload2 });
+
+  // Wrap storage so the fresh coordinator's load() pauses AFTER reading the two ops.
+  const baseStorage = new InMemoryOutboxStorage(scope, replicaId, auth, backing);
+  const loadRead = deferred();
+  const releaseLoad = deferred();
+  let pausedOnce = false;
+  const heldLoadStorage = {
+    async load() {
+      const record = await baseStorage.load();
+      if (!pausedOnce) {
+        pausedOnce = true;
+        loadRead.resolve();
+        await releaseLoad.promise;
+      }
+      return record;
+    },
+    save: (record) => baseStorage.save(record),
+    purgeAccount: () => baseStorage.purgeAccount(),
+    purgeReplica: () => baseStorage.purgeReplica(),
+  };
+
+  const fresh = new CoordinatorCtor({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: heldLoadStorage,
+    guard,
+    now: () => 2000,
+    transport: { sendOperation: async () => { throw new Error("must not send"); } },
+  });
+
+  const restoring = fresh.restore();
+  await loadRead.promise;
+
+  // Epoch invalidation arrives while restore()'s load is still pending.
+  const epochPromise = fresh.handleEpochChanged("Epoch rotated during restore", 20);
+  const immediateState = fresh.state;
+
+  releaseLoad.resolve();
+  await restoring;
+  await epochPromise;
+
+  const exported = await fresh.exportRejectedOperations(async () => true);
+  const persisted = structuredClone([...backing.records.values()][0]);
+  return { op1, op2, payload1, payload2, immediateState, finalState: fresh.state, exported, persisted };
+}
+
+test("epoch invalidation during fresh restore preserves durable operations and authorized recovery export (Round 2 P2-1)", async () => {
+  const result = await probeEpochDuringFreshRestore(OfflineOutboxCoordinator);
+  assert.equal(result.immediateState.halted, true);
+  assert.equal(result.immediateState.writable, false);
+  assert.equal(result.immediateState.canonicalRevision, 20);
+  assert.equal(result.finalState.state, "failed");
+  assert.equal(result.finalState.halted, true);
+  assert.equal(result.finalState.canonicalRevision, 20);
+  assert.equal(result.exported.length, 2);
+  assert.deepEqual(
+    result.exported.map((r) => [r.operation.operationId, r.operation.payload, r.code]),
+    [
+      [result.op1, result.payload1, "epoch_changed"],
+      [result.op2, result.payload2, "epoch_changed"],
+    ],
+  );
+  assert.equal(result.persisted.entries.length, 2);
+  assert.equal(result.persisted.haltedReason, "epoch_changed");
+  assert.equal(result.persisted.committedRevision, 20);
+  assert.deepEqual(
+    result.persisted.entries.map((e) => [e.operation.operationId, e.operation.payload, e.status]),
+    [
+      [result.op1, result.payload1, "rejected"],
+      [result.op2, result.payload2, "rejected"],
+    ],
+  );
+
+  // Also verify handleEpochChanged() on a fresh un-restored coordinator loads and preserves durable ops.
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const seededOp = operationId();
+  const seededPayload = makeDeltaPayload("UnrestoredOp ");
+  const seeder = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, replicaId, auth, backing),
+    guard,
+    transport: { sendOperation: async () => ({ kind: "retryable_error", offline: true, reason: "offline" }) },
+  });
+  await seeder.enqueue({ operationId: seededOp, payload: seededPayload });
+
+  const unloaded = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, replicaId, auth, backing),
+    guard,
+    transport: { sendOperation: async () => { throw new Error("must not send"); } },
+  });
+  await unloaded.handleEpochChanged("Epoch rotated before restore", 25);
+  const exportedUnloaded = await unloaded.exportRejectedOperations(async () => true);
+  assert.equal(exportedUnloaded.length, 1);
+  assert.equal(exportedUnloaded[0].operation.operationId, seededOp);
+  assert.equal(exportedUnloaded[0].operation.payload, seededPayload);
+  const persistedUnloaded = [...backing.records.values()][0];
+  assert.equal(persistedUnloaded.entries.length, 1);
+  assert.equal(persistedUnloaded.committedRevision, 25);
+
+  // Mutation control: overwriting unloaded storage and discarding restore loses both durable ops.
+  const mutated = await probeEpochDuringFreshRestore(DiscardRestoreOnEpochCoordinator);
+  assert.throws(() => assert.equal(mutated.exported.length, 2), assert.AssertionError);
+  assert.equal(mutated.exported.length, 0);
+  assert.equal(mutated.persisted.entries.length, 0);
+});
+
+async function probeEpochDuringStalledCanonicalSave(CoordinatorCtor) {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const baseStorage = new InMemoryOutboxStorage(scope, replicaId, auth, backing);
+  const op1 = operationId();
+  const payload1 = makeDeltaPayload("PendingBeforeCanonical ");
+
+  const canonicalSaveEntered = deferred();
+  const releaseCanonicalSave = deferred();
+  let pauseNextCanonicalSave = false;
+  const wrappedStorage = {
+    load: () => baseStorage.load(),
+    purgeAccount: () => baseStorage.purgeAccount(),
+    purgeReplica: () => baseStorage.purgeReplica(),
+    async save(record) {
+      if (pauseNextCanonicalSave && record.committedRevision === 2) {
+        pauseNextCanonicalSave = false;
+        canonicalSaveEntered.resolve();
+        await releaseCanonicalSave.promise;
+      }
+      await baseStorage.save(record);
+    },
+  };
+
+  const coord = new CoordinatorCtor({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: wrappedStorage,
+    guard,
+    now: () => 8000,
+    transport: { sendOperation: async () => ({ kind: "retryable_error", offline: true, reason: "offline" }) },
+  });
+
+  await coord.enqueue({ operationId: op1, payload: payload1 });
+
+  // Pause applyCanonicalSnapshot(..., 1, 2) inside storage.save().
+  pauseNextCanonicalSave = true;
+  const canonPromise = coord.applyCanonicalSnapshot(encodeBytes(seed("Rev 2 snapshot")), 1, 2);
+  await canonicalSaveEntered.promise;
+
+  // Epoch invalidation advances canonical revision to 20 while rev-2 save is stalled.
+  const epochPromise = coord.handleEpochChanged("Epoch rotated to rev 20", 20);
+  releaseCanonicalSave.resolve();
+
+  const canonApplied = await canonPromise;
+  await epochPromise;
+
+  // Acknowledge the retained rejected op; must persist revision 20 (never regress to 2).
+  await coord.acknowledgeRejectedOperation(op1, async () => true);
+  const persistedAfterDismiss = structuredClone([...backing.records.values()][0]);
+  return {
+    canonApplied,
+    reducerRevision: coord.state.canonicalRevision,
+    persistedRevision: persistedAfterDismiss.committedRevision,
+    persistedEntries: persistedAfterDismiss.entries,
+  };
+}
+
+test("epoch invalidation during stalled canonical save preserves revision 20 across recovery dismissal (Round 2 P2-2)", async () => {
+  const result = await probeEpochDuringStalledCanonicalSave(OfflineOutboxCoordinator);
+  assert.equal(result.canonApplied, false);
+  assert.equal(result.reducerRevision, 20);
+  assert.equal(result.persistedRevision, 20);
+  assert.equal(result.persistedEntries.length, 0);
+
+  // Mutation control: unguarded post-save canonical commit regresses persisted revision to 2 while reducer reports 20.
+  const mutated = await probeEpochDuringStalledCanonicalSave(StaleCanonicalCommitCoordinator);
+  assert.equal(mutated.reducerRevision, 20);
+  assert.throws(() => assert.equal(mutated.persistedRevision, 20), assert.AssertionError);
+  assert.equal(mutated.persistedRevision, 2);
 });

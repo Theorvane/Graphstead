@@ -149,5 +149,30 @@ at `d48d2290ac8f2cc49903a22616e8924ca3cd2a9c` reported four P2 defects in
 
 Four deterministic regression tests and four test-only in-memory mutation
 controls in `tests/collaboration-client.mjs` reproduce each original defect and
-verify the fixes without modifying tracked production code. Same-reviewer
-exact-head re-review remains required.
+verify the fixes without modifying tracked production code.
+
+## Review corrections (PR #65 Round 2)
+
+Independent [COMMENT 6525475048](https://github.com/Theorvane/Graphstead/pull/65#pullrequestreview-6525475048)
+at `5ba094d2f3a3ab991341e59b7ab04169794b617a` verified all four Round 1 P2 fixes
+and reported two new P2 async-race regressions in
+`frontend/application/collaboration-outbox-service.ts`:
+
+1. **Preserve unloaded durable entries across epoch invalidation** (`discussion_r5069955165`):
+   `restore()` and `handleEpochChanged()` now coordinate storage load/merge/save
+   atomically on `storageChain`. While `handleEpochChanged()` still sets the
+   synchronous send fence immediately, it never overwrites storage with an
+   unloaded empty queue: if `restore()` is in flight it merges loaded durable
+   operations into rejected `epoch_changed` entries, and if un-restored it loads
+   and merges existing durable operations before persisting.
+2. **Fence stale canonical saves against epoch invalidation and monotonic revision regression** (`discussion_r5069955170`):
+   `applyCanonicalSnapshot()` executes its persistence and commit inside
+   `storageChain` and rechecks both terminal epoch/permission fences and
+   monotonic cursors after `await storage.save(...)`; `buildRecord()` also
+   clamps persisted `committedRevision` and `committedServerSeq` monotonically
+   against live in-memory and reducer state so later recovery dismissals cannot
+   regress a newer canonical revision.
+
+Two additional regression tests and two test-only in-memory mutation controls in
+`tests/collaboration-client.mjs` reproduce both Round 2 races and verify the
+fixes. Same-reviewer exact-head re-review remains required.
