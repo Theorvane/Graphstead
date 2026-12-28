@@ -48,8 +48,10 @@ active projection rows, `index_generations.validate` requires:
   with the exact candidate model fingerprint and source hashes; deleted sources
   have no stale state row.
 - Stage `chunks`, `knowledge_legacy_inputs` and `retrieval_chunks` contain exactly
-  the live source UUID set; every retrieval row matches the candidate fingerprint
-  and manifest revision.
+  the expected per-note part sets derived from the canonical legacy 600-character
+  window rule and section rule (with one legacy input per chunk; missing or extra
+  parts fail), every retrieval row matches the candidate fingerprint and manifest
+  revision.
 
 Any stale, mixed, failed or incomplete candidate is rejected with the existing
 `409 Generation sources are incomplete or changed` response and leaves the
@@ -68,7 +70,8 @@ must pass the same full guard against the currently live corpus.
   fixture tests (`GRAPHSTEAD_TEST_POSTGRES=1`, private Unix-socket cluster owned by
   the test) prove stalled fingerprint lock availability, post-fingerprint
   rejection, pending/failed/mixed/missing-legacy/deleted-state cutover rejections
-  preserving active data, failed SQL cutover rollback preserving active vectors,
+  preserving active data, missing-part multi-window/multi-section publish and
+  rollback rejections, failed SQL cutover rollback preserving active vectors,
   complete atomic cutover and rollback, and secret-free errors/logs. Vectors use
   text fixtures; S3/graph/embedding adapters are injected.
 

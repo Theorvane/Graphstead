@@ -3,6 +3,7 @@ import contextlib
 import re
 from uuid import UUID, uuid4
 from fastapi import HTTPException
+from .chunking import sections
 from .domain.knowledge import identity
 from .workspace_migration import POLICY_LOCK
 
@@ -106,6 +107,7 @@ def validate(c, generation):
     # cancelled or failed projection work in the durable queue.
     if c.execute('SELECT 1 FROM jobs j JOIN notes n ON n.id=j.note_id WHERE n.workspace_id=%s LIMIT 1',
                  (generation['workspace_id'],)).fetchone(): return False
+    expected_chunks = {}; expected_retrieval = {}
     for note in notes:
         nid = str(note['id']); item = identity(note, 0); saved = manifests[nid]
         if any(saved[key] != item[key] for key in ('revision', 'content_sha256', 'projection_sha256')) or saved['deleted'] != note['deleted']:
@@ -117,10 +119,19 @@ def validate(c, generation):
         if not state or str(state['workspace_id']) != str(note['workspace_id']) or state['model_version'] != generation['model_version']:
             return False
         if any(state[key] != item[key] for key in ('revision', 'content_sha256', 'projection_sha256')): return False
-    allowed = [str(n['id']) for n in notes if not n['deleted']]
-    for table in ('chunks', 'knowledge_legacy_inputs', 'retrieval_chunks'):
-        found={str(row['note_id']) for row in c.execute(f'SELECT DISTINCT note_id FROM {target}.{table}')}
-        if found!=set(allowed):return False
+        text = note['title'] + '\n' + note['body']
+        expected_chunks[nid] = {i for i, _ in enumerate(range(0, max(1, len(text)), 600))}
+        expected_retrieval[nid] = {i for i, _ in enumerate(sections(note['body']))}
+    expected_tables = {
+        'chunks': expected_chunks,
+        'knowledge_legacy_inputs': expected_chunks,
+        'retrieval_chunks': expected_retrieval,
+    }
+    for table, expected in expected_tables.items():
+        actual = {}
+        for row in c.execute(f'SELECT note_id,part FROM {target}.{table}'):
+            actual.setdefault(str(row['note_id']), set()).add(row['part'])
+        if actual != expected:return False
     if c.execute(f'SELECT 1 FROM {target}.retrieval_chunks WHERE model_version<>%s LIMIT 1', (generation['model_version'],)).fetchone(): return False
     if c.execute(f'''SELECT 1 FROM {target}.retrieval_chunks r JOIN index_generation_sources s ON s.note_id=r.note_id
       WHERE s.generation_id=%s AND r.rev<>s.revision LIMIT 1''',(generation['id'],)).fetchone():return False

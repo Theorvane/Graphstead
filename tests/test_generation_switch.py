@@ -1,4 +1,5 @@
 """Generation switch lock hygiene, cutover guard and isolated SQL rollback tests."""
+import copy
 import logging
 import threading
 import unittest
@@ -9,7 +10,7 @@ from fastapi import HTTPException
 
 from app import generation_service as service
 from app import index_generations as generations
-from app import store, worker
+from app import read_service, store, worker
 from app.access import AccessScope
 from app.domain.access import Principal
 from app.domain.knowledge import identity
@@ -334,7 +335,8 @@ class GenerationSwitchUnitTests(unittest.TestCase):
     def test_validate_rejects_pending_failed_mixed_or_missing_candidate_rows(self):
         note = {
             'id': '00000000-0000-0000-0000-000000000001', 'workspace_id': DEFAULT,
-            'title': 'Synthetic', 'body': '# Synthetic\r\nbody', 'rev': 2, 'deleted': False,
+            'title': 'Synthetic', 'body': '# First\n' + ('alpha ' * 60) + '\n\n# Second\n' + ('beta ' * 60),
+            'rev': 2, 'deleted': False,
         }
         item = identity(note, 0)
         base = {
@@ -350,54 +352,104 @@ class GenerationSwitchUnitTests(unittest.TestCase):
                 'model_version': 'model-v2',
             }],
             'jobs': [],
-            'chunks': [{'note_id': note['id']}],
-            'legacy': [{'note_id': note['id']}],
-            'retrieval': [{'note_id': note['id']}],
+            'chunks': [{'note_id': note['id'], 'part': 0}, {'note_id': note['id'], 'part': 1}],
+            'legacy': [{'note_id': note['id'], 'part': 0}, {'note_id': note['id'], 'part': 1}],
+            'retrieval': [{'note_id': note['id'], 'part': 0}, {'note_id': note['id'], 'part': 1}],
             'bad_model': False,
             'bad_rev': False,
         }
 
+        class TrackedRow(dict):
+            def __init__(self, owner, label, values):
+                super().__init__(values)
+                self._owner = owner
+                self._label = label
+
+            def __getitem__(self, key):
+                self._owner.reads.add(self._label + ':' + str(key))
+                return super().__getitem__(key)
+
         class ValidateDB:
             def __init__(self):
-                self.data = base
+                self.data = copy.deepcopy(base)
+                self.touched = []
+                self.reads = set()
+
+            def rows(self, label, key):
+                return [TrackedRow(self, label, row) for row in self.data[key]]
 
             def execute(self, sql, args=None):
                 if sql.startswith('SELECT * FROM notes WHERE workspace_id='):
-                    return _Result(rows=list(self.data['notes']))
+                    self.touched.append('notes')
+                    return _Result(rows=self.rows('notes', 'notes'))
                 if sql.startswith('SELECT * FROM index_generation_sources'):
-                    return _Result(rows=list(self.data['manifests']))
+                    self.touched.append('manifests')
+                    return _Result(rows=self.rows('manifests', 'manifests'))
                 if 'FROM knowledge_gen_' in sql and 'knowledge_state' in sql:
-                    return _Result(rows=list(self.data['states']))
+                    self.touched.append('states')
+                    return _Result(rows=self.rows('states', 'states'))
                 if sql.startswith('SELECT 1 FROM jobs j JOIN notes n'):
+                    self.touched.append('jobs')
                     return _Result(rows=list(self.data['jobs'])[:1], row=(self.data['jobs'] or [None])[0])
-                if 'SELECT DISTINCT note_id FROM' in sql and '.chunks' in sql:
+                if 'SELECT note_id,part FROM' in sql and sql.endswith('.chunks'):
+                    self.touched.append('chunks')
                     return _Result(rows=list(self.data['chunks']))
-                if 'SELECT DISTINCT note_id FROM' in sql and '.knowledge_legacy_inputs' in sql:
+                if 'SELECT note_id,part FROM' in sql and sql.endswith('.knowledge_legacy_inputs'):
+                    self.touched.append('legacy')
                     return _Result(rows=list(self.data['legacy']))
-                if 'SELECT DISTINCT note_id FROM' in sql and '.retrieval_chunks' in sql:
+                if 'SELECT note_id,part FROM' in sql and sql.endswith('.retrieval_chunks'):
+                    self.touched.append('retrieval')
                     return _Result(rows=list(self.data['retrieval']))
                 if 'FROM knowledge_gen_' in sql and 'model_version<>%s' in sql:
+                    self.touched.append('bad_model')
                     return _Result(row={'?column?': 1} if self.data['bad_model'] else None)
                 if 'FROM knowledge_gen_' in sql and 'r.rev<>s.revision' in sql:
+                    self.touched.append('bad_rev')
                     return _Result(row={'?column?': 1} if self.data['bad_rev'] else None)
                 raise AssertionError(sql)
 
         generation = {'id': '00000000-0000-0000-0000-000000000123', 'workspace_id': DEFAULT, 'model_version': 'model-v2'}
-        db = ValidateDB()
-        self.assertTrue(generations.validate(db, generation))
+        baseline = ValidateDB()
+        self.assertTrue(generations.validate(baseline, generation))
+        self.assertEqual(
+            baseline.touched,
+            ['notes', 'manifests', 'states', 'jobs', 'chunks', 'legacy', 'retrieval', 'bad_model', 'bad_rev'],
+        )
 
-        for kind in ('jobs', 'mixed_model', 'missing_legacy', 'stale_revision'):
+        def add_job(data):
+            data['jobs'].append({'note_id': note['id'], 'attempts': 6, 'error': 'projection_failed'})
+
+        def mix_model(data):
+            data['states'][0]['model_version'] = 'model-v1'
+
+        def remove_legacy_part(data):
+            data['legacy'] = [row for row in data['legacy'] if row['part'] == 0]
+
+        def remove_retrieval_part(data):
+            data['retrieval'] = [row for row in data['retrieval'] if row['part'] == 0]
+
+        def stale_revision(data):
+            data['bad_rev'] = True
+
+        cases = [
+            ('jobs', add_job, ['notes', 'manifests', 'states', 'jobs'], False),
+            ('mixed_model', mix_model, ['notes', 'manifests', 'states', 'jobs'], True),
+            ('missing_legacy', remove_legacy_part, ['notes', 'manifests', 'states', 'jobs', 'chunks', 'legacy'], True),
+            ('missing_retrieval_part', remove_retrieval_part,
+             ['notes', 'manifests', 'states', 'jobs', 'chunks', 'legacy', 'retrieval'], True),
+            ('stale_revision', stale_revision,
+             ['notes', 'manifests', 'states', 'jobs', 'chunks', 'legacy', 'retrieval', 'bad_model', 'bad_rev'], True),
+        ]
+        for kind, mutate, expected_touched, state_checked in cases:
             with self.subTest(kind=kind):
                 db = ValidateDB()
-                if kind == 'jobs':
-                    db.data['jobs'] = [{'note_id': note['id'], 'attempts': 6, 'error': 'projection_failed'}]
-                elif kind == 'mixed_model':
-                    db.data['states'][0]['model_version'] = 'model-v1'
-                elif kind == 'missing_legacy':
-                    db.data['legacy'] = []
-                else:
-                    db.data['bad_rev'] = True
+                self.assertTrue(generations.validate(db, generation))
+                db.touched.clear()
+                db.reads.clear()
+                mutate(db.data)
                 self.assertFalse(generations.validate(db, generation))
+                self.assertEqual(db.touched, expected_touched)
+                self.assertEqual('states:model_version' in db.reads, state_checked)
 
 
 @unittest.skipUnless(__import__('os').getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'isolated PostgreSQL fixture requires explicit opt-in')
@@ -779,6 +831,132 @@ class GenerationSwitchSQL(fixture._KnowledgeDatabaseFixture):
             self.assertEqual(c.execute('SELECT note_id,part,input_sha256 FROM knowledge_legacy_inputs ORDER BY note_id,part').fetchall(), before_legacy)
         self.publish_candidate(gid)
         self.assertEqual(self.head(), gid)
+
+    def test_real_pg_publish_rejects_missing_part_in_each_staged_table(self):
+        self.drain()
+        body = '# First\n' + ('alpha ' * 60) + '\n\n# Second\n' + ('beta ' * 60)
+        with self.db() as c:
+            note = c.execute('SELECT title,body,rev FROM notes WHERE id=%s', (self.nid,)).fetchone()
+        store.save(note['title'], body, self.nid, note['rev'], scope=self.scope)
+        self.drain()
+        original = self.head()
+        with self.db() as c:
+            before_chunks = c.execute(
+                'SELECT note_id,part,embedding::text AS embedding FROM chunks ORDER BY note_id,part'
+            ).fetchall()
+            before_legacy = c.execute(
+                'SELECT note_id,part,input_sha256 FROM knowledge_legacy_inputs ORDER BY note_id,part'
+            ).fetchall()
+            before_retrieval = c.execute(
+                '''SELECT note_id,part,rev,heading,content,model_version,embedding::text AS embedding,input_sha256
+                   FROM retrieval_chunks ORDER BY note_id,part'''
+            ).fetchall()
+        self.assertEqual({row['part'] for row in before_chunks}, {0, 1})
+        self.assertEqual({row['part'] for row in before_legacy}, {0, 1})
+        self.assertEqual({row['part'] for row in before_retrieval}, {0, 1})
+        for table in ('chunks', 'knowledge_legacy_inputs', 'retrieval_chunks'):
+            with self.subTest(table=table):
+                gid = self.build_complete_candidate()
+                target = generations.schema(gid)
+                with self.db() as c:
+                    parts = {row['part'] for row in c.execute(
+                        f'SELECT note_id,part FROM {target}.{table} WHERE note_id=%s', (self.nid,)
+                    ).fetchall()}
+                    self.assertEqual(parts, {0, 1})
+                    c.execute(f'DELETE FROM {target}.{table} WHERE note_id=%s AND part=1', (self.nid,))
+                with self.assertRaises(HTTPException) as error:
+                    self.publish_candidate(gid)
+                self.assertEqual(error.exception.status_code, 409)
+                self.assertEqual(error.exception.detail, 'Generation sources are incomplete or changed')
+                self.assertEqual(self.head(), original)
+                with self.db() as c:
+                    self.assertFalse(read_service.generation_ready(c, [self.nid], 'fixture-model-v2'))
+                    self.assertTrue(read_service.generation_ready(c, [self.nid], 'fixture-model-v1'))
+                    self.assertEqual(c.execute(
+                        'SELECT note_id,part,embedding::text AS embedding FROM chunks ORDER BY note_id,part'
+                    ).fetchall(), before_chunks)
+                    self.assertEqual(c.execute(
+                        'SELECT note_id,part,input_sha256 FROM knowledge_legacy_inputs ORDER BY note_id,part'
+                    ).fetchall(), before_legacy)
+                    self.assertEqual(c.execute(
+                        '''SELECT note_id,part,rev,heading,content,model_version,embedding::text AS embedding,input_sha256
+                           FROM retrieval_chunks ORDER BY note_id,part'''
+                    ).fetchall(), before_retrieval)
+                self.command('discard', generation_id=gid)
+                self.drain()
+
+    def test_real_pg_rollback_rejects_missing_part_in_each_retired_table(self):
+        self.drain()
+        body = '# First\n' + ('alpha ' * 60) + '\n\n# Second\n' + ('beta ' * 60)
+        with self.db() as c:
+            note = c.execute('SELECT title,body,rev FROM notes WHERE id=%s', (self.nid,)).fetchone()
+        store.save(note['title'], body, self.nid, note['rev'], scope=self.scope)
+        self.drain()
+        original = self.head()
+        gid = self.build_complete_candidate()
+        self.publish_candidate(gid)
+        self.assertEqual(self.head(), gid)
+        target_prev = generations.schema(original)
+        with self.db() as c:
+            snapshots = {
+                table: c.execute(f'SELECT * FROM {target_prev}.{table} ORDER BY note_id,part').fetchall()
+                for table in ('chunks', 'knowledge_legacy_inputs', 'retrieval_chunks')
+            }
+            before_chunks = c.execute(
+                'SELECT note_id,part,embedding::text AS embedding FROM chunks ORDER BY note_id,part'
+            ).fetchall()
+            before_legacy = c.execute(
+                'SELECT note_id,part,input_sha256 FROM knowledge_legacy_inputs ORDER BY note_id,part'
+            ).fetchall()
+            before_retrieval = c.execute(
+                '''SELECT note_id,part,rev,heading,content,model_version,embedding::text AS embedding,input_sha256
+                   FROM retrieval_chunks ORDER BY note_id,part'''
+            ).fetchall()
+        self.assertEqual({row['part'] for row in before_chunks}, {0, 1})
+        self.assertEqual({row['part'] for row in before_legacy}, {0, 1})
+        self.assertEqual({row['part'] for row in before_retrieval}, {0, 1})
+        for table in ('chunks', 'knowledge_legacy_inputs', 'retrieval_chunks'):
+            with self.subTest(table=table):
+                with self.db() as c:
+                    parts = {row['part'] for row in c.execute(
+                        f'SELECT note_id,part FROM {target_prev}.{table} WHERE note_id=%s', (self.nid,)
+                    ).fetchall()}
+                    self.assertEqual(parts, {0, 1})
+                    c.execute(f'DELETE FROM {target_prev}.{table} WHERE note_id=%s AND part=1', (self.nid,))
+                with patch.object(service, 'embedding_version', return_value='fixture-model-v1'):
+                    with self.assertRaises(HTTPException) as error:
+                        self.command('rollback', generation_id=original)
+                self.assertEqual(error.exception.status_code, 409)
+                self.assertEqual(error.exception.detail, 'Generation sources are incomplete or changed')
+                self.assertEqual(self.head(), gid)
+                with self.db() as c:
+                    self.assertFalse(read_service.generation_ready(c, [self.nid], 'fixture-model-v1'))
+                    self.assertTrue(read_service.generation_ready(c, [self.nid], 'fixture-model-v2'))
+                    self.assertEqual(c.execute(
+                        'SELECT note_id,part,embedding::text AS embedding FROM chunks ORDER BY note_id,part'
+                    ).fetchall(), before_chunks)
+                    self.assertEqual(c.execute(
+                        'SELECT note_id,part,input_sha256 FROM knowledge_legacy_inputs ORDER BY note_id,part'
+                    ).fetchall(), before_legacy)
+                    self.assertEqual(c.execute(
+                        '''SELECT note_id,part,rev,heading,content,model_version,embedding::text AS embedding,input_sha256
+                           FROM retrieval_chunks ORDER BY note_id,part'''
+                    ).fetchall(), before_retrieval)
+                with self.db() as c:
+                    c.execute(f'DELETE FROM {target_prev}.knowledge_legacy_inputs')
+                    c.execute(f'DELETE FROM {target_prev}.retrieval_chunks')
+                    c.execute(f'DELETE FROM {target_prev}.chunks')
+                    for restore_table in ('chunks', 'knowledge_legacy_inputs', 'retrieval_chunks'):
+                        for row in snapshots[restore_table]:
+                            columns = list(row.keys())
+                            c.execute(
+                                f"INSERT INTO {target_prev}.{restore_table} ({','.join(columns)}) "
+                                f"VALUES ({','.join(['%s'] * len(columns))})",
+                                [row[column] for column in columns],
+                            )
+        with patch.object(service, 'embedding_version', return_value='fixture-model-v1'):
+            self.command('rollback', generation_id=original)
+        self.assertEqual(self.head(), original)
 
     def test_real_pg_errors_and_logs_do_not_leak_secret_body_or_tokens(self):
         self.drain()
