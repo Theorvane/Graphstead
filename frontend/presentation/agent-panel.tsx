@@ -193,6 +193,7 @@ export function AgentPanel({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const appliedDetailSeqRef = useRef(0);
+  const pendingTurnRef = useRef<{ key: string; id: string } | null>(null);
 
   useEffect(() => {
     const loaded = sessions.loadedMessages;
@@ -527,6 +528,16 @@ export function AgentPanel({
     setMessages((prev) => [...prev, userMsg]);
     if (!action || !explicitPrompt) setPrompt("");
 
+    const requestText = text || displayPrompt;
+    const turnKey = `${targetSession.id}:${targetSession.rev}:${selectedScope}:${requestText}`;
+    const turnId =
+      pendingTurnRef.current?.key === turnKey
+        ? pendingTurnRef.current.id
+        : typeof crypto?.randomUUID === "function"
+          ? crypto.randomUUID()
+          : "";
+    pendingTurnRef.current = turnId ? { key: turnKey, id: turnId } : null;
+
     try {
       const res = await api<AgentRunResponse>("/agent/run", {
         method: "POST",
@@ -534,7 +545,8 @@ export function AgentPanel({
         body: {
           session_id: targetSession.id,
           expected_session_rev: targetSession.rev,
-          prompt: text || displayPrompt,
+          ...(turnId ? { turn_id: turnId } : {}),
+          prompt: requestText,
           action,
           scope: selectedScope,
           note_id: selectedScope === "chat" ? null : (note?.id ?? null),
@@ -552,6 +564,7 @@ export function AgentPanel({
         },
       });
       if (pending.current !== controller) return;
+      pendingTurnRef.current = null;
       if (res.session) {
         sessions.commitMeta(res.session);
       }

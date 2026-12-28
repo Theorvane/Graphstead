@@ -9,7 +9,8 @@ from fastapi import Depends, HTTPException
 from . import store as note_store
 from .domain.titles import title_ok
 from .infra.storage import db, s3
-from .workspace_api import identifier, mutation
+from .workspace_api import identifier
+from .workspace_migration import POLICY_LOCK
 
 MAX_BIGINT = 9223372036854775807
 MAX_BYTES = 262144
@@ -284,7 +285,10 @@ def register_version_api(app, current, write_guard):
             except ValueError:
                 raise HTTPException(409, 'version_invalid_content') from None
 
-            with mutation(scope) as c:
+            with db() as c:
+                c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+                scope.authenticate(c)
+                scope.admin(c)
                 locked = c.execute(
                     'SELECT id, rev, title FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted FOR UPDATE',
                     (nid, wid),
@@ -331,6 +335,8 @@ def register_version_api(app, current, write_guard):
                         expected=expected_rev,
                         scope=scope,
                         acquire_lock=False,
+                        verify_scope=False,
+                        stamp_scope=True,
                         has_external_connection=False,
                     )
                 except RuntimeError as exc:
@@ -342,6 +348,7 @@ def register_version_api(app, current, write_guard):
                     raise HTTPException(404, 'version_not_found') from None
                 except ValueError:
                     raise HTTPException(409, 'version_invalid_content') from None
+                # Single stamp already executed inside commit_uploaded_note; COMMIT is next.
                 commit_attempted = True
         except BaseException:
             if commit_attempted:

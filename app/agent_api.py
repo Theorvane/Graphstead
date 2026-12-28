@@ -8,11 +8,14 @@ import time
 import re
 import ipaddress
 import socket
+import uuid
 from cryptography.fernet import Fernet, InvalidToken
 from urllib.parse import urlparse
 
 import httpx
 from fastapi import Depends, HTTPException
+from psycopg import OperationalError
+from psycopg.errors import LockNotAvailable, QueryCanceled
 
 from . import agent_tools, chat_api, chat_store, read_service, codex_bridge
 from .infra.storage import db
@@ -1144,6 +1147,16 @@ def register_agent_api(app, current, write_guard):
             raise ValueError('expected_session_rev is required')
         if 'history' in body:
             raise ValueError('Cannot supply history with session_id')
+        raw_turn_id = body.get('turn_id')
+        if raw_turn_id is None:
+            client_turn_id = str(uuid.uuid4())
+        else:
+            if not isinstance(raw_turn_id, str) or not raw_turn_id.strip():
+                raise ValueError('Invalid turn_id')
+            try:
+                client_turn_id = chat_store._canon_uuid(raw_turn_id)
+            except ValueError:
+                raise ValueError('Invalid turn_id') from None
 
         scope = row['scope']
         uid = str(scope.principal.user_id)
@@ -1189,22 +1202,20 @@ def register_agent_api(app, current, write_guard):
             result = await _admit(run_with_session, body, row)
 
             def _finalize():
-                # Keep POLICY_LOCK strictly SQL-only (#67): pre-check -> Redis append outside lock -> post-check.
-                with db() as c:
-                    c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
-                    _check_sources(
-                        scope,
-                        c,
-                        session_ctx['sources'],
-                        session_ctx['desktop'],
-                        session_ctx['config_id'],
-                    )
-                updated_meta, title_sources, turn_id = chat_store.append_pair_with_sources(
+                # 3-phase SQL-fenced commit (POLICY_LOCK strictly SQL-only per #67).
+                # Bounded DB lock/statement waits ensure the worker rolls back and
+                # cleans up its stage before returning (no runaway late fence).
+                finalize_deadline = time.monotonic() + 8.0
+                if scope.state is not None:
+                    scope.state['policy_lock_deadline'] = time.monotonic() + 3.5
+                # 1) Stage invisibly in Redis (does NOT touch meta/msgs/rev/title).
+                staged = chat_store.stage_pair(
                     uid,
                     wid,
                     sid,
                     expected_session_rev,
                     lease_token,
+                    turn_id=client_turn_id,
                     scope=session_ctx['effective_scope'],
                     user_prompt=session_ctx['prompt'],
                     assistant_res=result,
@@ -1213,23 +1224,70 @@ def register_agent_api(app, current, write_guard):
                     config_id=session_ctx['config_id'],
                     lang=session_ctx['lang'],
                 )
-                with db() as c:
-                    c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
-                    live_ids = set(_local_ids(scope, c))
-                    _check_sources(
-                        scope,
-                        c,
-                        session_ctx['sources'],
-                        session_ctx['desktop'],
-                        session_ctx['config_id'],
-                    )
+                sql_committed = False
+                try:
+                    if time.monotonic() >= finalize_deadline:
+                        raise TimeoutError('chat_finalize_timeout')
+                    # 2) Short SQL-only POLICY_LOCK: revalidate + durably fence (turn_id, session, expected_rev).
+                    with db() as c:
+                        c.execute("SET LOCAL lock_timeout = '3000ms'")
+                        c.execute("SET LOCAL statement_timeout = '4000ms'")
+                        c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
+                        if time.monotonic() >= finalize_deadline:
+                            raise TimeoutError('chat_finalize_timeout')
+                        live_ids = set(_local_ids(scope, c))
+                        _check_sources(
+                            scope,
+                            c,
+                            session_ctx['sources'],
+                            session_ctx['desktop'],
+                            session_ctx['config_id'],
+                        )
+                        inserted = c.execute(
+                            """INSERT INTO chat_turn_commits(
+                                 turn_id, user_id, workspace_id, session_id, expected_rev, committed_rev
+                               ) VALUES (%s, %s, %s, %s, %s, %s)
+                               ON CONFLICT DO NOTHING
+                               RETURNING turn_id""",
+                            (
+                                client_turn_id,
+                                uid,
+                                wid,
+                                sid,
+                                expected_session_rev,
+                                expected_session_rev + 1,
+                            ),
+                        ).fetchone()
+                        if not inserted:
+                            same = c.execute(
+                                """SELECT 1 FROM chat_turn_commits
+                                   WHERE turn_id=%s AND user_id=%s AND workspace_id=%s
+                                     AND session_id=%s AND expected_rev=%s""",
+                                (client_turn_id, uid, wid, sid, expected_session_rev),
+                            ).fetchone()
+                            if not same:
+                                raise HTTPException(409, 'session_stale')
+                        if time.monotonic() >= finalize_deadline:
+                            raise TimeoutError('chat_finalize_timeout')
+                    sql_committed = True
+                finally:
+                    if not sql_committed:
+                        chat_store.discard_staged_pair(uid, wid, sid, client_turn_id)
+                # 3) Idempotent projection to Redis outside POLICY_LOCK (honors deletion & retries).
+                if time.monotonic() >= finalize_deadline:
+                    raise TimeoutError('chat_finalize_timeout')
+                updated_meta, title_sources, turn_id = chat_store.commit_staged_pair(
+                    uid, wid, sid, staged, lease_token
+                )
                 safe_meta = chat_api._safe_title(updated_meta, title_sources, live_ids, session_ctx['lang'])
                 return safe_meta, turn_id
 
             try:
-                safe_meta, turn_id = await asyncio.wait_for(asyncio.to_thread(_finalize), timeout=10)
-                lease_token = ''  # released atomically by _LUA_APPEND
-            except TimeoutError:
+                safe_meta, turn_id = await asyncio.to_thread(_finalize)
+                lease_token = ''  # released atomically by _LUA_COMMIT_STAGE
+            except (TimeoutError, LockNotAvailable, QueryCanceled, OperationalError):
+                if scope.state is not None:
+                    scope.state['policy_lock_deadline'] = 0.0
                 raise HTTPException(503, 'chat_unavailable', headers={'Retry-After': '5'}) from None
             except (chat_store.ChatStoreError, chat_store.ChatConflict, chat_store.ChatNotFound) as exc:
                 raise chat_store.http_for_store_error(exc) from None

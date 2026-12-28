@@ -222,3 +222,17 @@ def migrate(c):
           END $$;
           INSERT INTO schema_migrations(version) VALUES (26);
         """)
+    if 27 not in done:
+        c.execute("""
+          CREATE TABLE IF NOT EXISTS chat_turn_commits(
+            turn_id uuid PRIMARY KEY,
+            user_id uuid NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+            workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            session_id uuid NOT NULL,
+            expected_rev bigint NOT NULL CHECK(expected_rev >= 1),
+            committed_rev bigint NOT NULL CHECK(committed_rev = expected_rev + 1),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            UNIQUE(user_id, workspace_id, session_id, expected_rev)
+          );
+          INSERT INTO schema_migrations(version) VALUES (27);
+        """)

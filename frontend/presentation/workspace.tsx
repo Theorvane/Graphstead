@@ -3400,8 +3400,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                             <button
                               className="pinned-page"
                               lang=""
-                              aria-current={note?.id === n.id ? "page" : undefined}
-                              onClick={safe(() => openNote(n.id))}
+                              aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                              onClick={safe(() => visit(n.id))}
                             >
                               {n.icon ? (
                                 <span className="page-emoji" aria-hidden="true">
@@ -3452,8 +3452,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                             <button
                               className="pinned-page"
                               lang=""
-                              aria-current={note?.id === n.id ? "page" : undefined}
-                              onClick={safe(() => openNote(n.id))}
+                              aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                              onClick={safe(() => visit(n.id))}
                             >
                               {n.icon ? (
                                 <span className="page-emoji" aria-hidden="true">
@@ -3514,8 +3514,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                               className="pinned-page"
                               lang=""
                               title={`${n.workspace_name} · ${t(`roles.${n.share_role}`)}`}
-                              aria-current={note?.id === n.id ? "page" : undefined}
-                              onClick={safe(() => openNote(n.id))}
+                              aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                              onClick={safe(() => visit(n.id))}
                             >
                               {n.icon ? (
                                 <span className="page-emoji" aria-hidden="true">
@@ -3697,7 +3697,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                           aria-posinset={row.position}
                           aria-setsize={row.size}
                           aria-expanded={row.hasChildren ? row.expanded : undefined}
-                          aria-current={note?.id === n.id ? "page" : undefined}
+                          aria-current={!designing && note?.id === n.id ? "page" : undefined}
                           tabIndex={rowIndex === 0 ? 0 : -1}
                           data-note-id={n.id}
                           data-parent-id={row.parentId || undefined}
@@ -3734,11 +3734,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                           }}
                           onClick={(e) => {
                             if ((e.target as HTMLElement).closest("button")) return;
-                            safe(() => openNote(n.id))();
+                            safe(() => visit(n.id))();
                           }}
                           onKeyDown={(e) => {
                             if (e.target !== e.currentTarget || isComposing(e)) return;
-                            if (e.key === "Enter") safe(() => openNote(n.id))();
+                            if (e.key === "Enter") safe(() => visit(n.id))();
                             if (e.key === "ArrowRight" && row.hasChildren) {
                               e.preventDefault();
                               if (!row.expanded) togglePage(n.id, true);

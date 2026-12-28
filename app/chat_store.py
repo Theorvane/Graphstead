@@ -134,6 +134,13 @@ def _lease_key(uid: str, wid: str, sid: str) -> str:
     return f'{_base_key(uid, wid)}:s:{_canon_uuid(sid)}:lease'
 
 
+def _stage_key(uid: str, wid: str, sid: str, turn_id: str) -> str:
+    return f'{_base_key(uid, wid)}:s:{_canon_uuid(sid)}:stage:{_canon_uuid(turn_id)}'
+
+
+STAGE_TTL_SECONDS = 180
+
+
 def _get_client():
     global _client
     if _client is not None:
@@ -258,6 +265,74 @@ end
 redis.call('ZADD', zkey, now_ms, sid)
 redis.call('EXPIRE', zkey, ttl)
 return {'OK', tostring(next_rev)}
+"""
+
+_LUA_STAGE = """
+local mkey, lkey, skey = KEYS[1], KEYS[2], KEYS[3]
+local expected_rev, lease_tok, payload, ttl = tonumber(ARGV[1]), ARGV[2], ARGV[3], tonumber(ARGV[4])
+if redis.call('EXISTS', mkey) == 0 then
+  return {'ERR', 'not_found'}
+end
+local cur_lease = redis.call('GET', lkey)
+if not cur_lease or cur_lease ~= lease_tok then
+  return {'ERR', 'session_busy'}
+end
+local cur_rev = tonumber(redis.call('HGET', mkey, 'rev') or '0')
+if cur_rev ~= expected_rev then
+  return {'ERR', 'session_stale'}
+end
+redis.call('SET', skey, payload, 'EX', ttl)
+return {'OK'}
+"""
+
+_LUA_COMMIT_STAGE = """
+local zkey, mkey, msgkey, lkey, skey = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+local sid, turn_id, expected_rev, lease_tok, user_json, asst_json, pair_bytes, ts, now_ms, ttl, max_msgs, max_bytes, set_auto, auto_title, title_sources =
+  ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4], ARGV[5], ARGV[6], tonumber(ARGV[7]), ARGV[8], tonumber(ARGV[9]), tonumber(ARGV[10]), tonumber(ARGV[11]), tonumber(ARGV[12]), ARGV[13], ARGV[14], ARGV[15]
+if redis.call('EXISTS', mkey) == 0 then
+  redis.call('DEL', skey, lkey)
+  return {'ERR', 'not_found'}
+end
+if redis.call('HGET', mkey, 'last_turn_id') == turn_id then
+  redis.call('DEL', skey)
+  if redis.call('GET', lkey) == lease_tok then
+    redis.call('DEL', lkey)
+  end
+  local cur_rev = redis.call('HGET', mkey, 'rev') or tostring(expected_rev + 1)
+  local cur_cnt = redis.call('HGET', mkey, 'msg_count') or '0'
+  return {'OK', cur_rev, cur_cnt}
+end
+local cur_lease = redis.call('GET', lkey)
+if not cur_lease or cur_lease ~= lease_tok then
+  return {'ERR', 'session_busy'}
+end
+local cur_rev = tonumber(redis.call('HGET', mkey, 'rev') or '0')
+if cur_rev ~= expected_rev then
+  redis.call('DEL', skey)
+  return {'ERR', 'session_stale'}
+end
+redis.call('RPUSH', msgkey, user_json, asst_json)
+local count = redis.call('LLEN', msgkey)
+local total_bytes = tonumber(redis.call('HGET', mkey, 'bytes') or '0') + pair_bytes
+while (count > max_msgs or total_bytes > max_bytes) and count > 2 do
+  local a = redis.call('LPOP', msgkey)
+  local b = redis.call('LPOP', msgkey)
+  count = count - 2
+  total_bytes = total_bytes - (a and #a or 0) - (b and #b or 0)
+end
+if total_bytes < 0 then total_bytes = pair_bytes end
+local prev_count = count - 2
+if set_auto == '1' and prev_count == 0 and redis.call('HGET', mkey, 'auto_title') == '1' then
+  redis.call('HSET', mkey, 'title', auto_title, 'auto_title', '0', 'title_sources', title_sources)
+end
+local next_rev = cur_rev + 1
+redis.call('HSET', mkey, 'msg_count', count, 'bytes', total_bytes, 'updated_at', ts, 'rev', next_rev, 'last_turn_id', turn_id)
+redis.call('EXPIRE', mkey, ttl)
+redis.call('EXPIRE', msgkey, ttl)
+redis.call('ZADD', zkey, now_ms, sid)
+redis.call('EXPIRE', zkey, ttl)
+redis.call('DEL', skey, lkey)
+return {'OK', tostring(next_rev), tostring(count)}
 """
 
 _LUA_APPEND = """
@@ -628,6 +703,184 @@ def release_lease(uid: str, wid: str, sid: str, token: str):
         r.eval(_LUA_RELEASE_LEASE, 1, _lease_key(uid, wid, sid), token)
     except Exception:
         pass
+
+
+def _build_pair_payload(
+    *,
+    turn_id: str,
+    scope: str,
+    user_prompt: str,
+    assistant_res: dict,
+    anchor_note_id: str | None,
+    source_ids: list[str],
+    config_id: str | None,
+    lang: str = 'ko',
+) -> dict:
+    scope = _validate_scope(scope)
+    ts = _now_iso()
+    now_ms = _now_ms()
+    unique_sources = sorted({str(s) for s in source_ids if s})
+    user_msg = {
+        'id': str(uuid4()),
+        'turn_id': turn_id,
+        'role': 'user',
+        'content': _sanitize_text(user_prompt),
+        'scope': scope,
+        'created_at': ts,
+        'anchor_note_id': anchor_note_id,
+        'source_ids': unique_sources,
+        'config_id': config_id,
+        'replayable': True,
+    }
+    asst_msg = {
+        'id': str(uuid4()),
+        'turn_id': turn_id,
+        'role': 'assistant',
+        'content': _sanitize_text(str(assistant_res.get('answer') or '')),
+        'scope': scope,
+        'created_at': ts,
+        'anchor_note_id': anchor_note_id,
+        'source_ids': unique_sources,
+        'config_id': config_id,
+        'replayable': True,
+        'response': _compact_response_summary(assistant_res),
+    }
+    user_json, u_tomb = _fit_message_json(user_msg)
+    asst_json, a_tomb = _fit_message_json(asst_msg)
+    if u_tomb or a_tomb:
+        # Pair integrity: mark both non-replayable and re-fit against MAX_MESSAGE_BYTES.
+        user_json, _ = _fit_message_json(user_msg, force_non_replayable=True)
+        asst_json, _ = _fit_message_json(asst_msg, force_non_replayable=True)
+    pair_bytes = len(user_json.encode('utf-8')) + len(asst_json.encode('utf-8'))
+    return {
+        'turn_id': turn_id,
+        'user_json': user_json,
+        'asst_json': asst_json,
+        'pair_bytes': pair_bytes,
+        'ts': ts,
+        'now_ms': now_ms,
+        'auto_title': _auto_title(user_prompt, lang),
+        'title_sources_json': json.dumps(unique_sources, separators=(',', ':')),
+    }
+
+
+def stage_pair(
+    uid: str,
+    wid: str,
+    sid: str,
+    expected_rev: int,
+    lease_token: str,
+    *,
+    turn_id: str,
+    scope: str,
+    user_prompt: str,
+    assistant_res: dict,
+    anchor_note_id: str | None,
+    source_ids: list[str],
+    config_id: str | None,
+    lang: str = 'ko',
+) -> dict:
+    """Stage (user, assistant) pair invisibly in Redis without mutating meta/msgs/rev/title."""
+    sid = _canon_uuid(sid)
+    turn_id = _canon_uuid(turn_id)
+    staged = _build_pair_payload(
+        turn_id=turn_id,
+        scope=scope,
+        user_prompt=user_prompt,
+        assistant_res=assistant_res,
+        anchor_note_id=anchor_note_id,
+        source_ids=source_ids,
+        config_id=config_id,
+        lang=lang,
+    )
+    staged['expected_rev'] = expected_rev
+    payload = json.dumps(staged, ensure_ascii=False, separators=(',', ':'))
+    try:
+        r = _get_client()
+        res = r.eval(
+            _LUA_STAGE,
+            3,
+            _meta_key(uid, wid, sid),
+            _lease_key(uid, wid, sid),
+            _stage_key(uid, wid, sid, turn_id),
+            expected_rev,
+            lease_token,
+            payload,
+            STAGE_TTL_SECONDS,
+        )
+        if not res or _b(res[0]) != 'OK':
+            code = _b(res[1]) if (res and len(res) > 1) else 'chat_unavailable'
+            if code == 'not_found':
+                raise ChatNotFound()
+            if code in ('session_stale', 'session_busy'):
+                raise ChatConflict(code)
+            raise ChatStoreError('chat_unavailable')
+        return staged
+    except (ChatNotFound, ChatConflict, ChatStoreError):
+        raise
+    except (RedisError, OSError, ValueError, TypeError) as exc:
+        raise ChatStoreError('chat_unavailable') from exc
+
+
+def discard_staged_pair(uid: str, wid: str, sid: str, turn_id: str):
+    """Best-effort removal of an uncommitted staged pair."""
+    try:
+        r = _get_client()
+        r.delete(_stage_key(uid, wid, sid, turn_id))
+    except Exception:
+        pass
+
+
+def commit_staged_pair(
+    uid: str,
+    wid: str,
+    sid: str,
+    staged: dict,
+    lease_token: str,
+) -> tuple[dict, list[str], str]:
+    """Idempotently project a SQL-committed staged turn to Redis outside POLICY_LOCK."""
+    sid = _canon_uuid(sid)
+    turn_id = _canon_uuid(staged['turn_id'])
+    expected_rev = int(staged['expected_rev'])
+    try:
+        r = _get_client()
+        res = r.eval(
+            _LUA_COMMIT_STAGE,
+            5,
+            _sessions_key(uid, wid),
+            _meta_key(uid, wid, sid),
+            _msgs_key(uid, wid, sid),
+            _lease_key(uid, wid, sid),
+            _stage_key(uid, wid, sid, turn_id),
+            sid,
+            turn_id,
+            expected_rev,
+            lease_token,
+            staged['user_json'],
+            staged['asst_json'],
+            staged['pair_bytes'],
+            staged['ts'],
+            staged['now_ms'],
+            SESSION_TTL_SECONDS,
+            MAX_MESSAGES,
+            MAX_SESSION_BYTES,
+            '1',
+            staged['auto_title'],
+            staged['title_sources_json'],
+        )
+        if not res or _b(res[0]) != 'OK':
+            code = _b(res[1]) if (res and len(res) > 1) else 'chat_unavailable'
+            if code == 'not_found':
+                raise ChatNotFound()
+            if code in ('session_stale', 'session_busy'):
+                raise ChatConflict(code)
+            raise ChatStoreError('chat_unavailable')
+        meta, _, title_sources = get_session(uid, wid, sid)
+        return meta, title_sources, turn_id
+    except (ChatNotFound, ChatConflict, ChatStoreError):
+        raise
+    except (RedisError, OSError, ValueError, TypeError) as exc:
+        raise ChatStoreError('chat_unavailable') from exc
 
 
 def append_pair_with_sources(

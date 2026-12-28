@@ -203,12 +203,44 @@ def delete(nid:str,body:dict,row=Depends(write_guard)):
     n=read_service.read_note(nid,scope)
     if str(n['workspace_id'])!=scope.principal.workspace_id:
         raise HTTPException(403,'Only workspace members may delete this note')
-    with db() as c:
-        save(n['title'],n['body'],nid,body.get('rev'),deleted=True,connection=c,scope=scope)
-        # Trash metadata and link revocation commit atomically with the soft delete.
-        c.execute('UPDATE notes SET deleted_at=now(),deleted_by=%s WHERE id=%s',(scope.principal.user_id,n['id']))
-        c.execute('UPDATE share_links SET revoked=true WHERE note_id=%s AND NOT revoked',(n['id'],))
-        scope.stamp(c)
+    expected_rev=body.get('rev')
+    if type(expected_rev) is not int or expected_rev!=int(n['rev']):
+        raise RuntimeError('Revision conflict; reload before saving')
+    expected_int=expected_rev
+    # Upload tombstone outside POLICY_LOCK (SQL-only lock lifetime per #67).
+    uploaded_ledger=[]
+    commit_attempted=False
+    try:
+        _uploaded_client,uploaded_key=upload_note_object(
+            n['id'],expected_int+1,n['body'],ledger=uploaded_ledger
+        )
+        lock_started=None
+        try:
+            with db() as c:
+                c.execute('SELECT pg_advisory_xact_lock(%s)',(POLICY_LOCK,))
+                lock_started=time.monotonic()
+                scope.authenticate(c)
+                scope.require(n['id'],'write',c)
+                commit_uploaded_note(
+                    n['title'],n['body'],uploaded_key,
+                    connection=c,note_id=n['id'],expected=expected_int,deleted=True,
+                    scope=scope,acquire_lock=False,verify_scope=False,stamp_scope=False,
+                    has_external_connection=False,
+                )
+                # Trash metadata and link revocation commit atomically with the soft delete.
+                c.execute('UPDATE notes SET deleted_at=now(),deleted_by=%s WHERE id=%s',(scope.principal.user_id,n['id']))
+                c.execute('UPDATE share_links SET revoked=true WHERE note_id=%s AND NOT revoked',(n['id'],))
+                scope.stamp(c)
+                commit_attempted=True
+        finally:
+            if lock_started is not None:
+                log_storage_timing('policy_lock_delete',lock_started)
+    except BaseException:
+        if commit_attempted:
+            log_ambiguous_commit('policy_lock_delete')
+        else:
+            cleanup_note_objects(uploaded_ledger)
+        raise
     return {'ok':True}
 
 @app.put('/api/notes/{nid}/meta')
