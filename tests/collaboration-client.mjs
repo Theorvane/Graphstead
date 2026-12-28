@@ -18,8 +18,16 @@ const result = await build({
       export * from './frontend/adapters/web/collaboration-codec.ts';
       export * from './frontend/adapters/web/collaboration-socket.ts';
       export * from './frontend/application/collaboration-lifecycle.ts';
+      export * from './frontend/application/collaboration-feature-guard.ts';
+      export * from './frontend/application/collaboration-sync-state.ts';
+      export * from './frontend/application/collaboration-outbox-service.ts';
+      export * from './frontend/adapters/web/collaboration-outbox.ts';
+      export * from './frontend/adapters/web/collaboration-tabs.ts';
       export {CollaborationLifecycle as LateRegisteredLifecycle} from './frontend/application/collaboration-lifecycle.ts?late-registration';
       export {SourceReplica as LocalAdmissionReplica} from './frontend/adapters/web/collaboration-source.ts?local-admission';
+      export {reduceSyncState as DropRejectedOnReconnectReducer} from './frontend/application/collaboration-sync-state.ts?drop-rejected';
+      export {OfflineOutboxCoordinator as UnleasedOutboxCoordinator} from './frontend/application/collaboration-outbox-service.ts?skip-lease';
+      export {createCollaborationFeatureGuard as RelaxedViewerGuard} from './frontend/application/collaboration-feature-guard.ts?relax-viewer';
       export * as Y from 'yjs';`,
     resolveDir: root,
   },
@@ -40,6 +48,33 @@ const result = await build({
       let source=readFileSync(args.path,'utf8');
       assert.ok(source.includes('const admissionOrigin = this.remoteOrigin;'));
       source=source.replace('const admissionOrigin = this.remoteOrigin;','const admissionOrigin = this.localOrigin;');
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?drop-rejected$/},args=>({path:resolve(root,args.path.replace(/\?drop-rejected$/,'')),namespace:'drop-rejected'}));
+    builder.onLoad({filter:/.*/,namespace:'drop-rejected'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      assert.ok(source.includes('case "reconnected": {'));
+      source=source.replace(
+        'case "reconnected": {\n      if (current.halted) {\n        return { ...current, online: true };\n      }',
+        'case "reconnected": {\n      return { ...current, state: "durable_committed", online: true, rejectedOperations: [] };',
+      );
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?skip-lease$/},args=>({path:resolve(root,args.path.replace(/\?skip-lease$/,'')),namespace:'skip-lease'}));
+    builder.onLoad({filter:/.*/,namespace:'skip-lease'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      assert.ok(source.includes('if (this.tabs && this.guard.canUseMultiTabLease().allowed) {'));
+      source=source.replace(
+        'if (this.tabs && this.guard.canUseMultiTabLease().allowed) {',
+        'if (false && this.tabs && this.guard.canUseMultiTabLease().allowed) {',
+      );
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?relax-viewer$/},args=>({path:resolve(root,args.path.replace(/\?relax-viewer$/,'')),namespace:'relax-viewer'}));
+    builder.onLoad({filter:/.*/,namespace:'relax-viewer'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      assert.ok(source.includes('if (context.role === "viewer") {'));
+      source=source.replace('if (context.role === "viewer") {', 'if (false && context.role === "viewer") {');
       return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
     });
   }}],
@@ -70,6 +105,22 @@ function ready(session, bytes = seed(), head = 0, writable = true) {
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const { AnchoredSourceTransaction } = await import(pathToFileURL(output));
 const { LocalAdmissionReplica } = await import(pathToFileURL(output));
+const {
+  DEFAULT_COLLABORATION_FLAGS,
+  createCollaborationFeatureGuard,
+  createInitialSyncState,
+  reduceSyncState,
+  OfflineOutboxCoordinator,
+  IndexedDbOutboxStorage,
+  InMemoryOutboxStore,
+  InMemoryOutboxStorage,
+  validateOutboxRecord,
+  BrowserMultiTabCoordinator,
+  createInMemoryTabHub,
+  DropRejectedOnReconnectReducer,
+  UnleasedOutboxCoordinator,
+  RelaxedViewerGuard,
+} = await import(pathToFileURL(output));
 
 test("source deltas preserve BOM, astral scalars, normalization, mixed seams and unsupported syntax", () => {
   const prefix = "\ufeff---\r\nkey: Cafe\u0301\r\n---\r\n\r\n";
@@ -801,4 +852,1178 @@ test('declined owned admission restores remote attribution even if an earlier li
   a.doc.on('beforeTransaction',listener);
   assert.equal(a.editBatch([{from:7,to:13,insert:'TARGET'}]),false);
   assert.equal(a.undo.undoStack.length,0);a.undo.undo();assert.equal(a.body.toString(),'READ | target');
+});
+
+// === C2 offline outbox, honest sync-state, multi-tab leases and default-OFF guard ===
+
+function outboxScope(overrides = {}) {
+  return {
+    account: "00000000-0000-4000-8000-000000000101",
+    workspace: "00000000-0000-4000-8000-000000000102",
+    note: "00000000-0000-4000-8000-000000000103",
+    epoch,
+    ...overrides,
+  };
+}
+
+function makeFakeIdbFactory(backing = new Map()) {
+  const stores = new Map();
+  const ensureStore = (name) => {
+    let map = stores.get(name);
+    if (!map) {
+      map = backing;
+      stores.set(name, map);
+    }
+    return map;
+  };
+  return {
+    open(dbName) {
+      const request = { result: null, onupgradeneeded: null, onsuccess: null, onerror: null, onblocked: null };
+      queueMicrotask(() => {
+        const objectStores = new Set();
+        const db = {
+          name: dbName,
+          objectStoreNames: { contains: (name) => objectStores.has(name) },
+          createObjectStore(name) {
+            objectStores.add(name);
+            ensureStore(name);
+          },
+          close() {},
+          transaction(storeName) {
+            const map = ensureStore(storeName);
+            const tx = {
+              oncomplete: null,
+              onerror: null,
+              onabort: null,
+              aborted: false,
+              pendingOps: 0,
+              abort() {
+                if (tx.aborted) return;
+                tx.aborted = true;
+                queueMicrotask(() => tx.onabort?.());
+              },
+              maybeComplete() {
+                if (!tx.aborted && tx.pendingOps === 0) {
+                  queueMicrotask(() => {
+                    if (!tx.aborted) tx.oncomplete?.();
+                  });
+                }
+              },
+              objectStore() {
+                return {
+                  transaction: tx,
+                  get(recordKey) {
+                    const req = { result: undefined, onsuccess: null };
+                    tx.pendingOps++;
+                    queueMicrotask(() => {
+                      if (tx.aborted) return;
+                      req.result = map.has(recordKey) ? structuredClone(map.get(recordKey)) : undefined;
+                      req.onsuccess?.();
+                      tx.pendingOps--;
+                      tx.maybeComplete();
+                    });
+                    return req;
+                  },
+                  put(value, recordKey) {
+                    tx.pendingOps++;
+                    queueMicrotask(() => {
+                      if (tx.aborted) return;
+                      map.set(recordKey, structuredClone(value));
+                      tx.pendingOps--;
+                      tx.maybeComplete();
+                    });
+                  },
+                  delete(recordKey) {
+                    tx.pendingOps++;
+                    queueMicrotask(() => {
+                      if (tx.aborted) return;
+                      map.delete(recordKey);
+                      tx.pendingOps--;
+                      tx.maybeComplete();
+                    });
+                  },
+                  openCursor() {
+                    const req = { result: null, onsuccess: null };
+                    const entries = [...map.entries()];
+                    let idx = 0;
+                    tx.pendingOps++;
+                    const step = () => {
+                      if (tx.aborted) return;
+                      if (idx >= entries.length) {
+                        req.result = null;
+                        req.onsuccess?.();
+                        tx.pendingOps--;
+                        tx.maybeComplete();
+                        return;
+                      }
+                      const [entryKey, entryVal] = entries[idx++];
+                      req.result = {
+                        key: entryKey,
+                        value: structuredClone(entryVal),
+                        delete() {
+                          map.delete(entryKey);
+                        },
+                        continue() {
+                          queueMicrotask(step);
+                        },
+                      };
+                      req.onsuccess?.();
+                    };
+                    queueMicrotask(step);
+                    return req;
+                  },
+                };
+              },
+            };
+            return tx;
+          },
+        };
+        request.result = db;
+        request.onupgradeneeded?.();
+        request.onsuccess?.();
+      });
+      return request;
+    },
+  };
+}
+
+function makeDeltaPayload(text) {
+  const replica = new SourceReplica();
+  replica.merge(seed());
+  let captured = null;
+  replica.doc.on("update", (update, origin) => {
+    if (origin === replica.localOrigin) captured = update;
+  });
+  replica.edit({ from: 0, to: 0, insert: text });
+  replica.destroy();
+  return encodeBytes(captured);
+}
+
+test("default-OFF feature guard blocks outbox/leases by default and strictly excludes awareness (#46) and viewers", async () => {
+  assert.deepEqual(DEFAULT_COLLABORATION_FLAGS, {
+    offlineOutboxEnabled: false,
+    multiTabLeaseEnabled: false,
+    awarenessEnabled: false,
+  });
+
+  const defaultGuard = createCollaborationFeatureGuard();
+  assert.deepEqual(
+    defaultGuard.canUseOfflineOutbox({ role: "owner", writable: true, consented: true }),
+    { allowed: false, code: "feature_disabled", reason: "Offline outbox is disabled by default" },
+  );
+  assert.equal(defaultGuard.canUseMultiTabLease().allowed, false);
+  assert.equal(defaultGuard.canPublishAwareness({ role: "owner" }).allowed, false);
+  assert.equal(defaultGuard.canPublishAwareness({ role: "viewer" }).code, "awareness_blocked");
+
+  assert.throws(
+    () => createCollaborationFeatureGuard({ awarenessEnabled: true }),
+    /Awareness \(#46\) is excluded/,
+  );
+
+  const enabledGuard = createCollaborationFeatureGuard({
+    offlineOutboxEnabled: true,
+    multiTabLeaseEnabled: true,
+  });
+  assert.equal(enabledGuard.flags.awarenessEnabled, false);
+  assert.equal(
+    enabledGuard.canEnqueueWrite({ role: "viewer", writable: true, consented: true }).code,
+    "read_only_viewer",
+  );
+  assert.equal(
+    enabledGuard.canEnqueueWrite({ role: "editor", writable: false, consented: true }).code,
+    "write_forbidden",
+  );
+  assert.equal(
+    enabledGuard.canEnqueueWrite({ role: "editor", writable: true, consented: false }).code,
+    "consent_required",
+  );
+  assert.equal(
+    enabledGuard.canEnqueueWrite({ role: "editor", writable: true, consented: true }).allowed,
+    true,
+  );
+  assert.throws(() => enabledGuard.assertAwarenessBlocked({ role: "editor" }), /awareness_blocked/);
+
+  // Coordinator without explicit opt-in guard stays default-OFF.
+  const scope = outboxScope();
+  const store = new InMemoryOutboxStore();
+  const storage = new InMemoryOutboxStorage(scope, operationId(), { check: async () => true, consented: () => true }, store);
+  const sent = [];
+  const offCoordinator = new OfflineOutboxCoordinator({
+    scope,
+    replicaId: operationId(),
+    role: "owner",
+    writable: true,
+    consented: () => true,
+    storage,
+    transport: { sendOperation: async (op) => { sent.push(op); return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: 1, canonicalRevision: 1 } }; } },
+  });
+  await assert.rejects(
+    offCoordinator.enqueue({ operationId: operationId(), payload: makeDeltaPayload("Off ") }),
+    /feature_disabled/,
+  );
+  await assert.rejects(offCoordinator.restore(), /disabled by default/);
+  assert.equal((await offCoordinator.flush()).skippedReason, "feature_disabled");
+  assert.throws(() => offCoordinator.publishAwareness(), /awareness_blocked/);
+  assert.equal(sent.length, 0);
+
+  // Viewer cannot enqueue writes or publish awareness even when outbox flag is ON and writable is erroneously true.
+  const viewerCoordinator = new OfflineOutboxCoordinator({
+    scope,
+    replicaId: operationId(),
+    role: "viewer",
+    writable: true,
+    consented: () => true,
+    storage,
+    guard: enabledGuard,
+    transport: { sendOperation: async () => { throw new Error("must not send"); } },
+  });
+  assert.equal(viewerCoordinator.state.writable, false);
+  await assert.rejects(
+    viewerCoordinator.enqueue({ operationId: operationId(), payload: makeDeltaPayload("Viewer ") }),
+    /read_only_viewer/,
+  );
+  assert.throws(() => viewerCoordinator.publishAwareness(), /awareness_blocked/);
+});
+
+test("outbox enforces per-note ordering, scope binding, idempotency keys and lossless Markdown payload roundtrip", async () => {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const idbBacking = new Map();
+  const auth = { check: async () => true, consented: () => true };
+  const idbStorage = new IndexedDbOutboxStorage(scope, replicaId, auth, makeFakeIdbFactory(idbBacking));
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+
+  const richText = "\ufeff---\r\nlabel: Cafe\u0301\r\n---\r\n👩‍💻 [[id:synthetic|별]]\n<Component />\r";
+  const initialBytes = seed("Alpha\r\n\r\nBeta");
+  const localReplica = new SourceReplica();
+  localReplica.merge(initialBytes);
+  const deltas = [];
+  localReplica.doc.on("update", (u, origin) => {
+    if (origin === localReplica.localOrigin) deltas.push(encodeBytes(u));
+  });
+  localReplica.edit({ from: 0, to: 0, insert: richText });
+  localReplica.edit({ from: localReplica.body.length, to: localReplica.body.length, insert: "\r\nTail" });
+  const expectedBody = localReplica.body.toString();
+  localReplica.destroy();
+
+  const received = [];
+  let seq = 0;
+  const coordinator = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: idbStorage,
+    guard,
+    now: () => 1000,
+    transport: {
+      async sendOperation(op) {
+        received.push(op);
+        seq++;
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: seq, canonicalRevision: seq + 1 } };
+      },
+    },
+  });
+
+  const op1 = operationId();
+  const op2 = operationId();
+  const first = await coordinator.enqueue({ operationId: op1, payload: deltas[0], baseRevision: 1 });
+  assert.equal(first.status, "enqueued");
+  assert.equal(first.operation.clientSeq, 1);
+  assert.equal(first.state.state, "local_pending");
+
+  // Exact duplicate idempotency key with identical payload is safely ignored.
+  const dup = await coordinator.enqueue({ operationId: op1, payload: deltas[0], baseRevision: 1 });
+  assert.equal(dup.status, "duplicate_ignored");
+  assert.equal(coordinator.pendingOperations.length, 1);
+
+  // Same idempotency key with different payload bytes fails closed.
+  await assert.rejects(
+    coordinator.enqueue({ operationId: op1, payload: deltas[1], baseRevision: 1 }),
+    /Conflicting payload/,
+  );
+
+  // Cross-note, stale-epoch, and regressed sequence are rejected before persistence.
+  await assert.rejects(
+    coordinator.enqueue({ operationId: op2, noteId: operationId(), payload: deltas[1] }),
+    /Cross-note/,
+  );
+  await assert.rejects(
+    coordinator.enqueue({ operationId: op2, epoch: operationId(), payload: deltas[1] }),
+    /Stale-epoch/,
+  );
+  await assert.rejects(
+    coordinator.enqueue({ operationId: op2, clientSeq: 1, payload: deltas[1] }),
+    /Out-of-order/,
+  );
+
+  const second = await coordinator.enqueue({ operationId: op2, payload: deltas[1], baseRevision: 1 });
+  assert.equal(second.operation.clientSeq, 2);
+
+  // Flush through IndexedDbOutboxStorage and verify lossless server replay.
+  const flushed = await coordinator.flush();
+  assert.equal(flushed.flushedCount, 2);
+  assert.equal(flushed.state.state, "durable_committed");
+  assert.equal(flushed.state.durableHeadSeq, 2);
+  assert.equal(flushed.state.canonicalRevision, 3);
+  assert.equal(flushed.state.indexedRevision, null);
+  assert.deepEqual(received.map((op) => op.clientSeq), [1, 2]);
+  assert.deepEqual(received.map((op) => op.operationId), [op1, op2]);
+
+  const serverReplica = new SourceReplica();
+  serverReplica.merge(initialBytes);
+  for (const op of received) {
+    serverReplica.merge(decodeBytes(op.payload, 384 * 1024));
+  }
+  assert.equal(serverReplica.body.toString(), expectedBody);
+  serverReplica.destroy();
+
+  // Re-enqueueing already-acked opId is idempotently ignored.
+  const afterAckDup = await coordinator.enqueue({ operationId: op1, payload: deltas[0] });
+  assert.equal(afterAckDup.status, "duplicate_ignored");
+
+  // Verify purgeReplica cleans only this replica record in IndexedDbOutboxStorage.
+  await idbStorage.purgeReplica();
+  assert.equal(await idbStorage.load(), null);
+});
+
+test("crash/reload/reconnect recovery restores crashed in_flight ops with original operationId and exact order", async () => {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const payload1 = makeDeltaPayload("First ");
+  const payload2 = makeDeltaPayload("Second ");
+  const op1 = operationId();
+  const op2 = operationId();
+
+  // Tab instance 1: enqueue 2 ops, start flush, crash right after `in_flight` is persisted & server committed op1 (lost ack!).
+  const serverCommitted = new Map();
+  let serverSeq = 0;
+  const crashGate = deferred();
+  const storage1 = new InMemoryOutboxStorage(scope, replicaId, auth, backing);
+  const instance1 = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: storage1,
+    guard,
+    now: () => 2000,
+    transport: {
+      async sendOperation(op) {
+        if (!serverCommitted.has(op.operationId)) {
+          serverSeq++;
+          serverCommitted.set(op.operationId, {
+            operationId: op.operationId,
+            serverSeq,
+            canonicalRevision: serverSeq + 1,
+          });
+        }
+        crashGate.resolve();
+        // Simulate process crash before ack reaches client (never resolves).
+        return new Promise(() => {});
+      },
+    },
+  });
+
+  await instance1.enqueue({ operationId: op1, payload: payload1 });
+  await instance1.enqueue({ operationId: op2, payload: payload2 });
+  void instance1.flush();
+  await crashGate.promise;
+
+  // Verify backing store durably recorded op1 as `in_flight` before crash.
+  const persistedBeforeCrash = [...backing.records.values()][0];
+  assert.equal(persistedBeforeCrash.entries[0].status, "in_flight");
+  assert.equal(persistedBeforeCrash.entries[0].operation.operationId, op1);
+  assert.equal(persistedBeforeCrash.entries[1].status, "pending");
+
+  // Reload: new coordinator over the same backing store recovers `in_flight` -> `pending` with exact op1 ID.
+  const storage2 = new InMemoryOutboxStorage(scope, replicaId, auth, backing);
+  const replayedIds = [];
+  let offlineOnce = true;
+  const instance2 = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: storage2,
+    guard,
+    now: () => 3000,
+    online: false,
+    transport: {
+      async sendOperation(op) {
+        replayedIds.push(op.operationId);
+        if (offlineOnce) {
+          offlineOnce = false;
+          return { kind: "retryable_error", offline: true, reason: "network dropped" };
+        }
+        if (!serverCommitted.has(op.operationId)) {
+          serverSeq++;
+          serverCommitted.set(op.operationId, {
+            operationId: op.operationId,
+            serverSeq,
+            canonicalRevision: serverSeq + 1,
+          });
+        }
+        return { kind: "acked", receipt: serverCommitted.get(op.operationId) };
+      },
+    },
+  });
+
+  const restoredState = await instance2.restore();
+  assert.equal(restoredState.state, "offline");
+  assert.equal(restoredState.pendingCount, 2);
+  assert.deepEqual(
+    instance2.pendingOperations.map((o) => [o.clientSeq, o.operationId]),
+    [[1, op1], [2, op2]],
+  );
+
+  // Reconnect -> transient retryable offline error -> reconnect -> idempotent replay finishes cleanly.
+  assert.equal(instance2.markReconnecting().state, "reconnecting");
+  assert.equal(instance2.markReconnected(true).state, "local_pending");
+  const retryResult = await instance2.flush();
+  assert.equal(retryResult.flushedCount, 0);
+  assert.equal(retryResult.state.state, "offline");
+
+  assert.equal(instance2.markReconnecting().state, "reconnecting");
+  assert.equal(instance2.markReconnected(true).state, "local_pending");
+  const finalResult = await instance2.flush();
+  assert.equal(finalResult.flushedCount, 2);
+  assert.equal(finalResult.state.state, "durable_committed");
+  assert.equal(finalResult.state.durableHeadSeq, 2);
+  assert.equal(finalResult.state.canonicalRevision, 3);
+  assert.deepEqual(replayedIds, [op1, op1, op2]);
+  assert.equal(serverCommitted.size, 2, "idempotent replay must not duplicate op1 on server");
+});
+
+test("honest sync-state reducer distinguishes all 7 states without conflating durable commit and indexing", () => {
+  let state = createInitialSyncState({ epoch, noteId: outboxScope().note, writable: true, online: true });
+  assert.equal(state.state, "durable_committed");
+  assert.equal(state.indexedRevision, null);
+  assert.equal(state.awareness, "disabled");
+
+  state = reduceSyncState(state, { type: "operation_enqueued", pendingCount: 1 });
+  assert.equal(state.state, "local_pending");
+
+  state = reduceSyncState(state, { type: "network_offline" });
+  assert.equal(state.state, "offline");
+
+  state = reduceSyncState(state, { type: "reconnect_started" });
+  assert.equal(state.state, "reconnecting");
+
+  state = reduceSyncState(state, { type: "reconnected", writable: true });
+  assert.equal(state.state, "local_pending");
+
+  state = reduceSyncState(state, {
+    type: "operation_acked",
+    receipt: { operationId: operationId(), serverSeq: 5, canonicalRevision: 6, indexingState: "unknown" },
+    remainingPending: 0,
+  });
+  assert.equal(state.state, "durable_committed");
+  assert.equal(state.canonicalRevision, 6);
+  assert.equal(state.indexedRevision, null, "durable ack must not claim indexing completed");
+
+  state = reduceSyncState(state, { type: "indexing_started", revision: 6 });
+  assert.equal(state.state, "indexing");
+
+  // Stale indexing completion for an older revision does not clear current indexing state.
+  state = reduceSyncState(state, { type: "indexing_completed", revision: 5 });
+  assert.equal(state.state, "indexing");
+
+  state = reduceSyncState(state, { type: "indexing_completed", revision: 6 });
+  assert.equal(state.state, "durable_committed");
+  assert.equal(state.indexedRevision, 6);
+
+  // Rejection enters `failed` and preserves rejected operation across reconnects.
+  const rejected = {
+    operation: {
+      operationId: operationId(),
+      noteId: outboxScope().note,
+      epoch,
+      clientSeq: 2,
+      baseRevision: 6,
+      payload: makeDeltaPayload("Bad "),
+      payloadBytes: 1,
+      createdAtMs: 100,
+    },
+    code: "conflict_requires_recovery",
+    reason: "Base conflict",
+    rejectedAtMs: 200,
+    canonicalRevision: 9,
+  };
+  state = reduceSyncState(state, {
+    type: "operation_rejected",
+    rejected,
+    remainingPending: 0,
+    halt: false,
+  });
+  assert.equal(state.state, "failed");
+  assert.equal(state.canonicalRevision, 9);
+  assert.equal(state.rejectedOperations.length, 1);
+
+  state = reduceSyncState(state, { type: "network_offline" });
+  state = reduceSyncState(state, { type: "reconnected", writable: true });
+  assert.equal(state.state, "failed");
+  assert.equal(state.rejectedOperations.length, 1);
+
+  // Terminal permission_lost clears sensitive payloads and refuses all further transitions.
+  state = reduceSyncState(state, { type: "permission_lost", reason: "Session revoked" });
+  assert.equal(state.state, "permission_lost");
+  assert.equal(state.writable, false);
+  assert.equal(state.rejectedOperations.length, 0);
+  const afterAttempt = reduceSyncState(state, { type: "reconnected", writable: true });
+  assert.equal(afterAttempt, state);
+});
+
+test("rejected operations stay explicitly recoverable, never overwrite newer canonical source, and block out-of-order sends", async () => {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const storage = new InMemoryOutboxStorage(scope, replicaId, auth, backing);
+  const sent = [];
+  const op1 = operationId();
+  const op2 = operationId();
+  const payload1 = makeDeltaPayload("Rejected ");
+  const payload2 = makeDeltaPayload("Dependent ");
+
+  const coordinator = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage,
+    guard,
+    now: () => 4000,
+    transport: {
+      async sendOperation(op) {
+        sent.push(op.operationId);
+        if (op.operationId === op1) {
+          return {
+            kind: "rejected",
+            code: "conflict_requires_recovery",
+            reason: "Server canonical source advanced",
+            canonicalRevision: 8,
+          };
+        }
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: 9, canonicalRevision: 10 } };
+      },
+    },
+  });
+
+  const newerCanonical = encodeBytes(seed("Newer canonical server markdown"));
+  assert.equal(await coordinator.applyCanonicalSnapshot(newerCanonical, 7, 8), true);
+  await coordinator.enqueue({ operationId: op1, payload: payload1, baseRevision: 4 });
+  await coordinator.enqueue({ operationId: op2, payload: payload2, baseRevision: 4 });
+
+  const firstFlush = await coordinator.flush();
+  assert.equal(firstFlush.flushedCount, 0);
+  assert.equal(firstFlush.skippedReason, "rejected_pending");
+  assert.equal(firstFlush.state.state, "failed");
+  assert.equal(firstFlush.state.canonicalRevision, 8);
+  assert.deepEqual(sent, [op1], "op2 must not skip ahead of rejected op1");
+  assert.equal(coordinator.snapshot, newerCanonical);
+
+  // Stale canonical snapshot regression is refused (never overwrites newer canonical source).
+  assert.equal(await coordinator.applyCanonicalSnapshot(encodeBytes(seed("Stale")), 2, 5), false);
+  assert.equal(coordinator.snapshot, newerCanonical);
+
+  // Reload + reconnect preserve the rejected operation and keep `failed` state.
+  const reloaded = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, replicaId, auth, backing),
+    guard,
+    now: () => 5000,
+    transport: {
+      async sendOperation(op) {
+        sent.push(op.operationId);
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: 9, canonicalRevision: 10 } };
+      },
+    },
+  });
+  const restored = await reloaded.restore();
+  assert.equal(restored.state, "failed");
+  assert.equal(restored.rejectedOperations.length, 1);
+  assert.equal(restored.rejectedOperations[0].operation.payload, payload1);
+  assert.equal(reloaded.markReconnected(true).state, "failed");
+
+  // Recovery export and acknowledgement require live authorization.
+  await assert.rejects(reloaded.exportRejectedOperations(async () => false), /Recovery authorization/);
+  const exported = await reloaded.exportRejectedOperations(async () => true);
+  assert.equal(exported.length, 1);
+  assert.equal(exported[0].operation.operationId, op1);
+
+  await assert.rejects(reloaded.acknowledgeRejectedOperation(op1, async () => false), /Recovery authorization/);
+  const afterAck = await reloaded.acknowledgeRejectedOperation(op1, async () => true);
+  assert.equal(afterAck.rejectedOperations.length, 0);
+  assert.equal(afterAck.state, "local_pending");
+
+  // Once rejected op1 is explicitly acknowledged, dependent op2 can flush.
+  const secondFlush = await reloaded.flush();
+  assert.equal(secondFlush.flushedCount, 1);
+  assert.equal(secondFlush.state.state, "durable_committed");
+  assert.deepEqual(sent, [op1, op2]);
+});
+
+test("stale-epoch and permission-lost halt safely without silent overwrite; permission_lost purges account storage", async () => {
+  const scope = outboxScope();
+  const otherAccountScope = outboxScope({ account: operationId() });
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+
+  // Stale epoch halts writes, marks pending ops rejected (recoverable), and blocks replay.
+  const epochReplica = operationId();
+  const epochStorage = new InMemoryOutboxStorage(scope, epochReplica, auth, backing);
+  const epochSent = [];
+  const epochCoord = new OfflineOutboxCoordinator({
+    scope,
+    replicaId: epochReplica,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: epochStorage,
+    guard,
+    transport: {
+      async sendOperation(op) {
+        epochSent.push(op.operationId);
+        return { kind: "epoch_changed", reason: "Epoch rotated by owner", canonicalRevision: 15 };
+      },
+    },
+  });
+  await epochCoord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("Stale1 ") });
+  await epochCoord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("Stale2 ") });
+  const epochFlush = await epochCoord.flush();
+  assert.equal(epochFlush.state.state, "failed");
+  assert.equal(epochFlush.state.halted, true);
+  assert.equal(epochFlush.state.writable, false);
+  assert.equal(epochFlush.state.canonicalRevision, 15);
+  assert.equal(epochFlush.state.rejectedOperations.length, 2);
+  assert.equal(epochSent.length, 1);
+  await assert.rejects(
+    epochCoord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("Blocked ") }),
+    /halted|write_forbidden/,
+  );
+  assert.equal((await epochCoord.flush()).skippedReason, "halted");
+  assert.equal((await epochCoord.exportRejectedOperations(async () => true)).length, 2);
+
+  // Permission lost purges ALL replicas for `scope.account` while leaving another account intact.
+  const otherRep = operationId();
+  const otherStorage = new InMemoryOutboxStorage(otherAccountScope, otherRep, auth, backing);
+  const otherCoord = new OfflineOutboxCoordinator({
+    scope: otherAccountScope,
+    replicaId: otherRep,
+    role: "owner",
+    writable: true,
+    consented: () => true,
+    storage: otherStorage,
+    guard,
+    transport: { sendOperation: async () => ({ kind: "retryable_error", offline: true, reason: "offline" }) },
+  });
+  await otherCoord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("OtherAccount ") });
+  assert.equal(otherCoord.state.awareness, "disabled");
+
+  const revRep = operationId();
+  const revStorage = new InMemoryOutboxStorage(scope, revRep, auth, backing);
+  const revCoord = new OfflineOutboxCoordinator({
+    scope,
+    replicaId: revRep,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: revStorage,
+    guard,
+    transport: {
+      async sendOperation() {
+        return { kind: "permission_lost", reason: "Grant revoked" };
+      },
+    },
+  });
+  await revCoord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("Secret ") });
+  const revokedFlush = await revCoord.flush();
+  assert.equal(revokedFlush.state.state, "permission_lost");
+  assert.equal(revokedFlush.state.writable, false);
+  assert.equal(revCoord.pendingOperations.length, 0);
+  assert.equal(revCoord.snapshot, "");
+  await assert.rejects(revCoord.exportRejectedOperations(async () => true), /permission loss/);
+
+  // Both replicas for `scope.account` were purged, while `otherAccountScope` survived.
+  const remainingAccounts = [...backing.records.values()].map((r) => r.scope.account);
+  assert.deepEqual(remainingAccounts, [otherAccountScope.account]);
+});
+
+test("storage write failure halts fail-closed without sending and corrupted persisted records are rejected", async () => {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const backing = new InMemoryOutboxStore();
+  const auth = { check: async () => true, consented: () => true };
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const storage = new InMemoryOutboxStorage(scope, replicaId, auth, backing);
+  let sends = 0;
+  const coordinator = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage,
+    guard,
+    transport: { sendOperation: async () => { sends++; return { kind: "acked", receipt: { operationId: operationId(), serverSeq: 1, canonicalRevision: 1 } }; } },
+  });
+  backing.failNextSaveError = new Error("quota exceeded");
+  await assert.rejects(
+    coordinator.enqueue({ operationId: operationId(), payload: makeDeltaPayload("Fail ") }),
+    /persistence write failed/,
+  );
+  assert.equal(coordinator.state.state, "failed");
+  assert.equal(coordinator.state.lastFailureCode, "storage_error");
+  assert.equal(sends, 0);
+
+  // Corrupted persisted record (payloadBytes mismatch) is rejected by validateOutboxRecord.
+  const validPayload = makeDeltaPayload("Valid ");
+  assert.throws(() =>
+    validateOutboxRecord(
+      {
+        version: 1,
+        scope,
+        replicaId,
+        nextClientSeq: 2,
+        committedServerSeq: 0,
+        committedRevision: 0,
+        canonicalSnapshot: "",
+        entries: [
+          {
+            operation: {
+              operationId: operationId(),
+              noteId: scope.note,
+              epoch: scope.epoch,
+              clientSeq: 1,
+              baseRevision: 0,
+              payload: validPayload,
+              payloadBytes: 99999,
+              createdAtMs: 1,
+            },
+            status: "pending",
+            attempts: 0,
+          },
+        ],
+        receipts: [],
+      },
+      scope,
+      replicaId,
+    ),
+    /byte length mismatch/,
+  );
+});
+
+test("multi-tab lease fencing prevents duplicate flushes, enforces TTL/fencing expiry, broadcasts opaque invalidations, and supports no-op fallback", async () => {
+  const scope = outboxScope();
+  const hub = createInMemoryTabHub();
+  let clock = 10_000;
+  const timers = new Map();
+  let nextTimerId = 1;
+  const scheduleTimeout = (cb, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { cb, at: clock + ms });
+    return id;
+  };
+  const clearScheduledTimeout = (id) => {
+    timers.delete(id);
+  };
+
+  const tabA = hub.createCoordinator({ tabId: "tab-a", now: () => clock, scheduleTimeout, clearScheduledTimeout });
+  const tabB = hub.createCoordinator({ tabId: "tab-b", now: () => clock, scheduleTimeout, clearScheduledTimeout });
+  assert.equal(tabA.mode, "web-locks-and-broadcast");
+
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true, multiTabLeaseEnabled: true });
+  const auth = { check: async () => true, consented: () => true };
+  const backing = new InMemoryOutboxStore();
+  const repA = operationId();
+  const repB = operationId();
+  const firstSendStarted = deferred();
+  const firstSendRelease = deferred();
+  const sentTokens = [];
+  let seq = 0;
+
+  const coordA = new OfflineOutboxCoordinator({
+    scope,
+    replicaId: repA,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, repA, auth, backing),
+    tabs: tabA,
+    guard,
+    now: () => clock,
+    flushLeaseTtlMs: 1000,
+    transport: {
+      async sendOperation(op, leaseToken) {
+        sentTokens.push({ tab: "A", op: op.operationId, leaseToken });
+        firstSendStarted.resolve();
+        await firstSendRelease.promise;
+        seq++;
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: seq, canonicalRevision: seq + 1 } };
+      },
+    },
+  });
+  const coordB = new OfflineOutboxCoordinator({
+    scope,
+    replicaId: repB,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, repB, auth, backing),
+    tabs: tabB,
+    guard,
+    now: () => clock,
+    flushLeaseTtlMs: 1000,
+    transport: {
+      async sendOperation(op, leaseToken) {
+        sentTokens.push({ tab: "B", op: op.operationId, leaseToken });
+        seq++;
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: seq, canonicalRevision: seq + 1 } };
+      },
+    },
+  });
+
+  await coordA.enqueue({ operationId: operationId(), payload: makeDeltaPayload("TabA ") });
+  await coordB.enqueue({ operationId: operationId(), payload: makeDeltaPayload("TabB ") });
+
+  // Concurrent flush: Tab A wins lease (token 1), Tab B is fenced off (`lease_held_by_peer`).
+  const flushA = coordA.flush();
+  await firstSendStarted.promise;
+  const blockedB = await coordB.flush();
+  assert.equal(blockedB.flushedCount, 0);
+  assert.equal(blockedB.skippedReason, "lease_held_by_peer");
+  assert.equal(sentTokens.length, 1);
+
+  firstSendRelease.resolve();
+  const resultA = await flushA;
+  assert.equal(resultA.flushedCount, 1);
+  assert.equal(resultA.leaseFencingToken, 1);
+
+  // After Tab A releases lease, Tab B acquires lease with strictly higher fencing token (2).
+  const resultB = await coordB.flush();
+  assert.equal(resultB.flushedCount, 1);
+  assert.equal(resultB.leaseFencingToken, 2);
+  assert.equal(sentTokens.length, 2);
+
+  // Stale lease TTL expiry: Tab A stalls past TTL; expired lease prevents committing late ack.
+  const stalledStarted = deferred();
+  const stalledRelease = deferred();
+  const repStall = operationId();
+  const stalledCoord = new OfflineOutboxCoordinator({
+    scope,
+    replicaId: repStall,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, repStall, auth, backing),
+    tabs: tabA,
+    guard,
+    now: () => clock,
+    flushLeaseTtlMs: 200,
+    transport: {
+      async sendOperation(op) {
+        stalledStarted.resolve();
+        await stalledRelease.promise;
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: 99, canonicalRevision: 100 } };
+      },
+    },
+  });
+  await stalledCoord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("Stalled ") });
+  const stalledFlush = stalledCoord.flush();
+  await stalledStarted.promise;
+  // Advance fake clock past lease TTL and trigger timer.
+  clock += 500;
+  for (const [id, entry] of [...timers]) {
+    if (entry.at <= clock) {
+      timers.delete(id);
+      entry.cb();
+    }
+  }
+  await tick();
+  // Tab B can now immediately acquire a fresh lease with a strictly higher fencing token.
+  const takeover = await tabB.tryAcquireFlushLease(`graphstead:outbox:${scope.workspace}:${scope.note}:${scope.epoch}`, 500);
+  assert.equal(takeover.acquired, true);
+  assert.ok(takeover.lease.fencingToken > 2);
+  await takeover.lease.release();
+
+  // Stalled Tab A finishes late -> sees expired lease, refuses to commit revision 100.
+  stalledRelease.resolve();
+  const stalledResult = await stalledFlush;
+  assert.equal(stalledResult.skippedReason, "lease_expired");
+  assert.equal(stalledResult.state.canonicalRevision, 0);
+
+  // Cross-tab invalidation propagates permission_lost without leaking any sensitive fields.
+  await coordA.handlePermissionLost("Logout");
+  await tick();
+  assert.equal(coordB.state.state, "permission_lost");
+  for (const frame of hub.sentFrames) {
+    assert.deepEqual(Object.keys(frame).sort(), ["reason", "senderId", "seq", "type"]);
+    const rawFrame = JSON.stringify(frame);
+    assert.equal(rawFrame.includes(scope.account), false);
+    assert.equal(rawFrame.includes(scope.note), false);
+    assert.equal(rawFrame.includes("TabA"), false);
+  }
+  coordA.close();
+  coordB.close();
+  stalledCoord.close();
+  tabA.close();
+  tabB.close();
+
+  // Safe no-op fallback when BroadcastChannel and Web Locks are absent.
+  const fallback = new BrowserMultiTabCoordinator({
+    tabId: "fallback-tab",
+    locks: null,
+    channelFactory: null,
+    now: () => clock,
+    scheduleTimeout,
+    clearScheduledTimeout,
+  });
+  assert.equal(fallback.mode, "noop-fallback");
+  const lease1 = await fallback.tryAcquireFlushLease("res:1", 500);
+  assert.equal(lease1.acquired, true);
+  const overlap = await fallback.tryAcquireFlushLease("res:1", 500);
+  assert.equal(overlap.acquired, false);
+  assert.equal(overlap.reason, "held_by_peer");
+  await lease1.lease.release();
+  const lease2 = await fallback.tryAcquireFlushLease("res:1", 500);
+  assert.equal(lease2.acquired, true);
+  assert.equal(lease2.lease.fencingToken, 2);
+  fallback.broadcastInvalidation("permission_lost"); // safe no-op, must not throw
+  fallback.close();
+  assert.deepEqual(await fallback.tryAcquireFlushLease("res:1"), { acquired: false, reason: "closed" });
+});
+
+test("mutation controls prove negative tests catch dropped rejections, skipped multi-tab leases, and relaxed viewer guards", async () => {
+  // 1. Mutation control: dropping rejected ops on reconnect is caught.
+  let state = createInitialSyncState({ epoch, noteId: outboxScope().note, writable: true, online: true });
+  state = reduceSyncState(state, {
+    type: "operation_rejected",
+    rejected: {
+      operation: {
+        operationId: operationId(),
+        noteId: outboxScope().note,
+        epoch,
+        clientSeq: 1,
+        baseRevision: 0,
+        payload: makeDeltaPayload("DropTest "),
+        payloadBytes: 1,
+        createdAtMs: 1,
+      },
+      code: "validation_failed",
+      reason: "Invalid",
+      rejectedAtMs: 2,
+    },
+    remainingPending: 0,
+    halt: false,
+  });
+  const mutatedAfterReconnect = DropRejectedOnReconnectReducer(state, { type: "reconnected", writable: true });
+  assert.throws(() => assert.equal(mutatedAfterReconnect.state, "failed"), assert.AssertionError);
+  assert.throws(() => assert.equal(mutatedAfterReconnect.rejectedOperations.length, 1), assert.AssertionError);
+
+  // 2. Mutation control: skipping multi-tab lease acquisition causes duplicate concurrent flush.
+  const scope = outboxScope();
+  const hub = createInMemoryTabHub();
+  const tabA = hub.createCoordinator({ tabId: "mut-a" });
+  const tabB = hub.createCoordinator({ tabId: "mut-b" });
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true, multiTabLeaseEnabled: true });
+  const auth = { check: async () => true, consented: () => true };
+  const backing = new InMemoryOutboxStore();
+  const gate = deferred();
+  const release = deferred();
+  let concurrentSends = 0;
+  const rep1 = operationId();
+  const rep2 = operationId();
+  const mutA = new UnleasedOutboxCoordinator({
+    scope,
+    replicaId: rep1,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, rep1, auth, backing),
+    tabs: tabA,
+    guard,
+    transport: {
+      async sendOperation(op) {
+        concurrentSends++;
+        gate.resolve();
+        await release.promise;
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: 1, canonicalRevision: 1 } };
+      },
+    },
+  });
+  const mutB = new UnleasedOutboxCoordinator({
+    scope,
+    replicaId: rep2,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: new InMemoryOutboxStorage(scope, rep2, auth, backing),
+    tabs: tabB,
+    guard,
+    transport: {
+      async sendOperation(op) {
+        concurrentSends++;
+        return { kind: "acked", receipt: { operationId: op.operationId, serverSeq: 2, canonicalRevision: 2 } };
+      },
+    },
+  });
+  await mutA.enqueue({ operationId: operationId(), payload: makeDeltaPayload("MutA ") });
+  await mutB.enqueue({ operationId: operationId(), payload: makeDeltaPayload("MutB ") });
+  const flushA = mutA.flush();
+  await gate.promise;
+  const resB = await mutB.flush();
+  assert.throws(() => assert.equal(resB.skippedReason, "lease_held_by_peer"), assert.AssertionError);
+  assert.equal(concurrentSends, 2);
+  release.resolve();
+  await flushA;
+  mutA.close();
+  mutB.close();
+  tabA.close();
+  tabB.close();
+
+  // 3. Mutation control: relaxing viewer guard allows viewer writes and is caught by guard assertion.
+  const relaxed = RelaxedViewerGuard({ offlineOutboxEnabled: true });
+  const viewerDecision = relaxed.canEnqueueWrite({ role: "viewer", writable: true, consented: true });
+  assert.throws(() => assert.equal(viewerDecision.allowed, false), assert.AssertionError);
+});
+
+test("IndexedDbOutboxStorage enforces authorization double-gates, account-wide purge, byte caps and open failure handling", async () => {
+  const scope = outboxScope();
+  const otherAccountScope = outboxScope({ account: operationId() });
+  const backing = new Map();
+  const factory = makeFakeIdbFactory(backing);
+  let allowed = true;
+  let consent = true;
+  const auth = { check: async () => allowed, consented: () => consent };
+
+  const repA = operationId();
+  const repB = operationId();
+  const repOther = operationId();
+  const storeA = new IndexedDbOutboxStorage(scope, repA, auth, factory, "test-outbox-db", 4096);
+  const storeB = new IndexedDbOutboxStorage(scope, repB, auth, factory, "test-outbox-db", 4096);
+  const storeOther = new IndexedDbOutboxStorage(otherAccountScope, repOther, auth, factory, "test-outbox-db", 4096);
+
+  const sampleRecord = (s, r) => ({
+    version: 1,
+    scope: s,
+    replicaId: r,
+    nextClientSeq: 1,
+    committedServerSeq: 0,
+    committedRevision: 0,
+    canonicalSnapshot: "",
+    entries: [],
+    receipts: [],
+  });
+
+  await storeA.save(sampleRecord(scope, repA));
+  await storeB.save(sampleRecord(scope, repB));
+  await storeOther.save(sampleRecord(otherAccountScope, repOther));
+  assert.ok(await storeA.load());
+  assert.ok(await storeB.load());
+  assert.ok(await storeOther.load());
+
+  // Aggregate byte budget fails closed without erasing existing records.
+  const oversized = {
+    ...sampleRecord(scope, repA),
+    canonicalSnapshot: encodeBytes(new Uint8Array(3500)),
+  };
+  await assert.rejects(storeA.save(oversized), /Offline storage failed/);
+
+  // Consent loss denies read and purges all records for `scope.account` only.
+  consent = false;
+  await assert.rejects(storeA.load(), /Offline authorization required/);
+  consent = true;
+  assert.equal(await storeB.load(), null, "same-account sibling replica must be purged");
+  assert.ok(await storeOther.load(), "different account must remain isolated");
+
+  // Revoked authorization check denies and purges the second account too.
+  allowed = false;
+  await assert.rejects(storeOther.load(), /Offline authorization required/);
+  allowed = true;
+  const storeOtherFresh = new IndexedDbOutboxStorage(otherAccountScope, repOther, auth, factory, "test-outbox-db", 4096);
+  assert.equal(await storeOtherFresh.load(), null);
+
+  // Injected IndexedDB open error fails closed explicitly.
+  const broken = new IndexedDbOutboxStorage(scope, operationId(), auth, {
+    open() {
+      throw new Error("private mode");
+    },
+  });
+  await assert.rejects(broken.load(), /Offline storage unavailable/);
+});
+
+test("permission_lost during an in-flight flush persistence failure or stalled transport never resurrects entries or deadlocks", async () => {
+  const scope = outboxScope();
+  const replicaId = operationId();
+  const guard = createCollaborationFeatureGuard({ offlineOutboxEnabled: true });
+  const saveGate = deferred();
+  const saveRelease = deferred();
+  let saveCalls = 0;
+  let purged = 0;
+
+  const racingStorage = {
+    async load() {
+      return null;
+    },
+    async save() {
+      saveCalls++;
+      if (saveCalls === 2) {
+        saveGate.resolve();
+        await saveRelease.promise;
+        throw new Error("revoked during save");
+      }
+    },
+    async purgeAccount() {
+      purged++;
+    },
+    async purgeReplica() {},
+  };
+
+  let sends = 0;
+  const coord = new OfflineOutboxCoordinator({
+    scope,
+    replicaId,
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage: racingStorage,
+    guard,
+    transport: {
+      async sendOperation() {
+        sends++;
+        return new Promise(() => {});
+      },
+    },
+  });
+
+  await coord.enqueue({ operationId: operationId(), payload: makeDeltaPayload("Race ") });
+  const flushing = coord.flush();
+  await saveGate.promise;
+  // Revoke while flush's in_flight save is still pending; must complete purge immediately without deadlocking.
+  await coord.handlePermissionLost("Revoked mid-save");
+  assert.equal(purged, 1);
+  assert.equal(coord.state.state, "permission_lost");
+  assert.equal(coord.pendingOperations.length, 0);
+
+  // Now let the pending save fail; catch handler must NOT resurrect the redacted pending entry.
+  saveRelease.resolve();
+  const flushOutcome = await flushing;
+  assert.equal(flushOutcome.skippedReason, "halted");
+  assert.equal(coord.state.state, "permission_lost");
+  assert.equal(coord.pendingOperations.length, 0);
+  assert.equal(sends, 0);
 });
