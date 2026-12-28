@@ -163,12 +163,14 @@ export function useChatSessions({
   const [error, setError] = useState("");
   const [mutating, setMutating] = useState(false);
   const [pendingVersion, setPendingVersion] = useState(0);
+  const [transcriptResetVersion, setTranscriptResetVersion] = useState(0);
 
   const epochRef = useRef(0);
   const detailSeqRef = useRef(0);
   const detailLoadingRef = useRef(false);
   const selectionSeqRef = useRef(0);
   const intendedSessionIdRef = useRef<string | null>(null);
+  const deletedActiveSidRef = useRef<string | null>(null);
   const listAbortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
   const activeSessionRef = useRef<ChatSessionMeta | null>(null);
@@ -297,6 +299,7 @@ export function useChatSessions({
     detailLoadingRef.current = false;
     setSessions([]);
     activeSessionRef.current = null;
+    deletedActiveSidRef.current = null;
     setActiveSession(null);
     setLoadedMessages(null);
     updateDetailPending(null);
@@ -345,6 +348,7 @@ export function useChatSessions({
           return false;
         }
         activeSessionRef.current = detail.session;
+        deletedActiveSidRef.current = null;
         setActiveSession(detail.session);
         setSessions((prev) => {
           const rest = prev.filter((s) => s.id !== detail.session.id);
@@ -385,6 +389,10 @@ export function useChatSessions({
           setError("unavailable");
         }
         intendedSessionIdRef.current = activeSessionRef.current?.id ?? null;
+        if (!activeSessionRef.current && deletedActiveSidRef.current) {
+          deletedActiveSidRef.current = null;
+          setTranscriptResetVersion((version) => version + 1);
+        }
         return false;
       } finally {
         if (epoch === epochRef.current && seq === detailSeqRef.current) {
@@ -454,6 +462,7 @@ export function useChatSessions({
         if (epoch !== epochRef.current) return null;
         setSessions((prev) => [created, ...prev.filter((s) => s.id !== created.id)]);
         activeSessionRef.current = created;
+        deletedActiveSidRef.current = null;
         setActiveSession(created);
         selectionSeqRef.current++;
         intendedSessionIdRef.current = created.id;
@@ -526,12 +535,21 @@ export function useChatSessions({
         await api(`/agent/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
         if (epoch !== epochRef.current) return false;
         setSessions((prev) => prev.filter((s) => s.id !== sid));
-        if (activeSessionRef.current?.id === sid) activeSessionRef.current = null;
+        if (activeSessionRef.current?.id === sid) {
+          activeSessionRef.current = null;
+          if (detailLoadingRef.current || intendedSessionIdRef.current !== sid) {
+            deletedActiveSidRef.current = sid;
+          }
+        }
         setActiveSession((cur) => (cur?.id === sid ? null : cur));
         setLoadedMessages((cur) => (cur?.sessionId === sid ? null : cur));
         clearPending(sid);
         if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
           writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
+        }
+        if (intendedSessionIdRef.current === sid) {
+          selectionSeqRef.current++;
+          intendedSessionIdRef.current = null;
         }
         return true;
       } catch (err) {
@@ -542,13 +560,26 @@ export function useChatSessions({
             : 0;
         if (status === 404) {
           setSessions((prev) => prev.filter((s) => s.id !== sid));
-          if (activeSessionRef.current?.id === sid) activeSessionRef.current = null;
+          if (activeSessionRef.current?.id === sid) {
+            activeSessionRef.current = null;
+            if (detailLoadingRef.current || intendedSessionIdRef.current !== sid) {
+              deletedActiveSidRef.current = sid;
+            }
+          }
           setActiveSession((cur) => (cur?.id === sid ? null : cur));
+          setLoadedMessages((cur) => (cur?.sessionId === sid ? null : cur));
           clearPending(sid);
+          if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
+            writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
+          }
+          if (intendedSessionIdRef.current === sid) {
+            selectionSeqRef.current++;
+            intendedSessionIdRef.current = null;
+          }
           setError("expired");
-        } else {
-          setError("unavailable");
+          return true;
         }
+        setError("unavailable");
         return false;
       } finally {
         if (epoch === epochRef.current) setMutating(false);
@@ -575,6 +606,7 @@ export function useChatSessions({
     detailAbortRef.current?.abort();
     detailAbortRef.current = null;
     activeSessionRef.current = null;
+    deletedActiveSidRef.current = null;
     setActiveSession(null);
     setLoadedMessages(null);
     updateDetailPending(null);
@@ -612,6 +644,7 @@ export function useChatSessions({
     reset,
     clearError: () => setError(""),
     pendingVersion,
+    transcriptResetVersion,
     pendingFor,
     serverPendingFor,
     pendingDescriptorFor,

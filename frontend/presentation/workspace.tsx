@@ -617,8 +617,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const agentSurfaceOpen =
     view === "agent" || (contextTab === "agent" && (!contextClosed || sheet));
   const sessionsLoadedKeyRef = useRef("");
+  const transcriptResetRef = useRef(0);
   const agentBusyRef = useRef(false);
   agentBusyRef.current = agentChat.running || chatSessions.mutating;
+  useEffect(() => {
+    const version = chatSessions.transcriptResetVersion;
+    if (!version || version === transcriptResetRef.current) return;
+    transcriptResetRef.current = version;
+    agentChat.setMessages([]);
+    agentChat.setExpandedSteps(new Set());
+  }, [chatSessions.transcriptResetVersion, agentChat.setMessages, agentChat.setExpandedSteps]);
   useEffect(() => {
     const key = csrf && user?.id && workspaceId ? `${user.id}:${workspaceId}` : "";
     if (!key) {
@@ -3354,7 +3362,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       onClick={() => {
                         if (!confirm(t("agent.deleteSessionConfirm"))) return;
                         void chatSessions.deleteSession(s.id).then((ok) => {
-                          if (ok && isAct) {
+                          if (
+                            ok &&
+                            isAct &&
+                            chatSessions.getContext().active === null &&
+                            !chatSessions.isNavigationDivergent()
+                          ) {
                             agentChat.setMessages([]);
                             agentChat.setExpandedSteps(new Set());
                           }

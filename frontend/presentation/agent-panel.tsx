@@ -750,6 +750,24 @@ export function AgentPanel({
         return;
       }
       let existingPending = sessions.pendingFor(sidAtStart);
+      let localRetryMatched = false;
+      if (
+        existingPending &&
+        serverPending &&
+        serverPending.status === "pending_projection" &&
+        existingPending.id === serverPending.id &&
+        existingPending.rev === serverPending.rev
+      ) {
+        const retryFingerprint =
+          existingPending.rev === revAtStart
+            ? fingerprint
+            : await payloadFingerprint(makeBody(sidAtStart, existingPending.rev));
+        if (!stillCurrent(sidAtStart, revAtStart)) {
+          cleanupUnstarted();
+          return;
+        }
+        localRetryMatched = retryFingerprint === existingPending.fingerprint;
+      }
       const recoverServer = Boolean(serverPending && serverPending.status === "pending_projection");
       if (recoverServer || (existingPending && existingPending.fingerprint !== fingerprint)) {
         const recoverId = recoverServer ? serverPending!.id : existingPending!.id;
@@ -813,6 +831,11 @@ export function AgentPanel({
             !activeAfter ||
             activeAfter.id !== sidAtStart
           ) {
+            cleanupUnstarted();
+            return;
+          }
+          if (localRetryMatched) {
+            setPrompt("");
             cleanupUnstarted();
             return;
           }
@@ -1197,7 +1220,12 @@ export function AgentPanel({
                                 e.stopPropagation();
                                 if (!confirm(t("agent.deleteSessionConfirm"))) return;
                                 void sessions.deleteSession(s.id).then((ok) => {
-                                  if (ok && isAct) {
+                                  if (
+                                    ok &&
+                                    isAct &&
+                                    sessions.getContext().active === null &&
+                                    !sessions.isNavigationDivergent()
+                                  ) {
                                     setMessages([]);
                                     setExpandedSteps(new Set());
                                   }

@@ -13,8 +13,9 @@ async function check(width, ko) {
   });
   await page.addInitScript(theme=>localStorage.setItem("wiki-theme",theme),ko?"light":"dark");
   page.setDefaultTimeout(5500);
-  const errors = [], nav = navigationFixture(), runs = [];
-  let failRun = false, heldRecovery = null, failedRunBody = null, heldDetail = null, heldDiscard = null, failDetailSid = null, failRecoverStatus = null, recoverCalls = 0;
+  const errors = [], nav = navigationFixture(), runs = [], attempts = [];
+  let failRun = false, heldRecovery = null, failedRunBody = null, heldDetail = null, heldDiscard = null, failDetailSid = null, failDetailStatus = 503, failRecoverStatus = null, recoverCalls = 0;
+  let postCommitFails = 0, delete404Sid = null, heldDelete = null;
   const discardBodies = [];
   const notes = ["a","b"].map(id => ({id, title:"Page "+id, body:"Fixture", rev:1, workspace_id:"w"}));
   const data = {
@@ -52,14 +53,29 @@ async function check(width, ko) {
           await held.release;
         }
       }
-      if(failDetailSid&&req.method()==="GET"&&k===`/agent/sessions/${failDetailSid}`){
-        failDetailSid=null;
-        return route.fulfill({status:503,json:{detail:"chat_unavailable"}});
-      }
       if(heldDetail&&req.method()==="GET"&&k===`/agent/sessions/${heldDetail.sid}`){
         const held=heldDetail;heldDetail=null;
         held.started();
         await held.release;
+      }
+      if(failDetailSid&&req.method()==="GET"&&k===`/agent/sessions/${failDetailSid}`){
+        failDetailSid=null;
+        const status=failDetailStatus;
+        failDetailStatus=503;
+        return route.fulfill({status,json:{detail:status===404?"Not found":"chat_unavailable"}});
+      }
+      if(req.method()==="DELETE"){
+        const sid=new URL(req.url()).pathname.split("/")[4];
+        if(heldDelete&&heldDelete.sid===sid){
+          const held=heldDelete;heldDelete=null;
+          held.started();
+          await held.release;
+        }
+        if(delete404Sid===sid){
+          delete404Sid=null;
+          chats.all.delete(sid);
+          return route.fulfill({status:404,json:{detail:"Not found"}});
+        }
       }
       return chats.serve(route);
     }
@@ -74,6 +90,15 @@ async function check(width, ko) {
     if(k.endsWith("/permissions")) return route.fulfill({json:{read:true,write:true,admin:true,parent_id:null,restricted:false,grants:[]}});
     if(k==="/agent/run"){
       const body=req.postDataJSON(), chat=body.scope==="chat";
+      attempts.push(body);
+      if(postCommitFails>0){
+        postCommitFails--;
+        chats.append(body,"Committed response "+attempts.length);
+        chats.all.get(body.session_id).pending={
+          turn_id:body.turn_id,expected_session_rev:body.expected_session_rev,status:"pending_projection"
+        };
+        return route.fulfill({status:503,json:{detail:"chat_unavailable"}});
+      }
       if(failRun){
         failedRunBody=body;
         return route.fulfill({status:503,json:{detail:"chat_unavailable"}});
@@ -437,6 +462,267 @@ async function check(width, ko) {
     assert.equal(await page.evaluate(key=>sessionStorage.getItem(key),legacyKey),null);
     assert(await legacyBanner.isVisible());
     assert.equal(legacyEntry.pending.turn_id,serverLegacyTid);
+
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    postCommitFails=1;
+    await l(".agent-composer-input:visible").fill("Committed retry");
+    await l(".agent-send-btn:visible").click();
+    await l(".chat-pending-recovery:visible").waitFor();
+    const retrySid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(retrySid&&retrySid!==legacySid);
+    const retryEntry=chats.all.get(retrySid);
+    assert(retryEntry&&retryEntry.session.rev===2&&retryEntry.messages.length===2);
+    const retryTurnId=attempts.at(-1).turn_id;
+    assert.deepEqual(retryEntry.pending,{turn_id:retryTurnId,expected_session_rev:1,status:"pending_projection"});
+    const retryKey=`gs:chat:pending:v1:admin:w:${retrySid}`;
+    const retryLocal=JSON.parse(await page.evaluate(k=>sessionStorage.getItem(k),retryKey));
+    assert(retryLocal&&retryLocal.id===retryTurnId&&retryLocal.rev===1);
+    const firstCommittedAnswer="Committed response "+attempts.length;
+    await page.reload();
+    await openAI();
+    await l(".chat-pending-recovery:visible").waitFor();
+    await page.locator(".agent-stream").getByText(firstCommittedAnswer,{exact:true}).waitFor();
+    const attemptsBeforeIdentical=attempts.length, runsBeforeIdentical=runs.length;
+    await l(".agent-composer-input:visible").fill("Committed retry");
+    await l(".agent-send-btn:visible").click();
+    await page.waitForFunction(k=>sessionStorage.getItem(k)===null,retryKey);
+    await l(".chat-pending-recovery:visible").waitFor({state:"hidden"});
+    await page.waitForTimeout(180);
+    assert.equal(attempts.length,attemptsBeforeIdentical);
+    assert.equal(runs.length,runsBeforeIdentical);
+    assert.equal(attempts.filter(b=>b.session_id===retrySid).length,1);
+    assert.equal(runs.filter(b=>b.session_id===retrySid).length,0);
+    assert.equal(retryEntry.session.rev,2);
+    assert.equal(retryEntry.messages.length,2);
+    assert.equal(retryEntry.pending,null);
+    assert.equal(await l(".agent-composer-input:visible").inputValue(),"");
+    assert.equal(await page.locator(".agent-stream .agent-user-bubble").filter({hasText:"Committed retry"}).count(),1);
+    assert.equal(await page.locator(".agent-stream").getByText(firstCommittedAnswer,{exact:true}).count(),1);
+
+    postCommitFails=1;
+    await l(".agent-composer-input:visible").fill("Committed retry follow-up");
+    await l(".agent-send-btn:visible").click();
+    await l(".chat-pending-recovery:visible").waitFor();
+    const secondCommittedAnswer="Committed response "+attempts.length;
+    assert.equal(retryEntry.session.rev,3);
+    assert.equal(retryEntry.messages.length,4);
+    assert.equal(retryEntry.pending.turn_id,attempts.at(-1).turn_id);
+    assert.equal(retryEntry.pending.expected_session_rev,2);
+    const secondLocal=JSON.parse(await page.evaluate(k=>sessionStorage.getItem(k),retryKey));
+    assert(secondLocal&&secondLocal.id===retryEntry.pending.turn_id&&secondLocal.rev===2);
+    await page.reload();
+    await openAI();
+    await l(".chat-pending-recovery:visible").waitFor();
+    await page.locator(".agent-stream").getByText(secondCommittedAnswer,{exact:true}).waitFor();
+    const attemptsBeforeChanged=attempts.length, runsBeforeChanged=runs.length;
+    const changedNextRun=runs.length+1;
+    await l(".agent-composer-input:visible").fill("Different follow-up");
+    await l(".agent-send-btn:visible").click();
+    await page.getByText("Answer "+changedNextRun,{exact:true}).first().waitFor();
+    await l(".chat-pending-recovery:visible").waitFor({state:"hidden"});
+    assert.equal(attempts.length,attemptsBeforeChanged+1);
+    assert.equal(attempts.filter(b=>b.session_id===retrySid).length,3);
+    assert.equal(runs.length,runsBeforeChanged+1);
+    assert.equal(runs.at(-1).prompt,"Different follow-up");
+    assert.equal(runs.at(-1).expected_session_rev,3);
+    assert.equal(runs.at(-1).turn_id!==retryTurnId,true);
+    assert.equal(retryEntry.session.rev,4);
+    assert.equal(retryEntry.messages.length,6);
+    assert.equal(retryEntry.pending,null);
+    assert.equal(await page.evaluate(k=>sessionStorage.getItem(k),retryKey),null);
+    assert.equal(await page.locator(".agent-stream .agent-user-bubble").filter({hasText:"Committed retry follow-up"}).count(),1);
+    assert.equal(await page.locator(".agent-stream").getByText(secondCommittedAnswer,{exact:true}).count(),1);
+
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    const deleteClickRun=runs.length+1;
+    await send("Delete click source",deleteClickRun);
+    const deleteClickSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(deleteClickSid&&deleteClickSid!==retrySid);
+    await open();
+    page.once("dialog",d=>d.accept());
+    const deleteClickResponse=page.waitForResponse(r=>r.request().method()==="DELETE"&&r.url().endsWith(deleteClickSid));
+    await l(".chat-session-row.is-active .del").click();
+    assert.equal((await deleteClickResponse).status(),204);
+    await page.waitForFunction(()=>localStorage.getItem("gs:chat:active:admin:w")===null);
+    assert.equal(chats.all.has(deleteClickSid),false);
+    await close();
+    await l(".agent-composer-input:visible").fill("After delete click");
+    const afterDeleteClickRun=runs.length+1;
+    await l(".agent-send-btn:visible").click();
+    await page.getByText("Answer "+afterDeleteClickRun,{exact:true}).first().waitFor();
+    assert.equal(runs.at(-1).prompt,"After delete click");
+    const afterDeleteClickSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(afterDeleteClickSid&&afterDeleteClickSid!==deleteClickSid);
+    assert.equal(runs.at(-1).session_id,afterDeleteClickSid);
+
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    const deleteEnterRun=runs.length+1;
+    await send("Delete enter source",deleteEnterRun);
+    const deleteEnterSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(deleteEnterSid&&deleteEnterSid!==afterDeleteClickSid);
+    await open();
+    page.once("dialog",d=>d.accept());
+    const deleteEnterResponse=page.waitForResponse(r=>r.request().method()==="DELETE"&&r.url().endsWith(deleteEnterSid));
+    await l(".chat-session-row.is-active .del").click();
+    assert.equal((await deleteEnterResponse).status(),204);
+    await page.waitForFunction(()=>localStorage.getItem("gs:chat:active:admin:w")===null);
+    assert.equal(chats.all.has(deleteEnterSid),false);
+    await close();
+    const deleteEnterInput=l(".agent-composer-input:visible");
+    await deleteEnterInput.fill("After delete enter");
+    const afterDeleteEnterRun=runs.length+1;
+    await deleteEnterInput.press("Enter");
+    await page.getByText("Answer "+afterDeleteEnterRun,{exact:true}).first().waitFor();
+    assert.equal(runs.at(-1).prompt,"After delete enter");
+    const afterDeleteEnterSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(afterDeleteEnterSid&&afterDeleteEnterSid!==deleteEnterSid);
+    assert.equal(runs.at(-1).session_id,afterDeleteEnterSid);
+
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    const delete404Run=runs.length+1;
+    await send("Delete 404 source",delete404Run);
+    const delete404TargetSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(delete404TargetSid&&delete404TargetSid!==afterDeleteEnterSid);
+    await open();
+    delete404Sid=delete404TargetSid;
+    page.once("dialog",d=>d.accept());
+    const delete404Response=page.waitForResponse(r=>r.request().method()==="DELETE"&&r.url().endsWith(delete404TargetSid));
+    await l(".chat-session-row.is-active .del").click();
+    assert.equal((await delete404Response).status(),404);
+    await page.waitForFunction(()=>localStorage.getItem("gs:chat:active:admin:w")===null);
+    assert.equal(delete404Sid,null);
+    assert.equal(chats.all.has(delete404TargetSid),false);
+    assert.equal(await page.locator(".chat-session-row").filter({hasText:"Delete 404 source"}).count(),0);
+    await close();
+    await l(".agent-composer-input:visible").fill("After delete 404");
+    const afterDelete404Run=runs.length+1;
+    await l(".agent-send-btn:visible").click();
+    await page.getByText("Answer "+afterDelete404Run,{exact:true}).first().waitFor();
+    assert.equal(runs.at(-1).prompt,"After delete 404");
+    const afterDelete404Sid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(afterDelete404Sid&&afterDelete404Sid!==delete404TargetSid);
+    assert.equal(runs.at(-1).session_id,afterDelete404Sid);
+
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    const navTargetRun=runs.length+1;
+    await send("Nav delete target",navTargetRun);
+    const navTargetSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(navTargetSid&&navTargetSid!==afterDelete404Sid);
+    await open();
+    await l(".chat-sessions-head-actions button").click();
+    await close();
+    const navSourceRun=runs.length+1;
+    await send("Nav delete source",navSourceRun);
+    const navSourceSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+    assert(navSourceSid&&navSourceSid!==navTargetSid);
+    await open();
+    page.once("dialog",d=>d.accept());
+    let navDeleteStarted, releaseNavDelete;
+    const navDeleteStartedP=new Promise(r=>{navDeleteStarted=r});
+    const navDeleteGate=new Promise(r=>{releaseNavDelete=r});
+    heldDelete={sid:navSourceSid,started:()=>navDeleteStarted(),release:navDeleteGate};
+    const navDeleteResponse=page.waitForResponse(r=>r.request().method()==="DELETE"&&r.url().endsWith(navSourceSid));
+    await l(".chat-session-row.is-active .del").click();
+    await navDeleteStartedP;
+    let navDetailStarted, releaseNavDetail;
+    const navDetailStartedP=new Promise(r=>{navDetailStarted=r});
+    const navDetailGate=new Promise(r=>{releaseNavDetail=r});
+    heldDetail={sid:navTargetSid,started:()=>navDetailStarted(),release:navDetailGate};
+    await page.locator(".chat-session-row").filter({hasText:"Nav delete target"}).locator(".chat-session-main").click();
+    await navDetailStartedP;
+    releaseNavDelete();
+    assert.equal((await navDeleteResponse).status(),204);
+    await page.waitForTimeout(150);
+    assert.equal(chats.all.has(navSourceSid),false);
+    releaseNavDetail();
+    await page.getByText("Answer "+navTargetRun,{exact:true}).first().waitFor();
+    assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),navTargetSid);
+    assert.equal(await l(".chat-toolbar .chat-title:visible").innerText(),"Nav delete target");
+    assert.equal(await page.locator(".chat-session-row.is-active").getByText("Nav delete target",{exact:true}).count(),1);
+    await close();
+    const navFollowRun=runs.length+1;
+    await l(".agent-composer-input:visible").fill("Nav target follow-up");
+    await l(".agent-send-btn:visible").click();
+    await page.getByText("Answer "+navFollowRun,{exact:true}).first().waitFor();
+    assert.equal(runs.at(-1).session_id,navTargetSid);
+    assert.equal(runs.at(-1).prompt,"Nav target follow-up");
+    assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),navTargetSid);
+
+    for(const [deleteStatus,getStatus] of [[204,503],[204,404],[404,503],[404,404]]){
+      const tag=`${deleteStatus}-${getStatus}`;
+      const targetLabel=`Fail target ${tag}`, sourceLabel=`Fail source ${tag}`;
+      await open();
+      await l(".chat-sessions-head-actions button").click();
+      await close();
+      const targetRun=runs.length+1;
+      await send(targetLabel,targetRun);
+      const targetSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+      assert(targetSid&&targetSid!==navTargetSid);
+      await open();
+      await l(".chat-sessions-head-actions button").click();
+      await close();
+      const sourceRun=runs.length+1;
+      await send(sourceLabel,sourceRun);
+      const sourceSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+      assert(sourceSid&&sourceSid!==targetSid);
+      await open();
+      if(deleteStatus===404) delete404Sid=sourceSid;
+      page.once("dialog",d=>d.accept());
+      let delStarted, releaseDel;
+      const delStartedP=new Promise(r=>{delStarted=r});
+      const delGate=new Promise(r=>{releaseDel=r});
+      heldDelete={sid:sourceSid,started:()=>delStarted(),release:delGate};
+      const delRespP=page.waitForResponse(r=>r.request().method()==="DELETE"&&r.url().endsWith(sourceSid));
+      await l(".chat-session-row.is-active .del").click();
+      await delStartedP;
+      failDetailSid=targetSid;
+      failDetailStatus=getStatus;
+      let detStarted, releaseDet;
+      const detStartedP=new Promise(r=>{detStarted=r});
+      const detGate=new Promise(r=>{releaseDet=r});
+      heldDetail={sid:targetSid,started:()=>detStarted(),release:detGate};
+      const detRespP=page.waitForResponse(r=>r.request().method()==="GET"&&new URL(r.url()).pathname.endsWith(`/agent/sessions/${targetSid}`));
+      await page.locator(".chat-session-row").filter({hasText:targetLabel}).locator(".chat-session-main").click();
+      await detStartedP;
+      releaseDel();
+      assert.equal((await delRespP).status(),deleteStatus);
+      assert.equal(delete404Sid,null);
+      assert.equal(chats.all.has(sourceSid),false);
+      await close();
+      const draftLabel=`Fail new ${tag}`;
+      await l(".agent-composer-input:visible").fill(draftLabel);
+      releaseDet();
+      assert.equal((await detRespP).status(),getStatus);
+      assert.equal(failDetailSid,null);
+      await page.waitForFunction(()=>document.querySelectorAll(".agent-stream .agent-msg-user").length===0);
+      assert.equal(failDetailStatus,503);
+      assert.equal(await l(".agent-composer-input:visible").inputValue(),draftLabel);
+      const newRun=runs.length+1;
+      await l(".agent-send-btn:visible").click();
+      await page.getByText("Answer "+newRun,{exact:true}).first().waitFor();
+      const newSid=await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w"));
+      assert(newSid&&newSid!==sourceSid&&newSid!==targetSid);
+      assert.equal(runs.at(-1).session_id,newSid);
+      assert.equal(runs.at(-1).prompt,draftLabel);
+      assert.equal(runs.at(-1).expected_session_rev,1);
+      assert.equal(await l(".chat-toolbar .chat-title:visible").innerText(),draftLabel);
+      assert.equal(await page.locator(".agent-stream .agent-msg-user").count(),1);
+      assert.equal(await page.locator(".agent-stream .agent-msg-user").innerText(),draftLabel);
+      assert.equal(await page.locator(".agent-stream .agent-msg-assistant").count(),1);
+      assert.equal(await page.locator(".agent-stream").getByText("Answer "+newRun,{exact:true}).count(),1);
+      assert.equal(await page.locator(".agent-stream").getByText(sourceLabel,{exact:true}).count(),0);
+      assert.equal(await page.locator(".agent-stream").getByText("Answer "+sourceRun,{exact:true}).count(),0);
+    }
     assert.deepEqual(errors,[]);
     console.log("PASS",width,ko?"ko":"en");
   }catch(e){console.error(width,ko,e.message,errors,(await page.locator("body").innerText()).slice(-300));process.exitCode=1}
