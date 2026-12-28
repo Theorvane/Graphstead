@@ -9,6 +9,24 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from app.store import db
 from app import read_service,jev
+NAMES = {'list_notes', 'search', 'read', 'backlinks', 'links', 'list_databases'}
+
+
+def assert_discovery(tools):
+    names = [tool.name for tool in tools]
+    assert len(names) == len(NAMES) and set(names) == NAMES, f'MCP tool names: {sorted(names)!r}'
+    for tool in tools:
+        a = tool.annotations
+        assert a is not None and (a.readOnlyHint, a.destructiveHint, a.idempotentHint, a.openWorldHint) == (True, False, True, False), tool.name
+        props = {} if tool.name.startswith('list_') else ({'query': {'title': 'Query', 'type': 'string'}, 'mode': {'default': 'hybrid', 'title': 'Mode', 'type': 'string'}} if tool.name == 'search' else {'note_id': {'title': 'Note Id', 'type': 'string'}})
+        expected = {'properties': props, 'title': tool.name + 'Arguments', 'type': 'object'}
+        if props:
+            expected['required'] = ['query' if tool.name == 'search' else 'note_id']
+        assert tool.inputSchema == expected, f'MCP input schema: {tool.name}'
+        # FastMCP CallToolResult intentionally declares no output JSON schema.
+        # Successful calls separately assert the untrusted-data envelope.
+        assert tool.outputSchema is None, f'MCP output schema: {tool.name}'
+
 
 a=json.load(sys.stdin);origin=a['url'];base=os.getenv('TEST_BASE','https://tls');ca='/tmp/wiki-ca.crt';ctx=ssl.create_default_context(cafile=ca)
 def route(request):request.extensions['sni_hostname']=urlsplit(origin).hostname
@@ -136,7 +154,13 @@ async def mcp_checks():
     headers={'Authorization':'Bearer '+token['token'],'Host':origin.split('://')[1]}
     async with streamablehttp_client(base+'/mcp/',headers=headers,httpx_client_factory=factory) as (read,write,_):
         async with ClientSession(read,write) as client:
-            await client.initialize();tools=await client.list_tools();check('mcp_read_only_tool_list',{t.name for t in tools.tools}=={'read','search','links','backlinks'})
+            await client.initialize();tools=await client.list_tools()
+            assert_discovery(tools.tools);check('mcp_read_only_tool_list',True)
+            report['mcp_tool_names']=sorted(t.name for t in tools.tools)
+            result=await client.call_tool('list_notes',{})
+            check('mcp_list_notes_allowlist',not result.isError and result.structuredContent['trust']=='untrusted_note_data' and {x['id'] for x in result.structuredContent['data']}=={source,target})
+            result=await client.call_tool('list_databases',{})
+            check('mcp_note_token_no_databases',not result.isError and result.structuredContent['trust']=='untrusted_note_data' and result.structuredContent['data']==[])
             result=await client.call_tool('read',{'note_id':source});check('mcp_read_untrusted_data',not result.isError and result.structuredContent['trust']=='untrusted_note_data')
             result=await client.call_tool('search',{'query':'constellation bluebird','mode':'hybrid'});check('mcp_scoped_search',not result.isError and all(x['id'] in [source,target] for x in result.structuredContent['data']))
             result=await client.call_tool('backlinks',{'note_id':target});check('mcp_backlinks',not result.isError and any(x['id']==source for x in result.structuredContent['data']))
