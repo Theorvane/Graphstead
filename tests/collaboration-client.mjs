@@ -19,6 +19,7 @@ const result = await build({
       export * from './frontend/adapters/web/collaboration-socket.ts';
       export * from './frontend/application/collaboration-lifecycle.ts';
       export {CollaborationLifecycle as LateRegisteredLifecycle} from './frontend/application/collaboration-lifecycle.ts?late-registration';
+      export {SourceReplica as LocalAdmissionReplica} from './frontend/adapters/web/collaboration-source.ts?local-admission';
       export * as Y from 'yjs';`,
     resolveDir: root,
   },
@@ -32,6 +33,13 @@ const result = await build({
       assert.ok(source.includes('    this.pending = pending;'));
       source=source.replace('    this.pending = pending;','    // late-registration mutation');
       source=source.replace('      activation = start();','      activation = start();\n      this.pending = pending;');
+      return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
+    });
+    builder.onResolve({filter:/\?local-admission$/},args=>({path:resolve(root,args.path.replace(/\?local-admission$/,'')),namespace:'local-admission'}));
+    builder.onLoad({filter:/.*/,namespace:'local-admission'},args=>{
+      let source=readFileSync(args.path,'utf8');
+      assert.ok(source.includes('const admissionOrigin = this.remoteOrigin;'));
+      source=source.replace('const admissionOrigin = this.remoteOrigin;','const admissionOrigin = this.localOrigin;');
       return {contents:source,loader:'ts',resolveDir:dirname(args.path)};
     });
   }}],
@@ -61,6 +69,7 @@ function ready(session, bytes = seed(), head = 0, writable = true) {
 }
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 const { AnchoredSourceTransaction } = await import(pathToFileURL(output));
+const { LocalAdmissionReplica } = await import(pathToFileURL(output));
 
 test("source deltas preserve BOM, astral scalars, normalization, mixed seams and unsupported syntax", () => {
   const prefix = "\ufeff---\r\nkey: Cafe\u0301\r\n---\r\n\r\n";
@@ -671,4 +680,125 @@ test('legacy source slices accept no-ops but propagate a transaction-listener co
   replica.doc.on('beforeTransaction',listener);
   assert.equal(slice.apply('Alpha',{from:0,to:5,insert:'ALPHA'}),false);
   assert.equal(replica.body.toString(),'Remote Alpha');
+});
+
+function reentrantPeerMerge(replica, update) {
+  const merge=()=>{replica.doc.off('beforeTransaction',merge);replica.merge(update);};
+  replica.doc.on('beforeTransaction',merge);
+}
+
+test('rejected anchored batch preserves a beforeTransaction peer merge without local undo pollution',()=>{
+  const initial=seed('read | target'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  const plan=new AnchoredSourceTransaction(a,[{from:7,to:13,insert:'TARGET'}],[{from:0,to:4}]);
+  b.edit({from:0,to:4,insert:'READ'});
+  const origins=[];a.doc.on('update',(_,origin)=>origins.push(origin));
+  reentrantPeerMerge(a,Y.encodeStateAsUpdate(b.doc));
+  assert.equal(plan.apply(),false);assert.equal(a.body.toString(),'READ | target');
+  assert.equal(a.undo.undoStack.length,0);assert.deepEqual(origins,[a.remoteOrigin]);
+  a.undo.undo();a.undo.redo();assert.equal(a.body.toString(),'READ | target');
+});
+
+test('reentrant peer merge retains legitimate local undo and redo history rather than clearing it',()=>{
+  for(const undone of [false,true]) {
+    const initial=seed('read | target'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+    a.edit({from:13,to:13,insert:'!'});if(undone)a.undo.undo();
+    const stack=undone?a.undo.redoStack:a.undo.undoStack,item=stack[0];
+    const plan=new AnchoredSourceTransaction(a,[{from:7,to:13,insert:'TARGET'}],[{from:0,to:4}]);
+    b.edit({from:0,to:4,insert:'READ'});reentrantPeerMerge(a,Y.encodeStateAsUpdate(b.doc));
+    assert.equal(plan.apply(),false);assert.equal(stack.length,1);assert.equal(stack[0],item);
+    if(undone){a.undo.redo();assert.equal(a.body.toString(),'READ | target!');a.undo.undo();}
+    else {a.undo.undo();assert.equal(a.body.toString(),'READ | target');a.undo.redo();}
+    assert.equal(a.body.toString(),undone?'READ | target':'READ | target!');
+  }
+});
+
+test('remote title and net-identical body updates during admission cannot be captured with a valid local batch',()=>{
+  for(const kind of ['title','net-identical']) {
+    const initial=seed('read | target'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+    const plan=new AnchoredSourceTransaction(a,[{from:7,to:13,insert:'TARGET'}]);
+    if(kind==='title')b.edit({from:0,to:9,insert:'Peer title'},'title');
+    else {b.edit({from:0,to:4,insert:'READ'});b.edit({from:0,to:4,insert:'read'});}
+    reentrantPeerMerge(a,Y.encodeStateAsUpdate(b.doc));
+    assert.equal(plan.apply(),false);assert.equal(a.body.toString(),'read | target');
+    assert.equal(a.undo.undoStack.length,0);
+    if(kind==='title')assert.equal(a.title.toString(),'Peer title');
+    const fresh=new AnchoredSourceTransaction(a,[{from:7,to:13,insert:'TARGET'}]);
+    assert.equal(fresh.apply(),true);assert.equal(a.undo.undoStack.length,1);
+    a.undo.undo();assert.equal(a.body.toString(),'read | target');
+    if(kind==='title')assert.equal(a.title.toString(),'Peer title');
+  }
+});
+
+test('valid batch and a concurrent remote merge during observer cleanup retain separate undo origins',()=>{
+  const initial=seed('read | target'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  b.edit({from:0,to:4,insert:'READ'});
+  const origins=[];a.doc.on('update',(_,origin)=>origins.push(origin));
+  const merge=transaction=>{
+    if(transaction.origin!==a.localOrigin)return;
+    a.doc.off('beforeObserverCalls',merge);a.merge(Y.encodeStateAsUpdate(b.doc));
+  };
+  a.doc.on('beforeObserverCalls',merge);
+  const plan=new AnchoredSourceTransaction(a,[{from:7,to:13,insert:'TARGET'}]);
+  assert.equal(plan.apply(),true);assert.equal(a.body.toString(),'READ | TARGET');
+  assert.equal(a.undo.undoStack.length,1);
+  assert.equal(origins.filter(origin=>origin===a.localOrigin).length,1);
+  assert.equal(origins.filter(origin=>origin===a.remoteOrigin).length,1);
+  a.undo.undo();assert.equal(a.body.toString(),'READ | target');a.undo.redo();
+  assert.equal(a.body.toString(),'READ | TARGET');
+});
+
+test('read-set failure before admission emits no local transaction and preserves existing undo',()=>{
+  const initial=seed('read | target'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  a.edit({from:13,to:13,insert:'!'});const item=a.undo.undoStack[0];
+  const plan=new AnchoredSourceTransaction(a,[{from:7,to:13,insert:'TARGET'}],[{from:0,to:4}]);
+  b.edit({from:0,to:4,insert:'READ'});a.merge(Y.encodeStateAsUpdate(b.doc));
+  let starts=0;a.doc.on('beforeTransaction',()=>starts++);
+  assert.equal(plan.apply(),false);assert.equal(starts,0);
+  assert.equal(a.undo.undoStack.length,1);assert.equal(a.undo.undoStack[0],item);
+  a.undo.undo();assert.equal(a.body.toString(),'READ | target');a.undo.redo();
+  assert.equal(a.body.toString(),'READ | target!');
+});
+
+test('batch admission cannot promote a host-owned transaction and successful standalone edits remain locally tracked',()=>{
+  const a=new SourceReplica();a.merge(seed('read | target'));
+  for(const origin of [a.remoteOrigin,a.localOrigin,{}]) {
+    let applied;
+    a.doc.transact(()=>{applied=a.editBatch([{from:7,to:13,insert:'TARGET'}]);},origin);
+    assert.equal(applied,false);assert.equal(a.body.toString(),'read | target');assert.equal(a.undo.undoStack.length,0);
+  }
+  const origins=[];a.doc.on('update',(_,origin)=>origins.push(origin));
+  assert.equal(a.editBatch([{from:7,to:13,insert:'TARGET'}]),true);
+  assert.deepEqual(origins,[a.localOrigin]);assert.equal(a.undo.undoStack.length,1);
+});
+
+test('local-admission origin mutation control fails the peer-preserving undo regression like the original',()=>{
+  const initial=seed('read | target'),a=new LocalAdmissionReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  const plan=new AnchoredSourceTransaction(a,[{from:7,to:13,insert:'TARGET'}],[{from:0,to:4}]);
+  b.edit({from:0,to:4,insert:'READ'});reentrantPeerMerge(a,Y.encodeStateAsUpdate(b.doc));
+  assert.equal(plan.apply(),false);assert.equal(a.body.toString(),'READ | target');
+  assert.throws(()=>assert.equal(a.undo.undoStack.length,0),assert.AssertionError);
+  a.undo.undo();assert.equal(a.body.toString(),'read | target');
+  a.undo.redo();assert.equal(a.body.toString(),'READ | target');
+});
+
+test('reentrant remote admission is exposed to the session but never queued as a local operation',async()=>{
+  const {session,frames}=client();ready(session,seed('read | target'));await tick();
+  const peer=new SourceReplica();peer.merge(Y.encodeStateAsUpdate(session.replica.doc));
+  peer.edit({from:0,to:4,insert:'READ'});
+  const plan=new AnchoredSourceTransaction(session.replica,[{from:7,to:13,insert:'TARGET'}],[{from:0,to:4}]);
+  reentrantPeerMerge(session.replica,Y.encodeStateAsUpdate(peer.doc));
+  assert.equal(plan.apply(),false);await tick();assert.equal(session.replica.body.toString(),'READ | target');
+  assert.equal(session.status.pending,0);assert.equal(frames.filter(frame=>frame.type==='update').length,0);
+  assert.equal(session.replica.undo.undoStack.length,0);
+});
+
+test('declined owned admission restores remote attribution even if an earlier listener changed its origin',()=>{
+  const initial=seed('read | target'),a=new SourceReplica(),b=new SourceReplica();a.merge(initial);b.merge(initial);
+  b.edit({from:0,to:4,insert:'READ'});
+  const listener=transaction=>{
+    a.doc.off('beforeTransaction',listener);transaction.origin=a.localOrigin;a.merge(Y.encodeStateAsUpdate(b.doc));
+  };
+  a.doc.on('beforeTransaction',listener);
+  assert.equal(a.editBatch([{from:7,to:13,insert:'TARGET'}]),false);
+  assert.equal(a.undo.undoStack.length,0);a.undo.undo();assert.equal(a.body.toString(),'READ | target');
 });

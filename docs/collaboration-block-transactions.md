@@ -105,3 +105,43 @@ transforms/native identity-preserving block moves, renderer lifecycle/selection,
 application identity/persistence, awareness and actual WSS remain incomplete.
 No runtime/model/Docker build, provider/live calls, approval, merge, enablement
 or deployment. Task-only generated test caches must be removed. #25/#46 stay open.
+
+## Review correction: admission origin and peer-preserving undo
+
+[COMMENT 6524696730](https://github.com/Theorvane/Graphstead/pull/58#pullrequestreview-6524696730)
+found P2 [discussion_r5069307068](https://github.com/Theorvane/Graphstead/pull/58#discussion_r5069307068)
+at `904b7cbade36e7b88236c8289d99a7460b85e9fc`. The raw-string guard declined
+stale offsets, but admission already used localOrigin. Yjs folds a peer merge
+inside beforeTransaction into that outer transaction, so a rejected plan could
+still capture the peer change in local undo. The earlier direct-string reentry
+test did not establish origin/history isolation.
+
+Admission now starts with the untracked remote origin. A temporary public
+beforeTransaction listener identifies whether the batch owns a newly started
+transaction; nested calls cannot promote a host-owned transaction. Inside the
+owned callback, attribution stays remote and the batch declines if Yjs reports
+remote integration, changed types/deletions, disposal or a changed projection.
+This also catches title-only and net-identical body updates, not just changed
+visible body text. Only a pristine owned transaction is promoted to localOrigin
+immediately before its own writes. The listener is removed in finally. No private
+Yjs transaction field or stack clearing is used.
+
+beforeTransaction therefore describes admission, not the final successful local
+origin; consumers must use final update/transaction events for attribution.
+Actual remote updates remain integrated and observable with remoteOrigin and do
+not enter the session's outbound local queue. A declined batch makes no own patch
+or local undo entry. Existing local undo/redo items remain intact. A later fresh
+plan may commit against the updated source; no automatic stale retry is added.
+Observer-phase peer merges after a valid commit are separate remote transactions
+and preserve the valid batch's own undo unit.
+
+Nine new deterministic tests cover the exact peer-merge rejection, retained
+legitimate undo/redo, title/net-identical updates, a valid batch plus observer-phase
+remote merge, read-set failure before admission, nested host-origin controls,
+outbound queue exclusion and changed-origin reentry. A test-only in-memory
+local-admission mutation reproduces the original peer-erasing undo and fails the
+same zero-pollution assertion. The original reviewed helper failed the first
+three regressions; the fixed helper passes them without dropping remote updates
+or discarding history. No mutation control is shipped or written into tracked
+production source. Same-reviewer exact-head COMMENT remains required; all partial
+C2/default-off and identity/persistence/presence/WSS gates remain unchanged.

@@ -92,16 +92,37 @@ export class SourceReplica {
     );
     if (!ordered.length) return false;
     let applied = false;
-    this.doc.transact(() => {
-      // Yjs beforeTransaction listeners can reenter before this callback runs.
-      // Never apply projection offsets to source changed by that listener.
-      if (text.toString() !== raw) return;
-      for (const edit of ordered.reverse()) {
-        text.delete(edit.from, edit.to - edit.from);
-        text.insert(edit.from, edit.insert);
-      }
-      applied = true;
-    }, this.localOrigin);
+    let started: Y.Transaction | null = null;
+    const observeStart = (transaction: Y.Transaction) => {
+      if (started === null) started = transaction;
+    };
+    const admissionOrigin = this.remoteOrigin;
+    this.doc.on("beforeTransaction", observeStart);
+    try {
+      this.doc.transact((transaction) => {
+        // Admission is untracked: nested peer merges must never inherit a local
+        // undo/outbox origin when this batch is declined. Only an owned, pristine
+        // standalone transaction may be promoted immediately before our writes.
+        if (started !== transaction) return;
+        transaction.origin = admissionOrigin;
+        if (
+          this.doc.isDestroyed ||
+          !transaction.local ||
+          transaction.changed.size > 0 ||
+          transaction.deleteSet.clients.size > 0 ||
+          text.toString() !== raw
+        )
+          return;
+        transaction.origin = this.localOrigin;
+        for (const edit of ordered.reverse()) {
+          text.delete(edit.from, edit.to - edit.from);
+          text.insert(edit.from, edit.insert);
+        }
+        applied = true;
+      }, admissionOrigin);
+    } finally {
+      this.doc.off("beforeTransaction", observeStart);
+    }
     return applied;
   }
 
