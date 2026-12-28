@@ -16,7 +16,9 @@ import { fileURLToPath } from "node:url";
 import { build } from "../frontend/node_modules/esbuild/lib/main.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const scratch = await mkdtemp(join(tmpdir(), "graphstead-c2-outbox-browser-"));
+let scratch;
+let server;
+let origin;
 
 const fixtureSource = `
 import {
@@ -158,57 +160,6 @@ window.c2 = {
 };
 `;
 
-await build({
-  stdin: {
-    contents: fixtureSource,
-    loader: "ts",
-    resolveDir: root,
-    sourcefile: "collaboration-outbox-browser-fixture.ts",
-  },
-  bundle: true,
-  platform: "browser",
-  format: "esm",
-  target: ["chrome120"],
-  outfile: join(scratch, "fixture.js"),
-  define: { "process.env.NODE_ENV": '"production"' },
-});
-await writeFile(
-  join(scratch, "index.html"),
-  `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>C2 outbox real browser fixture</title></head><body><p id="status">Synthetic C2 outbox browser fixture</p><script type="module" src="/fixture.js"></script></body></html>`,
-);
-
-const server = createServer(async (request, response) => {
-  const pathname = new URL(request.url, "http://127.0.0.1").pathname;
-  const file =
-    pathname === "/" ? "index.html" : pathname === "/fixture.js" ? "fixture.js" : null;
-  if (!file) {
-    response.writeHead(404, { "Content-Type": "text/plain" });
-    response.end("Not found");
-    return;
-  }
-  try {
-    const body = await readFile(join(scratch, file));
-    response.writeHead(200, {
-      "Content-Type": file.endsWith(".js")
-        ? "text/javascript; charset=utf-8"
-        : "text/html; charset=utf-8",
-      "Cache-Control": "no-store",
-    });
-    response.end(body);
-  } catch {
-    response.writeHead(404, { "Content-Type": "text/plain" });
-    response.end("Not found");
-  }
-});
-await new Promise((resolveListen, rejectListen) => {
-  server.once("error", rejectListen);
-  server.listen(0, "127.0.0.1", resolveListen);
-});
-const origin = `http://127.0.0.1:${server.address().port}`;
-
-const { chromium } = await import(
-  process.env.GRAPHSTEAD_PLAYWRIGHT_MODULE || "playwright"
-);
 let browser;
 let context;
 const pages = [];
@@ -248,6 +199,56 @@ const epoch = uuid(1);
 
 let failure;
 try {
+  scratch = await mkdtemp(join(tmpdir(), "graphstead-c2-outbox-browser-"));
+  await build({
+    stdin: {
+      contents: fixtureSource,
+      loader: "ts",
+      resolveDir: root,
+      sourcefile: "collaboration-outbox-browser-fixture.ts",
+    },
+    bundle: true,
+    platform: "browser",
+    format: "esm",
+    target: ["chrome120"],
+    outfile: join(scratch, "fixture.js"),
+    define: { "process.env.NODE_ENV": '"production"' },
+  });
+  await writeFile(
+    join(scratch, "index.html"),
+    `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>C2 outbox real browser fixture</title></head><body><p id="status">Synthetic C2 outbox browser fixture</p><script type="module" src="/fixture.js"></script></body></html>`,
+  );
+  server = createServer(async (request, response) => {
+    const pathname = new URL(request.url, "http://127.0.0.1").pathname;
+    const file =
+      pathname === "/" ? "index.html" : pathname === "/fixture.js" ? "fixture.js" : null;
+    if (!file) {
+      response.writeHead(404, { "Content-Type": "text/plain" });
+      response.end("Not found");
+      return;
+    }
+    try {
+      const body = await readFile(join(scratch, file));
+      response.writeHead(200, {
+        "Content-Type": file.endsWith(".js")
+          ? "text/javascript; charset=utf-8"
+          : "text/html; charset=utf-8",
+        "Cache-Control": "no-store",
+      });
+      response.end(body);
+    } catch {
+      response.writeHead(404, { "Content-Type": "text/plain" });
+      response.end("Not found");
+    }
+  });
+  await new Promise((resolveListen, rejectListen) => {
+    server.once("error", rejectListen);
+    server.listen(0, "127.0.0.1", resolveListen);
+  });
+  origin = `http://127.0.0.1:${server.address().port}`;
+  const { chromium } = await import(
+    process.env.GRAPHSTEAD_PLAYWRIGHT_MODULE || "playwright"
+  );
   browser = await chromium.launch({
     headless: true,
     ...(process.env.GRAPHSTEAD_CHROMIUM
@@ -378,6 +379,11 @@ try {
       }));
       const after = await storage.load();
       const secondFlush = await coordinator.flush();
+      const sentAfterRepeat = c.logs["a-reload"].map((entry) => ({
+        operationId: entry.operationId,
+        clientSeq: entry.clientSeq,
+        payload: entry.payload,
+      }));
       return {
         beforeEntries: before.entries.map((entry) => ({
           status: entry.status,
@@ -394,6 +400,7 @@ try {
         flushResult,
         sent,
         secondFlush,
+        sentAfterRepeat,
         afterEntries: after.entries.length,
         afterReceipts: after.receipts.map((receipt) => receipt.operationId),
         afterCommittedServerSeq: after.committedServerSeq,
@@ -409,7 +416,7 @@ try {
   check("scenario a flush drains exact FIFO order with zero silent loss", reloadedA.flushResult.flushedCount === 3 && reloadedA.sent.length === 3 && reloadedA.sent.every((entry, index) => entry.operationId === opA[index] && entry.clientSeq === index + 1 && entry.payload === payloadBase64A[index] && entry.decoded === payloadTextsA[index]));
   check("scenario a ack advances durable state without claiming indexing", reloadedA.flushResult.state.state === "durable_committed" && reloadedA.flushResult.state.durableHeadSeq === 3 && reloadedA.flushResult.state.canonicalRevision === 4 && reloadedA.flushResult.state.indexedRevision === null && reloadedA.flushResult.state.pendingCount === 0);
   check("scenario a durable IndexedDB record keeps all receipts after flush", reloadedA.afterEntries === 0 && JSON.stringify(reloadedA.afterReceipts) === JSON.stringify(opA) && reloadedA.afterCommittedServerSeq === 3 && reloadedA.afterCanonicalRevision === 4);
-  check("scenario a repeat flush is empty and sends no duplicate", reloadedA.secondFlush.flushedCount === 0 && reloadedA.secondFlush.skippedReason === "empty" && reloadedA.sent.length === 3);
+  check("scenario a repeat flush is empty and sends no duplicate", reloadedA.secondFlush.flushedCount === 0 && reloadedA.secondFlush.skippedReason === "empty" && reloadedA.sentAfterRepeat.length === 3 && reloadedA.sentAfterRepeat.every((entry, index) => entry.operationId === opA[index] && entry.clientSeq === index + 1 && entry.payload === payloadBase64A[index]) && new Set(reloadedA.sentAfterRepeat.map((entry) => entry.operationId)).size === 3);
   recordScenario("a-indexeddb-full-reload", beforeA);
 
   // (b) Real Web Locks multi-tab exclusive flush lease.
@@ -1201,8 +1208,10 @@ try {
 } finally {
   if (context) await context.close().catch(() => {});
   if (browser) await browser.close().catch(() => {});
-  await new Promise((resolveClose) => server.close(resolveClose));
-  await rm(scratch, { recursive: true, force: true });
+  if (server?.listening) {
+    await new Promise((resolveClose) => server.close(resolveClose));
+  }
+  if (scratch) await rm(scratch, { recursive: true, force: true });
   if (failure && pageErrors.length > 0) {
     console.error("Page errors:", pageErrors);
   }
