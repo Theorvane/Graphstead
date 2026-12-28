@@ -146,6 +146,7 @@ class SecurityError(Exception):
         'tokenizer',
         'dimension',
         'jev_contract',
+        'transport',
     })
 
     def __init__(self, code: str) -> None:
@@ -1777,6 +1778,255 @@ class EgressGate:
         if not decision.allowed or decision.validated_endpoint is None:
             return False, local_a1_fallback()
         return True, invoke(decision.validated_endpoint)
+
+
+# ---------------------------------------------------------------------------
+# (c2) DNS-rebinding-safe pinned-IP HTTPS request contract
+# ---------------------------------------------------------------------------
+
+# Numeric values match stdlib ``ssl.CERT_REQUIRED`` and ``ssl.TLSVersion.TLSv1_2``
+# without importing ssl/socket/http into this pure contract module.
+_TLS_CERT_REQUIRED = 2
+_TLS_VERSION_TLSV1_2 = 0x0303
+_PINNED_HTTPS_METHODS = frozenset({'GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'})
+_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+.^_`|~-]+$")
+_FORBIDDEN_REQUEST_HEADERS = frozenset({
+    'host', 'content-length', 'transfer-encoding', 'connection', 'upgrade', 'expect',
+})
+
+
+@dataclass(frozen=True)
+class PinnedHttpsResponse:
+    """Bounded response returned by the pinned-IP HTTPS request contract."""
+
+    status_code: int
+    headers: tuple[tuple[str, str], ...]
+    body: bytes
+
+
+def send_pinned_https_request(
+    *,
+    gate: EgressGate,
+    request: EgressRequest,
+    instance_approval: InstanceDestinationApproval | None,
+    workspace_slot: WorkspaceSlotConfig | None,
+    source_consents: Sequence[SourceEgressConsent] | None,
+    method: str = 'POST',
+    headers: Mapping[str, str | bytearray] | None = None,
+    body: bytes = b'',
+    connect_timeout: float,
+    read_timeout: float,
+    max_response_bytes: int,
+    socket_factory: Callable[[], Any],
+    tls_context_factory: Callable[[], Any],
+) -> PinnedHttpsResponse:
+    """Authorize once, then send HTTPS directly to the validated numeric IP.
+
+    Requires explicit approved egress decision through ``EgressGate`` (all three
+    layers default DISABLED). Resolves and validates the URL/port/IP exactly once
+    through the gate's injected resolver and SSRF rules, connects directly to the
+    validated resolved IP, uses the original hostname only for TLS SNI and
+    certificate hostname verification, sets the HTTP Host header explicitly to
+    the validated authority, rejects all redirects, enforces connect/read
+    timeouts plus a maximum response byte cap, scrubs mutable bytearray header
+    buffers, and converts ordinary transport Exceptions into detached fixed-code
+    ``SecurityError`` instances while preserving ``BaseException`` subclasses.
+
+    Never opens live network connections by itself; callers supply deterministic
+    socket and TLS context factories.
+    """
+    secret_buffers: list[bytearray] = []
+    raw_socket: Any = None
+    tls_socket: Any = None
+    try:
+        if (
+            type(gate) is not EgressGate
+            or type(request) is not EgressRequest
+            or not callable(socket_factory)
+            or not callable(tls_context_factory)
+        ):
+            raise_security_error('configuration')
+        if type(method) is not str or method not in _PINNED_HTTPS_METHODS:
+            raise_security_error('configuration')
+        if type(body) is not bytes:
+            raise_security_error('configuration')
+        for timeout_value in (connect_timeout, read_timeout):
+            if (
+                type(timeout_value) not in (int, float)
+                or not math.isfinite(timeout_value)
+                or timeout_value <= 0
+            ):
+                raise_security_error('configuration')
+        if type(max_response_bytes) is not int or max_response_bytes <= 0:
+            raise_security_error('configuration')
+        if headers is not None and not isinstance(headers, Mapping):
+            raise_security_error('configuration')
+
+        header_items: list[tuple[str, str]] = []
+        if headers is not None:
+            for header_value in headers.values():
+                if type(header_value) is bytearray:
+                    secret_buffers.append(header_value)
+            for header_name, header_value in headers.items():
+                if type(header_name) is not str or not _HEADER_NAME_RE.fullmatch(header_name):
+                    raise_security_error('configuration')
+                if header_name.lower() in _FORBIDDEN_REQUEST_HEADERS:
+                    raise_security_error('configuration')
+                if type(header_value) is bytearray:
+                    try:
+                        rendered_value = bytes(header_value).decode('ascii')
+                    except (UnicodeDecodeError, ValueError):
+                        raise_security_error('configuration')
+                elif type(header_value) is str:
+                    rendered_value = header_value
+                else:
+                    raise_security_error('configuration')
+                if any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in rendered_value):
+                    raise_security_error('configuration')
+                header_items.append((header_name, rendered_value))
+
+        decision = gate.authorize(
+            request,
+            instance_approval=instance_approval,
+            workspace_slot=workspace_slot,
+            source_consents=source_consents,
+        )
+        if decision.allowed is not True or decision.validated_endpoint is None:
+            raise_security_error('consent')
+        validated = decision.validated_endpoint
+        if (
+            type(validated) is not ValidatedEndpoint
+            or validated.scheme != 'https'
+            or not validated.resolved_ips
+            or type(validated.port) is not int
+            or not 1 <= validated.port <= 65535
+            or not validated.path.startswith('/')
+        ):
+            raise_security_error('allowlist')
+        pinned_ip = _parse_strict_ip(validated.resolved_ips[0]).compressed
+        authority = (
+            validated.host
+            if validated.port == 443
+            else f'{validated.host}:{validated.port}'
+        )
+
+        request_lines = [
+            f'{method} {validated.path} HTTP/1.1',
+            f'Host: {authority}',
+            f'Content-Length: {len(body)}',
+            'Connection: close',
+        ]
+        for header_name, header_value in header_items:
+            request_lines.append(f'{header_name}: {header_value}')
+        request_bytes = ('\r\n'.join(request_lines) + '\r\n\r\n').encode('ascii') + body
+        for secret_buffer in secret_buffers:
+            _scrub_bytearray(secret_buffer)
+
+        try:
+            tls_context = tls_context_factory()
+            if tls_context is None:
+                raise_security_error('configuration')
+            if getattr(tls_context, 'check_hostname', None) is not True:
+                raise_security_error('configuration')
+            if getattr(tls_context, 'verify_mode', None) != _TLS_CERT_REQUIRED:
+                raise_security_error('configuration')
+            minimum_version = getattr(tls_context, 'minimum_version', None)
+            try:
+                minimum_version_ok = (
+                    minimum_version is not None
+                    and int(minimum_version) >= _TLS_VERSION_TLSV1_2
+                )
+            except (TypeError, ValueError):
+                minimum_version_ok = False
+            if not minimum_version_ok:
+                raise_security_error('configuration')
+
+            raw_socket = socket_factory()
+            if raw_socket is None:
+                raise_security_error('transport')
+            raw_socket.settimeout(connect_timeout)
+            raw_socket.connect((pinned_ip, validated.port))
+            tls_socket = tls_context.wrap_socket(
+                raw_socket,
+                server_hostname=validated.host,
+            )
+            if tls_socket is None:
+                raise_security_error('transport')
+            tls_socket.settimeout(read_timeout)
+            tls_socket.sendall(request_bytes)
+
+            response_bytes = bytearray()
+            while True:
+                chunk = tls_socket.recv(4096)
+                if not chunk:
+                    break
+                if type(chunk) not in (bytes, bytearray):
+                    raise_security_error('transport')
+                if len(response_bytes) + len(chunk) > max_response_bytes:
+                    raise_security_error('transport')
+                response_bytes.extend(chunk)
+
+            header_end = response_bytes.find(b'\r\n\r\n')
+            if header_end < 0:
+                raise_security_error('transport')
+            try:
+                head_text = bytes(response_bytes[:header_end]).decode('iso-8859-1')
+            except UnicodeDecodeError:
+                raise_security_error('transport')
+            head_lines = head_text.split('\r\n')
+            if not head_lines:
+                raise_security_error('transport')
+            status_parts = head_lines[0].split(' ', 2)
+            if (
+                len(status_parts) < 2
+                or not status_parts[0].startswith('HTTP/1.')
+                or not status_parts[1].isdigit()
+            ):
+                raise_security_error('transport')
+            status_code = int(status_parts[1])
+            if not 100 <= status_code <= 599:
+                raise_security_error('transport')
+
+            response_headers: list[tuple[str, str]] = []
+            redirect_headers: dict[str, str] = {}
+            for header_line in head_lines[1:]:
+                if not header_line or ':' not in header_line:
+                    raise_security_error('transport')
+                header_name, header_value = header_line.split(':', 1)
+                if not header_name or any(ord(ch) < 0x20 or ord(ch) >= 0x7F for ch in header_name):
+                    raise_security_error('transport')
+                stripped_value = header_value.strip()
+                response_headers.append((header_name, stripped_value))
+                redirect_headers[header_name.lower()] = stripped_value
+            reject_redirect(status_code, redirect_headers)
+            response_body = bytes(response_bytes[header_end + 4:])
+        except SecurityError as error:
+            raise_security_error(_extract_safe_code(error, 'transport'))
+        except Exception:
+            raise_security_error('transport')
+
+        return PinnedHttpsResponse(
+            status_code=status_code,
+            headers=tuple(response_headers),
+            body=response_body,
+        )
+    except SecurityError as error:
+        raise_security_error(_extract_safe_code(error, 'configuration'))
+    except Exception:
+        raise_security_error('configuration')
+    finally:
+        for secret_buffer in secret_buffers:
+            _scrub_bytearray(secret_buffer)
+        if tls_socket is not None:
+            try:
+                tls_socket.close()
+            except Exception:
+                pass
+        if raw_socket is not None and raw_socket is not tls_socket:
+            try:
+                raw_socket.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------

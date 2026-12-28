@@ -8,16 +8,16 @@ Tracking: [#30](https://github.com/Theorvane/Graphstead/issues/30) (parent
 [#36](https://github.com/Theorvane/Graphstead/issues/36), and merged PR
 [#56](https://github.com/Theorvane/Graphstead/pull/56)).
 
-Base commit: `origin/dev` `81f409b72e8bc1c5bc83a11d84c82eafa8a77932`.
+Base commit: `origin/dev` `a1063f5f8e385c767c0b151e1c0737f40e53afcd`.
 
 This slice adds pure, default-DISABLED, mock-only security and secret-custody
-contracts in `app/llm/security.py`, unit and adversarial tests in
-`tests/test_llm_security.py`, and this specification. It does not edit any
-existing repository file, does not touch PR #56 or PR #69 files, and does not
-enable any production connector, network transport, secret persistence, or
-automatic adoption path. Issues `#30`, `#29`, `#31`, `#35`, and `#36` remain
-OPEN; mock-only, default-OFF, and adoption-404 guards remain intact; and no
-IAMRouter interface, compatibility, or deployment is claimed or verified.
+contracts in `app/llm/security.py`, including an offline pinned-IP HTTPS request
+contract, unit and adversarial tests in `tests/test_llm_security.py`, and this
+specification. It does not touch PR #56 or PR #69 files, and does not enable any
+production connector, live network transport, secret persistence, or automatic
+adoption path. Issues `#30`, `#29`, `#31`, `#35`, and `#36` remain OPEN;
+mock-only, default-OFF, and adoption-404 guards remain intact; and no IAMRouter
+interface, compatibility, or deployment is claimed or verified.
 
 ## Pure boundary and exclusions
 
@@ -68,9 +68,39 @@ IAMRouter interface, compatibility, or deployment is claimed or verified.
   rejects all 3xx statuses and `Location` headers outright so credentials never
   cross origins.
 
-Honest limit: injected resolvers test pure validation logic only. Production
-transport integration still requires connection-time socket IP pinning and TLS
-certificate/hostname verification in a reviewed runtime adapter.
+### Pinned-IP HTTPS request contract (offline helper)
+
+`send_pinned_https_request` implements the pure pinned-IP HTTPS request contract
+over injected `socket_factory` and `tls_context_factory` collaborators (it never
+imports `socket`/`ssl`/`http` and never opens a live connection itself):
+
+- **Approved egress required:** it calls the supplied `EgressGate.authorize`
+  once with the instance approval, workspace slot, and per-source consents, and
+  refuses any request when a layer is missing, disabled, revoked, expired, or
+  denied. Default-DISABLED slots fail closed before resolver or socket use.
+- **Single resolution, pinned connect:** the URL, port, and resolved IPs come
+  from that single gate validation (one injected resolver call). The socket
+  connects directly to the validated numeric resolved IP and never re-resolves
+  the hostname, removing the DNS-rebinding TOCTOU window even if a later lookup
+  would return a different address.
+- **SNI and certificate verification preserved:** the original validated
+  hostname is passed as TLS `server_hostname`; the injected TLS context must have
+  `check_hostname=True`, `verify_mode=CERT_REQUIRED` (2), and minimum TLS
+  version `TLSv1_2` or higher before any socket connect.
+- **Explicit authority, redirects, bounds, scrubbing, and errors:** the HTTP
+  `Host` header is set explicitly to the validated authority (including a
+  non-443 port), caller-supplied `Host`/framing headers are rejected, all 3xx
+  responses and `Location` headers fail closed without following, explicit
+  connect/read timeouts and a maximum response byte cap are enforced, bytearray
+  header values (bearer/API-key buffers) are scrubbed after request construction
+  and on every exit path, and ordinary socket/TLS/timeout/parse `Exception`s are
+  sanitized into detached fixed-code `SecurityError`s (`from None`, cleared
+  context/cause) while `BaseException` subclasses propagate untouched.
+
+Honest limit: the pinned-IP HTTPS contract is exercised only with deterministic
+offline socket/TLS test doubles. Real CA bundle/trust-store provisioning and
+verification, production socket/TLS runtime adapter wiring, and any connector
+activation remain deferred and are not claimed.
 
 ## 2. Secret-custody envelope interface
 
@@ -131,11 +161,15 @@ enforce:
      exact revision, exact UTF-8 SHA-256, `workspace_id`, `slot`, `purpose`,
      `destination_approval_id`, `model_name`, and `policy_version`.
 - **Fail-closed detached errors:** disabled, missing, expired, revoked,
-  unallowlisted, or callback-error states emit a secret-free `AuditRecord`,
-  perform zero outbound calls, and raise a fresh fixed-code `SecurityError`
-  with both `__context__` and `__cause__` explicitly cleared (`from None` +
-  object-graph detachment). `BaseException` subclasses (`KeyboardInterrupt`,
-  `SystemExit`, `asyncio.CancelledError`) propagate untouched.
+  unallowlisted, or callback-error states perform zero outbound calls and raise
+  a fresh fixed-code `SecurityError` with both `__context__` and `__cause__`
+  explicitly cleared (`from None` + object-graph detachment), while
+  `BaseException` subclasses (`KeyboardInterrupt`, `SystemExit`,
+  `asyncio.CancelledError`) propagate untouched. These states emit a secret-free
+  `AuditRecord` only when the injected clock and audit sink succeed; no audit
+  record is guaranteed delivered when the clock or audit sink itself raises an
+  exception, although the gate still fails closed with a detached fixed-code
+  `SecurityError` and zero secrets leaked.
 - **Local A1 preservation:** `evaluate_with_a1_fallback` guarantees zero A2
   invocations on any `SecurityError` while executing the local A1 fallback path.
 - **Secret-free audit record:** `AuditRecord` validates fixed action/outcome/
@@ -165,10 +199,13 @@ enforce:
 
 ## Remaining `#30` blockers (not closed by this PR)
 
-1. Production HTTP/TLS transport adapter with connection-time socket IP pinning
-   and verified TLS certificate enforcement against approved endpoints.
+1. Production runtime activation of the pinned-IP HTTPS helper with real CA
+   bundle/trust-store provisioning and verification, reviewed socket/TLS adapter
+   wiring, and live endpoint enablement (the pure helper and offline tests exist;
+   live connections and certificate trust provisioning remain deferred).
 2. Maintained KMS/envelope-encryption backend selection, independent wrapping
-   key operator custody, encrypted backup/restore, and isolated recovery proof.
+   key operator custody, encrypted backup/restore, and isolated recovery proof
+   (the `EnvelopeKmsPort` contract is pure/offline only).
 3. Durable database/API integration for instance approvals, workspace slot
    settings, per-source consent lifecycle, durable budgets/rate limits, and
    policy-lock exposure barriers (coordinated with M3 settings UI ownership).
