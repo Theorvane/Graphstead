@@ -111,14 +111,26 @@ cannot be overwritten by rejected or stale local operations.
 Dedicated unit, negative and test-only in-memory mutation-control tests live in
 `tests/collaboration-client.mjs` and run without Docker or live backend services.
 Fake storage, fake `IDBFactory`, fake Web Locks and fake `BroadcastChannel` hubs
-provide deterministic unit evidence only; they are not real browser IndexedDB/Web
-Locks integration or live PostgreSQL/Neo4j/S3/WSS acceptance.
+provide deterministic unit evidence only; they are not live PostgreSQL/Neo4j/S3/WSS
+acceptance.
+
+A separate `tests/collaboration-outbox-browser.mjs` bundles the real
+`collaboration-outbox.ts`, `collaboration-tabs.ts` and
+`collaboration-outbox-service.ts` modules into a temporary loopback scratch
+directory and drives real headless Chromium. It verifies full-page-reload real
+IndexedDB durability for lossless BOM/CRLF/Unicode payloads and idempotency keys;
+two-tab real Web Locks exclusion, release handoff and crashed-owner takeover;
+real BroadcastChannel opacity and absent-API fallbacks; mid-flush and restore
+epoch invalidation retaining recoverable bytes across real IndexedDB reloads; and
+default-OFF/viewer/awareness guards. Its transport acknowledgements are synthetic,
+so it does not replace live WSS/backend or full-stack acceptance evidence.
 
 Remaining blockers before `#25` or `#46` can close or enable in production:
 
 - **#25**: verified server-derived account/workspace/session-context lifecycle
-  contract, real browser multi-tab/IndexedDB + live WSS acceptance, rich-block
-  transaction mapping, and C3 operational enablement review.
+  contract, live WSS acceptance (local real Chromium IndexedDB/Web Locks/
+  BroadcastChannel is verified separately), rich-block transaction mapping, and
+  C3 operational enablement review.
 - **#46**: server-side awareness protocol, explicit opt-in consent UX, viewer
   visibility policy, non-persistence proof and separate security review.
 
