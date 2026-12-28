@@ -171,6 +171,7 @@ export function useChatSessions({
   const selectionSeqRef = useRef(0);
   const intendedSessionIdRef = useRef<string | null>(null);
   const deletedActiveSidRef = useRef<string | null>(null);
+  const detailTargetIdRef = useRef<string | null>(null);
   const listAbortRef = useRef<AbortController | null>(null);
   const detailAbortRef = useRef<AbortController | null>(null);
   const activeSessionRef = useRef<ChatSessionMeta | null>(null);
@@ -296,6 +297,7 @@ export function useChatSessions({
     listAbortRef.current = null;
     detailAbortRef.current?.abort();
     detailAbortRef.current = null;
+    detailTargetIdRef.current = null;
     detailLoadingRef.current = false;
     setSessions([]);
     activeSessionRef.current = null;
@@ -335,6 +337,7 @@ export function useChatSessions({
       detailAbortRef.current?.abort();
       const ctrl = new AbortController();
       detailAbortRef.current = ctrl;
+      detailTargetIdRef.current = sid;
       detailLoadingRef.current = true;
       setDetailLoading(true);
       setError("");
@@ -397,6 +400,7 @@ export function useChatSessions({
       } finally {
         if (epoch === epochRef.current && seq === detailSeqRef.current) {
           detailAbortRef.current = null;
+          detailTargetIdRef.current = null;
           detailLoadingRef.current = false;
           setDetailLoading(false);
         }
@@ -534,8 +538,9 @@ export function useChatSessions({
       try {
         await api(`/agent/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
         if (epoch !== epochRef.current) return false;
+        const wasActive = activeSessionRef.current?.id === sid;
         setSessions((prev) => prev.filter((s) => s.id !== sid));
-        if (activeSessionRef.current?.id === sid) {
+        if (wasActive) {
           activeSessionRef.current = null;
           if (detailLoadingRef.current || intendedSessionIdRef.current !== sid) {
             deletedActiveSidRef.current = sid;
@@ -547,9 +552,21 @@ export function useChatSessions({
         if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
           writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
         }
+        if (detailTargetIdRef.current === sid) {
+          detailSeqRef.current++;
+          detailAbortRef.current?.abort();
+          detailAbortRef.current = null;
+          detailTargetIdRef.current = null;
+          detailLoadingRef.current = false;
+          setDetailLoading(false);
+          if (wasActive) {
+            deletedActiveSidRef.current = null;
+            setTranscriptResetVersion((version) => version + 1);
+          }
+        }
         if (intendedSessionIdRef.current === sid) {
           selectionSeqRef.current++;
-          intendedSessionIdRef.current = null;
+          intendedSessionIdRef.current = activeSessionRef.current?.id ?? null;
         }
         return true;
       } catch (err) {
@@ -559,8 +576,9 @@ export function useChatSessions({
             ? (err as { status?: number }).status
             : 0;
         if (status === 404) {
+          const wasActive = activeSessionRef.current?.id === sid;
           setSessions((prev) => prev.filter((s) => s.id !== sid));
-          if (activeSessionRef.current?.id === sid) {
+          if (wasActive) {
             activeSessionRef.current = null;
             if (detailLoadingRef.current || intendedSessionIdRef.current !== sid) {
               deletedActiveSidRef.current = sid;
@@ -572,9 +590,21 @@ export function useChatSessions({
           if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
             writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
           }
+          if (detailTargetIdRef.current === sid) {
+            detailSeqRef.current++;
+            detailAbortRef.current?.abort();
+            detailAbortRef.current = null;
+            detailTargetIdRef.current = null;
+            detailLoadingRef.current = false;
+            setDetailLoading(false);
+            if (wasActive) {
+              deletedActiveSidRef.current = null;
+              setTranscriptResetVersion((version) => version + 1);
+            }
+          }
           if (intendedSessionIdRef.current === sid) {
             selectionSeqRef.current++;
-            intendedSessionIdRef.current = null;
+            intendedSessionIdRef.current = activeSessionRef.current?.id ?? null;
           }
           setError("expired");
           return true;
@@ -605,6 +635,7 @@ export function useChatSessions({
     detailSeqRef.current++;
     detailAbortRef.current?.abort();
     detailAbortRef.current = null;
+    detailTargetIdRef.current = null;
     activeSessionRef.current = null;
     deletedActiveSidRef.current = null;
     setActiveSession(null);

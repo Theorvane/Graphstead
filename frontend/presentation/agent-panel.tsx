@@ -215,6 +215,8 @@ export function AgentPanel({
     pending,
   } = chat;
   const input = useRef<HTMLTextAreaElement>(null);
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
   const title = sessions.activeSession?.title || messages[0]?.prompt || t("agent.newChat");
   const activeSessionId = sessions.activeSession?.id ?? "";
   const activePending = activeSessionId ? sessions.pendingDescriptorFor(activeSessionId) : null;
@@ -525,10 +527,25 @@ export function AgentPanel({
         },
       );
       if (!stillCurrent()) return;
-      sessions.clearPending(sid, pendingEntry.id);
-      setMessages((prev) => prev.filter((m) => m.turnId !== pendingEntry.id));
       if (recovered?.session) sessions.commitMeta(recovered.session);
-      await sessions.openSession(sid);
+      const reopened = await sessions.openSession(sid);
+      if (!reopened) return;
+      const recoverySelection = sessions.getSelection();
+      await new Promise<void>((resolve) => setTimeout(() => resolve(), 0));
+      const ctxNow = sessions.getContext();
+      const selNow = sessions.getSelection();
+      if (
+        ctxNow.userId !== before.userId ||
+        ctxNow.workspaceId !== before.workspaceId ||
+        ctxNow.epoch !== before.epoch ||
+        ctxNow.active?.id !== sid ||
+        selNow.seq !== recoverySelection.seq ||
+        selNow.sid !== sid ||
+        pending.current !== null
+      ) {
+        return;
+      }
+      sessions.clearPending(sid, pendingEntry.id);
     } catch (err) {
       if (!stillCurrent()) return;
       const status =
@@ -610,6 +627,7 @@ export function AgentPanel({
   }
 
   async function executeAgent(action?: AgentActionType, explicitPrompt?: string) {
+    const submittedPrompt = prompt;
     const text = (explicitPrompt ?? prompt).trim();
     if (running || pending.current) return;
     if (!text && !action) return;
@@ -753,10 +771,10 @@ export function AgentPanel({
       let localRetryMatched = false;
       if (
         existingPending &&
-        serverPending &&
-        serverPending.status === "pending_projection" &&
-        existingPending.id === serverPending.id &&
-        existingPending.rev === serverPending.rev
+        (serverPending === null ||
+          (serverPending.status === "pending_projection" &&
+            existingPending.id === serverPending.id &&
+            existingPending.rev === serverPending.rev))
       ) {
         const retryFingerprint =
           existingPending.rev === revAtStart
@@ -809,8 +827,6 @@ export function AgentPanel({
             cleanupUnstarted();
             return;
           }
-          sessions.clearPending(sidAtStart, recoverId);
-          setMessages((prev) => prev.filter((m) => m.turnId !== recoverId));
           if (recovered?.session) sessions.commitMeta(recovered.session);
           const reopened = await sessions.openSession(sidAtStart);
           if (!reopened) {
@@ -834,8 +850,9 @@ export function AgentPanel({
             cleanupUnstarted();
             return;
           }
+          sessions.clearPending(sidAtStart, recoverId);
           if (localRetryMatched) {
-            setPrompt("");
+            if (promptRef.current === submittedPrompt) setPrompt("");
             cleanupUnstarted();
             return;
           }
@@ -857,7 +874,17 @@ export function AgentPanel({
             err && typeof err === "object" && "status" in err
               ? (err as { status?: number }).status
               : 0;
-          if (status === 404 && !recoverServer) {
+          const activeNow = sessions.getContext().active;
+          const loaded = sessions.loadedMessages;
+          const transcriptHasTurn =
+            loaded !== null &&
+            loaded.sessionId === sidAtStart &&
+            loaded.items.some(
+              (m) => m.turn_id === recoverId || (m.role === "user" && m.content === requestText),
+            );
+          const canClearLocal =
+            !recoverServer && (activeNow?.rev ?? revAtStart) === recoverRev && !transcriptHasTurn;
+          if (status === 404 && !recoverServer && canClearLocal) {
             sessions.clearPending(sidAtStart, recoverId);
             setMessages((prev) => prev.filter((m) => m.turnId !== recoverId));
           } else {
@@ -909,7 +936,8 @@ export function AgentPanel({
         ...prev.filter((m) => !(m.turnId === turnId && (m.optimistic || m.error))),
         userMsg,
       ]);
-      if (!actionAtStart || !explicitPrompt) setPrompt("");
+      if ((!actionAtStart || !explicitPrompt) && promptRef.current === submittedPrompt)
+        setPrompt("");
       const wireBody = Object.freeze({ ...baseBody, turn_id: turnId });
       try {
         const res = await api<AgentRunResponse>("/agent/run", {
