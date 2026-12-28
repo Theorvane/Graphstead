@@ -163,13 +163,18 @@ promotion, title/net-identical/read-set/observer/host-owned transaction controls
 stale-generation stop/replace/revocation/factory-reentry/cleanup-failure fences,
 two independent browser contexts exchanging encoded Yjs updates (including
 same-point insertion and local-only undo), fresh post-reload state snapshots, and
-a missing-Playwright child run that exits nonzero with no leftover temp dirs or
-browser processes. No production `frontend/` change was required.
+a missing-Playwright child run using an absent path inside the parent's private
+scratch directory that exits nonzero with no leftover temp dirs or browser
+processes; partial or probe runs fail closed unless the exact expected check
+counts are published. No production `frontend/` change was required.
 
-Remaining gates are unchanged: `#25` stays open for a server-derived
-identity/session-context lifecycle contract, live WSS/backend real-service
-acceptance, complete rich-block source mapping/renderer lifecycle and C3
-operational enablement; `#46` stays open for the server-side awareness protocol,
-explicit opt-in consent UX, viewer policy, non-persistence proof and separate
-security review. No live backend, Docker, provider/model call, approval, merge,
-enablement or deployment was performed, and all C2 flags remain default-OFF.
+Tracking note: GitHub reports `#25` closed as completed on
+`2026-12-28T21:59:54Z`, while `#46` remains open. This verification does not
+establish the remaining server-derived identity/session-context lifecycle
+contract, live WSS/backend real-service acceptance, complete rich-block source
+mapping/renderer lifecycle, or C3 operational enablement gates; those outstanding
+gates still require maintainer tracking in the appropriate open issue or
+follow-up. `#46` remains open for the server-side awareness protocol, explicit
+opt-in consent UX, viewer policy, non-persistence proof and separate security
+review. No live backend, Docker, provider/model call, approval, merge, enablement
+or deployment was performed, and all C2 flags remain default-OFF.

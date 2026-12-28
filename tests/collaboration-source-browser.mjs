@@ -96,7 +96,17 @@ const contexts = [];
 const pages = [];
 const pageErrors = [];
 let checks = 0;
+let fixedHeadChecks = 0;
 const scenarioCounts = {};
+const expectedScenarioCounts = {
+  "a-lossless-markdown-slice": 12,
+  "b-peer-preserving-undo-isolation": 13,
+  "c-async-lifecycle-fences": 12,
+  "d-two-context-convergence": 8,
+  "e-fresh-state-and-missing-playwright": 4,
+};
+const expectedFixedChecks = 7;
+const expectedTotalChecks = 56;
 const check = (label, condition) => {
   assert.ok(condition, label);
   checks++;
@@ -166,6 +176,8 @@ try {
   });
   origin = `http://127.0.0.1:${server.address().port}`;
   const { chromium } = await import(process.env.GRAPHSTEAD_PLAYWRIGHT_MODULE || "playwright");
+  if (process.env.GRAPHSTEAD_SOURCE_BROWSER_PROBE === "1")
+    throw new Error("Unexpected Playwright import success during missing-module probe");
   browser = await chromium.launch({
     headless: true,
     ...(process.env.GRAPHSTEAD_CHROMIUM ? { executablePath: process.env.GRAPHSTEAD_CHROMIUM } : {}),
@@ -209,6 +221,7 @@ try {
     "real browser exposes base64 codecs",
     environment.atob === "function" && environment.btoa === "function",
   );
+  fixedHeadChecks = checks;
 
   // (a) Lossless Markdown slice fidelity in real Chromium.
   const beforeA = checks;
@@ -479,8 +492,7 @@ try {
       b.merge(initialUpdate);
       a.edit({ from: 13, to: 13, insert: "!" });
       if (undone) a.undo.undo();
-      const stack = undone ? a.undo.redoStack : a.undo.undoStack;
-      const item = stack[0];
+      const item = (undone ? a.undo.redoStack : a.undo.undoStack)[0];
       const plan = new c.AnchoredSourceTransaction(
         a,
         [{ from: 7, to: 13, insert: "TARGET" }],
@@ -492,8 +504,9 @@ try {
       reentrantPeerMerge(a, c.Y.encodeStateAsUpdate(b.doc));
       const applied = plan.apply();
       const bodyAfter = a.body.toString();
-      const stackLength = stack.length;
-      const sameItem = stack[0] === item;
+      const liveStack = undone ? a.undo.redoStack : a.undo.undoStack;
+      const stackLength = liveStack.length;
+      const sameItem = liveStack[0] === item;
       const originsRemoteOnly =
         origins.length > 0 && origins.every((origin) => origin === a.remoteOrigin);
       let historyOutcome;
@@ -678,6 +691,8 @@ try {
     changedA.merge(initialUpdate);
     changedB.merge(initialUpdate);
     changedB.edit({ from: 0, to: 4, insert: "READ" });
+    const changedOrigins = [];
+    changedA.doc.on("update", (_update, origin) => changedOrigins.push(origin));
     const mutate = (transaction) => {
       changedA.doc.off("beforeTransaction", mutate);
       transaction.origin = changedA.localOrigin;
@@ -685,6 +700,9 @@ try {
     };
     changedA.doc.on("beforeTransaction", mutate);
     const changedApplied = changedA.editBatch([{ from: 7, to: 13, insert: "TARGET" }]);
+    const changedOriginsRemoteOnly =
+      changedOrigins.length > 0 &&
+      changedOrigins.every((origin) => origin === changedA.remoteOrigin);
     const changedBody = changedA.body.toString();
     const changedUndo = changedA.undo.undoStack.length;
     changedA.undo.undo();
@@ -713,6 +731,7 @@ try {
       readUndoneBody,
       readRedoneBody,
       changedApplied,
+      changedOriginsRemoteOnly,
       changedBody,
       changedUndo,
       changedAfterUndo,
@@ -778,6 +797,7 @@ try {
   check(
     "scenario b declined admission restores remote attribution even after listener origin mutation",
     taintResults.changedApplied === false &&
+      taintResults.changedOriginsRemoteOnly &&
       taintResults.changedBody === "READ | target" &&
       taintResults.changedUndo === 0 &&
       taintResults.changedAfterUndo === "READ | target",
@@ -847,18 +867,18 @@ try {
       await Promise.resolve();
       await nextMacrotask();
       const settledBeforeReady = stopSettled;
+      if (useMacrotask) await nextMacrotask();
+      ready.resolve(handle);
+      await Promise.resolve();
+      const redactedAtFirstContinuation = handle.source === "";
       if (useMacrotask) {
         await nextMacrotask();
-        ready.resolve(handle);
-        await nextMacrotask();
       } else {
-        ready.resolve(handle);
         await Promise.resolve();
         await Promise.resolve();
         await nextMacrotask();
       }
       const settledBeforePurge = stopSettled;
-      const redactedBeforePurge = handle.source === "";
       purge.resolve();
       await stop;
       const outcome = await pending;
@@ -874,7 +894,7 @@ try {
         currentAfterStop,
         cancelAfterStop,
         settledBeforePurge,
-        redactedBeforePurge,
+        redactedAtFirstContinuation,
         outcome,
         viewsAfterStop,
         closed: handle.closed,
@@ -1096,8 +1116,8 @@ try {
         result.factoryCalls === 1,
     );
     check(
-      `scenario c stale ${tick} handle is redacted synchronously, quarantined and cleaned once`,
-      result.redactedBeforePurge &&
+      `scenario c stale ${tick} handle is redacted at first continuation before purge completes, quarantined and cleaned once`,
+      result.redactedAtFirstContinuation &&
         JSON.stringify(result.viewsAfterStop) === JSON.stringify([null]) &&
         result.closed === 1 &&
         result.invalidated === 1 &&
@@ -1488,7 +1508,7 @@ try {
   );
   if (!process.env.GRAPHSTEAD_SOURCE_BROWSER_PROBE) {
     const beforeProbeDirs = scratchDirs();
-    const missingModule = join(tmpdir(), "graphstead-missing-playwright-module.mjs");
+    const missingModule = join(scratch, "missing-playwright-module.mjs");
     const probe = spawnSync(process.execPath, [fileURLToPath(import.meta.url)], {
       cwd: root,
       env: {
@@ -1500,11 +1520,13 @@ try {
       timeout: 60000,
     });
     const afterProbeDirs = scratchDirs();
+    const probeStderr = probe.stderr || "";
     check(
-      "scenario e missing Playwright module exits nonzero with module error",
+      "scenario e missing Playwright module exits nonzero with module error for absent scratch path",
       probe.status !== 0 &&
         probe.status !== null &&
-        /ERR_MODULE_NOT_FOUND|Cannot find (module|package)/.test(probe.stderr || ""),
+        probeStderr.includes("ERR_MODULE_NOT_FOUND") &&
+        probeStderr.includes(missingModule),
     );
     check(
       "scenario e missing Playwright path leaves zero leftover temp dirs",
@@ -1539,6 +1561,23 @@ check(
   "teardown removed scratch directory and left zero matching temp artifacts",
   !existsSync(scratch) && JSON.stringify(scratchDirs()) === JSON.stringify(baselineScratchDirs),
 );
+const scenarioCheckCount = Object.values(scenarioCounts).reduce((sum, count) => sum + count, 0);
+const fixedChecks = checks - scenarioCheckCount;
+const expectedScenarioNames = Object.keys(expectedScenarioCounts);
+const actualScenarioNames = Object.keys(scenarioCounts);
+const scenarioCountsMatch =
+  actualScenarioNames.length === expectedScenarioNames.length &&
+  expectedScenarioNames.every((name) => scenarioCounts[name] === expectedScenarioCounts[name]);
+if (
+  fixedHeadChecks !== 4 ||
+  fixedChecks !== expectedFixedChecks ||
+  checks !== expectedTotalChecks ||
+  !scenarioCountsMatch
+) {
+  throw new Error(
+    `Incomplete source browser verification: checks=${checks} fixed=${fixedChecks} scenarios=${JSON.stringify(scenarioCounts)}`,
+  );
+}
 console.log(
   JSON.stringify({
     checks,
