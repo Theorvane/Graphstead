@@ -32,18 +32,48 @@ services:
       - s3:/data
       - ./secrets/s3.json:/etc/wiki-s3.json:ro
     mem_limit: 512m
+  redis:
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    restart: unless-stopped
+    env_file:
+      - ./secrets/redis.env
+    command:
+      - sh
+      - -c
+      - |
+        case "$$REDIS_PASSWORD" in
+          ''|*[!0-9a-f]*) echo 'Invalid REDIS_PASSWORD' >&2; exit 1 ;;
+        esac
+        if [ "$${#REDIS_PASSWORD}" -ne 64 ]; then echo 'Invalid REDIS_PASSWORD length' >&2; exit 1; fi
+        umask 077
+        printf 'requirepass %s\nprotected-mode yes\nappendonly yes\nappendfsync everysec\nsave ""\nmaxmemory 128mb\nmaxmemory-policy noeviction\ndir /data\n' "$$REDIS_PASSWORD" > /tmp/redis.conf
+        chown redis:redis /tmp/redis.conf
+        exec docker-entrypoint.sh redis-server /tmp/redis.conf
+    volumes: ["redis:/data"]
+    networks: [chat]
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
   app:
     build: .
     restart: unless-stopped
-    env_file: .env
+    env_file:
+      - .env
+      - ./secrets/redis.env
     environment:
       DB_HOST: db
       GRAPH_HOST: graph
+      REDIS_HOST: redis
+      REDIS_PORT: '6379'
       S3_ENDPOINT: http://objects:9000
       MODEL_CACHE: /models
       HF_HUB_DISABLE_TELEMETRY: '1'
       DO_NOT_TRACK: '1'
     volumes: ["models:/models"]
+    networks: [default, chat]
     depends_on:
       db:
         condition: service_healthy
@@ -79,3 +109,7 @@ volumes:
   neo:
   s3:
   models:
+  redis:
+networks:
+  chat:
+    internal: true

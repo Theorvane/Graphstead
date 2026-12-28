@@ -172,6 +172,7 @@ try {
     check(`${width} ${theme} keyboard copy remains permission-validated`,await page.evaluate(()=>window.fixture.calls.filter(c=>c.path==='/notes/alpha').length>=2));
     await page.screenshot({path:`test-results/m3-search/isolated/${width}-${theme}-content.png`});
   }
+  await page.evaluate(()=>localStorage.setItem('graphstead-lang','en'));
   await page.goto(origin+'/workspace');await page.locator('#app').waitFor();
   await page.keyboard.press('Control+k');await input.waitFor();check('actual workspace CtrlK opens focused command search',await input.evaluate(n=>n===document.activeElement));
   await input.fill('Alpha');await input.press('Enter');await page.locator('#blocks').waitFor();

@@ -22,6 +22,7 @@ import type {
   InstalledPlugin,
   JevPolicy,
   Note,
+  NotePermissions,
   NoteSummary,
   Policy,
   SharedNoteSummary,
@@ -37,6 +38,7 @@ import { useTranslation } from "react-i18next";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Toggle from "@radix-ui/react-toggle-group";
 import * as Menu from "@radix-ui/react-dropdown-menu";
+import * as ContextMenu from "@radix-ui/react-context-menu";
 import * as Tabs from "@radix-ui/react-tabs";
 import * as Switch from "@radix-ui/react-switch";
 import { setNonce } from "get-nonce";
@@ -53,6 +55,7 @@ import { ObsidianGraph } from "./obsidian-graph";
 import { CommandPalettePanel, type PaletteCommand } from "./command-palette";
 import { PluginMarketplacePanel } from "./plugin-marketplace";
 import { AgentPanel, AgentSettingsSection, useAgentChat } from "./agent-panel";
+import { useChatSessions } from "./use-chat-sessions";
 import { CreateDatabasePanel, DatabaseView } from "./database-view";
 import {
   BUILTIN_TEMPLATES,
@@ -68,6 +71,40 @@ import { IconPickerMenu, PageCoverBanner } from "./page-cover";
 import { DesignSystem, useThemePreset } from "./design-system";
 import { SubpageStrip, WikiLinkPickerPanel } from "./wikilink-picker";
 import { AdminAuthSection, McpTokensSection } from "./admin-mcp-sections";
+import { TrashPanel } from "./trash-dialog";
+import { VersionHistoryPanel, type VersionSnapshot } from "./version-history";
+import { useShareScope } from "./use-share-scope";
+import { PageActionsDialog } from "./page-actions-dialog";
+import {
+  resolvePageActions,
+  type PageActionContext,
+  type PageActionId,
+  type PageActionSurface,
+  type PageActionTargetKind,
+} from "../domain/page-actions";
+import { validatePermissions } from "../domain/share-scope";
+import { useNavigation } from "./use-navigation";
+import { NavigationSettingsSection } from "./navigation-settings";
+import { SettingsSearch } from "./settings-search";
+import { MAX_PINNED_NOTES, RECENT_PREVIEW_COUNT } from "../domain/navigation";
+import {
+  closeOtherSessionTabs,
+  closeSessionTab,
+  dropClosedTabId,
+  emptySessionTabs,
+  openSessionTab,
+  popReopenTabId,
+  pruneSessionTabs,
+  togglePinSessionTab,
+  type SessionTabsState,
+} from "../domain/session-tabs";
+import type { SectionId } from "../contracts/wiki";
+import type { SettingEntry, SettingsCapabilities, SettingsTab } from "../domain/settings-index";
+import {
+  WorkspaceGeneralSection,
+  WorkspacePeopleSection,
+  WorkspaceScopeBadge,
+} from "./workspace-settings";
 import { canReparent, pageRows } from "./page-tree";
 import { currentLanguage, setLanguage, type Language } from "./i18n";
 import { createWorkspaceService } from "../application/workspace-service";
@@ -127,6 +164,7 @@ function Segment({
 function Modal({
   open,
   onOpenChange,
+  onEscapeKeyDown,
   title,
   className = "dlg",
   onCloseFocus,
@@ -134,6 +172,7 @@ function Modal({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onEscapeKeyDown?: (e: KeyboardEvent) => void;
   title: string;
   className?: string;
   onCloseFocus?: () => boolean;
@@ -152,6 +191,7 @@ function Modal({
           className={"radix-content " + className}
           onEscapeKeyDown={(e) => {
             if (isComposing(e)) e.preventDefault();
+            onEscapeKeyDown?.(e);
           }}
           onCloseAutoFocus={(e) => {
             e.preventDefault();
@@ -351,7 +391,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [sharedNotes, setSharedNotes] = useState<SharedNoteSummary[]>([]),
     [sharedClosed, setSharedClosed] = useState(true),
     [shareOpen, setShareOpen] = useState(false),
-    [shareDefaultTab, setShareDefaultTab] = useState<"note" | "workspace">("note"),
+    [shareDefaultScope, setShareDefaultScope] = useState<"note" | "workspace">("note"),
+    [shareInitialTab, setShareInitialTab] = useState<"share" | "publish">("share"),
+    [shareRefreshKey, setShareRefreshKey] = useState(0),
     [moveTarget, setMoveTarget] = useState<NoteSummary | null>(null),
     [draggedNoteId, setDraggedNoteId] = useState<string | null>(null),
     [dropTargetId, setDropTargetId] = useState<string | "__root__" | null>(null),
@@ -367,7 +409,21 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       index: -1,
     }),
     [unlinkedMentions, setUnlinkedMentions] = useState<Citation[]>([]),
-    [openTabs, setOpenTabs] = useState<{ id: string; title: string; icon?: string }[]>([]),
+    [sessionTabs, setSessionTabs] = useState<SessionTabsState>(() => emptySessionTabs()),
+    [recentAllOpen, setRecentAllOpen] = useState(false),
+    [clearEpochNum, setClearEpochNum] = useState(0),
+    [settingsSearchQuery, setSettingsSearchQuery] = useState(""),
+    [settingsSearchComposing, setSettingsSearchComposing] = useState(false),
+    [pendingSettingJump, setPendingSettingJump] = useState<{
+      id: string;
+      tab: SettingsTab;
+      nestedTab?: "members" | "groups";
+      serial: number;
+    } | null>(null),
+    [peopleSubTabReq, setPeopleSubTabReq] = useState<{
+      tab: "members" | "groups";
+      serial: number;
+    } | null>(null),
     [databases, setDatabases] = useState<DatabaseSummary[]>([]),
     [activeDatabase, setActiveDatabase] = useState<DatabaseDetail | null>(null),
     [createDbOpen, setCreateDbOpen] = useState(false),
@@ -376,9 +432,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       action: AgentActionType;
       prompt?: string;
     } | null>(null),
-    [settingsTab, setSettingsTab] = useState<
-      "general" | "organization" | "agent" | "mcp" | "admin"
-    >("general"),
+    [settingsTab, setSettingsTab] = useState<SettingsTab>("general"),
     [pageFont, setPageFont] = useState<"sans" | "serif" | "mono">(() => {
       try {
         const saved = localStorage.getItem("graphstead-font");
@@ -419,8 +473,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [sideClosed, setSideClosed] = useState(false),
     [sideWidth, setSideWidth] = useState(268),
     [contextWidth, setContextWidth] = useState(300),
-    [pinned, setPinned] = useState(new Set<string>()),
-    [pinsClosed, setPinsClosed] = useState(true),
     [contextClosed, setContextClosed] = useState(true),
     [drawer, setDrawer] = useState(false),
     [sheet, setSheet] = useState(false),
@@ -435,6 +487,43 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [contextTab, setContextTab] = useState("agent"),
     [section, setSection] = useState(""),
     [toast, setToast] = useState(""),
+    [toastAction, setToastAction] = useState<{ label: string; run: () => void } | null>(null),
+    [trashOpen, setTrashOpen] = useState(false),
+    [historyTarget, setHistoryTarget] = useState<VersionSnapshot | null>(null),
+    [actionsTarget, setActionsTarget] = useState<{
+      surface: PageActionSurface;
+      targetKind: PageActionTargetKind;
+      noteId: string | null;
+      rev: number;
+      title: string;
+      updated: string | null;
+      sessionId: string;
+      workspaceId: string | null;
+      workspaceRole: "owner" | "editor" | "viewer" | null;
+      noteWorkspaceId?: string;
+      epoch: number;
+      serial: number;
+      localWorkspace: boolean;
+      hasVisibleSummary: boolean;
+      initialFocusId: PageActionId | null;
+    } | null>(null),
+    [actionsPerms, setActionsPerms] = useState<{
+      key: string;
+      state: "idle" | "loading" | "ready" | "error";
+      perms: NotePermissions | null;
+    }>({ key: "", state: "idle", perms: null }),
+    [actionsPermTick, setActionsPermTick] = useState(0),
+    [palettePerms, setPalettePerms] = useState<{
+      key: string;
+      state: "idle" | "loading" | "ready" | "error";
+      perms: NotePermissions | null;
+    }>({ key: "", state: "idle", perms: null }),
+    [settingsNotePerms, setSettingsNotePerms] = useState<{
+      key: string;
+      state: "idle" | "loading" | "ready" | "error";
+      perms: NotePermissions | null;
+    }>({ key: "", state: "idle", perms: null }),
+    [moveShortcutSupported, setMoveShortcutSupported] = useState(false),
     [theme, setTheme] = useState(
       () =>
         localStorage.getItem("wiki-theme") ||
@@ -446,6 +535,39 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       dirty: boolean;
     }>({ note: null, raw: "", dirty: false }),
     deepHandled = useRef(false),
+    landingConsumedWs = useRef<string | null>(null),
+    manualNavDone = useRef(false),
+    settingJumpSerial = useRef(0),
+    pendingHistory = useRef<{
+      workspaceId: string;
+      noteId: string;
+      version: number | null;
+      epoch: number;
+    } | null>(null),
+    pendingShare = useRef<{
+      workspaceId: string;
+      noteId: string;
+      epoch: number;
+    } | null>(null),
+    pendingTocAction = useRef<{
+      workspaceId: string;
+      noteId: string;
+      epoch: number;
+    } | null>(null),
+    pendingCopySource = useRef<{
+      workspaceId: string;
+      noteId: string;
+      epoch: number;
+    } | null>(null),
+    actionsSerial = useRef(0),
+    actionsAbort = useRef<AbortController | null>(null),
+    paletteAbort = useRef<AbortController | null>(null),
+    settingsNoteAbort = useRef<AbortController | null>(null),
+    mutationInFlightRef = useRef(false),
+    savingRef = useRef(false),
+    conflictRef = useRef(false),
+    actionsReturnFocusRef = useRef<HTMLElement | null>(null),
+    composingRef = useRef(false),
     jump = useRef<string | null>(null),
     toastTimer = useRef<number | undefined>(undefined),
     history = useRef(emptyHistory()),
@@ -467,8 +589,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   workspaceIdRef.current = workspaceId;
   state.current = { note, raw, dirty };
   modeRef.current = mode;
-  function notify(text: string) {
+  function notify(text: string, action?: { label: string; run: () => void }) {
     setToast(text);
+    setToastAction(action ?? null);
     clearTimeout(toastTimer.current);
     toastTimer.current = setTimeout(() => setToast(""), 6000);
   }
@@ -485,6 +608,46 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     });
   const api = client.current;
   const agentChat = useAgentChat();
+  const chatSessions = useChatSessions({
+    api,
+    authenticated: Boolean(csrf),
+    userId: user?.id ?? "",
+    workspaceId,
+  });
+  const agentSurfaceOpen =
+    view === "agent" || (contextTab === "agent" && (!contextClosed || sheet));
+  const sessionsLoadedKeyRef = useRef("");
+  const transcriptResetRef = useRef(0);
+  const agentBusyRef = useRef(false);
+  agentBusyRef.current = agentChat.running || chatSessions.mutating;
+  useEffect(() => {
+    const version = chatSessions.transcriptResetVersion;
+    if (!version || version === transcriptResetRef.current) return;
+    transcriptResetRef.current = version;
+    agentChat.setMessages([]);
+    agentChat.setExpandedSteps(new Set());
+  }, [chatSessions.transcriptResetVersion, agentChat.setMessages, agentChat.setExpandedSteps]);
+  useEffect(() => {
+    const key = csrf && user?.id && workspaceId ? `${user.id}:${workspaceId}` : "";
+    if (!key) {
+      sessionsLoadedKeyRef.current = "";
+      return;
+    }
+    if (agentSurfaceOpen && sessionsLoadedKeyRef.current !== key) {
+      sessionsLoadedKeyRef.current = key;
+      void chatSessions.loadList({ restoreActive: true });
+    }
+  }, [csrf, user?.id, workspaceId, agentSurfaceOpen, chatSessions.loadList]);
+  useEffect(() => {
+    const key = csrf && user?.id && workspaceId ? `${user.id}:${workspaceId}` : "";
+    if (!key || !agentSurfaceOpen) return;
+    const onFocus = () => {
+      if (agentBusyRef.current) return;
+      void chatSessions.revalidate();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [csrf, user?.id, workspaceId, agentSurfaceOpen, chatSessions.revalidate]);
   const [continuous, setContinuous] = useState(() => {
     try {
       return localStorage.getItem("graphstead-continuous") === "true";
@@ -505,14 +668,49 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         .then(() => fn(...args))
         .catch((e) => notify(formatError(e)));
   }
+  const nav = useNavigation({
+    api,
+    authenticated: Boolean(csrf),
+    userId: user?.id ?? "",
+    workspaceId,
+    workspaceRole,
+    clearEpoch: clearEpochNum,
+    onAccessLost: () => {
+      setWorkspaceRole(null);
+      clearContext();
+    },
+  });
+  const pinned = useMemo(() => new Set(nav.prefs.pinned_note_ids), [nav.prefs.pinned_note_ids]);
   function clearContext() {
+    setTrashOpen(false);
+    setShareOpen(false);
+    setRecentAllOpen(false);
+    setSettingsSearchQuery("");
+    setPendingSettingJump(null);
+    setActionsTarget(null);
+    actionsAbort.current?.abort();
+    paletteAbort.current?.abort();
+    settingsNoteAbort.current?.abort();
+    setPalettePerms({ key: "", state: "idle", perms: null });
+    setSettingsNotePerms({ key: "", state: "idle", perms: null });
+    setShareRefreshKey((k) => k + 1);
+    pendingHistory.current = null;
+    pendingShare.current = null;
+    pendingTocAction.current = null;
+    pendingCopySource.current = null;
+    landingConsumedWs.current = null;
+    manualNavDone.current = false;
+    clearHistoryUrl();
+    setHistoryTarget(null);
     agentChat.reset();
+    chatSessions.reset();
+    sessionsLoadedKeyRef.current = "";
     setAgentTrigger(null);
     previousView.current = "doc";
-    setPinned(new Set());
     setClosedPages(new Set());
     contextEpoch.current++;
     clearEpoch.current++;
+    setClearEpochNum((n) => n + 1);
     pendingToc.current = null;
     setPreview("");
     setMode("block");
@@ -526,7 +724,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setGraph({ nodes: [], edges: [] });
     setBacklinks([]);
     setUnlinkedMentions([]);
-    setOpenTabs([]);
+    setSessionTabs(emptySessionTabs());
     setDatabases([]);
     setActiveDatabase(null);
     setNavHistory({ stack: [], index: -1 });
@@ -542,6 +740,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   async function refresh() {
     // Navigation must not discard the shared list; only a cleared context may.
     const epoch = clearEpoch.current;
+    const requestedWsId = workspaceIdRef.current;
     const [{ notes, status, policy, jev }, wsList, sharedList, pluginList, dbList] =
       await Promise.all([
         service.refresh(),
@@ -551,6 +750,24 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         api<DatabaseSummary[]>("/databases").catch(() => [] as DatabaseSummary[]),
       ]);
     if (epoch !== clearEpoch.current) return;
+    const active = wsList.find((w) => w.id === requestedWsId) ?? wsList[0];
+    if (active && requestedWsId !== null && active.id !== requestedWsId) {
+      // Membership fallback changed workspace: discard stale lists fetched under old ID
+      // and refetch fresh data under active.id before rendering.
+      workspaceIdRef.current = active.id;
+      setWorkspaceId(active.id);
+      setWorkspaceRole(active.role);
+      setWorkspaces(wsList);
+      setNotes([]);
+      setSharedNotes([]);
+      setDatabases([]);
+      setSessionTabs(emptySessionTabs());
+      try {
+        localStorage.setItem("graphstead-workspace", active.id);
+      } catch {}
+      await refresh();
+      return;
+    }
     setNotes(notes);
     setStatus(status);
     setPolicy(policy);
@@ -559,18 +776,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setSharedNotes(sharedList);
     setInstalledPlugins(pluginList);
     setDatabases(dbList);
-    const active = wsList.find((w) => w.id === workspaceIdRef.current) ?? wsList[0];
     if (active) {
       if (workspaceIdRef.current !== active.id) {
         workspaceIdRef.current = active.id;
         setWorkspaceId(active.id);
+        setSessionTabs(emptySessionTabs());
         try {
           localStorage.setItem("graphstead-workspace", active.id);
         } catch {}
       }
       setWorkspaceRole(active.role);
     }
-    if (sharedList.length > 0) setSharedClosed(false);
+    const allowedIds = new Set<string>([
+      ...notes.map((item) => item.id),
+      ...sharedList.map((item) => item.id),
+    ]);
+    setSessionTabs((prev) => pruneSessionTabs(prev, allowedIds));
   }
   async function switchWorkspace(nextId: string) {
     if (!nextId || nextId === workspaceIdRef.current) return;
@@ -632,17 +853,107 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     await refresh();
     notify(t("pageActions.movedPageToast"));
   }
-  function openShareModal(preferredTab: "note" | "workspace") {
-    setShareDefaultTab(preferredTab);
+  const shareScope = useShareScope({
+    api,
+    authenticated: Boolean(csrf),
+    sessionIdentity: user?.id ?? "",
+    workspaceId,
+    workspaceRole,
+    noteId: note?.id ?? null,
+    noteWorkspaceId: note?.workspace_id,
+    refreshKey: shareRefreshKey,
+  });
+  function openShareModal(
+    preferredScope: "note" | "workspace",
+    preferredTab: "share" | "publish" = "share",
+  ) {
+    setShareDefaultScope(
+      preferredScope === "note" && !state.current.note?.id ? "workspace" : preferredScope,
+    );
+    setShareInitialTab(preferredTab);
     setShareOpen(true);
+  }
+  function ensureSafeBeforeMutation(
+    targetId: string | null,
+    requireCleanForOther = false,
+  ): boolean {
+    if (composingRef.current || savingRef.current) {
+      notify(t("pageActions.saveFirst"));
+      return false;
+    }
+    const isCurrent = Boolean(targetId && state.current.note?.id === targetId);
+    if (!isCurrent && !requireCleanForOther) return true;
+    const previousRaw = state.current.raw;
+    let flushed = previousRaw;
+    try {
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    } catch {
+      notify(t("pageActions.saveFirst"));
+      return false;
+    }
+    if (state.current.dirty || conflictRef.current || flushed !== previousRaw) {
+      notify(t("pageActions.saveFirst"));
+      return false;
+    }
+    return true;
+  }
+  /** Single soft-delete path for the sidebar row menu and the page menu. */
+  async function deletePage(target: { id: string | null; rev: number }) {
+    if (!target.id || mutationInFlightRef.current) return;
+    if (!ensureSafeBeforeMutation(target.id, false)) return;
+    const epoch = contextEpoch.current;
+    const wsId = workspaceIdRef.current;
+    const roleAtStart = workspaceRole;
+    if (!confirm(t("dialogs.confirmDelete"))) return;
+    if (!ensureSafeBeforeMutation(target.id, false)) return;
+    if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+    mutationInFlightRef.current = true;
+    try {
+      await api("/notes/" + target.id, { method: "DELETE", body: { rev: target.rev } });
+    } catch (err) {
+      const msg = errorMessage(err);
+      if (epoch === contextEpoch.current && wsId === workspaceIdRef.current) {
+        notify(
+          msg === "collaboration_required"
+            ? t("pageActions.collaborationBlocked")
+            : msg || t("errors.requestFailed"),
+        );
+      }
+      mutationInFlightRef.current = false;
+      return;
+    }
+    try {
+      if (epoch === contextEpoch.current && wsId === workspaceIdRef.current) {
+        if (state.current.note?.id === target.id && !state.current.dirty) {
+          setNote(null);
+          setRawState("");
+          setDirty(false);
+        }
+        await refresh();
+        if (epoch === contextEpoch.current && wsId === workspaceIdRef.current) {
+          if (roleAtStart === "owner")
+            notify(t("trash.deletedOwnerToast"), {
+              label: t("trash.open"),
+              run: () => setTrashOpen(true),
+            });
+          else notify(t("trash.deletedEditorToast"));
+        }
+      }
+    } finally {
+      mutationInFlightRef.current = false;
+    }
   }
   async function copyPageDeepLink(targetNoteId?: string | null) {
     const params = new URLSearchParams();
     if (workspaceIdRef.current) params.set("workspace", workspaceIdRef.current);
     if (targetNoteId) params.set("note", targetNoteId);
     const qs = params.toString();
-    await navigator.clipboard.writeText(`${window.location.origin}/${qs ? `?${qs}` : ""}`);
-    notify(t("share.linkCopied"));
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/${qs ? `?${qs}` : ""}`);
+      notify(`${t("share.linkCopied")} · ${t("shareClarity.copyInternalHint")}`);
+    } catch {
+      notify(t("shareClarity.copyFailed"));
+    }
   }
   function clearShareUrlFromAddressBar() {
     try {
@@ -697,13 +1008,24 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     );
   }
   async function duplicatePage(targetId: string) {
-    const res = await api<{ id: string }>(`/notes/${targetId}/duplicate`, {
-      method: "POST",
-      body: { suffix: t("editor.conflictCopySuffix") },
-    });
-    await refresh();
-    await openNote(res.id);
-    notify(t("notion.duplicatedToast"));
+    if (mutationInFlightRef.current) return;
+    if (!ensureSafeBeforeMutation(targetId, true)) return;
+    const epoch = contextEpoch.current;
+    const wsId = workspaceIdRef.current;
+    mutationInFlightRef.current = true;
+    try {
+      const res = await api<{ id: string }>(`/notes/${targetId}/duplicate`, {
+        method: "POST",
+        body: { suffix: t("editor.conflictCopySuffix") },
+      });
+      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+      await refresh();
+      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+      await openNote(res.id);
+      if (wsId === workspaceIdRef.current) notify(t("notion.duplicatedToast"));
+    } finally {
+      mutationInFlightRef.current = false;
+    }
   }
   function insertWikiLinkToNote(target: NoteSummary) {
     const link = `[[id:${target.id}|${target.title.replace(/[\\[\]]/g, "")}]]`;
@@ -950,14 +1272,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       revision?: number;
       fromHistory?: boolean;
     } = {},
-  ) {
+  ): Promise<boolean> {
     const previousRaw = state.current.raw,
       flushed = window.wikiFlushBlock?.() ?? previousRaw;
     if (
       (state.current.dirty || flushed !== previousRaw) &&
       !confirm(t("dialogs.discardBeforeNavigate"))
     )
-      return;
+      return false;
     const epoch = ++contextEpoch.current;
     try {
       const [n, g, b, a] = await Promise.all([
@@ -966,15 +1288,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         api<Backlink[]>("/backlinks/" + id),
         api<Annotations>("/notes/" + id + "/annotations"),
       ]);
-      if (epoch !== contextEpoch.current) return;
+      if (epoch !== contextEpoch.current) return false;
+      manualNavDone.current = true;
+      clearHistoryUrl();
+      setHistoryTarget(null);
       setPreview("");
       setNote(n);
-      setOpenTabs((prev) => {
-        const idx = prev.findIndex((item) => item.id === n.id);
-        const entry = { id: n.id, title: n.title, icon: n.icon };
-        if (idx >= 0) return prev.map((item, i) => (i === idx ? entry : item));
-        return [...prev.slice(-11), entry];
-      });
+      setSessionTabs((prev) => openSessionTab(prev, n.id));
+      const isLocalOpen = n.workspace_id
+        ? n.workspace_id === workspaceIdRef.current
+        : notes.some((summary) => summary.id === n.id);
+      if (isLocalOpen) nav.visit(n.id);
       setClosedPages((previous) => {
         const next = new Set(previous),
           seen = new Set<string>();
@@ -1033,6 +1357,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           );
         });
       document.getElementById("main")?.focus();
+      return true;
     } catch (error) {
       if (epoch === contextEpoch.current && losesContext(error, id, state.current.note?.id))
         clearContext();
@@ -1065,7 +1390,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       return;
     }
     setNotes((items) => items.filter((item) => item.id !== id));
-    setOpenTabs((items) => items.filter((item) => item.id !== id));
+    setSessionTabs((prev) => ({
+      open: prev.open.filter((item) => item.id !== id),
+      closed: prev.closed.filter((closedId) => closedId !== id),
+    }));
     setGraph((value) => ({
       ...value,
       nodes: value.nodes.filter((item) => item.id !== id),
@@ -1107,6 +1435,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           ? {
               ...current,
               id: saved.id,
+              workspace_id: saved.workspace_id ?? current.workspace_id,
               rev: saved.rev,
               indexed: saved.indexed,
               updated: saved.updated,
@@ -1254,16 +1583,96 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     notify(t("toasts.importedCount", { count: r.created.length }));
     if (r.created.length === 1) await openNote(r.created[0]);
   }
+  const visibleNotes = useMemo(
+    () => new Map(notes.map((summary) => [summary.id, summary])),
+    [notes],
+  );
+  savingRef.current = saving;
+  conflictRef.current = conflict;
+  useEffect(() => {
+    const start = () => {
+      composingRef.current = true;
+    };
+    const end = () => {
+      composingRef.current = false;
+    };
+    document.addEventListener("compositionstart", start, true);
+    document.addEventListener("compositionend", end, true);
+    return () => {
+      document.removeEventListener("compositionstart", start, true);
+      document.removeEventListener("compositionend", end, true);
+    };
+  }, []);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (isComposing(e)) return;
+      if (e.defaultPrevented || isComposing(e) || composingRef.current) return;
       if (!csrf) return;
+      if (historyTarget || actionsTarget) return;
       const mod = e.metaKey || e.ctrlKey;
+      const targetEl = e.target as HTMLElement | null;
+      const inEditable = Boolean(
+        targetEl?.closest(
+          'input,textarea,select,[contenteditable=""],[contenteditable="true"],[role="textbox"],.cm-editor,.ProseMirror',
+        ),
+      );
+      if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+        const isDesktopMac =
+          /Mac/i.test(navigator.platform || "") &&
+          !/iPhone|iPad|iPod/i.test(navigator.userAgent || "");
+        if (
+          e.cancelable &&
+          isDesktopMac &&
+          e.metaKey &&
+          !e.ctrlKey &&
+          !inEditable &&
+          !savingRef.current &&
+          !searchOpen &&
+          !settingsOpen &&
+          !shareOpen &&
+          !trashOpen &&
+          !paletteOpen &&
+          !moveTarget &&
+          !marketplaceOpen &&
+          !createDbOpen &&
+          !wikiLinkOpen &&
+          !e.repeat &&
+          note?.id &&
+          workspaceRole === "owner"
+        ) {
+          const summary = visibleNotes.get(note.id);
+          const wsId = workspaceIdRef.current;
+          const epoch = contextEpoch.current;
+          const noteId = note.id;
+          const explicitForeign = Boolean(note.workspace_id && wsId && note.workspace_id !== wsId);
+          if (summary && wsId && !explicitForeign) {
+            e.preventDefault();
+            void api<unknown>(`/notes/${encodeURIComponent(noteId)}/permissions`, {
+              headers: { "X-Workspace-Id": wsId },
+            })
+              .then((rawPerm) => {
+                if (
+                  epoch !== contextEpoch.current ||
+                  wsId !== workspaceIdRef.current ||
+                  state.current.note?.id !== noteId
+                ) {
+                  return;
+                }
+                const valid = validatePermissions(rawPerm, noteId);
+                if (valid && valid.admin && valid.write) {
+                  setMoveShortcutSupported(true);
+                  setMoveTarget(summary);
+                }
+              })
+              .catch(() => {});
+          }
+        }
+        return;
+      }
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();
         openCommandSearch();
       }
-      if (mod && e.key.toLowerCase() === "p") {
+      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
         setPaletteMode("commands");
         setPaletteOpen(true);
@@ -1323,15 +1732,600 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
-  }, [csrf, note, raw, dirty, searchOpen, policy, annotations, contextTab, view, compactSettings]);
+  }, [
+    csrf,
+    note,
+    raw,
+    dirty,
+    searchOpen,
+    policy,
+    annotations,
+    contextTab,
+    view,
+    compactSettings,
+    historyTarget,
+    actionsTarget,
+    settingsOpen,
+    shareOpen,
+    trashOpen,
+    paletteOpen,
+    moveTarget,
+    marketplaceOpen,
+    createDbOpen,
+    wikiLinkOpen,
+    workspaceRole,
+    visibleNotes,
+  ]);
+  function clearHistoryUrl() {
+    const params = new URLSearchParams(location.search);
+    if (params.has("history") || params.has("version")) {
+      params.delete("history");
+      params.delete("version");
+      const qs = params.toString();
+      window.history.replaceState(
+        null,
+        "",
+        location.pathname + (qs ? "?" + qs : "") + location.hash,
+      );
+    }
+  }
+  function closeVersionHistory() {
+    pendingHistory.current = null;
+    setHistoryTarget(null);
+    clearHistoryUrl();
+  }
+  function historyGuardMessage(target?: VersionSnapshot | null): string | null {
+    if (composingRef.current) return t("history.dirtyGuard");
+    const active = state.current.note;
+    const wsId = workspaceIdRef.current;
+    if (!active?.id || !wsId || workspaceRole !== "owner") return t("history.ownerOnly");
+    if (active.workspace_id && active.workspace_id !== wsId) return t("history.ownerOnly");
+    if (target) {
+      if (
+        target.workspaceId !== wsId ||
+        target.noteId !== active.id ||
+        target.rev !== active.rev ||
+        target.epoch !== contextEpoch.current
+      ) {
+        return t("history.errorStale");
+      }
+    }
+    const previousRaw = state.current.raw,
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    if (state.current.dirty || flushed !== previousRaw || conflict) {
+      return t("history.dirtyGuard");
+    }
+    return null;
+  }
+  async function openVersionHistory(
+    targetNote?: EditorDocument | null,
+    initialVersion?: number | null,
+  ) {
+    const active = targetNote ?? state.current.note;
+    const wsId = workspaceIdRef.current;
+    const epoch = contextEpoch.current;
+    if (!active?.id || !wsId) return;
+    if (workspaceRole !== "owner") {
+      notify(t("history.ownerOnly"));
+      return;
+    }
+    if (composingRef.current) {
+      notify(t("history.dirtyGuard"));
+      return;
+    }
+    const previousRaw = state.current.raw,
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    if (state.current.dirty || flushed !== previousRaw || conflict) {
+      notify(t("history.dirtyGuard"));
+      return;
+    }
+    if (active.workspace_id && active.workspace_id !== wsId) {
+      notify(t("history.ownerOnly"));
+      return;
+    }
+    if (!active.workspace_id) {
+      try {
+        const perm = await api<NotePermissions>(
+          `/notes/${encodeURIComponent(active.id)}/permissions`,
+        );
+        if (
+          epoch !== contextEpoch.current ||
+          workspaceIdRef.current !== wsId ||
+          state.current.note?.id !== active.id ||
+          state.current.note?.rev !== active.rev
+        ) {
+          return;
+        }
+        if (!perm.admin) {
+          notify(t("history.ownerOnly"));
+          return;
+        }
+      } catch {
+        if (epoch === contextEpoch.current) notify(t("history.ownerOnly"));
+        return;
+      }
+    }
+    setHistoryTarget({
+      workspaceId: wsId,
+      noteId: active.id,
+      rev: active.rev,
+      title: active.title,
+      body: flushed,
+      epoch,
+      initialVersion: initialVersion ?? null,
+    });
+  }
+  useEffect(() => {
+    const pending = pendingHistory.current;
+    if (!pending) return;
+    if (pending.epoch !== contextEpoch.current || pending.workspaceId !== workspaceId) {
+      pendingHistory.current = null;
+      clearHistoryUrl();
+      return;
+    }
+    if (!note?.id || note.id !== pending.noteId) return;
+    pendingHistory.current = null;
+    if (workspaceRole !== "owner") {
+      clearHistoryUrl();
+      notify(t("history.ownerOnly"));
+      return;
+    }
+    void safe(() => openVersionHistory(note, pending.version))();
+  }, [note, workspaceId, workspaceRole, raw]);
+  useEffect(() => {
+    const pending = pendingShare.current;
+    if (!pending) return;
+    if (pending.epoch !== contextEpoch.current || pending.workspaceId !== workspaceId) {
+      pendingShare.current = null;
+      return;
+    }
+    if (!note?.id || note.id !== pending.noteId) return;
+    pendingShare.current = null;
+    openShareModal("note", "share");
+  }, [note, workspaceId]);
+  useEffect(() => {
+    const pending = pendingTocAction.current;
+    if (!pending) return;
+    if (pending.epoch !== contextEpoch.current || pending.workspaceId !== workspaceId) {
+      pendingTocAction.current = null;
+      return;
+    }
+    if (!note?.id || note.id !== pending.noteId) return;
+    pendingTocAction.current = null;
+    setView("doc");
+    setFocusMode(false);
+    setContextTab("toc");
+    if (matchMedia("(max-width:699px)").matches) setSheet(true);
+    else setContextClosed(false);
+  }, [note, workspaceId]);
+  useEffect(() => {
+    const pending = pendingCopySource.current;
+    if (!pending) return;
+    if (pending.epoch !== contextEpoch.current || pending.workspaceId !== workspaceId) {
+      pendingCopySource.current = null;
+      return;
+    }
+    if (!note?.id || note.id !== pending.noteId) return;
+    pendingCopySource.current = null;
+    openPageActions("header", note, null, "page.copySource");
+  }, [note, workspaceId]);
+  const actionsKey =
+    actionsTarget && actionsTarget.targetKind === "saved" && actionsTarget.noteId
+      ? `${actionsTarget.epoch}:${actionsTarget.workspaceId ?? ""}:${actionsTarget.noteId}:${actionsTarget.serial}:${actionsPermTick}`
+      : "";
+  useEffect(() => {
+    actionsAbort.current?.abort();
+    if (!actionsTarget || actionsTarget.targetKind !== "saved" || !actionsTarget.noteId) {
+      setActionsPerms({ key: "", state: "idle", perms: null });
+      return;
+    }
+    const ctrl = new AbortController();
+    actionsAbort.current = ctrl;
+    const reqKey = actionsKey;
+    const nid = actionsTarget.noteId;
+    const wsId = actionsTarget.workspaceId;
+    setActionsPerms({ key: reqKey, state: "loading", perms: null });
+    const run = async () => {
+      try {
+        const rawPerm = await api<unknown>(`/notes/${encodeURIComponent(nid)}/permissions`, {
+          signal: ctrl.signal,
+          headers: wsId ? { "X-Workspace-Id": wsId } : undefined,
+        });
+        if (ctrl.signal.aborted) return;
+        const valid = validatePermissions(rawPerm, nid);
+        if (!valid || !valid.read) {
+          setActionsPerms({ key: reqKey, state: "error", perms: null });
+          return;
+        }
+        setActionsPerms({ key: reqKey, state: "ready", perms: valid });
+      } catch (err) {
+        if (ctrl.signal.aborted) return;
+        if (accessFailure(err)) {
+          setActionsTarget(null);
+          clearContext();
+          return;
+        }
+        setActionsPerms({ key: reqKey, state: "error", perms: null });
+      }
+    };
+    void run();
+    return () => {
+      ctrl.abort();
+    };
+  }, [actionsKey, actionsTarget, api]);
+  const palettePermKey =
+    paletteOpen && note?.id && workspaceId
+      ? `${user?.id ?? ""}:${workspaceId}:${workspaceRole ?? "none"}:${note.id}:${note.rev}`
+      : "";
+  useEffect(() => {
+    paletteAbort.current?.abort();
+    if (!paletteOpen || !note?.id || !workspaceId) {
+      setPalettePerms({ key: "", state: "idle", perms: null });
+      return;
+    }
+    const ctrl = new AbortController();
+    paletteAbort.current = ctrl;
+    const reqKey = palettePermKey;
+    const nid = note.id;
+    const wsId = workspaceId;
+    setPalettePerms({ key: reqKey, state: "loading", perms: null });
+    void api<unknown>(`/notes/${encodeURIComponent(nid)}/permissions`, {
+      signal: ctrl.signal,
+      headers: { "X-Workspace-Id": wsId },
+    })
+      .then((rawPerm) => {
+        if (ctrl.signal.aborted) return;
+        const valid = validatePermissions(rawPerm, nid);
+        if (!valid || !valid.read) {
+          setPalettePerms({ key: reqKey, state: "error", perms: null });
+          return;
+        }
+        setPalettePerms({ key: reqKey, state: "ready", perms: valid });
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        if (accessFailure(err)) {
+          setPaletteOpen(false);
+          clearContext();
+          return;
+        }
+        setPalettePerms({ key: reqKey, state: "error", perms: null });
+      });
+    return () => ctrl.abort();
+  }, [paletteOpen, palettePermKey, note?.id, note?.rev, workspaceId, api]);
+  const settingsNotePermKey =
+    settingsOpen && note?.id && workspaceId
+      ? `${user?.id ?? ""}:${workspaceId}:${workspaceRole ?? "none"}:${note.id}:${note.rev}`
+      : "";
+  useEffect(() => {
+    settingsNoteAbort.current?.abort();
+    if (!settingsOpen || !note?.id || !workspaceId) {
+      setSettingsNotePerms({ key: "", state: "idle", perms: null });
+      return;
+    }
+    const ctrl = new AbortController();
+    settingsNoteAbort.current = ctrl;
+    const reqKey = settingsNotePermKey;
+    const nid = note.id;
+    const wsId = workspaceId;
+    setSettingsNotePerms({ key: reqKey, state: "loading", perms: null });
+    void api<unknown>(`/notes/${encodeURIComponent(nid)}/permissions`, {
+      signal: ctrl.signal,
+      headers: { "X-Workspace-Id": wsId },
+    })
+      .then((rawPerm) => {
+        if (ctrl.signal.aborted) return;
+        const valid = validatePermissions(rawPerm, nid);
+        if (!valid || !valid.read) {
+          setSettingsNotePerms({ key: reqKey, state: "error", perms: null });
+          return;
+        }
+        setSettingsNotePerms({ key: reqKey, state: "ready", perms: valid });
+      })
+      .catch(() => {
+        if (ctrl.signal.aborted) return;
+        setSettingsNotePerms({ key: reqKey, state: "error", perms: null });
+      });
+    return () => ctrl.abort();
+  }, [settingsOpen, settingsNotePermKey, note?.id, note?.rev, workspaceId, api]);
+  function openPageActions(
+    surface: PageActionSurface,
+    target: EditorDocument | NoteSummary | null,
+    triggerEl?: HTMLElement | null,
+    initialFocusId: PageActionId | null = null,
+  ) {
+    if (triggerEl) actionsReturnFocusRef.current = triggerEl;
+    const wsId = workspaceIdRef.current;
+    const sessionId = user?.id ?? "";
+    const epoch = contextEpoch.current;
+    const serial = ++actionsSerial.current;
+    if (!target) {
+      setActionsTarget({
+        surface,
+        targetKind: "none",
+        noteId: null,
+        rev: 0,
+        title: "",
+        updated: null,
+        sessionId,
+        workspaceId: wsId,
+        workspaceRole,
+        epoch,
+        serial,
+        localWorkspace: true,
+        hasVisibleSummary: false,
+        initialFocusId,
+      });
+      return;
+    }
+    if (!target.id) {
+      setActionsTarget({
+        surface,
+        targetKind: "draft",
+        noteId: null,
+        rev: 0,
+        title: target.title || t("editor.untitledPlaceholder"),
+        updated: null,
+        sessionId,
+        workspaceId: wsId,
+        workspaceRole,
+        epoch,
+        serial,
+        localWorkspace: true,
+        hasVisibleSummary: false,
+        initialFocusId,
+      });
+      return;
+    }
+    const summary = visibleNotes.get(target.id);
+    const noteWsId = target.workspace_id ?? summary?.workspace_id;
+    const localWorkspace = target.workspace_id
+      ? target.workspace_id === wsId
+      : noteWsId
+        ? noteWsId === wsId
+        : Boolean(summary);
+    setActionsTarget({
+      surface,
+      targetKind: "saved",
+      noteId: target.id,
+      rev: target.rev,
+      title: target.title,
+      updated: target.updated ?? (summary && summary.rev === target.rev ? summary.updated : null),
+      sessionId,
+      workspaceId: wsId,
+      workspaceRole,
+      noteWorkspaceId: noteWsId,
+      epoch,
+      serial,
+      localWorkspace,
+      hasVisibleSummary: Boolean(summary),
+      initialFocusId,
+    });
+  }
+  async function copyMarkdownSourceNow() {
+    if (composingRef.current) {
+      notify(t("pageActions.copyFailed"));
+      return;
+    }
+    try {
+      const source = window.wikiFlushBlock?.() ?? state.current.raw;
+      await navigator.clipboard.writeText(source);
+      notify(t("pageActions.copySuccess"));
+    } catch {
+      notify(t("pageActions.copyFailed"));
+    }
+  }
+  function buildActionContext(
+    target: {
+      targetKind: PageActionTargetKind;
+      noteId: string | null;
+      localWorkspace: boolean;
+      hasVisibleSummary: boolean;
+    },
+    permState: "idle" | "loading" | "ready" | "error",
+    perms: NotePermissions | null,
+  ): PageActionContext {
+    const isCurrent = Boolean(target.noteId && note?.id === target.noteId);
+    const canRead =
+      target.targetKind === "draft" ? true : permState === "ready" ? Boolean(perms?.read) : true;
+    const isPinned = Boolean(target.noteId && pinned.has(target.noteId));
+    const atPinCap = !isPinned && nav.prefs.pinned_note_ids.length >= MAX_PINNED_NOTES;
+    return {
+      targetKind: target.targetKind,
+      isCurrent,
+      localWorkspace: target.localWorkspace,
+      workspaceRole,
+      hasVisibleSummary: target.hasVisibleSummary,
+      pinned: isPinned,
+      favoriteDisabled: nav.status !== "ready" || atPinCap,
+      dirty,
+      conflict,
+      saving,
+      permissionsState: target.targetKind === "saved" ? permState : "ready",
+      canRead,
+      canWrite: permState === "ready" ? Boolean(perms?.write) : false,
+      canAdmin: permState === "ready" ? Boolean(perms?.admin) : false,
+    };
+  }
+  function dispatchPageAction(
+    id: PageActionId,
+    target: {
+      targetKind: PageActionTargetKind;
+      noteId: string | null;
+      rev: number;
+      title: string;
+      epoch?: number;
+      workspaceId?: string | null;
+      sessionId?: string;
+    },
+  ) {
+    if (
+      (target.epoch !== undefined && target.epoch !== contextEpoch.current) ||
+      (target.workspaceId !== undefined && target.workspaceId !== workspaceIdRef.current) ||
+      (target.sessionId !== undefined && target.sessionId !== (user?.id ?? ""))
+    ) {
+      setActionsTarget(null);
+      return;
+    }
+    switch (id) {
+      case "page.open":
+        if (target.noteId) {
+          setActionsTarget(null);
+          if (!savingRef.current && note?.id !== target.noteId)
+            void safe(() => openNote(target.noteId!))();
+        }
+        break;
+      case "page.copyLink":
+        if (target.noteId) {
+          setActionsTarget(null);
+          void copyPageDeepLink(target.noteId);
+        }
+        break;
+      case "page.copySource":
+        if (target.targetKind === "draft" || (target.noteId && note?.id === target.noteId)) {
+          setActionsTarget(null);
+          void copyMarkdownSourceNow();
+        } else if (target.noteId && !savingRef.current) {
+          setActionsTarget(null);
+          setDrawer(false);
+          const intent = workspaceIdRef.current
+            ? {
+                workspaceId: workspaceIdRef.current,
+                noteId: target.noteId,
+                epoch: contextEpoch.current + 1,
+              }
+            : null;
+          if (intent) pendingCopySource.current = intent;
+          void safe(async () => {
+            const opened = await openNote(target.noteId!);
+            if (!opened && pendingCopySource.current === intent) pendingCopySource.current = null;
+          })();
+        }
+        break;
+      case "page.pin":
+        if (target.noteId) {
+          setActionsTarget(null);
+          togglePin(target.noteId);
+        }
+        break;
+      case "page.subpage":
+        if (target.noteId) {
+          setActionsTarget(null);
+          setDrawer(false);
+          createSubpage(target.noteId);
+        }
+        break;
+      case "page.duplicate":
+        if (target.noteId) {
+          setActionsTarget(null);
+          void safe(() => duplicatePage(target.noteId!))();
+        }
+        break;
+      case "page.move":
+        if (target.noteId) {
+          const summary = visibleNotes.get(target.noteId);
+          setActionsTarget(null);
+          setDrawer(false);
+          if (summary) setMoveTarget(summary);
+        }
+        break;
+      case "page.toc":
+        setActionsTarget(null);
+        setDrawer(false);
+        if (target.targetKind === "draft" || (target.noteId && note?.id === target.noteId)) {
+          setView("doc");
+          setFocusMode(false);
+          setContextTab("toc");
+          if (matchMedia("(max-width:699px)").matches) setSheet(true);
+          else setContextClosed(false);
+        } else if (target.noteId && !savingRef.current) {
+          const intent = workspaceIdRef.current
+            ? {
+                workspaceId: workspaceIdRef.current,
+                noteId: target.noteId,
+                epoch: contextEpoch.current + 1,
+              }
+            : null;
+          if (intent) pendingTocAction.current = intent;
+          void safe(async () => {
+            const opened = await openNote(target.noteId!);
+            if (!opened && pendingTocAction.current === intent) pendingTocAction.current = null;
+          })();
+        }
+        break;
+      case "core.versionHistory":
+        setActionsTarget(null);
+        setDrawer(false);
+        if (target.noteId) {
+          if (note?.id === target.noteId) {
+            void safe(() => openVersionHistory(note))();
+          } else if (!savingRef.current) {
+            const intent = workspaceIdRef.current
+              ? {
+                  workspaceId: workspaceIdRef.current,
+                  noteId: target.noteId,
+                  version: null,
+                  epoch: contextEpoch.current + 1,
+                }
+              : null;
+            if (intent) pendingHistory.current = intent;
+            void safe(async () => {
+              const opened = await openNote(target.noteId!);
+              if (!opened && pendingHistory.current === intent) pendingHistory.current = null;
+            })();
+          }
+        }
+        break;
+      case "core.share":
+        setActionsTarget(null);
+        setDrawer(false);
+        if (!target.noteId) {
+          openShareModal("workspace", "share");
+        } else if (note?.id === target.noteId) {
+          openShareModal("note", "share");
+        } else if (!savingRef.current) {
+          const intent = workspaceIdRef.current
+            ? {
+                workspaceId: workspaceIdRef.current,
+                noteId: target.noteId,
+                epoch: contextEpoch.current + 1,
+              }
+            : null;
+          if (intent) pendingShare.current = intent;
+          void safe(async () => {
+            const opened = await openNote(target.noteId!);
+            if (!opened && pendingShare.current === intent) pendingShare.current = null;
+          })();
+        }
+        break;
+      case "core.trash":
+        setActionsTarget(null);
+        setDrawer(false);
+        setTrashOpen(true);
+        break;
+      case "page.delete":
+        if (target.noteId) {
+          setActionsTarget(null);
+          void safe(() => deletePage({ id: target.noteId, rev: target.rev }))();
+        }
+        break;
+    }
+  }
   useEffect(() => {
     if (!csrf || deepHandled.current || activeShareToken) return;
     const params = new URLSearchParams(location.search);
     const paramWs = params.get("workspace");
     const id = params.get("note");
     const title = params.get("title");
+    const wantHistory = params.get("history") === "1";
+    const rawVer = params.get("version");
+    const parsedVer =
+      rawVer && /^[1-9][0-9]*$/.test(rawVer) && Number.isSafeInteger(Number(rawVer))
+        ? Number(rawVer)
+        : null;
     const paramView = params.get("view");
     deepHandled.current = true;
+    if (wantHistory || id || title) manualNavDone.current = true;
     const run = async () => {
       if (paramWs && paramWs !== workspaceIdRef.current) {
         workspaceIdRef.current = paramWs;
@@ -1339,10 +2333,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         await refresh();
       }
       if (id) {
-        await openNote(id, {
+        if (wantHistory && workspaceIdRef.current) {
+          pendingHistory.current = {
+            workspaceId: workspaceIdRef.current,
+            noteId: id,
+            version: parsedVer,
+            epoch: contextEpoch.current + 1,
+          };
+        }
+        const opened = await openNote(id, {
           anchor: params.get("anchor"),
           revision: Number(params.get("rev")) || undefined,
         });
+        if (!opened && wantHistory) {
+          pendingHistory.current = null;
+          clearHistoryUrl();
+        }
       } else if (title) {
         await resolveLink(title, params.get("anchor"));
       } else if (paramView === "design") {
@@ -1351,6 +2357,97 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     };
     if (paramWs || id || title || paramView === "design") safe(run)();
   }, [csrf, activeShareToken]);
+  useEffect(() => {
+    if (!csrf || !workspaceId || activeShareToken || pendingInviteToken) return;
+    if (nav.status !== "ready" || landingConsumedWs.current === workspaceId) return;
+    if (manualNavDone.current || state.current.note || state.current.dirty || view !== "doc") {
+      landingConsumedWs.current = workspaceId;
+      return;
+    }
+    const landingId = nav.prefs.landing_note_id;
+    if (!landingId) {
+      landingConsumedWs.current = workspaceId;
+      return;
+    }
+    if (!visibleNotes.has(landingId)) {
+      if (notes.length > 0) {
+        landingConsumedWs.current = workspaceId;
+      }
+      return;
+    }
+    landingConsumedWs.current = workspaceId;
+    void safe(() => openNote(landingId))();
+  }, [
+    csrf,
+    workspaceId,
+    activeShareToken,
+    pendingInviteToken,
+    nav.status,
+    nav.prefs.landing_note_id,
+    visibleNotes,
+    notes.length,
+    view,
+  ]);
+  useEffect(() => {
+    setPendingSettingJump(null);
+  }, [workspaceId, user?.id]);
+  useEffect(() => {
+    if (!settingsOpen || !pendingSettingJump) return;
+    if (settingsTab !== pendingSettingJump.tab) return;
+    const targetId = pendingSettingJump.id;
+    const serial = pendingSettingJump.serial;
+    const deadline = Date.now() + 1000;
+    let cancelled = false;
+    let rafId = 0;
+    const isDisabledEl = (el: HTMLElement) =>
+      ("disabled" in el && Boolean((el as HTMLButtonElement).disabled)) ||
+      el.getAttribute("aria-disabled") === "true";
+    const focusEl = (el: HTMLElement) => {
+      el.scrollIntoView({ block: "nearest" });
+      if (!isDisabledEl(el)) {
+        el.focus({ preventScroll: true });
+        return;
+      }
+      const row = el.closest<HTMLElement>(
+        ".agent-management, .set, .settings-section, .settings-detail",
+      );
+      const desc = row?.querySelector<HTMLElement>("p.share-desc, [role='status'], [role='alert']");
+      if (desc) {
+        if (!desc.hasAttribute("tabindex")) desc.setAttribute("tabindex", "-1");
+        desc.focus({ preventScroll: true });
+      }
+    };
+    const tryFocus = () => {
+      if (cancelled) return;
+      const container = document.querySelector(".settings-detail");
+      const exact =
+        container?.querySelector<HTMLElement>(`[data-setting-id="${targetId}"]`) ?? null;
+      if (exact) {
+        if (!isDisabledEl(exact)) {
+          focusEl(exact);
+          setPendingSettingJump((cur) => (cur?.serial === serial ? null : cur));
+          return;
+        }
+        if (targetId.startsWith("agent.") && Date.now() < deadline) {
+          rafId = requestAnimationFrame(tryFocus);
+          return;
+        }
+        focusEl(exact);
+        setPendingSettingJump((cur) => (cur?.serial === serial ? null : cur));
+        return;
+      }
+      if (Date.now() < deadline) {
+        rafId = requestAnimationFrame(tryFocus);
+        return;
+      }
+      setPendingSettingJump((cur) => (cur?.serial === serial ? null : cur));
+    };
+    rafId = requestAnimationFrame(tryFocus);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(rafId);
+    };
+  }, [settingsOpen, settingsTab, pendingSettingJump, peopleSubTabReq, workspaceId, user?.id]);
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
@@ -1399,10 +2496,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const activeWorkspaceName = activeWorkspace?.name || t("sidebar.workspaceRoot");
   const canEditWorkspace = workspaceRole === "owner" || workspaceRole === "editor";
   const rows = useMemo(() => pageRows(notes, filter, closedPages), [notes, filter, closedPages]);
-  const visibleNotes = useMemo(
-    () => new Map(notes.map((summary) => [summary.id, summary])),
-    [notes],
-  );
   const ancestorNotes: NoteSummary[] = [],
     visitedParents = new Set<string>(note?.id ? [note.id] : []);
   let parentCursor = note?.id
@@ -1416,7 +2509,53 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     parentCursor = summary.parent_id ?? null;
   }
   ancestorNotes.reverse();
-  const pinnedNotes = useMemo(() => notes.filter((n) => pinned.has(n.id)), [notes, pinned]);
+  const pinnedNotes = useMemo(
+    () =>
+      nav.prefs.pinned_note_ids
+        .map((id) => visibleNotes.get(id))
+        .filter((n): n is NoteSummary => Boolean(n)),
+    [nav.prefs.pinned_note_ids, visibleNotes],
+  );
+  const recentNotes = useMemo(
+    () =>
+      nav.prefs.recent_enabled
+        ? nav.prefs.recent_note_ids
+            .map((id) => visibleNotes.get(id))
+            .filter((n): n is NoteSummary => Boolean(n))
+        : [],
+    [nav.prefs.recent_enabled, nav.prefs.recent_note_ids, visibleNotes],
+  );
+  const settingsCapabilities = useMemo<SettingsCapabilities>(() => {
+    const isGlobal = user?.is_admin === true;
+    const isOwner = workspaceRole === "owner";
+    const isMember = Boolean(workspaceId && workspaceRole);
+    const isLegacy = isGlobal && isOwner && workspaceId === "00000000-0000-0000-0000-000000000001";
+    const manualWritable = Boolean(
+      note?.id &&
+        settingsNotePermKey &&
+        settingsNotePerms.key === settingsNotePermKey &&
+        settingsNotePerms.state === "ready" &&
+        settingsNotePerms.perms?.write === true,
+    );
+    return {
+      signedIn: Boolean(csrf),
+      member: isMember,
+      edit: isMember && canEditWorkspace,
+      owner: isMember && isOwner,
+      global: isGlobal,
+      legacy: isLegacy,
+      manualWritable,
+    };
+  }, [
+    canEditWorkspace,
+    csrf,
+    note?.id,
+    settingsNotePermKey,
+    settingsNotePerms,
+    user?.is_admin,
+    workspaceId,
+    workspaceRole,
+  ]);
   const childNotes = useMemo(
     () => (note?.id ? notes.filter((n) => n.parent_id === note.id) : []),
     [notes, note?.id],
@@ -1671,22 +2810,89 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     notify(t("agent.replacedToast"));
   }
 
-  function closeOpenTab(tabId: string) {
-    setOpenTabs((prev) => {
-      const idx = prev.findIndex((item) => item.id === tabId);
-      const next = prev.filter((item) => item.id !== tabId);
-      if (note?.id === tabId) {
-        const fallback = next[Math.max(0, idx - 1)] || next[0];
-        if (fallback) {
-          void safe(() => openNote(fallback.id))();
-        } else {
-          setNote(null);
-          setRawState("");
-          setDirty(false);
-        }
+  async function closeOpenTab(tabId: string) {
+    if (savingRef.current || composingRef.current) return;
+    const target = sessionTabs.open.find((tab) => tab.id === tabId);
+    if (!target || target.pinned) return;
+    const {
+      state: nextState,
+      nextActiveId,
+      closed,
+    } = closeSessionTab(sessionTabs, tabId, note?.id ?? null);
+    if (!closed) return;
+    if (note?.id !== tabId) {
+      setSessionTabs(nextState);
+      return;
+    }
+    if (nextActiveId) {
+      const opened = await openNote(nextActiveId);
+      if (opened) setSessionTabs(nextState);
+      return;
+    }
+    const previousRaw = state.current.raw;
+    let flushed = previousRaw;
+    try {
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    } catch {
+      return;
+    }
+    if (
+      (state.current.dirty || conflictRef.current || flushed !== previousRaw) &&
+      !confirm(t("dialogs.discardBeforeNavigate"))
+    ) {
+      return;
+    }
+    contextEpoch.current++;
+    setSessionTabs(nextState);
+    state.current = { note: null, raw: "", dirty: false };
+    setNote(null);
+    setRawState("");
+    setDirty(false);
+    setConflict(false);
+  }
+  async function closeOtherTabs(keepId: string) {
+    if (savingRef.current || composingRef.current) return;
+    const {
+      state: nextState,
+      nextActiveId,
+      removedIds,
+    } = closeOtherSessionTabs(sessionTabs, keepId, note?.id ?? null);
+    if (removedIds.length === 0) return;
+    const activeRemoved = Boolean(note?.id && removedIds.includes(note.id));
+    if (activeRemoved && nextActiveId) {
+      const opened = await openNote(nextActiveId);
+      if (!opened) return;
+    }
+    setSessionTabs(nextState);
+  }
+  function toggleTabPin(tabId: string) {
+    const { state: nextState, limited } = togglePinSessionTab(sessionTabs, tabId);
+    if (limited) {
+      notify(t("tabs.pinLimit"));
+      return;
+    }
+    setSessionTabs(nextState);
+  }
+  async function reopenClosedTab() {
+    if (savingRef.current || composingRef.current) return;
+    const reopenId = popReopenTabId(sessionTabs);
+    if (!reopenId) {
+      notify(t("tabs.reopenUnavailable"));
+      return;
+    }
+    try {
+      const opened = await openNote(reopenId);
+      if (opened) {
+        setSessionTabs((prev) => dropClosedTabId(prev, reopenId));
       }
-      return next;
-    });
+    } catch (err) {
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      if (status === 403 || status === 404) {
+        setSessionTabs((prev) => dropClosedTabId(prev, reopenId));
+      }
+      notify(formatError(err));
+    }
   }
 
   function insertAgentMarkdown(md: string) {
@@ -1738,20 +2944,77 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         run: () => setMarketplaceOpen(true),
       },
       {
-        id: "core.share",
-        label: t("palette.cmdOpenShare"),
-        category: t("palette.catCore"),
-        icon: "lock",
-        run: () => openShareModal(note?.id ? "note" : "workspace"),
-      },
-      {
         id: "core.theme",
         label: t("palette.cmdToggleTheme"),
         category: t("palette.catCore"),
         icon: theme === "dark" ? "sun" : "moon",
         run: () => setTheme((prev) => (prev === "dark" ? "light" : "dark")),
       },
+      ...(sessionTabs.closed.length > 0
+        ? [
+            {
+              id: "tabs.reopen",
+              label: t("tabs.reopen"),
+              category: t("palette.catCore"),
+              icon: "undo",
+              searchTerms: ["닫은 탭", "reopen", "tab", "restore"],
+              run: () => void reopenClosedTab(),
+            },
+          ]
+        : []),
     ];
+    const paletteTarget = note
+      ? {
+          targetKind: (note.id ? "saved" : "draft") as PageActionTargetKind,
+          noteId: note.id,
+          rev: note.rev,
+          title: note.title,
+          epoch: contextEpoch.current,
+          workspaceId,
+          sessionId: user?.id ?? "",
+          localWorkspace: note.id
+            ? note.workspace_id
+              ? note.workspace_id === workspaceId
+              : visibleNotes.has(note.id)
+            : true,
+          hasVisibleSummary: Boolean(note.id && visibleNotes.has(note.id)),
+        }
+      : {
+          targetKind: "none" as PageActionTargetKind,
+          noteId: null,
+          rev: 0,
+          title: "",
+          epoch: contextEpoch.current,
+          workspaceId,
+          sessionId: user?.id ?? "",
+          localWorkspace: true,
+          hasVisibleSummary: false,
+        };
+    const palettePermState =
+      paletteTarget.targetKind === "saved"
+        ? palettePerms.key === palettePermKey
+          ? palettePerms.state
+          : "loading"
+        : "ready";
+    const palettePermValue = palettePerms.key === palettePermKey ? palettePerms.perms : null;
+    const koT = i18n.getFixedT("ko");
+    const enT = i18n.getFixedT("en");
+    const projected = resolvePageActions(
+      buildActionContext(paletteTarget, palettePermState, palettePermValue),
+      "palette",
+    );
+    for (const action of projected) {
+      if (!action.enabled) continue;
+      list.push({
+        id: action.id,
+        label: t(action.labelKey),
+        category: t("palette.catCore"),
+        icon: action.icon,
+        shortcut: action.shortcut === "move" && moveShortcutSupported ? "⌘⇧P" : undefined,
+        searchTerms: [koT(action.labelKey), enT(action.labelKey), ...action.aliases],
+        run: () => dispatchPageAction(action.id, paletteTarget),
+      });
+    }
     if (pluginDailyNotes && canEditWorkspace) {
       list.push({
         id: "plugin.daily-note",
@@ -1847,9 +3110,24 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     return list;
   }, [
     t,
+    i18n,
     lang,
     theme,
     note,
+    user?.id,
+    workspaceId,
+    workspaceRole,
+    visibleNotes,
+    pinned,
+    nav.status,
+    nav.prefs.pinned_note_ids,
+    sessionTabs.closed.length,
+    dirty,
+    conflict,
+    saving,
+    moveShortcutSupported,
+    palettePermKey,
+    palettePerms,
     canEditWorkspace,
     pluginDailyNotes,
     pluginRandomNote,
@@ -1866,90 +3144,34 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     });
   }
   function togglePin(id: string) {
-    setPinned((previous) => {
-      const next = new Set(previous);
-      if (next.has(id)) next.delete(id);
-      else {
-        next.add(id);
-        setPinsClosed(false);
-      }
-      return next;
+    const desired = !pinned.has(id);
+    if (nav.status !== "ready") {
+      notify(t("navigation.saveFailed"));
+      return;
+    }
+    if (desired && nav.prefs.pinned_note_ids.length >= MAX_PINNED_NOTES) {
+      notify(t("navigation.limit"));
+      return;
+    }
+    nav.setFavorite(id, desired, (ok) => {
+      if (!ok) notify(t("navigation.saveFailed"));
     });
   }
   function pageActions(n: NoteSummary, titleId: string) {
     return (
-      <Menu.Root>
-        <Menu.Trigger
-          className="btn icon row-action"
-          aria-label={t("pageActions.triggerLabel")}
-          aria-describedby={titleId}
-          onClick={(e) => e.stopPropagation()}
-          onKeyDown={(e) => e.stopPropagation()}
-        >
-          <Icon name="more" />
-        </Menu.Trigger>
-        <Menu.Portal>
-          <Menu.Content className="pop" align="start">
-            <Menu.Item className="it" onSelect={safe(() => visit(n.id))}>
-              <Icon name="open" /> {t("pageActions.openPage")}
-            </Menu.Item>
-            <Menu.Item className="it" onSelect={() => togglePin(n.id)}>
-              <Icon name="pin" />{" "}
-              {pinned.has(n.id) ? t("pageActions.unpin") : t("pageActions.pinSession")}
-            </Menu.Item>
-            {canEditWorkspace && (
-              <>
-                <Menu.Item className="it" onSelect={() => createSubpage(n.id)}>
-                  <Icon name="plus" /> {t("pageActions.createSubpage")}
-                </Menu.Item>
-                <Menu.Item className="it" onSelect={safe(() => duplicatePage(n.id))}>
-                  <Icon name="copy" /> {t("notion.duplicatePage")}
-                </Menu.Item>
-                <Menu.Item
-                  className="it"
-                  disabled={workspaceRole !== "owner"}
-                  onSelect={() => setMoveTarget(n)}
-                >
-                  <Icon name="folder" /> {t("pageActions.movePage")}
-                </Menu.Item>
-              </>
-            )}
-            <hr />
-            <Menu.Item className="it" onSelect={safe(() => copyPageDeepLink(n.id))}>
-              <Icon name="link" /> {t("share.copyPageLink")}
-            </Menu.Item>
-            <Menu.Item
-              className="it"
-              onSelect={safe(async () => {
-                if (note?.id !== n.id) await openNote(n.id);
-                openShareModal("note");
-              })}
-            >
-              <Icon name="lock" /> {t("share.sharePageAction")}
-            </Menu.Item>
-            {canEditWorkspace && (
-              <Menu.Item
-                className="it del"
-                onSelect={safe(async () => {
-                  if (!confirm(t("dialogs.confirmDelete"))) return;
-                  await api("/notes/" + n.id, {
-                    method: "DELETE",
-                    body: { rev: n.rev },
-                  });
-                  if (note?.id === n.id) {
-                    setNote(null);
-                    setRawState("");
-                    setDirty(false);
-                  }
-                  await refresh();
-                })}
-              >
-                <Icon name="trash" /> {t("pageActions.deletePage")}
-              </Menu.Item>
-            )}
-          </Menu.Content>
-        </Menu.Portal>
-      </Menu.Root>
+      <button
+        type="button"
+        className="btn icon row-action"
+        aria-label={t("pageActions.triggerLabel")}
+        aria-describedby={titleId}
+        onClick={(e) => {
+          e.stopPropagation();
+          openPageActions("tree", n, e.currentTarget);
+        }}
+        onKeyDown={(e) => e.stopPropagation()}
+      >
+        <Icon name="more" />
+      </button>
     );
   }
   function navigation(prefix: "side" | "drawer") {
@@ -2092,404 +3314,565 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 <span>{t("agent.recent")}</span>
                 <button
                   className="btn icon"
-                  disabled={agentChat.running}
+                  disabled={agentChat.running || chatSessions.mutating}
                   aria-label={t("agent.newChat")}
                   onClick={() => {
-                    agentChat.switchChat();
+                    chatSessions.startNewDraft();
+                    agentChat.setMessages([]);
+                    agentChat.setPrompt("");
+                    agentChat.setExpandedSteps(new Set());
                     setDrawer(false);
                   }}
                 >
                   <Icon name="plus" />
                 </button>
               </div>
-              <div className="nav-quick-item active" aria-current="true">
-                <Icon name="spark" />
-                <span>{agentChat.messages[0]?.prompt || t("agent.newChat")}</span>
-              </div>
-              {agentChat.recent.map((thread) => (
-                <button
-                  key={thread.id}
-                  className="nav-quick-item"
-                  disabled={agentChat.running}
-                  onClick={() => {
-                    agentChat.switchChat(thread);
-                    setDrawer(false);
-                  }}
-                >
-                  <Icon name="clock" />
-                  <span>{thread.messages[0]?.prompt || thread.prompt}</span>
-                </button>
-              ))}
-            </section>
-          )}
-          {(pinnedNotes.length > 0 || !pinsClosed) && (
-            <section className="nav-group" aria-label={t("sidebar.pinnedAriaLabel")}>
-              <button
-                className="nav-section"
-                aria-expanded={!pinsClosed}
-                onClick={() => setPinsClosed(!pinsClosed)}
-              >
-                <Icon name="chev" />
-                <span>{t("sidebar.pinned")}</span>
-                <span className="nav-count">{pinnedNotes.length}</span>
-              </button>
-              {!pinsClosed && (
-                <ul className="nav-compact-list">
-                  {pinnedNotes.map((n) => (
-                    <li key={n.id}>
-                      <button
-                        className="pinned-page"
-                        lang=""
-                        aria-current={!designing && note?.id === n.id ? "page" : undefined}
-                        onClick={safe(() => visit(n.id))}
-                      >
-                        {n.icon ? (
-                          <span className="page-emoji" aria-hidden="true">
-                            <ContentIcon value={n.icon} />
-                          </span>
-                        ) : (
-                          <Icon name="pin" />
-                        )}
-                        <span id={`${prefix}-pin-${n.id}`} lang="">
-                          {n.title}
-                        </span>
-                      </button>
-                      {pageActions(n, `${prefix}-pin-${n.id}`)}
-                    </li>
-                  ))}
-                  {!pinnedNotes.length && <li className="pin-hint">{t("sidebar.pinnedHint")}</li>}
-                </ul>
+              {chatSessions.loading && chatSessions.sessions.length === 0 && (
+                <div className="chat-sessions-empty">{t("agent.sessionsLoading")}</div>
               )}
-            </section>
-          )}
-
-          {sharedNotes.length > 0 && (
-            <section className="nav-group" aria-label={t("sidebar.sharedWithMeAriaLabel")}>
-              <button
-                className="nav-section"
-                aria-expanded={!sharedClosed}
-                onClick={() => setSharedClosed(!sharedClosed)}
-              >
-                <Icon name="chev" />
-                <span>{t("sidebar.sharedWithMe")}</span>
-                <span className="nav-count">{sharedNotes.length}</span>
-              </button>
-              {!sharedClosed && (
-                <ul className="nav-compact-list">
-                  {sharedNotes.map((n) => (
-                    <li key={n.id}>
-                      <button
-                        className="pinned-page"
-                        lang=""
-                        title={`${n.workspace_name} · ${t(`roles.${n.share_role}`)}`}
-                        aria-current={!designing && note?.id === n.id ? "page" : undefined}
-                        onClick={safe(() => visit(n.id))}
-                      >
-                        {n.icon ? (
-                          <span className="page-emoji" aria-hidden="true">
-                            <ContentIcon value={n.icon} />
-                          </span>
-                        ) : (
-                          <Icon name="note" />
-                        )}
-                        <span>{n.title}</span>
-                        <span className="shared-badge">{t(`roles.${n.share_role}`)}</span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+              {!chatSessions.loading && chatSessions.sessions.length === 0 && (
+                <div className="nav-quick-item active" aria-current="true">
+                  <Icon name="spark" />
+                  <span>{agentChat.messages[0]?.prompt || t("agent.newChat")}</span>
+                </div>
               )}
-            </section>
-          )}
-
-          <section className="nav-group">
-            <div className="nav-section workspace-section">
-              <span>{t("database.sidebarHeading")}</span>
-              <span className="nav-count">{databases.length}</span>
-              {canEditWorkspace && (
-                <Button
-                  icon="plus"
-                  label={t("database.newDatabase")}
-                  className="icon section-icon-btn"
-                  onClick={() => {
-                    setDrawer(false);
-                    setCreateDbOpen(true);
-                  }}
-                />
-              )}
-            </div>
-            <ul className="nav-compact-list">
-              {databases.map((dbItem) => (
-                <li key={dbItem.id}>
-                  <button
-                    className="pinned-page"
-                    aria-current={
-                      view === "database" && activeDatabase?.database.id === dbItem.id
-                        ? "page"
-                        : undefined
-                    }
-                    onClick={safe(() => openDatabase(dbItem.id))}
-                  >
-                    <span className="page-emoji" aria-hidden="true">
-                      <ContentIcon value={databaseIcon(dbItem.icon)} fallback="table" />
-                    </span>
-                    <span>{dbItem.name}</span>
-                    {dbItem.row_count !== undefined && (
-                      <span className="shared-badge">{dbItem.row_count}</span>
-                    )}
-                  </button>
-                </li>
-              ))}
-              {!databases.length && <li className="pin-hint">{t("database.emptySidebar")}</li>}
-            </ul>
-          </section>
-
-          <section className="nav-group pages-group">
-            <div className="nav-section workspace-section">
-              <span>{t("sidebar.pagesHeading")}</span>
-              <span className="nav-count">{notes.length}</span>
-              {notes.length > 0 && (
-                <Button
-                  icon="search"
-                  label={t("sidebar.toggleFilter")}
-                  className={"icon section-icon-btn" + (filterOpen || filter ? " active" : "")}
-                  onClick={() => {
-                    if (filterOpen && !filter) setFilterOpen(false);
-                    else if (filterOpen && filter) {
-                      setFilter("");
-                      setFilterOpen(false);
-                    } else setFilterOpen(true);
-                  }}
-                />
-              )}
-              {canEditWorkspace && (
-                <Button
-                  icon="plus"
-                  label={t("sidebar.newPage")}
-                  className="icon section-icon-btn"
-                  onClick={create}
-                />
-              )}
-            </div>
-
-            {(filterOpen || filter) && (
-              <div className="filter">
-                <label className="vh" id={`${prefix}-filter-label`} htmlFor={`${prefix}-filter`}>
-                  {t("sidebar.filterPages")}
-                </label>
-                <input
-                  id={`${prefix}-filter`}
-                  type="search"
-                  lang={filter ? "" : undefined}
-                  aria-labelledby={`${prefix}-filter-label`}
-                  placeholder={t("sidebar.filterPages")}
-                  value={filter}
-                  onChange={(e) => setFilter(e.target.value)}
-                  autoFocus={filterOpen}
-                />
-              </div>
-            )}
-
-            {canDropRoot && draggedNote && (
-              <div
-                className={"drop-root-zone" + (dropTargetId === "__root__" ? " over" : "")}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDropTargetId("__root__");
-                }}
-                onDragLeave={() => {
-                  if (dropTargetId === "__root__") setDropTargetId(null);
-                }}
-                onDrop={(e) => {
-                  e.preventDefault();
-                  const id = e.dataTransfer.getData("text/plain") || draggedNoteId;
-                  setDraggedNoteId(null);
-                  setDropTargetId(null);
-                  if (id) void safe(() => moveNote(id, null))();
-                }}
-              >
-                {t("sidebar.dropToRootHint")}
-              </div>
-            )}
-
-            <ul
-              className="tree notion-tree"
-              role="tree"
-              aria-label={t("sidebar.treeAriaLabel")}
-              onKeyDown={(e) => {
-                if (isComposing(e) || (e.target as HTMLElement).closest("button")) return;
-                let items = [...e.currentTarget.querySelectorAll<HTMLElement>("[role=treeitem]")],
-                  i = items.indexOf(document.activeElement as HTMLElement);
-                if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
-                  e.preventDefault();
-                  let next =
-                    e.key === "Home"
-                      ? 0
-                      : e.key === "End"
-                        ? items.length - 1
-                        : Math.max(
-                            0,
-                            Math.min(items.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)),
-                          );
-                  items.forEach((n, j) => (n.tabIndex = j === next ? 0 : -1));
-                  items[next]?.focus();
-                }
-              }}
-            >
-              {rows.map((row, rowIndex) => {
-                const n = row.note;
-                const isDropTarget = dropTargetId === n.id;
-                const isDragging = draggedNoteId === n.id;
+              {chatSessions.sessions.map((s) => {
+                const isAct = chatSessions.activeSession?.id === s.id;
                 return (
-                  <li
-                    className={
-                      "doc" + (isDropTarget ? " drop-over" : "") + (isDragging ? " dragging" : "")
-                    }
-                    lang=""
-                    role="treeitem"
-                    aria-label={n.title}
-                    aria-level={row.depth + 1}
-                    aria-posinset={row.position}
-                    aria-setsize={row.size}
-                    aria-expanded={row.hasChildren ? row.expanded : undefined}
-                    aria-current={!designing && note?.id === n.id ? "page" : undefined}
-                    tabIndex={rowIndex === 0 ? 0 : -1}
-                    data-note-id={n.id}
-                    data-parent-id={row.parentId || undefined}
-                    style={{ "--page-depth": Math.min(row.depth, 8) } as React.CSSProperties}
-                    key={n.id}
-                    draggable={workspaceRole === "owner"}
-                    onDragStart={(e) => {
-                      if (!canEditWorkspace) return;
-                      e.dataTransfer.setData("text/plain", n.id);
-                      e.dataTransfer.effectAllowed = "move";
-                      setDraggedNoteId(n.id);
-                    }}
-                    onDragEnd={() => {
-                      setDraggedNoteId(null);
-                      setDropTargetId(null);
-                    }}
-                    onDragOver={(e) => {
-                      if (!draggedNoteId || !canReparent(notes, draggedNoteId, n.id)) return;
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      if (dropTargetId !== n.id) setDropTargetId(n.id);
-                    }}
-                    onDragLeave={() => {
-                      if (dropTargetId === n.id) setDropTargetId(null);
-                    }}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      const sourceId = e.dataTransfer.getData("text/plain") || draggedNoteId;
-                      setDraggedNoteId(null);
-                      setDropTargetId(null);
-                      if (sourceId && canReparent(notes, sourceId, n.id)) {
-                        void safe(() => moveNote(sourceId, n.id))();
-                      }
-                    }}
-                    onClick={(e) => {
-                      if ((e.target as HTMLElement).closest("button")) return;
-                      safe(() => visit(n.id))();
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.target !== e.currentTarget || isComposing(e)) return;
-                      if (e.key === "Enter") safe(() => visit(n.id))();
-                      if (e.key === "ArrowRight" && row.hasChildren) {
-                        e.preventDefault();
-                        if (!row.expanded) togglePage(n.id, true);
-                        else
-                          [...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(".doc")]
-                            .find((item) => item.dataset.parentId === n.id)
-                            ?.focus();
-                      }
-                      if (e.key === "ArrowLeft") {
-                        e.preventDefault();
-                        if (row.hasChildren && row.expanded && !filter) togglePage(n.id, false);
-                        else if (row.parentId)
-                          [...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(".doc")]
-                            .find((item) => item.dataset.noteId === row.parentId)
-                            ?.focus();
-                      }
-                    }}
-                  >
-                    <div className="r">
-                      {row.depth > 0 && (
-                        <span className="tree-guides" aria-hidden="true">
-                          {Array.from({ length: Math.min(row.depth, 8) }, (_, d) => (
-                            <span
-                              key={d}
-                              className="tree-guide"
-                              style={{ left: `${14 + d * 16}px` }}
-                            />
-                          ))}
-                        </span>
-                      )}
-                      {row.hasChildren ? (
-                        <button
-                          className="page-expander"
-                          aria-label={
-                            row.expanded
-                              ? t("sidebar.collapseChildren")
-                              : t("sidebar.expandChildren")
+                  <div key={s.id} className={"nav-chat-row" + (isAct ? " is-active" : "")}>
+                    <button
+                      type="button"
+                      className={"nav-quick-item" + (isAct ? " active" : "")}
+                      aria-current={isAct ? "true" : undefined}
+                      disabled={agentChat.running}
+                      onClick={() => {
+                        void chatSessions.openSession(s.id);
+                        setDrawer(false);
+                      }}
+                    >
+                      <Icon name={isAct ? "spark" : "clock"} />
+                      <span>{s.title}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="nav-chat-del"
+                      disabled={agentChat.running || chatSessions.mutating}
+                      aria-label={t("agent.deleteSession")}
+                      title={t("agent.deleteSession")}
+                      onClick={() => {
+                        if (!confirm(t("agent.deleteSessionConfirm"))) return;
+                        void chatSessions.deleteSession(s.id).then((ok) => {
+                          if (
+                            ok &&
+                            isAct &&
+                            chatSessions.getContext().active === null &&
+                            !chatSessions.isNavigationDivergent()
+                          ) {
+                            agentChat.setMessages([]);
+                            agentChat.setExpandedSteps(new Set());
                           }
-                          aria-describedby={`${prefix}-page-${n.id}`}
-                          aria-expanded={row.expanded}
-                          disabled={!!filter}
-                          title={filter ? t("sidebar.clearFilterToCollapse") : undefined}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            togglePage(n.id);
-                          }}
-                        >
-                          <Icon name="chev" />
-                        </button>
-                      ) : (
-                        <span className="page-expander-spacer" aria-hidden="true" />
-                      )}
-                      {n.icon ? (
-                        <span className="page-emoji" aria-hidden="true">
-                          <ContentIcon value={n.icon} />
-                        </span>
-                      ) : (
-                        <Icon name="note" />
-                      )}
-                      <span className="page-name" id={`${prefix}-page-${n.id}`} lang="">
-                        {n.title}
-                      </span>
-                      {canEditWorkspace && (
-                        <Button
-                          className="icon row-action subpage-action"
-                          icon="plus"
-                          label={t("sidebar.createSubpage")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            createSubpage(n.id);
-                          }}
-                        />
-                      )}
-                      {pageActions(n, `${prefix}-page-${n.id}`)}
-                    </div>
-                  </li>
+                        });
+                      }}
+                    >
+                      <Icon name="trash" />
+                    </button>
+                  </div>
                 );
               })}
-              {!rows.length && filter && (
-                <li className="tree-empty">{t("sidebar.noMatchingPages")}</li>
-              )}
-              {!notes.length && !filter && (
-                <li className="tree-empty">
-                  <p>{t("sidebar.emptyWorkspaceHint")}</p>
-                  {canEditWorkspace && (
-                    <Button className="line" icon="plus" onClick={create}>
-                      {t("sidebar.createFirstPage")}
-                    </Button>
+            </section>
+          )}
+          {(() => {
+            const isCollapsed = (id: SectionId) => nav.prefs.section_collapsed.includes(id);
+            const isHidden = (id: SectionId) => nav.prefs.section_hidden.includes(id);
+            const toggleCol = (id: SectionId) => {
+              if (nav.status === "ready") nav.setSectionCollapsed(id, !isCollapsed(id));
+              else if (id === "shared") setSharedClosed((prev) => !prev);
+            };
+            const sections: Record<SectionId, React.ReactNode> = {
+              favorites:
+                !isHidden("favorites") && (pinnedNotes.length > 0 || nav.status === "error") ? (
+                  <section
+                    key="favorites"
+                    className="nav-group"
+                    aria-label={t("navigation.favorites")}
+                  >
+                    <button
+                      type="button"
+                      className="nav-section"
+                      aria-expanded={!isCollapsed("favorites")}
+                      onClick={() => toggleCol("favorites")}
+                    >
+                      <Icon name="chev" />
+                      <span>{t("navigation.favorites")}</span>
+                      <span className="nav-count">{pinnedNotes.length}</span>
+                    </button>
+                    {!isCollapsed("favorites") && (
+                      <ul className="nav-compact-list">
+                        {pinnedNotes.map((n) => (
+                          <li key={n.id}>
+                            <button
+                              className="pinned-page"
+                              lang=""
+                              aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                              onClick={safe(() => visit(n.id))}
+                            >
+                              {n.icon ? (
+                                <span className="page-emoji" aria-hidden="true">
+                                  <ContentIcon value={n.icon} />
+                                </span>
+                              ) : (
+                                <Icon name="star" />
+                              )}
+                              <span id={`${prefix}-pin-${n.id}`} lang="">
+                                {n.title}
+                              </span>
+                            </button>
+                            {pageActions(n, `${prefix}-pin-${n.id}`)}
+                          </li>
+                        ))}
+                        {!pinnedNotes.length && nav.status === "error" && (
+                          <li className="pin-hint">
+                            <button
+                              type="button"
+                              className="nav-recent-more"
+                              onClick={() => void nav.retry()}
+                            >
+                              {t("navigation.saveFailed")} · {t("navigation.retry")}
+                            </button>
+                          </li>
+                        )}
+                      </ul>
+                    )}
+                  </section>
+                ) : null,
+              recent:
+                !isHidden("recent") && nav.prefs.recent_enabled && recentNotes.length > 0 ? (
+                  <section key="recent" className="nav-group" aria-label={t("navigation.recent")}>
+                    <button
+                      type="button"
+                      className="nav-section"
+                      aria-expanded={!isCollapsed("recent")}
+                      onClick={() => toggleCol("recent")}
+                    >
+                      <Icon name="chev" />
+                      <span>{t("navigation.recent")}</span>
+                      <span className="nav-count">{recentNotes.length}</span>
+                    </button>
+                    {!isCollapsed("recent") && (
+                      <ul className="nav-compact-list">
+                        {recentNotes.slice(0, RECENT_PREVIEW_COUNT).map((n) => (
+                          <li key={n.id}>
+                            <button
+                              className="pinned-page"
+                              lang=""
+                              aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                              onClick={safe(() => visit(n.id))}
+                            >
+                              {n.icon ? (
+                                <span className="page-emoji" aria-hidden="true">
+                                  <ContentIcon value={n.icon} />
+                                </span>
+                              ) : (
+                                <Icon name="clock" />
+                              )}
+                              <span id={`${prefix}-recent-${n.id}`} lang="">
+                                {n.title}
+                              </span>
+                            </button>
+                            {pageActions(n, `${prefix}-recent-${n.id}`)}
+                          </li>
+                        ))}
+                        {recentNotes.length > RECENT_PREVIEW_COUNT && (
+                          <li>
+                            <button
+                              type="button"
+                              className="nav-recent-more"
+                              onClick={() => {
+                                setDrawer(false);
+                                setRecentAllOpen(true);
+                              }}
+                            >
+                              {t("navigation.showAll")} ({recentNotes.length})
+                            </button>
+                          </li>
+                        )}
+                      </ul>
+                    )}
+                  </section>
+                ) : null,
+              shared:
+                !isHidden("shared") && sharedNotes.length > 0 ? (
+                  <section
+                    key="shared"
+                    className="nav-group"
+                    aria-label={t("sidebar.sharedWithMeAriaLabel")}
+                  >
+                    <button
+                      type="button"
+                      className="nav-section"
+                      aria-expanded={
+                        nav.status === "ready" ? !isCollapsed("shared") : !sharedClosed
+                      }
+                      onClick={() => toggleCol("shared")}
+                    >
+                      <Icon name="chev" />
+                      <span>{t("sidebar.sharedWithMe")}</span>
+                      <span className="nav-count">{sharedNotes.length}</span>
+                    </button>
+                    {!(nav.status === "ready" ? isCollapsed("shared") : sharedClosed) && (
+                      <ul className="nav-compact-list">
+                        {sharedNotes.map((n) => (
+                          <li key={n.id}>
+                            <button
+                              className="pinned-page"
+                              lang=""
+                              title={`${n.workspace_name} · ${t(`roles.${n.share_role}`)}`}
+                              aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                              onClick={safe(() => visit(n.id))}
+                            >
+                              {n.icon ? (
+                                <span className="page-emoji" aria-hidden="true">
+                                  <ContentIcon value={n.icon} />
+                                </span>
+                              ) : (
+                                <Icon name="note" />
+                              )}
+                              <span>{n.title}</span>
+                              <span className="shared-badge">{t(`roles.${n.share_role}`)}</span>
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </section>
+                ) : null,
+              databases: !isHidden("databases") ? (
+                <section key="databases" className="nav-group">
+                  <div className="nav-section workspace-section">
+                    <span>{t("database.sidebarHeading")}</span>
+                    <span className="nav-count">{databases.length}</span>
+                    {canEditWorkspace && (
+                      <Button
+                        icon="plus"
+                        label={t("database.newDatabase")}
+                        className="icon section-icon-btn"
+                        onClick={() => {
+                          setDrawer(false);
+                          setCreateDbOpen(true);
+                        }}
+                      />
+                    )}
+                  </div>
+                  <ul className="nav-compact-list">
+                    {databases.map((dbItem) => (
+                      <li key={dbItem.id}>
+                        <button
+                          className="pinned-page"
+                          aria-current={
+                            view === "database" && activeDatabase?.database.id === dbItem.id
+                              ? "page"
+                              : undefined
+                          }
+                          onClick={safe(() => openDatabase(dbItem.id))}
+                        >
+                          <span className="page-emoji" aria-hidden="true">
+                            <ContentIcon value={databaseIcon(dbItem.icon)} fallback="table" />
+                          </span>
+                          <span>{dbItem.name}</span>
+                          {dbItem.row_count !== undefined && (
+                            <span className="shared-badge">{dbItem.row_count}</span>
+                          )}
+                        </button>
+                      </li>
+                    ))}
+                    {!databases.length && (
+                      <li className="pin-hint">{t("database.emptySidebar")}</li>
+                    )}
+                  </ul>
+                </section>
+              ) : null,
+              pages: !isHidden("pages") ? (
+                <section key="pages" className="nav-group pages-group">
+                  <div className="nav-section workspace-section">
+                    <span>{t("sidebar.pagesHeading")}</span>
+                    <span className="nav-count">{notes.length}</span>
+                    {notes.length > 0 && (
+                      <Button
+                        icon="search"
+                        label={t("sidebar.toggleFilter")}
+                        className={
+                          "icon section-icon-btn" + (filterOpen || filter ? " active" : "")
+                        }
+                        onClick={() => {
+                          if (filterOpen && !filter) setFilterOpen(false);
+                          else if (filterOpen && filter) {
+                            setFilter("");
+                            setFilterOpen(false);
+                          } else setFilterOpen(true);
+                        }}
+                      />
+                    )}
+                    {canEditWorkspace && (
+                      <Button
+                        icon="plus"
+                        label={t("sidebar.newPage")}
+                        className="icon section-icon-btn"
+                        onClick={create}
+                      />
+                    )}
+                  </div>
+
+                  {(filterOpen || filter) && (
+                    <div className="filter">
+                      <label
+                        className="vh"
+                        id={`${prefix}-filter-label`}
+                        htmlFor={`${prefix}-filter`}
+                      >
+                        {t("sidebar.filterPages")}
+                      </label>
+                      <input
+                        id={`${prefix}-filter`}
+                        type="search"
+                        lang={filter ? "" : undefined}
+                        aria-labelledby={`${prefix}-filter-label`}
+                        placeholder={t("sidebar.filterPages")}
+                        value={filter}
+                        onChange={(e) => setFilter(e.target.value)}
+                        autoFocus={filterOpen}
+                      />
+                    </div>
                   )}
-                </li>
-              )}
-            </ul>
-          </section>
+
+                  {canDropRoot && draggedNote && (
+                    <div
+                      className={"drop-root-zone" + (dropTargetId === "__root__" ? " over" : "")}
+                      onDragOver={(e) => {
+                        e.preventDefault();
+                        setDropTargetId("__root__");
+                      }}
+                      onDragLeave={() => {
+                        if (dropTargetId === "__root__") setDropTargetId(null);
+                      }}
+                      onDrop={(e) => {
+                        e.preventDefault();
+                        const id = e.dataTransfer.getData("text/plain") || draggedNoteId;
+                        setDraggedNoteId(null);
+                        setDropTargetId(null);
+                        if (id) void safe(() => moveNote(id, null))();
+                      }}
+                    >
+                      {t("sidebar.dropToRootHint")}
+                    </div>
+                  )}
+
+                  <ul
+                    className="tree notion-tree"
+                    role="tree"
+                    aria-label={t("sidebar.treeAriaLabel")}
+                    onKeyDown={(e) => {
+                      if (isComposing(e) || (e.target as HTMLElement).closest("button")) return;
+                      let items = [
+                          ...e.currentTarget.querySelectorAll<HTMLElement>("[role=treeitem]"),
+                        ],
+                        i = items.indexOf(document.activeElement as HTMLElement);
+                      if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
+                        e.preventDefault();
+                        let next =
+                          e.key === "Home"
+                            ? 0
+                            : e.key === "End"
+                              ? items.length - 1
+                              : Math.max(
+                                  0,
+                                  Math.min(items.length - 1, i + (e.key === "ArrowDown" ? 1 : -1)),
+                                );
+                        items.forEach((n, j) => (n.tabIndex = j === next ? 0 : -1));
+                        items[next]?.focus();
+                      }
+                    }}
+                  >
+                    {rows.map((row, rowIndex) => {
+                      const n = row.note;
+                      const isDropTarget = dropTargetId === n.id;
+                      const isDragging = draggedNoteId === n.id;
+                      return (
+                        <li
+                          className={
+                            "doc" +
+                            (isDropTarget ? " drop-over" : "") +
+                            (isDragging ? " dragging" : "")
+                          }
+                          lang=""
+                          role="treeitem"
+                          aria-label={n.title}
+                          aria-level={row.depth + 1}
+                          aria-posinset={row.position}
+                          aria-setsize={row.size}
+                          aria-expanded={row.hasChildren ? row.expanded : undefined}
+                          aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                          tabIndex={rowIndex === 0 ? 0 : -1}
+                          data-note-id={n.id}
+                          data-parent-id={row.parentId || undefined}
+                          style={{ "--page-depth": Math.min(row.depth, 8) } as React.CSSProperties}
+                          key={n.id}
+                          draggable={workspaceRole === "owner"}
+                          onDragStart={(e) => {
+                            if (!canEditWorkspace) return;
+                            e.dataTransfer.setData("text/plain", n.id);
+                            e.dataTransfer.effectAllowed = "move";
+                            setDraggedNoteId(n.id);
+                          }}
+                          onDragEnd={() => {
+                            setDraggedNoteId(null);
+                            setDropTargetId(null);
+                          }}
+                          onDragOver={(e) => {
+                            if (!draggedNoteId || !canReparent(notes, draggedNoteId, n.id)) return;
+                            e.preventDefault();
+                            e.dataTransfer.dropEffect = "move";
+                            if (dropTargetId !== n.id) setDropTargetId(n.id);
+                          }}
+                          onDragLeave={() => {
+                            if (dropTargetId === n.id) setDropTargetId(null);
+                          }}
+                          onDrop={(e) => {
+                            e.preventDefault();
+                            const sourceId = e.dataTransfer.getData("text/plain") || draggedNoteId;
+                            setDraggedNoteId(null);
+                            setDropTargetId(null);
+                            if (sourceId && canReparent(notes, sourceId, n.id)) {
+                              void safe(() => moveNote(sourceId, n.id))();
+                            }
+                          }}
+                          onClick={(e) => {
+                            if ((e.target as HTMLElement).closest("button")) return;
+                            safe(() => visit(n.id))();
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget || isComposing(e)) return;
+                            if (e.key === "Enter") safe(() => visit(n.id))();
+                            if (e.key === "ArrowRight" && row.hasChildren) {
+                              e.preventDefault();
+                              if (!row.expanded) togglePage(n.id, true);
+                              else
+                                [
+                                  ...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(
+                                    ".doc",
+                                  ),
+                                ]
+                                  .find((item) => item.dataset.parentId === n.id)
+                                  ?.focus();
+                            }
+                            if (e.key === "ArrowLeft") {
+                              e.preventDefault();
+                              if (row.hasChildren && row.expanded && !filter)
+                                togglePage(n.id, false);
+                              else if (row.parentId)
+                                [
+                                  ...e.currentTarget.parentElement!.querySelectorAll<HTMLElement>(
+                                    ".doc",
+                                  ),
+                                ]
+                                  .find((item) => item.dataset.noteId === row.parentId)
+                                  ?.focus();
+                            }
+                          }}
+                        >
+                          <div className="r">
+                            {row.depth > 0 && (
+                              <span className="tree-guides" aria-hidden="true">
+                                {Array.from({ length: Math.min(row.depth, 8) }, (_, d) => (
+                                  <span
+                                    key={d}
+                                    className="tree-guide"
+                                    style={{ left: `${14 + d * 16}px` }}
+                                  />
+                                ))}
+                              </span>
+                            )}
+                            {row.hasChildren ? (
+                              <button
+                                className="page-expander"
+                                aria-label={
+                                  row.expanded
+                                    ? t("sidebar.collapseChildren")
+                                    : t("sidebar.expandChildren")
+                                }
+                                aria-describedby={`${prefix}-page-${n.id}`}
+                                aria-expanded={row.expanded}
+                                disabled={!!filter}
+                                title={filter ? t("sidebar.clearFilterToCollapse") : undefined}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  togglePage(n.id);
+                                }}
+                              >
+                                <Icon name="chev" />
+                              </button>
+                            ) : (
+                              <span className="page-expander-spacer" aria-hidden="true" />
+                            )}
+                            {n.icon ? (
+                              <span className="page-emoji" aria-hidden="true">
+                                <ContentIcon value={n.icon} />
+                              </span>
+                            ) : (
+                              <Icon name="note" />
+                            )}
+                            <span className="page-name" id={`${prefix}-page-${n.id}`} lang="">
+                              {n.title}
+                            </span>
+                            {canEditWorkspace && (
+                              <Button
+                                className="icon row-action subpage-action"
+                                icon="plus"
+                                label={t("sidebar.createSubpage")}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  createSubpage(n.id);
+                                }}
+                              />
+                            )}
+                            {pageActions(n, `${prefix}-page-${n.id}`)}
+                          </div>
+                        </li>
+                      );
+                    })}
+                    {!rows.length && filter && (
+                      <li className="tree-empty">{t("sidebar.noMatchingPages")}</li>
+                    )}
+                    {!notes.length && !filter && (
+                      <li className="tree-empty">
+                        <p>{t("sidebar.emptyWorkspaceHint")}</p>
+                        {canEditWorkspace && (
+                          <Button className="line" icon="plus" onClick={create}>
+                            {t("sidebar.createFirstPage")}
+                          </Button>
+                        )}
+                      </li>
+                    )}
+                  </ul>
+                </section>
+              ) : null,
+            };
+            return nav.prefs.section_order.map((secId) => sections[secId]);
+          })()}
         </div>
 
         <footer className="nav-footer-bar">
+          <button
+            className="nav-quick-item"
+            onClick={() => {
+              setDrawer(false);
+              setTrashOpen(true);
+            }}
+          >
+            <span className="page-emoji" aria-hidden="true">
+              <Icon name="trash" />
+            </span>
+            <span>{t("trash.title")}</span>
+          </button>
           <Button
             icon="palette"
             className="org"
@@ -2557,6 +3940,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       )
                         return;
                       await api("/logout", { method: "POST" });
+                      chatSessions.clearAllPending();
                       setCsrf(null);
                       setUser(null);
                       workspaceIdRef.current = null;
@@ -2590,6 +3974,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       <AgentPanel
         key={workspaceId}
         chat={agentChat}
+        sessions={chatSessions}
         full={full}
         workspaceName={activeWorkspaceName}
         onNavigation={() => (compactSettings ? setDrawer(true) : setSideClosed((prev) => !prev))}
@@ -3113,7 +4498,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 setCsrf(r.csrf);
                 formElement.reset();
                 if (pendingInviteToken) {
-                  await acceptShareInviteToken(pendingInviteToken);
+                  // Explicit consent: return to the invite card after sign-in.
+                  setActiveShareToken(pendingInviteToken);
+                  setPendingInviteToken(null);
                 } else {
                   await refresh();
                 }
@@ -3469,52 +4856,124 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             agentPanel(true)
           ) : (
             <>
-              {openTabs.length > 0 && (
+              {sessionTabs.open.length > 0 && (
                 <div className="doc-tabs" role="tablist" aria-label={t("topbar.pagePathLabel")}>
-                  {openTabs.map((tabItem) => {
+                  {sessionTabs.open.map((tabItem) => {
                     const isActive = view === "doc" && note?.id === tabItem.id;
-                    const liveSummary = visibleNotes.get(tabItem.id);
-                    const label = liveSummary?.title || tabItem.title;
-                    const icon = liveSummary?.icon ?? tabItem.icon;
+                    const liveSummary =
+                      visibleNotes.get(tabItem.id) ??
+                      sharedNotes.find((item) => item.id === tabItem.id);
+                    const liveDetail = note?.id === tabItem.id ? note : null;
+                    const label = liveSummary?.title ?? liveDetail?.title ?? "";
+                    const icon = liveSummary?.icon ?? liveDetail?.icon;
+                    if (!label) return null;
                     return (
-                      <div
-                        key={tabItem.id}
-                        role="tab"
-                        tabIndex={0}
-                        aria-selected={isActive}
-                        className={"doc-tab" + (isActive ? " active" : "")}
-                        onClick={() => {
-                          if (note?.id === tabItem.id) setView("doc");
-                          else void safe(() => openNote(tabItem.id))();
-                        }}
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" || e.key === " ") {
-                            e.preventDefault();
-                            if (note?.id === tabItem.id) setView("doc");
-                            else void safe(() => openNote(tabItem.id))();
-                          }
-                        }}
-                      >
-                        {icon ? (
-                          <span className="page-emoji" aria-hidden="true">
-                            <ContentIcon value={icon} />
-                          </span>
-                        ) : (
-                          <Icon name="note" />
+                      <div key={tabItem.id} className="doc-tab-wrap">
+                        <ContextMenu.Root>
+                          <ContextMenu.Trigger asChild>
+                            <div
+                              role="tab"
+                              tabIndex={0}
+                              aria-selected={isActive}
+                              className={"doc-tab" + (isActive ? " active" : "")}
+                              onClick={() => {
+                                if (note?.id === tabItem.id) setView("doc");
+                                else void safe(() => openNote(tabItem.id))();
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  if (note?.id === tabItem.id) setView("doc");
+                                  else void safe(() => openNote(tabItem.id))();
+                                }
+                              }}
+                            >
+                              {tabItem.pinned && (
+                                <span className="doc-tab-pin" aria-label={t("tabs.pin")}>
+                                  <Icon name="pin" />
+                                </span>
+                              )}
+                              {icon ? (
+                                <span className="page-emoji" aria-hidden="true">
+                                  <ContentIcon value={icon} />
+                                </span>
+                              ) : (
+                                <Icon name="note" />
+                              )}
+                              <span className="doc-tab-title">{label}</span>
+                              {isActive && dirty && (
+                                <span className="doc-tab-dirty" aria-hidden="true" />
+                              )}
+                            </div>
+                          </ContextMenu.Trigger>
+                          <ContextMenu.Portal>
+                            <ContextMenu.Content className="pop">
+                              <ContextMenu.Item
+                                className="it"
+                                onSelect={() => toggleTabPin(tabItem.id)}
+                              >
+                                <Icon name="pin" />{" "}
+                                {tabItem.pinned ? t("tabs.unpin") : t("tabs.pin")}
+                              </ContextMenu.Item>
+                              <ContextMenu.Item
+                                className="it"
+                                onSelect={() => void safe(() => closeOtherTabs(tabItem.id))()}
+                              >
+                                <Icon name="x" /> {t("tabs.closeOthers")}
+                              </ContextMenu.Item>
+                              <ContextMenu.Item
+                                className="it"
+                                disabled={sessionTabs.closed.length === 0}
+                                onSelect={() => void reopenClosedTab()}
+                              >
+                                <Icon name="undo" /> {t("tabs.reopen")}
+                              </ContextMenu.Item>
+                            </ContextMenu.Content>
+                          </ContextMenu.Portal>
+                        </ContextMenu.Root>
+                        {!tabItem.pinned && (
+                          <button
+                            type="button"
+                            className="doc-tab-close"
+                            aria-label={t("agent.closeTab")}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void safe(() => closeOpenTab(tabItem.id))();
+                            }}
+                          >
+                            <Icon name="x" />
+                          </button>
                         )}
-                        <span className="doc-tab-title">{label}</span>
-                        {isActive && dirty && <span className="doc-tab-dirty" aria-hidden="true" />}
-                        <button
-                          type="button"
-                          className="doc-tab-close"
-                          aria-label={t("agent.closeTab")}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            closeOpenTab(tabItem.id);
-                          }}
-                        >
-                          <Icon name="x" />
-                        </button>
+                        <Menu.Root>
+                          <Menu.Trigger
+                            className="doc-tab-close doc-tab-more"
+                            aria-label={t("tabs.menuLabel")}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <Icon name="more" />
+                          </Menu.Trigger>
+                          <Menu.Portal>
+                            <Menu.Content className="pop" align="end">
+                              <Menu.Item className="it" onSelect={() => toggleTabPin(tabItem.id)}>
+                                <Icon name="pin" />{" "}
+                                {tabItem.pinned ? t("tabs.unpin") : t("tabs.pin")}
+                              </Menu.Item>
+                              <Menu.Item
+                                className="it"
+                                onSelect={() => void safe(() => closeOtherTabs(tabItem.id))()}
+                              >
+                                <Icon name="x" /> {t("tabs.closeOthers")}
+                              </Menu.Item>
+                              <Menu.Item
+                                className="it"
+                                disabled={sessionTabs.closed.length === 0}
+                                onSelect={() => void reopenClosedTab()}
+                              >
+                                <Icon name="undo" /> {t("tabs.reopen")}
+                              </Menu.Item>
+                            </Menu.Content>
+                          </Menu.Portal>
+                        </Menu.Root>
                       </div>
                     );
                   })}
@@ -3647,14 +5106,127 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                               : t("common.draft")}
                   </span>
                 </button>
-                <Button
-                  className="access-state"
-                  icon="lock"
-                  label={t("topbar.accessUnavailable")}
-                  onClick={() => openShareModal(note?.id ? "note" : "workspace")}
-                >
-                  <span className="access-label">{t("topbar.access")}</span>
-                </Button>
+                {compactSettings ? (
+                  <Button
+                    className="access-state"
+                    data-tone={shareScope.summary.tone}
+                    icon={
+                      shareScope.summary.tone === "public"
+                        ? "remote"
+                        : shareScope.summary.tone === "invite"
+                          ? "link"
+                          : shareScope.summary.tone === "restricted"
+                            ? "lock"
+                            : "links"
+                    }
+                    label={t(shareScope.summary.labelKey)}
+                    onClick={() => openShareModal(note?.id ? "note" : "workspace", "share")}
+                  >
+                    <span className="access-label">{t(shareScope.summary.labelKey)}</span>
+                  </Button>
+                ) : (
+                  <Menu.Root
+                    onOpenChange={(open) => {
+                      if (open) shareScope.refresh();
+                    }}
+                  >
+                    <Menu.Trigger asChild>
+                      <button
+                        type="button"
+                        className="btn access-state"
+                        data-tone={shareScope.summary.tone}
+                        aria-label={t(shareScope.summary.labelKey)}
+                        title={t(shareScope.summary.labelKey)}
+                      >
+                        <Icon
+                          name={
+                            shareScope.summary.tone === "public"
+                              ? "remote"
+                              : shareScope.summary.tone === "invite"
+                                ? "link"
+                                : shareScope.summary.tone === "restricted"
+                                  ? "lock"
+                                  : "links"
+                          }
+                        />
+                        <span className="access-label">{t(shareScope.summary.labelKey)}</span>
+                      </button>
+                    </Menu.Trigger>
+                    <Menu.Portal>
+                      <Menu.Content className="pop share-scope-menu" sideOffset={6} align="end">
+                        <div className="share-scope-head">
+                          <b>{t(shareScope.summary.labelKey)}</b>
+                          {shareScope.summary.kind === "nonAdmin" && (
+                            <span>{t("shareClarity.ownerOnlyPublishHint")}</span>
+                          )}
+                          {shareScope.summary.kind === "unavailable" && (
+                            <span>{t("shareClarity.unknownRetry")}</span>
+                          )}
+                          {shareScope.summary.kind === "ownerReady" && (
+                            <div className="share-scope-pills">
+                              {shareScope.summary.pagePublicActive && (
+                                <span className="share-scope-chip public">
+                                  {t("shareClarity.pagePublicActive")}
+                                </span>
+                              )}
+                              {shareScope.summary.workspacePublicActive && (
+                                <span className="share-scope-chip public">
+                                  {t("shareClarity.workspacePublicActive")}
+                                </span>
+                              )}
+                              {shareScope.summary.pageInviteActive && (
+                                <span className="share-scope-chip invite">
+                                  {t("shareClarity.pageInviteActive")}
+                                </span>
+                              )}
+                              {shareScope.summary.workspaceInviteActive && (
+                                <span className="share-scope-chip invite">
+                                  {t("shareClarity.workspaceInviteActive")}
+                                </span>
+                              )}
+                              {shareScope.summary.hasDirectShares && (
+                                <span className="share-scope-chip">
+                                  {t("shareClarity.summaryDirectShares")}
+                                </span>
+                              )}
+                              {shareScope.summary.restricted && (
+                                <span className="share-scope-chip">
+                                  {t("shareClarity.summaryRestricted")}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                        <Menu.Item
+                          className="it"
+                          onSelect={() => void safe(() => copyPageDeepLink(note?.id))()}
+                        >
+                          <Icon name="link" /> {t("shareClarity.copyInternal")}
+                        </Menu.Item>
+                        {shareScope.summary.kind === "unavailable" && (
+                          <Menu.Item className="it" onSelect={() => shareScope.refresh()}>
+                            <Icon name="redo" /> {t("shareClarity.retry")}
+                          </Menu.Item>
+                        )}
+                        <hr />
+                        <Menu.Item
+                          className="it"
+                          onSelect={() => openShareModal(note?.id ? "note" : "workspace", "share")}
+                        >
+                          <Icon name="account" /> {t("shareClarity.manageInvites")}
+                        </Menu.Item>
+                        <Menu.Item
+                          className="it"
+                          onSelect={() =>
+                            openShareModal(note?.id ? "note" : "workspace", "publish")
+                          }
+                        >
+                          <Icon name="remote" /> {t("shareClarity.managePublish")}
+                        </Menu.Item>
+                      </Menu.Content>
+                    </Menu.Portal>
+                  </Menu.Root>
+                )}
                 {note?.id && (
                   <Button
                     className={"icon star-btn" + (pinned.has(note.id) ? " active" : "")}
@@ -3695,141 +5267,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       : setContextClosed((prev) => !prev)
                   }
                 />
-                <Menu.Root>
-                  <Menu.Trigger className="btn icon" aria-label={t("topbar.pageMenuLabel")}>
-                    <Icon name="more" />
-                  </Menu.Trigger>
-                  <Menu.Portal>
-                    <Menu.Content
-                      className="pop page-style-menu"
-                      align="end"
-                      onCloseAutoFocus={(e) => {
-                        if (!titleFocus.current) return;
-                        e.preventDefault();
-                        titleFocus.current = false;
-                        requestAnimationFrame(() => document.getElementById("note-title")?.focus());
-                      }}
-                    >
-                      <div
-                        className="style-font-grid"
-                        role="group"
-                        aria-label={t("notion.styleHeading")}
-                      >
-                        {(
-                          [
-                            ["sans", t("notion.fontSans")],
-                            ["serif", t("notion.fontSerif")],
-                            ["mono", t("notion.fontMono")],
-                          ] as const
-                        ).map(([f, label]) => (
-                          <button
-                            key={f}
-                            type="button"
-                            className={"style-font-card" + (pageFont === f ? " active" : "")}
-                            data-font={f}
-                            onClick={() => setPageFont(f)}
-                          >
-                            <span className="ag">Ag</span>
-                            <span>{label}</span>
-                          </button>
-                        ))}
-                      </div>
-                      <div className="style-toggle-row">
-                        <span>{t("notion.smallText")}</span>
-                        <Switch.Root
-                          className="switch"
-                          checked={smallText}
-                          aria-label={t("notion.smallText")}
-                          onCheckedChange={setSmallText}
-                        />
-                      </div>
-                      <div className="style-toggle-row">
-                        <span>{t("notion.fullWidth")}</span>
-                        <Switch.Root
-                          className="switch"
-                          checked={fullWidth}
-                          aria-label={t("notion.fullWidth")}
-                          onCheckedChange={setFullWidth}
-                        />
-                      </div>
-                      <div className="style-toggle-row">
-                        <span>{t("notion.continuous")}</span>
-                        <Switch.Root
-                          className="switch"
-                          checked={continuous}
-                          aria-label={t("notion.continuous")}
-                          onCheckedChange={setContinuous}
-                        />
-                      </div>
-                      <hr />
-                      <Menu.Item
-                        className="it"
-                        disabled={!note?.id}
-                        onSelect={safe(() => copyPageDeepLink(note?.id))}
-                      >
-                        <Icon name="link" /> {t("share.copyPageLink")}
-                      </Menu.Item>
-                      <Menu.Item
-                        className="it"
-                        disabled={!note?.id}
-                        onSelect={() => note?.id && togglePin(note.id)}
-                      >
-                        <Icon name="pin" />{" "}
-                        {note?.id && pinned.has(note.id)
-                          ? t("pageActions.unpinPage")
-                          : t("pageActions.pinSession")}
-                      </Menu.Item>
-                      <Menu.Item
-                        className="it"
-                        disabled={!note?.id || !canEditWorkspace}
-                        onSelect={() => note?.id && createSubpage(note.id)}
-                      >
-                        <Icon name="plus" /> {t("pageActions.createSubpage")}
-                      </Menu.Item>
-                      <Menu.Item
-                        className="it"
-                        disabled={!note?.id || !canEditWorkspace}
-                        onSelect={safe(() => note?.id && duplicatePage(note.id))}
-                      >
-                        <Icon name="copy" /> {t("notion.duplicatePage")}
-                      </Menu.Item>
-                      <Menu.Item
-                        className="it"
-                        disabled={!note?.id || workspaceRole !== "owner"}
-                        onSelect={() => {
-                          const summary = note?.id ? visibleNotes.get(note.id) : null;
-                          if (summary) setMoveTarget(summary);
-                        }}
-                      >
-                        <Icon name="folder" /> {t("pageActions.movePage")}
-                      </Menu.Item>
-                      <Menu.Item
-                        className="it"
-                        onSelect={() => openShareModal(note?.id ? "note" : "workspace")}
-                      >
-                        <Icon name="lock" /> {t("share.sharePageAction")}
-                      </Menu.Item>
-                      {note?.id && (
-                        <Menu.Item
-                          className="it del"
-                          onSelect={safe(async () => {
-                            if (!confirm(t("dialogs.confirmDelete"))) return;
-                            await api("/notes/" + note.id, {
-                              method: "DELETE",
-                              body: { rev: note.rev },
-                            });
-                            setNote(null);
-                            setRawState("");
-                            setDirty(false);
-                            await refresh();
-                          })}
-                        >
-                          <Icon name="trash" /> {t("pageActions.deletePage")}
-                        </Menu.Item>
-                      )}
-                    </Menu.Content>
-                  </Menu.Portal>
-                </Menu.Root>
+                <button
+                  type="button"
+                  className="btn icon"
+                  aria-label={t("topbar.pageMenuLabel")}
+                  onClick={(e) => openPageActions("header", note, e.currentTarget)}
+                >
+                  <Icon name="more" />
+                </button>
               </div>
               {conflict && note && (
                 <div className="banner" role="alert">
@@ -4033,8 +5478,64 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         />
       </Modal>
       <Modal
+        open={recentAllOpen}
+        onOpenChange={setRecentAllOpen}
+        title={t("navigation.recent")}
+        className="dlg share-dlg"
+      >
+        <div className="share-panel">
+          <header className="share-modal-head">
+            <h2>{t("navigation.recent")}</h2>
+            <button
+              type="button"
+              className="btn icon"
+              aria-label={t("common.close")}
+              onClick={() => setRecentAllOpen(false)}
+            >
+              <Icon name="x" />
+            </button>
+          </header>
+          <ul className="share-list">
+            {recentNotes.map((n) => (
+              <li key={n.id} className="share-row">
+                <button
+                  type="button"
+                  className="pinned-page"
+                  onClick={() => {
+                    setRecentAllOpen(false);
+                    void safe(() => openNote(n.id))();
+                  }}
+                >
+                  {n.icon ? <ContentIcon value={n.icon} /> : <Icon name="clock" />}
+                  <span>{n.title}</span>
+                </button>
+              </li>
+            ))}
+            {recentNotes.length === 0 && (
+              <li className="share-empty-line">{t("navigation.recentEmpty")}</li>
+            )}
+          </ul>
+        </div>
+      </Modal>
+      <Modal
         open={settingsOpen}
-        onOpenChange={setSettingsOpen}
+        onOpenChange={(open) => {
+          setSettingsOpen(open);
+          if (!open) {
+            setSettingsSearchQuery("");
+            setPendingSettingJump(null);
+          }
+        }}
+        onEscapeKeyDown={(e) => {
+          if (settingsSearchComposing) {
+            e.preventDefault();
+            return;
+          }
+          if (settingsSearchQuery.trim()) {
+            e.preventDefault();
+            setSettingsSearchQuery("");
+          }
+        }}
         title={t("settings.modalTitle")}
         className="dlg settings-dlg"
       >
@@ -4042,7 +5543,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           className="settings-layout"
           orientation={compactSettings ? "horizontal" : "vertical"}
           value={settingsTab}
-          onValueChange={(v) => setSettingsTab(v as typeof settingsTab)}
+          onValueChange={(v) => {
+            setPendingSettingJump(null);
+            setSettingsTab(v as SettingsTab);
+          }}
         >
           <aside className="settings-nav">
             <div className="settings-profile">
@@ -4054,30 +5558,66 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 <span>{activeWorkspaceName}</span>
               </div>
             </div>
-            <Tabs.List className="settings-tabs" aria-label={t("settings.tabsLabel")}>
+            <SettingsSearch
+              query={settingsSearchQuery}
+              onQueryChange={setSettingsSearchQuery}
+              capabilities={settingsCapabilities}
+              onCompositionChange={setSettingsSearchComposing}
+              onSelect={(entry: SettingEntry) => {
+                setSettingsSearchQuery("");
+                const serial = ++settingJumpSerial.current;
+                setSettingsTab(entry.tab);
+                if (entry.nestedTab) {
+                  setPeopleSubTabReq({ tab: entry.nestedTab, serial });
+                }
+                setPendingSettingJump({
+                  id: entry.id,
+                  tab: entry.tab,
+                  nestedTab: entry.nestedTab,
+                  serial,
+                });
+              }}
+            />
+            <Tabs.List
+              className="settings-tabs"
+              aria-label={t("settings.tabsLabel")}
+              hidden={settingsSearchQuery.trim().length > 0}
+            >
               <span className="settings-group">{t("common.account")}</span>
               <Tabs.Trigger value="general">
+                <Icon name="account" />
+                {t("settings.tabPreferences")}
+              </Tabs.Trigger>
+              <span className="settings-group">{t("settings.groupWorkspace")}</span>
+              <Tabs.Trigger value="workspace">
                 <Icon name="gear" />
                 {t("settings.tabGeneral")}
               </Tabs.Trigger>
-              <span className="settings-group">{t("sidebar.workspaceRoot")}</span>
+              <Tabs.Trigger value="members">
+                <Icon name="mention" />
+                {t("settings.tabPeople")}
+              </Tabs.Trigger>
+              <span className="settings-group">{t("settings.groupFeatures")}</span>
+              <Tabs.Trigger value="agent">
+                <Icon name="spark" />
+                {t("settings.tabAgent")}
+              </Tabs.Trigger>
               <Tabs.Trigger value="organization">
                 <Icon name="auto" />
                 {t("settings.tabOrganization")}
-              </Tabs.Trigger>
-              <Tabs.Trigger value="agent">
-                <Icon name="spark" />
-                {t("agent.settingsTab")}
               </Tabs.Trigger>
               <Tabs.Trigger value="mcp">
                 <Icon name="plugin" />
                 {t("settings.tabMcp")}
               </Tabs.Trigger>
               {user?.is_admin && (
-                <Tabs.Trigger value="admin">
-                  <Icon name="lock" />
-                  {t("settings.tabAdmin")}
-                </Tabs.Trigger>
+                <>
+                  <span className="settings-group">{t("settings.groupAdmin")}</span>
+                  <Tabs.Trigger value="admin">
+                    <Icon name="lock" />
+                    {t("settings.tabAdmin")}
+                  </Tabs.Trigger>
+                </>
               )}
             </Tabs.List>
           </aside>
@@ -4086,9 +5626,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               <h2>
                 {
                   {
-                    general: t("settings.tabGeneral"),
+                    general: t("settings.tabPreferences"),
+                    workspace: t("settings.headWorkspace"),
+                    members: t("settings.tabPeople"),
                     organization: t("settings.tabOrganization"),
-                    agent: t("agent.settingsTab"),
+                    agent: t("settings.tabAgent"),
                     mcp: t("settings.tabMcp"),
                     admin: t("settings.tabAdmin"),
                   }[settingsTab]
@@ -4108,7 +5650,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   <b>{t("language.label")}</b>
                   <p>{t("language.description")}</p>
                 </div>
-                <div className="lang-seg">
+                <div className="lang-seg" data-setting-id="general.language" tabIndex={-1}>
                   <Segment
                     value={lang}
                     onChange={(value) => void setLanguage(value as Language)}
@@ -4128,42 +5670,74 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </div>
                 <Button
                   className="line"
+                  data-setting-id="general.theme"
                   icon={theme === "dark" ? "sun" : "moon"}
                   onClick={() => setTheme(theme === "dark" ? "light" : "dark")}
                 >
                   {theme === "dark" ? t("theme.useLight") : t("theme.useDark")}
                 </Button>
               </div>
-              <div className="set">
-                <Icon name="import" />
-                <div>
-                  <b>{t("settings.dataHeading")}</b>
-                  <p>{t("settings.dataDescription")}</p>
-                </div>
-                <div className="settings-inline-actions">
-                  <Button
-                    className="line"
-                    icon="import"
-                    onClick={() => document.getElementById("file")?.click()}
-                  >
-                    {t("common.import")}
-                  </Button>
-                  <a
-                    className="btn line ws-link-btn"
-                    href={
-                      workspaceId
-                        ? `/api/export?workspace=${encodeURIComponent(workspaceId)}`
-                        : undefined
+            </Tabs.Content>
+
+            <Tabs.Content value="workspace" className="settings-tab-body">
+              <WorkspaceGeneralSection
+                api={api}
+                workspace={activeWorkspace}
+                workspaces={workspaces}
+                isOwner={workspaceRole === "owner"}
+                navigationSlot={
+                  <NavigationSettingsSection
+                    status={nav.status}
+                    prefs={nav.prefs}
+                    notes={notes}
+                    onReorder={(id, delta) => nav.reorderSection(id, delta)}
+                    onToggleHidden={(id, hidden) => nav.setSectionHidden(id, hidden)}
+                    onToggleCollapsed={(id, collapsed) => nav.setSectionCollapsed(id, collapsed)}
+                    onRestoreDefaults={() => nav.restoreLayoutDefaults()}
+                    onToggleRecent={(enabled) => nav.setRecentEnabled(enabled)}
+                    onClearRecent={() =>
+                      nav.clearRecent((ok) =>
+                        notify(ok ? t("navigation.clearedToast") : t("navigation.saveFailed")),
+                      )
                     }
-                  >
-                    <Icon name="export" />
-                    {t("common.export")}
-                  </a>
-                </div>
-              </div>
+                    onSetLanding={(nid) =>
+                      nav.setLanding(nid, (ok) => {
+                        if (!ok) notify(t("navigation.saveFailed"));
+                      })
+                    }
+                    onRetry={() => void nav.retry()}
+                  />
+                }
+                onRenamed={(next) =>
+                  setWorkspaces((prev) =>
+                    prev.map((ws) => (ws.id === next.id ? { ...ws, name: next.name } : ws)),
+                  )
+                }
+                onSwitch={(id) => void safe(() => switchWorkspace(id))()}
+                onCreate={createNewWorkspace}
+                onImport={() => document.getElementById("file")?.click()}
+                onNotify={notify}
+              />
+            </Tabs.Content>
+
+            <Tabs.Content value="members" className="settings-tab-body">
+              <WorkspaceScopeBadge name={activeWorkspaceName} />
+              <WorkspacePeopleSection
+                key={workspaceId}
+                api={api}
+                isOwner={workspaceRole === "owner"}
+                currentUserId={user?.id ?? null}
+                requestedSubTab={peopleSubTabReq}
+                onInvite={() => {
+                  setSettingsOpen(false);
+                  openShareModal("workspace");
+                }}
+                onNotify={notify}
+              />
             </Tabs.Content>
 
             <Tabs.Content value="organization" className="settings-tab-body">
+              <WorkspaceScopeBadge name={activeWorkspaceName} />
               <div className="set">
                 <Icon name="device" />
                 <div>
@@ -4172,9 +5746,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </div>
                 <Switch.Root
                   className="switch"
+                  data-setting-id="organization.local"
                   checked={policy.enabled}
+                  disabled={!settingsCapabilities.legacy}
                   aria-label={t("settings.localTitle")}
-                  onCheckedChange={safe(toggleLocal)}
+                  onCheckedChange={safe(async (enabled: boolean) => {
+                    if (!settingsCapabilities.legacy) return;
+                    await toggleLocal(enabled);
+                  })}
                 />
               </div>
               <div className="set">
@@ -4189,11 +5768,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </div>
                 <Switch.Root
                   className="switch"
+                  data-setting-id="organization.jev"
                   checked={!!jev?.enabled}
                   aria-label={t("settings.jevTitle")}
-                  disabled={!jev?.configured}
+                  disabled={!settingsCapabilities.legacy || !jev?.configured}
                   onCheckedChange={safe(async (enabled: boolean) => {
-                    if (!jev) return;
+                    if (!settingsCapabilities.legacy || !jev) return;
                     setJev(
                       await api("/jev/settings", {
                         method: "POST",
@@ -4211,10 +5791,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </div>
                 <Switch.Root
                   className="switch"
+                  data-setting-id="organization.egress"
                   checked={!!jev?.sources?.find((s) => s.source_id === "local-wiki")?.enabled}
-                  disabled={!jev?.enabled || !jev?.configured}
+                  disabled={!settingsCapabilities.legacy || !jev?.enabled || !jev?.configured}
                   aria-label={t("settings.privateEgressTitle")}
                   onCheckedChange={safe(async (enabled) => {
+                    if (!settingsCapabilities.legacy) return;
                     if (enabled && !confirm(t("dialogs.confirmJevEgress"))) return;
                     const src = jev?.sources.find((s) => s.source_id === "local-wiki");
                     if (!src) return;
@@ -4258,10 +5840,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                             })}
                           </p>
                           <div className="acts">
-                            <Button onClick={safe(() => undoDerived(kind, value))}>
+                            <Button
+                              disabled={!settingsCapabilities.manualWritable}
+                              onClick={safe(() => {
+                                if (!settingsCapabilities.manualWritable) return;
+                                return undoDerived(kind, value);
+                              })}
+                            >
                               {t("settings.undoDerived")}
                             </Button>
-                            <Button onClick={safe(() => override(kind, value))}>
+                            <Button
+                              disabled={!settingsCapabilities.manualWritable}
+                              onClick={safe(() => {
+                                if (!settingsCapabilities.manualWritable) return;
+                                return override(kind, value);
+                              })}
+                            >
                               {t("settings.overrideDerived")}
                             </Button>
                           </div>
@@ -4278,7 +5872,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                             t("settings.relatedDefaultTitle")}
                         </b>
                         <p>{t("settings.relatedSignalNote", { provider: r.provider })}</p>
-                        <Button onClick={safe(() => undoDerived("related", r.target))}>
+                        <Button
+                          disabled={!settingsCapabilities.manualWritable}
+                          onClick={safe(() => {
+                            if (!settingsCapabilities.manualWritable) return;
+                            return undoDerived("related", r.target);
+                          })}
+                        >
                           {t("settings.undoDerived")}
                         </Button>
                       </div>
@@ -4292,6 +5892,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   className="manual-fields"
                   onSubmit={safe(async (e: React.FormEvent<HTMLFormElement>) => {
                     e.preventDefault();
+                    if (!settingsCapabilities.manualWritable) return;
                     setAnnotations(
                       await api<Annotations>("/notes/" + note.id + "/annotations", {
                         method: "PUT",
@@ -4317,8 +5918,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     {t("settings.manualTagsLabel")}
                     <input
                       className="field"
+                      data-setting-id="organization.manual"
                       aria-label={t("settings.manualTagsAriaLabel")}
                       value={manualTags}
+                      disabled={!settingsCapabilities.manualWritable}
                       onChange={(e) => setManualTags(e.target.value)}
                     />
                   </label>
@@ -4328,17 +5931,25 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       className="field"
                       aria-label={t("settings.manualCategoriesAriaLabel")}
                       value={manualCategory}
+                      disabled={!settingsCapabilities.manualWritable}
                       onChange={(e) => setManualCategory(e.target.value)}
                     />
                   </label>
-                  <Button className="line" type="submit">
+                  <Button
+                    className="line"
+                    type="submit"
+                    disabled={!settingsCapabilities.manualWritable}
+                  >
                     {t("settings.saveManual")}
                   </Button>
                 </form>
               )}
               <Button
                 className="line"
+                data-setting-id="organization.reindex"
+                disabled={!settingsCapabilities.edit}
                 onClick={safe(async () => {
+                  if (!settingsCapabilities.edit) return;
                   await api("/reindex", { method: "POST" });
                   notify(t("toasts.reindexRequested"));
                 })}
@@ -4350,15 +5961,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             <Tabs.Content value="agent" className="settings-tab-body">
               <AgentSettingsSection
                 desktopOwner={Boolean(user?.is_admin)}
-                key={workspaceId}
+                key={`${user?.id ?? "anon"}:${workspaceId ?? "none"}`}
                 onSaved={() => setAgentSettingsVersion((v) => v + 1)}
                 api={api}
-                isOwner={workspaceRole === "owner"}
+                isMember={Boolean(workspaceId && workspaceRole)}
                 onNotify={notify}
               />
             </Tabs.Content>
 
             <Tabs.Content value="mcp" className="settings-tab-body">
+              <WorkspaceScopeBadge name={activeWorkspaceName} />
               <McpTokensSection
                 api={api}
                 notes={notes}
@@ -4379,6 +5991,158 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           </div>
         </Tabs.Root>
       </Modal>
+      <PageActionsDialog
+        open={Boolean(
+          actionsTarget &&
+            actionsTarget.epoch === contextEpoch.current &&
+            actionsTarget.workspaceId === workspaceId &&
+            actionsTarget.workspaceRole === workspaceRole &&
+            actionsTarget.sessionId === (user?.id ?? ""),
+        )}
+        surface={actionsTarget?.surface ?? "header"}
+        targetTitle={actionsTarget?.title ?? ""}
+        targetKind={actionsTarget?.targetKind ?? "none"}
+        updatedAt={actionsTarget?.updated ?? null}
+        wordCount={
+          actionsTarget &&
+          (actionsTarget.targetKind === "draft" ||
+            (actionsTarget.noteId && note?.id === actionsTarget.noteId))
+            ? countMarkdownStats(raw).words
+            : null
+        }
+        isCurrent={Boolean(
+          actionsTarget &&
+            (actionsTarget.targetKind === "draft" ||
+              (actionsTarget.noteId && note?.id === actionsTarget.noteId)),
+        )}
+        actions={
+          actionsTarget
+            ? resolvePageActions(
+                buildActionContext(
+                  actionsTarget,
+                  actionsTarget.targetKind === "saved"
+                    ? actionsPerms.key === actionsKey
+                      ? actionsPerms.state
+                      : "loading"
+                    : "ready",
+                  actionsPerms.key === actionsKey ? actionsPerms.perms : null,
+                ),
+                actionsTarget.surface,
+              )
+            : []
+        }
+        permissionsState={
+          actionsTarget?.targetKind === "saved"
+            ? actionsPerms.key === actionsKey
+              ? actionsPerms.state
+              : "loading"
+            : "ready"
+        }
+        onRetryPermissions={() => setActionsPermTick((tick) => tick + 1)}
+        showStyles={actionsTarget?.surface === "header"}
+        pageFont={pageFont}
+        onChangeFont={setPageFont}
+        smallText={smallText}
+        onChangeSmallText={setSmallText}
+        fullWidth={fullWidth}
+        onChangeFullWidth={setFullWidth}
+        continuous={continuous}
+        onChangeContinuous={setContinuous}
+        moveShortcutVisible={moveShortcutSupported}
+        initialFocusId={actionsTarget?.initialFocusId ?? null}
+        onSelect={(actionId) => {
+          if (actionsTarget) dispatchPageAction(actionId, actionsTarget);
+        }}
+        onClose={() => setActionsTarget(null)}
+        returnFocusRef={actionsReturnFocusRef}
+      />
+      <Modal
+        open={trashOpen}
+        onOpenChange={setTrashOpen}
+        title={t("trash.title")}
+        className="dlg share-dlg trash-dlg"
+      >
+        <TrashPanel
+          key={workspaceId}
+          api={api}
+          isOwner={workspaceRole === "owner"}
+          onClose={() => setTrashOpen(false)}
+          onRestored={(result, title) => {
+            setTrashOpen(false);
+            setShareRefreshKey((k) => k + 1);
+            void safe(refresh)();
+            notify(
+              result.moved_to_root
+                ? t("trash.restoredToRootToast", { title })
+                : t("trash.restoredToast", { title }),
+              { label: t("trash.openRestored"), run: () => void safe(() => openNote(result.id))() },
+            );
+          }}
+        />
+      </Modal>
+      <Modal
+        open={Boolean(
+          historyTarget &&
+            workspaceRole === "owner" &&
+            historyTarget.workspaceId === workspaceId &&
+            historyTarget.noteId === note?.id &&
+            historyTarget.rev === note?.rev &&
+            historyTarget.epoch === contextEpoch.current,
+        )}
+        onOpenChange={(open) => {
+          if (!open) closeVersionHistory();
+        }}
+        title={t("history.title")}
+        className="dlg version-dlg"
+      >
+        {historyTarget &&
+          workspaceRole === "owner" &&
+          historyTarget.workspaceId === workspaceId &&
+          historyTarget.noteId === note?.id &&
+          historyTarget.rev === note?.rev &&
+          historyTarget.epoch === contextEpoch.current && (
+            <VersionHistoryPanel
+              key={`${historyTarget.workspaceId}:${historyTarget.noteId}:${historyTarget.rev}`}
+              api={api}
+              snapshot={historyTarget}
+              onClose={closeVersionHistory}
+              onNotify={notify}
+              onBeforeRestoreCheck={() => historyGuardMessage(historyTarget)}
+              onAccessLost={(err) => {
+                if (accessFailure(err)) {
+                  clearContext();
+                } else {
+                  closeVersionHistory();
+                }
+              }}
+              onReloadNote={async () => {
+                clearHistoryUrl();
+                await openNote(historyTarget.noteId, { fromHistory: true });
+              }}
+              onRestored={async (result, openEpoch) => {
+                if (
+                  openEpoch !== contextEpoch.current ||
+                  historyTarget.workspaceId !== workspaceIdRef.current
+                ) {
+                  return;
+                }
+                const targetId = historyTarget.noteId;
+                await refresh();
+                if (openEpoch !== contextEpoch.current) return;
+                const opened = await openNote(targetId, { fromHistory: true });
+                if (!opened) throw new Error("reload_failed");
+                setShareRefreshKey((k) => k + 1);
+                closeVersionHistory();
+                notify(
+                  t("history.restoredToast", {
+                    from: result.restored_from,
+                    rev: result.rev,
+                  }),
+                );
+              }}
+            />
+          )}
+      </Modal>
       <Modal
         open={shareOpen}
         onOpenChange={setShareOpen}
@@ -4386,11 +6150,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         className="dlg share-dlg"
       >
         <SharePanel
+          key={`${workspaceId ?? ""}:${note?.id ?? "ws"}:${shareDefaultScope}:${shareInitialTab}`}
           api={api}
           note={note}
           workspaceId={workspaceId}
-          defaultScope={shareDefaultTab}
+          defaultScope={shareDefaultScope}
+          initialTab={shareInitialTab}
           workspaceRole={workspaceRole}
+          onChanged={() => setShareRefreshKey((k) => k + 1)}
           onNotify={notify}
           onClose={() => setShareOpen(false)}
         />
@@ -4476,6 +6243,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         {toast && (
           <div>
             <span>{toast}</span>
+            {toastAction && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  toastAction.run();
+                  setToast("");
+                  setToastAction(null);
+                }}
+              >
+                {toastAction.label}
+              </button>
+            )}
           </div>
         )}
       </div>

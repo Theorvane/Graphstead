@@ -5,6 +5,7 @@ for browser verification; --cleanup takes its protected receipt path.
 """
 import argparse, base64, json, os, pathlib, secrets, shutil, subprocess, sys, tempfile, time
 from argon2 import PasswordHasher
+from cryptography.fernet import Fernet
 import httpx
 from acceptance_model_fixture import stage_fixture, mount_fixture, InvalidModelFixture, REVISION as MODEL_REVISION
 
@@ -59,7 +60,7 @@ for name in tracked:
 password = secrets.token_urlsafe(30)
 revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
 if subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--'], cwd=ROOT).returncode: revision += '-worktree'
-values = {'DB_PASSWORD': secrets.token_hex(32), 'GRAPH_PASSWORD': secrets.token_hex(32), 'S3_PASSWORD': secrets.token_hex(32), 'OWNER_USERNAME': 'owner', 'OWNER_PASSWORD_HASH_B64': base64.b64encode(PasswordHasher().hash(password).encode()).decode(), 'BIND_IP': '127.0.0.1', 'ORIGIN': receipt['origin'], 'SOURCE_REVISION': revision}
+values = {'DB_PASSWORD': secrets.token_hex(32), 'GRAPH_PASSWORD': secrets.token_hex(32), 'S3_PASSWORD': secrets.token_hex(32), 'CHAT_OUTBOX_KEY': Fernet.generate_key().decode(), 'OWNER_USERNAME': 'owner', 'OWNER_PASSWORD_HASH_B64': base64.b64encode(PasswordHasher().hash(password).encode()).decode(), 'BIND_IP': '127.0.0.1', 'ORIGIN': receipt['origin'], 'SOURCE_REVISION': revision}
 if args.collaboration:values['COLLABORATION_ENABLED']='1'
 (directory/'.env').write_text(''.join(f'{key}={value}\n' for key,value in values.items()))
 (directory/'secrets').mkdir(mode=0o700)
@@ -67,6 +68,8 @@ access = {'username': 'owner', 'password': password, 'url': receipt['origin']}
 (directory/'secrets/owner-access.json').write_text(json.dumps(access))
 (directory/'secrets/s3.json').write_text(json.dumps({'identities':[{'name':'wiki','credentials':[{'accessKey':'wiki','secretKey':values['S3_PASSWORD']}],'actions':['Admin','Read','Write','List','Tagging']}]}))
 (directory/'secrets/s3.json').chmod(0o644)  # sandbox directory stays 0700; service UID can read mount
+(directory/'secrets/redis.env').write_text('REDIS_PASSWORD='+secrets.token_hex(32)+'\n')
+(directory/'secrets/redis.env').chmod(0o600)
 compose_path = directory/'compose.yml'
 compose_path.write_text(compose_path.read_text().replace('${BIND_IP:?}:443:443', f'127.0.0.1:{args.port}:443'))
 if args.collaboration:

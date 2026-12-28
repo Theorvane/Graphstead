@@ -1,4 +1,8 @@
+import asyncio
+import json
+import time
 import unittest
+from unittest.mock import patch
 
 from app.domain.access import permits
 
@@ -43,3 +47,66 @@ class AccessMatrix(unittest.TestCase):
     def test_unrestricted_child_still_obeys_parent(self):
         parent = {"restricted": True, "subjects": set()}
         self.assertFalse(permits("viewer", "alice", [], [parent, {"restricted": False}]))
+
+    def test_policy_boundary_expired_deadline_fails_closed_no_store(self):
+        from app import access
+
+        class Conn:
+            def __init__(self):
+                self.closed = False
+                self.statements = []
+
+            def execute(self, sql, args=None):
+                self.statements.append(sql)
+                return self
+
+            def fetchone(self):
+                return {'version': 1}
+
+            def close(self):
+                self.closed = True
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+                return False
+
+        conns = []
+
+        def fake_db():
+            c = Conn()
+            conns.append(c)
+            return c
+
+        async def app_ok(scope, receive, send):
+            await send({'type': 'http.response.start', 'status': 200, 'headers': []})
+            await send({'type': 'http.response.body', 'body': b'private-answer'})
+
+        sent = []
+
+        async def receive():
+            return {'type': 'http.request'}
+
+        async def send(message):
+            sent.append(message)
+
+        state = {'policy_lock_deadline': time.monotonic() - 0.01}
+        boundary = access.PolicyBoundary(app_ok)
+        with patch.object(access, 'db', side_effect=fake_db):
+            asyncio.run(
+                boundary(
+                    {'type': 'http', 'path': '/api/notes', 'state': state},
+                    receive,
+                    send,
+                )
+            )
+        self.assertEqual(sent[0]['status'], 503)
+        headers = dict(sent[0]['headers'])
+        self.assertEqual(headers[b'cache-control'], b'no-store')
+        body = json.loads(sent[1]['body'])
+        self.assertEqual(body, {'detail': 'Service temporarily unavailable'})
+        self.assertNotIn(b'private-answer', sent[1]['body'])
+        self.assertTrue(conns[-1].closed)
+        self.assertEqual(state['policy_lock_deadline'], 0.0)

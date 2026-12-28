@@ -52,6 +52,7 @@ class _UnitDB:
         self.lock_acquisitions = 0
         self.notes = {}
         self.versions = []
+        self.version_metadata = []
         self.jobs = {}
         self.grants = []
         self.org_enabled = False
@@ -79,6 +80,7 @@ class _UnitConnection:
         self._snapshot = (
             {k: dict(v) for k, v in self._db.notes.items()},
             list(self._db.versions),
+            list(self._db.version_metadata),
             dict(self._db.jobs),
             list(self._db.grants),
             self._db.access_version,
@@ -90,6 +92,7 @@ class _UnitConnection:
             (
                 self._db.notes,
                 self._db.versions,
+                self._db.version_metadata,
                 self._db.jobs,
                 self._db.grants,
                 self._db.access_version,
@@ -113,13 +116,20 @@ class _UnitConnection:
         snap = (
             {k: dict(v) for k, v in self._db.notes.items()},
             list(self._db.versions),
+            list(self._db.version_metadata),
             dict(self._db.jobs),
             list(self._db.grants),
         )
         try:
             yield self
         except BaseException:
-            self._db.notes, self._db.versions, self._db.jobs, self._db.grants = snap
+            (
+                self._db.notes,
+                self._db.versions,
+                self._db.version_metadata,
+                self._db.jobs,
+                self._db.grants,
+            ) = snap
             raise
 
     def execute(self, sql, args=None):
@@ -214,6 +224,9 @@ class _UnitConnection:
             return _FakeResult()
         if normalized.startswith('INSERT INTO versions'):
             self._db.versions.append(args)
+            return _FakeResult()
+        if normalized.startswith('INSERT INTO version_metadata'):
+            self._db.version_metadata.append(args)
             return _FakeResult()
         if normalized.startswith('INSERT INTO jobs'):
             self._db.jobs[str(args[0])] = args[1]

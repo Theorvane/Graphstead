@@ -3,7 +3,7 @@ from app.agent_api import (
     detect_action,
     extract_tasks_from_markdown,
     summarize_markdown_local,
-    validate_agent_settings,
+    validate_provider_settings,
 )
 
 
@@ -27,17 +27,17 @@ class AgentApiTests(unittest.TestCase):
         self.assertIn("Build RAG composer", answer)
         self.assertIn("Summary", insertable)
 
-    def test_validate_agent_settings_bounds_and_schemes(self):
+    def test_validate_provider_settings_bounds_and_schemes(self):
         self.assertEqual(
-            validate_agent_settings(
-                {"enabled": True, "base_url": "http://localhost:11434/v1/", "model": "qwen2.5", "api_key": ""}
+            validate_provider_settings(
+                {"enabled": True, "base_url": "http://localhost:11434/v1/", "api_key": ""}
             ),
-            (True, "http://localhost:11434/v1", "qwen2.5", ""),
+            (True, "http://localhost:11434/v1", ""),
         )
         with self.assertRaises(ValueError):
-            validate_agent_settings({"enabled": True, "base_url": "", "model": "gpt"})
+            validate_provider_settings({"enabled": True, "base_url": "", "model": "gpt"})
         with self.assertRaises(ValueError):
-            validate_agent_settings({"enabled": True, "base_url": "file:///etc/passwd", "model": "x"})
+            validate_provider_settings({"enabled": True, "base_url": "file:///etc/passwd"})
 
 
 if __name__ == "__main__":

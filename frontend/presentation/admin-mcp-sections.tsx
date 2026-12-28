@@ -93,13 +93,16 @@ export function AdminAuthSection({
         </div>
         <Switch.Root
           className="switch"
+          data-setting-id="admin.signup"
           checked={settings.signup_enabled}
           disabled={busy}
           aria-label={t("admin.allowSignupTitle")}
           onCheckedChange={(v) => void toggleSignup(v)}
         />
       </div>
-      <h4>{t("admin.usersHeading")}</h4>
+      <h4 tabIndex={-1} data-setting-id="admin.users">
+        {t("admin.usersHeading")}
+      </h4>
       <ul className="share-list">
         {users.map((u) => (
           <li key={u.id} className="share-row">
@@ -220,12 +223,14 @@ export function McpTokensSection({
         <div className="share-form">
           <input
             className="field"
+            data-setting-id="mcp.issue"
             placeholder={t("mcp.labelPlaceholder")}
             value={label}
             onChange={(e) => setLabel(e.target.value)}
           />
           <select
             className="field"
+            data-setting-id="mcp.scope"
             aria-label={t("mcp.scopeTypeLabel")}
             value={scopeType}
             onChange={(e) => setScopeType(e.target.value as "workspace" | "notes")}

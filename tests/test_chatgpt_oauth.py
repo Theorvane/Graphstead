@@ -68,7 +68,7 @@ class OAuthTest(unittest.TestCase):
         models = io.BytesIO(b'{"models":[{"slug":"example","visibility":"list"}]}')
         stream = io.BytesIO(b'data: {"type":"response.output_text.delta","delta":"ORBIT-42"}\n\ndata: {"type":"response.completed"}\n')
         with patch.object(auth, 'exchange', return_value=dict(self.tokens,refresh_token='rotated')), patch.object(auth, 'fetch', side_effect=[models, stream]) as fetch:
-            self.assertEqual(self.session.infer('prompt', 'sample'), {'text':'ORBIT-42'})
+            self.assertEqual(self.session.infer('prompt', 'sample', model='example'), {'text':'ORBIT-42'})
             body = fetch.call_args.kwargs['body']
             self.assertTrue(body['stream'])
             self.assertFalse(body['store'])

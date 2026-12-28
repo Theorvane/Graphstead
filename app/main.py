@@ -1,4 +1,4 @@
-import base64, contextlib, hashlib, html, io, json, os, re, secrets, time, uuid, zipfile
+import base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, time, uuid, zipfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 from argon2 import PasswordHasher
@@ -18,6 +18,7 @@ from . import auth_settings
 from . import share_links
 from . import plugins_api
 from . import agent_api
+from . import chat_outbox
 from . import databases_api
 from . import knowledge_service
 from . import generation_service
@@ -35,6 +36,10 @@ from .store import (
 
 @contextlib.asynccontextmanager
 async def lifespan(app):
+    if not chat_outbox.key_ready():
+        logging.getLogger('graphstead.chat').warning(
+            'CHAT_OUTBOX_KEY is missing or invalid; chat history and pending turns fail closed with 503.'
+        )
     # Startup waits for all stores, including Neo4j, without exposing errors.
     for _ in range(90):
         try:
@@ -99,12 +104,24 @@ def credential_route(request):
 async def invalid_request(request,error):
     # Framework errors include raw input/body by default. Never serialize or log
     # those error objects on credential routes, even before route admission.
-    if credential_route(request) or request.url.path in ('/api/agent/settings','/api/agent/test'):
+    is_agent_path = (
+        request.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run')
+        or request.url.path.startswith('/api/agent/sessions')
+    )
+    if credential_route(request) or is_agent_path:
         return JSONResponse({'detail':'Invalid authentication request'},422)
     return await request_validation_exception_handler(request,error)
 
 @app.exception_handler(ValueError)
-async def bad_value(r,e): return JSONResponse({'detail':'Invalid authentication request' if credential_route(r) else str(e)},400)
+async def bad_value(r,e):
+    is_agent_path = (
+        r.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run')
+        or r.url.path.startswith('/api/agent/sessions')
+    )
+    safe_msg = 'Invalid authentication request' if credential_route(r) else (
+        'Invalid agent request' if is_agent_path else str(e)
+    )
+    return JSONResponse({'detail': safe_msg}, 400)
 @app.exception_handler(UnicodeDecodeError)
 async def invalid_encoding(r,e): return JSONResponse({'detail':'Import must be UTF-8 Markdown'},400)
 @app.exception_handler(LookupError)
@@ -187,10 +204,48 @@ def update(nid:str,body:dict,row=Depends(write_guard)):
     return {'id':save(str(body.get('title','')),str(body.get('body','')),nid,body.get('rev'),scope=row['scope'])}
 @app.delete('/api/notes/{nid}')
 def delete(nid:str,body:dict,row=Depends(write_guard)):
-    n=read_service.read_note(nid,row['scope'])
-    if str(n['workspace_id'])!=row['scope'].principal.workspace_id:
+    scope=row['scope']
+    n=read_service.read_note(nid,scope)
+    if str(n['workspace_id'])!=scope.principal.workspace_id:
         raise HTTPException(403,'Only workspace members may delete this note')
-    save(n['title'],n['body'],nid,body.get('rev'),deleted=True,scope=row['scope'])
+    expected_rev=body.get('rev')
+    if type(expected_rev) is not int or expected_rev!=int(n['rev']):
+        raise RuntimeError('Revision conflict; reload before saving')
+    expected_int=expected_rev
+    # Upload tombstone outside POLICY_LOCK (SQL-only lock lifetime per #67).
+    uploaded_ledger=[]
+    commit_attempted=False
+    try:
+        _uploaded_client,uploaded_key=upload_note_object(
+            n['id'],expected_int+1,n['body'],ledger=uploaded_ledger
+        )
+        lock_started=None
+        try:
+            with db() as c:
+                c.execute('SELECT pg_advisory_xact_lock(%s)',(POLICY_LOCK,))
+                lock_started=time.monotonic()
+                scope.authenticate(c)
+                scope.require(n['id'],'write',c)
+                commit_uploaded_note(
+                    n['title'],n['body'],uploaded_key,
+                    connection=c,note_id=n['id'],expected=expected_int,deleted=True,
+                    scope=scope,acquire_lock=False,verify_scope=False,stamp_scope=False,
+                    has_external_connection=False,
+                )
+                # Trash metadata and link revocation commit atomically with the soft delete.
+                c.execute('UPDATE notes SET deleted_at=now(),deleted_by=%s WHERE id=%s',(scope.principal.user_id,n['id']))
+                c.execute('UPDATE share_links SET revoked=true WHERE note_id=%s AND NOT revoked',(n['id'],))
+                scope.stamp(c)
+                commit_attempted=True
+        finally:
+            if lock_started is not None:
+                log_storage_timing('policy_lock_delete',lock_started)
+    except BaseException:
+        if commit_attempted:
+            log_ambiguous_commit('policy_lock_delete')
+        else:
+            cleanup_note_objects(uploaded_ledger)
+        raise
     return {'ok':True}
 
 @app.put('/api/notes/{nid}/meta')
@@ -476,9 +531,20 @@ register_workspace_api(app,current,write_guard,ph)
 share_links.register_share_links(app,ORIGIN,current,write_guard)
 plugins_api.register_plugins_api(app,current,write_guard)
 agent_api.register_agent_api(app,current,write_guard)
+from . import chat_api
+chat_api.register_chat_api(app,current,write_guard)
 databases_api.register_databases_api(app,current,write_guard)
+from .trash_api import register_trash_api
+register_trash_api(app,current,write_guard)
+from .version_api import register_version_api
+register_version_api(app,current,write_guard)
 owner_setup.register(app,ORIGIN,OWNER_HASH,digest,version)
 auth_settings.register_signup(app,ORIGIN,OWNER_HASH,ph,digest,version)
+
+@app.get('/api/health/chat')
+def chat_health():
+    ready=chat_outbox.key_ready()
+    return JSONResponse({'ready':ready},status_code=200 if ready else 503,headers={'Cache-Control':'no-store'})
 # Add last so the exposure lock surrounds security middleware's body iterator
 # and the actual outer ASGI send, not an internal middleware memory channel.
 app.add_middleware(PolicyBoundary)
