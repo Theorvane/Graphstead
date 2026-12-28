@@ -369,12 +369,12 @@ export function AgentPanel({
     decisionBusyRef.current = false;
     setReview(null);
   }
-  function markProposalUncertain(key: string, preview?: ProposalPreview | null) {
-    if (preview) {
+  function markProposalUncertain(key: string, target?: ProposalAppliedTarget | null) {
+    if (target) {
       uncertainPreviewsRef.current.set(key, {
-        kind: preview.kind,
-        target_id: preview.target_id,
-        database: preview.database ? { id: preview.database.id, name: "" } : null,
+        kind: target.kind,
+        target_id: target.target_id,
+        database: target.database ? { id: target.database.id, name: "" } : null,
       });
     }
     setUncertainKeys((prev) => {
@@ -661,10 +661,10 @@ export function AgentPanel({
     guard: ProposalGuard,
     seq: number,
     key: string,
-    preview: ProposalPreview | null,
+    target: ProposalAppliedTarget | null,
   ) {
     if (seq !== reviewSeqRef.current || !proposalGuardCurrent(guard)) return;
-    markProposalUncertain(key, preview);
+    markProposalUncertain(key, target);
     setReview((prev) =>
       prev && prev.key === key
         ? {
@@ -788,7 +788,13 @@ export function AgentPanel({
     }
     decisionBusyRef.current = true;
     const seq = reviewSeqRef.current;
-    const preview = cur.preview;
+    const appliedTarget: ProposalAppliedTarget | null = cur.preview
+      ? {
+          kind: cur.preview.kind,
+          target_id: cur.preview.target_id,
+          database: cur.preview.database ? { id: cur.preview.database.id, name: "" } : null,
+        }
+      : null;
     const token = cur.reviewToken;
     const key = cur.key;
     reviewAbortRef.current?.abort();
@@ -833,8 +839,8 @@ export function AgentPanel({
         if (ref.status !== "pending") settleProposalUncertain(key);
       }
       setReview((prev) => (prev && prev.key === key ? null : prev));
-      if (decision === "approve" && ref?.status === "approved" && preview) {
-        onActionApplied?.(preview);
+      if (decision === "approve" && ref?.status === "approved" && appliedTarget) {
+        onActionApplied?.(appliedTarget);
       }
       focusProposalStatus(key);
     } catch (err) {
@@ -865,7 +871,7 @@ export function AgentPanel({
         return;
       }
       if (status === 409 && message === "proposal_already_decided") {
-        await checkProposalStatus(cur, guard, seq, key, preview);
+        await checkProposalStatus(cur, guard, seq, key, appliedTarget);
         return;
       }
       if (status === 409 && message === "proposal_stale") {
@@ -899,7 +905,7 @@ export function AgentPanel({
         return;
       }
       if (status === 0 || status === 502 || status === 503 || status === 504) {
-        await checkProposalStatus(cur, guard, seq, key, preview);
+        await checkProposalStatus(cur, guard, seq, key, appliedTarget);
         return;
       }
       setReview((prev) =>
