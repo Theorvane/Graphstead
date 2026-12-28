@@ -559,7 +559,10 @@ export function useChatSessions({
           detailTargetIdRef.current = null;
           detailLoadingRef.current = false;
           setDetailLoading(false);
-          if (wasActive) {
+          if (
+            wasActive ||
+            (activeSessionRef.current === null && deletedActiveSidRef.current !== null)
+          ) {
             deletedActiveSidRef.current = null;
             setTranscriptResetVersion((version) => version + 1);
           }
@@ -597,7 +600,10 @@ export function useChatSessions({
             detailTargetIdRef.current = null;
             detailLoadingRef.current = false;
             setDetailLoading(false);
-            if (wasActive) {
+            if (
+              wasActive ||
+              (activeSessionRef.current === null && deletedActiveSidRef.current !== null)
+            ) {
               deletedActiveSidRef.current = null;
               setTranscriptResetVersion((version) => version + 1);
             }

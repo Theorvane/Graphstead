@@ -879,9 +879,7 @@ export function AgentPanel({
           const transcriptHasTurn =
             loaded !== null &&
             loaded.sessionId === sidAtStart &&
-            loaded.items.some(
-              (m) => m.turn_id === recoverId || (m.role === "user" && m.content === requestText),
-            );
+            loaded.items.some((m) => m.turn_id === recoverId || !m.turn_id);
           const canClearLocal =
             !recoverServer && (activeNow?.rev ?? revAtStart) === recoverRev && !transcriptHasTurn;
           if (status === 404 && !recoverServer && canClearLocal) {
