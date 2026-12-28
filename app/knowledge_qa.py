@@ -67,7 +67,9 @@ MAX_TITLE_LENGTH = 200
 MAX_SUPPORTING_SOURCES = 64
 MAX_SUPPORTING_ARTIFACTS = 16
 MAX_ANCESTRY_DEPTH = 32
+MAX_MATERIALIZE_NODES = 4096
 
+_MISSING = object()
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 _ANCHOR_RE = re.compile(r'^[\w-]{1,128}$')
 _TOKEN_RE = re.compile(r'[0-9A-Za-z_]+|[\uAC00-\uD7A3]+', re.UNICODE)
@@ -274,6 +276,88 @@ def _safe_mapping_get(
         key = ''
         _raise_detached(fail_error_factory())
     return value
+
+
+def _safe_mapping_lookup(
+    mapping: Mapping[str, object],
+    key: str,
+    *,
+    fail_error_factory: Callable[[], KnowledgeQaError],
+) -> tuple[bool, object]:
+    """Lookup `key` distinguishing explicit None values from missing keys, sanitizing ordinary exceptions."""
+    failed = False
+    present = False
+    value: object = _MISSING
+    try:
+        present = key in mapping
+        if present:
+            value = mapping[key]
+    except Exception:
+        failed = True
+    if failed:
+        mapping = None  # type: ignore[assignment]
+        key = ''
+        _raise_detached(fail_error_factory())
+    return present, value
+
+
+def _materialize_callback_output(
+    value: object,
+    *,
+    fail_error_factory: Callable[[], KnowledgeQaError],
+) -> object:
+    """Eagerly copy callback outputs into plain containers while sanitizing ordinary exceptions.
+
+    Catches ordinary `Exception` (including module domain exceptions raised inside
+    a callback or lazy `Mapping`) and re-raises a fresh detached generic error
+    without swallowing `BaseException` (`KeyboardInterrupt` / `SystemExit`).
+    """
+    failed = False
+    result: object = None
+    budget = [MAX_MATERIALIZE_NODES]
+
+    def _copy(node: object) -> object:
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise ValueError('Callback output exceeds materialization budget')
+        if node is None or type(node) in (bool, int, float, str, bytes):
+            return node
+        if isinstance(node, bool):
+            return bool(node)
+        if isinstance(node, int):
+            return int(node)
+        if isinstance(node, float):
+            return float(node)
+        if isinstance(node, str):
+            return str(node)
+        if isinstance(node, bytes):
+            return bytes(node)
+        if type(node) in (AnswerClaim, ExactCitation):
+            return node
+        if isinstance(node, Mapping):
+            out: dict[object, object] = {}
+            for k, v in list(node.items()):
+                mk = _copy(k)
+                mv = _copy(v)
+                out[mk] = mv
+            return out
+        if isinstance(node, tuple):
+            return tuple(_copy(item) for item in list(node))
+        if isinstance(node, list):
+            return tuple(_copy(item) for item in list(node))
+        if isinstance(node, (set, frozenset)):
+            return frozenset(_copy(item) for item in list(node))
+        return node
+
+    try:
+        result = _copy(value)
+    except Exception:
+        failed = True
+    if failed:
+        value = None
+        result = None
+        _raise_detached(fail_error_factory())
+    return result
 
 
 def _verify_live_access_barrier(
@@ -1193,17 +1277,25 @@ class ScopedQaEngine:
             methods_used.append('reranker')
             rerank_input = tuple(item[0] for item in scored_entries)
             rerank_failed = False
-            rerank_scores: object = None
+            raw_rerank_scores: object = None
             try:
-                rerank_scores = reranker(rerank_input)
+                raw_rerank_scores = reranker(rerank_input)
             except Exception:
                 rerank_failed = True
-            if rerank_failed or not isinstance(rerank_scores, Mapping):
+            if rerank_failed or not isinstance(raw_rerank_scores, Mapping):
                 reranker = None
+                raw_rerank_scores = None
+                _raise_detached(QaUnavailableError())
+            rerank_scores = _materialize_callback_output(
+                raw_rerank_scores,
+                fail_error_factory=QaUnavailableError,
+            )
+            raw_rerank_scores = None
+            if type(rerank_scores) is not dict:
                 _raise_detached(QaUnavailableError())
             updated: list[tuple[AuthorizedCandidate, CanonicalSourceState, int]] = []
             for cand, note, sec_idx in scored_entries:
-                override = _safe_mapping_get(rerank_scores, cand.candidate_id, fail_error_factory=QaUnavailableError)
+                override = rerank_scores.get(cand.candidate_id)
                 if override is not None:
                     if type(override) not in (int, float) or isinstance(override, bool) or not math.isfinite(float(override)):
                         _raise_detached(QaUnavailableError())
@@ -1277,17 +1369,23 @@ class ScopedQaEngine:
         if synthesizer is not None:
             mode = 'mock_synthesizer_v1'
             synth_failed = False
-            synth_out: object = None
+            raw_synth_out: object = None
             try:
-                synth_out = synthesizer(prompt_envelope)
-            except KnowledgeQaError:
-                raise
+                raw_synth_out = synthesizer(prompt_envelope)
             except Exception:
                 synth_failed = True
             if synth_failed:
                 synthesizer = None
+                raw_synth_out = None
                 _raise_detached(QaUnavailableError())
-            if isinstance(synth_out, Mapping):
+            # Eagerly materialize callback output (including any lazy Mapping) inside
+            # the sanitized boundary so ordinary exceptions never bypass detachment.
+            synth_out = _materialize_callback_output(
+                raw_synth_out,
+                fail_error_factory=QaUnavailableError,
+            )
+            raw_synth_out = None
+            if type(synth_out) is dict:
                 reject_hidden_reasoning(synth_out)
                 raw_claims = synth_out.get('claims')
                 if type(raw_claims) is not tuple:
@@ -1335,12 +1433,23 @@ class ScopedQaEngine:
         else:
             answer_markdown = 'No supporting evidence found in authorized workspace sources.'
 
-        # Collect every source ID that influenced retrieval or citations for the final barrier.
-        used_source_ids: set[str] = {cit.note_id for cit in validated_citations}
-        used_source_ids.update(cand.note_id for cand, _, _ in selected_entries)
+        # Collect EVERY source ID that influenced retrieval, corpus IDF, ranking,
+        # vector RRF, graph/fact expansion, reranking, artifacts, or citations.
+        influencing_source_ids: set[str] = set(authorized_notes.keys())
+        influencing_source_ids.update(cit.note_id for cit in validated_citations)
+        influencing_source_ids.update(cand.note_id for cand, _, _ in scored_entries)
+        for edge in authorized_edges:
+            influencing_source_ids.add(edge.source_note_id)
+            influencing_source_ids.add(edge.target_note_id)
+            influencing_source_ids.update(edge.supporting_source_ids)
+        for fact in authorized_facts:
+            influencing_source_ids.add(fact.subject_note_id)
+            if fact.object_note_id is not None:
+                influencing_source_ids.add(fact.object_note_id)
+            influencing_source_ids.update(fact.supporting_source_ids)
         for view in authorized_artifacts:
             for src in view.sources:
-                used_source_ids.add(src.note_id)
+                influencing_source_ids.add(src.note_id)
 
         # Step 8: Final live-policy barrier before returning any response bytes.
         final_access = _verify_live_access_barrier(
@@ -1350,7 +1459,7 @@ class ScopedQaEngine:
             live_policy=live_policy,
             fail_error_factory=QaUnavailableError,
         )
-        if used_source_ids and not final_access.can_read_all(used_source_ids):
+        if influencing_source_ids and not final_access.can_read_all(influencing_source_ids):
             _raise_detached(QaUnavailableError())
 
         cited_source_ids = tuple(sorted({cit.note_id for cit in validated_citations}))
@@ -1659,6 +1768,61 @@ def _compute_action_confirmation_digest(
     return canonical_json_sha256(material)
 
 
+def _walk_authoritative_ancestors(
+    start_id: str,
+    *,
+    forbidden_ancestor_id: str | None,
+    workspace_id: str,
+    live_sources: Mapping[str, CanonicalSourceState],
+    readable_ids: frozenset[str],
+    note_parents: Mapping[str, str | None],
+) -> frozenset[str]:
+    """Walk the complete authoritative ancestor chain, failing closed on missing or cyclic entries."""
+    seen: set[str] = {start_id}
+    cursor: str | None = start_id
+    depth = 0
+    while cursor is not None:
+        depth += 1
+        if depth > MAX_ANCESTRY_DEPTH:
+            _raise_detached(ActionPolicyError('ancestry_policy_denied', 'Ancestry depth exceeds safety limit', status_code=403))
+        if forbidden_ancestor_id is not None and cursor == forbidden_ancestor_id:
+            _raise_detached(ActionPolicyError('ancestry_policy_denied', 'Move would create an ancestry cycle', status_code=403))
+        if cursor not in readable_ids:
+            _raise_detached(ActionPreviewUnavailableError())
+        anc_note = _safe_get_source(
+            live_sources,
+            cursor,
+            fail_error_factory=ActionPreviewUnavailableError,
+        )
+        if anc_note is None or anc_note.workspace_id != workspace_id or anc_note.deleted:
+            _raise_detached(ActionPreviewUnavailableError())
+        present, next_parent = _safe_mapping_lookup(
+            note_parents,
+            cursor,
+            fail_error_factory=ActionPreviewUnavailableError,
+        )
+        if not present:
+            _raise_detached(
+                ActionPolicyError(
+                    'ancestry_policy_denied',
+                    'Authoritative ancestor record is missing from hierarchy',
+                    status_code=403,
+                )
+            )
+        if next_parent is None:
+            break
+        if type(next_parent) is not str:
+            _raise_detached(ActionPreviewUnavailableError())
+        _validate_uuid(next_parent, ActionPreviewUnavailableError)
+        if forbidden_ancestor_id is not None and next_parent == forbidden_ancestor_id:
+            _raise_detached(ActionPolicyError('ancestry_policy_denied', 'Move would create an ancestry cycle', status_code=403))
+        if next_parent in seen:
+            _raise_detached(ActionPolicyError('ancestry_policy_denied', 'Ancestry cycle detected in workspace hierarchy', status_code=403))
+        seen.add(next_parent)
+        cursor = next_parent
+    return frozenset(seen)
+
+
 def _verify_ancestry_policy(
     *,
     action_kind: str,
@@ -1669,20 +1833,60 @@ def _verify_ancestry_policy(
     live_sources: Mapping[str, CanonicalSourceState],
     access: LiveAccessSnapshot,
     note_parents: Mapping[str, str | None] | None,
-) -> None:
+) -> frozenset[str]:
+    """Verify authoritative live ancestry and return all walked ancestor note IDs.
+
+    Requires a complete authoritative `note_parents` hierarchy for `move_note`
+    and for any action specifying a non-None `destination_parent_id`, failing
+    closed whenever `note_parents` is omitted or missing a required entry
+    (explicit `None` denotes an authoritative root; absent keys fail closed).
+    """
+    verified_ancestors: set[str] = set()
+    readable_ids = access.effective_readable_ids()
+
     if action_kind == 'move_note':
         if destination_parent_id == current_parent_id:
             _raise_detached(ActionPolicyError('invalid_action_request', 'Move destination must differ from current parent'))
         if destination_parent_id == target_note_id:
             _raise_detached(ActionPolicyError('ancestry_policy_denied', 'Note cannot be moved under itself', status_code=403))
-        if note_parents is not None:
-            actual_parent = _safe_mapping_get(
-                note_parents,
-                target_note_id,
-                fail_error_factory=ActionPreviewUnavailableError,
+        if note_parents is None or not isinstance(note_parents, Mapping):
+            _raise_detached(
+                ActionPolicyError(
+                    'ancestry_policy_denied',
+                    'Authoritative parent hierarchy is required for move ancestry verification',
+                    status_code=403,
+                )
             )
-            if actual_parent != current_parent_id:
-                _raise_detached(ActionPolicyError('precondition_stale', 'Current parent changed; renewed preview required', status_code=409))
+        present, actual_parent = _safe_mapping_lookup(
+            note_parents,
+            target_note_id,
+            fail_error_factory=ActionPreviewUnavailableError,
+        )
+        if not present:
+            _raise_detached(
+                ActionPolicyError(
+                    'ancestry_policy_denied',
+                    'Authoritative parent entry for target note is missing',
+                    status_code=403,
+                )
+            )
+        if actual_parent is not None:
+            if type(actual_parent) is not str:
+                _raise_detached(ActionPreviewUnavailableError())
+            _validate_uuid(actual_parent, ActionPreviewUnavailableError)
+        if actual_parent != current_parent_id:
+            _raise_detached(ActionPolicyError('precondition_stale', 'Current parent changed; renewed preview required', status_code=409))
+        if current_parent_id is not None:
+            verified_ancestors.update(
+                _walk_authoritative_ancestors(
+                    current_parent_id,
+                    forbidden_ancestor_id=target_note_id,
+                    workspace_id=workspace_id,
+                    live_sources=live_sources,
+                    readable_ids=readable_ids,
+                    note_parents=note_parents,
+                )
+            )
 
     if destination_parent_id is not None:
         if not access.can_write(destination_parent_id):
@@ -1700,34 +1904,26 @@ def _verify_ancestry_policy(
         )
         if parent_note is None or parent_note.workspace_id != workspace_id or parent_note.deleted:
             _raise_detached(ActionPreviewUnavailableError())
-
-        # Prevent move cycles by walking live ancestors of destination_parent_id.
-        if note_parents is not None:
-            readable_ids = access.effective_readable_ids()
-            seen: set[str] = {destination_parent_id}
-            cursor: str | None = destination_parent_id
-            depth = 0
-            while cursor is not None:
-                depth += 1
-                if depth > MAX_ANCESTRY_DEPTH:
-                    _raise_detached(ActionPolicyError('ancestry_policy_denied', 'Ancestry depth exceeds safety limit', status_code=403))
-                if cursor == target_note_id:
-                    _raise_detached(ActionPolicyError('ancestry_policy_denied', 'Move would create an ancestry cycle', status_code=403))
-                if cursor not in readable_ids:
-                    _raise_detached(ActionPreviewUnavailableError())
-                next_parent = _safe_mapping_get(
-                    note_parents,
-                    cursor,
-                    fail_error_factory=ActionPreviewUnavailableError,
+        if note_parents is None or not isinstance(note_parents, Mapping):
+            _raise_detached(
+                ActionPolicyError(
+                    'ancestry_policy_denied',
+                    'Authoritative parent hierarchy is required when destination_parent_id is set',
+                    status_code=403,
                 )
-                if next_parent is None:
-                    break
-                if type(next_parent) is not str:
-                    _raise_detached(ActionPreviewUnavailableError())
-                if next_parent in seen:
-                    _raise_detached(ActionPolicyError('ancestry_policy_denied', 'Ancestry cycle detected in workspace hierarchy', status_code=403))
-                seen.add(next_parent)
-                cursor = next_parent
+            )
+        verified_ancestors.update(
+            _walk_authoritative_ancestors(
+                destination_parent_id,
+                forbidden_ancestor_id=target_note_id,
+                workspace_id=workspace_id,
+                live_sources=live_sources,
+                readable_ids=readable_ids,
+                note_parents=note_parents,
+            )
+        )
+
+    return frozenset(verified_ancestors)
 
 
 class ActionPreviewGate:
@@ -1920,13 +2116,14 @@ class ActionPreviewGate:
             _raise_detached(inv_err())
 
         # Check live target write & ancestry policy and target canonical preconditions.
+        verified_ancestors: frozenset[str] = frozenset()
         if action_kind == 'create_note':
             if target_note_id not in current_access.writable_note_ids:
                 _raise_detached(ActionPolicyError('write_denied', 'Live write permission is required to create target note', status_code=403))
             existing = _safe_get_source(live_sources, target_note_id, fail_error_factory=ActionPreviewUnavailableError)
             if existing is not None:
                 _raise_detached(ActionPolicyError('precondition_stale', 'Target note already exists', status_code=409))
-            _verify_ancestry_policy(
+            verified_ancestors = _verify_ancestry_policy(
                 action_kind=action_kind,
                 workspace_id=workspace_id,
                 target_note_id=target_note_id,
@@ -1955,7 +2152,7 @@ class ActionPreviewGate:
             if target.revision != expected_target_revision or live_target_sha != expected_target_body_sha256:
                 _raise_detached(ActionPolicyError('precondition_stale', 'Target canonical revision or body hash changed', status_code=409))
             if action_kind == 'move_note':
-                _verify_ancestry_policy(
+                verified_ancestors = _verify_ancestry_policy(
                     action_kind=action_kind,
                     workspace_id=workspace_id,
                     target_note_id=target_note_id,
@@ -2009,6 +2206,8 @@ class ActionPreviewGate:
         elif not final_access.can_write(target_note_id):
             _raise_detached(ActionPreviewUnavailableError())
         if destination_parent_id is not None and not final_access.can_write(destination_parent_id):
+            _raise_detached(ActionPreviewUnavailableError())
+        if verified_ancestors and not final_access.can_read_all(verified_ancestors):
             _raise_detached(ActionPreviewUnavailableError())
         if ordered_preconditions and not final_access.can_read_all(sp.note_id for sp in ordered_preconditions):
             _raise_detached(ActionPreviewUnavailableError())
@@ -2408,13 +2607,14 @@ class ActionPreviewGate:
             )
 
         # Step 6: Verify live target write permission, ancestry policy, and target preconditions.
+        verified_ancestors: frozenset[str] = frozenset()
         if spec.action_kind == 'create_note':
             if spec.target_note_id not in current_access.writable_note_ids:
                 _raise_detached(ActionPolicyError('write_denied', 'Live write permission on target is required', status_code=403))
             existing = _safe_get_source(live_sources, spec.target_note_id, fail_error_factory=ActionPreviewUnavailableError)
             if existing is not None:
                 _raise_detached(ActionPolicyError('precondition_stale', 'Target note already exists; renewed preview required', status_code=409))
-            _verify_ancestry_policy(
+            verified_ancestors = _verify_ancestry_policy(
                 action_kind=spec.action_kind,
                 workspace_id=spec.workspace_id,
                 target_note_id=spec.target_note_id,
@@ -2455,7 +2655,7 @@ class ActionPreviewGate:
                     )
                 )
             if spec.action_kind == 'move_note':
-                _verify_ancestry_policy(
+                verified_ancestors = _verify_ancestry_policy(
                     action_kind=spec.action_kind,
                     workspace_id=spec.workspace_id,
                     target_note_id=spec.target_note_id,
@@ -2555,6 +2755,8 @@ class ActionPreviewGate:
         elif not final_access.can_write(spec.target_note_id):
             _raise_detached(ActionPreviewUnavailableError())
         if spec.destination_parent_id is not None and not final_access.can_write(spec.destination_parent_id):
+            _raise_detached(ActionPreviewUnavailableError())
+        if verified_ancestors and not final_access.can_read_all(verified_ancestors):
             _raise_detached(ActionPreviewUnavailableError())
         if authoritative_source_ids and not final_access.can_read_all(authoritative_source_ids):
             _raise_detached(ActionPreviewUnavailableError())

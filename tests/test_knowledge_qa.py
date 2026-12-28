@@ -5,6 +5,7 @@ Zero network, provider, LLM, database, Docker, or canonical-write calls.
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping
 from dataclasses import replace
 import pathlib
 import traceback
@@ -53,6 +54,29 @@ class _ExplodingSources(dict):
 
     def get(self, key, default=None):
         raise self._exc
+
+
+class _LazyExplodingMapping(Mapping):
+    """Lazy Mapping raising on iteration, lookup, or length inspection."""
+
+    def __init__(self, exc: BaseException, *, fail_on: str = 'iter'):
+        self._exc = exc
+        self._fail_on = fail_on
+
+    def __getitem__(self, key):
+        if self._fail_on == 'getitem':
+            raise self._exc
+        return ()
+
+    def __iter__(self):
+        if self._fail_on == 'iter':
+            raise self._exc
+        return iter(('claims',))
+
+    def __len__(self):
+        if self._fail_on == 'len':
+            raise self._exc
+        return 1
 
 
 class ScopedQaAndActionPreviewTests(unittest.TestCase):
@@ -1339,6 +1363,307 @@ class ScopedQaAndActionPreviewTests(unittest.TestCase):
             self.assertIsNone(exc.__cause__)
             self.assertTrue(exc.__suppress_context__)
             self.assertNotIn('CALLER-OUTER-SECRET-TOKEN-5544', traceback.format_exc())
+
+    def test_synthesizer_domain_exception_and_lazy_mapping_sanitized_preserving_base_exception(self) -> None:
+        """P2 regression (#5070003423): sanitize callback domain exceptions and lazy Mapping operations."""
+        viewer = self.viewer_access(readable=frozenset({self.note_a_id}))
+        secret_detail = f'Leaked {self.note_hidden_id} SECRET-HIDDEN-TITLE-9988 count=7'
+
+        # 1. Synthesizer raising CitationValidationError (a KnowledgeQaError subclass) with secret text
+        # and chained cause MUST be sanitized to a fresh detached QaUnavailableError.
+        def raise_domain_error(_env):
+            try:
+                raise RuntimeError(f'inner {secret_detail}')
+            except RuntimeError as inner:
+                raise CitationValidationError('invalid_citation', secret_detail) from inner
+
+        try:
+            self.engine.answer_question(
+                'ledger',
+                workspace_id=self.workspace_id,
+                live_sources=self.all_sources,
+                access=viewer,
+                expected_access_version=10,
+                synthesizer=raise_domain_error,
+            )
+            self.fail('Expected QaUnavailableError')
+        except QaUnavailableError as exc:
+            tb = traceback.format_exc()
+            self.assertEqual(exc.status_code, 404)
+            self.assertEqual(exc.detail, 'Resource unavailable')
+            self.assertIsNone(exc.__cause__)
+            self.assertIsNone(exc.__context__)
+            self.assertTrue(exc.__suppress_context__)
+            for blob in (str(exc), repr(exc), tb):
+                self.assertNotIn(self.note_hidden_id, blob)
+                self.assertNotIn('SECRET-HIDDEN-TITLE-9988', blob)
+                self.assertNotIn('count=7', blob)
+
+        # 2. Synthesizer returning a lazy Mapping raising during iteration or getitem (ordinary & domain errors)
+        # MUST be materialized inside the sanitized boundary and raise fresh detached QaUnavailableError.
+        for fail_on, err in (
+            ('iter', RuntimeError(secret_detail)),
+            ('getitem', CitationValidationError('invalid_citation', secret_detail)),
+        ):
+            with self.subTest(fail_on=fail_on, err_type=type(err).__name__):
+                try:
+                    self.engine.answer_question(
+                        'ledger',
+                        workspace_id=self.workspace_id,
+                        live_sources=self.all_sources,
+                        access=viewer,
+                        expected_access_version=10,
+                        synthesizer=lambda _env, m=_LazyExplodingMapping(err, fail_on=fail_on): m,
+                    )
+                    self.fail('Expected QaUnavailableError')
+                except QaUnavailableError as exc:
+                    tb = traceback.format_exc()
+                    self.assertIsNone(exc.__cause__)
+                    self.assertIsNone(exc.__context__)
+                    self.assertTrue(exc.__suppress_context__)
+                    for blob in (str(exc), repr(exc), tb):
+                        self.assertNotIn(self.note_hidden_id, blob)
+                        self.assertNotIn('SECRET-HIDDEN-TITLE-9988', blob)
+
+        # 3. Reranker returning a lazy Mapping raising during iteration/getitem is also sanitized.
+        with self.assertRaises(QaUnavailableError) as r_ctx:
+            self.engine.answer_question(
+                'ledger',
+                workspace_id=self.workspace_id,
+                live_sources=self.all_sources,
+                access=viewer,
+                expected_access_version=10,
+                reranker=lambda _cands: _LazyExplodingMapping(RuntimeError(secret_detail), fail_on='getitem'),
+            )
+        self.assertIsNone(r_ctx.exception.__cause__)
+        self.assertIsNone(r_ctx.exception.__context__)
+
+        # 4. BaseException (KeyboardInterrupt / SystemExit) from synthesizer or lazy Mapping propagates untouched.
+        for base_exc in (KeyboardInterrupt('stop'), SystemExit(4)):
+            with self.subTest(base_exc=type(base_exc).__name__, where='synthesizer'):
+                with self.assertRaises(type(base_exc)):
+                    self.engine.answer_question(
+                        'ledger',
+                        workspace_id=self.workspace_id,
+                        live_sources=self.all_sources,
+                        access=viewer,
+                        expected_access_version=10,
+                        synthesizer=lambda _env, exc=base_exc: (_ for _ in ()).throw(exc),
+                    )
+            with self.subTest(base_exc=type(base_exc).__name__, where='lazy_mapping'):
+                with self.assertRaises(type(base_exc)):
+                    self.engine.answer_question(
+                        'ledger',
+                        workspace_id=self.workspace_id,
+                        live_sources=self.all_sources,
+                        access=viewer,
+                        expected_access_version=10,
+                        synthesizer=lambda _env, exc=base_exc: _LazyExplodingMapping(exc, fail_on='iter'),
+                    )
+
+    def test_final_barrier_rechecks_unselected_corpus_graph_and_fact_influences(self) -> None:
+        """P2 regression (#5070003427): revoking any unselected influencing source fails closed."""
+        # 1. Unselected corpus note (contributes to corpus size N, IDF, and candidate count)
+        # revoked between entry and final barrier at the SAME access_version MUST fail closed.
+        entry_access = self.viewer_access(readable=frozenset({self.note_a_id, self.note_c_id}), access_version=10)
+        revoked_unselected = self.viewer_access(readable=frozenset({self.note_a_id}), access_version=10)
+
+        # Confirm note_a alone is selected when max_candidates=1 (note_c is unselected).
+        baseline = self.engine.answer_question(
+            'quantum ledger',
+            workspace_id=self.workspace_id,
+            live_sources=self.clean_sources,
+            access=entry_access,
+            expected_access_version=10,
+            max_candidates=1,
+        )
+        self.assertEqual(baseline.trace.cited_source_ids, (self.note_a_id,))
+        self.assertNotIn(self.note_c_id, baseline.trace.cited_source_ids)
+
+        calls = {'n': 0}
+
+        def revoke_unselected_corpus_note() -> LiveAccessSnapshot:
+            calls['n'] += 1
+            return entry_access if calls['n'] == 1 else revoked_unselected
+
+        with self.assertRaises(QaUnavailableError) as ctx1:
+            self.engine.answer_question(
+                'quantum ledger',
+                workspace_id=self.workspace_id,
+                live_sources=self.clean_sources,
+                access=entry_access,
+                expected_access_version=10,
+                live_policy=revoke_unselected_corpus_note,
+                max_candidates=1,
+            )
+        self.assertEqual(calls['n'], 2)
+        self.assertEqual(ctx1.exception.status_code, 404)
+
+        # 2. Unselected graph edge / fact supporting source revoked at final barrier MUST fail closed.
+        support_id = self.parent_a_id
+        entry_with_support = self.viewer_access(
+            readable=frozenset({self.note_a_id, self.note_c_id, support_id}),
+            access_version=10,
+        )
+        revoked_support = self.viewer_access(
+            readable=frozenset({self.note_a_id, self.note_c_id}),
+            access_version=10,
+        )
+        edge = GraphEdge(
+            workspace_id=self.workspace_id,
+            source_note_id=self.note_a_id,
+            target_note_id=self.note_c_id,
+            supporting_source_ids=(support_id,),
+            weight=0.9,
+        )
+        fact = SupportingFact(
+            workspace_id=self.workspace_id,
+            fact_id='fact-support-1',
+            subject_note_id=self.note_a_id,
+            predicate='SUPPORTED_BY',
+            statement='quantum ledger evidence',
+            supporting_source_ids=(support_id,),
+        )
+
+        for label, extra_kwargs in (
+            ('graph_edge_support', {'graph_edges': (edge,)}),
+            ('fact_support', {'facts': (fact,)}),
+        ):
+            with self.subTest(influence=label):
+                step = {'n': 0}
+
+                def revoke_support(s=step) -> LiveAccessSnapshot:
+                    s['n'] += 1
+                    return entry_with_support if s['n'] == 1 else revoked_support
+
+                with self.assertRaises(QaUnavailableError):
+                    self.engine.answer_question(
+                        'quantum ledger',
+                        workspace_id=self.workspace_id,
+                        live_sources=self.clean_sources,
+                        access=entry_with_support,
+                        expected_access_version=10,
+                        live_policy=revoke_support,
+                        max_candidates=1,
+                        **extra_kwargs,
+                    )
+                self.assertEqual(step['n'], 2)
+
+    def test_omitted_and_incomplete_parent_maps_fail_closed_on_action_previews(self) -> None:
+        """P2 regression (#5070003431): never skip authoritative ancestry when note_parents is omitted/incomplete."""
+        preview_cfg = ActionPreviewConfig(allow_preview_only=True)
+        owner = self.owner_access(
+            readable=frozenset({self.target_id, self.parent_a_id, self.parent_b_id}),
+            writable=frozenset({self.target_id, self.parent_a_id, self.parent_b_id}),
+        )
+        complete_parents = {
+            self.target_id: self.parent_a_id,
+            self.parent_a_id: None,
+            self.parent_b_id: None,
+        }
+
+        # 1. Omitted note_parents (None) on move_note propose_action fails closed.
+        with self.assertRaises(ActionPolicyError) as ctx1:
+            self.preview_gate.propose_action(
+                proposal_id=str(uuid4()),
+                action_kind='move_note',
+                workspace_id=self.workspace_id,
+                target_note_id=self.target_id,
+                live_sources=self.all_sources,
+                access=owner,
+                expected_access_version=10,
+                gate_config=preview_cfg,
+                expected_target_revision=self.target_note.revision,
+                expected_target_body_sha256=self.target_note.body_sha256(),
+                current_parent_id=self.parent_a_id,
+                destination_parent_id=self.parent_b_id,
+                note_parents=None,
+            )
+        self.assertEqual(ctx1.exception.code, 'ancestry_policy_denied')
+
+        # 2. Incomplete note_parents (missing destination_parent_id, target_id, or current_parent_id) fails closed.
+        for label, incomplete in (
+            ('missing_destination_parent', {self.target_id: self.parent_a_id, self.parent_a_id: None}),
+            ('missing_target', {self.parent_a_id: None, self.parent_b_id: None}),
+            ('missing_current_parent', {self.target_id: self.parent_a_id, self.parent_b_id: None}),
+        ):
+            with self.subTest(case=label):
+                with self.assertRaises(ActionPolicyError) as ctx_inc:
+                    self.preview_gate.propose_action(
+                        proposal_id=str(uuid4()),
+                        action_kind='move_note',
+                        workspace_id=self.workspace_id,
+                        target_note_id=self.target_id,
+                        live_sources=self.all_sources,
+                        access=owner,
+                        expected_access_version=10,
+                        gate_config=preview_cfg,
+                        expected_target_revision=self.target_note.revision,
+                        expected_target_body_sha256=self.target_note.body_sha256(),
+                        current_parent_id=self.parent_a_id,
+                        destination_parent_id=self.parent_b_id,
+                        note_parents=incomplete,
+                    )
+                self.assertEqual(ctx_inc.exception.code, 'ancestry_policy_denied')
+
+        # 3. Valid move_note proposal fails closed at verify_action_confirmation when note_parents is omitted or incomplete.
+        valid_move = self.preview_gate.propose_action(
+            proposal_id=str(uuid4()),
+            action_kind='move_note',
+            workspace_id=self.workspace_id,
+            target_note_id=self.target_id,
+            live_sources=self.all_sources,
+            access=owner,
+            expected_access_version=10,
+            gate_config=preview_cfg,
+            expected_target_revision=self.target_note.revision,
+            expected_target_body_sha256=self.target_note.body_sha256(),
+            current_parent_id=self.parent_a_id,
+            destination_parent_id=self.parent_b_id,
+            note_parents=complete_parents,
+        )
+        for label, bad_parents in (
+            ('omitted_none', None),
+            ('missing_destination_parent', {self.target_id: self.parent_a_id, self.parent_a_id: None}),
+            ('missing_target', {self.parent_a_id: None, self.parent_b_id: None}),
+        ):
+            with self.subTest(verify_case=label):
+                with self.assertRaises(ActionPolicyError) as ctx_ver:
+                    self.preview_gate.verify_action_confirmation(
+                        valid_move,
+                        live_sources=self.all_sources,
+                        access=owner,
+                        expected_access_version=10,
+                        human_confirmed=True,
+                        confirmed_digest=valid_move.confirmation_digest,
+                        note_parents=bad_parents,
+                        check_only=True,
+                    )
+                self.assertEqual(ctx_ver.exception.code, 'ancestry_policy_denied')
+
+        # 4. create_note with destination_parent_id ALSO fails closed when note_parents is omitted or incomplete.
+        new_id = str(uuid4())
+        owner_create = self.owner_access(
+            readable=frozenset({self.parent_a_id, self.parent_b_id}),
+            writable=frozenset({new_id, self.parent_a_id, self.parent_b_id}),
+        )
+        for bad_parents in (None, {}):
+            with self.assertRaises(ActionPolicyError) as ctx_cr:
+                self.preview_gate.propose_action(
+                    proposal_id=str(uuid4()),
+                    action_kind='create_note',
+                    workspace_id=self.workspace_id,
+                    target_note_id=new_id,
+                    live_sources=self.all_sources,
+                    access=owner_create,
+                    expected_access_version=10,
+                    gate_config=preview_cfg,
+                    proposed_title='Child Note',
+                    proposed_body='# Child Note\nBody.\n',
+                    destination_parent_id=self.parent_a_id,
+                    note_parents=bad_parents,
+                )
+            self.assertEqual(ctx_cr.exception.code, 'ancestry_policy_denied')
 
 
 if __name__ == '__main__':

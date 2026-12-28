@@ -53,11 +53,16 @@ assembly:
   An edge or fact is visible only when every endpoint AND every entry in
   `supporting_source_ids` is in the live authorized set in the caller's
   workspace.
-- **Authorized-only corpus statistics and reranker input**: document frequency,
-  IDF, RRF rank positions, 1-hop graph bonuses, reranker candidate lists, and
-  `UntrustedPromptEnvelope` snippets are computed strictly from the authorized
-  subset. Hidden sources never affect paths, counts, snippets, scores, traces,
-  or citation ordering.
+- **Authorized-only corpus statistics, reranker input, and full-influence final
+  barrier**: document frequency, IDF, RRF rank positions, 1-hop graph bonuses,
+  reranker candidate lists, and `UntrustedPromptEnvelope` snippets are computed
+  strictly from the authorized subset. Hidden sources never affect paths,
+  counts, snippets, scores, traces, or citation ordering. At the final exposure
+  barrier, live authorization is rechecked across the ENTIRE influencing source
+  set (every canonical note that contributed to corpus statistics/ranking, every
+  graph/fact endpoint and supporting source, every transitive derived-artifact
+  source, and every cited source), failing closed if any influencing source was
+  revoked mid-flight even at the same `access_version`.
 
 ### 2. Exact cited QA contract (zero-LLM offline usable)
 
@@ -112,10 +117,13 @@ verification for `create_note`, `edit_note`, and `move_note`:
      sources of any pinned `DerivedArtifactGate` artifacts).
   3. Checks live readability across EVERY authoritative transitive source FIRST
      to fail closed without metadata oracles.
-  4. Re-verifies live target write permission, ancestry/destination policy
-     (rejecting self-moves, unauthorized destination parents, and ancestry
-     cycles), live target revision/body/manual-annotation preconditions, and
-     live supporting source revisions/hashes.
+  4. Re-verifies live target write permission, authoritative ancestry/destination
+     policy (requiring a complete `note_parents` hierarchy for `move_note` and
+     for any non-root `destination_parent_id`, distinguishing explicit `None`
+     roots from missing keys, failing closed when `note_parents` is omitted or
+     incomplete, and rejecting self-moves, unauthorized destination parents, and
+     ancestry cycles), live target revision/body/manual-annotation preconditions,
+     and live supporting source revisions/hashes.
   5. Recomputes the authoritative unified diff, `proposed_body_sha256`,
      `diff_sha256`, and `confirmation_digest` directly from live canonical state
      and authoritative proposal fields.
@@ -128,13 +136,18 @@ verification for `create_note`, `edit_note`, and `move_note`:
 ### 4. Fail-closed sanitized policy and source callback errors
 
 All `live_policy`, `live_sources`, `vector_scores`, `note_parents`, `reranker`,
-and `synthesizer` callbacks catch ordinary `Exception` only, exit the `except`
-block, clear local callback/container references, and re-raise a fresh detached
-generic error (`QaUnavailableError` or `ActionPreviewUnavailableError`) with
-`__cause__ = None`, `__context__ = None`, and `__suppress_context__ = True`.
-Hidden-source UUIDs, titles, counts, and raw provider messages never escape.
-Process-control exceptions (`BaseException`, including `KeyboardInterrupt` and
-`SystemExit`) are never swallowed or converted.
+and `synthesizer` callbacks catch every ordinary `Exception` (including module
+domain exceptions such as `KnowledgeQaError` / `CitationValidationError` raised
+by callbacks), eagerly materialize callback-returned mappings/containers inside
+the same sanitized boundary so lazy `Mapping` operations cannot bypass
+detachment, clear local callback/container references, and re-raise a fresh
+detached generic error (`QaUnavailableError` or `ActionPreviewUnavailableError`)
+with `__cause__ = None`, `__context__ = None`, and `__suppress_context__ = True`.
+Local response/citation validation runs outside the callback catch on the plain
+materialized snapshot so local validation codes remain intact. Hidden-source
+UUIDs, titles, counts, and raw provider messages never escape. Process-control
+exceptions (`BaseException`, including `KeyboardInterrupt` and `SystemExit`)
+are never swallowed or converted.
 
 ## Remaining open gates
 
