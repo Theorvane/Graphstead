@@ -180,11 +180,25 @@ def validate_plugin_id(plugin_id: str) -> str:
     return plugin_id
 
 
+def _validate_text(value):
+    stack = [value]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.keys())
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, str) and '\x00' in item:
+            raise ValueError('Invalid character in plugin data')
+
+
 def validate_plugin_settings(settings) -> dict:
     if settings is None:
         return {}
     if not isinstance(settings, dict):
         raise ValueError('Plugin settings must be a JSON object')
+    _validate_text(settings)
     encoded = json.dumps(settings, ensure_ascii=False)
     if len(encoded.encode('utf-8')) > 16384:
         raise ValueError('Plugin settings exceed 16 KiB')
@@ -194,6 +208,7 @@ def validate_plugin_settings(settings) -> dict:
 def validate_custom_manifest(manifest: dict) -> dict:
     if not isinstance(manifest, dict):
         raise ValueError('Custom plugin manifest must be a JSON object')
+    _validate_text(manifest)
     pid = validate_plugin_id(manifest.get('id', ''))
     if pid in CATALOG_BY_ID:
         raise ValueError('Custom plugin ID conflicts with a marketplace plugin')

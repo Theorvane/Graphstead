@@ -1,3 +1,4 @@
+import { databaseRequests } from "./database-requests";
 import { ContentIcon, databaseIcon } from "./content-icon";
 import * as MD from "../domain/markdown";
 import {
@@ -1603,17 +1604,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setAgentTrigger((prev) => ({ seq: (prev?.seq || 0) + 1, action, prompt: promptText }));
   }
 
-  const dbRequest = useRef(0);
+  const [beginDbRequest] = useState(databaseRequests);
   const currentDb = useRef<string | null>(null);
   currentDb.current = view === "database" ? (activeDatabase?.database.id ?? null) : null;
 
   async function openDatabase(dbId: string, page = 1, reload = false) {
     if (reload && currentDb.current !== dbId) return;
-    const request = ++dbRequest.current;
+    const applyResponse = beginDbRequest(dbId, reload);
     const epoch = contextEpoch.current;
     const detail = await api<DatabaseDetail>(`/databases/${dbId}?page=${page}`);
-    if (epoch !== contextEpoch.current || request !== dbRequest.current) return;
-    if (reload && currentDb.current !== dbId) return;
+    if (epoch !== contextEpoch.current || (reload && currentDb.current !== dbId)) return;
+    if (!applyResponse()) return;
+    currentDb.current = dbId;
     setActiveDatabase(detail);
     setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));
     if (!reload) {

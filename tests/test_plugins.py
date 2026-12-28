@@ -9,6 +9,12 @@ from app.plugins_api import (
 
 
 class PluginSystemTests(unittest.TestCase):
+    def test_plugin_data_rejects_nul(self):
+        with self.assertRaises(ValueError):
+            validate_custom_manifest({"id":"custom.test", "name":"Bad\x00name"})
+        with self.assertRaises(ValueError):
+            validate_plugin_settings({"items":["bad\x00text"]})
+
     def test_marketplace_catalog_has_unique_valid_ids_and_bilingual_copy(self):
         ids = [p["id"] for p in MARKETPLACE_CATALOG]
         self.assertEqual(len(ids), len(set(ids)))
