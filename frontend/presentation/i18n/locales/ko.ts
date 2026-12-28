@@ -91,6 +91,7 @@ export const ko = {
     createFirstPage: "첫 문서 만들기",
     dropToRootHint: "여기에 놓으면 최상위 문서로 이동합니다",
     createSubpage: "하위 문서 만들기",
+    designSystem: "디자인 시스템",
   },
   roles: {
     owner: "소유자",
@@ -236,6 +237,7 @@ export const ko = {
     accessUnavailable: "공유 및 접근 권한 설정",
     toggleInspector: "연결 및 정보 패널 전환",
     pageMenuLabel: "문서 메뉴",
+    backToPage: "문서로 돌아가기",
   },
   editor: {
     modeLabel: "편집 방식",

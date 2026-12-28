@@ -63,6 +63,7 @@ import {
 import { WorkspaceSwitcher } from "./workspace-switcher";
 import { MovePagePanel } from "./move-page-modal";
 import { IconPickerMenu, PageCoverBanner } from "./page-cover";
+import { DesignSystem, useThemePreset } from "./design-system";
 import { SubpageStrip, WikiLinkPickerPanel } from "./wikilink-picker";
 import { AdminAuthSection, McpTokensSection } from "./admin-mcp-sections";
 import { canReparent, pageRows } from "./page-tree";
@@ -494,6 +495,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     () => matchMedia("(max-width: 699px)").matches,
   );
   const previousView = useRef("doc");
+  const [preset, setPreset] = useThemePreset();
   const service = createWorkspaceService(api);
   function safe<Args extends unknown[]>(fn: (...args: Args) => unknown) {
     return (...args: Args) =>
@@ -1254,6 +1256,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const paramWs = params.get("workspace");
     const id = params.get("note");
     const title = params.get("title");
+    const paramView = params.get("view");
     deepHandled.current = true;
     const run = async () => {
       if (paramWs && paramWs !== workspaceIdRef.current) {
@@ -1268,9 +1271,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         });
       } else if (title) {
         await resolveLink(title, params.get("anchor"));
+      } else if (paramView === "design") {
+        setView("design");
       }
     };
-    if (paramWs || id || title) safe(run)();
+    if (paramWs || id || title || paramView === "design") safe(run)();
   }, [csrf, activeShareToken]);
   useEffect(() => {
     const vv = window.visualViewport;
@@ -1519,6 +1524,21 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setContextTab("agent");
     if (compactSettings) setSheet(true);
     else setContextClosed(false);
+  }
+
+  const designing = view === "design";
+  function openDesign() {
+    const flushed = window.wikiFlushBlock?.();
+    if (flushed !== undefined && flushed !== state.current.raw) setRaw(flushed);
+    setView("design");
+    setDrawer(false);
+    setSheet(false);
+  }
+  /** Leaving the design view for the page already open must not reload or discard edits. */
+  function visit(id: string) {
+    if (!designing || id !== note?.id) return openNote(id);
+    setView("doc");
+    setDrawer(false);
   }
 
   function triggerAgentAction(action: AgentActionType, promptText?: string) {
@@ -1796,7 +1816,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         </Menu.Trigger>
         <Menu.Portal>
           <Menu.Content className="pop" align="start">
-            <Menu.Item className="it" onSelect={safe(() => openNote(n.id))}>
+            <Menu.Item className="it" onSelect={safe(() => visit(n.id))}>
               <Icon name="open" /> {t("pageActions.openPage")}
             </Menu.Item>
             <Menu.Item className="it" onSelect={() => togglePin(n.id)}>
@@ -2046,8 +2066,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       <button
                         className="pinned-page"
                         lang=""
-                        aria-current={note?.id === n.id ? "page" : undefined}
-                        onClick={safe(() => openNote(n.id))}
+                        aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                        onClick={safe(() => visit(n.id))}
                       >
                         {n.icon ? (
                           <span className="page-emoji" aria-hidden="true">
@@ -2088,8 +2108,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         className="pinned-page"
                         lang=""
                         title={`${n.workspace_name} · ${t(`roles.${n.share_role}`)}`}
-                        aria-current={note?.id === n.id ? "page" : undefined}
-                        onClick={safe(() => openNote(n.id))}
+                        aria-current={!designing && note?.id === n.id ? "page" : undefined}
+                        onClick={safe(() => visit(n.id))}
                       >
                         {n.icon ? (
                           <span className="page-emoji" aria-hidden="true">
@@ -2258,7 +2278,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     aria-posinset={row.position}
                     aria-setsize={row.size}
                     aria-expanded={row.hasChildren ? row.expanded : undefined}
-                    aria-current={note?.id === n.id ? "page" : undefined}
+                    aria-current={!designing && note?.id === n.id ? "page" : undefined}
                     tabIndex={rowIndex === 0 ? 0 : -1}
                     data-note-id={n.id}
                     data-parent-id={row.parentId || undefined}
@@ -2295,11 +2315,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     }}
                     onClick={(e) => {
                       if ((e.target as HTMLElement).closest("button")) return;
-                      safe(() => openNote(n.id))();
+                      safe(() => visit(n.id))();
                     }}
                     onKeyDown={(e) => {
                       if (e.target !== e.currentTarget || isComposing(e)) return;
-                      if (e.key === "Enter") safe(() => openNote(n.id))();
+                      if (e.key === "Enter") safe(() => visit(n.id))();
                       if (e.key === "ArrowRight" && row.hasChildren) {
                         e.preventDefault();
                         if (!row.expanded) togglePage(n.id, true);
@@ -2396,6 +2416,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         </div>
 
         <footer className="nav-footer-bar">
+          <Button
+            icon="palette"
+            className="org"
+            aria-current={designing ? "page" : undefined}
+            onClick={openDesign}
+          >
+            <span>{t("sidebar.designSystem")}</span>
+          </Button>
           <div className="account-strip">
             <Button
               icon={theme === "dark" ? "sun" : "moon"}
@@ -3219,7 +3247,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           { "--side": `${sideWidth}px`, "--context": `${contextWidth}px` } as React.CSSProperties
         }
         data-side={sideClosed ? "closed" : undefined}
-        data-context={view === "agent" || contextClosed ? "closed" : undefined}
+        data-context={view === "agent" || designing || contextClosed ? "closed" : undefined}
         data-focus={focusMode ? "true" : undefined}
       >
         <nav className="activity-rail" aria-label={t("sidebar.navigationLabel")}>
@@ -3308,7 +3336,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           {navigation("side")}
           <SidebarResize width={sideWidth} onChange={setSideWidth} />
         </aside>
-        <main id="main" tabIndex={-1} onClick={followLink}>
+        <main
+          id="main"
+          tabIndex={-1}
+          data-view={designing ? "design" : undefined}
+          onClick={followLink}
+        >
           {view === "agent" ? (
             agentPanel(true)
           ) : (
@@ -3407,6 +3440,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   />
                 </div>
                 <nav className="crumb" aria-label={t("topbar.pagePathLabel")}>
+                  {designing && (
+                    <span className="crumb-design-icon" aria-hidden="true">
+                      <Icon name="palette" />
+                    </span>
+                  )}
                   <span className="crumb-ws" title={activeWorkspaceName}>
                     {activeWorkspaceName}
                   </span>
@@ -3439,12 +3477,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   <span
                     className="crumb-title"
                     aria-current="page"
-                    lang={note?.title ? "" : undefined}
+                    lang={note?.title && !designing ? "" : undefined}
                   >
-                    {note?.icon && <ContentIcon value={note.icon} />}
-                    {note?.title || t("sidebar.gettingStarted")}
+                    {!designing && note?.icon && <ContentIcon value={note.icon} />}
+                    {designing
+                      ? t("sidebar.designSystem")
+                      : note?.title || t("sidebar.gettingStarted")}
                   </span>
                 </nav>
+                {designing && note && (
+                  <Button className="design-back" icon="note" onClick={() => setView("doc")}>
+                    {t("topbar.backToPage")}
+                  </Button>
+                )}
                 <button
                   className="save"
                   onClick={safe(save)}
@@ -3705,6 +3750,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   }}
                   onNotify={notify}
                 />
+              ) : designing ? (
+                <DesignSystem
+                  mode={theme === "dark" ? "dark" : "light"}
+                  preset={preset}
+                  onMode={setTheme}
+                  onPreset={setPreset}
+                />
               ) : !note ? (
                 <div className="scroll">
                   <div className="page">
@@ -3746,7 +3798,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   </div>
                 </div>
               )}
-              <div className="status">
+              <div className="status" hidden={designing}>
                 <span>{t("statusBar.bytes", { count: new TextEncoder().encode(raw).length })}</span>
                 <span>
                   {note?.id ? t("editor.revision", { rev: note.rev }) : t("statusBar.newPage")}

@@ -1,5 +1,8 @@
 # Signal Magenta / Pink v2
 
+> Superseded for current values by [design-system.md](design-system.md), which records the
+> v2.4.0 tokens, presets and contrast audit. The text below is the original v2 record.
+
 Issue #18 / draft PR #19. Owner item1806 supersedes item1797's orange accents
 and color-immutable icon requirement. The fetched base remains `dev`
 `758c41445a69c5e17016c3b1b6389f90106e4632`. Authentication, owner setup,
