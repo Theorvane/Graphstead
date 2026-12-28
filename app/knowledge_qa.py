@@ -336,17 +336,45 @@ def _materialize_callback_output(
             return node
         if isinstance(node, Mapping):
             out: dict[object, object] = {}
-            for k, v in list(node.items()):
+            it = iter(node.items())
+            while True:
+                if budget[0] <= 0:
+                    raise ValueError('Callback output exceeds materialization budget')
+                try:
+                    entry = next(it)
+                except StopIteration:
+                    break
+                if not isinstance(entry, tuple) or len(entry) != 2:
+                    raise ValueError('Invalid mapping item')
+                k, v = entry
                 mk = _copy(k)
                 mv = _copy(v)
                 out[mk] = mv
             return out
-        if isinstance(node, tuple):
-            return tuple(_copy(item) for item in list(node))
-        if isinstance(node, list):
-            return tuple(_copy(item) for item in list(node))
+        if isinstance(node, (tuple, list)):
+            items: list[object] = []
+            it = iter(node)
+            while True:
+                if budget[0] <= 0:
+                    raise ValueError('Callback output exceeds materialization budget')
+                try:
+                    item = next(it)
+                except StopIteration:
+                    break
+                items.append(_copy(item))
+            return tuple(items)
         if isinstance(node, (set, frozenset)):
-            return frozenset(_copy(item) for item in list(node))
+            items_set: list[object] = []
+            it = iter(node)
+            while True:
+                if budget[0] <= 0:
+                    raise ValueError('Callback output exceeds materialization budget')
+                try:
+                    item = next(it)
+                except StopIteration:
+                    break
+                items_set.append(_copy(item))
+            return frozenset(items_set)
         return node
 
     try:

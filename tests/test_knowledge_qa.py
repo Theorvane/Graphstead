@@ -35,6 +35,7 @@ from app.knowledge_qa import (
     ExactCitation,
     FIXED_UNTRUSTED_SYSTEM_POLICY,
     GraphEdge,
+    MAX_MATERIALIZE_NODES,
     QaUnavailableError,
     ScopedQaEngine,
     SupportingFact,
@@ -54,6 +55,33 @@ class _ExplodingSources(dict):
 
     def get(self, key, default=None):
         raise self._exc
+
+
+class _UnboundedLazyMapping(Mapping):
+    """Unbounded lazy Mapping that tracks yielded entries and flags if iterated past cap."""
+
+    def __init__(self, hard_cap: int):
+        self._hard_cap = hard_cap
+        self.yielded = 0
+        self.exceeded = False
+        self.len_called = False
+
+    def __getitem__(self, key):
+        return f'val-{key}'
+
+    def __iter__(self):
+        i = 0
+        while True:
+            self.yielded += 1
+            if self.yielded > self._hard_cap:
+                self.exceeded = True
+                raise RuntimeError(f'Lazy mapping iterated past hard cap {self._hard_cap}')
+            yield f'k{i}'
+            i += 1
+
+    def __len__(self):
+        self.len_called = True
+        raise RuntimeError('Bounded incremental materialization must not require __len__')
 
 
 class _LazyExplodingMapping(Mapping):
@@ -1460,6 +1488,47 @@ class ScopedQaAndActionPreviewTests(unittest.TestCase):
                         expected_access_version=10,
                         synthesizer=lambda _env, exc=base_exc: _LazyExplodingMapping(exc, fail_on='iter'),
                     )
+
+    def test_lazy_mapping_materialization_enforces_budget_incrementally_without_exhaustion(self) -> None:
+        """P3 regression (#5070060577): stop consuming unbounded lazy Mapping at MAX_MATERIALIZE_NODES."""
+        viewer = self.viewer_access(readable=frozenset({self.note_a_id}))
+        # Hard cap at MAX_MATERIALIZE_NODES + 1 proves we stop strictly at/below budget
+        # without exhausting the mapping (and never call __len__).
+        lazy_map = _UnboundedLazyMapping(hard_cap=MAX_MATERIALIZE_NODES)
+        with self.assertRaises(QaUnavailableError) as ctx:
+            self.engine.answer_question(
+                'ledger',
+                workspace_id=self.workspace_id,
+                live_sources=self.all_sources,
+                access=viewer,
+                expected_access_version=10,
+                synthesizer=lambda _env: lazy_map,
+            )
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertIsNone(ctx.exception.__cause__)
+        self.assertIsNone(ctx.exception.__context__)
+        self.assertTrue(ctx.exception.__suppress_context__)
+        self.assertGreater(lazy_map.yielded, 0)
+        self.assertFalse(lazy_map.exceeded)
+        self.assertFalse(lazy_map.len_called)
+        self.assertLessEqual(lazy_map.yielded, MAX_MATERIALIZE_NODES // 2)
+
+        # Reranker returning an unbounded lazy Mapping is also stopped incrementally at budget.
+        lazy_rerank = _UnboundedLazyMapping(hard_cap=MAX_MATERIALIZE_NODES)
+        with self.assertRaises(QaUnavailableError) as r_ctx:
+            self.engine.answer_question(
+                'ledger',
+                workspace_id=self.workspace_id,
+                live_sources=self.all_sources,
+                access=viewer,
+                expected_access_version=10,
+                reranker=lambda _cands: lazy_rerank,
+            )
+        self.assertIsNone(r_ctx.exception.__cause__)
+        self.assertIsNone(r_ctx.exception.__context__)
+        self.assertFalse(lazy_rerank.exceeded)
+        self.assertFalse(lazy_rerank.len_called)
+        self.assertLessEqual(lazy_rerank.yielded, MAX_MATERIALIZE_NODES // 2)
 
     def test_final_barrier_rechecks_unselected_corpus_graph_and_fact_influences(self) -> None:
         """P2 regression (#5070003427): revoking any unselected influencing source fails closed."""
