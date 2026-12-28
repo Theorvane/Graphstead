@@ -1656,26 +1656,6 @@ class EgressGate:
         ):
             self._deny(request, 'consent', policy_version=instance_approval.policy_version)
 
-        # Endpoint allowlist + SSRF + injected DNS check.
-        validated_endpoint: ValidatedEndpoint | None = None
-        endpoint_fail: str | None = None
-        try:
-            validated_endpoint = self._allowlist.validate_url(
-                request.destination_url,
-                approval_id=request.destination_approval_id,
-                resolver=self._resolver,
-            )
-        except SecurityError as error:
-            endpoint_fail = _extract_safe_code(error, 'ssrf')
-        except Exception:
-            endpoint_fail = 'ssrf'
-        if endpoint_fail is not None or validated_endpoint is None:
-            self._deny(
-                request,
-                endpoint_fail or 'ssrf',
-                policy_version=instance_approval.policy_version,
-            )
-
         # Layer 3: Explicit per-source/purpose egress consent for EVERY source in the request.
         if source_consents is None or isinstance(source_consents, (str, bytes)):
             self._deny(request, 'consent', policy_version=instance_approval.policy_version)
@@ -1708,6 +1688,26 @@ class EgressGate:
             matched_versions.append(max(c.consent_version for c in matched))
 
         min_consent_version = min(matched_versions)
+
+        # Endpoint allowlist + SSRF + injected DNS check (after all local gates).
+        validated_endpoint: ValidatedEndpoint | None = None
+        endpoint_fail: str | None = None
+        try:
+            validated_endpoint = self._allowlist.validate_url(
+                request.destination_url,
+                approval_id=request.destination_approval_id,
+                resolver=self._resolver,
+            )
+        except SecurityError as error:
+            endpoint_fail = _extract_safe_code(error, 'ssrf')
+        except Exception:
+            endpoint_fail = 'ssrf'
+        if endpoint_fail is not None or validated_endpoint is None:
+            self._deny(
+                request,
+                endpoint_fail or 'ssrf',
+                policy_version=instance_approval.policy_version,
+            )
 
         # Optional live callback check (fail closed on non-True or Exception; preserve BaseException).
         if self._live_authorizer is not None:
@@ -1839,6 +1839,12 @@ def send_pinned_https_request(
     raw_socket: Any = None
     tls_socket: Any = None
     try:
+        if headers is not None:
+            if not isinstance(headers, Mapping):
+                raise_security_error('configuration')
+            for header_value in headers.values():
+                if type(header_value) is bytearray:
+                    secret_buffers.append(header_value)
         if (
             type(gate) is not EgressGate
             or type(request) is not EgressRequest
@@ -1859,14 +1865,9 @@ def send_pinned_https_request(
                 raise_security_error('configuration')
         if type(max_response_bytes) is not int or max_response_bytes <= 0:
             raise_security_error('configuration')
-        if headers is not None and not isinstance(headers, Mapping):
-            raise_security_error('configuration')
 
         header_items: list[tuple[str, str]] = []
         if headers is not None:
-            for header_value in headers.values():
-                if type(header_value) is bytearray:
-                    secret_buffers.append(header_value)
             for header_name, header_value in headers.items():
                 if type(header_name) is not str or not _HEADER_NAME_RE.fullmatch(header_name):
                     raise_security_error('configuration')

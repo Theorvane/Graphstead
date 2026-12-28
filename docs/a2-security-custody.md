@@ -77,7 +77,8 @@ imports `socket`/`ssl`/`http` and never opens a live connection itself):
 - **Approved egress required:** it calls the supplied `EgressGate.authorize`
   once with the instance approval, workspace slot, and per-source consents, and
   refuses any request when a layer is missing, disabled, revoked, expired, or
-  denied. Default-DISABLED slots fail closed before resolver or socket use.
+  denied. Any missing, disabled, revoked, expired, or denied layer fails closed
+  before resolver or socket use.
 - **Single resolution, pinned connect:** the URL, port, and resolved IPs come
   from that single gate validation (one injected resolver call). The socket
   connects directly to the validated numeric resolved IP and never re-resolves

@@ -922,7 +922,8 @@ class MultiLayerEgressGateTests(unittest.TestCase):
         self.assertEqual(decision.audit_record.outcome, 'allow')
         self.assertEqual(decision.audit_record.source_ids, (self.source_a.source_id, self.source_b.source_id))
 
-        # Negative cases across all 3 layers.
+        # Negative cases across all 3 layers must fail closed before DNS resolution.
+        self.resolver_calls = 0
         cases = [
             ('missing_slot', self._approval(), None, consents, 'slot_disabled'),
             ('default_disabled_slot', self._approval(), WorkspaceSlotConfig(self.workspace_id, ConnectorSlot.WIKI_EXTRACTION), consents, 'slot_disabled'),
@@ -945,6 +946,7 @@ class MultiLayerEgressGateTests(unittest.TestCase):
         ]
         for label, approval, slot_cfg, src_consents, expected_code in cases:
             with self.subTest(case=label):
+                resolver_calls_before = self.resolver_calls
                 outbound_called = False
                 a1_called = False
 
@@ -966,6 +968,7 @@ class MultiLayerEgressGateTests(unittest.TestCase):
                         source_consents=src_consents,
                     )
                 self.assertEqual(caught.exception.code, expected_code)
+                self.assertEqual(self.resolver_calls, resolver_calls_before)
                 used_a2, result = gate.evaluate_with_a1_fallback(
                     req,
                     instance_approval=approval,
@@ -974,6 +977,8 @@ class MultiLayerEgressGateTests(unittest.TestCase):
                     invoke=invoke,
                     local_a1_fallback=local_a1,
                 )
+                self.assertEqual(self.resolver_calls, resolver_calls_before)
+                self.assertEqual(self.resolver_calls, 0)
                 self.assertFalse(used_a2)
                 self.assertFalse(outbound_called)
                 self.assertTrue(a1_called)
@@ -1933,7 +1938,7 @@ class PinnedHttpsRequestTests(unittest.TestCase):
                 self.assertEqual(factory_calls, {'socket': 0, 'tls': 0})
                 self.assertEqual(sock.connect_calls, [])
                 self.assertEqual(ctx.wrap_calls, [])
-                self.assertLessEqual(self.resolver_calls, 1)
+                self.assertEqual(self.resolver_calls, 0)
                 self.assertEqual(len(secret_buffer), 0)
 
     def test_redirects_rejected_without_following(self):
@@ -2168,6 +2173,105 @@ class PinnedHttpsRequestTests(unittest.TestCase):
                 self.assertEqual(ctx.wrap_calls, [])
                 self.assertFalse(sock.closed)
                 self.assertEqual(len(authorization), 0)
+
+    def test_early_configuration_errors_scrub_header_buffer_without_calls(self):
+        for label, overrides in (
+            ('zero_connect_timeout', {'connect_timeout': 0}),
+            ('invalid_read_timeout', {'read_timeout': -0.5}),
+            ('zero_max_response_bytes', {'max_response_bytes': 0}),
+            ('non_finite_connect_timeout', {'connect_timeout': math.nan}),
+        ):
+            with self.subTest(case=label):
+                self.resolver_calls = 0
+                sock = _FakePinnedSocket(b'')
+                ctx = _FakeTlsContext()
+                factory_calls = {'socket': 0, 'tls': 0}
+
+                def socket_factory(s=sock, calls=factory_calls):
+                    calls['socket'] += 1
+                    return s
+
+                def tls_factory(c=ctx, calls=factory_calls):
+                    calls['tls'] += 1
+                    return c
+
+                secret_buffer = bytearray(b'Bearer early-config-secret-715')
+                with self.assertRaises(SecurityError) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers={'Authorization': secret_buffer},
+                        socket_factory=socket_factory,
+                        tls_context_factory=tls_factory,
+                        **overrides,
+                    ))
+                error = caught.exception
+                self.assertEqual(error.code, 'configuration')
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                self.assertEqual(secret_buffer, bytearray())
+                self.assertEqual(self.resolver_calls, 0)
+                self.assertEqual(factory_calls, {'socket': 0, 'tls': 0})
+                self.assertEqual(sock.connect_calls, [])
+                self.assertEqual(ctx.wrap_calls, [])
+                self.assertFalse(sock.closed)
+
+    def test_request_header_validation_rejects_bad_names_values_and_reserved_fields(self):
+        header_cases = [
+            ('empty_name', '', 'value'),
+            ('space_in_name', 'Bad Name', 'value'),
+            ('colon_in_name', 'Bad:Name', 'value'),
+            ('crlf_in_name', 'Bad\r\nName', 'value'),
+            ('non_ascii_name', 'Bad\u00e9', 'value'),
+            ('crlf_injection', 'X-Folded', 'ok\r\nX-Injected: 1'),
+            ('lf_injection', 'X-Folded', 'ok\nX-Injected: 1'),
+            ('cr_injection', 'X-Folded', 'ok\rX-Injected: 1'),
+            ('nul_control_value', 'X-Test', 'ok\x00'),
+            ('del_control_value', 'X-Test', 'ok\x7f'),
+            ('non_ascii_value', 'X-Test', 'caf\u00e9'),
+            ('non_ascii_bytearray_value', 'X-Test', b'\xff'),
+            ('non_text_value', 'X-Test', 123),
+            ('caller_host', 'Host', 'evil.invalid'),
+            ('caller_host_case', 'hOsT', 'evil.invalid'),
+            ('reserved_content_length', 'Content-Length', '999'),
+            ('reserved_transfer_encoding', 'Transfer-Encoding', 'chunked'),
+            ('reserved_connection', 'Connection', 'keep-alive'),
+            ('reserved_upgrade', 'Upgrade', 'websocket'),
+            ('reserved_expect', 'Expect', '100-continue'),
+        ]
+        for label, bad_name, bad_value in header_cases:
+            with self.subTest(case=label):
+                self.resolver_calls = 0
+                sock = _FakePinnedSocket(b'')
+                ctx = _FakeTlsContext()
+                authorization = bytearray(b'Bearer header-validation-secret-716')
+                extra_buffers: list[bytearray] = []
+                if type(bad_value) is bytes:
+                    rendered_bad_value: object = bytearray(bad_value)
+                    extra_buffers.append(rendered_bad_value)
+                else:
+                    rendered_bad_value = bad_value
+                headers = {
+                    'Authorization': authorization,
+                    bad_name: rendered_bad_value,
+                }
+                with self.assertRaises(SecurityError) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers=headers,
+                    ))
+                error = caught.exception
+                self.assertEqual(error.code, 'configuration')
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                self.assertEqual(authorization, bytearray())
+                for extra_buffer in extra_buffers:
+                    self.assertEqual(extra_buffer, bytearray())
+                self.assertEqual(self.resolver_calls, 0)
+                self.assertEqual(sock.connect_calls, [])
+                self.assertEqual(ctx.wrap_calls, [])
+                self.assertFalse(sock.closed)
 
 
 if __name__ == '__main__':
