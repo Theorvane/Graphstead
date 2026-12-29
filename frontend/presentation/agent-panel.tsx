@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import type {
@@ -10,8 +10,12 @@ import type {
   AgentProvider,
   AgentProviderKind,
   AgentRecoverResponse,
+  AgentRunProgress,
   AgentRunResponse,
+  AgentRunStage,
   AgentSettings,
+  AgentStep,
+  AgentStepKind,
   ChatScope,
   DatabaseProperty,
   EditorDocument,
@@ -23,6 +27,7 @@ import type {
   ReasoningEffort,
   WikiClient,
 } from "../contracts/wiki";
+import { AgentAnswer } from "./agent-answer";
 import { currentLanguage } from "./i18n";
 import { errorMessage, isComposing } from "./events";
 import type { useChatSessions } from "./use-chat-sessions";
@@ -98,6 +103,384 @@ function lineEndingKey(value: string): string {
   return "agent.eolMixed";
 }
 
+const STEP_KINDS = new Set<AgentStepKind>([
+  "search",
+  "read",
+  "list",
+  "tree",
+  "graph",
+  "database",
+  "tasks",
+  "propose",
+  "reasoning",
+  "synth",
+  "fallback",
+  "error",
+]);
+const STEP_TOOL_META: Record<string, { kind: AgentStepKind; labelKey: string }> = {
+  search_notes: { kind: "search", labelKey: "agent.stepToolSearchNotes" },
+  hybrid_search: { kind: "search", labelKey: "agent.stepToolHybridSearch" },
+  read_note: { kind: "read", labelKey: "agent.stepToolReadNote" },
+  list_notes: { kind: "list", labelKey: "agent.stepToolListNotes" },
+  get_workspace_info: { kind: "list", labelKey: "agent.stepToolGetWorkspaceInfo" },
+  get_page_tree: { kind: "tree", labelKey: "agent.stepToolGetPageTree" },
+  get_graph_neighbors: { kind: "graph", labelKey: "agent.stepToolGetGraphNeighbors" },
+  get_backlinks: { kind: "graph", labelKey: "agent.stepToolGetBacklinks" },
+  graph_neighbors: { kind: "graph", labelKey: "agent.stepToolGraphNeighbors" },
+  link_matcher: { kind: "graph", labelKey: "agent.stepToolLinkMatcher" },
+  list_databases: { kind: "database", labelKey: "agent.stepToolListDatabases" },
+  get_database_schema: { kind: "database", labelKey: "agent.stepToolGetDatabaseSchema" },
+  query_database_rows: { kind: "database", labelKey: "agent.stepToolQueryDatabaseRows" },
+  extract_tasks: { kind: "tasks", labelKey: "agent.stepToolExtractTasks" },
+  create_page: { kind: "propose", labelKey: "agent.stepToolCreatePage" },
+  update_page: { kind: "propose", labelKey: "agent.stepToolUpdatePage" },
+  move_page: { kind: "propose", labelKey: "agent.stepToolMovePage" },
+  trash_page: { kind: "propose", labelKey: "agent.stepToolTrashPage" },
+  create_database: { kind: "propose", labelKey: "agent.stepToolCreateDatabase" },
+  add_database_property: { kind: "propose", labelKey: "agent.stepToolAddDatabaseProperty" },
+  create_database_row: { kind: "propose", labelKey: "agent.stepToolCreateDatabaseRow" },
+  update_database_row: { kind: "propose", labelKey: "agent.stepToolUpdateDatabaseRow" },
+  delete_database_row: { kind: "propose", labelKey: "agent.stepToolDeleteDatabaseRow" },
+  reasoning: { kind: "reasoning", labelKey: "agent.stepToolReasoning" },
+  llm_synthesis: { kind: "synth", labelKey: "agent.stepToolLlmSynthesis" },
+  tools_fallback: { kind: "fallback", labelKey: "agent.stepToolToolsFallback" },
+  llm_fallback: { kind: "fallback", labelKey: "agent.stepToolLlmFallback" },
+  unknown_tool: { kind: "error", labelKey: "agent.stepToolUnknownTool" },
+  tool_error: { kind: "error", labelKey: "agent.stepToolToolError" },
+};
+const STEP_KIND_META: Record<AgentStepKind, { icon: string; labelKey: string }> = {
+  search: { icon: "search", labelKey: "agent.stepKindSearch" },
+  read: { icon: "note", labelKey: "agent.stepKindRead" },
+  list: { icon: "list", labelKey: "agent.stepKindList" },
+  tree: { icon: "folder", labelKey: "agent.stepKindTree" },
+  graph: { icon: "links", labelKey: "agent.stepKindGraph" },
+  database: { icon: "table", labelKey: "agent.stepKindDatabase" },
+  tasks: { icon: "check", labelKey: "agent.stepKindTasks" },
+  propose: { icon: "pen", labelKey: "agent.stepKindPropose" },
+  reasoning: { icon: "sense", labelKey: "agent.stepKindReasoning" },
+  synth: { icon: "spark", labelKey: "agent.stepKindSynth" },
+  fallback: { icon: "undo", labelKey: "agent.stepKindFallback" },
+  error: { icon: "warn", labelKey: "agent.stepKindError" },
+};
+const STEP_STATUS_META: Record<
+  AgentStep["status"],
+  { className: string; icon: string; labelKey: string }
+> = {
+  done: { className: "agent-step-ok", icon: "ok", labelKey: "agent.stepStatusDone" },
+  running: { className: "agent-step-running", icon: "clock", labelKey: "agent.stepStatusRunning" },
+  error: { className: "agent-step-err", icon: "warn", labelKey: "agent.stepStatusError" },
+};
+const STAGE_KEYS: Record<AgentRunStage, string> = {
+  preparing: "agent.stagePreparing",
+  choosing: "agent.stageChoosing",
+  continuing: "agent.stageContinuing",
+  searching: "agent.stageSearching",
+  generating: "agent.stageGenerating",
+  saving: "agent.stageSaving",
+  recovering: "agent.stageRecovering",
+};
+const NON_CONCRETE_TOOLS = new Set([
+  "reasoning",
+  "llm_synthesis",
+  "tools_fallback",
+  "llm_fallback",
+  "unknown_tool",
+  "tool_error",
+]);
+const FALLBACK_REASON_KEYS: Record<string, string> = {
+  quota: "agent.errorQuota",
+  incomplete: "agent.incomplete",
+  ineligible: "agent.ineligible",
+  unavailable: "agent.unavailable",
+  effort: "agent.errorEffort",
+  model: "agent.errorModel",
+  request: "agent.errorRequest",
+  auth: "agent.errorAuth",
+  timeout: "agent.errorTimeout",
+  network: "agent.errorNetwork",
+  endpoint: "agent.errorEndpoint",
+  format: "agent.errorFormat",
+  provider: "agent.errorProvider",
+  bridge: "agent.errorProvider",
+};
+const STEP_DETAIL_KEYS: Record<string, string> = {
+  done: "agent.stepDetailDone",
+  ok: "agent.stepDetailDone",
+  unavailable: "agent.stepDetailUnavailable",
+  timeout: "agent.stepDetailTimeout",
+  quota: "agent.stepDetailQuota",
+  auth: "agent.stepDetailAuth",
+  request: "agent.stepDetailRequest",
+  model: "agent.stepDetailModel",
+  effort: "agent.stepDetailEffort",
+  incomplete: "agent.stepDetailIncomplete",
+  partial: "agent.stepPartial",
+  provider: "agent.stepDetailProvider",
+  network: "agent.stepDetailNetwork",
+  format: "agent.stepDetailFormat",
+  endpoint: "agent.stepDetailEndpoint",
+  bridge: "agent.stepDetailProvider",
+  fallback: "agent.stepDetailFallback",
+  invalid_arguments: "agent.stepDetailInvalidArguments",
+  not_allowed: "agent.stepDetailNotAllowed",
+  tool_unavailable: "agent.stepDetailToolUnavailable",
+  note_unavailable: "agent.stepDetailNoteUnavailable",
+  result_too_large: "agent.stepDetailResultTooLarge",
+  graph_too_large: "agent.stepDetailGraphTooLarge",
+  limit_exceeded: "agent.stepDetailLimitExceeded",
+  budget_exhausted: "agent.stepDetailBudgetExhausted",
+  duplicate_call: "agent.stepDetailDuplicateCall",
+  mixed_batch: "agent.stepDetailRequest",
+  tool_limit_reached: "agent.stepDetailToolLimit",
+  empty: "agent.stepDetailEmpty",
+  no_evidence: "agent.stepDetailNoEvidence",
+  draft: "agent.stepDetailDraft",
+  draft_response: "agent.stepDetailDraft",
+  "in progress": "agent.stepStatusRunning",
+  "awaiting review": "agent.stepDetailAwaitingReview",
+  "검토 대기": "agent.stepDetailAwaitingReview",
+};
+function fallbackReasonKey(detail: string): string | null {
+  if (detail === "tool_limit_reached") return "agent.stepDetailToolLimit";
+  return FALLBACK_REASON_KEYS[detail] ?? null;
+}
+function stepDuration(step: AgentStep): number | null {
+  const value = step.duration_ms;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+function formatDuration(ms: number, lang: string): string {
+  if (ms >= 1000) {
+    return `${new Intl.NumberFormat(lang, { maximumFractionDigits: 1 }).format(ms / 1000)}s`;
+  }
+  return `${new Intl.NumberFormat(lang, { maximumFractionDigits: 0 }).format(ms)}ms`;
+}
+function isStepStatus(value: string): value is AgentStep["status"] {
+  return value === "done" || value === "running" || value === "error";
+}
+
+interface LiveRow {
+  id: number;
+  step: AgentStep;
+}
+type AgentActivityBaseProps = {
+  chatOnly: boolean;
+  isOpen: boolean;
+  onToggle: () => void;
+  toggleRef?: React.Ref<HTMLButtonElement>;
+};
+type AgentActivityProps = AgentActivityBaseProps &
+  (
+    | {
+        live?: false;
+        steps: AgentStep[];
+        mode: AgentRunResponse["mode"];
+      }
+    | {
+        live: true;
+        rows: LiveRow[];
+        stage: AgentRunStage | null;
+        startedAt: number;
+      }
+  );
+
+function AgentActivity(props: AgentActivityProps) {
+  const { chatOnly, isOpen, onToggle, toggleRef } = props;
+  const live = props.live === true;
+  const { t } = useTranslation();
+  const lang = currentLanguage();
+  const rawId = useId();
+  const listId = `agent-steps-${rawId.replace(/[^a-zA-Z0-9_-]/g, "") || "list"}`;
+  const [elapsed, setElapsed] = useState(0);
+  const startedAt = live ? props.startedAt : 0;
+  useEffect(() => {
+    if (!live) return;
+    const update = () => setElapsed(Math.max(0, Math.round(performance.now() - startedAt)));
+    update();
+    const timer = window.setInterval(update, 250);
+    return () => window.clearInterval(timer);
+  }, [live, startedAt]);
+  const rows: { key: string | number; step: AgentStep; liveId?: number }[] = live
+    ? props.rows.map((row) => ({ key: `live-${row.id}`, step: row.step, liveId: row.id }))
+    : props.steps.map((step, index) => ({ key: index, step }));
+  const steps = rows.map((row) => row.step);
+  const labelForStep = (step: AgentStep): string => {
+    const validKind = step.kind && STEP_KINDS.has(step.kind) ? step.kind : undefined;
+    const toolMeta = STEP_TOOL_META[step.tool];
+    const kind = validKind ?? toolMeta?.kind ?? "error";
+    const kindMeta = STEP_KIND_META[kind];
+    const labelKey =
+      toolMeta?.labelKey ?? (validKind ? kindMeta.labelKey : "agent.stepLabelUnknown");
+    return t(labelKey as never);
+  };
+  const concreteDone = steps.filter(
+    (step) => !NON_CONCRETE_TOOLS.has(step.tool) && step.status === "done",
+  );
+  const providerFailures = steps.filter(
+    (step) =>
+      step.status === "error" && (step.tool === "llm_fallback" || step.tool === "tools_fallback"),
+  );
+  const failedToolCount = steps.filter(
+    (step) =>
+      step.status === "error" &&
+      step.tool !== "reasoning" &&
+      step.tool !== "llm_fallback" &&
+      step.tool !== "tools_fallback",
+  ).length;
+  const doneText =
+    concreteDone.length > 0
+      ? t((concreteDone.length === 1 ? "agent.stepsDoneOne" : "agent.stepsDoneMany") as never, {
+          count: concreteDone.length,
+        })
+      : t("agent.stepsNeutral");
+  const summaryParts = [doneText];
+  if (failedToolCount > 0) {
+    summaryParts.push(
+      t((failedToolCount === 1 ? "agent.stepsFailedOne" : "agent.stepsFailedMany") as never, {
+        count: failedToolCount,
+      }),
+    );
+  }
+  if (providerFailures.length > 0) {
+    summaryParts.push(
+      t(
+        (providerFailures.length === 1
+          ? "agent.stepsProviderFailedOne"
+          : "agent.stepsProviderFailedMany") as never,
+        { count: providerFailures.length },
+      ),
+    );
+  }
+  const savedSummary = summaryParts.join(" · ");
+  const runningRow = live
+    ? [...steps].reverse().find((step) => step.status === "running")
+    : undefined;
+  const liveSummary = runningRow
+    ? t("agent.toolRunning", { tool: labelForStep(runningRow) })
+    : live && props.stage
+      ? t(STAGE_KEYS[props.stage] as never)
+      : t("agent.stepsNeutral");
+  const summaryText = live ? liveSummary : savedSummary;
+  const allConcreteTimed =
+    concreteDone.length > 0 && concreteDone.every((step) => stepDuration(step) !== null);
+  const totalToolMs = allConcreteTimed
+    ? concreteDone.reduce((sum, step) => sum + (stepDuration(step) ?? 0), 0)
+    : null;
+  const modeLabel = live
+    ? ""
+    : props.mode === "local_rag"
+      ? t("agent.localBadge")
+      : chatOnly
+        ? t("agent.modeLlm")
+        : t("agent.modeLlmRag");
+  return (
+    <div className="agent-steps-box" data-live={live ? "true" : undefined}>
+      <button
+        type="button"
+        className="agent-steps-toggle"
+        aria-expanded={isOpen}
+        aria-controls={listId}
+        onClick={onToggle}
+        ref={toggleRef}
+      >
+        <span className="agent-steps-chevron" aria-hidden="true">
+          <Icon name="chev" />
+        </span>
+        <span className="agent-steps-summary">{summaryText}</span>
+        {live ? (
+          <span className="agent-steps-time agent-steps-elapsed" aria-hidden="true">
+            {formatDuration(elapsed, lang)}
+          </span>
+        ) : (
+          totalToolMs !== null && (
+            <span className="agent-steps-time">
+              {t("agent.stepsTime", { time: formatDuration(totalToolMs, lang) })}
+            </span>
+          )
+        )}
+        {!live && modeLabel && <span className="agent-mode-tag">{modeLabel}</span>}
+      </button>
+      <ol id={listId} className="agent-steps-list" hidden={!isOpen}>
+        {rows.map(({ key, step, liveId }) => {
+          const validKind = step.kind && STEP_KINDS.has(step.kind) ? step.kind : undefined;
+          const toolMeta = STEP_TOOL_META[step.tool];
+          const kind = validKind ?? toolMeta?.kind ?? "error";
+          const kindMeta = STEP_KIND_META[kind];
+          const status = isStepStatus(step.status) ? step.status : "error";
+          const statusMeta = STEP_STATUS_META[status];
+          const label = labelForStep(step);
+          const duration = stepDuration(step);
+          const target = typeof step.target === "string" ? step.target : "";
+          let targetText = "";
+          if (target) {
+            if (step.tool === "read_note") targetText = t("agent.stepReadTarget", { target });
+            else if (step.tool === "list_notes") targetText = t("agent.stepListTarget", { target });
+            else if (step.tool === "search_notes" || step.tool === "hybrid_search")
+              targetText = t("agent.stepQuery", { target });
+            else if (step.tool === "get_workspace_info")
+              targetText = t("agent.stepListTarget", { target });
+          }
+          const detailRaw = typeof step.detail === "string" ? step.detail : "";
+          const detailKey =
+            STEP_DETAIL_KEYS[detailRaw] ??
+            (step.tool === "tools_fallback" ||
+            step.tool === "llm_fallback" ||
+            step.tool === "tool_error" ||
+            step.tool === "unknown_tool"
+              ? fallbackReasonKey(detailRaw)
+              : null);
+          const detailText = detailKey ? t(detailKey as never) : detailRaw;
+          const summary =
+            step.tool === "reasoning" && typeof step.summary === "string" ? step.summary : "";
+          return (
+            <li
+              key={key}
+              className="agent-step-row"
+              data-kind={kind}
+              data-status={status}
+              data-live-id={liveId}
+            >
+              <span
+                className={`agent-step-status ${statusMeta.className}`}
+                title={t(statusMeta.labelKey as never)}
+              >
+                <Icon name={statusMeta.icon} />
+                <span className="agent-step-status-text">{t(statusMeta.labelKey as never)}</span>
+              </span>
+              <span className="agent-step-kind" aria-hidden="true">
+                <Icon name={kindMeta.icon} />
+              </span>
+              <span className="agent-step-main">
+                <span className="agent-step-heading">
+                  <span className="agent-step-label">{label}</span>
+                  {step.partial === true && (
+                    <span className="agent-step-partial">{t("agent.stepPartial")}</span>
+                  )}
+                </span>
+                {targetText && <span className="agent-step-target">{targetText}</span>}
+                {detailText && <span className="agent-step-detail">{detailText}</span>}
+                {summary && (
+                  <span className="agent-step-summary">
+                    <span className="agent-step-summary-label">
+                      {t("agent.stepReasoningSummary")}
+                    </span>{" "}
+                    {summary}
+                  </span>
+                )}
+              </span>
+              {duration !== null && (
+                <span className="agent-step-time">{formatDuration(duration, lang)}</span>
+              )}
+            </li>
+          );
+        })}
+      </ol>
+      <span className="vh" role="status" aria-live="polite" aria-atomic="true">
+        {summaryText}
+      </span>
+    </div>
+  );
+}
+
 interface ProposalReviewState {
   key: string;
   sid: string;
@@ -165,6 +548,26 @@ interface Thread {
   scope: ChatScope;
 }
 
+interface LiveRunState {
+  generation: number;
+  sid: string;
+  turnId: string;
+  stage: AgentRunStage | null;
+  rows: LiveRow[];
+  startedAt: number;
+  manualOpen: boolean | null;
+}
+interface LiveRunOwner {
+  generation: number;
+  key: string;
+  epoch: number;
+  sid: string;
+  rev: number;
+  selectionSeq: number;
+  turnId: string;
+  controller: AbortController;
+}
+
 export function useAgentChat() {
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [prompt, setPrompt] = useState("");
@@ -174,9 +577,32 @@ export function useAgentChat() {
   const [agentCfg, setAgentCfg] = useState<AgentSettings | null>(null);
   const [modelChoice, setModelChoice] = useState<AgentModelChoice | null>(null);
   const [recent, setRecent] = useState<Thread[]>([]);
+  const [liveRun, setLiveRunState] = useState<LiveRunState | null>(null);
+  const liveRunRef = useRef<LiveRunState | null>(null);
+  const liveOwnerRef = useRef<LiveRunOwner | null>(null);
+  const liveGenerationRef = useRef(0);
   const lastSeqRef = useRef(0);
   const settingsSeenRef = useRef(0);
   const pending = useRef<AbortController | null>(null);
+  const pendingTurnRef = useRef<{ sid: string; id: string; fingerprint: string } | null>(null);
+  const stopRequestedRef = useRef<AbortController | null>(null);
+  const appliedDetailSeqRef = useRef(0);
+
+  const setLiveRun = useCallback(
+    (next: LiveRunState | null | ((cur: LiveRunState | null) => LiveRunState | null)) => {
+      const value = typeof next === "function" ? next(liveRunRef.current) : next;
+      liveRunRef.current = value;
+      setLiveRunState(value);
+    },
+    [],
+  );
+
+  const clearLiveRun = useCallback((generation?: number) => {
+    if (generation !== undefined && liveOwnerRef.current?.generation !== generation) return;
+    liveOwnerRef.current = null;
+    liveRunRef.current = null;
+    setLiveRunState(null);
+  }, []);
 
   function switchChat(next?: Thread) {
     if (pending.current) return;
@@ -192,8 +618,15 @@ export function useAgentChat() {
   function reset() {
     pending.current?.abort();
     pending.current = null;
+    liveGenerationRef.current++;
+    liveOwnerRef.current = null;
+    liveRunRef.current = null;
+    pendingTurnRef.current = null;
+    stopRequestedRef.current = null;
+    appliedDetailSeqRef.current = 0;
     lastSeqRef.current = 0;
     setRunning(false);
+    setLiveRunState(null);
     setMessages([]);
     setRecent([]);
     setAgentCfg(null);
@@ -223,30 +656,18 @@ export function useAgentChat() {
     lastSeqRef,
     settingsSeenRef,
     pending,
+    pendingTurnRef,
+    stopRequestedRef,
+    appliedDetailSeqRef,
+    liveRun,
+    liveRunRef,
+    liveOwnerRef,
+    liveGenerationRef,
+    setLiveRun,
+    clearLiveRun,
     switchChat,
     reset,
   };
-}
-
-function Answer({ text }: { text: string }) {
-  // Render simple emphasis and code as React text, never as model-provided HTML.
-  return (
-    <div className="agent-answer-body">
-      {text.split(/(```[\s\S]*?```|\*\*[^*\n]+\*\*|`[^`\n]+`)/g).map((part, index) => {
-        if (part.startsWith("```") && part.endsWith("```"))
-          return (
-            <pre key={index}>
-              <code>{part.slice(3, -3).replace(/^[\w-]*\n/, "")}</code>
-            </pre>
-          );
-        if (part.startsWith("**") && part.endsWith("**"))
-          return <strong key={index}>{part.slice(2, -2)}</strong>;
-        if (part.startsWith("`") && part.endsWith("`"))
-          return <code key={index}>{part.slice(1, -1)}</code>;
-        return part;
-      })}
-    </div>
-  );
 }
 
 export function AgentPanel({
@@ -320,6 +741,15 @@ export function AgentPanel({
     lastSeqRef,
     settingsSeenRef,
     pending,
+    pendingTurnRef,
+    stopRequestedRef,
+    appliedDetailSeqRef,
+    liveRun,
+    liveRunRef,
+    liveOwnerRef,
+    liveGenerationRef,
+    setLiveRun,
+    clearLiveRun,
   } = chat;
   const input = useRef<HTMLTextAreaElement>(null);
   const promptRef = useRef(prompt);
@@ -330,11 +760,12 @@ export function AgentPanel({
   const scrollRef = useRef<HTMLDivElement>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const appliedDetailSeqRef = useRef(0);
-  const pendingTurnRef = useRef<{ sid: string; id: string; fingerprint: string } | null>(null);
   const [recoveringPending, setRecoveringPending] = useState(false);
   const [pendingRecoveryError, setPendingRecoveryError] = useState("");
-  const stopRequestedRef = useRef<AbortController | null>(null);
+  const liveToggleRef = useRef<HTMLButtonElement | null>(null);
+  const stepToggleRefs = useRef(new Map<string, HTMLButtonElement | null>());
+  const focusHandoffKeyRef = useRef<string | null>(null);
+  const followingBottomRef = useRef(true);
   const [review, setReview] = useState<ProposalReviewState | null>(null);
   const reviewRef = useRef<ProposalReviewState | null>(null);
   reviewRef.current = review;
@@ -348,6 +779,10 @@ export function AgentPanel({
   const reviewSeqRef = useRef(0);
   const toggleRefs = useRef(new Map<string, HTMLButtonElement | null>());
   const statusRefs = useRef(new Map<string, HTMLElement | null>());
+  const registerStepToggle = (key: string, el: HTMLButtonElement | null) => {
+    if (el) stepToggleRefs.current.set(key, el);
+    else stepToggleRefs.current.delete(key);
+  };
   const chatCtx = sessions.getContext();
   const chatSel = sessions.getSelection();
   const navigationMismatch =
@@ -1081,6 +1516,7 @@ export function AgentPanel({
   const mismatchReloadKeyRef = useRef("");
   const selectionAbort = useRef<AbortController | null>(null);
   const selectionSeq = useRef(0);
+  const settingsRefreshSeq = useRef(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const cfgRef = useRef<AgentSettings | null>(agentCfg);
   cfgRef.current = agentCfg;
@@ -1113,6 +1549,7 @@ export function AgentPanel({
   const activeGroup = savedProviderId
     ? ((groups || []).find((g) => g.provider_id === savedProviderId) ?? null)
     : null;
+  const activeGroupError = activeGroup?.error ?? "";
   const activeItem = savedModel
     ? (activeGroup?.items.find((it) => it.id === savedModel) ?? null)
     : null;
@@ -1185,6 +1622,34 @@ export function AgentPanel({
   };
   const effortStops: (ReasoningEffort | null)[] =
     activeItem && activeItem.efforts.length > 0 ? [null, ...activeItem.efforts] : [];
+  const effortDataLoaded = Boolean(
+    providerReady && !modelsLoading && !modelsError && groups !== null,
+  );
+  const effortStale = Boolean(
+    effortDataLoaded &&
+      savedModel &&
+      savedEffort &&
+      activeItem &&
+      !activeItem.efforts.includes(savedEffort),
+  );
+  const showEffortSlider = effortStops.length > 0 && !effortStale;
+  const effortHint = !providerReady
+    ? ""
+    : modelsLoading
+      ? t("agent.effortLoading")
+      : modelsError
+        ? t("agent.effortDiscoveryFailed")
+        : activeGroupError
+          ? groupErrorText(activeGroupError)
+          : !savedModel
+            ? t("agent.effortNoModel")
+            : groups === null
+              ? t("agent.effortLoading")
+              : !activeItem
+                ? t("agent.effortModelMissing")
+                : activeItem.efforts.length === 0
+                  ? t("agent.effortUnavailable")
+                  : "";
   const committedEffort =
     savedEffort && activeItem?.efforts.includes(savedEffort) ? savedEffort : null;
   const displayedEffort: ReasoningEffort | null =
@@ -1192,6 +1657,64 @@ export function AgentPanel({
   const activeStopIdx = Math.max(0, effortStops.indexOf(displayedEffort));
   const displayedEffortText = displayedEffort ? effortLabel(displayedEffort) : t("agent.automatic");
   const changesLocked = running || selectionBusy || recoveringPending || Boolean(activePending);
+  const conflictDetailText = (detail: string) => {
+    if (
+      detail === "agent_settings_changed" ||
+      detail.includes("Agent settings changed") ||
+      detail.includes("Settings changed")
+    )
+      return t("agent.settingsChanged");
+    if (detail.includes("Selected model is unavailable") || detail === "agent_model_unavailable")
+      return t("agent.selectedModelUnavailable");
+    if (
+      detail.includes("Selected reasoning effort is unavailable") ||
+      detail === "agent_effort_unavailable"
+    )
+      return t("agent.selectedEffortUnavailable");
+    if (detail === "Select a model first" || detail === "agent_model_required")
+      return t("agent.chooseModelRequired");
+    if (detail.includes("Source access changed")) return t("agent.sourceAccessChanged");
+    if (detail.includes("Source access revoked")) return t("agent.sourceAccessRevoked");
+    return "";
+  };
+  const isModelConfigConflict = (detail: string) =>
+    detail === "agent_settings_changed" ||
+    detail.includes("Agent settings changed") ||
+    detail.includes("Settings changed") ||
+    detail.includes("Selected model is unavailable") ||
+    detail === "agent_model_unavailable" ||
+    detail.includes("Selected reasoning effort is unavailable") ||
+    detail === "agent_effort_unavailable" ||
+    detail === "Select a model first" ||
+    detail === "agent_model_required";
+  const clearOptimisticPending = (sid: string, turnId: string) => {
+    sessions.clearPending(sid, turnId);
+    if (pendingTurnRef.current?.id === turnId) pendingTurnRef.current = null;
+  };
+
+  function refreshSettingsForConflict(guardKey?: string, guardEpoch?: number) {
+    const seq = ++settingsRefreshSeq.current;
+    const ctxNow = sessions.getContext();
+    const key = guardKey ?? ctxNow.key;
+    const epoch = guardEpoch ?? ctxNow.epoch;
+    void api<AgentSettings>("/agent/settings")
+      .then((fresh) => {
+        if (seq !== settingsRefreshSeq.current) return;
+        const ctx = sessions.getContext();
+        if (ctx.key !== key || ctx.epoch !== epoch) return;
+        cfgRef.current = fresh;
+        setAgentCfg(fresh);
+        modelsKeyRef.current = "";
+        mismatchReloadKeyRef.current = "";
+        if (fresh.enabled) {
+          loadModelsFor(modelsKeyFor(fresh), true);
+        } else {
+          setGroups(null);
+          setModelsError("");
+        }
+      })
+      .catch(() => {});
+  }
 
   async function reloadSettingsOnce() {
     if (settingsReloadRef.current) return;
@@ -1327,6 +1850,7 @@ export function AgentPanel({
         },
       });
       if (ctrl.signal.aborted || seq !== selectionSeq.current) return;
+      settingsRefreshSeq.current++;
       cfgRef.current = updated;
       setAgentCfg(updated);
       setModelChoice(null);
@@ -1335,24 +1859,14 @@ export function AgentPanel({
       const status =
         err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
       const keyText = modelKeyErrorText(err);
+      const detail = err instanceof Error ? err.message : "";
       setSelectionError(
         keyText ||
-          (err instanceof Error && err.message === "agent_settings_changed"
-            ? t("agent.settingsChanged")
-            : t("agent.selectionFailed")),
+          (status === 409 ? conflictDetailText(detail) : "") ||
+          (detail === "agent_settings_changed" ? t("agent.settingsChanged") : "") ||
+          t("agent.selectionFailed"),
       );
-      if (status === 409) {
-        void api<AgentSettings>("/agent/settings")
-          .then((fresh) => {
-            if (seq !== selectionSeq.current) return;
-            cfgRef.current = fresh;
-            setAgentCfg(fresh);
-            modelsKeyRef.current = "";
-            mismatchReloadKeyRef.current = "";
-            if (fresh.enabled) loadModelsFor(modelsKeyFor(fresh), true);
-          })
-          .catch(() => {});
-      }
+      if (status === 409) refreshSettingsForConflict();
     } finally {
       if (seq === selectionSeq.current) {
         selectionAbort.current = null;
@@ -1389,7 +1903,7 @@ export function AgentPanel({
   }
 
   function commitSliderIndex(index: number) {
-    if (effortStops.length === 0) return;
+    if (effortStops.length === 0 || effortStale) return;
     const clamped = Math.max(0, Math.min(effortStops.length - 1, index));
     const nextEffort = effortStops[clamped] ?? null;
     chooseEffort(nextEffort ?? "");
@@ -1397,6 +1911,7 @@ export function AgentPanel({
 
   useEffect(() => {
     let active = true;
+    settingsRefreshSeq.current++;
     selectionAbort.current?.abort();
     selectionAbort.current = null;
     selectionSeq.current++;
@@ -1425,6 +1940,7 @@ export function AgentPanel({
       .catch(() => {});
     return () => {
       active = false;
+      settingsRefreshSeq.current++;
     };
   }, [settingsVersion]);
 
@@ -1439,10 +1955,49 @@ export function AgentPanel({
   );
 
   useEffect(() => {
-    if (scrollRef.current) {
-      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    const el = scrollRef.current;
+    if (!el || !followingBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages, running, full, liveRun?.stage, liveRun?.rows.length]);
+
+  useEffect(() => {
+    const owner = liveOwnerRef.current;
+    if (!owner) return;
+    if (pending.current !== owner.controller || owner.controller.signal.aborted) return;
+    const valid = sessions.isCurrentTurn(
+      owner.key,
+      owner.epoch,
+      owner.sid,
+      owner.rev,
+      owner.selectionSeq,
+      owner.turnId,
+    );
+    if (!valid) {
+      clearLiveRun(owner.generation);
+      owner.controller.abort();
     }
-  }, [messages, running, full]);
+  }, [
+    chatCtx.key,
+    chatCtx.epoch,
+    chatCtx.active?.id,
+    chatCtx.active?.rev,
+    chatSel.seq,
+    chatSel.sid,
+    sessions.detailLoading,
+    sessions.pendingVersion,
+    sessions.isCurrentTurn,
+    clearLiveRun,
+    liveOwnerRef,
+  ]);
+
+  useEffect(() => {
+    const key = focusHandoffKeyRef.current;
+    if (!key) return;
+    const target = stepToggleRefs.current.get(key);
+    if (!target) return;
+    focusHandoffKeyRef.current = null;
+    target.focus();
+  }, [messages, expandedSteps]);
 
   useEffect(() => {
     if (input.current) {
@@ -1580,14 +2135,12 @@ export function AgentPanel({
   }
 
   function stopRunningAgent() {
-    const activePending = pendingTurnRef.current;
-    if (activePending) sessions.clearPending(activePending.sid, activePending.id);
-    pendingTurnRef.current = null;
     const controller = pending.current;
-    if (controller) {
-      stopRequestedRef.current = controller;
-      controller.abort();
-    }
+    if (!controller) return;
+    stopRequestedRef.current = controller;
+    const owner = liveOwnerRef.current;
+    if (owner && owner.controller === controller) clearLiveRun(owner.generation);
+    controller.abort();
   }
 
   async function executeAgent(action?: AgentActionType, explicitPrompt?: string) {
@@ -1672,7 +2225,12 @@ export function AgentPanel({
           : { engine: "local" }),
       }) as Readonly<Record<string, unknown>>;
 
+    let ownerGeneration = 0;
+    let liveOwner: LiveRunOwner | null = null;
     const cleanupUnstarted = () => {
+      if (liveOwner && liveOwnerRef.current?.generation === liveOwner.generation) {
+        clearLiveRun(liveOwner.generation);
+      }
       if (pending.current === controller) {
         pending.current = null;
         setRunning(false);
@@ -1884,6 +2442,33 @@ export function AgentPanel({
         cleanupUnstarted();
         return;
       }
+      const submissionCtx = sessions.getContext();
+      const submissionSelection = sessions.getSelection();
+      liveOwner = {
+        generation: ++liveGenerationRef.current,
+        key: submissionCtx.key,
+        epoch: submissionCtx.epoch,
+        sid: sidAtStart,
+        rev: revAtStart,
+        selectionSeq: submissionSelection.seq,
+        turnId,
+        controller,
+      };
+      if (
+        !sessions.isCurrentTurn(
+          liveOwner.key,
+          liveOwner.epoch,
+          liveOwner.sid,
+          liveOwner.rev,
+          liveOwner.selectionSeq,
+          liveOwner.turnId,
+        )
+      ) {
+        clearLiveRun(liveOwner.generation);
+        sessions.clearPending(sidAtStart, turnId);
+        cleanupUnstarted();
+        return;
+      }
       pendingTurnRef.current = { sid: sidAtStart, id: turnId, fingerprint };
       const userMsg: AgentMessage = {
         context,
@@ -1901,27 +2486,89 @@ export function AgentPanel({
       if ((!actionAtStart || !explicitPrompt) && promptRef.current === submittedPrompt)
         setPrompt("");
       const wireBody = Object.freeze({ ...baseBody, turn_id: turnId });
+      const activeOwner = liveOwner;
+      liveOwnerRef.current = activeOwner;
+      ownerGeneration = activeOwner.generation;
+      setLiveRun({
+        generation: ownerGeneration,
+        sid: sidAtStart,
+        turnId,
+        stage: null,
+        rows: [],
+        startedAt: performance.now(),
+        manualOpen: null,
+      });
+      const onAgentProgress = (event: AgentRunProgress) => {
+        if (pending.current !== controller || controller.signal.aborted) return;
+        if (liveOwnerRef.current?.generation !== ownerGeneration) return;
+        if (
+          !sessions.isCurrentTurn(
+            activeOwner.key,
+            activeOwner.epoch,
+            activeOwner.sid,
+            activeOwner.rev,
+            activeOwner.selectionSeq,
+            activeOwner.turnId,
+          )
+        ) {
+          return;
+        }
+        setLiveRun((prev) => {
+          if (!prev || prev.generation !== ownerGeneration) return prev;
+          if (event.type === "status") return { ...prev, stage: event.stage };
+          if (event.type === "step_start") {
+            const step: AgentStep = { ...event.step };
+            return { ...prev, rows: [...prev.rows, { id: event.id, step }] };
+          }
+          return {
+            ...prev,
+            rows: prev.rows.map((row) =>
+              row.id === event.id ? { id: row.id, step: { ...event.step } } : row,
+            ),
+          };
+        });
+      };
       try {
-        const res = await api<AgentRunResponse>("/agent/run", {
+        const res = await api("/agent/run", {
           method: "POST",
           signal: controller.signal,
           body: wireBody,
+          onAgentProgress,
         });
-        if (pending.current !== controller) return;
-        const ctxAfter = sessions.getContext();
+        if (pending.current !== controller || controller.signal.aborted) return;
         if (
-          ctxAfter.key !== contextKeyAtStart ||
-          ctxAfter.epoch !== epochAtStart ||
-          ctxAfter.active?.id !== sidAtStart
+          !sessions.isCurrentTurn(
+            activeOwner.key,
+            activeOwner.epoch,
+            activeOwner.sid,
+            activeOwner.rev,
+            activeOwner.selectionSeq,
+            activeOwner.turnId,
+          )
         ) {
-          sessions.clearPending(sidAtStart, turnId);
-          pendingTurnRef.current = null;
+          clearLiveRun(ownerGeneration);
           return;
         }
+        const liveSnapshot =
+          liveRunRef.current && liveRunRef.current.generation === ownerGeneration
+            ? liveRunRef.current
+            : null;
+        const manualOpen = liveSnapshot?.manualOpen ?? null;
+        const focusWasOnLive = Boolean(
+          liveToggleRef.current && document.activeElement === liveToggleRef.current,
+        );
+        const canonical = res.turn_id || turnId;
         pendingTurnRef.current = null;
+        clearLiveRun(ownerGeneration);
         sessions.clearPending(sidAtStart, turnId);
         if (res.session) sessions.commitMeta(res.session);
-        const canonical = res.turn_id || turnId;
+        setExpandedSteps((prev) => {
+          const next = new Set(prev);
+          if (manualOpen === true) next.add(canonical);
+          else next.delete(canonical);
+          return next;
+        });
+        if (focusWasOnLive && res.steps.length > 0) focusHandoffKeyRef.current = canonical;
         setMessages((prev) => {
           const hasLoadedAssistant = prev.some(
             (m) => m.turnId === canonical && m.role === "assistant" && m.response && !m.error,
@@ -1972,24 +2619,52 @@ export function AgentPanel({
         });
       } catch (err) {
         if (pending.current !== controller) return;
+        if (liveOwner && liveOwnerRef.current?.generation === liveOwner.generation) {
+          clearLiveRun(liveOwner.generation);
+        }
+        if (
+          !sessions.isCurrentTurn(
+            activeOwner.key,
+            activeOwner.epoch,
+            activeOwner.sid,
+            activeOwner.rev,
+            activeOwner.selectionSeq,
+            activeOwner.turnId,
+          )
+        ) {
+          return;
+        }
         const status =
           err && typeof err === "object" && "status" in err
             ? (err as { status?: number }).status
             : 0;
         const rawMsg = errorMessage(err, (k) => t(k));
         const keyText = modelKeyErrorText(err);
+        const statusCode = typeof status === "number" ? status : 0;
+        const definitePreExecution =
+          statusCode >= 400 &&
+          statusCode < 500 &&
+          statusCode !== 408 &&
+          statusCode !== 425 &&
+          statusCode !== 429;
+        if (definitePreExecution) {
+          clearOptimisticPending(sidAtStart, turnId);
+        }
         if (status === 409) {
-          void sessions.openSession(sidAtStart);
           mismatchReloadKeyRef.current = "";
-          void api<AgentSettings>("/agent/settings")
-            .then((fresh) => {
-              if (pending.current !== controller) return;
-              cfgRef.current = fresh;
-              setAgentCfg(fresh);
-              modelsKeyRef.current = "";
-              if (fresh.enabled) loadModelsFor(modelsKeyFor(fresh), true);
-            })
-            .catch(() => {});
+          refreshSettingsForConflict(contextKeyAtStart, epochAtStart);
+        }
+        const sourceDenied =
+          statusCode === 403 || (statusCode === 409 && rawMsg.includes("Source access changed"));
+        if (sourceDenied) {
+          const forget = statusCode === 403 && rawMsg.includes("Workspace membership required");
+          sessions.invalidateVisibleSession(sidAtStart, forget ? { forget: true } : undefined);
+          setMessages([]);
+          setExpandedSteps(new Set());
+          clearProposalReview();
+          if (!forget) void sessions.openSession(sidAtStart);
+        } else if (status === 409 && !isModelConfigConflict(rawMsg)) {
+          void sessions.openSession(sidAtStart);
         }
         const error =
           controller.signal.aborted || stopRequestedRef.current === controller
@@ -2002,10 +2677,7 @@ export function AgentPanel({
                   ? t("agent.sessionStale")
                   : rawMsg === "chat_unavailable"
                     ? t("agent.sessionsUnavailable")
-                    : rawMsg === "agent_settings_changed" ||
-                        rawMsg.includes("Agent settings changed")
-                      ? t("agent.settingsChanged")
-                      : rawMsg;
+                    : conflictDetailText(rawMsg) || rawMsg;
         setMessages((prev) => [
           ...prev.filter((m) => !(m.turnId === turnId && m.error)),
           { id: `err-${Date.now()}-${turnId}`, turnId, role: "assistant", error, createdAt: "" },
@@ -2013,6 +2685,9 @@ export function AgentPanel({
       }
     } catch (err) {
       if (pending.current !== controller) return;
+      if (liveOwner && liveOwnerRef.current?.generation === liveOwner.generation) {
+        clearLiveRun(liveOwner.generation);
+      }
       const keyText = modelKeyErrorText(err);
       const error =
         controller.signal.aborted || stopRequestedRef.current === controller
@@ -2027,6 +2702,9 @@ export function AgentPanel({
         pending.current = null;
         pendingTurnRef.current = null;
         stopRequestedRef.current = null;
+        if (liveOwner && liveOwnerRef.current?.generation === liveOwner.generation) {
+          clearLiveRun(liveOwner.generation);
+        }
         setRunning(false);
       }
     }
@@ -2045,6 +2723,19 @@ export function AgentPanel({
       else next.add(id);
       return next;
     });
+  }
+  const liveProgressVisible = Boolean(
+    liveRun && (liveRun.stage !== null || liveRun.rows.length > 0),
+  );
+  const liveOpen = liveRun ? liveRun.manualOpen !== false : false;
+  function toggleLive() {
+    const owner = liveOwnerRef.current;
+    if (!owner || pending.current !== owner.controller || owner.controller.signal.aborted) return;
+    setLiveRun((prev) =>
+      prev && prev.generation === owner.generation
+        ? { ...prev, manualOpen: prev.manualOpen === false }
+        : prev,
+    );
   }
 
   const actions = [
@@ -2325,7 +3016,16 @@ export function AgentPanel({
           </div>
         </div>
       )}
-      <div ref={scrollRef} className="agent-stream" role="log" aria-live="polite">
+      <div
+        ref={scrollRef}
+        className="agent-stream"
+        role="log"
+        aria-live="off"
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          followingBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 96;
+        }}
+      >
         {messages.length === 0 && (
           <div className="chat-intro">
             <div className="chat-brand">
@@ -2483,69 +3183,48 @@ export function AgentPanel({
           );
           const panelId = `agent-proposal-panel-${String(msg.id).replace(/[^a-zA-Z0-9_-]/g, "-")}-${String(proposal?.proposal_id ?? "proposal").replace(/[^a-zA-Z0-9_-]/g, "-")}`;
           const titleId = `${panelId}-title`;
-          const isOpen = expandedSteps.has(msg.id);
-          const fallback = res.steps.find((step) => step.tool === "llm_fallback");
-          const failureLabels: Record<string, string> = {
-            quota: t("agent.testQuota"),
-            incomplete: t("agent.incomplete"),
-            ineligible: t("agent.ineligible"),
-            unavailable: t("agent.unavailable"),
-          };
+          const disclosureKey = msg.turnId ?? msg.id;
+          const isOpen = expandedSteps.has(disclosureKey);
+          const activityWarnings: string[] = [];
+          for (const step of res.steps) {
+            if (step.tool === "tools_fallback") {
+              activityWarnings.push(t("agent.fallbackToolsNotice"));
+            } else if (step.tool === "llm_fallback") {
+              const reasonKey = fallbackReasonKey(step.detail || "");
+              activityWarnings.push(t((reasonKey || "agent.fallbackNotice") as never));
+            } else if (
+              step.status === "error" &&
+              (step.tool === "tool_error" || step.tool === "unknown_tool")
+            ) {
+              const reasonKey = fallbackReasonKey(step.detail || "");
+              if (reasonKey) activityWarnings.push(t(reasonKey as never));
+            }
+          }
+          const visibleWarnings = [...new Set(activityWarnings)];
+          const chatOnly = typeof msg.context === "string" && msg.context.split("|")[0] === "chat";
           return (
             <div key={msg.id} className="agent-msg-assistant">
               <div className="chat-byline">
                 <Icon name="spark" />
                 Graphstead <time>{msg.createdAt}</time>
               </div>
-              {fallback && (
-                <p className="agent-warning" role="status">
-                  {failureLabels[fallback.detail || ""] || t("agent.fallbackNotice")}
+              {visibleWarnings.map((warning) => (
+                <p key={warning} className="agent-warning" role="status">
+                  {warning}
                 </p>
-              )}
+              ))}
               {res.steps.length > 0 && (
-                <div className="agent-steps-box">
-                  <button
-                    type="button"
-                    className="agent-steps-toggle"
-                    aria-expanded={isOpen}
-                    onClick={() => toggleSteps(msg.id)}
-                  >
-                    <span
-                      className={
-                        res.steps.some((s) => s.status === "error")
-                          ? "agent-step-err"
-                          : "agent-step-ok"
-                      }
-                    >
-                      <Icon name={res.steps.some((s) => s.status === "error") ? "warn" : "ok"} />
-                    </span>
-                    <span>{t("agent.stepsSummary", { count: res.steps.length })}</span>
-                    <span className="agent-mode-tag">
-                      {res.mode === "llm_rag" ? "LLM + RAG" : t("agent.localBadge")}
-                    </span>
-                    <Icon name="chev" />
-                  </button>
-                  {isOpen && (
-                    <ul className="agent-steps-list">
-                      {res.steps.map((s, idx) => (
-                        <li key={idx}>
-                          <span
-                            className={s.status === "error" ? "agent-step-err" : "agent-step-ok"}
-                          >
-                            <Icon name={s.status === "error" ? "warn" : "ok"} />
-                          </span>
-                          <b>{s.label}</b>
-                          <span className="share-sub">
-                            {s.detail === "quota" ? t("agent.testQuota") : s.detail}
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </div>
+                <AgentActivity
+                  steps={res.steps}
+                  mode={res.mode}
+                  chatOnly={chatOnly}
+                  isOpen={isOpen}
+                  onToggle={() => toggleSteps(disclosureKey)}
+                  toggleRef={(el) => registerStepToggle(disclosureKey, el)}
+                />
               )}
 
-              <Answer text={res.answer} />
+              <AgentAnswer text={res.answer} />
 
               {showProposal && proposal && (
                 <section
@@ -3259,7 +3938,11 @@ export function AgentPanel({
                     <Icon name="plus" /> {t("agent.insertIntoPage")}
                   </button>
                 )}
-                {res.source_truncated && <small>{t("agent.truncated")}</small>}
+                {res.source_truncated && (
+                  <small className="agent-source-warning" role="status">
+                    {t("agent.sourcePartial")}
+                  </small>
+                )}
                 {canEdit &&
                   !proposalTurn &&
                   note?.id &&
@@ -3311,10 +3994,31 @@ export function AgentPanel({
           );
         })}
 
-        {running && (
-          <div className="agent-running-row">
+        {liveProgressVisible && liveRun && (
+          <div className="agent-msg-assistant agent-live-turn" data-live-turn={liveRun.turnId}>
+            <div className="chat-byline">
+              <Icon name="spark" />
+              Graphstead
+            </div>
+            <AgentActivity
+              live
+              rows={liveRun.rows}
+              stage={liveRun.stage}
+              startedAt={liveRun.startedAt}
+              chatOnly={scope === "chat"}
+              isOpen={liveOpen}
+              onToggle={toggleLive}
+              toggleRef={(el) => {
+                liveToggleRef.current = el;
+              }}
+            />
+          </div>
+        )}
+
+        {running && !liveProgressVisible && (
+          <div className="agent-running-row" role="status">
             <span className="agent-spinner" aria-hidden="true" />
-            <span>{t("agent.runningLabel")}</span>
+            <span>{t("agent.working")}</span>
           </div>
         )}
       </div>
@@ -3611,7 +4315,30 @@ export function AgentPanel({
                         </Menu.Item>
                       )}
                   </div>
-                  {effortStops.length > 0 && (
+                  {effortHint && (
+                    <p className="agent-effort-hint" role="status">
+                      {effortHint}
+                    </p>
+                  )}
+                  {effortStale && (
+                    <div className="agent-effort-stale" role="alert">
+                      <span>{t("agent.effortStale")}</span>
+                      <button
+                        type="button"
+                        className="btn line agent-effort-reset"
+                        disabled={changesLocked}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          if (changesLocked) return;
+                          void saveSelection(savedProviderId, savedModel, null);
+                        }}
+                      >
+                        {t("agent.resetEffort")}
+                      </button>
+                    </div>
+                  )}
+                  {showEffortSlider && (
                     <div
                       className="agent-effort-bar"
                       onKeyDown={(e) => {
@@ -3667,6 +4394,9 @@ export function AgentPanel({
                           onPointerUp={(e) => {
                             commitSliderIndex(Number((e.target as HTMLInputElement).value));
                           }}
+                          onPointerCancel={() => {
+                            setPreviewEffort(null);
+                          }}
                           onKeyUp={(e) => {
                             if (
                               [
@@ -3676,6 +4406,8 @@ export function AgentPanel({
                                 "ArrowDown",
                                 "Home",
                                 "End",
+                                "PageUp",
+                                "PageDown",
                               ].includes(e.key)
                             ) {
                               commitSliderIndex(Number((e.target as HTMLInputElement).value));

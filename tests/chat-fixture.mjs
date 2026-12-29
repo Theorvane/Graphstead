@@ -151,7 +151,7 @@ export function chatFixture(){
     }
     return route.fulfill({json:{session:entry.session,messages:visibleMessages(id,entry),pending_turn:entry.pending??null}});
   }
-  function append(body,answer){
+  function append(body,answer,assistantResponse=null){
     const {session,messages}=all.get(body.session_id);
     const turn_id=typeof body.turn_id==="string"&&body.turn_id.length?body.turn_id.toLowerCase():randomUUID();
     const prior=messages.find(m=>m.turn_id===turn_id&&m.role==="assistant");
@@ -159,10 +159,216 @@ export function chatFixture(){
     if(prior)return {session,turn_id,answer:prior.content};
     assert.equal(body.expected_session_rev,session.rev);
     if(!messages.length)session.title=body.prompt;
-    for(const role of ["user","assistant"]) messages.push({id:randomUUID(),role,turn_id,scope:body.scope,
-      content:role==="user"?body.prompt:answer,created_at:new Date().toISOString()});
+    for(const role of ["user","assistant"]) {
+      const message={id:randomUUID(),role,turn_id,scope:body.scope,
+        content:role==="user"?body.prompt:answer,created_at:new Date().toISOString()};
+      if(role==="assistant"&&assistantResponse&&typeof assistantResponse==="object")
+        message.response=assistantResponse;
+      messages.push(message);
+    }
     session.rev++;session.msg_count+=2;
     return {session,turn_id,answer};
   }
   return {all,proposals,decisionBodies,previewGets,serve,append,addProposal,publicRef,logicalStatus};
+}
+
+export function appendHeldResult(chats, body, result) {
+  const appended = chats.append(body, result.answer, {
+    mode: result.mode,
+    source_truncated: Boolean(result.source_truncated),
+    action: result.action,
+    citations: Array.isArray(result.citations) ? result.citations : [],
+    steps: Array.isArray(result.steps) ? result.steps : [],
+  });
+  return { ...result, ...appended };
+}
+
+export async function heldAgentStream(page) {
+  const calls = [];
+  const callWaiters = [];
+  await page.exposeBinding("__heldAgentCapture", (_source, payload) => {
+    calls.push(payload);
+    for (const waiter of [...callWaiters]) {
+      if (calls.length >= waiter.count) {
+        callWaiters.splice(callWaiters.indexOf(waiter), 1);
+        waiter.resolve(calls);
+      }
+    }
+  });
+  await page.addInitScript(() => {
+    const originalFetch = window.fetch.bind(window);
+    const encoder = new TextEncoder();
+    const streams = (window.__heldAgentStreams = []);
+    window.__heldAgentEvents = [];
+    window.fetch = async (input, init = {}) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      const method = String(
+        (init && init.method) || (input instanceof Request ? input.method : "GET"),
+      ).toUpperCase();
+      const headers = new Headers(input instanceof Request ? input.headers : undefined);
+      if (init && init.headers) {
+        new Headers(init.headers).forEach((value, key) => headers.set(key, value));
+      }
+      const path = new URL(url, location.href).pathname;
+      const accept = (headers.get("accept") || "").trim();
+      if (method !== "POST" || path !== "/api/agent/run" || accept !== "application/x-ndjson") {
+        return originalFetch(input, init);
+      }
+      const index = streams.length;
+      const headerObject = {};
+      headers.forEach((value, key) => {
+        headerObject[key] = value;
+      });
+      const body = typeof init.body === "string" ? init.body : "";
+      const signal = init.signal;
+      let controller;
+      let closed = false;
+      let errored = false;
+      let cancelCount = 0;
+      let abortEvents = 0;
+      let cancelReasons = [];
+      const fail = (error) => {
+        if (closed || errored) return false;
+        errored = true;
+        try {
+          controller.error(error);
+        } catch {}
+        return true;
+      };
+      const stream = new ReadableStream({
+        start(c) {
+          controller = c;
+        },
+        cancel(reason) {
+          cancelCount += 1;
+          cancelReasons.push(String(reason ?? ""));
+          window.__heldAgentEvents.push({ type: "cancel", index, reason: String(reason ?? "") });
+        },
+      });
+      const entry = {
+        pushText(text) {
+          if (closed || errored) return false;
+          controller.enqueue(encoder.encode(String(text)));
+          return true;
+        },
+        pushBytes(bytes) {
+          if (closed || errored) return false;
+          controller.enqueue(new Uint8Array(bytes));
+          return true;
+        },
+        close() {
+          if (closed || errored) return false;
+          closed = true;
+          controller.close();
+          return true;
+        },
+        error(message) {
+          if (closed || errored) return false;
+          errored = true;
+          controller.error(new Error(String(message || "stream error")));
+          return true;
+        },
+        abortStream() {
+          return fail(new DOMException("The operation was aborted.", "AbortError"));
+        },
+        get state() {
+          return {
+            cancelCount,
+            cancelReasons,
+            abortEvents,
+            closed,
+            errored,
+            signalAborted: Boolean(signal && signal.aborted),
+          };
+        },
+      };
+      streams.push(entry);
+      if (signal) {
+        const onAbort = () => {
+          abortEvents += 1;
+          window.__heldAgentEvents.push({ type: "abort", index });
+          const reason = signal.reason;
+          if (reason && typeof reason === "object" && reason.name === "AbortError") fail(reason);
+          else fail(new DOMException("The operation was aborted.", "AbortError"));
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      }
+      const call = Object.freeze({
+        index,
+        url,
+        method,
+        accept,
+        headers: Object.freeze(headerObject),
+        body,
+        signalAborted: Boolean(signal && signal.aborted),
+      });
+      try {
+        const pending = window.__heldAgentCapture(call);
+        if (pending && typeof pending.catch === "function") pending.catch(() => {});
+      } catch {}
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "application/x-ndjson; charset=utf-8" },
+      });
+    };
+  });
+  const latest = (index) => (typeof index === "number" ? index : calls.length - 1);
+  return {
+    calls,
+    waitForCall(count = 1, timeoutMs = 6000) {
+      if (calls.length >= count) return Promise.resolve(calls);
+      return new Promise((resolve, reject) => {
+        const waiter = { count, resolve };
+        callWaiters.push(waiter);
+        setTimeout(() => {
+          const at = callWaiters.indexOf(waiter);
+          if (at >= 0) callWaiters.splice(at, 1);
+          reject(new Error(`timed out waiting for ${count} held agent call(s)`));
+        }, timeoutMs);
+      });
+    },
+    async pushText(text, index) {
+      return page.evaluate(
+        ({ at, value }) => window.__heldAgentStreams?.[at]?.pushText(value) ?? false,
+        { at: latest(index), value: text },
+      );
+    },
+    async pushBytes(bytes, index) {
+      return page.evaluate(
+        ({ at, value }) => window.__heldAgentStreams?.[at]?.pushBytes(value) ?? false,
+        { at: latest(index), value: Array.from(bytes) },
+      );
+    },
+    async close(index) {
+      return page.evaluate(
+        (at) => window.__heldAgentStreams?.[at]?.close() ?? false,
+        latest(index),
+      );
+    },
+    async error(message, index) {
+      return page.evaluate(
+        ({ at, value }) => window.__heldAgentStreams?.[at]?.error(value) ?? false,
+        { at: latest(index), value: message },
+      );
+    },
+    async abortStream(index) {
+      return page.evaluate(
+        (at) => window.__heldAgentStreams?.[at]?.abortStream() ?? false,
+        latest(index),
+      );
+    },
+    async state(index) {
+      return page.evaluate(
+        (at) => window.__heldAgentStreams?.[at]?.state ?? null,
+        latest(index),
+      );
+    },
+    async cancelCount(index) {
+      return page.evaluate(
+        (at) => window.__heldAgentStreams?.[at]?.state?.cancelCount ?? 0,
+        latest(index),
+      );
+    },
+  };
 }
