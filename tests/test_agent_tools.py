@@ -1718,6 +1718,26 @@ class AgentTools(unittest.TestCase):
                         'message': "Tool choice wasn't disabled.",
                     }
                 }),
+                ('mixed_role_tool_msg_first', {
+                    'error': [
+                        {
+                            'code': 'invalid_value',
+                            'param': 'input[0].role' if kind == 'openai' else 'messages[0].role',
+                            'message': "The role 'tool' is not allowed as the first message.",
+                        },
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                    ]
+                }),
+                ('mixed_role_tool_msg_second', {
+                    'error': [
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                        {
+                            'code': 'invalid_value',
+                            'param': 'input[0].role' if kind == 'openai' else 'messages[0].role',
+                            'message': "The role 'tool' is not allowed as the first message.",
+                        },
+                    ]
+                }),
             )
             for err_label, err_obj in unrelated_errors:
                 with self.subTest(route_unrelated=err_label, kind=kind):
@@ -1760,6 +1780,29 @@ class AgentTools(unittest.TestCase):
         missing = json.dumps({'error': {'message': 'The model foo does not exist'}}).encode()
         self.assertEqual(
             api._classify_http_error(404, missing, tool_payload, responses=True), 'model')
+        # Single json.loads call, shared 24-field budget, and plain-text fallback.
+        loads_calls = 0
+        real_loads = json.loads
+
+        def counting_loads(*a, **kw):
+            nonlocal loads_calls
+            loads_calls += 1
+            return real_loads(*a, **kw)
+
+        many_errors = json.dumps({
+            'error': [
+                [{'code': 'c', 'type': 't', 'param': 'p', 'parameter': 'pr', 'field': 'f',
+                  'message': 'm', 'detail': 'd'} for _ in range(4)]
+                for _ in range(4)
+            ]
+        }).encode()
+        with patch.object(api.json, 'loads', side_effect=counting_loads):
+            self.assertEqual(
+                api._classify_http_error(400, many_errors, tool_payload, responses=True), 'request')
+        self.assertEqual(loads_calls, 1)
+        recs = api._error_records(many_errors)
+        self.assertLessEqual(sum(len(c) + len(p) + len(m) for c, p, m in recs), 25)
+        self.assertEqual(api._error_records(b'plain text failure'), [([], [], ['plain text failure'])])
         # Explicit missing-model evidence beats free-text tool wording on both transports.
         ambiguous_cases = [
             ('model_not_found_with_tools_text', 'gpt-6.2-sol', 'one',

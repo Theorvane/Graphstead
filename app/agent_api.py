@@ -638,72 +638,44 @@ def _error_records(body_bytes):
     except Exception:
         data = None
     records = []
+    field_count = 0
+
+    def take_fields(obj, keys, limit):
+        nonlocal field_count
+        vals = []
+        for key in keys:
+            if field_count > 24:
+                break
+            value = obj.get(key)
+            if isinstance(value, str):
+                vals.append(value[:limit])
+                field_count += 1
+        return vals
 
     def visit(obj, depth=0):
-        if depth > 3 or len(records) >= 12:
+        nonlocal field_count
+        if depth > 3 or field_count > 24:
             return
         if isinstance(obj, dict):
-            obj_codes = [v[:120] for k in ('code', 'type') if isinstance((v := obj.get(k)), str)]
-            obj_params = [v[:120] for k in ('param', 'parameter', 'field') if isinstance((v := obj.get(k)), str)]
-            obj_msgs = [v[:480] for k in ('message', 'detail') if isinstance((v := obj.get(k)), str)]
-            if isinstance(obj.get('error'), str):
-                obj_msgs.append(obj['error'][:480])
+            obj_codes = take_fields(obj, ('code', 'type'), 120)
+            obj_params = take_fields(obj, ('param', 'parameter', 'field'), 120)
+            obj_msgs = take_fields(obj, ('message', 'detail'), 480)
+            err = obj.get('error')
+            if isinstance(err, str) and field_count <= 24:
+                obj_msgs.append(err[:480])
+                field_count += 1
             if obj_codes or obj_params or obj_msgs:
                 records.append((obj_codes, obj_params, obj_msgs))
-            if isinstance(obj.get('error'), (dict, list)):
-                visit(obj['error'], depth + 1)
+            if isinstance(err, (dict, list)):
+                visit(err, depth + 1)
         elif isinstance(obj, list):
             for item in obj[:4]:
                 visit(item, depth + 1)
 
     visit(data)
+    if not records:
+        records.append(([], [], [raw[:480]]))
     return records
-
-
-def _error_fields(body_bytes):
-    try:
-        raw = body_bytes.decode('utf-8', errors='ignore')
-    except Exception:
-        raw = ''
-    code_vals = []
-    param_vals = []
-    message_vals = []
-
-    try:
-        data = json.loads(raw[:8192]) if raw else None
-    except Exception:
-        data = None
-
-    def visit(obj, depth=0):
-        if depth > 3 or len(code_vals) + len(param_vals) + len(message_vals) > 24:
-            return
-        if isinstance(obj, dict):
-            for key in ('code', 'type'):
-                value = obj.get(key)
-                if isinstance(value, str):
-                    code_vals.append(value[:120])
-            for key in ('param', 'parameter', 'field'):
-                value = obj.get(key)
-                if isinstance(value, str):
-                    param_vals.append(value[:120])
-            for key in ('message', 'detail'):
-                value = obj.get(key)
-                if isinstance(value, str):
-                    message_vals.append(value[:480])
-            if 'error' in obj:
-                err = obj['error']
-                if isinstance(err, (dict, list)):
-                    visit(err, depth + 1)
-                elif isinstance(err, str):
-                    message_vals.append(err[:480])
-        elif isinstance(obj, list):
-            for item in obj[:4]:
-                visit(item, depth + 1)
-
-    visit(data)
-    if not message_vals and not code_vals and not param_vals:
-        message_vals.append(raw[:480])
-    return code_vals, param_vals, message_vals
 
 
 def _classify_http_error(status, body_bytes, payload, responses=False):
@@ -713,7 +685,10 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         return 'quota'
     if status in (408, 504, 524):
         return 'timeout'
-    codes, params, messages = _error_fields(body_bytes)
+    records = _error_records(body_bytes)
+    codes = [c for obj_codes, _, _ in records for c in obj_codes]
+    params = [p for _, obj_params, _ in records for p in obj_params]
+    messages = [m for _, _, obj_msgs in records for m in obj_msgs]
     code_l = ' '.join(c.lower() for c in codes)
     param_l = ' '.join(p.lower() for p in params)
     msg_l = ' '.join(m.lower() for m in messages)
@@ -757,19 +732,25 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         'unsupported_parameter', 'unknown_parameter', 'unrecognized_parameter',
         'unrecognized_request_argument', 'param_not_supported', 'parameter_not_supported',
     }
-    clean_params = [p.strip().lower() for p in params if p.strip()]
-    unrelated_param = bool(clean_params) and not any(p in tool_or_model_params for p in clean_params)
-    has_same_obj_tool_param_code = any(
-        any(c.strip().lower() in tool_param_codes for c in obj_codes)
-        and any(p.strip().lower() in ('tools', 'tool_choice', 'functions', 'function_call') for p in obj_params)
-        and not any(_NEGATED_OR_NESTED_RE.search(m) for m in obj_msgs)
-        for obj_codes, obj_params, obj_msgs in _error_records(body_bytes)
-    )
     negated_or_nested_msg = any(_NEGATED_OR_NESTED_RE.search(m) for m in messages)
-    if status in (400, 404, 422) and tool_request and not unrelated_param and (
-        any(_TOOL_UNSUPPORTED_RE.search(m) for m in messages)
-        or (has_same_obj_tool_param_code and not negated_or_nested_msg)
-    ):
+    record_rejects_tools = False
+    for obj_codes, obj_params, obj_msgs in records:
+        obj_clean_params = [p.strip().lower() for p in obj_params if p.strip()]
+        obj_allows_tool_match = not obj_clean_params or any(p in tool_or_model_params for p in obj_clean_params)
+        obj_top_level_tool_param = any(
+            p in ('tools', 'tool_choice', 'functions', 'function_call') for p in obj_clean_params
+        )
+        obj_has_tool_param_code = any(c.strip().lower() in tool_param_codes for c in obj_codes)
+        obj_negated_or_nested = any(_NEGATED_OR_NESTED_RE.search(m) for m in obj_msgs)
+        if obj_negated_or_nested:
+            continue
+        if obj_allows_tool_match and any(_TOOL_UNSUPPORTED_RE.search(m) for m in obj_msgs):
+            record_rejects_tools = True
+            break
+        if obj_top_level_tool_param and obj_has_tool_param_code and not negated_or_nested_msg:
+            record_rejects_tools = True
+            break
+    if status in (400, 404, 422) and tool_request and record_rejects_tools:
         return 'tools_unsupported'
     if _MODEL_MISSING_RE.search(blob):
         return 'model'
