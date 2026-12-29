@@ -1618,6 +1618,268 @@ class VoiceAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertFalse(holder_errors)
         self.assertEqual(self.voice_row()['model'], 'whisper-1')
 
+    @contextlib.contextmanager
+    def paused_provider_cleanup(self, threshold):
+        paused = threading.Event()
+        release = threading.Event()
+        closed = threading.Event()
+        captured = {}
+        holders = []
+        original_scrub = voice_api.scrub_bytearray
+        original_provider = voice_api._provider_transcription
+        original_holder = voice_api._SocketHolder
+
+        def paused_scrub(buffer):
+            if len(buffer) >= threshold and not paused.is_set():
+                paused.set()
+                release.wait(10)
+            return original_scrub(buffer)
+
+        def capturing_provider(*args, **kwargs):
+            captured['audio'] = kwargs['audio']
+            captured['api_key'] = kwargs['api_key']
+            return original_provider(*args, **kwargs)
+
+        class TrackingHolder(original_holder):
+            def __init__(self):
+                super().__init__()
+                self.tracked_sockets = []
+                holders.append(self)
+
+            def add(self, sock):
+                self.tracked_sockets.append(sock)
+                return super().add(sock)
+
+            def close(self):
+                super().close()
+                closed.set()
+
+        state = {
+            'paused': paused,
+            'release': release,
+            'closed': closed,
+            'captured': captured,
+            'holders': holders,
+        }
+        with patch.object(voice_api, '_SocketHolder', TrackingHolder), \
+                patch.object(
+                    voice_api, '_provider_transcription',
+                    side_effect=capturing_provider,
+                ), \
+                patch.object(
+                    voice_api, 'scrub_bytearray', side_effect=paused_scrub,
+                ):
+            try:
+                yield state
+            finally:
+                release.set()
+
+    def test_provider_timeout_defers_buffer_and_slot_until_worker_finishes(self):
+        self.save_voice()
+        config = self.preflight().json()['config_version']
+        audio_payload = (
+            b'\x1a\x45\xdf\xa3' + b'CLEANUP-RACE-AUDIO-SENTINEL' * 80
+        )
+        with self.paused_provider_cleanup(len(audio_payload) + 100) as state, \
+                patch.object(
+                    voice_api, '_PROVIDER_OVERALL_TIMEOUT_SECONDS', 0.2
+                ), \
+                patch.object(
+                    voice_api, '_PROVIDER_CLEANUP_GRACE_SECONDS', 0.15
+                ), \
+                patch.object(voice_api, 'MAX_CONCURRENT_TRANSCRIPTIONS', 1):
+            server = _TLSMockServer(
+                self.ca_path,
+                self.cert_path,
+                self.key_path,
+                lambda _request: _raw_response(b'{"text":"cleanup race"}'),
+            )
+            try:
+                with self.pinned_transport(server):
+                    started = time.monotonic()
+                    response = self.transcribe(
+                        self.owner_client, config, audio_payload
+                    )
+                    elapsed = time.monotonic() - started
+                self.assertEqual(response.status_code, 504, response.text)
+                self.assertEqual(response.json()['detail'], 'voice_timeout')
+                self.assertTrue(state['paused'].is_set())
+                self.assertTrue(state['closed'].is_set())
+                self.assertLess(elapsed, 0.8)
+                self.assertEqual(len(state['holders']), 1)
+                self.assertTrue(state['holders'][0]._closed)
+                self.assertEqual(state['holders'][0]._sockets, [])
+                for sock in state['holders'][0].tracked_sockets:
+                    self.assertEqual(sock.fileno(), -1)
+                self.assertEqual(voice_api._ACTIVE_TRANSCRIPTIONS, 1)
+                self.assertEqual(
+                    len(state['captured']['audio']), len(audio_payload)
+                )
+                self.assertGreater(len(state['captured']['api_key']), 0)
+                busy = self.transcribe(
+                    self.owner_client, config, self.audio_payload()
+                )
+                self.assertEqual(busy.status_code, 429)
+                self.assertEqual(busy.json()['detail'], 'voice_busy')
+                self.assertEqual(voice_api._ACTIVE_TRANSCRIPTIONS, 1)
+                self.assertEqual(
+                    len(state['captured']['audio']), len(audio_payload)
+                )
+                self.assertGreater(len(state['captured']['api_key']), 0)
+                state['release'].set()
+                wait_deadline = time.monotonic() + 2.0
+                while time.monotonic() < wait_deadline:
+                    if (
+                        voice_api._ACTIVE_TRANSCRIPTIONS == 0
+                        and not voice_api._DEFERRED_PROVIDER_TASKS
+                        and len(state['captured']['audio']) == 0
+                        and len(state['captured']['api_key']) == 0
+                    ):
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(voice_api._ACTIVE_TRANSCRIPTIONS, 0)
+                self.assertFalse(voice_api._DEFERRED_PROVIDER_TASKS)
+                self.assertEqual(len(state['captured']['audio']), 0)
+                self.assertEqual(len(state['captured']['api_key']), 0)
+            finally:
+                state['release'].set()
+                server.close()
+        fast_server = _TLSMockServer(
+            self.ca_path,
+            self.cert_path,
+            self.key_path,
+            lambda _request: _raw_response(b'{"text":"after cleanup"}'),
+        )
+        try:
+            with self.pinned_transport(fast_server), \
+                    patch.object(voice_api, 'MAX_CONCURRENT_TRANSCRIPTIONS', 1):
+                followup = self.transcribe(
+                    self.owner_client, config, self.audio_payload()
+                )
+            self.assertEqual(followup.status_code, 200, followup.text)
+            self.assertEqual(followup.json(), {'text': 'after cleanup'})
+        finally:
+            fast_server.close()
+
+    def test_provider_cancel_during_timeout_cleanup_propagates_cancelled(self):
+        self.save_voice()
+        config = self.preflight().json()['config_version']
+        audio_payload = (
+            b'\x1a\x45\xdf\xa3' + b'CLEANUP-RACE-AUDIO-SENTINEL' * 80
+        )
+        token = secrets.token_hex(16)
+        csrf = 'synthetic-cancel-csrf'
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO sessions(token,csrf,expires,user_id) "
+                "VALUES(%s,%s,now()+interval '1 hour',%s)",
+                (self.main.digest(token), csrf, OWNER),
+            )
+        with self.paused_provider_cleanup(len(audio_payload) + 100) as state, \
+                patch.object(
+                    voice_api, '_PROVIDER_OVERALL_TIMEOUT_SECONDS', 0.2
+                ), \
+                patch.object(
+                    voice_api, '_PROVIDER_CLEANUP_GRACE_SECONDS', 0.6
+                ), \
+                patch.object(voice_api, 'MAX_CONCURRENT_TRANSCRIPTIONS', 1):
+            server = _TLSMockServer(
+                self.ca_path,
+                self.cert_path,
+                self.key_path,
+                lambda _request: _raw_response(b'{"text":"cancel race"}'),
+            )
+            try:
+                with self.pinned_transport(server):
+                    async def scenario():
+                        headers = {
+                            'Origin': self.main.ORIGIN,
+                            'X-CSRF': csrf,
+                            'X-Workspace-Id': DEFAULT,
+                            'Cookie': f'__Host-wiki={token}',
+                            'Content-Type': 'audio/webm',
+                            'X-Voice-Consent': '1',
+                            'X-Voice-Config': config,
+                        }
+                        transport = httpx.ASGITransport(app=self.app)
+                        async with httpx.AsyncClient(
+                            transport=transport,
+                            base_url=self.main.ORIGIN,
+                        ) as client:
+                            request_task = asyncio.create_task(
+                                client.post(
+                                    f'/api/notes/{self.nid}/transcribe',
+                                    content=audio_payload,
+                                    headers=headers,
+                                )
+                            )
+                            for _ in range(200):
+                                if state['closed'].is_set():
+                                    break
+                                await asyncio.sleep(0.005)
+                            self.assertTrue(state['closed'].is_set())
+                            self.assertTrue(state['paused'].is_set())
+                            self.assertFalse(request_task.done())
+                            request_task.cancel()
+                            with self.assertRaises(asyncio.CancelledError):
+                                await request_task
+                            self.assertEqual(
+                                voice_api._ACTIVE_TRANSCRIPTIONS, 1
+                            )
+                            self.assertEqual(
+                                len(state['captured']['audio']),
+                                len(audio_payload),
+                            )
+                            self.assertGreater(
+                                len(state['captured']['api_key']), 0
+                            )
+                            self.assertEqual(len(state['holders']), 1)
+                            self.assertTrue(state['holders'][0]._closed)
+                            self.assertEqual(state['holders'][0]._sockets, [])
+                            for sock in state['holders'][0].tracked_sockets:
+                                self.assertEqual(sock.fileno(), -1)
+                            state['release'].set()
+                            for _ in range(300):
+                                if (
+                                    voice_api._ACTIVE_TRANSCRIPTIONS == 0
+                                    and not voice_api._DEFERRED_PROVIDER_TASKS
+                                    and len(state['captured']['audio']) == 0
+                                    and len(state['captured']['api_key']) == 0
+                                ):
+                                    break
+                                await asyncio.sleep(0.01)
+                            self.assertEqual(
+                                voice_api._ACTIVE_TRANSCRIPTIONS, 0
+                            )
+                            self.assertFalse(voice_api._DEFERRED_PROVIDER_TASKS)
+                            self.assertEqual(
+                                len(state['captured']['audio']), 0
+                            )
+                            self.assertEqual(
+                                len(state['captured']['api_key']), 0
+                            )
+
+                    asyncio.run(scenario())
+            finally:
+                state['release'].set()
+                server.close()
+        fast_server = _TLSMockServer(
+            self.ca_path,
+            self.cert_path,
+            self.key_path,
+            lambda _request: _raw_response(b'{"text":"after cancellation"}'),
+        )
+        try:
+            with self.pinned_transport(fast_server), \
+                    patch.object(voice_api, 'MAX_CONCURRENT_TRANSCRIPTIONS', 1):
+                followup = self.transcribe(
+                    self.owner_client, config, self.audio_payload()
+                )
+            self.assertEqual(followup.status_code, 200, followup.text)
+            self.assertEqual(followup.json(), {'text': 'after cancellation'})
+        finally:
+            fast_server.close()
+
     def test_provider_slow_drip_overall_deadline_timeout_and_cleanup(self):
         self.save_voice()
         config = self.preflight().json()['config_version']

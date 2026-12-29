@@ -75,6 +75,7 @@ _AUDIO_TYPES = {
 
 _ADMISSION_LOCK = threading.Lock()
 _ACTIVE_TRANSCRIPTIONS = 0
+_DEFERRED_PROVIDER_TASKS = set()
 
 
 def _fail(status_code: int, detail: str):
@@ -984,6 +985,32 @@ def register_voice_api(app, current, write_guard):
             _fail(429, 'voice_busy')
         audio = bytearray()
         api_key = None
+        resources_released = False
+        slot_handed_off = False
+
+        def release_resources():
+            nonlocal resources_released
+            if resources_released:
+                return
+            resources_released = True
+            if api_key is not None:
+                scrub_bytearray(api_key)
+            scrub_bytearray(audio)
+            _release_transcription()
+
+        def defer_worker_cleanup(task):
+            nonlocal slot_handed_off
+            if task.done() or slot_handed_off:
+                return
+            slot_handed_off = True
+            _DEFERRED_PROVIDER_TASKS.add(task)
+
+            def finish(done_task):
+                _DEFERRED_PROVIDER_TASKS.discard(done_task)
+                release_resources()
+
+            task.add_done_callback(finish)
+
         try:
             config_header = request.headers.get('x-voice-config')
 
@@ -1088,6 +1115,8 @@ def register_voice_api(app, current, write_guard):
             try:
                 remaining = provider_deadline - time.monotonic()
                 if remaining <= 0:
+                    holder.close()
+                    defer_worker_cleanup(task)
                     _fail(504, 'voice_timeout')
                 try:
                     text = await asyncio.wait_for(
@@ -1101,9 +1130,14 @@ def register_voice_api(app, current, write_guard):
                             asyncio.shield(task),
                             timeout=_PROVIDER_CLEANUP_GRACE_SECONDS,
                         )
+                    except asyncio.CancelledError:
+                        holder.close()
+                        defer_worker_cleanup(task)
+                        raise
+                    except TimeoutError:
+                        defer_worker_cleanup(task)
                     except BaseException:
-                        if not task.done():
-                            task.cancel()
+                        pass
                     _fail(504, 'voice_timeout')
             except asyncio.CancelledError:
                 holder.close()
@@ -1112,8 +1146,12 @@ def register_voice_api(app, current, write_guard):
                         asyncio.shield(task),
                         timeout=_PROVIDER_CLEANUP_GRACE_SECONDS,
                     )
+                except asyncio.CancelledError:
+                    holder.close()
+                    defer_worker_cleanup(task)
+                    raise
                 except BaseException:
-                    pass
+                    defer_worker_cleanup(task)
                 raise
             except BaseException:
                 holder.close()
@@ -1131,7 +1169,5 @@ def register_voice_api(app, current, write_guard):
             await asyncio.to_thread(return_time_check)
             return {'text': text}
         finally:
-            if api_key is not None:
-                scrub_bytearray(api_key)
-            scrub_bytearray(audio)
-            _release_transcription()
+            if not slot_handed_off:
+                release_resources()
