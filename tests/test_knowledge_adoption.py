@@ -39,13 +39,9 @@ from app.knowledge_artifacts import (
     AdoptionUnavailableError,
     _compute_adoption_diff,
 )
+from app.adoption_audience import CONTINUING_POLICY_DETAIL
 from app.migrations import migrate
-from app.workspace_migration import (
-    CONTINUING_POLICY_DETAIL,
-    DEFAULT,
-    OWNER,
-    POLICY_LOCK,
-)
+from app.workspace_migration import DEFAULT, OWNER, POLICY_LOCK
 
 try:
     import test_knowledge_sql as fixture
@@ -2448,9 +2444,10 @@ class KnowledgeAdoptionReviewRound2(_AdoptionFixture):
 class KnowledgeAdoptionContinuingPolicy(_AdoptionFixture):
     def http_module(self):
         module = self.http_fixture()
-        from app import share_links, workspace_api
+        from app import share_links, version_api, workspace_api
 
         self.patches.enter_context(patch.object(share_links, 'db', self.db))
+        self.patches.enter_context(patch.object(version_api, 'db', self.db))
         self.patches.enter_context(patch.object(workspace_api, 'db', self.db))
         return module
 
@@ -2849,13 +2846,15 @@ class KnowledgeAdoptionContinuingPolicy(_AdoptionFixture):
         owner_headers = self.create_session()
         outsider = self.add_user(role=None, username='invite-redemption@example.invalid')
         source = self.nid
-        target = self.create_target()
+        target = self.create_target(title='Invite Redemption Target')
         self.restrict_note(source)
         invite = self.add_share_link(
             scope_type='note', note_id=target, access_mode='invite',
             role='viewer', expires_days=14,
         )
         self.confirm_adoption([source], target, declassification=True)
+        ordinary = store.save('Ordinary Shared Note', 'ordinary body', scope=self.scope)
+        self.share_note(ordinary, outsider, 'viewer')
         outsider_headers = self.create_session(user_id=outsider)
         response = self.call(
             module, outsider_headers, 'POST',
@@ -2864,12 +2863,91 @@ class KnowledgeAdoptionContinuingPolicy(_AdoptionFixture):
         self.assertEqual(response.status_code, 200)
         outsider_scope = AccessScope(Principal(outsider, DEFAULT))
         self.assertIn(target, outsider_scope.ids())
+        shared = self.call(module, outsider_headers, 'GET', '/api/shared-notes')
+        self.assertEqual(shared.status_code, 200)
+        self.assertIn(target, [str(item['id']) for item in shared.json()])
+        self.assertIn(ordinary, [str(item['id']) for item in shared.json()])
         response = self.call(
             module, owner_headers, 'DELETE',
             f'/api/notes/{target}/share-links/{invite["id"]}',
         )
         self.assertEqual(response.status_code, 200)
         self.assertNotIn(target, outsider_scope.ids())
+        shared = self.call(module, outsider_headers, 'GET', '/api/shared-notes')
+        self.assertEqual(shared.status_code, 200)
+        self.assertNotIn(target, [str(item['id']) for item in shared.json()])
+        self.assertIn(ordinary, [str(item['id']) for item in shared.json()])
+        self.assertNotIn('Invite Redemption Target', shared.text)
+        quarantined_versions = self.call(
+            module, outsider_headers, 'GET', f'/api/notes/{target}/versions',
+        )
+        self.assertIn(quarantined_versions.status_code, (403, 404))
+        self.assertNotIn('Invite Redemption Target', quarantined_versions.text)
+        owner_versions = self.call(
+            module, owner_headers, 'GET', f'/api/notes/{target}/versions',
+        )
+        self.assertEqual(owner_versions.status_code, 200)
+        self.assertIn(2, [item['rev'] for item in owner_versions.json()['items']])
+
+    def test_ordinary_save_skips_adopted_audience_evaluation(self):
+        from app import adoption_audience
+
+        ordinary = store.save('Ordinary Save Note', 'v1', scope=self.scope)
+        with patch.object(
+            adoption_audience, 'live_audience',
+            side_effect=AssertionError('ordinary save scanned workspace audience'),
+        ):
+            store.save('Ordinary Save Note', 'v2', ordinary, 1, scope=self.scope)
+        source = self.nid
+        target = self.create_target()
+        self.confirm_adoption([source], target)
+        with patch.object(
+            adoption_audience, 'live_audience',
+            side_effect=AssertionError('ordinary save scanned workspace audience'),
+        ):
+            store.save('Synthetic Target', '# Updated\r\nBody\r\n', target, 2, scope=self.scope)
+        with self.db() as c:
+            self.assertEqual(
+                c.execute('SELECT body FROM notes WHERE id=%s', (target,)).fetchone()['body'],
+                '# Updated\r\nBody\r\n',
+            )
+            self.assertEqual(
+                c.execute('SELECT body FROM notes WHERE id=%s', (ordinary,)).fetchone()['body'],
+                'v2',
+            )
+
+    def test_post_adoption_mcp_issue_rejected_and_revocation_quarantines(self):
+        module = self.http_module()
+        headers = self.create_session()
+        editor_id, _editor = self.add_editor()
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        self.grant_note(source, 'user', editor_id)
+        token = self.add_mcp_token(
+            editor_id, note_ids=[target], scopes=('read',),
+            scope_type='notes', expires_hours=2,
+        )
+        self.confirm_adoption([source], target, declassification=True)
+        token_scope = AccessScope(Principal(editor_id, DEFAULT, token['id']))
+        self.assertIn(target, token_scope.ids())
+        response = self.call(
+            module, headers, 'DELETE', f'/api/mcp-tokens/{token["id"]}',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(target, token_scope.ids())
+        response = self.call(
+            module, headers, 'POST', '/api/mcp-tokens',
+            {
+                'label': 'new-token',
+                'scope_type': 'notes',
+                'note_ids': [target],
+                'scopes': ['read'],
+                'days': 1,
+            },
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {'detail': CONTINUING_POLICY_DETAIL})
 
     def test_policy_errors_never_leak_hidden_identities_or_content(self):
         module = self.http_module()

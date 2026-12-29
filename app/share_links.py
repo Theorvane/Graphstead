@@ -7,16 +7,16 @@ from fastapi import Depends, HTTPException
 
 from .domain.preview import render_preview
 from .infra.storage import db
-from .workspace_api import identifier, mutation
-from .workspace_migration import (
+from .adoption_audience import (
     CONTINUING_POLICY_DETAIL,
-    POLICY_LOCK,
+    capture_direct_mutation_state,
     public_link_allowed_targets,
     redeemable_invite_link,
-    remember_continuing_state,
     remember_redeemed_invite,
     validate_continuing_mutation,
 )
+from .workspace_api import identifier, mutation
+from .workspace_migration import POLICY_LOCK
 
 TOKEN_PATTERN = re.compile(r'^[A-Za-z0-9_-]{16,128}$')
 ROLE_RANK = {'viewer': 1, 'editor': 2, 'owner': 3}
@@ -125,7 +125,11 @@ def _format_link(row: dict, origin: str) -> dict:
 def _upsert_link(c, scope, scope_type: str, note_id: str | None, body: dict, origin: str) -> dict:
     access_mode, role, expires_days, reset = validate_share_link_request(body)
     wid = scope.principal.workspace_id
-    remember_continuing_state(scope, c)
+    direct = (
+        False
+        if getattr(c, '_graphstead_policy_managed', False)
+        else capture_direct_mutation_state(scope, c)
+    )
     if scope_type == 'note':
         note = c.execute(
             'SELECT workspace_id FROM notes WHERE id=%s AND NOT deleted',
@@ -161,7 +165,8 @@ def _upsert_link(c, scope, scope_type: str, note_id: str | None, body: dict, ori
                 (role, expires_days, existing['id']),
             ).fetchone()
         result = _format_link(row, origin)
-        validate_continuing_mutation(scope, c)
+        if direct:
+            validate_continuing_mutation(scope, c)
         return result
 
     if existing and reset:
@@ -182,7 +187,8 @@ def _upsert_link(c, scope, scope_type: str, note_id: str | None, body: dict, ori
             (lid, token, scope_type, wid, note_id, access_mode, role, expires_days, scope.principal.user_id),
         ).fetchone()
     result = _format_link(row, origin)
-    validate_continuing_mutation(scope, c)
+    if direct:
+        validate_continuing_mutation(scope, c)
     return result
 
 
