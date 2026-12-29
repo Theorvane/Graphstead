@@ -674,6 +674,7 @@ def attach_final_access_check(scope, body) -> None:
             raise HTTPException(403, 'Live access to every supporting source is required')
         if not source_ids <= set(scope.ids(c, 'read')):
             raise HTTPException(403, 'Live access to every supporting source is required')
+        raise HTTPException(409, 'Access changed; retry request')
 
     scope.state['agent_check'] = check
 

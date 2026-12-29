@@ -2362,5 +2362,82 @@ class KnowledgeAdoptionReviewRound1(_AdoptionFixture):
         self._http_mid_staging_permission_loss('target')
 
 
+
+class KnowledgeAdoptionReviewRound2(_AdoptionFixture):
+    def _post_preview(self, module, headers, body):
+        async def send():
+            transport = httpx.ASGITransport(app=module.app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url='https://fixture.invalid',
+                headers=headers,
+            ) as client:
+                return await client.post(
+                    '/api/knowledge/adoptions/preview', json=body,
+                )
+
+        return asyncio.run(send())
+
+    def test_http_preview_version_drift_with_retained_rights_returns_409(self):
+        module = self.http_fixture()
+        headers = self.create_session()
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        body = self.preview_body(artifact['id'], target, 1)
+        original_preview = adoption.preview
+
+        def preview_then_change_audience(preview_body, scope):
+            result = original_preview(preview_body, scope)
+            self.add_share_link(
+                scope_type='note', note_id=target, access_mode='public_read',
+                role='viewer', expires_days=5,
+            )
+            return result
+
+        with self.enabled():
+            with patch.object(
+                adoption, 'preview', side_effect=preview_then_change_audience,
+            ):
+                response = self._post_preview(module, headers, body)
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {'detail': 'Access changed; retry request'})
+        self.assertNotIn('proposal', response.json())
+        self.assertEqual(response.headers['cache-control'], 'no-store')
+
+    def test_http_preview_lost_rights_returns_sanitized_403_not_409(self):
+        module = self.http_fixture()
+        editor_id = self.add_user(
+            role='editor', username='http-preview-loss-editor@example.invalid',
+        )
+        headers = self.create_session(user_id=editor_id)
+        self.restrict_note(self.nid)
+        self.grant_note(self.nid, 'user', editor_id)
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        body = self.preview_body(artifact['id'], target, 1)
+        original_preview = adoption.preview
+
+        def preview_then_revoke(preview_body, scope):
+            result = original_preview(preview_body, scope)
+            with self.db() as c:
+                c.execute(
+                    "DELETE FROM note_grants WHERE note_id=%s AND subject_kind='user' "
+                    'AND subject_id=%s',
+                    (self.nid, editor_id),
+                )
+            return result
+
+        with self.enabled():
+            with patch.object(adoption, 'preview', side_effect=preview_then_revoke):
+                response = self._post_preview(module, headers, body)
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(
+            response.json()['detail'],
+            'Live access to every supporting source is required',
+        )
+        self.assertNotIn('Access changed; retry request', response.text)
+        self.assertEqual(response.headers['cache-control'], 'no-store')
+
+
 if __name__ == '__main__':
     unittest.main()
