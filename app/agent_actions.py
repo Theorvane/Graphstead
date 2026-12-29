@@ -377,7 +377,7 @@ def _merge_row_cells(properties: list[dict], cells, *, create: bool, old_values=
                 raise ValueError('Null cell not allowed on create')
             merged.pop(pid, None)
             continue
-        merged[pid] = _validate_cell_value(prop_map[pid], value)
+        merged[pid] = databases_api.validate_cell_value(prop_map[pid], value)
     if create:
         clean = databases_api.validate_row_values(merged, properties)
         if _canonical_json(clean) != _canonical_json(merged):
@@ -1855,15 +1855,7 @@ def register_agent_actions(app, current, write_guard):
                             elif kind == 'add_database_property':
                                 new_props = guard['new_properties']
                                 old_props = guard['old_properties']
-                                added_id = next(
-                                    (
-                                        p.get('id')
-                                        for p in new_props
-                                        if isinstance(p, dict)
-                                        and not any(isinstance(o, dict) and o.get('id') == p.get('id') for o in old_props)
-                                    ),
-                                    None,
-                                )
+                                added_id = guard.get('property', {}).get('id') if isinstance(guard.get('property'), dict) else None
                                 if added_id and c.execute(
                                     'SELECT 1 FROM database_rows WHERE database_id=%s AND workspace_id=%s AND values ? %s LIMIT 1',
                                     (guard['database_id'], wid, added_id),

@@ -648,6 +648,7 @@ export interface DatabaseQueryRequest {
   date_property_id?: string | null;
   date_from?: string;
   date_to?: string;
+  undated_only?: boolean;
   expected_rev?: number;
   expected_content_rev?: number;
   lang?: "ko" | "en";

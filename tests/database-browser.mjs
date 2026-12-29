@@ -407,7 +407,13 @@ function createFixture(options = {}) {
         match === "or" ? clauses.some((clause) => clauseMatches(db, row, clause)) : clauses.every((clause) => clauseMatches(db, row, clause)),
       );
     }
-    if ((body.date_from || body.date_to) && body.date_property_id) {
+    if (body.undated_only && body.date_property_id) {
+      const dp = body.date_property_id;
+      rows = rows.filter((row) => {
+        const val = row.values[dp];
+        return !(typeof val === "string" && /^\d{4}-\d{2}-\d{2}$/.test(val));
+      });
+    } else if ((body.date_from || body.date_to) && body.date_property_id) {
       const dp = body.date_property_id;
       rows = rows.filter((row) => {
         const val = row.values[dp];
@@ -1143,26 +1149,31 @@ try {
               assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "390 no page overflow");
               await page.locator(".db-view-tabs").getByRole("tab", { name: /Table|표/ }).click();
               await l(".db-table-wrap").waitFor();
-              const inputTargets = await page.evaluate(() =>
-                [
-                  ...document.querySelectorAll(
-                    ".db-col-resizer, .db-table input[type=checkbox], .db-table select, .db-cell-input",
-                  ),
-                ]
-                  .filter((el) => el.offsetWidth > 0 && el.offsetHeight > 0)
-                  .map((el) => ({
-                    tag: el.tagName,
-                    cls: el.className,
-                    h: el.getBoundingClientRect().height,
-                    w: el.getBoundingClientRect().width,
-                  })),
-              );
-              assert.ok(inputTargets.length > 0);
-              for (const target of inputTargets) {
-                assert.ok(
-                  target.h >= 44 && target.w >= 44,
-                  `mobile input/control target >=44px: ${target.tag}.${target.cls} ${target.w}x${target.h}`,
+              const controlGroups = [
+                { sel: ".db-col-resize", label: "resize handle" },
+                { sel: ".db-table input[type=checkbox]", label: "checkbox" },
+                { sel: ".db-table select", label: "select" },
+                { sel: ".db-cell-input", label: "text input" },
+              ];
+              for (const group of controlGroups) {
+                const items = await page.evaluate((selector) =>
+                  [...document.querySelectorAll(selector)]
+                    .filter((el) => el.offsetWidth > 0 && el.offsetHeight > 0)
+                    .map((el) => ({
+                      tag: el.tagName,
+                      cls: el.className,
+                      h: el.getBoundingClientRect().height,
+                      w: el.getBoundingClientRect().width,
+                    })),
+                  group.sel,
                 );
+                assert.ok(items.length > 0, `expected visible ${group.label} (${group.sel})`);
+                for (const target of items) {
+                  assert.ok(
+                    target.h >= 44 && target.w >= 44,
+                    `mobile ${group.label} target >=44px: ${target.tag}.${target.cls} ${target.w}x${target.h}`,
+                  );
+                }
               }
               assert.ok(
                 await page.evaluate(() => {

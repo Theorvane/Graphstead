@@ -1083,6 +1083,7 @@ def run_database_query(
     date_property_id=None,
     date_from=None,
     date_to=None,
+    undated_only=False,
     limit=50,
     offset=0,
     lang='ko',
@@ -1126,6 +1127,12 @@ def run_database_query(
         raise ValueError('Invalid date range')
     if (date_from is not None or date_to is not None) and date_pid is None:
         raise ValueError('date_property_id is required for a date range')
+    if type(undated_only) is not bool:
+        raise ValueError('undated_only must be a boolean')
+    if undated_only and date_pid is None:
+        raise ValueError('date_property_id is required for undated_only')
+    if undated_only and (date_from is not None or date_to is not None):
+        raise ValueError('undated_only cannot be combined with a date range')
     limit = _strict_int(limit, 'limit', minimum=1, maximum=500)
     offset = _strict_int(offset, 'offset', minimum=0)
 
@@ -1179,6 +1186,10 @@ def run_database_query(
             params_part.extend(dparams + [date_to])
         base_where.append('(' + ' AND '.join(parts) + ')')
         base_params.extend(params_part)
+    elif undated_only:
+        expr, dparams = _date_expr(date_pid)
+        base_where.append(f'({expr} IS NULL)')
+        base_params.extend(dparams)
 
     total_row = c.execute(
         'SELECT count(*) AS n FROM database_rows r WHERE r.database_id=%s AND r.workspace_id=%s',
@@ -1837,7 +1848,7 @@ def register_databases_api(app, current, write_guard):
             if 'expected_content_rev' in body and int(cur['content_rev']) != body['expected_content_rev']:
                 raise HTTPException(409, 'Database content changed; reload before editing.')
             pre = _plan_database_update(c, did, wid, cur, body, lang, lock=False)
-            if (pre['requires_content_rev'] or pre['rewrite_rows']) and 'expected_content_rev' not in body:
+            if pre['requires_content_rev'] and 'expected_content_rev' not in body:
                 raise ValueError('expected_content_rev is required for schema rewrites')
 
         with mutation(scope, False) as c:
@@ -1916,7 +1927,7 @@ def register_databases_api(app, current, write_guard):
         allowed = {
             'view_id', 'page', 'limit', 'q', 'filters', 'filter_match', 'sorts',
             'group_by', 'group_key', 'date_property_id', 'date_from', 'date_to',
-            'expected_rev', 'expected_content_rev', 'lang',
+            'undated_only', 'expected_rev', 'expected_content_rev', 'lang',
         }
         if set(body.keys()) - allowed:
             raise ValueError('Unknown query field')
@@ -1962,6 +1973,7 @@ def register_databases_api(app, current, write_guard):
                 date_property_id=body.get('date_property_id'),
                 date_from=body.get('date_from'),
                 date_to=body.get('date_to'),
+                undated_only=body.get('undated_only', False),
                 limit=limit,
                 offset=(page - 1) * limit,
                 lang=lang,

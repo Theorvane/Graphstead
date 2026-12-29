@@ -167,10 +167,11 @@ test("legacy virtual views materialize to fresh non-legacy view ids", () => {
   assert.equal(result.idMap["legacy-board"], result.views[1].id);
 
   const mixed = materializeViews(
-    [{ ...legacy[0], id: "v-custom-keep" }, { ...legacy[1] }],
+    [{ ...legacy[0], id: "v-custom-keep", filter_match: "or" }, { ...legacy[1] }],
     "v-custom-keep",
   );
   assert.equal(mixed.views[0].id, "v-custom-keep");
+  assert.equal(mixed.views[0].filter_match, "or");
   assert.equal(mixed.defaultViewId, "v-custom-keep");
   assert.notEqual(mixed.views[1].id, "legacy-board");
 });

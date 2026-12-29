@@ -1368,7 +1368,7 @@ button.db-view-tab { cursor: pointer; white-space: nowrap; border: 0; background
   .db-shell button, .db-shell .cover-swatch { min-height: 44px; min-width: 44px; }
   .db-cell-input, .db-shell select, .db-shell input[type="text"], .db-shell input[type="url"], .db-shell input[type="date"], .db-shell input[type="number"] { min-height: 44px; font-size: 14px; }
   .db-table input[type="checkbox"] { width: 44px; height: 44px; padding: 11px; margin: 0; accent-color: var(--out); }
-  .db-col-resizer { width: 44px; min-width: 44px; min-height: 44px; }
+  .db-col-resize { width: 44px; min-width: 44px; min-height: 44px; }
   .db-toolbar-actions .btn, .db-view-actions .btn { min-height: 44px; padding-inline: 12px; font-size: 13px; }
   .db-search-wrap { flex: 1 1 100%; max-width: none; }
   .db-filter-input, .db-sort-select { height: 44px; font-size: 14px; }

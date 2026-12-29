@@ -1178,6 +1178,18 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             'filters': [{'field': {'kind': 'property', 'id': 'status'}, 'op': 'equals', 'value': 'Date'}],
         }, self.viewer)
         self.assertEqual(undated['matched_count'], 2)
+        # undated_only applies separately from user's OR filter expression (and 12-clause limit).
+        undated_or = self.routes['query_database'](target_did, {
+            'date_property_id': 'due', 'undated_only': True,
+            'filters': {
+                'match': 'or',
+                'clauses': [
+                    {'field': {'kind': 'builtin', 'name': 'title'}, 'op': 'equals', 'value': 'Row 20'},
+                    {'field': {'kind': 'builtin', 'name': 'title'}, 'op': 'equals', 'value': 'Row 24'},
+                ],
+            },
+        }, self.viewer)
+        self.assertEqual([r['title'] for r in undated_or['rows']], ['Row 24'])
         # Group totals and group_key paging.
         grouped = self.routes['query_database'](target_did, {'group_by': 'status', 'limit': 5}, self.viewer)
         self.assertEqual(grouped['group_totals'], [

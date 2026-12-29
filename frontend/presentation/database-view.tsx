@@ -345,10 +345,12 @@ function CellEditor({
   const inFlight = useRef<Promise<boolean> | null>(null);
   const inFlightValueRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const queuedRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
+  const latestDraftRef = useRef<unknown>(prop.type === "checkbox" ? serverChecked : serverText);
   const ime = useIme();
 
   useEffect(() => {
     queuedRef.current = { has: false, raw: undefined };
+    latestDraftRef.current = prop.type === "checkbox" ? serverChecked : serverText;
     setDraft(serverText);
     setChecked(serverChecked);
     setDirty(false);
@@ -357,6 +359,7 @@ function CellEditor({
   }, [resetToken]);
   useEffect(() => {
     if (dirty) return;
+    latestDraftRef.current = prop.type === "checkbox" ? serverChecked : serverText;
     setDraft(serverText);
     setChecked(serverChecked);
   }, [serverText, serverChecked, dirty]);
@@ -374,7 +377,7 @@ function CellEditor({
     inFlightValueRef.current = { has: true, raw };
     const result = await onCommit(row, prop, serialized.value);
     if (result.ok) {
-      if (!queuedRef.current.has) {
+      if (!queuedRef.current.has && Object.is(latestDraftRef.current, raw)) {
         setDirty(false);
         setStatus("saved");
       }
@@ -388,7 +391,11 @@ function CellEditor({
 
   function commitValue(raw: unknown): Promise<boolean> {
     if (inFlight.current) {
-      if (inFlightValueRef.current.has && Object.is(inFlightValueRef.current.raw, raw)) {
+      if (
+        !queuedRef.current.has &&
+        inFlightValueRef.current.has &&
+        Object.is(inFlightValueRef.current.raw, raw)
+      ) {
         return inFlight.current;
       }
       queuedRef.current = { has: true, raw };
@@ -434,6 +441,7 @@ function CellEditor({
         disabled={!canEdit}
         onChange={(e) => {
           const next = e.target.checked;
+          latestDraftRef.current = next;
           setChecked(next);
           setDirty(true);
           setStatus("idle");
@@ -452,6 +460,7 @@ function CellEditor({
         disabled={!canEdit}
         onChange={(e) => {
           const next = e.target.value;
+          latestDraftRef.current = next;
           setDraft(next);
           setDirty(true);
           setStatus("idle");
@@ -480,6 +489,7 @@ function CellEditor({
           prop.type === "url" ? "https://…" : prop.type === "multi_select" ? "a, b" : "—"
         }
         onChange={(e) => {
+          latestDraftRef.current = e.target.value;
           setDraft(e.target.value);
           setDirty(true);
           setStatus("idle");
@@ -553,10 +563,12 @@ function TitleEditor({
   const inFlight = useRef<Promise<boolean> | null>(null);
   const inFlightTitleRef = useRef<string | null>(null);
   const queuedDraftRef = useRef<string | null>(null);
+  const latestDraftRef = useRef<string>(row.title);
   const ime = useIme();
 
   useEffect(() => {
     queuedDraftRef.current = null;
+    latestDraftRef.current = row.title;
     setDraft(row.title);
     setDirty(false);
     setStatus("idle");
@@ -565,20 +577,25 @@ function TitleEditor({
   }, [resetToken]);
   useEffect(() => {
     if (dirty) return;
+    latestDraftRef.current = row.title;
     setDraft(row.title);
     onDraftChange?.(row.title);
   }, [row.title, dirty]);
 
   async function performCommit(rawTitle = draft): Promise<boolean> {
     if (!canEdit) return true;
-    if (!dirty && queuedDraftRef.current === null) return true;
+    if (!dirty && queuedDraftRef.current === null && inFlightTitleRef.current === null) return true;
     const title = rawTitle.trim();
     if (!title) {
       setStatus("rejected");
       setError(t("database.titleRequired"));
       return false;
     }
-    if (title === row.title && queuedDraftRef.current === null) {
+    if (
+      title === row.title &&
+      queuedDraftRef.current === null &&
+      inFlightTitleRef.current === null
+    ) {
       setDirty(false);
       return true;
     }
@@ -587,7 +604,7 @@ function TitleEditor({
     inFlightTitleRef.current = title;
     const result = await onCommit(row, title);
     if (result.ok) {
-      if (queuedDraftRef.current === null) {
+      if (queuedDraftRef.current === null && latestDraftRef.current.trim() === title) {
         setDirty(false);
         setStatus("saved");
       }
@@ -600,11 +617,15 @@ function TitleEditor({
   }
   function commit(): Promise<boolean> {
     if (inFlight.current) {
-      const trimmed = draft.trim();
-      if (inFlightTitleRef.current !== null && trimmed === inFlightTitleRef.current) {
+      const trimmed = latestDraftRef.current.trim();
+      if (
+        queuedDraftRef.current === null &&
+        inFlightTitleRef.current !== null &&
+        trimmed === inFlightTitleRef.current
+      ) {
         return inFlight.current;
       }
-      queuedDraftRef.current = draft;
+      queuedDraftRef.current = latestDraftRef.current;
       setDirty(true);
       return inFlight.current.then((ok) => {
         if (!ok) return false;
@@ -614,7 +635,7 @@ function TitleEditor({
         return performCommit(nextTitle);
       });
     }
-    const pending = performCommit(draft).finally(() => {
+    const pending = performCommit(latestDraftRef.current).finally(() => {
       inFlight.current = null;
       inFlightTitleRef.current = null;
     });
@@ -631,6 +652,7 @@ function TitleEditor({
         value={draft}
         disabled={!canEdit}
         onChange={(e) => {
+          latestDraftRef.current = e.target.value;
           setDraft(e.target.value);
           onDraftChange?.(e.target.value);
           setDirty(true);
@@ -1535,6 +1557,7 @@ export function DatabaseView({
   const [queryResult, setQueryResult] = useState<DatabaseQueryResponse | null>(null);
   const [undatedRows, setUndatedRows] = useState<DatabaseRow[]>([]);
   const [undatedHasMore, setUndatedHasMore] = useState(false);
+  const [undatedPage, setUndatedPage] = useState(1);
   const [queryState, setQueryState] = useState<"loading" | "ready" | "error">("loading");
   const [queryError, setQueryError] = useState("");
   const [queryNonce, setQueryNonce] = useState(0);
@@ -1594,14 +1617,8 @@ export function DatabaseView({
   if (queryResult) {
     for (const row of queryResult.rows) latestRef.current.rows.set(row.id, row);
   }
-  if (!viewsDirty) {
-    latestRef.current.rev = Math.max(latestRef.current.rev, database.rev, queryResult?.rev ?? 0);
-    latestRef.current.content_rev = Math.max(
-      latestRef.current.content_rev,
-      database.content_rev,
-      queryResult?.content_rev ?? 0,
-    );
-  }
+  // Never advance database rev/content_rev from query responses; only loaded
+  // snapshot refreshes (applyFresh) represent the views currently in state.
 
   const liveRows = queryResult?.rows ?? detail.rows;
   const rowCount = queryResult?.row_count ?? database.row_count ?? 0;
@@ -1609,6 +1626,7 @@ export function DatabaseView({
   const hasCriteria = searchQ.length > 0 || (activeView?.filters?.length ?? 0) > 0;
   const canManualReorder =
     canEdit &&
+    activeKind !== "calendar" &&
     !searchQ &&
     (activeView?.filters?.length ?? 0) === 0 &&
     (activeView?.sorts?.length ?? 0) === 0;
@@ -2107,10 +2125,6 @@ export function DatabaseView({
         if (!applyResponse()) return;
         setQueryResult(res);
         setQueryState("ready");
-        if (!viewsDirty) {
-          latestRef.current.rev = Math.max(latestRef.current.rev, res.rev);
-          latestRef.current.content_rev = Math.max(latestRef.current.content_rev, res.content_rev);
-        }
         for (const row of res.rows) latestRef.current.rows.set(row.id, row);
       })
       .catch((error: unknown) => {
@@ -2121,23 +2135,16 @@ export function DatabaseView({
         if (isConflict(error)) handleConflict(error);
       });
     if (isCalendar && config.dateProp) {
-      const undatedFilters: DatabaseFilterClause[] = [
-        ...config.filters.filter((clause) => clauseIsComplete(clause)),
-        {
-          field: { kind: "property" as const, id: config.dateProp },
-          op: "is_empty" as const,
-          value: null,
-        },
-      ].slice(0, 12);
       api<DatabaseQueryResponse>(`/databases/${database.id}/query`, {
         method: "POST",
         body: buildQueryPayload({
           q: searchQ,
-          filters: undatedFilters,
-          filterMatch: "and",
+          filters: config.filters.filter((clause) => clauseIsComplete(clause)),
+          filterMatch,
           sorts: config.sorts.filter((sort) => sortFieldExists(sort.field, propMap)),
           datePropertyId: config.dateProp,
-          page: 1,
+          undatedOnly: true,
+          page: undatedPage,
           limit: 200,
           lang,
         }),
@@ -2167,13 +2174,13 @@ export function DatabaseView({
     activeViewId,
     queryConfigKey,
     page,
+    undatedPage,
     searchQ,
     lang,
     queryNonce,
     propMap,
     monthDateFrom,
     monthDateTo,
-    viewsDirty,
   ]);
 
   useEffect(() => {
@@ -2928,6 +2935,8 @@ export function DatabaseView({
               const next = addMonths(calYear, calMonth, -1);
               setCalYear(next.year);
               setCalMonth(next.month);
+              setPage(1);
+              setUndatedPage(1);
             }}
           >
             ‹
@@ -2941,6 +2950,8 @@ export function DatabaseView({
               const next = addMonths(calYear, calMonth, 1);
               setCalYear(next.year);
               setCalMonth(next.month);
+              setPage(1);
+              setUndatedPage(1);
             }}
           >
             ›
@@ -2952,6 +2963,8 @@ export function DatabaseView({
               const today = parseDateParts(todayLocalDate())!;
               setCalYear(today.year);
               setCalMonth(today.month);
+              setPage(1);
+              setUndatedPage(1);
             }}
           >
             {t("database.today")}
@@ -3077,10 +3090,7 @@ export function DatabaseView({
           </div>
         )}
         <section className="db-cal-undated" aria-label={t("database.undated")}>
-          <h3>
-            {t("database.undated")}
-            {undatedHasMore ? " (200+)" : ""}
-          </h3>
+          <h3>{t("database.undated")}</h3>
           {calendarRowsByDate.undated.length === 0 ? (
             <p className="db-cal-undated-empty">{t("database.undatedEmpty")}</p>
           ) : (
@@ -3100,6 +3110,26 @@ export function DatabaseView({
                   <RowMenu {...rowMenuProps(row)} />
                 </div>
               ))}
+            </div>
+          )}
+          {(undatedPage > 1 || undatedHasMore) && (
+            <div className="db-pager">
+              <button
+                type="button"
+                className="btn line"
+                disabled={undatedPage <= 1}
+                onClick={() => setUndatedPage((p) => Math.max(1, p - 1))}
+              >
+                {t("database.previousPage")}
+              </button>
+              <button
+                type="button"
+                className="btn line"
+                disabled={!undatedHasMore}
+                onClick={() => setUndatedPage((p) => p + 1)}
+              >
+                {t("database.nextPage")}
+              </button>
             </div>
           )}
         </section>

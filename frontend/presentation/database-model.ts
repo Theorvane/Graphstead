@@ -186,6 +186,7 @@ function cloneView(view: DatabaseView): DatabaseView {
       op: clause.op,
       value: Array.isArray(clause.value) ? [...clause.value] : clause.value,
     })),
+    filter_match: view.filter_match === "or" ? "or" : "and",
     sorts: (view.sorts || []).map((sort) => ({
       field: { ...sort.field },
       direction: sort.direction,
@@ -331,6 +332,7 @@ export interface DatabaseQueryInput {
   datePropertyId?: string | null;
   dateFrom?: string;
   dateTo?: string;
+  undatedOnly?: boolean;
   lang?: "ko" | "en";
   expectedRev?: number;
   expectedContentRev?: number;
@@ -388,6 +390,7 @@ export function buildQueryPayload(input: DatabaseQueryInput): DatabaseQueryReque
   if (input.datePropertyId !== undefined) payload.date_property_id = input.datePropertyId;
   if (input.dateFrom) payload.date_from = input.dateFrom;
   if (input.dateTo) payload.date_to = input.dateTo;
+  if (input.undatedOnly) payload.undated_only = true;
   if (input.lang) payload.lang = input.lang;
   if (input.expectedRev !== undefined) payload.expected_rev = input.expectedRev;
   if (input.expectedContentRev !== undefined)
