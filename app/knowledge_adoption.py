@@ -219,10 +219,6 @@ def _parse_confirm(body: object) -> dict:
     return parsed
 
 
-def _parse_preview(body: object) -> dict:
-    return _parse_common(body, _PREVIEW_KEYS)
-
-
 @contextlib.contextmanager
 def _transaction(scope, *, write: bool):
     try:
@@ -244,20 +240,6 @@ def _transaction(scope, *, write: bool):
         )
 
 
-def _request_sha256(parsed: dict) -> str:
-    return canonical_json_sha256({
-        'derived_artifact_id': parsed['derived_artifact_id'],
-        'derived_artifact_version': parsed['derived_artifact_version'],
-        'canonical_target_note_id': parsed['canonical_target_note_id'],
-        'expected_revision': parsed['expected_revision'],
-        'confirmation_digest': parsed['confirmation_digest'],
-        'mode': parsed['mode'],
-        'human_confirmed': parsed['human_confirmed'],
-        'auto_apply': parsed['auto_apply'],
-        'modify_manual_annotations': parsed['modify_manual_annotations'],
-    })
-
-
 def _load_prior(c, scope, parsed: dict):
     return c.execute(
         '''SELECT * FROM knowledge_adoption_confirmations
@@ -272,6 +254,26 @@ def _load_prior(c, scope, parsed: dict):
             parsed['expected_revision'],
         ),
     ).fetchone()
+
+
+def _authorize_replay(c, scope, prior) -> None:
+    wid = scope.principal.workspace_id
+    if str(prior['workspace_id']) != wid:
+        _denied('Adoption permission denied')
+    source_rows = c.execute(
+        '''SELECT note_id FROM artifact_sources
+           WHERE workspace_id=%s AND artifact_id=%s AND version=%s''',
+        (wid, prior['derived_artifact_id'], prior['derived_artifact_version']),
+    ).fetchall()
+    if not source_rows or len(source_rows) > MAX_SOURCES:
+        _denied('Adoption permission denied')
+    source_ids = {str(row['note_id']) for row in source_rows}
+    if len(source_ids) != len(source_rows):
+        _denied('Adoption permission denied')
+    if not source_ids <= set(scope.ids(c, 'read')):
+        _denied('Adoption permission denied')
+    if str(prior['target_note_id']) not in set(scope.ids(c, 'write')):
+        _denied('Adoption permission denied')
 
 
 def _replay_result(prior, request_hash: str) -> dict:
@@ -534,7 +536,7 @@ def _proposal_dict(snapshot: _Authoritative) -> dict:
 def preview(body: dict, scope) -> dict:
     """Issue a reviewable, non-mutating proposal digest behind the same gate."""
     _require_enabled()
-    parsed = _parse_preview(body)
+    parsed = _parse_common(body, _PREVIEW_KEYS)
     with _transaction(scope, write=False) as c:
         snapshot = _load_authoritative(c, scope, parsed)
     return {'proposal': _proposal_dict(snapshot)}
@@ -544,7 +546,7 @@ def confirm(body: dict, scope) -> dict:
     """Commit one explicitly confirmed adoption atomically with a durable receipt."""
     _require_enabled()
     parsed = _parse_confirm(body)
-    request_hash = _request_sha256(parsed)
+    request_hash = canonical_json_sha256(parsed)
     upload_ledger: list = []
     uploaded_key = None
     commit_attempted = False
@@ -555,6 +557,7 @@ def confirm(body: dict, scope) -> dict:
         with _transaction(scope, write=False) as c:
             prior = _load_prior(c, scope, parsed)
             if prior is not None:
+                _authorize_replay(c, scope, prior)
                 return _replay_result(prior, request_hash)
             snapshot = _load_authoritative(c, scope, parsed)
             if not hmac.compare_digest(snapshot.confirmation_digest, parsed['confirmation_digest']):
@@ -583,6 +586,7 @@ def confirm(body: dict, scope) -> dict:
         with _transaction(scope, write=True) as c:
             prior = _load_prior(c, scope, parsed)
             if prior is not None:
+                _authorize_replay(c, scope, prior)
                 result = _replay_result(prior, request_hash)
                 applied = False
             else:
@@ -654,7 +658,6 @@ def confirm(body: dict, scope) -> dict:
                         new_revision,
                     ),
                 )
-                scope.stamp(c)
                 applied = True
                 commit_attempted = True
         if not applied:

@@ -76,6 +76,13 @@ class _AdoptionFixture(fixture._KnowledgeDatabaseFixture):
     def create_target(self, title='Synthetic Target', body='\ufeff# Canonical\r\nOriginal line\r\n'):
         return store.save(title, body, scope=self.scope)
 
+    def add_editor(self):
+        editor_id = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute('INSERT INTO app_users(id,username) VALUES(%s,%s)', (editor_id, 'adoption-editor-' + editor_id[:8]))
+            c.execute("INSERT INTO workspace_members VALUES(%s,%s,'editor')", (DEFAULT, editor_id))
+        return editor_id, AccessScope(Principal(editor_id, DEFAULT))
+
     def preview_body(self, artifact_id, target_id, expected_revision=1, mode='append', version=1):
         return {
             'derived_artifact_id': artifact_id,
@@ -603,6 +610,199 @@ class KnowledgeAdoptionService(_AdoptionFixture):
                 (target,),
             ).fetchone()['object_key']
         self.assertEqual(new_keys, {expected_key})
+
+    def test_replay_preupload_denies_lost_transitive_source_access_without_leak(self):
+        editor_id, editor = self.add_editor()
+        secret_title = 'RESTRICTED TRANSITIVE REPLAY SOURCE'
+        secret_body = '# Secret\nREPLAY-TRANSITIVE-MARKER-7744\n'
+        secret_source = store.save(secret_title, secret_body, scope=self.scope)
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=true WHERE id=%s', (secret_source,))
+            c.execute("INSERT INTO note_grants VALUES(%s,'user',%s)", (secret_source, editor_id))
+        base = self.publish_artifact([secret_source])
+        artifact = artifacts.publish(
+            {
+                'request_id': str(uuid.uuid4()),
+                'artifact_id': None,
+                'expected_version': 0,
+                'kind': 'summary',
+                'sources': [],
+                'dependencies': [{'artifact_id': base['id'], 'version': 1}],
+            },
+            self.scope,
+        )
+        target = self.create_target()
+        forbidden = (secret_title, 'REPLAY-TRANSITIVE-MARKER-7744', secret_source, base['id'])
+        with self.enabled():
+            digest = self.preview_digest(artifact['id'], target, 1, scope=editor)
+            body = self.confirm_body(artifact['id'], target, digest, 1)
+            first = adoption.confirm(body, editor)
+            self.assertEqual(first['revision'], 2)
+            # Authorized retry on the pre-upload replay branch still returns the prior result.
+            self.assertEqual(adoption.confirm(dict(body), editor), first)
+            with self.db() as c:
+                c.execute(
+                    "DELETE FROM note_grants WHERE note_id=%s AND subject_kind='user' AND subject_id=%s",
+                    (secret_source, editor_id),
+                )
+            before = self.snapshot()
+            objects_before = dict(self.objects)
+            with self.assertRaises(AdoptionPolicyError) as denied:
+                adoption.confirm(dict(body), AccessScope(Principal(editor_id, DEFAULT)))
+            self.assertEqual(denied.exception.status_code, 403)
+            self.assertEqual(denied.exception.code, 'write_denied')
+            self.assert_detached(denied.exception)
+            rendered = repr(denied.exception) + '\n' + ''.join(
+                traceback.format_exception(type(denied.exception), denied.exception, denied.exception.__traceback__)
+            )
+            for marker in forbidden:
+                self.assertNotIn(marker, str(denied.exception))
+                self.assertNotIn(marker, rendered)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.objects, objects_before)
+            self.assertEqual(len(before['confirmations']), 1)
+            target_note = [row for row in before['notes'] if str(row['id']) == target][0]
+            self.assertEqual(target_note['rev'], 2)
+
+    def test_replay_preupload_denies_lost_target_write_access_without_leak(self):
+        editor_id, editor = self.add_editor()
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        forbidden = ('Synthetic Target', 'Original line')
+        with self.enabled():
+            digest = self.preview_digest(artifact['id'], target, 1, scope=editor)
+            body = self.confirm_body(artifact['id'], target, digest, 1)
+            first = adoption.confirm(body, editor)
+            self.assertEqual(first['revision'], 2)
+            self.assertEqual(adoption.confirm(dict(body), editor), first)
+            with self.db() as c:
+                c.execute(
+                    "UPDATE workspace_members SET role='viewer' WHERE workspace_id=%s AND user_id=%s",
+                    (DEFAULT, editor_id),
+                )
+            before = self.snapshot()
+            objects_before = dict(self.objects)
+            with self.assertRaises(AdoptionPolicyError) as denied:
+                adoption.confirm(dict(body), AccessScope(Principal(editor_id, DEFAULT)))
+            self.assertEqual(denied.exception.status_code, 403)
+            self.assertEqual(denied.exception.code, 'write_denied')
+            self.assert_detached(denied.exception)
+            rendered = repr(denied.exception) + '\n' + ''.join(
+                traceback.format_exception(type(denied.exception), denied.exception, denied.exception.__traceback__)
+            )
+            for marker in forbidden:
+                self.assertNotIn(marker, str(denied.exception))
+                self.assertNotIn(marker, rendered)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.objects, objects_before)
+            self.assertEqual(len(before['confirmations']), 1)
+            target_note = [row for row in before['notes'] if str(row['id']) == target][0]
+            self.assertEqual(target_note['rev'], 2)
+
+    def _run_postupload_replay_race(self, deny_kind):
+        editor_id, editor = self.add_editor()
+        secret_title = 'RESTRICTED POST-UPLOAD RACE SOURCE'
+        secret_marker = 'POST-UPLOAD-RACE-SECRET-9911'
+        secret_source = None
+        forbidden = []
+        if deny_kind == 'source':
+            secret_source = store.save(secret_title, '# Secret\n' + secret_marker + '\n', scope=self.scope)
+            with self.db() as c:
+                c.execute('UPDATE notes SET restricted=true WHERE id=%s', (secret_source,))
+                c.execute("INSERT INTO note_grants VALUES(%s,'user',%s)", (secret_source, editor_id))
+            forbidden = [secret_title, secret_marker, secret_source]
+        artifact = self.publish_artifact([secret_source] if secret_source else [self.nid])
+        target = self.create_target()
+        forbidden.append('Synthetic Target')
+        with self.enabled():
+            digest = self.preview_digest(artifact['id'], target, 1, scope=editor)
+            body = self.confirm_body(artifact['id'], target, digest, 1)
+            baseline_objects = set(self.objects)
+            baseline_versions = len(self.snapshot()['versions'])
+            first_uploaded = threading.Event()
+            release_first = threading.Event()
+            lock = threading.Lock()
+            calls = {'count': 0}
+            original_upload = adoption.upload_note_object
+
+            def racing_upload(*args, **kwargs):
+                with lock:
+                    calls['count'] += 1
+                    index = calls['count']
+                uploaded = original_upload(*args, **kwargs)
+                if index == 1:
+                    first_uploaded.set()
+                    if not release_first.wait(10):
+                        raise AssertionError('post-upload race release timed out')
+                return uploaded
+
+            first_result = []
+            first_errors = []
+            second_result = []
+            second_errors = []
+
+            def submit(result_list, error_list):
+                try:
+                    result_list.append(adoption.confirm(dict(body), AccessScope(Principal(editor_id, DEFAULT))))
+                except BaseException as error:
+                    error_list.append(error)
+
+            with patch.object(adoption, 'upload_note_object', side_effect=racing_upload):
+                first_thread = threading.Thread(target=submit, args=(first_result, first_errors))
+                first_thread.start()
+                self.assertTrue(first_uploaded.wait(10), 'first confirmation never reached upload')
+                second_thread = threading.Thread(target=submit, args=(second_result, second_errors))
+                second_thread.start()
+                second_thread.join(15)
+                self.assertFalse(second_thread.is_alive())
+                self.assertEqual(second_errors, [])
+                self.assertEqual(len(second_result), 1)
+                self.assertEqual(second_result[0]['revision'], 2)
+                with self.db() as c:
+                    if deny_kind == 'source':
+                        c.execute(
+                            "DELETE FROM note_grants WHERE note_id=%s AND subject_kind='user' AND subject_id=%s",
+                            (secret_source, editor_id),
+                        )
+                    else:
+                        c.execute(
+                            "UPDATE workspace_members SET role='viewer' WHERE workspace_id=%s AND user_id=%s",
+                            (DEFAULT, editor_id),
+                        )
+                release_first.set()
+                first_thread.join(15)
+                self.assertFalse(first_thread.is_alive())
+        self.assertEqual(first_result, [])
+        self.assertEqual(len(first_errors), 1)
+        error = first_errors[0]
+        self.assertIsInstance(error, AdoptionPolicyError)
+        self.assertEqual(error.status_code, 403)
+        self.assertEqual(error.code, 'write_denied')
+        self.assert_detached(error)
+        rendered = repr(error) + '\n' + ''.join(
+            traceback.format_exception(type(error), error, error.__traceback__)
+        )
+        for marker in forbidden:
+            self.assertNotIn(marker, str(error))
+            self.assertNotIn(marker, rendered)
+        after = self.snapshot()
+        self.assertEqual(len(after['confirmations']), 1)
+        self.assertEqual(after['confirmations'][0]['result'], second_result[0])
+        target_note = [row for row in after['notes'] if str(row['id']) == target][0]
+        self.assertEqual(target_note['rev'], 2)
+        target_versions = [row for row in after['versions'] if str(row['note_id']) == target]
+        self.assertEqual(len(target_versions), 2)
+        self.assertEqual(len(after['versions']), baseline_versions + 1)
+        self.assertEqual(
+            set(self.objects) - baseline_objects,
+            {target_versions[-1]['object_key']},
+        )
+
+    def test_replay_postupload_race_denies_lost_source_access_single_mutation(self):
+        self._run_postupload_replay_race('source')
+
+    def test_replay_postupload_race_denies_lost_target_write_single_mutation(self):
+        self._run_postupload_replay_race('target')
 
     def test_upload_runs_outside_policy_lock(self):
         artifact = self.publish_artifact()
