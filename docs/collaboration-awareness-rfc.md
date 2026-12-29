@@ -3,14 +3,17 @@
 Tracking: [Awareness #46](https://github.com/Theorvane/Graphstead/issues/46)
 (parent [C2 #25](https://github.com/Theorvane/Graphstead/issues/25), closed).
 Base: `52f634ff97b01484ca1e63d6e7695cc05e9dc840` (`origin/dev`, after PR #78).
-Status: **Backend contract and pure in-memory implementation, plus per-user
-opt-out Settings UI/API and persisted preference migration 35 (PR #87), are
-implemented; the deployment gate remains default-OFF and unmounted pending WSS
-transport integration.** C2 `#25` is **CLOSED**; `#46` remains **OPEN** for live
-transport enablement. C1 WebSocket transport (`app/collaboration_transport.py`)
-is untouched and continues to reject awareness frames. Live WebSocket
-integration, independent security review, and owner enablement remain separate
-gates.
+Status: **Backend contract and pure in-memory implementation, per-user opt-out
+Settings UI/API and persisted preference migration 35 (PR #87), and the
+default-OFF WebSocket adapter mounted at
+`/api/notes/{note_id}/awareness/ws` (PR #93), are implemented; the deployment
+gate remains strictly default-OFF.** C2 `#25` is **CLOSED**; `#46` remains
+**OPEN** for live transport enablement. C1 WebSocket transport
+(`app/collaboration_transport.py`) is untouched and continues to reject
+awareness frames. Live WSS/browser/multi-worker acceptance, independent
+security review, and owner enablement remain separate gates. Section 7
+reconciles the earlier shared per-frame `POLICY_LOCK` wording with the shipped
+default-OFF worker-thread revalidation design.
 
 ## Ratified Owner Policy Decision (Item 1814 e24282)
 
@@ -43,8 +46,9 @@ gates.
 - **Settings UI toggle** for the per-user opt-out preference (shipped in PR #87).
 - **Persistent preference migration** to store the opt-out setting safely
   (migration 35 shipped in PR #87).
-- **C1/WSS integration**: transport-level awareness flag wiring, bounded send
-  timeouts, per-frame shared `POLICY_LOCK` gate, and live enablement review.
+- **C1/WSS integration**: transport-level awareness flag wiring and bounded send
+  timeouts (shipped in PR #93 as a default-OFF WebSocket adapter with
+  worker-thread revalidation; see section 7), plus live enablement review.
 - **Live browser/desktop acceptance** for multi-tab, revocation, opt-out, and
   390px/desktop flows.
 - **Frontend feature guard / SyncState wiring** (currently still default-OFF and
@@ -313,11 +317,49 @@ editor-to-viewer downgrade purge across tabs, default-OFF deployment failure,
 detached policy errors, and all-12-map reclamation. Unit tests are contract
 evidence only and do not substitute for live WebSocket/DB/browser acceptance.
 
+The default-OFF WebSocket adapter in `app/collaboration_awareness_ws.py` (PR #93)
+and its `tests/test_collaboration_awareness_ws.py` tests are in-process contract
+evidence only; they do not substitute for live acceptance.
+
 Remaining blockers before `#46` can enable live awareness (`#25` is **CLOSED**):
 
-- **#46**: explicit WSS adapter wiring (preserving C1's per-frame shared
-  `POLICY_LOCK` gate and bounded send timeouts), frontend feature-guard/SyncState
-  integration, independent security review, and multi-tab / revoke / opt-out /
-  password-change live-stack acceptance. Per-user opt-out Settings UI/API and
-  persisted preference migration 35 shipped in PR #87; the deployment gate stays
-  default-OFF until WSS transport integration is enabled.
+- **#46**: live WSS/TLS and reverse-proxy handshake acceptance, browser/desktop
+  multi-tab acceptance (opt-out, revocation, reconnect, password change, and
+  390px/desktop flows), multi-worker deployment acceptance, frontend
+  feature-guard/SyncState integration, independent security review, and explicit
+  owner enablement. Per-user opt-out Settings UI/API and persisted preference
+  migration 35 shipped in PR #87; the default-OFF WebSocket adapter shipped in
+  PR #93; the deployment gate stays default-OFF until all of these gates are
+  satisfied.
+
+## 7. Shipped Default-OFF WebSocket Adapter and POLICY_LOCK Reconciliation
+
+PR #93 ships `app/collaboration_awareness_ws.py`, mounted at
+`/api/notes/{note_id}/awareness/ws`, with `app/collaboration_transport.py`
+untouched. The deployment flag remains strictly default-OFF and reads the same
+live flag as settings GET/PUT. While OFF, every connection closes with `4403`
+before acceptance, no state is registered, and no awareness frame is sent.
+Enabling the flag also requires resolving the live acceptance gates in section 6,
+including multi-worker behavior (the in-memory registry and reconciliation are
+process-local with no cross-worker broadcast).
+
+The adapter deliberately does not hold a shared per-frame `POLICY_LOCK` across
+frame I/O; this supersedes the earlier per-frame `POLICY_LOCK` wording while
+preserving the security requirement that no frame is written without final live
+authorization and freshness checks:
+
+- All live database/authorization reads use ordinary read-only queries in worker
+  threads (`asyncio.to_thread`), never on the asyncio event loop, and never
+  acquire `POLICY_LOCK` or open a mutation transaction.
+- `POLICY_LOCK` remains strictly for short SQL-only policy reads/writes
+  (including settings preference commits and canonical write transactions); it
+  is never held across awaited socket sends, frame waits, or worker-thread calls.
+- At the send boundary, after acquiring the per-connection send lock,
+  `_send_frame` revalidates live deployment, connection/publisher activity, and
+  current session/editor/epoch/opt-out state in a worker thread outside
+  `POLICY_LOCK`. It then takes the in-memory registry lock to enforce live
+  handle, epoch/version, room-sequence, and per-connection
+  `subscription_epoch` guards before writing within the bounded send timeout.
+  Prepared snapshots filter out purged handles, queued upserts are dropped if
+  the publisher entry or handle is no longer live or the subscription epoch is
+  stale, and a replaced subscription cannot accept old-epoch frames.

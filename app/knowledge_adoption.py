@@ -256,7 +256,7 @@ def _load_prior(c, scope, parsed: dict):
     ).fetchone()
 
 
-def _authorize_replay(c, scope, prior) -> None:
+def _replay_result(c, scope, prior, request_hash: str) -> dict:
     wid = scope.principal.workspace_id
     if str(prior['workspace_id']) != wid:
         _denied('Adoption permission denied')
@@ -274,9 +274,6 @@ def _authorize_replay(c, scope, prior) -> None:
         _denied('Adoption permission denied')
     if str(prior['target_note_id']) not in set(scope.ids(c, 'write')):
         _denied('Adoption permission denied')
-
-
-def _replay_result(prior, request_hash: str) -> dict:
     if prior['status'] != 'committed':
         _raise_detached(
             AdoptionServiceError('adoption_service_unavailable', 'Adoption service unavailable', status_code=503)
@@ -557,8 +554,7 @@ def confirm(body: dict, scope) -> dict:
         with _transaction(scope, write=False) as c:
             prior = _load_prior(c, scope, parsed)
             if prior is not None:
-                _authorize_replay(c, scope, prior)
-                return _replay_result(prior, request_hash)
+                return _replay_result(c, scope, prior, request_hash)
             snapshot = _load_authoritative(c, scope, parsed)
             if not hmac.compare_digest(snapshot.confirmation_digest, parsed['confirmation_digest']):
                 _raise_detached(
@@ -586,8 +582,7 @@ def confirm(body: dict, scope) -> dict:
         with _transaction(scope, write=True) as c:
             prior = _load_prior(c, scope, parsed)
             if prior is not None:
-                _authorize_replay(c, scope, prior)
-                result = _replay_result(prior, request_hash)
+                result = _replay_result(c, scope, prior, request_hash)
                 applied = False
             else:
                 locked = _load_authoritative(c, scope, parsed)
