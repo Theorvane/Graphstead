@@ -43,6 +43,7 @@ import secrets
 from typing import Callable
 from uuid import NAMESPACE_URL, UUID, uuid5
 
+from anyio import CancelScope
 from fastapi import WebSocket, WebSocketDisconnect
 
 from . import awareness_api
@@ -333,7 +334,8 @@ async def _blocking(function, *args):
         # A read query started before disconnect should settle before teardown;
         # Python worker threads cannot be interrupted by task cancellation.
         try:
-            await task
+            with CancelScope(shield=True):
+                await task
         finally:
             raise
 
@@ -513,7 +515,9 @@ class AwarenessWebSocketRuntime:
             return
         record.closing = True
         record.subscribed = False
-        await self._cleanup_record(record)
+        # ASGI cancellation can recur at every await, including lock acquisition.
+        with CancelScope(shield=True):
+            await self._cleanup_record(record)
         if error_code is not None:
             safe_code = error_code if error_code in VALID_ERROR_CODES else "unauthorized"
             await self._send_control(record, {"type": "error", "code": safe_code})

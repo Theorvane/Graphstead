@@ -19,6 +19,7 @@ from unittest.mock import patch
 from uuid import UUID
 
 import httpx
+from anyio import CancelScope
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -1259,6 +1260,24 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(event["seq"], 2)
             self.assertEqual(event["participant"]["display_name"], "Fresh")
             self.assertIsNone(alice.closed_code)
+
+    async def test_cancelled_socket_scope_still_completes_disconnect_cleanup(self):
+        alice, _, _ = await self.connect_and_snapshot("alice-1")
+        alice.send_text(json.dumps(valid_frame()))
+        await alice.recv_json()
+        record = next(iter(self.runtime.connections.values()))
+        to_thread = asyncio.to_thread
+
+        async def delayed_dispatch(function, *args):
+            # Let cancellation reach the waiter before the worker starts.
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            return await to_thread(function, *args)
+
+        with patch.object(asyncio, "to_thread", delayed_dispatch), CancelScope() as scope:
+            scope.cancel()
+            await self.runtime.terminate(record.connection_id)
+        self.assert_registry_clean()
 
     async def test_delayed_refresh_concurrent_with_terminate_leaves_no_orphans(self):
         alice, server_task, _ = await self.connect_and_snapshot("alice-1", NOTE_1)
