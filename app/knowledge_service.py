@@ -1,6 +1,6 @@
 """Scoped status/control for the existing outbox. No artifact payload exposure."""
 from fastapi import HTTPException
-from .store import db
+from .store import REQUEUE_IF_UNCLAIMED, db
 from .workspace_migration import POLICY_LOCK
 from .domain.knowledge import state, MAX_ATTEMPTS
 
@@ -38,7 +38,7 @@ def control(nid, action, expected, scope):
             raise HTTPException(409, 'Revision changed; retry request')
         if action == 'retry':
             c.execute('''INSERT INTO jobs(note_id,wanted) VALUES(%s,%s) ON CONFLICT(note_id)
-              DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL,cancelled=false''', (nid, expected))
+              DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL,cancelled=false''' + REQUEUE_IF_UNCLAIMED, (nid, expected))
         else:
             c.execute("UPDATE jobs SET cancelled=true,error='cancelled' WHERE note_id=%s AND wanted=%s", (nid, expected))
         scope.stamp(c)

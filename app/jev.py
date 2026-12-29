@@ -6,7 +6,7 @@ No credential discovery, token copying, redirects, automatic retry, or response 
 import json,math,os,pathlib,stat
 import httpx
 from fastapi import HTTPException
-from .store import db
+from .store import REQUEUE_IF_UNCLAIMED, db
 ENDPOINT='https://jev.sanhouse.kr/v1/decisions'
 CONTRACT='choice-index-v1'
 class Unavailable(Exception):pass
@@ -33,7 +33,7 @@ def settings(body):
     with db() as c:
         if not c.execute('UPDATE jev_settings SET enabled=%s,blocked=false,rev=rev+1 WHERE id=1 AND rev=%s RETURNING rev',(body['enabled'],body.get('rev'))).fetchone():raise HTTPException(409,'Jev settings changed')
         if not body['enabled']:c.execute('UPDATE source_egress SET enabled=false,rev=rev+1 WHERE enabled')
-        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
+        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL' + REQUEUE_IF_UNCLAIMED)
     return status()
 def consent(source_id,body):
     if body.get('confirm')!='ALLOW_SOURCE_EGRESS' or not isinstance(body.get('enabled'),bool):raise ValueError('Explicit source egress confirmation required')
@@ -41,7 +41,7 @@ def consent(source_id,body):
         cfg=c.execute('SELECT * FROM jev_settings WHERE id=1 FOR SHARE').fetchone()
         if body['enabled'] and (not cfg['enabled'] or not configured() or cfg['blocked']):raise HTTPException(409,'Configure and enable Jev before source egress')
         if not c.execute('UPDATE source_egress SET enabled=%s,rev=rev+1 WHERE source_id=%s AND rev=%s RETURNING rev',(body['enabled'],source_id,body.get('rev'))).fetchone():raise HTTPException(409,'Source consent changed or unknown source')
-        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE source_id=%s ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL',(source_id,))
+        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE source_id=%s ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL' + REQUEUE_IF_UNCLAIMED,(source_id,))
     return status()
 def payload(state,instruction,options):
     if not isinstance(instruction,str) or not instruction.strip() or not 2<=len(options)<=12 or len(set(options))!=len(options):raise ValueError('Invalid Choice question')

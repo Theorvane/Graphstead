@@ -37,7 +37,7 @@ from psycopg.errors import UniqueViolation
 from .store import (
     db, graph, initialize, save, reindex, embed, vector, normalize, s3, title_ok,
     s3_client, upload_note_object, commit_uploaded_note, cleanup_note_objects,
-    log_storage_timing, log_ambiguous_commit,
+    log_storage_timing, log_ambiguous_commit, REQUEUE_IF_UNCLAIMED,
 )
 
 @contextlib.asynccontextmanager
@@ -420,14 +420,14 @@ def global_owner(row):
 def status(row=Depends(current)):
     ids=row['scope'].ids()
     with db() as c:
-        jobs=c.execute("SELECT note_id,wanted,attempts,CASE WHEN error IS NOT NULL THEN 'projection_failed' END AS error,next_try,cancelled,attempts>=6 AS dead_letter FROM jobs WHERE note_id=ANY(%s::uuid[]) ORDER BY next_try LIMIT 100",(ids,)).fetchall()
+        jobs=c.execute("SELECT note_id,wanted,attempts,CASE WHEN error IS NOT NULL AND NOT starts_with(error,'claim:') THEN 'projection_failed' END AS error,next_try,cancelled,attempts>=6 AS dead_letter FROM jobs WHERE note_id=ANY(%s::uuid[]) ORDER BY next_try LIMIT 100",(ids,)).fetchall()
         n=c.execute('SELECT count(*) AS total,count(*) FILTER(WHERE indexed=rev) AS indexed FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[])',(ids,)).fetchone()
     return {**n,'jobs':jobs,'embedding':'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (local CPU)','revision':os.getenv('SOURCE_REVISION','development')}
 @app.post('/api/reindex')
 def rebuild(row=Depends(write_guard)):
     with mutation(row['scope'],False) as c:
         row['scope'].can_create(c)
-        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE id=ANY(%s::uuid[]) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL',(row['scope'].ids(c,'write'),))
+        c.execute("INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE id=ANY(%s::uuid[]) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL" + REQUEUE_IF_UNCLAIMED,(row['scope'].ids(c,'write'),))
     return {'ok':True}
 
 @app.get('/api/notes/{nid}/knowledge')
@@ -664,7 +664,7 @@ async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
                     for note_id,t,b,_client,key in staged
                 ]
                 if c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
-                    c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
+                    c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL' + REQUEUE_IF_UNCLAIMED)
                 scope.stamp(c)
                 commit_attempted=True
         finally:
