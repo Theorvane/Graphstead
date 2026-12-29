@@ -621,6 +621,8 @@ export const en: TranslationResources = {
     dimensionInvalidError: "Dimension must be a positive whole number up to 16384.",
     encryptionKeyUnavailable:
       "The server encryption key (GRAPHSTEAD_LLM_KEY) is not configured. Existing settings were not changed.",
+    credentialUnreadable:
+      "The stored embedding API key cannot be decrypted with the current server key. Enter a replacement key, configure GRAPHSTEAD_LLM_KEY_PREVIOUS with the previous key, or switch to Local MiniLM. Existing settings were not changed.",
     invalidConfiguration: "Check the provider, base URL, model, dimension, and API key.",
     endpointBlocked: "This base URL is blocked by SSRF or allowlist rules.",
     baseUrlInvalid: "Enter a valid HTTPS base URL with no path or /v1 only.",
@@ -628,6 +630,69 @@ export const en: TranslationResources = {
     modelInvalid: "Enter a valid model identifier up to 128 characters.",
     saveFailed: "Could not save embedding settings.",
     noLiveCallNote: "Configuration only: no external embedding request is sent from this page.",
+  },
+  adoption: {
+    sectionTitle: "Derived adoption preview",
+    heading: "Review derived adoption",
+    description:
+      "Derived knowledge inherits source document permissions and never broadens access. Nothing is applied until you review the diff and explicitly confirm.",
+    unavailableHeading: "Derived adoption is off",
+    unavailableBody:
+      "Derived adoption is disabled in this deployment. No preview, confirmation, or write request is sent.",
+    unavailable404:
+      "Derived adoption returned 404 because it is disabled in this deployment. Nothing was applied.",
+    permissionsLabel: "Source-inherited permissions",
+    permissionsBody:
+      "Only people who can read every inherited source can see this derived proposal. Source access is checked live, and restricted sources are never named or counted here.",
+    inheritedSources: "Accessible inherited sources",
+    noAccessibleSources: "No inherited source names are available to display.",
+    restrictedHidden: "Restricted or inaccessible sources are not shown or counted.",
+    canonicalHeading: "Canonical Markdown (current)",
+    derivedHeading: "Derived proposal (not applied)",
+    canonicalEmpty: "No removed canonical lines are shown in this diff.",
+    derivedEmpty: "No added derived lines are shown in this diff.",
+    diffHeading: "Reviewable diff",
+    diffDescription:
+      "Removed canonical lines and added derived lines are separated. Applying this proposal keeps manual annotations untouched.",
+    manualHeading: "Manual annotations preserved",
+    manualBody:
+      "Manual tags, categories, related links, and suppressions stay untouched at revision {{rev}}.",
+    manualTags: "Manual tags",
+    manualCategories: "Manual categories",
+    manualNone: "None",
+    markersLabel: "Encoding and line-ending safeguards",
+    markerBom: "UTF-8 BOM: {{state}}",
+    markerPreserved: "preserved",
+    markerChanged: "not preserved",
+    markerLineEnding: "Line ending: {{ending}}",
+    markerFinalNewline: "Final newline: {{state}}",
+    markerYes: "yes",
+    markerNo: "no",
+    staleBanner:
+      "This preview is stale. Refresh the preview before confirming; the target revision changed.",
+    staleTargetMismatch:
+      "This preview targets revision {{expected}}, but the current revision is {{current}}.",
+    targetHeading: "Target page",
+    targetMeta: "{{title}} · expected revision {{rev}} · mode {{mode}}",
+    targetUntitled: "Untitled target",
+    confirmHeading: "Explicit confirmation",
+    confirmCheckbox:
+      "I reviewed the canonical Markdown, the derived proposal, and the inherited source permissions. I confirm this proposal should be submitted for adoption.",
+    confirmButton: "Confirm and submit adoption",
+    confirmPending: "Submitting confirmation…",
+    confirmNote:
+      "Confirmation sends only this reviewed proposal digest and expected revision. It never applies on render or automatically.",
+    digestLabel: "Proposal digest",
+    unsupported:
+      "This proposal cannot be confirmed because it is missing a human confirmation requirement, a reviewed digest, or safe manual-annotation guarantees.",
+    confirmedStatus: "Adoption confirmation submitted.",
+    confirmForbidden: "You no longer have permission to confirm this proposal.",
+    confirmStale:
+      "The target revision or proposal digest changed. Refresh the preview before confirming.",
+    confirmMissing: "This adoption preview is no longer available.",
+    confirmConflict:
+      "The proposal could not be confirmed because its preconditions changed. Refresh the preview and try again.",
+    confirmFailed: "Could not submit the adoption confirmation.",
   },
   awareness: {
     heading: "Awareness",

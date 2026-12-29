@@ -613,6 +613,8 @@ export const ko = {
     dimensionInvalidError: "차원은 1부터 16384까지의 양의 정수여야 합니다.",
     encryptionKeyUnavailable:
       "서버 암호화 키(GRAPHSTEAD_LLM_KEY)가 설정되지 않았습니다. 기존 설정은 변경되지 않았습니다.",
+    credentialUnreadable:
+      "저장된 임베딩 API 키를 현재 서버 키로 복호화할 수 없습니다. 새 키를 입력하거나, 이전 키를 GRAPHSTEAD_LLM_KEY_PREVIOUS에 설정하거나, 로컬 MiniLM으로 전환하세요. 기존 설정은 변경되지 않았습니다.",
     invalidConfiguration: "공급자, 기본 URL, 모델, 차원과 API 키를 확인하세요.",
     endpointBlocked: "이 기본 URL은 SSRF 또는 허용 목록 규칙으로 차단됩니다.",
     baseUrlInvalid: "경로가 없거나 /v1만 있는 올바른 HTTPS 기본 URL을 입력하세요.",
@@ -620,6 +622,68 @@ export const ko = {
     modelInvalid: "128자 이하의 올바른 모델 식별자를 입력하세요.",
     saveFailed: "임베딩 설정을 저장하지 못했습니다.",
     noLiveCallNote: "설정만 저장합니다. 이 화면에서는 외부 임베딩 요청을 보내지 않습니다.",
+  },
+  adoption: {
+    sectionTitle: "파생 채택 미리보기",
+    heading: "파생 채택 검토",
+    description:
+      "파생 지식은 원본 문서의 권한을 상속하며 접근 권한을 넓히지 않습니다. 차이를 검토하고 명시적으로 확인하기 전까지는 아무것도 적용되지 않습니다.",
+    unavailableHeading: "파생 채택 꺼짐",
+    unavailableBody:
+      "이 배포에서는 파생 채택이 비활성화되어 있습니다. 미리보기, 확인 또는 쓰기 요청을 보내지 않습니다.",
+    unavailable404:
+      "이 배포에서 파생 채택이 비활성화되어 404가 반환되었습니다. 아무것도 적용되지 않았습니다.",
+    permissionsLabel: "원본 상속 권한",
+    permissionsBody:
+      "상속된 모든 원본을 읽을 수 있는 사람만 이 파생 제안을 볼 수 있습니다. 원본 접근은 실시간으로 확인되며, 제한된 원본은 여기에 이름이나 개수로 표시되지 않습니다.",
+    inheritedSources: "접근 가능한 상속 원본",
+    noAccessibleSources: "표시할 수 있는 상속 원본 이름이 없습니다.",
+    restrictedHidden: "제한되거나 접근할 수 없는 원본은 표시하거나 집계하지 않습니다.",
+    canonicalHeading: "정규 Markdown (현재)",
+    derivedHeading: "파생 제안 (미적용)",
+    canonicalEmpty: "이 차이에 표시할 제거된 정규 줄이 없습니다.",
+    derivedEmpty: "이 차이에 표시할 추가된 파생 줄이 없습니다.",
+    diffHeading: "검토 가능한 차이",
+    diffDescription:
+      "제거된 정규 줄과 추가된 파생 줄을 분리해 표시합니다. 이 제안을 적용해도 수동 주석은 변경되지 않습니다.",
+    manualHeading: "수동 주석 보존",
+    manualBody: "수동 태그, 분류, 관련 링크와 숨김 규칙은 버전 {{rev}}에서 그대로 유지됩니다.",
+    manualTags: "수동 태그",
+    manualCategories: "수동 분류",
+    manualNone: "없음",
+    markersLabel: "인코딩 및 줄바꿈 보호 설정",
+    markerBom: "UTF-8 BOM: {{state}}",
+    markerPreserved: "보존됨",
+    markerChanged: "보존되지 않음",
+    markerLineEnding: "줄바꿈: {{ending}}",
+    markerFinalNewline: "마지막 줄바꿈: {{state}}",
+    markerYes: "있음",
+    markerNo: "없음",
+    staleBanner:
+      "이 미리보기는 오래되었습니다. 대상 버전이 바뀌었으므로 확인하기 전에 미리보기를 새로고침하세요.",
+    staleTargetMismatch:
+      "이 미리보기는 버전 {{expected}}을 대상으로 하지만 현재 버전은 {{current}}입니다.",
+    targetHeading: "대상 문서",
+    targetMeta: "{{title}} · 예상 버전 {{rev}} · 모드 {{mode}}",
+    targetUntitled: "제목 없는 대상",
+    confirmHeading: "명시적 확인",
+    confirmCheckbox:
+      "정규 Markdown, 파생 제안 및 원본 상속 권한을 검토했습니다. 이 제안을 채택용으로 제출하는 것을 확인합니다.",
+    confirmButton: "확인 후 채택 제출",
+    confirmPending: "확인 제출 중…",
+    confirmNote:
+      "확인 시 검토된 제안 다이제스트와 예상 버전만 전송합니다. 렌더링 시나 자동으로 적용하지 않습니다.",
+    digestLabel: "제안 다이제스트",
+    unsupported:
+      "사람 확인 요구 사항, 검토된 다이제스트 또는 안전한 수동 주석 보장이 없어 이 제안을 확인할 수 없습니다.",
+    confirmedStatus: "채택 확인을 제출했습니다.",
+    confirmForbidden: "이 제안을 확인할 권한이 더 이상 없습니다.",
+    confirmStale:
+      "대상 버전 또는 제안 다이제스트가 변경되었습니다. 확인하기 전에 미리보기를 새로고침하세요.",
+    confirmMissing: "이 채택 미리보기를 더 이상 사용할 수 없습니다.",
+    confirmConflict:
+      "사전 조건이 변경되어 제안을 확인할 수 없습니다. 미리보기를 새로고침한 뒤 다시 시도하세요.",
+    confirmFailed: "채택 확인을 제출하지 못했습니다.",
   },
   awareness: {
     heading: "프레즌스",

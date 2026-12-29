@@ -45,6 +45,8 @@ try {
         const errors = [];
         page.on("pageerror", (error) => errors.push(error.message));
         const puts = [];
+        let nextGetError = null;
+        let nextPutError = null;
         let state = embeddingState();
         const wid = "00000000-0000-0000-0000-000000000001";
         const note = {
@@ -75,9 +77,19 @@ try {
             });
           }
           if (api === "/settings/embedding" && req.method() === "GET") {
+            if (nextGetError) {
+              const failure = nextGetError;
+              nextGetError = null;
+              return route.fulfill({ status: failure.status, json: { detail: failure.detail } });
+            }
             return route.fulfill({ json: state });
           }
           if (api === "/settings/embedding" && req.method() === "PUT") {
+            if (nextPutError) {
+              const failure = nextPutError;
+              nextPutError = null;
+              return route.fulfill({ status: failure.status, json: { detail: failure.detail } });
+            }
             const body = req.postDataJSON();
             puts.push(body);
             const external = body.backend === "external_api";
@@ -170,9 +182,8 @@ try {
           };
           return route.fulfill({ json: responses[api] ?? [] });
         });
-        try {
-          await page.goto("https://example.invalid/?workspace=" + wid + "&note=a");
-          await page.locator("#note-title").waitFor();
+        const tabName = lang === "ko" ? "임베딩" : "Embeddings";
+        async function openSettingsSection() {
           if (width === 390 && !(await page.locator(".drawer").isVisible())) {
             await page.locator("[data-sidebar-toggle=true]:visible").first().click();
           }
@@ -184,13 +195,18 @@ try {
             .filter({ hasText: lang === "ko" ? "설정" : "Settings" })
             .click();
           await page.locator(".settings-dialog, .settings-dlg").first().waitFor();
-          const tabName = lang === "ko" ? "임베딩" : "Embeddings";
           await page
             .locator('.settings-tabs [role="tab"]')
             .filter({ hasText: tabName })
             .click();
-          const section = page.locator(".embedding-settings");
-          await section.waitFor();
+          const opened = page.locator(".embedding-settings");
+          await opened.waitFor();
+          return opened;
+        }
+        try {
+          await page.goto("https://example.invalid/?workspace=" + wid + "&note=a");
+          await page.locator("#note-title").waitFor();
+          const section = await openSettingsSection();
           assert.equal(await page.locator('input[value="minilm"]').isChecked(), true);
           assert.equal(await page.locator('input[value="external_api"]').isChecked(), false);
           const toggle = section.locator('.embedding-toggle-row [role="switch"]');
@@ -242,6 +258,58 @@ try {
             await section.locator(".embedding-key-badge").getAttribute("data-embedding-key-state"),
             lang === "ko" ? "저장됨" : "Saved",
           );
+          // 503 llm_credential_unreadable means the stored envelope cannot be
+          // decrypted with the current key, not that the server key is missing.
+          nextPutError = { status: 503, detail: "llm_credential_unreadable" };
+          await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.url().endsWith("/api/settings/embedding") &&
+                response.request().method() === "PUT" &&
+                response.status() === 503,
+            ),
+            saveButton.click(),
+          ]);
+          const unreadableError = section.locator(".embedding-error[role='alert']");
+          await unreadableError.waitFor();
+          const unreadableText = await unreadableError.innerText();
+          if (lang === "ko") {
+            assert.ok(unreadableText.includes("복호화할 수 없습니다"), unreadableText);
+            assert.ok(unreadableText.includes("GRAPHSTEAD_LLM_KEY_PREVIOUS"), unreadableText);
+            assert.ok(unreadableText.includes("로컬 MiniLM"), unreadableText);
+            assert.equal(unreadableText.includes("설정되지 않았습니다"), false, unreadableText);
+          } else {
+            assert.ok(unreadableText.includes("cannot be decrypted"), unreadableText);
+            assert.ok(unreadableText.includes("GRAPHSTEAD_LLM_KEY_PREVIOUS"), unreadableText);
+            assert.ok(unreadableText.includes("Local MiniLM"), unreadableText);
+            assert.equal(unreadableText.includes("is not configured"), false, unreadableText);
+          }
+          assert.equal(puts.length, 1);
+          assert.equal(await keyInput.inputValue(), "");
+          assert.equal(
+            await section.locator(".embedding-key-badge").getAttribute("data-embedding-key-state"),
+            lang === "ko" ? "저장됨" : "Saved",
+          );
+          // Missing/malformed server key keeps its distinct copy.
+          nextPutError = { status: 503, detail: "llm_encryption_key_unavailable" };
+          await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.url().endsWith("/api/settings/embedding") &&
+                response.request().method() === "PUT" &&
+                response.status() === 503,
+            ),
+            saveButton.click(),
+          ]);
+          await unreadableError.waitFor();
+          const missingKeyText = await unreadableError.innerText();
+          if (lang === "ko") {
+            assert.ok(missingKeyText.includes("설정되지 않았습니다"), missingKeyText);
+          } else {
+            assert.ok(missingKeyText.includes("is not configured"), missingKeyText);
+          }
+          assert.equal(missingKeyText.includes("GRAPHSTEAD_LLM_KEY_PREVIOUS"), false, missingKeyText);
+          assert.equal(puts.length, 1);
           // Clear now discards only unsaved input, leaving the stored key reusable.
           await keyInput.fill("synthetic-unsaved-replacement");
           assert.equal(
@@ -293,6 +361,41 @@ try {
             ),
             true,
           );
+          // GET 503 embedding_settings_unreadable keeps the generic load-failure
+          // copy instead of claiming GRAPHSTEAD_LLM_KEY is missing.
+          await page.keyboard.press("Escape");
+          await page.locator(".settings-dialog, .settings-dlg").first().waitFor({ state: "hidden" });
+          nextGetError = { status: 503, detail: "embedding_settings_unreadable" };
+          const unreadableSection = await openSettingsSection();
+          const genericLoadError = unreadableSection.locator(".embedding-error[role='alert']");
+          await genericLoadError.waitFor();
+          assert.equal(
+            await genericLoadError.innerText(),
+            lang === "ko"
+              ? "임베딩 설정을 불러오지 못했습니다."
+              : "Could not load embedding settings.",
+          );
+          assert.equal(
+            (await genericLoadError.innerText()).includes("GRAPHSTEAD_LLM_KEY"),
+            false,
+          );
+          // GET llm_credential_unreadable remains distinct from missing master key.
+          await page.keyboard.press("Escape");
+          await page.locator(".settings-dialog, .settings-dlg").first().waitFor({ state: "hidden" });
+          nextGetError = { status: 503, detail: "llm_credential_unreadable" };
+          const credentialSection = await openSettingsSection();
+          const credentialError = credentialSection.locator(".embedding-error[role='alert']");
+          await credentialError.waitFor();
+          const credentialLoadText = await credentialError.innerText();
+          if (lang === "ko") {
+            assert.ok(credentialLoadText.includes("복호화할 수 없습니다"), credentialLoadText);
+            assert.ok(credentialLoadText.includes("GRAPHSTEAD_LLM_KEY_PREVIOUS"), credentialLoadText);
+            assert.equal(credentialLoadText.includes("설정되지 않았습니다"), false, credentialLoadText);
+          } else {
+            assert.ok(credentialLoadText.includes("cannot be decrypted"), credentialLoadText);
+            assert.ok(credentialLoadText.includes("GRAPHSTEAD_LLM_KEY_PREVIOUS"), credentialLoadText);
+            assert.equal(credentialLoadText.includes("is not configured"), false, credentialLoadText);
+          }
           assert.equal(await page.locator("body").innerText().then((text) => text.includes(secret)), false);
           assert.equal(
             await page.evaluate(() => JSON.stringify(localStorage).includes("synthetic-browser-secret-key")),
