@@ -1824,22 +1824,6 @@ async function heldStreamCheck(width, ko, theme) {
       const liveHeight = await l(".agent-steps-toggle").evaluate((el) => el.getBoundingClientRect().height);
       assert.ok(liveHeight >= 44 - 0.5, "mobile live toggle tap target");
     }
-    if (reduced) {
-      const motion = await liveBox.evaluate((el) => {
-        const box = getComputedStyle(el);
-        const chevron = el.querySelector(".agent-steps-chevron .ic");
-        const running = el.querySelector(".agent-step-running .agent-step-status .ic");
-        return {
-          boxAnimation: box.animationName,
-          chevronTransition: chevron ? getComputedStyle(chevron).transitionDuration : "0s",
-          runningAnimation: running ? getComputedStyle(running).animationName : "none",
-        };
-      });
-      assert.equal(motion.boxAnimation, "none");
-      assert.equal(motion.chevronTransition, "0s");
-      assert.equal(motion.runningAnimation, "none");
-    }
-
     await held.pushText(
       rec({
         type: "step_start",
@@ -1854,6 +1838,25 @@ async function heldStreamCheck(width, ko, theme) {
       }),
     );
     await l('[data-live-id="1"]').waitFor();
+    const motion = await liveBox.evaluate((el) => {
+      const box = getComputedStyle(el);
+      const chevron = el.querySelector(".agent-steps-chevron .ic");
+      const running = el.querySelector(".agent-step-status.agent-step-running .ic");
+      return {
+        hasRunning: Boolean(running),
+        boxAnimation: box.animationName,
+        chevronTransition: chevron ? getComputedStyle(chevron).transitionDuration : "0s",
+        runningAnimation: running ? getComputedStyle(running).animationName : null,
+      };
+    });
+    assert.equal(motion.hasRunning, true, "running icon element must exist after step_start");
+    if (reduced) {
+      assert.equal(motion.boxAnimation, "none");
+      assert.equal(motion.chevronTransition, "0s");
+      assert.equal(motion.runningAnimation, "none");
+    } else {
+      assert.equal(motion.runningAnimation, "agent-live-pulse", "running icon pulses when motion enabled");
+    }
     assert.equal(await page.locator(".agent-step-row").count(), 1);
     assert.equal(
       (await l('[data-live-id="1"] .agent-step-label').innerText()).trim(),

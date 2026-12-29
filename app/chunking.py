@@ -7,9 +7,23 @@ VERSION = 'markdown-sections-v2'
 
 _FENCE_OPEN_RE = re.compile(r'^[ \t]{0,3}(`{3,}|~{3,})')
 _FENCE_CLOSE_RE = re.compile(r'^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$')
-_HEADING_RE = re.compile(r'^[ \t]{0,3}#{1,6}[ \t]+(.+?)[ \t]*$')
+_ATX_OPEN_RE = re.compile(r'^[ \t]{0,3}#{1,6}[ \t]+')
 _TASK_LINE_RE = re.compile(r'^\s*[-*][ \t]+\[([ xX])\][ \t]+(.+)$')
-_TRAILING_ATX_RE = re.compile(r'[ \t]+#+$')
+
+
+def _parse_heading(text):
+    """Parse one ATX heading name linearly without regex backtracking."""
+    match = _ATX_OPEN_RE.match(text)
+    if not match:
+        return None
+    name = text[match.end():].rstrip(' \t')
+    run_start = len(name)
+    while run_start > 0 and name[run_start - 1] == '#':
+        run_start -= 1
+    if run_start < len(name) and (run_start == 0 or name[run_start - 1] in ' \t'):
+        name = name[:run_start].rstrip(' \t')
+    name = name.strip()
+    return name or None
 
 
 def slug(text):
@@ -70,12 +84,10 @@ def classify_lines(body):
             fence = (match.group(1)[0], len(match.group(1)))
             entries.append({'raw': raw, 'text': text, 'kind': 'fence', 'heading': None})
             continue
-        heading = _HEADING_RE.match(text)
-        if heading:
-            name = _TRAILING_ATX_RE.sub('', heading.group(1)).strip()
-            if name:
-                entries.append({'raw': raw, 'text': text, 'kind': 'heading', 'heading': name})
-                continue
+        name = _parse_heading(text)
+        if name:
+            entries.append({'raw': raw, 'text': text, 'kind': 'heading', 'heading': name})
+            continue
         kind = 'prose' if text.strip() else 'blank'
         entries.append({'raw': raw, 'text': text, 'kind': kind, 'heading': None})
     return entries

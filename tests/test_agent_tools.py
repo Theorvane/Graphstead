@@ -1257,3 +1257,210 @@ class AgentTools(unittest.TestCase):
         }])
         self.assertNotIn('target', rows[0])
         self.assertNotIn(uid, json.dumps(rows))
+
+    def test_failed_and_mixed_proposal_batches_suppress_reasoning(self):
+        cfg = {'kind': 'openai', 'base_url': 'https://api.openai.com/v1', 'model': 'gpt-6.2-sol',
+               'api_key': '', 'reasoning_effort': None}
+        marker = 'DraftProposalTitleMarker'
+        reasoning = {'type': 'reasoning', 'id': 'rs_prop', 'summary': [
+            {'type': 'summary_text', 'text': f'Considering {marker}.'},
+        ]}
+        list_call = {'call_id': 'c_list', 'name': 'list_notes', 'arguments': '{"limit":1,"query":null}'}
+        bad_proposal = {'call_id': 'c_bad_prop', 'name': 'create_page', 'arguments': '{}'}
+        # Failed create_page (invalid_arguments) suppresses current and later reasoning.
+        progress = self._recording_progress()
+        ctx = self._ctx_with_bounds([], role='editor', durable=True, user_prompt='create note')
+        ctx.progress = progress
+        with patch.object(api, 'db', lambda: nullcontext(object())), \
+                patch.object(api, '_check_sources'), \
+                patch.object(api, '_responses_turn', side_effect=[
+                    {'tool_calls': [list_call], 'output': [
+                        reasoning, {'type': 'function_call', 'status': 'completed', **list_call}]},
+                    {'tool_calls': [bad_proposal], 'output': [
+                        reasoning, {'type': 'function_call', 'status': 'completed', **bad_proposal}]},
+                    {'text': 'Please provide a title.', 'output': [reasoning]},
+                ]):
+            ctx._current_bounds = Mock(return_value=[])
+            reply, err, _ = api._run_tool_loop(
+                cfg, 'sys', 'create note', ctx, time.monotonic() + 30, [])
+        self.assertIsNone(err)
+        self.assertEqual(reply, 'Please provide a title.')
+        self.assertTrue(ctx.suppress_reasoning)
+        self.assertNotIn('reasoning', [step['tool'] for step in ctx.steps])
+        self.assertNotIn(marker, json.dumps(ctx.steps))
+        self.assertNotIn(marker, json.dumps(progress.events, ensure_ascii=False, default=list))
+        # Mixed batch containing a proposal call strips prior reasoning and exits mixed_batch.
+        ctx2 = self._ctx_with_bounds([], role='editor', durable=True, user_prompt='create note')
+        ctx2._current_bounds = Mock(return_value=[])
+        mixed_prop = {'call_id': 'c_mix_prop', 'name': 'create_page', 'arguments': '{}'}
+        mixed_list = {'call_id': 'c_mix_list', 'name': 'list_notes', 'arguments': '{"limit":1,"query":null}'}
+        with patch.object(api, 'db', lambda: nullcontext(object())), \
+                patch.object(api, '_check_sources'), \
+                patch.object(api, '_responses_turn', side_effect=[
+                    {'tool_calls': [list_call], 'output': [
+                        reasoning, {'type': 'function_call', 'status': 'completed', **list_call}]},
+                    {'tool_calls': [mixed_list, mixed_prop], 'output': [
+                        reasoning,
+                        {'type': 'function_call', 'status': 'completed', **mixed_list},
+                        {'type': 'function_call', 'status': 'completed', **mixed_prop},
+                    ]},
+                ]):
+            res = api._run_tool_loop(
+                cfg, 'sys', 'create note', ctx2, time.monotonic() + 30, [])
+        self.assertEqual(res, (None, 'mixed_batch', False))
+        self.assertTrue(ctx2.suppress_reasoning)
+        self.assertNotIn('reasoning', [step['tool'] for step in ctx2.steps])
+        self.assertNotIn(marker, json.dumps(ctx2.steps))
+
+    def test_improve_rejects_output_text_only_and_non_assistant_messages(self):
+        from fastapi import FastAPI
+        from contextlib import contextmanager
+        note_id = '00000000-0000-0000-0000-000000000078'
+        cases = [
+            ('empty_output', {'status': 'completed', 'output': [], 'output_text': 'aggregate only'}),
+            ('reasoning_only', {
+                'status': 'completed',
+                'output': [{'type': 'reasoning', 'id': 'rs_only', 'summary': [
+                    {'type': 'summary_text', 'text': 'thinking'}]}],
+                'output_text': 'aggregate only',
+            }),
+            ('user_role_message', {
+                'status': 'completed',
+                'output': [{
+                    'type': 'message', 'id': 'msg_user', 'role': 'user', 'status': 'completed',
+                    'content': [{'type': 'output_text', 'text': 'not assistant text'}],
+                }],
+            }),
+        ]
+        client = httpx.AsyncClient
+
+        class Conn:
+            def execute(self, *args, **kwargs):
+                return Mock(fetchall=Mock(return_value=[]), fetchone=Mock(return_value=None))
+
+        @contextmanager
+        def fake_db():
+            yield Conn()
+
+        app = FastAPI()
+        api.register_agent_api(app, lambda: None, lambda: None)
+        route = next(r.endpoint for r in app.routes if getattr(r, 'name', '') == 'run_agent')
+        scope = Mock()
+        scope.state = None
+        scope.principal = Mock(user_id='user-1', workspace_id='ws-1')
+        cfg = {
+            'kind': 'openai', 'base_url': 'https://api.openai.com/v1',
+            'model': 'gpt-6.2-sol', 'api_key': '', 'reasoning_effort': None,
+            'config_id': None,
+        }
+        for name, payload in cases:
+            with self.subTest(case=name):
+                body = json.dumps(payload).encode()
+                with patch.object(api, 'db', fake_db), \
+                        patch.object(api, '_local_ids', return_value=[note_id]), \
+                        patch.object(api, '_read_user_settings', return_value=cfg), \
+                        patch.object(api, '_require_endpoint_access'), \
+                        patch.object(api, '_select_model', return_value=cfg), \
+                        patch.object(api, '_check_sources'), \
+                        patch.object(api.read_service, 'read_note', return_value={
+                            'id': note_id, 'title': 'Title', 'body': 'Saved body', 'rev': 1}), \
+                        patch.object(api, '_pinned_targets', return_value=([
+                            httpx.URL('https://api.openai.com/v1/responses')], {})), \
+                        patch.object(httpx, 'AsyncClient', side_effect=lambda **kw: client(
+                            transport=httpx.MockTransport(
+                                lambda req, b=body: httpx.Response(200, stream=httpx.ByteStream(b))
+                            ), **kw)):
+                    result = asyncio.run(route(
+                        {'scope': 'note', 'note_id': note_id, 'prompt': 'Polish this',
+                         'action': 'improve', 'engine': 'llm', 'lang': 'en'},
+                        {'scope': scope},
+                    ))
+                self.assertEqual(result['mode'], 'local_rag')
+                self.assertFalse(result['replace_allowed'])
+
+    def test_http_error_classification_guards_5xx_and_allows_400_tool_unsupported(self):
+        client = httpx.AsyncClient
+        tool_payload = {'tools': [{'type': 'function', 'name': 'list_notes'}]}
+        for status in (500, 503):
+            raw = json.dumps({'error': {'message': 'Tools are not available'}}).encode()
+            self.assertEqual(api._classify_http_error(status, raw, tool_payload), 'provider')
+            self.assertEqual(
+                api._classify_http_error(status, raw, tool_payload, responses=True), 'provider')
+            posts = []
+            cfg = {'kind': 'openai', 'base_url': 'https://api.openai.com/v1',
+                   'model': 'gpt-6.2-sol', 'api_key': '', 'reasoning_effort': None}
+            ctx = self.context()
+            with patch.object(api, '_pinned_targets', return_value=(
+                    [httpx.URL('https://api.openai.com/v1/responses')], {})), \
+                    patch.object(api, '_validate_configured_provider'), \
+                    patch.object(api, 'httpx', api.httpx), \
+                    patch.object(api.httpx, 'AsyncClient', side_effect=lambda **kw: client(
+                        transport=httpx.MockTransport(
+                            lambda req, s=status, b=raw: (
+                                posts.append(req), httpx.Response(s, stream=httpx.ByteStream(b))
+                            )[1]
+                        ), **kw)), \
+                    patch.object(api, 'db', lambda: nullcontext(object())), \
+                    patch.object(api, '_check_sources'):
+                res = api._run_tool_loop(cfg, 'sys', 'question', ctx, time.monotonic() + 30, [])
+            self.assertEqual(res, (None, 'provider', False))
+            self.assertEqual(len(posts), 1)
+        unsupported = json.dumps({'error': {'message': 'For this model, tools are not supported.'}}).encode()
+        self.assertEqual(
+            api._classify_http_error(400, unsupported, tool_payload, responses=False), 'tools_unsupported')
+        self.assertEqual(
+            api._classify_http_error(400, unsupported, tool_payload, responses=True), 'tools_unsupported')
+        missing = json.dumps({'error': {'message': 'The model foo does not exist'}}).encode()
+        self.assertEqual(
+            api._classify_http_error(404, missing, tool_payload, responses=True), 'model')
+
+    def test_fallback_context_marks_omitted_sections_partial(self):
+        nid = '00000000-0000-0000-0000-000000000009'
+        two_sections = '# First\nalpha line\n\n# Second\nbeta line\n'
+        one_section = '# Only\nalpha line'
+
+        for label, body, expect_partial, expect_coverage in (
+            ('two_sections', two_sections, True, 'partial'),
+            ('one_section', one_section, False, 'ok'),
+        ):
+            with self.subTest(case=label):
+                note = {'id': nid, 'title': 'Project', 'body': body, 'rev': 2}
+
+                class DB:
+                    def execute(self, sql, args=()):
+                        if 'FROM notes' in sql:
+                            return type('R', (), {
+                                'fetchone': lambda self: {'id': nid, 'title': 'Project', 'rev': 2},
+                                'fetchall': lambda self: [{'id': nid, 'title': 'Project', 'rev': 2}],
+                            })()
+                        return type('R', (), {'fetchall': lambda self: [], 'fetchone': lambda self: None})()
+
+                ctx = self._ctx_with_bounds([nid], mode='workspace', user_prompt='Project')
+                ctx._current_bounds = Mock(return_value=[nid])
+                ctx.steps = []
+                title_hit = [{
+                    'id': nid, 'title': 'Project', 'heading': 'Project',
+                    'anchor': '', 'snippet': '', 'revision': 2,
+                }]
+                with patch.object(api, 'db', lambda: nullcontext(DB())), \
+                        patch.object(api.read_service, 'search_notes', return_value=title_hit), \
+                        patch.object(api.read_service, 'read_note', return_value=note):
+                    _blocks, coverage = api._fallback_context(ctx, 'Project', '', '')
+                read_steps = [s for s in ctx.steps if s.get('tool') == 'read_note']
+                self.assertEqual(len(read_steps), 1)
+                self.assertEqual(bool(read_steps[0].get('partial')), expect_partial)
+                self.assertEqual(ctx.source_truncated, expect_partial)
+                self.assertEqual(coverage, expect_coverage)
+
+    def test_step_sanitizer_preserves_localized_hybrid_search_counts(self):
+        from app import chat_outbox
+        ko = chat_outbox.sanitize_steps([{
+            'tool': 'search_notes', 'label': '하이브리드 RAG 검색', 'status': 'done',
+            'detail': '출처 2건', 'duration_ms': 12,
+        }])
+        en = chat_outbox.sanitize_steps([{
+            'tool': 'search_notes', 'label': 'Hybrid RAG search', 'status': 'done',
+            'detail': '2 citation(s)', 'duration_ms': 12,
+        }])
+        self.assertEqual(ko[0]['detail'], '출처 2건')
+        self.assertEqual(en[0]['detail'], '2 citation(s)')

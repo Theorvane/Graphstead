@@ -1526,12 +1526,12 @@ button.db-view-tab { cursor: pointer; white-space: nowrap; border: 0; background
 }
 @keyframes agent-live-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 @keyframes agent-answer-in { from { opacity: 0.72; } to { opacity: 1; } }
-.agent-panel .agent-steps-box[data-live="true"] .agent-step-running .agent-step-status .ic { animation: agent-live-pulse 1.1s ease-in-out infinite; }
+.agent-panel .agent-steps-box[data-live="true"] .agent-step-status.agent-step-running .ic { animation: agent-live-pulse 1.1s ease-in-out infinite; }
 .agent-panel .agent-msg-assistant:not(.agent-live-turn) .agent-steps-box { animation: agent-answer-in var(--fast) ease-out; }
 @media (prefers-reduced-motion: reduce) {
   .agent-steps-chevron .ic, .agent-effort-fill, .agent-effort-dot { transition: none; }
   .agent-spinner { animation: none; }
-  .agent-panel .agent-msg-assistant:not(.agent-live-turn) .agent-steps-box, .agent-panel .agent-steps-box[data-live="true"] .agent-step-running .agent-step-status .ic { animation: none; transition: none; }
+  .agent-panel .agent-msg-assistant:not(.agent-live-turn) .agent-steps-box, .agent-panel .agent-steps-box[data-live="true"] .agent-step-status.agent-step-running .ic { animation: none; transition: none; }
   .agent-stream { scroll-behavior: auto; }
 }
 

@@ -1027,22 +1027,6 @@ class ToolContext:
             pending['_partial'] = True
         self._pending_step = pending
 
-    def _mark_pending(self, *, tool: str | None = None, status: str | None = None,
-                      detail: str | None = None, partial: bool | None = None,
-                      target: str | None = None):
-        if self._pending_step is None:
-            return
-        if tool is not None:
-            self._pending_step['tool'] = tool
-        if status is not None:
-            self._pending_step['status'] = status
-        if detail is not None:
-            self._pending_step['detail'] = detail
-        if target is not None:
-            self._pending_step['target'] = target
-        if partial is True:
-            self._pending_step['_partial'] = True
-
     def _finalize_step(self, started_ns: int):
         pending = self._pending_step
         self._pending_step = None
@@ -1150,17 +1134,6 @@ class ToolContext:
             else:
                 break
         return data, n < total
-
-    def _fit_page(self, base: dict, list_key: str, items: list[dict], offset: int, has_more: bool) -> dict:
-        base = dict(base)
-        base.setdefault('next_offset', None)
-        base.setdefault('truncated', False)
-        data, cut = self._fit_list(base, list_key, items, offset=offset, has_more=has_more)
-        if data is None:
-            return {'error': 'result_too_large'}
-        if cut or data.get('truncated') or data.get('partial'):
-            self.source_truncated = True
-        return data
 
     def _fit_body(self, base: dict, body: str, max_chars: int = MAX_BODY_CHARS):
         budget = self._result_budget()

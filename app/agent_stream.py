@@ -436,7 +436,7 @@ class RunProgress:
 
         await self._wait_task_or_stop(_put())
         try:
-            result = await self._wait_task_or_stop(_ack_wait(ack))
+            result = await self._wait_task_or_stop(ack)
         except ProgressStopped:
             if not ack.done():
                 ack.cancel()
@@ -458,10 +458,6 @@ class RunProgress:
                     ack.set_result(False)
                 except asyncio.InvalidStateError:
                     pass
-
-
-async def _ack_wait(ack: asyncio.Future):
-    return await ack
 
 
 class AgentRunStream:

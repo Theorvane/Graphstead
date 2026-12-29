@@ -214,3 +214,16 @@ class ChunkingClassifierTests(unittest.TestCase):
         self.assertTrue(hits)
         self.assertIn('Body evidence here', hits[0]['snippet'])
         self.assertNotIn('secret: metadata', hits[0]['snippet'])
+
+    def test_heading_parser_scales_linearly_with_internal_spaces(self):
+        import time
+        for count in (2000, 4000, 8000, 16000):
+            line = '# alpha' + (' ' * count) + 'beta'
+            started = time.monotonic()
+            parsed = headings(line)
+            elapsed = time.monotonic() - started
+            self.assertEqual(parsed, ['alpha' + (' ' * count) + 'beta'])
+            self.assertLess(elapsed, 0.1, f'heading parse too slow for {count} spaces: {elapsed:.4f}s')
+            classified = classify_lines(line + '\nbody')
+            self.assertEqual(classified[0]['raw'], line + '\n')
+            self.assertEqual(classified[0]['heading'], 'alpha' + (' ' * count) + 'beta')
