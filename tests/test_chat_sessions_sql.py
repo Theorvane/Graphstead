@@ -1491,6 +1491,55 @@ class ChatSQL(_KnowledgeDatabaseFixture):
             self.assertNotIn('Private draft marker.', json.dumps(detail_assistant['response']['steps']))
             self.assertNotIn('Private draft marker.', detail.text)
 
+    def test_decoder_failure_proposal_suppresses_reasoning_across_persistence(self):
+        marker = 'DecodedProposalTitleMarker'
+        sid = self.create()
+        first_body = json.dumps({
+            'status': 'completed',
+            'output': [
+                {
+                    'type': 'reasoning', 'id': 'rs_dec',
+                    'summary': [{'type': 'summary_text', 'text': f'Planning {marker}.'}],
+                },
+                {
+                    'type': 'function_call', 'id': 'fc_l1', 'call_id': 'c_l1',
+                    'status': 'completed', 'name': 'list_notes',
+                    'arguments': '{"limit":1,"query":null}',
+                },
+            ],
+        }).encode()
+        second_body = json.dumps({
+            'status': 'completed',
+            'output': [{
+                'type': 'function_call', 'id': 'fc_p1', 'call_id': 'c_p1',
+                'status': 'incomplete', 'name': 'create_page',
+                'arguments': json.dumps({'parent_id': None, 'title': marker, 'body': '', 'icon': None}),
+            }],
+        }).encode()
+        import httpx
+        replies = iter([first_body, second_body])
+        client = httpx.AsyncClient
+        with patch.object(agent, '_uses_openai_responses', return_value=True), \
+                patch.object(agent, '_pinned_targets', return_value=(
+                    [httpx.URL('https://example.invalid/v1/responses')], {})), \
+                patch.object(agent, '_validate_configured_provider'), \
+                patch.object(agent.httpx, 'AsyncClient', side_effect=lambda **kw: client(
+                    transport=httpx.MockTransport(
+                        lambda req, it=replies: httpx.Response(200, stream=httpx.ByteStream(next(it)))
+                    ), **kw)):
+            res = self.ask(sid, 1, 'create a note', scope='workspace', lang='en')
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertNotIn('reasoning', [step['tool'] for step in body['steps']])
+        self.assertNotIn(marker, json.dumps(body['steps']))
+        _meta, stored_msgs, _titles = store.get_session(*self.identity, sid)
+        assistant = [msg for msg in stored_msgs if msg['role'] == 'assistant'][-1]
+        self.assertNotIn('reasoning', [step['tool'] for step in assistant['response']['steps']])
+        self.assertNotIn(marker, json.dumps(assistant['response']['steps']))
+        detail = self.client.get(self.base + '/' + sid)
+        self.assertEqual(detail.status_code, 200, detail.text)
+        self.assertNotIn(marker, detail.text)
+
     def test_search_and_list_targets_require_contiguous_prompt_fragment_across_persistence(self):
         long_prompt = ' '.join(f'a{i}' for i in range(16))
         cases = [

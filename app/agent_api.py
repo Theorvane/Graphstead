@@ -566,6 +566,10 @@ _MODEL_MISSING_RE = re.compile(
     r'(?i)(?:\bmodel\b.{0,80}\b(?:does not exist|not found|not available|unavailable|not supported|not recognized|invalid)\b'
     r'|\b(?:does not exist|unknown model|invalid model|model not found|no such model)\b)'
 )
+_MODEL_EXPLICIT_MISSING_RE = re.compile(
+    r'(?i)(?:\bmodel\b(?:(?!\.\s)[^,;\n]){0,60}\b(?:does not exist|not found|(?:is\s+)?not available|unavailable|not recognized|invalid)\b'
+    r'|\b(?:does not exist|unknown model|invalid model|model not found|no such model)\b)'
+)
 _TOOL_SCHEMA_RE = re.compile(
     r'(?i)(?:(?:invalid|malformed|unsupported|missing).{0,60}(?:schema|parameters)'
     r'|(?:schema|parameters).{0,60}(?:invalid|malformed|unsupported|missing)'
@@ -668,7 +672,9 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         'model_not_found', 'model_not_available', 'model_not_supported',
         'unknown_model', 'invalid_model',
     }
-    if any(c.strip().lower() in model_codes for c in codes):
+    if any(c.strip().lower() in model_codes for c in codes) or any(
+        _MODEL_EXPLICIT_MISSING_RE.search(text) for text in (*codes, *messages)
+    ):
         return 'model'
     nested_tool_param = any(
         re.match(r'(?i)^(?:tools?|functions?)\s*[\[.]', p.strip())
@@ -848,7 +854,7 @@ async def _responses_turn(base, headers, payload, timeout=65):
                                 if status != 'completed':
                                     raise ModelFailure('incomplete')
                                 role = item.get('role')
-                                if role is not None and role != 'assistant':
+                                if role != 'assistant':
                                     raise ModelFailure('format')
                                 if 'id' in item and item.get('id') is not None:
                                     check_id(item.get('id'))
@@ -875,8 +881,7 @@ async def _responses_turn(base, headers, payload, timeout=65):
                                         raise ModelFailure('format')
                                 if refused and not any(t.strip() for t in item_texts):
                                     raise ModelFailure('incomplete')
-                                if role in (None, 'assistant'):
-                                    texts.extend(item_texts)
+                                texts.extend(item_texts)
                                 replay.append(item)
                             elif itype == 'function_call':
                                 if status != 'completed':
@@ -1611,6 +1616,9 @@ def _run_tool_loop(llm_cfg, sys_prompt: str, user_prompt: str, tool_ctx, deadlin
                 return None, 'tools_unsupported', first_round
             except ModelFailure as exc:
                 tool_ctx.last_provider_ms = min(120_000, max(0, (time.monotonic_ns() - request_started) // 1_000_000))
+                if str(exc) in ('format', 'incomplete'):
+                    tool_ctx.suppress_reasoning = True
+                    _strip_reasoning_steps(tool_ctx.steps)
                 return None, str(exc), False
             except (TimeoutError, httpx.TimeoutException):
                 tool_ctx.last_provider_ms = min(120_000, max(0, (time.monotonic_ns() - request_started) // 1_000_000))
@@ -1620,6 +1628,8 @@ def _run_tool_loop(llm_cfg, sys_prompt: str, user_prompt: str, tool_ctx, deadlin
                 return None, 'network', False
             except (KeyError, IndexError, TypeError, ValueError):
                 tool_ctx.last_provider_ms = min(120_000, max(0, (time.monotonic_ns() - request_started) // 1_000_000))
+                tool_ctx.suppress_reasoning = True
+                _strip_reasoning_steps(tool_ctx.steps)
                 return None, 'format', False
             _pcheck(progress)
             with db() as conn:
@@ -1652,6 +1662,9 @@ def _run_tool_loop(llm_cfg, sys_prompt: str, user_prompt: str, tool_ctx, deadlin
                 return None, 'tools_unsupported', first_round
             except ModelFailure as exc:
                 tool_ctx.last_provider_ms = min(120_000, max(0, (time.monotonic_ns() - request_started) // 1_000_000))
+                if str(exc) in ('format', 'incomplete'):
+                    tool_ctx.suppress_reasoning = True
+                    _strip_reasoning_steps(tool_ctx.steps)
                 return None, str(exc), False
             except (TimeoutError, httpx.TimeoutException):
                 tool_ctx.last_provider_ms = min(120_000, max(0, (time.monotonic_ns() - request_started) // 1_000_000))
@@ -1661,6 +1674,8 @@ def _run_tool_loop(llm_cfg, sys_prompt: str, user_prompt: str, tool_ctx, deadlin
                 return None, 'network', False
             except (KeyError, IndexError, TypeError, ValueError):
                 tool_ctx.last_provider_ms = min(120_000, max(0, (time.monotonic_ns() - request_started) // 1_000_000))
+                tool_ctx.suppress_reasoning = True
+                _strip_reasoning_steps(tool_ctx.steps)
                 return None, 'format', False
             _pcheck(progress)
             with db() as conn:
