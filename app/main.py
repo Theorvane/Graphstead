@@ -21,6 +21,7 @@ from . import agent_actions
 from . import agent_api
 from . import chat_outbox
 from . import databases_api
+from . import embedding_api
 from . import knowledge_service
 from . import generation_service
 from . import artifact_service
@@ -109,8 +110,10 @@ async def invalid_request(request,error):
         request.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run','/api/agent/desktop-oauth')
         or request.url.path.startswith('/api/agent/sessions')
     )
-    if credential_route(request) or is_agent_path:
-        return JSONResponse({'detail':'Invalid authentication request'},422)
+    is_embedding_path = request.url.path == '/api/settings/embedding'
+    if credential_route(request) or is_agent_path or is_embedding_path:
+        detail = 'Invalid embedding settings request' if is_embedding_path else 'Invalid authentication request'
+        return JSONResponse({'detail':detail},422)
     return await request_validation_exception_handler(request,error)
 
 @app.exception_handler(ValueError)
@@ -120,7 +123,9 @@ async def bad_value(r,e):
         or r.url.path.startswith('/api/agent/sessions')
     )
     safe_msg = 'Invalid authentication request' if credential_route(r) else (
-        'Invalid agent request' if is_agent_path else str(e)
+        'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
+            'Invalid agent request' if is_agent_path else str(e)
+        )
     )
     return JSONResponse({'detail': safe_msg}, 400)
 @app.exception_handler(UnicodeDecodeError)
@@ -536,6 +541,7 @@ agent_actions.register_agent_actions(app,current,write_guard)
 from . import chat_api
 chat_api.register_chat_api(app,current,write_guard)
 databases_api.register_databases_api(app,current,write_guard)
+embedding_api.register_embedding_api(app,current,write_guard)
 from .trash_api import register_trash_api
 register_trash_api(app,current,write_guard)
 from .version_api import register_version_api

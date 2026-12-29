@@ -1,7 +1,7 @@
 /** Pure permission-gated bilingual settings search index. */
 
 export type SettingsTab =
-  "general" | "workspace" | "members" | "agent" | "organization" | "mcp" | "admin";
+  "general" | "workspace" | "members" | "agent" | "embedding" | "organization" | "mcp" | "admin";
 
 export interface SettingsCapabilities {
   signedIn: boolean;
@@ -151,6 +151,26 @@ export const SETTINGS_INDEX = [
       "gemini",
     ],
     gate: (c: SettingsCapabilities) => c.member,
+  },
+  {
+    id: "embedding.config",
+    tab: "embedding" as SettingsTab,
+    nestedTab: undefined,
+    aliases: [
+      "임베딩",
+      "벡터",
+      "모델",
+      "차원",
+      "embedding",
+      "vector",
+      "minilm",
+      "iamrouter",
+      "openai-compatible",
+      "api key",
+      "model",
+      "dimension",
+    ],
+    gate: (c: SettingsCapabilities) => c.owner,
   },
   {
     id: "organization.local",
