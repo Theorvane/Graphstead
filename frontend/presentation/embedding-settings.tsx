@@ -40,7 +40,6 @@ export function EmbeddingSettingsSection({
   const [model, setModel] = useState("");
   const [dimension, setDimension] = useState("1024");
   const [apiKey, setApiKey] = useState("");
-  const [clearKey, setClearKey] = useState(false);
   const [allowLoopback, setAllowLoopback] = useState(false);
   const mountedRef = useRef(true);
   const keyInputRef = useRef<HTMLInputElement | null>(null);
@@ -55,7 +54,6 @@ export function EmbeddingSettingsSection({
     setDimension(String(next.backend === "external_api" ? next.dimension : 1024));
     setAllowLoopback(next.allow_loopback);
     setApiKey("");
-    setClearKey(false);
   }
 
   useEffect(() => {
@@ -133,26 +131,17 @@ export function EmbeddingSettingsSection({
     ? ""
     : !externalEnabled
       ? t("embedding.externalDisabledError")
-      : clearKey && !apiKey.trim()
+      : !saved?.api_key_present && !apiKey.trim()
         ? t("embedding.keyRequiredError")
-        : !saved?.api_key_present && !apiKey.trim()
-          ? t("embedding.keyRequiredError")
-          : !provider.trim() || !baseUrl.trim() || !model.trim()
-            ? t("embedding.invalidConfiguration")
-            : !/^[0-9]+$/.test(dimension.trim()) ||
-                Number(dimension) < 1 ||
-                Number(dimension) > 16384
-              ? t("embedding.dimensionInvalidError")
-              : "";
+        : !provider.trim() || !baseUrl.trim() || !model.trim()
+          ? t("embedding.invalidConfiguration")
+          : !/^[0-9]+$/.test(dimension.trim()) || Number(dimension) < 1 || Number(dimension) > 16384
+            ? t("embedding.dimensionInvalidError")
+            : "";
 
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (busy || loading || forbidden || !saved) return;
-    if (clientError) {
-      setFailed(true);
-      setResult(clientError);
-      return;
-    }
+    if (busy || loading || forbidden || !saved || clientError) return;
     setBusy(true);
     setFailed(false);
     setResult("");
@@ -166,7 +155,6 @@ export function EmbeddingSettingsSection({
           dimension: Number(dimension),
           allow_loopback: allowLoopback,
           ...(apiKey.trim() ? { api_key: apiKey } : {}),
-          ...(clearKey && !apiKey.trim() ? { clear_api_key: true } : {}),
         }
       : {
           backend: "minilm",
@@ -228,11 +216,9 @@ export function EmbeddingSettingsSection({
 
   const keyBadge = apiKey.trim()
     ? t("embedding.apiKeyReplace")
-    : clearKey
-      ? t("embedding.apiKeyClear")
-      : saved.api_key_present
-        ? t("embedding.apiKeySaved")
-        : t("embedding.apiKeyNotSet");
+    : saved.api_key_present
+      ? t("embedding.apiKeySaved")
+      : t("embedding.apiKeyNotSet");
 
   return (
     <form className="embedding-settings" onSubmit={(e) => void submit(e)} noValidate>
@@ -394,15 +380,9 @@ export function EmbeddingSettingsSection({
                     ? t("embedding.apiKeyPlaceholderSaved")
                     : t("embedding.apiKeyPlaceholderEmpty")
                 }
-                onChange={(e) => {
-                  setApiKey(e.target.value);
-                  if (e.target.value.trim()) setClearKey(false);
-                }}
+                onChange={(e) => setApiKey(e.target.value)}
               />
-              <span
-                className={"embedding-key-badge" + (clearKey ? " is-clear" : "")}
-                data-embedding-key-state={keyBadge}
-              >
+              <span className="embedding-key-badge" data-embedding-key-state={keyBadge}>
                 {keyBadge}
               </span>
             </div>
@@ -418,10 +398,9 @@ export function EmbeddingSettingsSection({
               <button
                 type="button"
                 className="btn line"
-                disabled={busy || (!apiKey && !saved.api_key_present)}
+                disabled={busy || !apiKey}
                 onClick={() => {
                   setApiKey("");
-                  setClearKey(true);
                   keyInputRef.current?.focus();
                 }}
               >
@@ -460,7 +439,11 @@ export function EmbeddingSettingsSection({
       )}
 
       <div className="embedding-actions">
-        <button type="submit" className="btn pri" disabled={busy || loading || forbidden}>
+        <button
+          type="submit"
+          className="btn pri"
+          disabled={busy || loading || forbidden || Boolean(clientError)}
+        >
           {busy ? t("embedding.saving") : t("embedding.save")}
         </button>
         <p className="embedding-footnote">{t("embedding.noLiveCallNote")}</p>

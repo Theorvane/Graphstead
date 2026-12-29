@@ -581,7 +581,7 @@ export const en: TranslationResources = {
     backendLabel: "Embedding backend",
     backendLocal: "Local MiniLM (default)",
     localDescription:
-      "Runs on this server with 384-dimensional vectors and makes no external network calls.",
+      "Runs on this server with 384-dimensional vectors and makes no external network calls. Saving Local MiniLM removes any stored external API key.",
     backendExternal: "External OpenAI-compatible / IAMRouter API",
     externalDescription:
       "Prepare a provider, HTTPS endpoint, model, dimension, and encrypted API key. Default off.",
@@ -603,13 +603,12 @@ export const en: TranslationResources = {
     apiKeyPlaceholderSaved: "Stored key is hidden. Enter a new key to replace it.",
     apiKeyPlaceholderEmpty: "Enter API key",
     apiKeyHint:
-      "The server stores only an encrypted envelope. Saved keys are never shown again in this form.",
+      "The server stores only an encrypted envelope. Saved keys are never shown again; to remove a stored key, switch to Local MiniLM and save.",
     apiKeySaved: "Saved",
     apiKeyReplace: "Replace",
-    apiKeyClear: "Clear",
     apiKeyNotSet: "Not set",
     replaceKey: "Replace",
-    clearKey: "Clear",
+    clearKey: "Clear input",
     loopbackLabel: "Allow loopback endpoint (owner local testing only)",
     loopbackHint: "Only localhost, 127.0.0.1, or [::1] over HTTPS with explicit opt-in.",
     save: "Save embedding settings",

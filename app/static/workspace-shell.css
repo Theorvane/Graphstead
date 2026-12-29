@@ -796,7 +796,6 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
 .embedding-key-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 .embedding-key-row .field { flex: 1 1 180px; width: auto; }
 .embedding-key-badge { flex: none; display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; background: var(--out-soft); color: var(--tv-accent-soft-fg); font-size: 11.5px; font-weight: 600; }
-.embedding-key-badge.is-clear { background: var(--warn-soft); color: var(--ink); border: 1px solid var(--warn); }
 .embedding-key-actions { display: flex; gap: 6px; flex-wrap: wrap; }
 .embedding-key-actions .btn { min-height: 30px; font-size: 12px; }
 .embedding-check { display: flex; align-items: flex-start; gap: 8px; min-width: 0; cursor: pointer; }

@@ -572,7 +572,8 @@ export const ko = {
       "설정한 백엔드, 모델, 차원이 활성 색인 세대와 다릅니다. 전환하기 전에 새 원자적 색인 세대를 빌드하고 게시하세요. 벡터가 조용히 섞이지 않습니다.",
     backendLabel: "임베딩 백엔드",
     backendLocal: "로컬 MiniLM (기본)",
-    localDescription: "이 서버에서 384차원 벡터로 실행하며 외부 네트워크 요청을 보내지 않습니다.",
+    localDescription:
+      "이 서버에서 384차원 벡터로 실행하며 외부 네트워크 요청을 보내지 않습니다. 로컬 MiniLM을 저장하면 저장된 외부 API 키도 제거됩니다.",
     backendExternal: "외부 OpenAI 호환 / IAMRouter API",
     externalDescription:
       "공급자, HTTPS 엔드포인트, 모델, 차원과 암호화된 API 키를 준비합니다. 기본은 꺼짐입니다.",
@@ -594,13 +595,12 @@ export const ko = {
     apiKeyPlaceholderSaved: "저장된 키는 숨겨져 있습니다. 바꾸려면 새 키를 입력하세요.",
     apiKeyPlaceholderEmpty: "API 키 입력",
     apiKeyHint:
-      "서버에는 암호화된 봉투만 저장됩니다. 저장된 키는 이 입력란에 다시 표시되지 않습니다.",
+      "서버에는 암호화된 봉투만 저장됩니다. 저장된 키는 다시 표시되지 않으며, 저장된 키를 제거하려면 로컬 MiniLM으로 전환해 저장하세요.",
     apiKeySaved: "저장됨",
     apiKeyReplace: "교체",
-    apiKeyClear: "지우기",
     apiKeyNotSet: "없음",
     replaceKey: "교체",
-    clearKey: "지우기",
+    clearKey: "입력 지우기",
     loopbackLabel: "루프백 엔드포인트 허용 (소유자 로컬 테스트 전용)",
     loopbackHint:
       "명시적으로 허용한 경우에만 HTTPS의 localhost, 127.0.0.1 또는 [::1]을 사용합니다.",

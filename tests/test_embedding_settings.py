@@ -28,6 +28,7 @@ from app.llm.embedding_config import (
 )
 from app.llm.local_custody import (
     MASTER_KEY_ENV,
+    PREVIOUS_MASTER_KEY_ENV,
     EncryptedSecret,
     decrypt_secret,
     scrub_bytearray,
@@ -370,6 +371,36 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
         dim_changed = self.put(self.external_body(model='synthetic-embedding-model', dimension=384, api_key=None))
         self.assertFalse(dim_changed['active_generation_compatible'])
         self.assertTrue(dim_changed['requires_generation_cutover'])
+
+    def test_saved_key_reuse_requires_readable_custody_envelope(self):
+        self.put(self.external_body())
+        before_row = dict(self.row())
+        before_access = self.access_version()
+        other_key = Fernet.generate_key().decode('ascii')
+        with patch.dict(os.environ, {MASTER_KEY_ENV: other_key}, clear=False):
+            os.environ.pop(PREVIOUS_MASTER_KEY_ENV, None)
+            with self.assertRaises(HTTPException) as caught:
+                self.put({**self.external_body(model='changed-model'), 'api_key': None})
+            self.assertEqual(caught.exception.status_code, 503)
+            self.assertEqual(caught.exception.detail, 'llm_credential_unreadable')
+            self.assertEqual(dict(self.row()), before_row)
+            self.assertEqual(self.access_version(), before_access)
+
+            # The documented previous-key path still permits reuse during rotation.
+            with patch.dict(os.environ, {PREVIOUS_MASTER_KEY_ENV: self.key}):
+                reused = self.put({**self.external_body(model='previous-key-model'), 'api_key': None})
+            self.assertEqual(reused['model'], 'previous-key-model')
+            self.assertEqual(reused['api_key_version'], 1)
+            self.assertEqual(reused['api_key_present'], True)
+
+            # Explicit replacement under the new current key and MiniLM recovery succeed.
+            replaced = self.put(self.external_body(model='replacement-model', api_key='new-secret-key'))
+            self.assertEqual(replaced['api_key_version'], 2)
+            self.assertTrue(replaced['api_key_present'])
+            cleared = self.put({'backend': MINILM_BACKEND})
+            self.assertEqual(cleared['backend'], MINILM_BACKEND)
+            self.assertFalse(cleared['api_key_present'])
+            self.assertEqual(self.row()['api_key_ciphertext'], '')
 
     def test_policy_lock_is_sql_only_and_never_calls_network(self):
         source = pathlib.Path(embedding_api.__file__).read_text()

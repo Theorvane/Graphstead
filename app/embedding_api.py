@@ -28,7 +28,9 @@ from .llm.local_custody import (
     EncryptedSecret,
     LocalCustodyError,
     current_key,
+    decrypt_secret,
     encrypt_secret,
+    scrub_bytearray,
 )
 from .llm.security import MAX_EMBEDDING_DIMENSION, SecurityError
 from .workspace_api import mutation
@@ -230,7 +232,14 @@ def _validate_update(body, existing) -> tuple[EmbeddingConfig, EncryptedSecret |
     elif clear_api_key or existing_envelope is None:
         raise HTTPException(400, 'embedding_api_key_required')
     else:
-        envelope = existing_envelope
+        try:
+            plaintext = decrypt_secret(existing_envelope)
+        except LocalCustodyError as exc:
+            raise HTTPException(exc.status_code, exc.code) from None
+        try:
+            envelope = existing_envelope
+        finally:
+            scrub_bytearray(plaintext)
 
     config = EmbeddingConfig(
         backend=EXTERNAL_BACKEND,

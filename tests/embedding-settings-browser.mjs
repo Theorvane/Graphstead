@@ -81,6 +81,7 @@ try {
             const body = req.postDataJSON();
             puts.push(body);
             const external = body.backend === "external_api";
+            const keyProvided = typeof body.api_key === "string" && body.api_key.length > 0;
             state = embeddingState({
               backend: body.backend,
               external_enabled: Boolean(body.external_enabled),
@@ -90,8 +91,12 @@ try {
               base_url_host: external ? new URL(body.base_url).host : "",
               model: body.model,
               dimension: body.dimension,
-              api_key_present: external ? true : false,
-              api_key_version: external ? (state.api_key_version || 0) + 1 : null,
+              api_key_present: external ? keyProvided || state.api_key_present : false,
+              api_key_version: external
+                ? keyProvided
+                  ? (state.api_key_version || 0) + 1
+                  : state.api_key_version || 1
+                : null,
               allow_loopback: Boolean(body.allow_loopback),
               active_generation_compatible: !external,
               requires_generation_cutover: external,
@@ -197,8 +202,12 @@ try {
           await toggle.click();
           assert.equal(await toggle.getAttribute("aria-checked"), "true");
           const keyInput = page.locator("#embedding-api-key");
+          const saveButton = section.locator('button[type="submit"]');
           assert.equal(await keyInput.getAttribute("type"), "password");
           assert.equal(await keyInput.inputValue(), "");
+          assert.equal(await section.locator(".embedding-inline-error").count(), 1);
+          assert.equal(await section.locator('[role="alert"]').count(), 1);
+          assert.equal(await saveButton.isDisabled(), true);
           await section
             .getByRole("textbox", { name: lang === "ko" ? "공급자" : "Provider", exact: true })
             .fill("iamrouter");
@@ -215,14 +224,75 @@ try {
             .getByRole("spinbutton", { name: lang === "ko" ? "차원" : "Dimension", exact: true })
             .fill("384");
           await keyInput.fill(secret);
-          await section.locator('button[type="submit"]').click();
-          await page.waitForFunction(
-            () => document.querySelector(".embedding-settings")?.textContent?.length > 0,
-          );
+          assert.equal(await section.locator('[role="alert"]').count(), 0);
+          assert.equal(await saveButton.isDisabled(), false);
+          await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.url().endsWith("/api/settings/embedding") &&
+                response.request().method() === "PUT",
+            ),
+            saveButton.click(),
+          ]);
           await page.locator(".embedding-banner.is-warning").waitFor();
           assert.equal(puts.length, 1);
           assert.equal(puts[0].api_key, secret);
           assert.equal(await keyInput.inputValue(), "");
+          assert.equal(
+            await section.locator(".embedding-key-badge").getAttribute("data-embedding-key-state"),
+            lang === "ko" ? "저장됨" : "Saved",
+          );
+          // Clear now discards only unsaved input, leaving the stored key reusable.
+          await keyInput.fill("synthetic-unsaved-replacement");
+          assert.equal(
+            await section.locator(".embedding-key-badge").getAttribute("data-embedding-key-state"),
+            lang === "ko" ? "교체" : "Replace",
+          );
+          const clearButton = section.getByRole("button", {
+            name: lang === "ko" ? "입력 지우기" : "Clear input",
+          });
+          await clearButton.click();
+          assert.equal(await keyInput.inputValue(), "");
+          assert.equal(await clearButton.isDisabled(), true);
+          assert.equal(
+            await section.locator(".embedding-key-badge").getAttribute("data-embedding-key-state"),
+            lang === "ko" ? "저장됨" : "Saved",
+          );
+          assert.equal(await section.locator('[role="alert"]').count(), 0);
+          assert.equal(await saveButton.isDisabled(), false);
+          await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.url().endsWith("/api/settings/embedding") &&
+                response.request().method() === "PUT",
+            ),
+            saveButton.click(),
+          ]);
+          assert.equal(puts.length, 2);
+          assert.equal("api_key" in puts[1], false);
+          assert.equal(await keyInput.inputValue(), "");
+          assert.equal(await section.locator('[role="alert"]').count(), 0);
+          // Switching back to Local MiniLM and saving removes the stored key.
+          await page.locator('input[value="minilm"]').check();
+          assert.equal(await page.locator("#embedding-api-key").count(), 0);
+          await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.url().endsWith("/api/settings/embedding") &&
+                response.request().method() === "PUT",
+            ),
+            saveButton.click(),
+          ]);
+          assert.equal(puts.length, 3);
+          assert.equal(puts[2].backend, "minilm");
+          assert.equal(puts[2].external_enabled, false);
+          assert.equal(await section.locator('[role="alert"]').count(), 0);
+          assert.equal(
+            await page.evaluate(() =>
+              document.querySelector(".embedding-key-badge") === null,
+            ),
+            true,
+          );
           assert.equal(await page.locator("body").innerText().then((text) => text.includes(secret)), false);
           assert.equal(
             await page.evaluate(() => JSON.stringify(localStorage).includes("synthetic-browser-secret-key")),
