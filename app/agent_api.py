@@ -714,14 +714,29 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
     ):
         return 'model'
     tool_or_model_params = {'tools', 'tool_choice', 'functions', 'function_call', 'model'}
+    tool_param_codes = {
+        'unsupported_parameter', 'unknown_parameter', 'unrecognized_parameter',
+        'unrecognized_request_argument', 'param_not_supported', 'parameter_not_supported',
+    }
     clean_params = [p.strip().lower() for p in params if p.strip()]
     unrelated_param = bool(clean_params) and not any(p in tool_or_model_params for p in clean_params)
+    has_top_level_tool_param = any(
+        p in ('tools', 'tool_choice', 'functions', 'function_call') for p in clean_params
+    )
+    has_tool_param_code = any(c.strip().lower() in tool_param_codes for c in codes)
+    negated_or_nested_msg = any(
+        re.search(
+            r'(?i)(?:\b(?:not\s+unsupported|not\s+disabled|not\s+unavailable|'
+            r'isn[\'\u2019]t\s+(?:unsupported|disabled|unavailable)|'
+            r'aren[\'\u2019]t\s+(?:unsupported|disabled|unavailable)|'
+            r'in\s+function\s+definition|additionalproperties)\b)',
+            m,
+        )
+        for m in messages
+    )
     if status in (400, 404, 422) and tool_request and not unrelated_param and (
         any(_TOOL_UNSUPPORTED_RE.search(m) for m in messages)
-        or (
-            any(p in ('tools', 'tool_choice', 'functions', 'function_call') for p in clean_params)
-            and re.search(r'unsupported|not supported|unknown|unrecognized|not allowed', blob)
-        )
+        or (has_top_level_tool_param and has_tool_param_code and not negated_or_nested_msg)
     ):
         return 'tools_unsupported'
     if _MODEL_MISSING_RE.search(blob):

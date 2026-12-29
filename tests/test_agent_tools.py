@@ -1660,6 +1660,24 @@ class AgentTools(unittest.TestCase):
                         'message': "Tools aren't unavailable.",
                     }
                 }),
+                ('tools_param_not_unsupported', {
+                    'error': {
+                        'param': 'tools',
+                        'message': 'Tools are not unsupported.',
+                    }
+                }),
+                ('tools_param_arent_unsupported', {
+                    'error': {
+                        'param': 'tools',
+                        'message': "Tools aren't unsupported.",
+                    }
+                }),
+                ('tools_param_additional_properties', {
+                    'error': {
+                        'param': 'tools',
+                        'message': "Unknown field 'additionalProperties' in function definition.",
+                    }
+                }),
             )
             for err_label, err_obj in unrelated_errors:
                 with self.subTest(route_unrelated=err_label, kind=kind):
@@ -1674,11 +1692,12 @@ class AgentTools(unittest.TestCase):
                     self.assertIn(expected_key, calls[0][1])
                     self.assertTrue(calls[0][1].get('tools'))
                     self.assertNotIn(secret_note_body, json.dumps(calls[0][1]))
-            # Explicit tools_unsupported code and direct capability phrases make 2 POSTs: first with tools, second tool-less.
+            # Explicit tools_unsupported code, generic unsupported_parameter+tools, and direct capability phrases make 2 POSTs.
             for err_label, err_bytes in (
                 ('definitive_400', unsupported),
                 ('definitive_400_period', unsupported_period),
                 ('structured_tools_unsupported', structured_unsupported),
+                ('unsupported_parameter_tools', json.dumps({'error': {'code': 'unsupported_parameter', 'param': 'tools'}}).encode()),
                 ('tools_arent_supported', json.dumps({'error': {'message': "Tools aren't supported."}}).encode()),
                 ('tool_calling_not_supported', json.dumps({'error': {'message': 'Tool calling is not supported.'}}).encode()),
                 ('tool_calling_disabled', json.dumps({'error': {'message': 'Tool calling is disabled.'}}).encode()),
