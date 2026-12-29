@@ -82,6 +82,19 @@ function expectedRevisionFor(proposal: AdoptionPreviewProposal | null): number |
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
 }
 
+function proposalKeyFor(proposal: AdoptionPreviewProposal | null): string {
+  if (!proposal) return "";
+  const digest = digestFor(proposal);
+  const revision = expectedRevisionFor(proposal);
+  if (!digest || revision === null) return "";
+  return [
+    proposal.canonical_target_note_id,
+    proposal.derived_artifact_id,
+    digest,
+    String(revision),
+  ].join(":");
+}
+
 function annotationValues(values: string[] | undefined): string {
   return values && values.length ? values.join(", ") : "";
 }
@@ -114,12 +127,15 @@ export function KnowledgeAdoptionPreview({
   const [serverUnavailable, setServerUnavailable] = useState(false);
   const [forbidden, setForbidden] = useState(false);
   const [staleError, setStaleError] = useState(false);
+  const [, setInFlightVersion] = useState(0);
   const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
+  const inFlightKeysRef = useRef<Set<string>>(new Set());
 
   const proposal = preview?.proposal ?? null;
   const confirmationDigest = digestFor(proposal);
   const expectedRevision = expectedRevisionFor(proposal);
+  const proposalKey = proposalKeyFor(proposal);
   const proposalIdentity = proposal
     ? [
         proposal.derived_artifact_id,
@@ -130,6 +146,8 @@ export function KnowledgeAdoptionPreview({
       ].join(":")
     : "";
   const activeIdentityRef = useRef(proposalIdentity);
+  const activeKeyRef = useRef(proposalKey);
+  activeKeyRef.current = proposalKey;
   if (activeIdentityRef.current !== proposalIdentity) {
     activeIdentityRef.current = proposalIdentity;
     requestSeqRef.current += 1;
@@ -140,6 +158,7 @@ export function KnowledgeAdoptionPreview({
     return () => {
       mountedRef.current = false;
       requestSeqRef.current += 1;
+      inFlightKeysRef.current.clear();
     };
   }, []);
 
@@ -191,13 +210,17 @@ export function KnowledgeAdoptionPreview({
   const missingRequirements = !confirmationDigest || expectedRevision === null || !safeProposal;
   const dispatchAvailable = Boolean(api || onConfirm);
   const disabled = !dispatchAvailable || missingRequirements || forbidden;
+  const inFlightForCurrent = proposalKey.length > 0 && inFlightKeysRef.current.has(proposalKey);
+  const pending = busy || inFlightForCurrent;
   const canConfirm = Boolean(
     proposal &&
       confirmationDigest &&
       expectedRevision !== null &&
       safeProposal &&
       dispatchAvailable &&
-      !busy &&
+      proposalKey &&
+      !pending &&
+      !inFlightForCurrent &&
       !isStale &&
       !forbidden &&
       confirmed,
@@ -218,11 +241,14 @@ export function KnowledgeAdoptionPreview({
   const proposedText =
     preview.proposed_markdown !== undefined ? preview.proposed_markdown : addedLines;
   const annotations = manualAnnotationSummary(preview.manual_annotations);
-  const state = busy ? "pending" : isStale ? "stale" : forbidden ? "forbidden" : "ready";
+  const state = pending ? "pending" : isStale ? "stale" : forbidden ? "forbidden" : "ready";
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!proposal || !canConfirm || expectedRevision === null) return;
+    if (!proposalKey || inFlightKeysRef.current.has(proposalKey)) return;
+    inFlightKeysRef.current.add(proposalKey);
+    const requestKey = proposalKey;
     const requestSeq = ++requestSeqRef.current;
     const requestIdentity = proposalIdentity;
     const requestIsActive = () =>
@@ -283,7 +309,11 @@ export function KnowledgeAdoptionPreview({
         setErrorMessage(t("adoption.confirmFailed"));
       }
     } finally {
+      inFlightKeysRef.current.delete(requestKey);
       if (requestIsActive()) setBusy(false);
+      if (mountedRef.current && activeKeyRef.current === requestKey) {
+        setInFlightVersion((value) => value + 1);
+      }
     }
   }
 
@@ -294,7 +324,7 @@ export function KnowledgeAdoptionPreview({
       data-adoption-state={state}
       data-adoption-disabled={String(disabled)}
       data-adoption-stale={String(isStale)}
-      data-adoption-pending={String(busy)}
+      data-adoption-pending={String(pending)}
       data-adoption-confirmed={String(confirmed)}
       data-adoption-unavailable={String(serverUnavailable)}
     >
@@ -459,7 +489,7 @@ export function KnowledgeAdoptionPreview({
           <input
             type="checkbox"
             checked={confirmed}
-            disabled={busy || disabled || isStale || missingRequirements}
+            disabled={pending || disabled || isStale || missingRequirements}
             onChange={(event) => {
               setConfirmed(event.target.checked);
               setSuccess(false);
@@ -485,7 +515,7 @@ export function KnowledgeAdoptionPreview({
           </p>
         )}
         <button type="submit" className="btn pri adoption-submit" disabled={!canConfirm}>
-          {busy ? t("adoption.confirmPending") : t("adoption.confirmButton")}
+          {pending ? t("adoption.confirmPending") : t("adoption.confirmButton")}
         </button>
       </form>
     </section>

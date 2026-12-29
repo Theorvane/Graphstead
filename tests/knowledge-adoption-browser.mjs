@@ -722,6 +722,91 @@ try {
             );
           }
 
+          // Returning to the same pending proposal must not clear its in-flight guard.
+          for (const outcome of [
+            { name: "success" },
+            { name: "500", status: 500, detail: "synthetic_500" },
+          ]) {
+            await setPreview("noteA", { currentRevision: 4 });
+            const hold = await holdAndConfirm();
+            const digestA = "d".repeat(64);
+            const digestB = "e".repeat(64);
+            await page.evaluate(() => window.adoptionFixture.setPreviewKey("noteB"));
+            await page.waitForFunction(
+              (expected) =>
+                document
+                  .querySelector("[data-adoption-digest]")
+                  ?.getAttribute("data-adoption-digest") === expected,
+              digestB,
+            );
+            await page.waitForFunction(
+              () =>
+                document
+                  .querySelector(".knowledge-section .adoption-preview")
+                  ?.getAttribute("data-adoption-pending") === "false",
+            );
+            await page.evaluate(() => window.adoptionFixture.setPreviewKey("noteA"));
+            await page.waitForFunction(
+              (expected) =>
+                document
+                  .querySelector("[data-adoption-digest]")
+                  ?.getAttribute("data-adoption-digest") === expected,
+              digestA,
+            );
+            await page.waitForFunction(
+              () =>
+                document
+                  .querySelector(".knowledge-section .adoption-preview")
+                  ?.getAttribute("data-adoption-pending") === "true",
+            );
+            assert.equal(
+              await preview.getAttribute("data-adoption-state"),
+              "pending",
+              `${tag} A pending return ${outcome.name}`,
+            );
+            assert.equal(await preview.locator(".adoption-check input").isDisabled(), true);
+            assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
+            assert.equal(await calls(), hold.before + 1);
+            await preview.locator("form").evaluate((form) => form.requestSubmit());
+            await twoFrames();
+            assert.equal(
+              await calls(),
+              hold.before + 1,
+              `${tag} no duplicate POST A ${outcome.name}`,
+            );
+            assert.equal(await deferredLength(), hold.deferredStart + 1);
+            if (outcome.name === "success") {
+              await page.evaluate(
+                (index) => window.adoptionFixture.resolveDeferred(index),
+                hold.deferredStart,
+              );
+            } else {
+              await page.evaluate(
+                ({ index, status, detail }) =>
+                  window.adoptionFixture.rejectDeferred(index, status, detail),
+                { index: hold.deferredStart, status: outcome.status, detail: outcome.detail },
+              );
+            }
+            await page.waitForFunction(
+              () =>
+                document
+                  .querySelector(".knowledge-section .adoption-preview")
+                  ?.getAttribute("data-adoption-pending") === "false",
+            );
+            await twoFrames();
+            assert.equal(
+              await preview.getAttribute("data-adoption-state"),
+              "ready",
+              `${tag} A cleared ${outcome.name}`,
+            );
+            assert.equal(await preview.locator(".adoption-success").count(), 0);
+            assert.equal(await preview.locator(".adoption-error").count(), 0);
+            assert.equal(await preview.locator(".adoption-check input").isDisabled(), false);
+            assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
+            assert.equal(await calls(), hold.before + 1);
+            assert.equal(await deferredLength(), hold.deferredStart + 1);
+          }
+
           // Populated ready-state overflow is checked before switching to disabled.
           await setPreview("base", { currentRevision: 4 });
           await checkOverflow("ready populated preview before disabled");
