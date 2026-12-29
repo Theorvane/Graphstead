@@ -3121,8 +3121,13 @@ try {
     });
   });
 
-  for (const pending of ["initial", "post-delete", "recovery 503"]) {
-    await scenario(`create during first-page replacement: ${pending}`, async () => {
+  for (const [pending, failTwice] of [
+    ["initial", false],
+    ["post-delete", false],
+    ["initial", true],
+    ["post-delete", true],
+  ]) {
+    await scenario(`create during first-page replacement: ${pending}${failTwice ? " repeated 503" : ""}`, async () => {
       await withPage(browser, { fixtureOptions: { manyDbs: true } }, async ({ page, fixture, helpers }) => {
         const { l, openDatabaseByName, openCreateDb } = helpers;
         const group = page.locator('#side .nav-group:has(button[aria-label="New database"])');
@@ -3139,9 +3144,9 @@ try {
           if (req.method() === "GET" && url.pathname === "/api/databases" && url.searchParams.get("offset") === "0") {
             const read = ++replacements;
             if (read === 1) await stale.promise;
-            if (read === 2) {
-              await fresh.promise;
-              if (pending === "recovery 503") return route.fulfill({ status: 503, json: { detail: "List unavailable" } });
+            if (read === 2) await fresh.promise;
+            if (failTwice && (read === 2 || read === 3)) {
+              return route.fulfill({ status: 503, json: { detail: `List unavailable ${read}` } });
             }
           }
           return serve(route);
@@ -3172,19 +3177,26 @@ try {
         }
         fresh.resolve();
         await (await newer.response()).finished();
-        if (pending === "recovery 503") {
-          await group.locator(".db-sidebar-error").waitFor();
-          assert.equal(await names.filter({ hasText: "Committed DB" }).count(), 1, "failed recovery keeps summary");
-          await group.getByRole("button", { name: "Retry" }).click();
+        if (failTwice) {
+          const writes = fixture.mutations.length;
+          for (const read of [2, 3]) {
+            await group.locator(".db-sidebar-error").filter({ hasText: `List unavailable ${read}` }).waitFor();
+            assert.deepEqual(await names.allTextContents(), ["Committed DB"], "only the committed summary survives");
+            const retry = page.waitForResponse(firstPage);
+            await group.getByRole("button", { name: "Retry" }).click();
+            const response = await retry;
+            assert.equal(response.request().method(), "GET");
+            assert.equal(response.status(), read === 2 ? 503 : 200);
+            assert.equal(fixture.mutations.length, writes, "retry never repeats a mutation");
+          }
+          await group.locator(".db-sidebar-error").waitFor({ state: "detached" });
         }
         await group.getByRole("button", { name: "Load more" }).waitFor();
         if (pending !== "post-delete") {
           stale.resolve();
           await (await older.response()).finished();
         }
-        if (pending !== "recovery 503") {
-          assert.equal(await names.filter({ hasText: "Committed DB" }).count(), 1, "replacement keeps the new summary");
-        }
+        assert.equal(await names.filter({ hasText: "Committed DB" }).count(), 1, "replacement keeps the new summary");
         await more.click();
         await more.waitFor({ state: "detached" });
         const expected = [...fixture.dbs.values()].map((db) => db.name).sort();
@@ -3192,7 +3204,7 @@ try {
         assert.equal(expected.includes("Roadmap"), pending !== "post-delete");
         assert.deepEqual((await names.allTextContents()).sort(), expected);
         assert.equal(fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases").length, 1);
-        assert.equal(replacements, pending === "recovery 503" ? 3 : 2);
+        assert.equal(replacements, failTwice ? 4 : 2);
       });
     });
   }
