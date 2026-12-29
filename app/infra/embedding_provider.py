@@ -2,8 +2,12 @@
 
 Default-OFF: external HTTP executes only when LIVE_EMBEDDING_HTTP_ENABLED is
 literally ``"1"``. All policy rows are read by trusted workspace_id. Secrets are
-decrypted only at dispatch through local_custody and mutable buffers are scrubbed.
-This module never logs query text, keys, or raw provider errors.
+decrypted only at dispatch through local_custody and mutable key/Authorization
+buffers remain owned by the dispatch worker until it exits. A single monotonic
+deadline covers preflight, DNS resolution, final locked authorization, connect
+and response reads; cancellation closes tracked sockets and defers slot/buffer
+cleanup to the worker when it is still alive. This module never logs query text,
+keys, or raw provider errors.
 """
 from __future__ import annotations
 
@@ -15,6 +19,7 @@ import re
 import socket
 import ssl
 import struct
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -22,7 +27,7 @@ from typing import Any, Callable, Mapping, Sequence
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from ..domain.knowledge import digest
+from ..domain.knowledge import MAX_ATTEMPTS, digest
 from ..llm.embedding_config import (
     EXTERNAL_BACKEND,
     EXTERNAL_FINGERPRINT_PREFIX,
@@ -65,6 +70,8 @@ EMBEDDING_PURPOSE = 'embedding'
 CONNECT_TIMEOUT = 3.0
 READ_TIMEOUT = 5.0
 TOTAL_TIMEOUT = 10.0
+CLEANUP_GRACE_SECONDS = 1.0
+MAX_CONCURRENT_DISPATCHES = 4
 MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 POLICY_LOCK = 1737001
 QUOTA_LOCK_NAMESPACE = 1737002
@@ -72,6 +79,9 @@ _FLOAT32_MAX = 3.4028234663852886e38
 _SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
 _ENDPOINT_PATH = '/v1/embeddings'
 _POLICY_VERSION_RE = re.compile(r'^[a-z0-9_]{1,64}$')
+_ADMISSION_LOCK = threading.Lock()
+_ACTIVE_DISPATCHES = 0
+_DEFERRED_DISPATCHES: set[threading.Thread] = set()
 
 
 def external_http_enabled() -> bool:
@@ -103,7 +113,7 @@ def _utc_iso(value: Any) -> str:
     return '1970-01-01T00:00:00Z'
 
 
-def _epoch(value: Any) -> float:
+def timestamp_epoch(value: Any) -> float:
     if value is None:
         return 0.0
     if isinstance(value, datetime):
@@ -123,19 +133,7 @@ def _epoch(value: Any) -> float:
     return 0.0
 
 
-def _json_value(row: Any, key: str, default: Any = None) -> Any:
-    value = _value(row, key, default)
-    if isinstance(value, (dict, list)):
-        return value
-    if isinstance(value, str) and value:
-        try:
-            return json.loads(value)
-        except (ValueError, TypeError):
-            return default
-    return value
-
-
-def _envelope_from_row(row) -> EncryptedSecret | None:
+def envelope_from_settings_row(row) -> EncryptedSecret | None:
     """Shared custody-envelope extraction from embedding_settings rows."""
     if row is None or not _value(row, 'api_key_present', False):
         return None
@@ -159,7 +157,7 @@ def _strict_dimension(row) -> int:
     return dimension
 
 
-def _config_from_row(row, approval=None) -> EmbeddingConfig:
+def config_from_settings_row(row, approval=None) -> EmbeddingConfig:
     """Map a settings row to a typed config; legacy external rows fail closed."""
     if row is None or _value(row, 'backend') == MINILM_BACKEND:
         return EmbeddingConfig()
@@ -178,7 +176,7 @@ def _config_from_row(row, approval=None) -> EmbeddingConfig:
         provider=_value(row, 'provider'),
         base_url=_value(row, 'base_url'),
         model=_value(row, 'model'),
-        encrypted_api_key=_envelope_from_row(row),
+        encrypted_api_key=envelope_from_settings_row(row),
         dimension=dimension,
         external_enabled=bool(_value(row, 'external_enabled')),
         allow_loopback=bool(_value(row, 'allow_loopback')),
@@ -215,7 +213,7 @@ def _approval_instance(row, *, now: float | None = None) -> InstanceDestinationA
         revoked=_value(row, 'revoked_at') is not None,
         allowed_slots=frozenset({ConnectorSlot.OPTIONAL_EMBEDDING}),
         policy_version=int(_value(row, 'policy_version') or 0),
-        expires_at=_epoch(_value(row, 'expires_at')),
+        expires_at=timestamp_epoch(_value(row, 'expires_at')),
     )
 
 
@@ -245,7 +243,7 @@ def _consent_from_row(row) -> SourceEgressConsent:
         model_name=_value(row, 'model') or '',
         policy_version=int(_value(row, 'policy_version') or 0),
         consent_version=int(_value(row, 'consent_version') or 0),
-        expires_at=_epoch(_value(row, 'expires_at')),
+        expires_at=timestamp_epoch(_value(row, 'expires_at')),
         granted=(confirmation == 'ALLOW_SOURCE_EGRESS' and not revoked),
         revoked=revoked,
         explicit_confirmation=confirmation,
@@ -282,7 +280,7 @@ def load_workspace_state(c, workspace_id, *, lock: bool = False) -> WorkspaceEmb
             'SELECT * FROM embedding_approvals WHERE id=%s' + suffix,
             (approval_uuid,),
         ).fetchone()
-    config = _config_from_row(row, approval_row)
+    config = config_from_settings_row(row, approval_row)
     config.validate()
     if config.dimension != EMBEDDING_DIMENSION or type(config.dimension) is not int:
         raise_security_error('dimension')
@@ -351,16 +349,12 @@ def approval_for_binding(
         return None
     if _value(row, 'revoked_at') is not None:
         return None
-    if _epoch(_value(row, 'expires_at')) <= current:
+    if timestamp_epoch(_value(row, 'expires_at')) <= current:
         return None
     tokenizer = _value(row, 'tokenizer_sha256')
     if type(tokenizer) is not str or not _SHA256_RE.fullmatch(tokenizer):
         return None
     return row
-
-
-def canonical_destination_for_config(config: EmbeddingConfig) -> str:
-    return canonical_external_endpoint(config)
 
 
 def latest_consent(c, workspace_id, note_id, *, lock: bool = False):
@@ -470,7 +464,7 @@ def _validate_latest_consents(
     return result
 
 
-def _validate_approval_for_state(
+def validate_approval_for_state(
     state: WorkspaceEmbeddingState,
     *,
     endpoint_url: str,
@@ -552,6 +546,167 @@ def _default_resolver(host: str, port: int) -> list[str]:
     if not ips:
         raise_security_error('ssrf')
     return ips
+
+
+class _SocketHolder:
+    """Tracks active transport sockets so deadline/cancellation closes them promptly."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._sockets = []
+        self._closed = False
+        self._had_sockets = False
+
+    @property
+    def had_sockets(self) -> bool:
+        with self._lock:
+            return self._had_sockets
+
+    def add(self, sock) -> None:
+        with self._lock:
+            self._sockets.append(sock)
+            self._had_sockets = True
+            closed = self._closed
+        if closed:
+            self._close_one(sock)
+
+    @staticmethod
+    def _close_one(sock) -> None:
+        try:
+            shutdown = getattr(sock, 'shutdown', None)
+            if callable(shutdown):
+                shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            close = getattr(sock, 'close', None)
+            if callable(close):
+                close()
+        except Exception:
+            pass
+
+    def close(self) -> None:
+        with self._lock:
+            sockets = self._sockets[:]
+            self._sockets.clear()
+            self._closed = True
+        for sock in sockets:
+            self._close_one(sock)
+
+
+class _DeadlineSocket:
+    """Absolute-deadline wrapper around production or test socket bridges."""
+
+    def __init__(self, inner, deadline: float):
+        self._inner = inner
+        self._deadline = deadline
+        self._nominal_timeout: float | None = None
+        self._expected_ip: str | None = None
+
+    @property
+    def _raw(self):
+        return getattr(self._inner, '_raw', self._inner)
+
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('pinned request deadline exceeded')
+        return remaining
+
+    def settimeout(self, value):
+        self._nominal_timeout = value
+        if value is not None:
+            return self._inner.settimeout(min(float(value), self._remaining()))
+        return self._inner.settimeout(self._remaining())
+
+    def connect(self, address):
+        expected = str(address[0])
+        remaining = self._remaining()
+        nominal = self._nominal_timeout if self._nominal_timeout is not None else remaining
+        self._inner.settimeout(min(float(nominal), remaining))
+        self._inner.connect(address)
+        self._expected_ip = expected
+        try:
+            peer = self._inner.getpeername()[0]
+            normalized_peer = ipaddress.ip_address(str(peer)).compressed
+            normalized_expected = ipaddress.ip_address(expected).compressed
+        except SecurityError:
+            raise
+        except Exception:
+            raise SecurityError('ssrf')
+        if normalized_peer != normalized_expected:
+            raise SecurityError('ssrf')
+
+    def sendall(self, data):
+        self._inner.settimeout(min(float(self._nominal_timeout or self._remaining()),
+                                   self._remaining()))
+        return self._inner.sendall(data)
+
+    def recv(self, size):
+        self._inner.settimeout(min(float(self._nominal_timeout or self._remaining()),
+                                   self._remaining()))
+        return self._inner.recv(size)
+
+    def getpeername(self):
+        return self._inner.getpeername()
+
+    def close(self):
+        return self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+class _TrackingTLSContext:
+    """Wraps any TLS context to track/clamp the returned TLS socket by absolute deadline."""
+
+    def __init__(self, inner, deadline: float, holder: _SocketHolder):
+        self._inner = inner
+        self._deadline = deadline
+        self._holder = holder
+        self.check_hostname = getattr(inner, 'check_hostname', None)
+        self.verify_mode = getattr(inner, 'verify_mode', None)
+        self.minimum_version = getattr(inner, 'minimum_version', None)
+
+    def wrap_socket(self, raw_socket, server_hostname=None):
+        if time.monotonic() >= self._deadline:
+            raise_security_error('transport')
+        tls_socket = self._inner.wrap_socket(raw_socket, server_hostname=server_hostname)
+        if tls_socket is None:
+            raise_security_error('transport')
+        wrapped = _BoundedTLSSocket(tls_socket, self._deadline)
+        self._holder.add(wrapped)
+        return wrapped
+
+
+def _admit_dispatch() -> bool:
+    global _ACTIVE_DISPATCHES
+    with _ADMISSION_LOCK:
+        if _ACTIVE_DISPATCHES >= MAX_CONCURRENT_DISPATCHES:
+            return False
+        _ACTIVE_DISPATCHES += 1
+        return True
+
+
+def _finish_dispatch() -> None:
+    global _ACTIVE_DISPATCHES
+    with _ADMISSION_LOCK:
+        if _ACTIVE_DISPATCHES > 0:
+            _ACTIVE_DISPATCHES -= 1
+        _DEFERRED_DISPATCHES.discard(threading.current_thread())
+
+
+def _defer_dispatch(thread: threading.Thread) -> None:
+    with _ADMISSION_LOCK:
+        if thread.is_alive():
+            _DEFERRED_DISPATCHES.add(thread)
+
+
+def _wait_for_dispatch(done: threading.Event, deadline: float) -> bool:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return False
+    return done.wait(remaining)
 
 
 class _SocketProxy:
@@ -783,17 +938,18 @@ def validate_embedding_response(
         for value in vector:
             if type(value) not in (int, float) or not math.isfinite(value):
                 raise_security_error('dimension')
-            if abs(value) > _FLOAT32_MAX:
+            number = float(value)
+            if abs(number) > _FLOAT32_MAX:
                 raise_security_error('dimension')
             try:
-                struct.pack('>f', float(value))
+                packed = struct.pack('>f', number)
+                rounded = struct.unpack('>f', packed)[0]
             except (OverflowError, struct.error, ValueError):
                 raise_security_error('dimension')
-            number = float(value)
-            if not math.isfinite(number):
+            if type(rounded) is not float or not math.isfinite(rounded):
                 raise_security_error('dimension')
-            squared += number * number
-            values.append(number)
+            squared += rounded * rounded
+            values.append(rounded)
         norm = math.sqrt(squared)
         if not math.isfinite(norm) or norm <= 0.0:
             raise_security_error('dimension')
@@ -801,6 +957,70 @@ def validate_embedding_response(
     if set(indexed) != set(range(expected_count)):
         raise_security_error('transport')
     return [indexed[index] for index in range(expected_count)]
+
+
+def _verify_live_work(
+    c,
+    *,
+    workspace_id: str,
+    refs: Sequence[SourceRef],
+    model_version: str | None,
+    generation_id: str | None,
+    generation_status: str | None,
+    policy_epoch: int | None,
+    job_wanted: int | None,
+    job_claim: str | None,
+) -> None:
+    """Verify live note, policy epoch, job claim and generation under the reservation lock."""
+    for ref in refs:
+        note = c.execute(
+            'SELECT id,workspace_id,rev,body,deleted FROM notes WHERE id=%s FOR SHARE',
+            (ref.source_id,),
+        ).fetchone()
+        if note is None:
+            raise_security_error('revoked')
+        if str(_value(note, 'workspace_id')) != workspace_id or bool(_value(note, 'deleted')):
+            raise_security_error('revoked')
+        if int(_value(note, 'rev') or 0) != ref.revision:
+            raise_security_error('consent')
+        if digest(_value(note, 'body') or '') != ref.content_sha256:
+            raise_security_error('consent')
+    if policy_epoch is not None:
+        row = c.execute('SELECT version FROM access_version WHERE id=1').fetchone()
+        if row is None or int(_value(row, 'version') or 0) != policy_epoch:
+            raise_security_error('consent')
+    if job_wanted is not None:
+        job = c.execute(
+            'SELECT wanted,attempts,cancelled,error FROM jobs WHERE note_id=%s FOR SHARE',
+            (refs[0].source_id,),
+        ).fetchone()
+        if (job is None or bool(_value(job, 'cancelled'))
+                or int(_value(job, 'wanted') or 0) != job_wanted
+                or int(_value(job, 'attempts') or 0) >= MAX_ATTEMPTS
+                or _value(job, 'error') != job_claim):
+            raise_security_error('revoked')
+    if generation_id is not None:
+        generation = c.execute(
+            """SELECT id,workspace_id,model_version,status FROM index_generations
+               WHERE id=%s AND workspace_id=%s FOR SHARE""",
+            (generation_id, workspace_id),
+        ).fetchone()
+        if generation is None or _value(generation, 'model_version') != model_version:
+            raise_security_error('consent')
+        status = _value(generation, 'status')
+        if generation_status is not None and status != generation_status:
+            raise_security_error('consent')
+        if status == 'building':
+            pass
+        elif status == 'published':
+            head = c.execute(
+                'SELECT generation_id FROM index_generation_heads WHERE workspace_id=%s FOR SHARE',
+                (workspace_id,),
+            ).fetchone()
+            if head is None or str(_value(head, 'generation_id')) != generation_id:
+                raise_security_error('consent')
+        else:
+            raise_security_error('consent')
 
 
 def _state_identity(state: WorkspaceEmbeddingState) -> tuple:
@@ -863,19 +1083,35 @@ def embed_workspace_texts(
     resolver: Callable[[str, int], Sequence[str]] | None = None,
     clock: Callable[[], float] | None = None,
     generation_id: str | None = None,
+    generation_status: str | None = None,
+    policy_epoch: int | None = None,
+    job_wanted: int | None = None,
+    job_claim: str | None = None,
 ) -> list[list[float]]:
     """Authorize and execute one bounded external /v1/embeddings batch."""
+    deadline = time.monotonic() + TOTAL_TIMEOUT
     if not external_http_enabled():
         raise_security_error('slot_disabled')
     refs = _validate_sources(sources)
     cf = connection_factory or db
     now_fn = clock or time.time
+    wid = str(UUID(str(workspace_id)))
     if generation_id is not None:
         try:
-            str(UUID(str(generation_id)))
+            generation_id = str(UUID(str(generation_id)))
         except (ValueError, TypeError, AttributeError):
             raise_security_error('configuration')
-    wid = str(UUID(str(workspace_id)))
+    if generation_status is not None and (
+            generation_id is None or generation_status not in ('building', 'published')):
+        raise_security_error('configuration')
+    if policy_epoch is not None and (type(policy_epoch) is not int or policy_epoch < 1):
+        raise_security_error('configuration')
+    if job_wanted is not None or job_claim is not None:
+        if (type(job_wanted) is not int or job_wanted < 1
+                or type(job_claim) is not str
+                or re.fullmatch(r'claim:[0-9a-f]{32}', job_claim) is None
+                or len(refs) != 1):
+            raise_security_error('configuration')
 
     with cf() as c:
         c.execute("SET LOCAL statement_timeout='5s'")
@@ -910,12 +1146,14 @@ def embed_workspace_texts(
             expected_dimension=EMBEDDING_DIMENSION,
         )
         now = float(now_fn())
-        approval = _validate_approval_for_state(state, endpoint_url=endpoint_url, now=now)
+        approval = validate_approval_for_state(state, endpoint_url=endpoint_url, now=now)
         consent_rows = _latest_consents(c, wid, [item.source_id for item in refs])
         preflight_consents = _validate_latest_consents(
             state, consent_rows, refs, now=now,
         )
 
+    if time.monotonic() >= deadline:
+        raise_security_error('transport')
     rule = _endpoint_rule(endpoint_url, str(state.approval_id))
     endpoint_request = EgressRequest(
         workspace_id=wid,
@@ -939,6 +1177,8 @@ def embed_workspace_texts(
     def live_authorizer(gate_request: EgressRequest, validated) -> bool:
         if not external_http_enabled():
             raise_security_error('slot_disabled')
+        if cancelled.is_set() or time.monotonic() >= deadline:
+            raise_security_error('transport')
         decision_code: str | None = None
         event_id = str(uuid4())
         with cf() as c:
@@ -955,7 +1195,7 @@ def embed_workspace_texts(
                 if _state_identity(current_state) != snapshot_identity:
                     decision_code = 'consent'
                 else:
-                    approval = _validate_approval_for_state(
+                    validate_approval_for_state(
                         current_state, endpoint_url=endpoint_url, now=current_now,
                     )
                     current_rows = _latest_consents(
@@ -964,9 +1204,20 @@ def embed_workspace_texts(
                     current_consents = _validate_latest_consents(
                         current_state, current_rows, refs, now=current_now,
                     )
+                    _verify_live_work(
+                        c,
+                        workspace_id=wid,
+                        refs=refs,
+                        model_version=current_state.model_version,
+                        generation_id=generation_id,
+                        generation_status=generation_status,
+                        policy_epoch=policy_epoch,
+                        job_wanted=job_wanted,
+                        job_claim=job_claim,
+                    )
                     current_min_consent = min(item.consent_version for item in current_consents)
                     quota = c.execute(
-                        '''SELECT
+                        """SELECT
                              count(*) FILTER (
                                WHERE at > clock_timestamp() - interval '1 minute'
                              ) AS minute_count,
@@ -975,7 +1226,7 @@ def embed_workspace_texts(
                              ), 0) AS day_bytes
                            FROM embedding_egress_events
                            WHERE workspace_id=%s AND approval_id=%s
-                             AND outcome IN ('reserved','allow','error')''',
+                             AND outcome IN ('reserved','allow','error')""",
                         (wid, str(current_state.approval_id)),
                     ).fetchone()
                     minute_count = int(_value(quota, 'minute_count', 0) or 0)
@@ -983,6 +1234,8 @@ def embed_workspace_texts(
                     if (minute_count + 1 > current_state.requests_per_minute
                             or day_bytes + reserved_bytes > current_state.bytes_per_day):
                         decision_code = 'consent'
+                    elif cancelled.is_set() or time.monotonic() >= deadline:
+                        decision_code = 'transport'
                     else:
                         _insert_event(
                             c,
@@ -1017,90 +1270,189 @@ def embed_workspace_texts(
         return True
 
     allowlist = EndpointAllowlist([rule])
+    cancelled = threading.Event()
+    base_resolver = resolver or _default_resolver
+
+    def deadline_resolver(host: str, port: int) -> Sequence[str]:
+        if cancelled.is_set() or time.monotonic() >= deadline:
+            raise_security_error('transport')
+        ips = base_resolver(host, port)
+        if cancelled.is_set() or time.monotonic() >= deadline:
+            raise_security_error('transport')
+        return ips
+
     gate = EgressGate(
         allowlist=allowlist,
-        resolver=resolver or _default_resolver,
+        resolver=deadline_resolver,
         live_authorizer=live_authorizer,
         clock=now_fn,
     )
-
-    key_buffer: bytearray | None = None
-    auth_buffer: bytearray | None = None
-    outcome = 'error'
-    reason = 'transport'
-    try:
-        try:
-            key_buffer = decrypt_secret(state.config.encrypted_api_key)
-        except LocalCustodyError:
-            outcome = 'error'
-            reason = 'custody'
-            raise_security_error('custody')
-        auth_buffer = bytearray(b'Bearer ')
-        auth_buffer.extend(key_buffer)
-        scrub_bytearray(key_buffer)
-        headers = {
-            'Authorization': auth_buffer,
-            'Content-Type': 'application/json',
-        }
-        response = send_pinned_https_request(
-            gate=gate,
-            request=endpoint_request,
-            instance_approval=approval,
-            workspace_slot=_workspace_slot(state),
-            source_consents=preflight_consents,
-            method='POST',
-            headers=headers,
-            body=body,
-            connect_timeout=CONNECT_TIMEOUT,
-            read_timeout=READ_TIMEOUT,
-            max_response_bytes=MAX_RESPONSE_BYTES,
-            socket_factory=socket_factory or _default_socket_factory,
-            tls_context_factory=tls_context_factory or _default_tls_context_factory,
-        )
-        if response.status_code != 200:
-            outcome = 'error'
-            reason = 'transport'
-            raise_security_error('transport')
-        vectors = validate_embedding_response(
-            response.body,
-            expected_model=state.config.model,
-            expected_count=len(request.payload['input']),
-            expected_dimension=EMBEDDING_DIMENSION,
-        )
-        outcome = 'allow'
-        reason = 'ok'
-        reservation['result'] = vectors
-    except SecurityError as error:
-        outcome = 'error'
-        reason = error.code
-        raise_security_error(error.code)
-    except Exception:
-        outcome = 'error'
-        reason = 'transport'
+    if time.monotonic() >= deadline:
         raise_security_error('transport')
-    finally:
-        if key_buffer is not None:
-            scrub_bytearray(key_buffer)
-        if auth_buffer is not None:
-            scrub_bytearray(auth_buffer)
-        event_id = reservation.get('event_id')
-        if event_id:
+    if not _admit_dispatch():
+        raise_security_error('transport')
+
+    holder = _SocketHolder()
+    done = threading.Event()
+    outcome: dict[str, Any] = {}
+    base_socket_factory = socket_factory or _default_socket_factory
+    base_tls_context_factory = tls_context_factory or _default_tls_context_factory
+
+    def run_dispatch():
+        key_buffer: bytearray | None = None
+        auth_buffer: bytearray | None = None
+        dispatch_outcome = 'error'
+        dispatch_reason = 'transport'
+        try:
+            def tracked_socket_factory():
+                if cancelled.is_set() or time.monotonic() >= deadline:
+                    raise_security_error('transport')
+                raw = base_socket_factory()
+                if raw is None:
+                    raise_security_error('transport')
+                wrapped = _DeadlineSocket(raw, deadline)
+                holder.add(wrapped)
+                return wrapped
+
+            def tracked_tls_context_factory():
+                if cancelled.is_set() or time.monotonic() >= deadline:
+                    raise_security_error('transport')
+                context = base_tls_context_factory()
+                if context is None:
+                    raise_security_error('configuration')
+                return _TrackingTLSContext(context, deadline, holder)
+
+            if cancelled.is_set() or time.monotonic() >= deadline:
+                raise_security_error('transport')
             try:
-                safe_reason = reason if _POLICY_VERSION_RE.fullmatch(str(reason)) else 'error'
-                with cf() as c:
-                    c.execute(
-                        '''UPDATE embedding_egress_events
-                           SET outcome=%s, reason=%s WHERE id=%s''',
-                        (outcome, safe_reason, event_id),
+                key_buffer = decrypt_secret(state.config.encrypted_api_key)
+            except LocalCustodyError:
+                dispatch_reason = 'custody'
+                raise_security_error('custody')
+            auth_buffer = bytearray(b'Bearer ')
+            auth_buffer.extend(key_buffer)
+            headers = {
+                'Authorization': auth_buffer,
+                'Content-Type': 'application/json',
+            }
+            response = send_pinned_https_request(
+                gate=gate,
+                request=endpoint_request,
+                instance_approval=approval,
+                workspace_slot=_workspace_slot(state),
+                source_consents=preflight_consents,
+                method='POST',
+                headers=headers,
+                body=body,
+                connect_timeout=CONNECT_TIMEOUT,
+                read_timeout=READ_TIMEOUT,
+                max_response_bytes=MAX_RESPONSE_BYTES,
+                socket_factory=tracked_socket_factory,
+                tls_context_factory=tracked_tls_context_factory,
+            )
+            if response.status_code != 200:
+                dispatch_reason = 'transport'
+                raise_security_error('transport')
+            vectors = validate_embedding_response(
+                response.body,
+                expected_model=state.config.model,
+                expected_count=len(request.payload['input']),
+                expected_dimension=EMBEDDING_DIMENSION,
+            )
+            dispatch_outcome = 'allow'
+            dispatch_reason = 'ok'
+            reservation['result'] = vectors
+            return vectors
+        except SecurityError as error:
+            dispatch_reason = error.code
+            raise_security_error(error.code)
+        except Exception:
+            dispatch_reason = 'transport'
+            raise_security_error('transport')
+        finally:
+            if key_buffer is not None:
+                scrub_bytearray(key_buffer)
+            if auth_buffer is not None:
+                scrub_bytearray(auth_buffer)
+            event_id = reservation.get('event_id')
+            if event_id:
+                try:
+                    safe_reason = (
+                        dispatch_reason
+                        if _POLICY_VERSION_RE.fullmatch(str(dispatch_reason))
+                        else 'error'
                     )
-            except Exception:
-                pass
-    return reservation['result']
+                    with cf() as c:
+                        c.execute(
+                            """UPDATE embedding_egress_events
+                               SET outcome=%s, reason=%s WHERE id=%s""",
+                            (dispatch_outcome, safe_reason, event_id),
+                        )
+                except Exception:
+                    pass
 
+    def worker_entry():
+        try:
+            outcome['result'] = run_dispatch()
+        except BaseException as error:
+            outcome['error'] = error
+        finally:
+            holder.close()
+            _finish_dispatch()
+            done.set()
 
-# Conservative aliases for callers/tests naming the provider dispatch explicitly.
-embed_external = embed_workspace_texts
-embed_many_external = embed_workspace_texts
+    thread = threading.Thread(
+        target=worker_entry,
+        name='graphstead-external-embedding',
+        daemon=True,
+    )
+    try:
+        thread.start()
+    except BaseException:
+        holder.close()
+        _finish_dispatch()
+        raise
+    try:
+        finished = _wait_for_dispatch(done, deadline)
+    except BaseException:
+        cancelled.set()
+        had_sockets = holder.had_sockets
+        holder.close()
+        exited = False
+        if had_sockets:
+            try:
+                exited = done.wait(CLEANUP_GRACE_SECONDS)
+            except BaseException:
+                exited = False
+        if not exited:
+            _defer_dispatch(thread)
+        raise
+    if not finished:
+        cancelled.set()
+        had_sockets = holder.had_sockets
+        holder.close()
+        exited = False
+        if had_sockets:
+            try:
+                exited = done.wait(CLEANUP_GRACE_SECONDS)
+            except BaseException:
+                exited = False
+        if not exited:
+            _defer_dispatch(thread)
+        raise_security_error('transport')
+    error = outcome.get('error')
+    if error is not None:
+        if isinstance(error, SecurityError):
+            raise_security_error(error.code)
+        if isinstance(error, Exception):
+            raise_security_error('transport')
+        try:
+            error.__cause__ = None
+            error.__context__ = None
+        except Exception:
+            pass
+        raise error
+    return outcome['result']
 
 
 def validate_generation_policy(c, generation) -> bool:
@@ -1116,7 +1468,7 @@ def validate_generation_policy(c, generation) -> bool:
         if state.approval_row is None or state.approval_id is None:
             return False
         endpoint_url = canonical_external_endpoint(state.config)
-        approval = _validate_approval_for_state(
+        approval = validate_approval_for_state(
             state, endpoint_url=endpoint_url, now=time.time(), require_enabled=False,
         )
         if approval is None:
@@ -1164,7 +1516,7 @@ def recheck_authorized(
     if _state_identity(current) != _state_identity(state):
         raise_security_error('consent')
     endpoint_url = canonical_external_endpoint(current.config)
-    _validate_approval_for_state(current, endpoint_url=endpoint_url, now=current_now)
+    validate_approval_for_state(current, endpoint_url=endpoint_url, now=current_now)
     rows = _latest_consents(
         c, current.workspace_id, [item.source_id for item in refs], lock=True,
     )

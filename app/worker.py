@@ -1,6 +1,7 @@
 """Single durable latest-state consumer; external projections are retryable."""
 import random
 import time
+import uuid
 from neo4j import unit_of_work
 from .store import db, graph, embed_many, vector, links, initialize, embedding_version
 from .chunking import sections, VERSION
@@ -11,6 +12,8 @@ from .domain.knowledge import identity, embedding_key, retry_delay, MAX_ATTEMPTS
 from . import index_generations as generations
 from .infra.embedding_runtime import batch_size
 from .infra import embedding_provider as provider
+
+EXTERNAL_JOB_LEASE_SECONDS = max(30, int(provider.TOTAL_TIMEOUT * 6))
 
 
 def write_state(c, snapshot, model, embedded, reused):
@@ -116,8 +119,10 @@ def _local_tick():
         c.execute('SELECT id FROM jev_settings WHERE id=1 FOR SHARE')
         c.execute('SELECT source_id FROM source_egress ORDER BY source_id FOR SHARE')
         candidate = c.execute('''SELECT n.id FROM notes n JOIN jobs j ON j.note_id=n.id
+          LEFT JOIN embedding_settings s ON s.workspace_id=n.workspace_id
           WHERE j.next_try<=now() AND NOT j.cancelled AND j.attempts<%s
-          ORDER BY j.next_try FOR UPDATE OF n SKIP LOCKED LIMIT 1''', (MAX_ATTEMPTS,)).fetchone()
+            AND (s.backend IS NULL OR s.backend<>'external_api')
+          ORDER BY j.next_try FOR UPDATE OF n, j SKIP LOCKED LIMIT 1''', (MAX_ATTEMPTS,)).fetchone()
         if not candidate:
             return False
         job = c.execute('SELECT * FROM jobs WHERE note_id=%s FOR UPDATE', (candidate['id'],)).fetchone()
@@ -183,15 +188,23 @@ def _has_external_candidate():
         return row is not None
 
 
-def _record_external_failure(note_id, wanted):
+def _record_external_failure(note_id, wanted, claim=None):
     if note_id is None or wanted is None:
         return
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
         c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
-        row = c.execute('SELECT attempts FROM jobs WHERE note_id=%s AND wanted=%s', (note_id, wanted)).fetchone()
-        if not row:
+        row = c.execute(
+            'SELECT attempts,cancelled,error FROM jobs WHERE note_id=%s AND wanted=%s FOR UPDATE',
+            (note_id, wanted),
+        ).fetchone()
+        if not row or row['cancelled']:
+            return
+        if claim is None:
+            if str(row['error'] or '').startswith('claim:'):
+                return
+        elif row['error'] != claim:
             return
         attempt = row['attempts'] + 1
         c.execute("UPDATE jobs SET attempts=%s,error='projection_failed',next_try=clock_timestamp()+make_interval(secs=>%s) WHERE note_id=%s AND wanted=%s",
@@ -215,7 +228,7 @@ def _external_preflight(holder=None):
           JOIN embedding_settings s ON s.workspace_id=n.workspace_id
           WHERE j.next_try<=now() AND NOT j.cancelled AND j.attempts<%s
             AND s.backend='external_api'
-          ORDER BY j.next_try FOR UPDATE OF n SKIP LOCKED LIMIT 1''', (MAX_ATTEMPTS,)).fetchone()
+          ORDER BY j.next_try FOR UPDATE OF n, j SKIP LOCKED LIMIT 1''', (MAX_ATTEMPTS,)).fetchone()
         if not candidate:
             return None
         if holder is not None:
@@ -226,7 +239,7 @@ def _external_preflight(holder=None):
         note = c.execute('SELECT * FROM notes WHERE id=%s', (candidate['id'],)).fetchone()
         if job['wanted'] < note['rev']:
             c.execute('UPDATE jobs SET wanted=%s,attempts=0,error=NULL WHERE note_id=%s', (note['rev'], note['id']))
-            job = dict(job, wanted=note['rev'], attempts=0)
+            job = dict(job, wanted=note['rev'], attempts=0, error=None)
         if holder is not None:
             holder['wanted'] = job['wanted']
         policy_epoch = version(c)
@@ -248,18 +261,33 @@ def _external_preflight(holder=None):
                 raise RuntimeError('generation_transition_required')
         if staging is None and current is None:
             raise RuntimeError('generation_transition_required')
-        if staging:
-            with generations.stage_connection(c, staging['id']):
-                windows, chunks, pending, values = _projection_plan(c, note, model)
-        else:
-            windows, chunks, pending, values = _projection_plan(c, note, model)
-        if note['deleted']:
-            pending = {}
+        pending = {}
+        if not note['deleted']:
+            if staging:
+                with generations.stage_connection(c, staging['id']):
+                    _windows, _chunks, planned, _values = _projection_plan(c, note, model)
+            else:
+                _windows, _chunks, planned, _values = _projection_plan(c, note, model)
+            pending = dict(planned)
+        claim = 'claim:' + uuid.uuid4().hex
+        claimed = c.execute(
+            '''UPDATE jobs SET next_try=clock_timestamp()+make_interval(secs=>%s), error=%s
+               WHERE note_id=%s AND wanted=%s AND NOT cancelled AND error IS NOT DISTINCT FROM %s
+               RETURNING note_id''',
+            (EXTERNAL_JOB_LEASE_SECONDS, claim, note['id'], job['wanted'], job.get('error')),
+        ).fetchone()
+        if not claimed:
+            raise RuntimeError('stale_projection')
+        if holder is not None:
+            holder['claim'] = claim
         return {
             'note_id': str(note['id']), 'workspace_id': str(note['workspace_id']),
             'revision': snapshot['revision'], 'policy_epoch': policy_epoch,
-            'wanted': job['wanted'], 'model': model, 'profile': profile,
-            'state': state, 'pending': dict(pending),
+            'wanted': job['wanted'], 'claim': claim,
+            'generation_id': str(staging['id'] if staging else current['id']),
+            'generation_status': 'building' if staging else 'published',
+            'model': model, 'profile': profile,
+            'state': state, 'pending': pending,
             'sources': (provider.source_ref(note),),
             'deleted': bool(note['deleted']),
         }
@@ -267,15 +295,18 @@ def _external_preflight(holder=None):
 
 def _external_commit(data, fetched):
     note_id = data['note_id']
+    claim = data['claim']
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
         c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
-        job = c.execute('SELECT * FROM jobs WHERE note_id=%s', (note_id,)).fetchone()
+        job = c.execute('SELECT * FROM jobs WHERE note_id=%s FOR UPDATE', (note_id,)).fetchone()
         note = c.execute('SELECT * FROM notes WHERE id=%s', (note_id,)).fetchone()
         if not job or not note:
             return True
         if job['cancelled'] or job['attempts'] >= MAX_ATTEMPTS:
+            return True
+        if job['error'] != claim:
             return True
         if (job['wanted'] != data['wanted'] or note['rev'] != data['revision']
                 or version(c) != data['policy_epoch']):
@@ -297,42 +328,71 @@ def _external_commit(data, fetched):
                 if not note['deleted']:
                     provider.recheck_authorized(c, data['state'], [provider.source_ref(note)])
                 c.execute("SELECT set_config('graphstead.index_writer',%s,true)", (str(staging['id'] if staging else current['id']),))
-                if staging:
-                    with generations.stage_connection(c, staging['id']):
+                if note['deleted']:
+                    if staging:
+                        with generations.stage_connection(c, staging['id']):
+                            _delete_projection(c, note)
+                            embedded, reused = _apply_projection(c, dict(note, _model=model), [], [], {}, 0)
+                            write_state(c, snapshot, 'none', embedded, reused)
+                    else:
+                        _delete_projection(c, note)
+                        embedded, reused = _apply_projection(c, dict(note, _model=model), [], [], {}, 0)
+                    project_graph(note)
+                    reconcile(c, note)
+                    if job['wanted'] != snapshot['revision'] or version(c) != snapshot['policy_epoch']:
+                        raise RuntimeError('stale_projection')
+                    generations.purge_deleted(c, note)
+                    if staging:
+                        generations.record_source(c, staging['id'], note, snapshot['policy_epoch'])
+                    else:
+                        updated = c.execute('UPDATE notes SET indexed=%s WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING id',
+                          (snapshot['revision'], snapshot['note_id'], snapshot['workspace_id'], snapshot['revision'])).fetchone()
+                        if not updated:
+                            raise RuntimeError('stale_projection')
+                        write_state(c, snapshot, 'none', embedded, reused)
+                    c.execute('DELETE FROM jobs WHERE note_id=%s AND wanted=%s AND error=%s',
+                              (note['id'], snapshot['revision'], claim))
+                else:
+                    if staging:
+                        with generations.stage_connection(c, staging['id']):
+                            windows, chunks, pending, values = _projection_plan(c, note, model)
+                            if set(pending) != set(fetched):
+                                raise RuntimeError('stale_projection')
+                            values.update(fetched)
+                            _delete_projection(c, note)
+                            embedded, reused = _apply_projection(c, dict(note, _model=model), windows, chunks, values, len(pending))
+                            write_state(c, snapshot, model, embedded, reused)
+                    else:
                         windows, chunks, pending, values = _projection_plan(c, note, model)
                         if set(pending) != set(fetched):
                             raise RuntimeError('stale_projection')
                         values.update(fetched)
                         _delete_projection(c, note)
                         embedded, reused = _apply_projection(c, dict(note, _model=model), windows, chunks, values, len(pending))
-                        write_state(c, snapshot, model if not note['deleted'] else 'none', embedded, reused)
-                else:
-                    windows, chunks, pending, values = _projection_plan(c, note, model)
-                    if set(pending) != set(fetched):
+                    project_graph(note)
+                    reconcile(c, note)
+                    if job['wanted'] != snapshot['revision'] or version(c) != snapshot['policy_epoch']:
                         raise RuntimeError('stale_projection')
-                    values.update(fetched)
-                    _delete_projection(c, note)
-                    embedded, reused = _apply_projection(c, dict(note, _model=model), windows, chunks, values, len(pending))
-                project_graph(note)
-                reconcile(c, note)
-                if job['wanted'] != snapshot['revision'] or version(c) != snapshot['policy_epoch']:
-                    raise RuntimeError('stale_projection')
-                if note['deleted']:
-                    generations.purge_deleted(c, note)
-                if staging:
-                    generations.record_source(c, staging['id'], note, snapshot['policy_epoch'])
-                else:
-                    updated = c.execute('UPDATE notes SET indexed=%s WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING id',
-                      (snapshot['revision'], snapshot['note_id'], snapshot['workspace_id'], snapshot['revision'])).fetchone()
-                    if not updated:
-                        raise RuntimeError('stale_projection')
-                    write_state(c, snapshot, model if not note['deleted'] else 'none', embedded, reused)
-                c.execute('DELETE FROM jobs WHERE note_id=%s AND wanted=%s', (note['id'], snapshot['revision']))
+                    if staging:
+                        generations.record_source(c, staging['id'], note, snapshot['policy_epoch'])
+                    else:
+                        updated = c.execute('UPDATE notes SET indexed=%s WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING id',
+                          (snapshot['revision'], snapshot['note_id'], snapshot['workspace_id'], snapshot['revision'])).fetchone()
+                        if not updated:
+                            raise RuntimeError('stale_projection')
+                        write_state(c, snapshot, model, embedded, reused)
+                    c.execute('DELETE FROM jobs WHERE note_id=%s AND wanted=%s AND error=%s',
+                              (note['id'], snapshot['revision'], claim))
         except Exception:
             attempt = job['attempts'] + 1
-            c.execute("UPDATE jobs SET attempts=%s,error='projection_failed',next_try=clock_timestamp()+make_interval(secs=>%s) WHERE note_id=%s AND wanted=%s",
-                      (attempt, retry_delay(attempt, random.random()), note['id'], job['wanted']))
-            if attempt >= MAX_ATTEMPTS:
+            updated = c.execute(
+                '''UPDATE jobs SET attempts=%s,error='projection_failed',
+                     next_try=clock_timestamp()+make_interval(secs=>%s)
+                   WHERE note_id=%s AND wanted=%s AND error=%s AND NOT cancelled
+                   RETURNING note_id''',
+                (attempt, retry_delay(attempt, random.random()), note['id'], job['wanted'], claim),
+            ).fetchone()
+            if updated and attempt >= MAX_ATTEMPTS:
                 c.execute("INSERT INTO knowledge_failures(note_id,wanted,attempts,code) VALUES(%s,%s,%s,'projection_failed')",
                           (note['id'], job['wanted'], attempt))
                 c.execute('DELETE FROM knowledge_failures WHERE note_id=%s AND id NOT IN (SELECT id FROM knowledge_failures WHERE note_id=%s ORDER BY id DESC LIMIT 10)',
@@ -350,11 +410,17 @@ def _external_tick():
         wanted = data['wanted']
         holder['note_id'] = note_id
         holder['wanted'] = wanted
+        holder['claim'] = data['claim']
         fetched = {}
         if data['pending']:
             vectors = provider.embed_workspace_texts(
                 data['workspace_id'], list(data['pending'].values()),
                 sources=data['sources'], connection_factory=db,
+                generation_id=data['generation_id'],
+                generation_status=data['generation_status'],
+                policy_epoch=data['policy_epoch'],
+                job_wanted=data['wanted'],
+                job_claim=data['claim'],
             )
             if len(vectors) != len(data['pending']):
                 raise RuntimeError('invalid_embedding_batch')
@@ -366,7 +432,7 @@ def _external_tick():
                 fetched[key] = vector(checked)
         return _external_commit(data, fetched)
     except Exception:
-        _record_external_failure(holder.get('note_id'), holder.get('wanted'))
+        _record_external_failure(holder.get('note_id'), holder.get('wanted'), holder.get('claim'))
         return holder.get('note_id') is not None
 
 
@@ -376,7 +442,6 @@ def tick():
         if handled:
             return True
     return _local_tick()
-
 
 if __name__ == '__main__':
     while True:

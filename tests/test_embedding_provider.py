@@ -29,7 +29,7 @@ from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException
 from psycopg.errors import CheckViolation
 
-from app import embedding_api, generation_service, index_generations, read_service, store, worker, workspace_api
+from app import embedding_api, generation_service, index_generations, knowledge_service, read_service, store, worker, workspace_api
 from app.access import AccessScope
 from app.domain.access import Principal
 from app.domain.knowledge import digest
@@ -178,6 +178,10 @@ def _embedding_json(model: str, count: int, *, dimension: int = 384, mode: str =
     if mode == 'overflow':
         payload = json.loads(_embedding_json(model, count, dimension=dimension))
         payload['data'][0]['embedding'][0] = 1e39
+        return json.dumps(payload).encode('utf-8')
+    if mode == 'underflow':
+        payload = json.loads(_embedding_json(model, count, dimension=dimension))
+        payload['data'][0]['embedding'] = [1e-46] * dimension
         return json.dumps(payload).encode('utf-8')
     raise AssertionError(mode)
 
@@ -738,6 +742,7 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
                 'inf': 'transport',
                 'zero_norm': 'dimension',
                 'overflow': 'dimension',
+                'underflow': 'dimension',
             }
             for mode, code in cases.items():
                 with self.subTest(mode=mode):
@@ -1129,6 +1134,392 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(approval2['config_version'], 2)
         stale_consent = routes['get_embedding_consent'](str(self.nid), {'scope': self.scope})
         self.assertFalse(stale_consent['active'])
+
+
+    def _wait_dispatch_idle(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with provider._ADMISSION_LOCK:
+                if provider._ACTIVE_DISPATCHES == 0 and not provider._DEFERRED_DISPATCHES:
+                    return
+            time.sleep(0.01)
+        self.fail('external dispatch slot did not release')
+
+    def _assert_zero_paid_dispatch(self, bridge):
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(bridge.sockets, [])
+        with self.db() as c:
+            reserved = c.execute(
+                """SELECT count(*) AS n FROM embedding_egress_events
+                   WHERE bytes > 0 AND outcome IN ('reserved','allow','error')""",
+            ).fetchone()['n']
+            self.assertEqual(reserved, 0)
+            paid = c.execute(
+                """SELECT count(*) AS n FROM embedding_egress_events
+                   WHERE outcome IN ('reserved','allow','error')""",
+            ).fetchone()['n']
+            self.assertEqual(paid, 0)
+
+    def _prepare_staged_external(self):
+        self.clear_config()
+        self.drain()
+        original = self.head()
+        self._configure()
+        with self.db() as c:
+            fingerprint = provider.load_workspace_state(c, DEFAULT).model_version
+        gid = generation_service.control({
+            'action': 'build', 'expected_active': original,
+            'batch_size': 32, 'model_version': fingerprint,
+        }, self.scope)['generation_id']
+        self.due()
+        self.note = self.note_row()
+        self.server.reset()
+        self.resolver_calls.clear()
+        return original, gid, fingerprint
+
+    def _paused_worker_thread(self, release, entered, bridge, outcome, *, worker_target=None):
+        def run():
+            try:
+                outcome['value'] = (worker_target or worker.tick)()
+            except BaseException as error:
+                outcome['error'] = error
+
+        def blocking_resolver(host, port):
+            entered.set()
+            if not release.wait(10):
+                raise AssertionError('paused resolver deadline')
+            return ['93.184.216.34']
+
+        return run, blocking_resolver
+
+    def _assert_final_work_denied_zero_paid(self, mutation, *, expected_cancelled=False):
+        original, gid, _fingerprint = self._prepare_staged_external()
+        entered = threading.Event()
+        release = threading.Event()
+        bridge = self.tls.socket_factory()
+        outcome = {}
+        run, blocking_resolver = self._paused_worker_thread(release, entered, bridge, outcome)
+        with self.enable_flag(), \
+                patch.object(provider, '_default_resolver', blocking_resolver), \
+                patch.object(provider, '_default_socket_factory', bridge), \
+                patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()), \
+                patch.object(worker, 'embedding_version', side_effect=AssertionError('local fingerprint used')), \
+                patch.object(worker, 'embed_many', side_effect=AssertionError('local embedding used')):
+            thread = threading.Thread(target=run)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5), 'dispatch never reached DNS')
+                mutation(original, gid)
+                release.set()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            finally:
+                release.set()
+                thread.join(2)
+        self.assertIsNone(outcome.get('error'))
+        self.assertTrue(outcome.get('value'))
+        self._assert_zero_paid_dispatch(bridge)
+        if expected_cancelled:
+            with self.db() as c:
+                job = c.execute('SELECT cancelled,error FROM jobs WHERE note_id=%s', (self.nid,)).fetchone()
+                self.assertTrue(job['cancelled'])
+                self.assertEqual(job['error'], 'cancelled')
+
+    def test_final_dispatch_blocks_note_edit_during_dns(self):
+        def mutate(_original, _gid):
+            note = self.note_row()
+            store.save(note['title'], note['body'] + '\r\nEdited during DNS', self.nid, note['rev'], scope=self.scope)
+        self._assert_final_work_denied_zero_paid(mutate)
+
+    def test_final_dispatch_blocks_note_deletion_during_dns(self):
+        def mutate(_original, _gid):
+            note = self.note_row()
+            store.save(note['title'], note['body'], self.nid, note['rev'], deleted=True, scope=self.scope)
+        self._assert_final_work_denied_zero_paid(mutate)
+
+    def test_final_dispatch_blocks_job_cancellation_during_dns(self):
+        def mutate(_original, _gid):
+            note = self.note_row()
+            knowledge_service.control(self.nid, 'cancel', note['rev'], self.scope)
+        self._assert_final_work_denied_zero_paid(mutate, expected_cancelled=True)
+
+    def test_final_dispatch_blocks_stage_discard_during_dns(self):
+        def mutate(original, gid):
+            generation_service.control({
+                'action': 'discard', 'expected_active': original, 'generation_id': gid,
+            }, self.scope)
+        self._assert_final_work_denied_zero_paid(mutate)
+        with self.db() as c:
+            self.assertFalse(c.execute('SELECT 1 FROM index_generations WHERE workspace_id=%s AND status=%s',
+                                       (DEFAULT, 'building')).fetchone())
+
+    def test_deleted_note_cleans_active_and_staged_without_inference(self):
+        # Active generation deletion cleanup without any inference or paid dispatch.
+        self.clear_config()
+        self.drain()
+        self._configure()
+        note = self.note_row()
+        store.save(note['title'], note['body'], self.nid, note['rev'], deleted=True, scope=self.scope)
+        self.due()
+        bridge = self.tls.socket_factory()
+        with self.enable_flag(), \
+                patch.object(provider, 'embed_workspace_texts', side_effect=AssertionError('inference called on deletion')), \
+                patch.object(worker, 'embedding_version', side_effect=AssertionError('local fingerprint used')), \
+                patch.object(worker, 'embed_many', side_effect=AssertionError('local embedding used')):
+            self.assertTrue(worker.tick())
+        with self.db() as c:
+            self.assertFalse(c.execute('SELECT 1 FROM jobs WHERE note_id=%s', (self.nid,)).fetchone())
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM chunks WHERE note_id=%s', (self.nid,)).fetchone()['n'], 0)
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM retrieval_chunks WHERE note_id=%s', (self.nid,)).fetchone()['n'], 0)
+            self.assertTrue(c.execute('SELECT deleted FROM notes WHERE id=%s', (self.nid,)).fetchone()['deleted'])
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(bridge.sockets, [])
+
+    def test_deleted_note_cleans_staged_generation_without_inference_and_publishes(self):
+        self.clear_config()
+        self.drain()
+        original = self.head()
+        self._configure()
+        with self.db() as c:
+            fingerprint = provider.load_workspace_state(c, DEFAULT).model_version
+        gid = generation_service.control({
+            'action': 'build', 'expected_active': original,
+            'batch_size': 32, 'model_version': fingerprint,
+        }, self.scope)['generation_id']
+        note = self.note_row()
+        store.save(note['title'], note['body'], self.nid, note['rev'], deleted=True, scope=self.scope)
+        self.due()
+        bridge = self.tls.socket_factory()
+        with self.enable_flag(), \
+                patch.object(provider, 'embed_workspace_texts', side_effect=AssertionError('inference called on deletion')), \
+                patch.object(provider, '_default_socket_factory', bridge), \
+                patch.object(worker, 'embedding_version', side_effect=AssertionError('local fingerprint used')), \
+                patch.object(worker, 'embed_many', side_effect=AssertionError('local embedding used')):
+            self.assertTrue(worker.tick())
+        with self.db() as c:
+            self.assertFalse(c.execute('SELECT 1 FROM jobs WHERE note_id=%s', (self.nid,)).fetchone())
+            for table in ('chunks', 'retrieval_chunks', 'knowledge_state'):
+                self.assertEqual(
+                    c.execute(
+                        'SELECT count(*) AS n FROM ' + index_generations.schema(gid) + '.' + table + ' WHERE note_id=%s',
+                        (self.nid,),
+                    ).fetchone()['n'], 0,
+                )
+            manifest = c.execute(
+                'SELECT deleted FROM index_generation_sources WHERE generation_id=%s AND note_id=%s',
+                (gid, self.nid),
+            ).fetchone()
+            self.assertTrue(manifest['deleted'])
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(bridge.sockets, [])
+        generation_service.control({
+            'action': 'publish', 'expected_active': original, 'generation_id': gid,
+        }, self.scope)
+        self.assertEqual(self.head(), gid)
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM chunks WHERE note_id=%s', (self.nid,)).fetchone()['n'], 0)
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM retrieval_chunks WHERE note_id=%s', (self.nid,)).fetchone()['n'], 0)
+
+    def test_local_selection_never_grabs_external_job(self):
+        self.clear_config()
+        self.drain()
+        self._configure()
+        note = self.note_row()
+        store.save(note['title'], note['body'] + '\r\nExternal queued edit', self.nid, note['rev'], scope=self.scope)
+        self.due()
+        with self.db() as c:
+            before = dict(c.execute('SELECT * FROM jobs WHERE note_id=%s', (self.nid,)).fetchone())
+        with patch.object(worker, 'embedding_version', side_effect=AssertionError('local fingerprint used')), \
+                patch.object(worker, 'embed_many', side_effect=AssertionError('local embedding used')):
+            self.assertFalse(worker._local_tick())
+        with self.db() as c:
+            after = dict(c.execute('SELECT * FROM jobs WHERE note_id=%s', (self.nid,)).fetchone())
+        self.assertEqual(after, before)
+
+    def test_overlapping_workers_claim_and_dispatch_external_job_once(self):
+        self.clear_config()
+        self.drain()
+        original = self.head()
+        self._configure()
+        with self.db() as c:
+            fingerprint = provider.load_workspace_state(c, DEFAULT).model_version
+        generation_service.control({
+            'action': 'build', 'expected_active': original,
+            'batch_size': 32, 'model_version': fingerprint,
+        }, self.scope)
+        self.due()
+        self.server.reset()
+        self.server.handler = lambda request: (
+            time.sleep(0.2),
+            self.server.default_handler(request),
+        )[1]
+        bridge = self.tls.socket_factory()
+        barrier = threading.Barrier(2)
+        results = []
+        errors = []
+        lock = threading.Lock()
+
+        def run():
+            try:
+                barrier.wait(5)
+                value = worker.tick()
+                with lock:
+                    results.append(value)
+            except BaseException as error:
+                with lock:
+                    errors.append(error)
+
+        with self.enable_flag(), \
+                patch.object(provider, '_default_socket_factory', bridge), \
+                patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()), \
+                patch.object(provider, '_default_resolver', self.resolver), \
+                patch.object(worker, 'embedding_version', side_effect=AssertionError('local fingerprint used')), \
+                patch.object(worker, 'embed_many', side_effect=AssertionError('local embedding used')):
+            threads = [threading.Thread(target=run) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+        self.assertTrue(any(results))
+        self.assertEqual(len(self.server.requests), 1)
+        with self.db() as c:
+            self.assertFalse(c.execute('SELECT 1 FROM jobs WHERE note_id=%s', (self.nid,)).fetchone())
+            self.assertEqual(
+                c.execute("SELECT count(*) AS n FROM embedding_egress_events WHERE outcome='allow'").fetchone()['n'], 1,
+            )
+            self.assertEqual(
+                c.execute("SELECT count(*) AS n FROM embedding_egress_events WHERE bytes>0").fetchone()['n'], 1,
+            )
+
+    def test_slow_dns_exhausts_total_deadline_holds_slot_until_worker_exits(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_resolver(host, port):
+            entered.set()
+            release.wait(5)
+            return ['93.184.216.34']
+
+        bridge = self.tls.socket_factory()
+        self.server.reset()
+        tracked = []
+        original_decrypt = provider.decrypt_secret
+
+        def tracking(envelope):
+            buffer = original_decrypt(envelope)
+            tracked.append(buffer)
+            return buffer
+
+        old_max = provider.MAX_CONCURRENT_DISPATCHES
+        try:
+            with patch.object(provider, 'TOTAL_TIMEOUT', 0.15), \
+                    patch.object(provider, 'CLEANUP_GRACE_SECONDS', 0.05), \
+                    patch.object(provider, 'MAX_CONCURRENT_DISPATCHES', 1), \
+                    patch.object(provider, 'decrypt_secret', side_effect=tracking), \
+                    self.enable_flag():
+                started = time.monotonic()
+                with self.assertRaises(SecurityError) as caught:
+                    self.call(resolver=slow_resolver, socket_factory=bridge,
+                              tls_context_factory=self.tls.client_factory())
+                self.assertEqual(caught.exception.code, 'transport')
+                self.assertLess(time.monotonic() - started, 1.0)
+                self.assertTrue(entered.is_set())
+                with provider._ADMISSION_LOCK:
+                    self.assertEqual(provider._ACTIVE_DISPATCHES, 1)
+                # The worker still holds its mutable key buffer until it exits.
+                self.assertTrue(tracked)
+                self.assertNotEqual(tracked[0], bytearray(len(tracked[0])))
+                # Slot remains occupied while the blocked worker is still alive.
+                with self.assertRaises(SecurityError) as busy:
+                    self.call(resolver=self.resolver, socket_factory=self.tls.socket_factory(),
+                              tls_context_factory=self.tls.client_factory())
+                self.assertEqual(busy.exception.code, 'transport')
+                release.set()
+                self._wait_dispatch_idle()
+                with provider._ADMISSION_LOCK:
+                    self.assertEqual(provider._ACTIVE_DISPATCHES, 0)
+                for buffer in tracked:
+                    self.assertEqual(buffer, bytearray(len(buffer)))
+                # The released slow-DNS worker never reserved quota or sent anything.
+                with self.db() as c:
+                    self.assertEqual(
+                        c.execute("SELECT count(*) AS n FROM embedding_egress_events WHERE bytes>0").fetchone()['n'], 0,
+                    )
+                self.assertEqual(self.server.requests, [])
+        finally:
+            release.set()
+            self._wait_dispatch_idle()
+            with provider._ADMISSION_LOCK:
+                self.assertEqual(old_max, provider.MAX_CONCURRENT_DISPATCHES)
+
+    def test_cancellation_propagates_closes_socket_and_defers_slot_and_buffer_cleanup(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_resolver(host, port):
+            entered.set()
+            release.wait(5)
+            return ['93.184.216.34']
+
+        def cancel_wait(done, deadline):
+            self.assertTrue(entered.wait(2))
+            raise KeyboardInterrupt()
+
+        bridge = self.tls.socket_factory()
+        with patch.object(provider, 'CLEANUP_GRACE_SECONDS', 0.05), \
+                patch.object(provider, '_wait_for_dispatch', side_effect=cancel_wait), \
+                self.enable_flag():
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    self.call(resolver=slow_resolver, socket_factory=bridge,
+                              tls_context_factory=self.tls.client_factory())
+                with provider._ADMISSION_LOCK:
+                    self.assertEqual(provider._ACTIVE_DISPATCHES, 1)
+            finally:
+                release.set()
+        self._wait_dispatch_idle()
+        self.assertEqual(self.server.requests, [])
+
+        # Cancellation while an active socket is waiting for a slow response closes it
+        # promptly, scrubs worker-owned buffers only at worker exit, and releases the slot.
+        self.server.reset()
+        self.server.handler = lambda request: (
+            time.sleep(0.8),
+            self.server.default_handler(request),
+        )[1]
+        tracked = []
+        original_decrypt = provider.decrypt_secret
+
+        def tracking(envelope):
+            buffer = original_decrypt(envelope)
+            tracked.append(buffer)
+            return buffer
+
+        def cancel_after_request(done, deadline):
+            deadline_wait = time.monotonic() + 2
+            while time.monotonic() < deadline_wait and not self.server.requests:
+                time.sleep(0.01)
+            self.assertTrue(self.server.requests)
+            raise KeyboardInterrupt()
+
+        started = time.monotonic()
+        with patch.object(provider, 'CLEANUP_GRACE_SECONDS', 0.05), \
+                patch.object(provider, '_wait_for_dispatch', side_effect=cancel_after_request), \
+                patch.object(provider, 'decrypt_secret', side_effect=tracking), \
+                self.enable_flag():
+            try:
+                with self.assertRaises(KeyboardInterrupt):
+                    self.call(resolver=self.resolver, socket_factory=bridge,
+                              tls_context_factory=self.tls.client_factory())
+            finally:
+                self.server.handler = self.server.default_handler
+        self.assertLess(time.monotonic() - started, 0.7)
+        self._wait_dispatch_idle()
+        self.assertTrue(tracked)
+        for buffer in tracked:
+            self.assertEqual(buffer, bytearray(len(buffer)))
 
 
 if __name__ == '__main__':

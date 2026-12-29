@@ -3,6 +3,15 @@
 Configuration only: no provider, IAMRouter or /v1/embeddings HTTP call is made
 here. Secrets are stored only as local_custody Fernet envelopes; plaintext and
 ciphertext never appear in API responses, errors or logs.
+
+Custody boundary: provider dispatch (app/infra/embedding_provider.py) decrypts
+the envelope only when an external request is authorized and scrubs the mutable
+key/Authorization buffers through worker exit. This settings endpoint never
+performs inference; a retained-key PUT still verifies that the existing
+ciphertext remains readable under the current/previous master key (the inherited
+PR #85 rotation contract), produces no plaintext output, scrubs the temporary
+buffer immediately, and fails closed 503 without mutation for unreadable or
+tampered envelopes.
 """
 from __future__ import annotations
 
@@ -17,7 +26,7 @@ from fastapi import Depends, HTTPException
 from . import index_generations
 from .domain.knowledge import digest
 from .infra import embedding_provider as provider
-from .infra.embedding_provider import _config_from_row, _envelope_from_row
+from .infra.embedding_provider import config_from_settings_row, envelope_from_settings_row
 from .infra.storage import db
 from .llm.embedding_config import (
     EXTERNAL_BACKEND,
@@ -26,6 +35,7 @@ from .llm.embedding_config import (
     MINILM_MODEL,
     MINILM_PROVIDER,
     EmbeddingConfig,
+    canonical_external_endpoint,
     check_generation_compatibility,
 )
 from .llm.local_custody import (
@@ -140,7 +150,7 @@ def _settings_state(c, wid):
             'SELECT * FROM embedding_approvals WHERE id=%s', (str(row['approval_id']),),
         ).fetchone()
     try:
-        config = _config_from_row(row, approval)
+        config = config_from_settings_row(row, approval)
         config.validate()
     except SecurityError:
         raise HTTPException(503, 'embedding_settings_unreadable') from None
@@ -225,7 +235,7 @@ def _validate_update(c, body, existing) -> tuple[EmbeddingConfig, EncryptedSecre
     if clear_api_key and api_key is not None:
         raise HTTPException(400, 'embedding_configuration_invalid')
 
-    existing_envelope = _envelope_from_row(existing)
+    existing_envelope = envelope_from_settings_row(existing)
     try:
         current_key()
     except LocalCustodyError as exc:
@@ -242,6 +252,12 @@ def _validate_update(c, body, existing) -> tuple[EmbeddingConfig, EncryptedSecre
     elif clear_api_key or existing_envelope is None:
         raise HTTPException(400, 'embedding_api_key_required')
     else:
+        # Inherited PR #85 saved-key readability check: retained-key PUT must
+        # reject unreadable/tampered ciphertext with 503 before any settings
+        # mutation under the current or previous master key. This is the only
+        # settings-API decryption; it never returns or logs plaintext and the
+        # buffer is scrubbed immediately. External inference decryption happens
+        # only at dispatch in embedding_provider.py.
         try:
             plaintext = decrypt_secret(existing_envelope)
         except LocalCustodyError as exc:
@@ -263,7 +279,7 @@ def _validate_update(c, body, existing) -> tuple[EmbeddingConfig, EncryptedSecre
     )
     try:
         draft.validate()
-        endpoint_url = provider.canonical_destination_for_config(draft)
+        endpoint_url = canonical_external_endpoint(draft)
     except SecurityError as exc:
         raise HTTPException(400, _security_detail(exc.code)) from None
     approval = provider.approval_for_binding(
@@ -312,7 +328,7 @@ def _consent_response(c, scope, note, row) -> dict:
         active = (
             row['explicit_confirmation'] == 'ALLOW_SOURCE_EGRESS'
             and row['revoked_at'] is None
-            and provider._epoch(row['expires_at']) > now
+            and provider.timestamp_epoch(row['expires_at']) > now
             and state.external is True
             and state.approval_id == str(row['approval_id'])
             and state.config.model == row['model']
@@ -491,9 +507,9 @@ def register_embedding_api(app, current, write_guard):
                 if (not state.external or not state.approval_id
                         or state.approval_row is None or state.policy_version is None):
                     raise HTTPException(409, 'embedding_approval_required')
-                endpoint_url = provider.canonical_destination_for_config(state.config)
+                endpoint_url = canonical_external_endpoint(state.config)
                 try:
-                    provider._validate_approval_for_state(
+                    provider.validate_approval_for_state(
                         state, endpoint_url=endpoint_url, now=now, require_enabled=False,
                     )
                 except SecurityError:

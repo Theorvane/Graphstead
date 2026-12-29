@@ -504,5 +504,30 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
         self.assertFalse(fetched['live_http_enabled'])
 
 
+    def test_tampered_saved_ciphertext_fails_closed_503_without_mutation(self):
+        # The retained-key PUT readability check is a custody-format check only:
+        # no HTTP, no inference, and unreadable/tampered ciphertext fails 503
+        # before any settings mutation or approval binding.
+        self.approve()
+        saved = self.put(self.external_body())
+        self.assertTrue(saved['api_key_present'])
+        with self.db() as c:
+            c.execute(
+                "UPDATE embedding_settings SET api_key_ciphertext=%s WHERE workspace_id=%s",
+                ('enc:v1:not-a-valid-fernet-token', DEFAULT),
+            )
+        tampered = dict(self.row())
+        before_access = self.access_version()
+        with patch.object(socket, 'socket', side_effect=AssertionError('network used')), \
+                patch.object(socket, 'getaddrinfo', side_effect=AssertionError('dns used')):
+            with self.assertRaises(HTTPException) as caught:
+                self.put({**self.external_body(), 'api_key': None})
+        self.assertEqual(caught.exception.status_code, 503)
+        self.assertEqual(caught.exception.detail, 'llm_credential_unreadable')
+        self.assertNotIn('fernet', str(caught.exception))
+        self.assertEqual(dict(self.row()), tampered)
+        self.assertEqual(self.access_version(), before_access)
+
+
 if __name__ == '__main__':
     unittest.main()
