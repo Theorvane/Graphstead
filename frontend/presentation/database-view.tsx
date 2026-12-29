@@ -1,5 +1,5 @@
 import { ContentIcon, databaseIcon } from "./content-icon";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as Tabs from "@radix-ui/react-tabs";
@@ -334,6 +334,7 @@ function CellEditor({
   getOriginDbRev,
   onCommit,
   onQueueDelta,
+  onRowAckSubscribe,
   registry,
   commitKey,
 }: {
@@ -351,6 +352,10 @@ function CellEditor({
     preconditions?: RowPreconditions,
   ) => Promise<MutationResult>;
   onQueueDelta?: (rowId: string, delta: 1 | -1) => void;
+  onRowAckSubscribe?: (
+    rowId: string,
+    listener: (fromRev: number, toRev: number) => void,
+  ) => () => void;
   registry?: CommitRegistry;
   commitKey?: string;
 }) {
@@ -378,6 +383,17 @@ function CellEditor({
       };
     }
   }
+
+  useEffect(() => {
+    if (!onRowAckSubscribe) return;
+    return onRowAckSubscribe(row.id, (fromRev, toRev) => {
+      if (conflictedRef.current) return;
+      const cur = draftOriginRef.current;
+      if (cur && cur.expectedRev === fromRev) {
+        draftOriginRef.current = { expectedRev: toRev, expectedDbRev: cur.expectedDbRev };
+      }
+    });
+  }, [onRowAckSubscribe, row.id]);
 
   useEffect(() => {
     queuedRef.current = { has: false, raw: undefined };
@@ -609,6 +625,7 @@ function TitleEditor({
   getOriginDbRev,
   onCommit,
   onQueueDelta,
+  onRowAckSubscribe,
   registry,
   commitKey,
   onDraftChange,
@@ -626,6 +643,10 @@ function TitleEditor({
     preconditions?: RowPreconditions,
   ) => Promise<MutationResult>;
   onQueueDelta?: (rowId: string, delta: 1 | -1) => void;
+  onRowAckSubscribe?: (
+    rowId: string,
+    listener: (fromRev: number, toRev: number) => void,
+  ) => () => void;
   registry?: CommitRegistry;
   commitKey?: string;
   onDraftChange?: (value: string) => void;
@@ -652,6 +673,17 @@ function TitleEditor({
       };
     }
   }
+
+  useEffect(() => {
+    if (!onRowAckSubscribe) return;
+    return onRowAckSubscribe(row.id, (fromRev, toRev) => {
+      if (conflictedRef.current) return;
+      const cur = draftOriginRef.current;
+      if (cur && cur.expectedRev === fromRev) {
+        draftOriginRef.current = { expectedRev: toRev, expectedDbRev: cur.expectedDbRev };
+      }
+    });
+  }, [onRowAckSubscribe, row.id]);
 
   useEffect(() => {
     queuedDraftRef.current = null;
@@ -1700,9 +1732,35 @@ export function DatabaseView({
   const [resetToken, setResetToken] = useState(0);
   const rowQueuesRef = useRef<Map<string, Promise<MutationResult>>>(new Map());
   const rowAckChainRef = useRef<Map<string, Map<number, number>>>(new Map());
+  const rowAckListenersRef = useRef<Map<string, Set<(fromRev: number, toRev: number) => void>>>(
+    new Map(),
+  );
   const editorQueueCountRef = useRef<Map<string, number>>(new Map());
+  const mainRowsRef = useRef<DatabaseRow[]>([]);
   const liveRowsRef = useRef<DatabaseRow[]>([]);
   const undatedRowsRef = useRef<DatabaseRow[]>([]);
+  const subscribeRowAck = useCallback(
+    (rowId: string, listener: (fromRev: number, toRev: number) => void): (() => void) => {
+      let set = rowAckListenersRef.current.get(rowId);
+      if (!set) {
+        set = new Set();
+        rowAckListenersRef.current.set(rowId, set);
+      }
+      set.add(listener);
+      return () => {
+        const cur = rowAckListenersRef.current.get(rowId);
+        if (!cur) return;
+        cur.delete(listener);
+        if (cur.size === 0) rowAckListenersRef.current.delete(rowId);
+      };
+    },
+    [],
+  );
+  function notifyRowAck(rowId: string, fromRev: number, toRev: number) {
+    const set = rowAckListenersRef.current.get(rowId);
+    if (!set) return;
+    for (const listener of set) listener(fromRev, toRev);
+  }
   function walkRowAckChain(rowId: string, baseRev: number): number {
     let rev = baseRev;
     const chain = rowAckChainRef.current.get(rowId);
@@ -1800,6 +1858,7 @@ export function DatabaseView({
   // snapshot refreshes (applyFresh) represent the views currently in state.
 
   const liveRows = queryResult?.rows ?? detail.rows;
+  mainRowsRef.current = liveRows;
   undatedRowsRef.current = undatedRows;
   liveRowsRef.current = undatedRows.length > 0 ? [...liveRows, ...undatedRows] : liveRows;
   const rowCount = queryResult?.row_count ?? database.row_count ?? 0;
@@ -2008,6 +2067,7 @@ export function DatabaseView({
               rowAckChainRef.current.set(rowId, chain);
             }
             chain.set(expectedRev, updated.rev);
+            notifyRowAck(rowId, expectedRev, updated.rev);
           }
         }
       });
@@ -2376,6 +2436,7 @@ export function DatabaseView({
         setQueryResult(res);
         setQueryState("ready");
         for (const row of res.rows) mergeRowSnapshot(row);
+        mainRowsRef.current = res.rows;
         const extra = undatedRowsRef.current;
         pruneAllRowAckChains(extra.length > 0 ? [...res.rows, ...extra] : res.rows);
       })
@@ -2407,6 +2468,9 @@ export function DatabaseView({
           setUndatedRows(res.rows);
           setUndatedHasMore(res.has_more);
           for (const row of res.rows) latestRef.current.rows.set(row.id, row);
+          undatedRowsRef.current = res.rows;
+          const mainRows = mainRowsRef.current;
+          pruneAllRowAckChains(mainRows.length > 0 ? [...mainRows, ...res.rows] : res.rows);
         })
         .catch(() => {
           if (controller.signal.aborted) return;
@@ -4178,6 +4242,7 @@ export function DatabaseView({
                               getOriginDbRev={() => database.rev}
                               onCommit={updateTitle}
                               onQueueDelta={updateEditorQueueCount}
+                              onRowAckSubscribe={subscribeRowAck}
                             />
                           ) : (
                             <span className="db-cell-readonly">{row.title}</span>
@@ -4197,6 +4262,7 @@ export function DatabaseView({
                               getOriginDbRev={() => database.rev}
                               onCommit={updateCell}
                               onQueueDelta={updateEditorQueueCount}
+                              onRowAckSubscribe={subscribeRowAck}
                             />
                           ) : (
                             <PropValueDisplay prop={p} value={row.values[p.id]} />
@@ -4668,6 +4734,7 @@ export function DatabaseView({
                         getOriginDbRev={() => database.rev}
                         onCommit={updateTitle}
                         onQueueDelta={updateEditorQueueCount}
+                        onRowAckSubscribe={subscribeRowAck}
                         registry={pendingCommits}
                         commitKey={`${effectiveInspectorRow.id}:inspector:title`}
                         onDraftChange={setInspectorTitle}
@@ -4691,6 +4758,7 @@ export function DatabaseView({
                           getOriginDbRev={() => database.rev}
                           onCommit={updateCell}
                           onQueueDelta={updateEditorQueueCount}
+                          onRowAckSubscribe={subscribeRowAck}
                           registry={pendingCommits}
                           commitKey={`${effectiveInspectorRow.id}:inspector:${prop.id}`}
                         />

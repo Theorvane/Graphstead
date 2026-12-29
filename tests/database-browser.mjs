@@ -1297,12 +1297,14 @@ try {
       const row = fixture.row("db1", "r1");
       const origServe = fixture.serve;
       let detailDoneSeq = 0;
-      let queryDoneSeq = 0;
       let statusPutDone = false;
       let statusPutDetailSeq = 0;
-      let reloadDetailBaseline = 0;
-      let lastDetailSeqBeforeQuery = 0;
       let lastQueryAfterDetailSeq = 0;
+      let phase = "init";
+      let conflictDetailDone = false;
+      let conflictQueryDone = false;
+      let reloadDetailDone = false;
+      let reloadQueryDone = false;
       const waitCond = async (pred, label) => {
         const deadline = Date.now() + 5000;
         while (Date.now() < deadline) {
@@ -1325,7 +1327,10 @@ try {
             isStatusDonePut = parsed?.values?.status === "Done";
           } catch {}
         }
+        const reqPhase = phase;
         const queryStartedAfterDetail = isQueryPost ? detailDoneSeq : 0;
+        const queryStartedAfterConflictDetail = isQueryPost && conflictDetailDone;
+        const queryStartedAfterReloadDetail = isQueryPost && reloadDetailDone;
         const res = await origServe(route);
         if (isStatusDonePut) {
           statusPutDone = true;
@@ -1333,13 +1338,15 @@ try {
         }
         if (isDetailGet) {
           detailDoneSeq += 1;
+          if (reqPhase === "conflict") conflictDetailDone = true;
+          if (reqPhase === "reload") reloadDetailDone = true;
         }
         if (isQueryPost) {
-          queryDoneSeq += 1;
-          lastDetailSeqBeforeQuery = Math.max(lastDetailSeqBeforeQuery, queryStartedAfterDetail);
           if (queryStartedAfterDetail > 0) {
             lastQueryAfterDetailSeq = Math.max(lastQueryAfterDetailSeq, queryStartedAfterDetail);
           }
+          if (reqPhase === "conflict" && queryStartedAfterConflictDetail) conflictQueryDone = true;
+          if (reqPhase === "reload" && queryStartedAfterReloadDetail) reloadQueryDone = true;
         }
         return res;
       };
@@ -1393,26 +1400,26 @@ try {
       fixture.row("db1", "r1").rev += 5;
       fixture.row("db1", "r1").values.note = "Server fresh value";
       fixture.db("db1").content_rev += 1;
+      phase = "conflict";
       await noteInput.fill("Conflicting draft");
       await noteInput.blur();
       await l(".db-conflict-banner").waitFor();
-      await page.waitForTimeout(350);
+      // Wait for automatic 409 conflict refresh (detail GET + follow-up query) to complete before clicking Reload.
+      await waitCond(() => conflictDetailDone, "automatic 409 detail GET should complete");
+      await waitCond(() => conflictQueryDone, "automatic 409 follow-up query should complete");
       assert.equal(await noteInput.inputValue(), "Conflicting draft", "409 keeps unsaved draft visible");
       assert.ok(await l(".db-conflict-banner").getByText("Reload", { exact: true }).isVisible());
       assert.ok(await l(".db-conflict-banner").getByText("Discard draft", { exact: true }).isVisible());
-      reloadDetailBaseline = detailDoneSeq;
+      phase = "reload";
       await l(".db-conflict-banner").getByText("Reload", { exact: true }).click();
       await l(".db-conflict-banner").waitFor({ state: "hidden" });
-      await waitCond(() => detailDoneSeq > reloadDetailBaseline, "Reload detail GET should complete");
-      const reloadCompletedDetailSeq = detailDoneSeq;
-      await waitCond(
-        () => lastQueryAfterDetailSeq >= reloadCompletedDetailSeq,
-        "Reload follow-up query should complete",
-      );
+      await waitCond(() => reloadDetailDone, "Reload button detail GET should complete");
+      await waitCond(() => reloadQueryDone, "Reload button follow-up query should complete");
       await page.waitForFunction(() => document.querySelector('tr[data-row-id="r1"] input[aria-label="Note"]')?.value === "Server fresh value");
       assert.equal(fixture.row("db1", "r1").values.note, "Server fresh value", "409 never silently overwrote server");
 
       // Discard draft path on another conflict.
+      phase = "discard";
       fixture.row("db1", "r1").rev += 3;
       fixture.row("db1", "r1").values.note = "Fresh two";
       fixture.db("db1").content_rev += 1;
@@ -2720,6 +2727,76 @@ try {
           assert.equal(await page.locator(".db-conflict-banner").count(), 0, `${field}/19B-${doneOk}: no conflict`);
           const target = fixture.row("db1", "r1");
           assert.equal(field === "title" ? target.title : target.values.note, "Queued behind done");
+        } finally {
+          while (doneHolds.length) doneHolds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // 19B-after-refresh (Round 11 P2): focused sibling draft typed while Done PUT is pending
+      // keeps the confirmed 1 -> 2 local ack when Done and its refresh finish before Enter,
+      // and still conflicts at expected_rev 2 if an external edit advances the row to rev 3.
+      for (const injectExternal of [false, true]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdDone = true;
+        const doneHolds = [];
+        let detailDone = 0;
+        let queryDoneAfterDetail = 0;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const isDetail = url.pathname === "/api/databases/db1" && req.method() === "GET";
+          const isQuery = url.pathname === "/api/databases/db1/query" && req.method() === "POST";
+          const qStartDetail = isQuery ? detailDone : 0;
+          if (holdDone && url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
+            holdDone = false;
+            await new Promise((resolve) => doneHolds.push(resolve));
+          }
+          const res = await orig(route);
+          if (isDetail) detailDone += 1;
+          if (isQuery && qStartDetail > 0) queryDoneAfterDetail = Math.max(queryDoneAfterDetail, qStartDetail);
+          return res;
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await waitUntil(page, () => doneHolds.length === 1, `${field}/19B-after-${injectExternal}: held Done PUT`);
+          const input = inputFor(page, field);
+          await input.fill("Second");
+          const prevDetail = detailDone;
+          doneHolds.shift()();
+          await waitUntil(page, () => detailDone > prevDetail, `${field}/19B-after-${injectExternal}: Done detail refreshed`);
+          const targetDetail = detailDone;
+          await waitUntil(page, () => queryDoneAfterDetail >= targetDetail, `${field}/19B-after-${injectExternal}: Done query refreshed`);
+          assert.equal(fixture.row("db1", "r1").rev, 2);
+          if (injectExternal) {
+            const target = fixture.row("db1", "r1");
+            if (field === "title") target.title = "Concurrent";
+            else target.values.note = "Concurrent";
+            target.rev = 3;
+            fixture.db("db1").content_rev += 1;
+          }
+          await input.press("Enter");
+          await waitUntil(
+            page,
+            () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+            `${field}/19B-after-${injectExternal}: text PUT sent`,
+          );
+          const textPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+          assert.equal(textPut.body.expected_rev, 2, `${field}/19B-after-${injectExternal}: expected_rev 2`);
+          assert.equal(textPut.body.expected_db_rev, 1, `${field}/19B-after-${injectExternal}: expected_db_rev 1`);
+          const target = fixture.row("db1", "r1");
+          if (injectExternal) {
+            await page.locator(".db-conflict-banner").waitFor();
+            assert.equal(await input.inputValue(), "Second");
+            assert.equal(field === "title" ? target.title : target.values.note, "Concurrent");
+            assert.equal(target.rev, 3);
+          } else {
+            assert.equal(await page.locator(".db-conflict-banner").count(), 0);
+            assert.equal(field === "title" ? target.title : target.values.note, "Second");
+            assert.equal(target.rev, 3);
+          }
         } finally {
           while (doneHolds.length) doneHolds.shift()();
           await ctx.close();
