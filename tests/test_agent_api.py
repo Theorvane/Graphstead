@@ -78,5 +78,27 @@ class AgentApiTests(unittest.TestCase):
             )
 
 
+
+
+    def test_chunking_excludes_frontmatter_fences_and_keeps_short_korean_prose(self):
+        from app.agent_api import extract_headings_from_markdown
+        body = (
+            '\ufeff---\r\ntitle: hidden\r\n- [ ] fake task\r\n---\r\n'
+            '# C#\r\n짧은 글\r\n```\r\n# fake heading\r\n- [ ] fake\r\n```\r\n'
+            '# Real ###\r\n- [x] done task\r\n'
+        )
+        self.assertEqual(extract_tasks_from_markdown(body),
+                         [{'text': 'done task', 'done': True}])
+        self.assertEqual(extract_headings_from_markdown(body), ['C#', 'Real'])
+        answer, insertable = summarize_markdown_local('Plan', body, 'ko')
+        self.assertIn('짧은 글', answer)
+        self.assertNotIn('fake', answer)
+        self.assertNotIn('hidden', answer)
+        self.assertIn('done task', answer)
+        self.assertIn('C#', answer)
+        answer_en, _ = summarize_markdown_local('Plan', body, 'en')
+        self.assertIn('C#', answer_en)
+
+
 if __name__ == "__main__":
     unittest.main()

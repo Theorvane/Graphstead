@@ -439,16 +439,8 @@ def _compact_response_summary(res: dict) -> dict:
             'snippet': _sanitize_text(str(c.get('snippet') or ''), 320),
             'revision': int(c.get('revision') or 1),
         })
-    steps = []
-    for s in (res.get('steps') or [])[:16]:
-        if not isinstance(s, dict):
-            continue
-        steps.append({
-            'tool': _sanitize_text(str(s.get('tool') or ''), 48),
-            'label': _sanitize_text(str(s.get('label') or ''), 80),
-            'status': 'error' if s.get('status') == 'error' else 'done',
-            'detail': _sanitize_text(str(s.get('detail') or ''), 120),
-        })
+    raw_steps = res.get('steps')
+    steps = chat_outbox.sanitize_steps(raw_steps if isinstance(raw_steps, list) else [])
     return {
         'action': str(res.get('action') or 'ask'),
         'mode': 'llm_rag' if res.get('mode') == 'llm_rag' else 'local_rag',
@@ -491,14 +483,28 @@ def _fit_message_json(msg: dict, *, force_non_replayable: bool = False) -> tuple
 
     slim = dict(work)
     if 'response' in slim and isinstance(slim['response'], dict):
-        slim['response'] = {
-            'action': slim['response'].get('action', 'ask'),
-            'mode': slim['response'].get('mode', 'local_rag'),
-            'source_truncated': True,
-            'citations': slim['response'].get('citations', [])[:4],
-            'steps': [],
+        response = slim['response']
+        base_response = {
+            'action': response.get('action', 'ask'),
+            'mode': response.get('mode', 'local_rag'),
+            'source_truncated': bool(response.get('source_truncated')),
+            'citations': response.get('citations', [])[:4],
         }
+        raw_steps = response.get('steps')
+        steps = chat_outbox.sanitize_steps(raw_steps if isinstance(raw_steps, list) else [])
+        steps = [{k: v for k, v in row.items() if k not in ('summary', 'target')} for row in steps]
+        slim['response'] = {**base_response, 'steps': steps}
         encoded, byte_len = _encode_msg(slim)
+        if byte_len <= MAX_MESSAGE_BYTES:
+            return encoded, False
+        while len(steps) > 1 and byte_len > MAX_MESSAGE_BYTES:
+            idx = next((i for i, row in enumerate(steps[:-1]) if row.get('tool') == 'reasoning'), 0)
+            steps.pop(idx)
+            slim['response'] = {**base_response, 'steps': steps}
+            encoded, byte_len = _encode_msg(slim)
+        if byte_len > MAX_MESSAGE_BYTES:
+            slim['response'] = {**base_response, 'steps': []}
+            encoded, byte_len = _encode_msg(slim)
         if byte_len <= MAX_MESSAGE_BYTES:
             return encoded, False
 

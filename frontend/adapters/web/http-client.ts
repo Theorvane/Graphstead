@@ -1,4 +1,5 @@
 import type { WikiClient, ClientOptions, SessionBindings } from "../../contracts/wiki";
+import { AgentRunStreamError, readAgentRun } from "./agent-run-stream.ts";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -22,21 +23,38 @@ export function createHttpClient({
   onSemantic,
 }: HttpClientDependencies): WikiClient {
   return async (path: string, options: ClientOptions = {}) => {
-    const headers: Record<string, string> = { ...options.headers };
+    const { onAgentProgress, ...init } = options;
+    const headers: Record<string, string> = { ...init.headers };
     const workspaceId = getWorkspaceId?.();
     if (workspaceId && !headers["X-Workspace-Id"]) {
       headers["X-Workspace-Id"] = workspaceId;
     }
-    let body = options.body;
-    if (options.method && options.method !== "GET") {
+    let body = init.body;
+    if (init.method && init.method !== "GET") {
       headers["X-CSRF"] ??= getCsrf() || "";
       if (!(body instanceof FormData)) {
         headers["Content-Type"] = "application/json";
         body = JSON.stringify(body || {});
       }
     }
+    const streamRun =
+      path === "/agent/run" && init.method === "POST" && typeof onAgentProgress === "function";
+    if (streamRun) {
+      for (const key of Object.keys(headers)) {
+        if (key.toLowerCase() === "accept") delete headers[key];
+      }
+      headers.Accept = "application/x-ndjson";
+    }
+    const expectedSessionId =
+      streamRun &&
+      init.body &&
+      typeof init.body === "object" &&
+      !(init.body instanceof FormData) &&
+      typeof (init.body as Record<string, unknown>).session_id === "string"
+        ? ((init.body as Record<string, unknown>).session_id as string)
+        : null;
     const response = await fetch("/api" + path, {
-      ...options,
+      ...init,
       body: body as BodyInit | undefined,
       headers,
     });
@@ -51,6 +69,17 @@ export function createHttpClient({
         response.status,
         typeof message === "string" ? undefined : "REQUEST_FAILED",
       );
+    }
+    if (streamRun && onAgentProgress) {
+      try {
+        return await readAgentRun(response, onAgentProgress, init.signal, expectedSessionId);
+      } catch (err) {
+        if (err instanceof AgentRunStreamError) {
+          if (err.status === 401) onUnauthorized?.();
+          throw new ApiError(err.message, err.status, err.code);
+        }
+        throw err;
+      }
     }
     if (path.startsWith("/search"))
       onSemantic?.(response.headers.get("X-Semantic-Available") !== "false");

@@ -5,7 +5,7 @@ from contextlib import nullcontext
 from unittest.mock import patch
 from fastapi import HTTPException
 from app.domain.knowledge import identity, embedding_key, retry_delay, state
-from app.chunking import sections, VERSION
+from app.chunking import classify_lines, has_prose, headings, prose_lines, sections, tasks, VERSION
 from app import worker, read_service, knowledge_service
 
 NOTE = {'id': '00000000-0000-0000-0000-000000000001',
@@ -131,3 +131,99 @@ class KnowledgeContracts(unittest.TestCase):
 
 
 if __name__ == '__main__': unittest.main()
+
+
+class ChunkingClassifierTests(unittest.TestCase):
+    def test_bom_frontmatter_fences_and_preserved_slices(self):
+        body = '\ufeff---\r\na: b\r\n---\r\n# Cafe\u0301\r\n[[Other]]'
+        parts = sections(body)
+        self.assertEqual([p['anchor'] for p in parts], ['introduction', 'caf\u00e9'])
+        self.assertEqual(''.join(p['content'] for p in parts), body)
+        self.assertTrue(parts[0]['content'].startswith('\ufeff---'))
+        # BOM on the first heading line is parsed without rewriting the slice.
+        bom_heading = '\ufeff# First\r\nbody\r\n# Second\r\n'
+        self.assertEqual(headings(bom_heading), ['First', 'Second'])
+        self.assertEqual([p['anchor'] for p in sections(bom_heading)], ['first', 'second'])
+        self.assertTrue(sections(bom_heading)[0]['content'].startswith('\ufeff# First'))
+        # Only a closed leading frontmatter block is treated as metadata.
+        closed = '---\ntitle: hidden\n- [ ] front task\n---\n# Real\n- [ ] real task\n'
+        self.assertEqual(headings(closed), ['Real'])
+        self.assertEqual(tasks(closed), [{'text': 'real task', 'done': False}])
+        self.assertNotIn('front task', str(prose_lines(closed)))
+        unclosed = '---\ntitle: kept\n# Later\nbody\n'
+        self.assertEqual(headings(unclosed), ['Later'])
+        self.assertIn('title: kept', prose_lines(unclosed))
+        # Same-character sufficient-length closing fences only, trailing whitespace allowed.
+        fenced = '# Code\n~~~py\n# not heading\n- [ ] not task\n~~~still code\n~~~   \n# Real\n- [ ] task\n'
+        self.assertEqual(headings(fenced), ['Code', 'Real'])
+        self.assertEqual(tasks(fenced), [{'text': 'task', 'done': False}])
+        self.assertIn('# not heading', prose_lines(fenced) + ['# not heading'])
+        self.assertNotIn('# not heading', prose_lines(fenced))
+        mixed = '```\n# hidden\n~~~\n# still hidden\n```\n# Shown\n'
+        self.assertEqual(headings(mixed), ['Shown'])
+        shorter = '````\n# hidden\n```\n# still hidden\n````\n'
+        self.assertEqual(headings(shorter), [])
+        # Trailing ATX hashes only when separated by whitespace.
+        self.assertEqual(headings('# C#\n# Title ###\n# Title#\n'), ['C#', 'Title', 'Title#'])
+        # Korean headings, duplicate anchors, CRLF and empty sentinel.
+        korean = '# 회고\r\n내용\r\n# 회고\r\n둘째\r\n'
+        kparts = sections(korean)
+        self.assertEqual([p['anchor'] for p in kparts], ['회고', '회고-1'])
+        self.assertEqual(''.join(p['content'] for p in kparts), korean)
+        empty = sections('')
+        self.assertEqual(empty[0]['content'], '')
+        self.assertEqual(empty[0]['heading'], 'Introduction')
+
+    def test_blank_code_heading_and_prose_classification(self):
+        self.assertFalse(has_prose(''))
+        self.assertFalse(has_prose('   \n\n'))
+        self.assertFalse(has_prose('# Only heading\n'))
+        self.assertFalse(has_prose('```\ncode only\n```\n'))
+        self.assertFalse(has_prose('---\na: b\n---\n'))
+        self.assertTrue(has_prose('네'))
+        self.assertTrue(has_prose('짧은 한국어 문장'))
+        self.assertEqual(prose_lines('---\nmeta: value\n---\n# H\n한 줄\n```\ncode\n```\n'), ['한 줄'])
+        self.assertEqual(tasks('# - [ ] heading not task\n- [x] real\n'), [{'text': 'real', 'done': True}])
+        kinds = [entry['kind'] for entry in classify_lines('# H\n---\nfoo\n')]
+        self.assertEqual(kinds, ['heading', 'prose', 'prose'])
+
+    def test_markdown_heading_anchors_match_section_slugs(self):
+        from app.markdown import md
+        from app.chunking import slug
+        source = '# 회고\n# 회고\n# C#\n'
+        rendered = md.render(source)
+        for name in ('회고', '회고-1', 'C#'):
+            self.assertIn(slug(name), rendered)
+        self.assertIn('id="회고"', rendered)
+        self.assertIn('id="회고-1"', rendered)
+
+    def test_title_only_snippet_prefers_body_section_over_frontmatter(self):
+        note = {'id': '00000000-0000-0000-0000-000000000001',
+                'workspace_id': '00000000-0000-0000-0000-000000000002',
+                'title': 'Project', 'body': '---\nsecret: metadata\n---\n# Details\nBody evidence here', 'rev': 2}
+        class Rows(list):
+            def fetchall(self): return list(self)
+            def fetchone(self): return self[0] if self else None
+        class DB:
+            def execute(self, sql, args=()):
+                if 'SELECT id,rev' in sql:
+                    return Rows([{'id': note['id'], 'rev': 2}])
+                return Rows([note])
+        with patch.object(read_service, 'db', side_effect=lambda: nullcontext(DB())):
+            hits = read_service.search_notes('Project', 'keyword', [note['id']])
+        self.assertTrue(hits)
+        self.assertIn('Body evidence here', hits[0]['snippet'])
+        self.assertNotIn('secret: metadata', hits[0]['snippet'])
+
+    def test_heading_parser_scales_linearly_with_internal_spaces(self):
+        import time
+        for count in (2000, 4000, 8000, 16000):
+            line = '# alpha' + (' ' * count) + 'beta'
+            started = time.monotonic()
+            parsed = headings(line)
+            elapsed = time.monotonic() - started
+            self.assertEqual(parsed, ['alpha' + (' ' * count) + 'beta'])
+            self.assertLess(elapsed, 0.1, f'heading parse too slow for {count} spaces: {elapsed:.4f}s')
+            classified = classify_lines(line + '\nbody')
+            self.assertEqual(classified[0]['raw'], line + '\n')
+            self.assertEqual(classified[0]['heading'], 'alpha' + (' ' * count) + 'beta')

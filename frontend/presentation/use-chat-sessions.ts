@@ -7,7 +7,7 @@ import type {
   ChatSessionMeta,
   WikiClient,
 } from "../contracts/wiki";
-import { currentLanguage } from "./i18n";
+import { currentLanguage, i18n } from "./i18n";
 
 export interface ChatPendingTurn {
   id: string;
@@ -287,6 +287,29 @@ export function useChatSessions({
       detailLoadingRef.current ||
       intendedSessionIdRef.current !== (activeSessionRef.current?.id ?? null),
     [],
+  );
+
+  const isCurrentTurn = useCallback(
+    (
+      key: string,
+      epoch: number,
+      sid: string,
+      rev: number,
+      selectionSeq: number,
+      turnId: string,
+    ): boolean => {
+      if (!key || !sid || !turnId) return false;
+      if (activeKeyRef.current !== key) return false;
+      if (epochRef.current !== epoch) return false;
+      if (detailLoadingRef.current) return false;
+      if (selectionSeqRef.current !== selectionSeq) return false;
+      if (intendedSessionIdRef.current !== sid) return false;
+      const active = activeSessionRef.current;
+      if (!active || active.id !== sid || active.rev !== rev) return false;
+      if (isNavigationDivergent()) return false;
+      return pendingFor(sid)?.id === turnId;
+    },
+    [isNavigationDivergent, pendingFor],
   );
 
   const reset = useCallback(() => {
@@ -645,6 +668,43 @@ export function useChatSessions({
     writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, meta.id);
   }, []);
 
+  const invalidateVisibleSession = useCallback((sid: string, opts?: { forget?: boolean }) => {
+    if (!sid) return;
+    const fallback = i18n.t("agent.previousChat", { lng: currentLanguage() }) || "Previous chat";
+    const active = activeSessionRef.current;
+    detailSeqRef.current++;
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
+    detailTargetIdRef.current = null;
+    detailLoadingRef.current = false;
+    setDetailLoading(false);
+    setLoadedMessages((cur) => (cur?.sessionId === sid ? null : cur));
+    if (opts?.forget) {
+      setSessions((prev) => prev.filter((s) => s.id !== sid));
+      if (active?.id === sid) {
+        activeSessionRef.current = null;
+        setActiveSession((cur) => (cur?.id === sid ? null : cur));
+        if (readStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId) === sid) {
+          writeStoredSid(ctxRef.current.userId, ctxRef.current.workspaceId, null);
+        }
+      } else {
+        setActiveSession((cur) => (cur?.id === sid ? { ...cur, title: fallback } : cur));
+      }
+      if (intendedSessionIdRef.current === sid) {
+        selectionSeqRef.current++;
+        intendedSessionIdRef.current = activeSessionRef.current?.id ?? null;
+      }
+      return;
+    }
+    if (active?.id === sid) {
+      activeSessionRef.current = { ...active, title: fallback };
+      setActiveSession((cur) => (cur?.id === sid ? { ...cur, title: fallback } : cur));
+    }
+    setSessions((prev) =>
+      prev.map((session) => (session.id === sid ? { ...session, title: fallback } : session)),
+    );
+  }, []);
+
   const startNewDraft = useCallback(() => {
     selectionSeqRef.current++;
     intendedSessionIdRef.current = null;
@@ -696,6 +756,8 @@ export function useChatSessions({
     serverPendingFor,
     pendingDescriptorFor,
     isNavigationDivergent,
+    isCurrentTurn,
+    invalidateVisibleSession,
     rememberPending,
     clearPending,
     clearAllPending,
