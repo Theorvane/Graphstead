@@ -148,9 +148,6 @@ class CustodyMetadata:
             f'present={self.present!r}, updated_at={self.updated_at!r})'
         )
 
-    def __str__(self) -> str:
-        return self.__repr__()
-
 
 @dataclass(frozen=True)
 class EncryptedSecret:
@@ -200,9 +197,6 @@ class EncryptedSecret:
             f'EncryptedSecret(key_id={self.key_id!r}, version={self.version!r}, '
             f'present=True, updated_at={self.updated_at!r})'
         )
-
-    def __str__(self) -> str:
-        return self.__repr__()
 
 
 def _encrypt_bytes(data: bytes, updated_at: str | None, version: int) -> EncryptedSecret:

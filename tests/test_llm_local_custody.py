@@ -491,6 +491,86 @@ class EmbeddingConfigTests(_LocalCustodyBase):
             self.external_config(base_url='').validate()
         self.assertEqual(caught.exception.code, 'allowlist')
 
+    def test_external_requires_explicit_model_and_dimension_and_accepts_384(self) -> None:
+        key = self.encrypt_fixture()
+        without_model = EmbeddingConfig(
+            backend=EXTERNAL_BACKEND,
+            provider='iamrouter',
+            base_url='https://router.invalid/v1',
+            encrypted_api_key=key,
+            dimension=1024,
+            external_enabled=True,
+        )
+        self.assertIsNone(without_model.model)
+        with self.assertRaises(SecurityError) as caught:
+            without_model.validate()
+        self.assertEqual(caught.exception.code, 'configuration')
+
+        without_dimension = EmbeddingConfig(
+            backend=EXTERNAL_BACKEND,
+            provider='iamrouter',
+            base_url='https://router.invalid/v1',
+            model='synthetic-embedding-model',
+            encrypted_api_key=key,
+            external_enabled=True,
+        )
+        self.assertIsNone(without_dimension.dimension)
+        with self.assertRaises(SecurityError) as caught:
+            without_dimension.validate()
+        self.assertEqual(caught.exception.code, 'dimension')
+
+        explicit_384 = EmbeddingConfig(
+            backend=EXTERNAL_BACKEND,
+            provider='iamrouter',
+            base_url='https://router.invalid/v1',
+            model='synthetic-embedding-model',
+            encrypted_api_key=key,
+            dimension=MINILM_DIMENSION,
+            external_enabled=True,
+        )
+        self.assertEqual(explicit_384.dimension, 384)
+        explicit_384.validate()
+        self.assertEqual(explicit_384.to_public_dict()['dimension'], 384)
+
+        minilm_with_explicit_none = EmbeddingConfig(
+            backend=MINILM_BACKEND,
+            model=None,
+            dimension=None,
+        )
+        self.assertEqual(minilm_with_explicit_none.model, MINILM_MODEL)
+        self.assertEqual(minilm_with_explicit_none.dimension, MINILM_DIMENSION)
+        minilm_with_explicit_none.validate()
+
+    def test_repr_and_str_omit_raw_base_url_userinfo_and_api_key(self) -> None:
+        userinfo_url = 'https://user:super-secret-pass@router.invalid/v1'
+        query_key_url = 'https://router.invalid/v1?api_key=sk-query-secret-98765'
+        rejected = [
+            (self.external_config(base_url=userinfo_url), userinfo_url, 'super-secret-pass'),
+            (self.external_config(base_url=query_key_url), query_key_url, 'sk-query-secret-98765'),
+        ]
+        for config, raw_url, secret in rejected:
+            with self.assertRaises(SecurityError):
+                config.validate()
+            for rendered in (repr(config), str(config)):
+                self.assertNotIn(raw_url, rendered)
+                self.assertNotIn('router.invalid', rendered)
+                self.assertNotIn('https://', rendered)
+                self.assertNotIn(secret, rendered)
+                self.assertNotIn('user:', rendered)
+                self.assertNotIn('api_key=', rendered)
+                self.assertNotIn('synthetic-secret-value', rendered)
+
+        valid = self.external_config()
+        plaintext = 'synthetic-secret-value'
+        for rendered in (repr(valid), str(valid)):
+            self.assertNotIn(valid.base_url, rendered)
+            self.assertNotIn('router.invalid', rendered)
+            self.assertNotIn('https://', rendered)
+            self.assertNotIn(plaintext, rendered)
+            self.assertNotIn(valid.encrypted_api_key.ciphertext, rendered)
+            self.assertNotIn('api_key', rendered)
+            self.assertIn('base_url_present=True', rendered)
+
     def test_external_url_ssrf_http_loopback_and_canonical_rules(self) -> None:
         accepted_public = [
             'https://router.invalid/v1',

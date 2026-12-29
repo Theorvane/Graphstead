@@ -96,7 +96,6 @@ def _parse_base_url(
                 or address.teredo is not None or host_text != address.compressed):
             raise_security_error('ssrf')
         if rest == '':
-            explicit_port = None
             port = 443
             expected_netloc = f'[{address.compressed}]'
         elif rest.startswith(':'):
@@ -106,7 +105,6 @@ def _parse_base_url(
             port = int(port_text)
             if not 1 <= port <= 65535:
                 raise_security_error('allowlist')
-            explicit_port = port
             expected_netloc = f'[{address.compressed}]:{port_text}'
         else:
             raise_security_error('allowlist')
@@ -122,12 +120,10 @@ def _parse_base_url(
             port = int(port_text)
             if not 1 <= port <= 65535:
                 raise_security_error('allowlist')
-            explicit_port = port
             expected_netloc = f'{host_text}:{port_text}'
         else:
             host_text = netloc
             port = 443
-            explicit_port = None
             expected_netloc = host_text
         if not host_text or host_text != host_text.lower() or netloc != expected_netloc:
             raise_security_error('allowlist')
@@ -183,11 +179,18 @@ class EmbeddingConfig:
     backend: str = MINILM_BACKEND
     provider: str = MINILM_PROVIDER
     base_url: str = ''
-    model: str = MINILM_MODEL
+    model: str | None = None
     encrypted_api_key: EncryptedSecret | None = field(default=None, repr=False)
-    dimension: int = MINILM_DIMENSION
+    dimension: int | None = None
     external_enabled: bool = False
     allow_loopback: bool = False
+
+    def __post_init__(self) -> None:
+        if self.backend == MINILM_BACKEND:
+            if self.model is None:
+                object.__setattr__(self, 'model', MINILM_MODEL)
+            if self.dimension is None:
+                object.__setattr__(self, 'dimension', MINILM_DIMENSION)
 
     def validate(self) -> None:
         if self.backend == MINILM_BACKEND:
@@ -244,13 +247,11 @@ class EmbeddingConfig:
     def __repr__(self) -> str:
         return (
             f'EmbeddingConfig(backend={self.backend!r}, provider={self.provider!r}, '
-            f'base_url={self.base_url!r}, model={self.model!r}, dimension={self.dimension!r}, '
-            f'external_enabled={self.external_enabled!r}, allow_loopback={self.allow_loopback!r}, '
-            f'has_encrypted_api_key={self.encrypted_api_key is not None!r})'
+            f'base_url_present={bool(self.base_url)!r}, model={self.model!r}, '
+            f'dimension={self.dimension!r}, external_enabled={self.external_enabled!r}, '
+            f'allow_loopback={self.allow_loopback!r}, '
+            f'credential_present={self.encrypted_api_key is not None!r})'
         )
-
-    def __str__(self) -> str:
-        return self.__repr__()
 
 
 def embedding_generation_fingerprint(config: EmbeddingConfig) -> str:
@@ -345,9 +346,6 @@ class EmbeddingEndpointRequest:
             f'requires_pinned_https={self.requires_pinned_https!r}, '
             f'live_http_enabled={self.live_http_enabled!r})'
         )
-
-    def __str__(self) -> str:
-        return self.__repr__()
 
 
 def build_embedding_request(
