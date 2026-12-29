@@ -10,10 +10,13 @@ authorization, and zero-persistence guarantees of
 Close/error contract (all reasons are detached and fixed codes only):
 - Deployment flag off (default): close code ``4403`` before accepting the
   socket. No state is registered and no awareness frame is sent.
-- Wrong Origin/Host, missing ``graphstead-awareness-v1`` subprotocol, query
-  parameters, malformed note id, invalid/revoked session, viewer, unauthorized,
-  or missing note: close code ``1008`` before accepting. These cases are
-  indistinguishable to the client and never reveal note existence.
+- Wrong Origin/Host, missing ``graphstead-awareness-v1`` subprotocol, missing,
+  duplicate, or extra workspace selectors, malformed note id, invalid/revoked
+  session, viewer, unauthorized, cross-workspace note, or missing note: close
+  code ``1008`` before accepting. These cases are indistinguishable to the
+  client and never reveal note existence. Exactly one canonical lowercase UUID
+  workspace selector is required via ``?workspace=<uuid>`` or the
+  ``X-Workspace-Id`` header.
 - Opted-out user (``user_awareness_preferences.opt_out=True``): the socket may
   stay connected but never subscribes, never publishes, and receives/fans out
   no awareness frames. Presence and subscriptions for the user are purged
@@ -61,7 +64,6 @@ from .collaboration_awareness import (
 )
 from .collaboration_store import db
 from .domain.access import Principal
-from .workspace_migration import DEFAULT
 
 TENANT_ID = "graphstead"
 CLOSE_POLICY_VIOLATION = 1008
@@ -74,7 +76,7 @@ MAX_COOKIE_CHARS = 256
 
 def deployment_enabled() -> bool:
     """Read the same default-OFF flag as settings GET and PUT on every check."""
-    return awareness_api.DEPLOYMENT_ENABLED is True
+    return awareness_api.deployment_enabled()
 
 
 def _enabled_flag(callback: Callable[[], bool]) -> bool:
@@ -84,7 +86,7 @@ def _enabled_flag(callback: Callable[[], bool]) -> bool:
         return False
 
 
-def _canonical_note_id(value: object) -> str | None:
+def _canonical_uuid(value: object) -> str | None:
     if type(value) is not str:
         return None
     try:
@@ -92,6 +94,24 @@ def _canonical_note_id(value: object) -> str | None:
     except (ValueError, AttributeError):
         return None
     return canonical if value == canonical else None
+
+
+def _workspace_selector(query_params, headers) -> str | None:
+    """Return one canonical workspace UUID from a query or header selector."""
+    query_items = list(query_params.multi_items())
+    header_values = headers.getlist("x-workspace-id")
+    if len(header_values) > 1:
+        return None
+    header = header_values[0] if header_values else None
+    if query_items and header is not None:
+        return None
+    if query_items:
+        if len(query_items) != 1 or query_items[0][0] != "workspace":
+            return None
+        return _canonical_uuid(query_items[0][1])
+    if header is None:
+        return None
+    return _canonical_uuid(header)
 
 
 @dataclass(frozen=True)
@@ -120,20 +140,12 @@ class LiveAwarenessGate:
             state={"auth_session": session_id},
         )
 
-    def _workspace_for(self, c, user_id: str, header: str | None) -> str | None:
-        if header is not None:
-            if type(header) is not str or not header:
-                return None
-            try:
-                return str(UUID(header))
-            except (ValueError, AttributeError):
-                return None
+    def _note_in_workspace(self, c, note_id: str, workspace_id: str) -> bool:
         row = c.execute(
-            '''SELECT workspace_id FROM workspace_members WHERE user_id=%s
-              ORDER BY (workspace_id=%s) DESC, (role='owner') DESC, workspace_id LIMIT 1''',
-            (user_id, DEFAULT),
+            "SELECT 1 FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted",
+            (note_id, workspace_id),
         ).fetchone()
-        return str(row["workspace_id"]) if row else None
+        return bool(row)
 
     def _role(self, c, scope: AccessScope, note_id: str) -> str:
         read_ids = scope.ids(c, "read")
@@ -172,10 +184,13 @@ class LiveAwarenessGate:
     def resolve(
         self,
         cookie: str,
-        workspace_header: str | None,
+        workspace_selector: str | None,
         note_id: str,
     ) -> ConnectionIdentity | None:
         if type(cookie) is not str or not cookie or len(cookie) > MAX_COOKIE_CHARS:
+            return None
+        workspace_id = _canonical_uuid(workspace_selector)
+        if workspace_id is None:
             return None
         session_id = hashlib.sha256(cookie.encode()).hexdigest()
         with db() as c:
@@ -187,8 +202,7 @@ class LiveAwarenessGate:
             if not row:
                 return None
             user_id = str(row["user_id"])
-            workspace_id = self._workspace_for(c, user_id, workspace_header)
-            if workspace_id is None:
+            if not self._note_in_workspace(c, note_id, workspace_id):
                 return None
             scope = self._scope(user_id, workspace_id, session_id)
             if self._role(c, scope, note_id) != "editor":
@@ -208,15 +222,20 @@ class LiveAwarenessGate:
     ) -> ConnectionIdentity | None:
         if not isinstance(identity, ConnectionIdentity):
             return None
+        workspace_id = _canonical_uuid(identity.workspace_id)
+        if workspace_id is None:
+            return None
         with db() as c:
             if not self._session_active(c, identity.user_id, identity.session_id):
                 return None
-            scope = self._scope(identity.user_id, identity.workspace_id, identity.session_id)
+            if not self._note_in_workspace(c, identity.note_id, workspace_id):
+                return None
+            scope = self._scope(identity.user_id, workspace_id, identity.session_id)
             if self._role(c, scope, identity.note_id) != "editor":
                 return None
             return ConnectionIdentity(
                 user_id=identity.user_id,
-                workspace_id=identity.workspace_id,
+                workspace_id=workspace_id,
                 note_id=identity.note_id,
                 epoch=self._epoch(c, identity.note_id),
                 session_id=identity.session_id,
@@ -226,10 +245,15 @@ class LiveAwarenessGate:
     def authorize(self, request: AuthorizationRequest) -> AuthorizationDecision:
         if not isinstance(request, AuthorizationRequest):
             return AuthorizationDecision(allowed=False)
+        workspace_id = _canonical_uuid(request.workspace_id)
+        if workspace_id is None:
+            return AuthorizationDecision(allowed=False)
         with db() as c:
             if not self._session_active(c, request.user_id, request.session_id):
                 return AuthorizationDecision(allowed=False, session_active=False)
-            scope = self._scope(request.user_id, request.workspace_id, request.session_id)
+            if not self._note_in_workspace(c, request.note_id, workspace_id):
+                return AuthorizationDecision(allowed=False, session_active=True)
+            scope = self._scope(request.user_id, workspace_id, request.session_id)
             role = self._role(c, scope, request.note_id)
             if role == "none":
                 return AuthorizationDecision(allowed=False, session_active=True)
@@ -479,13 +503,15 @@ class AwarenessWebSocketRuntime:
     async def resolve(
         self,
         cookie: str,
-        workspace_header: str | None,
+        workspace_selector: str | None,
         note_id: str,
     ) -> ConnectionIdentity | None:
         if not self.is_enabled():
             return None
         try:
-            identity = await _blocking(self.gate.resolve, cookie, workspace_header, note_id)
+            identity = await _blocking(
+                self.gate.resolve, cookie, workspace_selector, note_id
+            )
         except Exception:
             return None
         return identity if isinstance(identity, ConnectionIdentity) else None
@@ -1011,20 +1037,19 @@ def register_awareness_ws(
             socket.headers.get("origin") != origin
             or socket.headers.get("host") != host
             or AWARENESS_PROTOCOL not in socket.scope.get("subprotocols", [])
-            or bool(socket.query_params)
         ):
             await _close_unaccepted(socket, CLOSE_POLICY_VIOLATION)
             return
-        canonical = _canonical_note_id(note_id)
+        workspace_id = _workspace_selector(socket.query_params, socket.headers)
+        if workspace_id is None:
+            await _close_unaccepted(socket, CLOSE_POLICY_VIOLATION)
+            return
+        canonical = _canonical_uuid(note_id)
         if canonical is None:
             await _close_unaccepted(socket, CLOSE_POLICY_VIOLATION)
             return
         cookie = socket.cookies.get("__Host-wiki", "")
-        identity = await runtime.resolve(
-            cookie,
-            socket.headers.get("x-workspace-id"),
-            canonical,
-        )
+        identity = await runtime.resolve(cookie, workspace_id, canonical)
         if identity is None:
             await _close_unaccepted(socket, CLOSE_POLICY_VIOLATION)
             return

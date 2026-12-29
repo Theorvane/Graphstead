@@ -4,13 +4,15 @@ Owner policy (issue #46, item 1814 e24282): display name and cursor are visible
 only to editors on the same document; the per-user preference defaults ON
 (opt_out=false) and opting out immediately purges active presence across tabs.
 
-Deployment gate stays default-OFF: live awareness frames are not enabled in
-collaboration_transport.py and no WSS integration is wired here. Persisting a
-preference never activates live cursor sync.
+Deployment gate stays default-OFF: live awareness requires the literal
+environment value ``AWARENESS_ENABLED=1``. Missing, empty, or any other value
+keeps live awareness disabled. Persisting a preference never activates live
+cursor sync.
 """
 from __future__ import annotations
 
 import json
+import os
 import threading
 
 from fastapi import Depends, HTTPException, Request
@@ -20,11 +22,15 @@ from .infra.storage import db
 from .workspace_api import mutation
 
 SCOPE = 'editors_only'
-DEPLOYMENT_ENABLED = False
 # Single-tenant deployment key used to purge the user's ephemeral presence.
 AWARENESS_TENANT_ID = 'graphstead'
 # Serializes process-local registry reconciliation after DB commits.
 _RECONCILE_LOCK = threading.Lock()
+
+
+def deployment_enabled() -> bool:
+    """Default-OFF deployment gate: only the literal string ``"1"`` enables."""
+    return os.getenv('AWARENESS_ENABLED') == '1'
 
 
 def register_awareness_api(app, current, write_guard, *, registry=None):
@@ -39,7 +45,7 @@ def register_awareness_api(app, current, write_guard, *, registry=None):
             ).fetchone()
         return {
             'opt_out': bool(record['opt_out']) if record else False,
-            'deployment_enabled': DEPLOYMENT_ENABLED,
+            'deployment_enabled': deployment_enabled(),
             'scope': SCOPE,
         }
 
@@ -117,6 +123,6 @@ def register_awareness_api(app, current, write_guard, *, registry=None):
                             )
         return {
             'opt_out': persisted_opt_out,
-            'deployment_enabled': DEPLOYMENT_ENABLED,
+            'deployment_enabled': deployment_enabled(),
             'scope': SCOPE,
         }
