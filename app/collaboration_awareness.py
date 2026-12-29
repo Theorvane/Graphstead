@@ -3,27 +3,38 @@
 Tracking: Graphstead issue #46 (parent C2 #25).
 
 This module defines the pure wire schema, strict validator, server-assigned
-opaque handle generator, opt-in consent gate, live document-authorization
-exposure barrier, multi-scope quotas/rate limits, monotonic TTL expiry, and
-immediate revocation cleanup for ephemeral collaborative awareness.
+opaque handle generator, editor-only visibility barrier, default-ON opt-out
+preference, live document-authorization exposure barrier, multi-scope
+quotas/rate limits, monotonic TTL expiry, and immediate revocation cleanup for
+ephemeral collaborative awareness.
 
 Security invariants:
-- Default-OFF: AwarenessConfig.enabled defaults to False and fails closed.
+- Default-OFF deployment gate: AwarenessConfig.enabled defaults to False and
+  fails closed until WSS integration and explicit enablement.
+- Editor-only visibility: only principals with live edit permission on the
+  exact same document may publish presence or read/receive participant frames.
+  Viewers and unauthorized principals receive zero handles, display names,
+  cursors, or counts.
+- Default-ON opt-out preference (only once enabled): users share bounded
+  validated display name and cursor by default; opting out immediately purges
+  all active presence across tabs and blocks publishes until re-enabled.
 - Zero persistence: pure in-memory ephemeral state only; never writes to
   PostgreSQL, S3, Neo4j, disk, caches, or logs, and refuses pickle/serialization.
 - Strict allowlist: rejects arbitrary JSON keys, deep nesting, duplicate JSON
   keys, NaN/Infinity, oversized payloads, invalid relative positions, and
-  unknown roots.
+  unknown roots. Optional display_name is bounded and validated.
 - Opaque identity: server-assigned per-document CSPRNG handles and handle-derived
   safe palette tokens; never leaks user ID, email, session token, IP, role, or
-  cross-document linkable identity.
+  cross-document linkable identity. Display names are never auto-populated from
+  account identifiers.
 - Live exposure barrier: every opt-in, publish, read, and fanout invokes the
   live authorization callback; ordinary callback exceptions are converted to
   detached sanitized errors (`from None`) with zero hidden-note participant
   discovery, while BaseException (e.g. KeyboardInterrupt) propagates intact.
-- Immediate revocation: purge hooks clear entries, subscriptions, and consents
-  immediately across multi-tab sessions on disconnect, logout, password change,
-  access revocation, epoch change, or access_version bump.
+- Immediate revocation: purge hooks clear entries and subscriptions immediately
+  across multi-tab sessions on opt-out, disconnect, logout, password change,
+  access revocation, epoch change, or access_version bump; the opt-out
+  preference record is reclaimed by purge_all().
 
 C1 WebSocket transport (`app/collaboration_transport.py`) remains untouched and
 continues to reject awareness frames until security review and owner enablement.
@@ -40,6 +51,7 @@ import secrets
 import threading
 import time
 from typing import Any, Callable, Iterable, Literal
+import unicodedata
 from uuid import UUID
 
 AWARENESS_PROTOCOL = "graphstead-awareness-v1"
@@ -78,7 +90,8 @@ MAX_TTL_SECONDS = 60.0
 MIN_RATE_WINDOW_SECONDS = 0.1
 MAX_RATE_WINDOW_SECONDS = 60.0
 MAX_IDENTIFIER_CHARS = 128
-MAX_DISPLAY_LABEL_CHARS = 32
+MAX_DISPLAY_NAME_CHARS = 64
+MAX_DISPLAY_NAME_BYTES = 128
 
 VALID_ERROR_CODES = frozenset(
     {
@@ -141,21 +154,27 @@ def _validate_identifier(value: Any, *, error_code: str = "invalid_message") -> 
     return value
 
 
-def _validate_display_label(value: Any) -> str:
+def _validate_display_name(value: Any) -> str:
     if type(value) is not str:
         raise AwarenessError("invalid_message")
     cleaned = value.strip()
-    if not cleaned or len(cleaned) > MAX_DISPLAY_LABEL_CHARS:
+    if not cleaned or len(cleaned) > MAX_DISPLAY_NAME_CHARS:
         raise AwarenessError("invalid_message")
     if "@" in cleaned:
         raise AwarenessError("invalid_message")
     try:
-        cleaned.encode("utf-8", errors="strict")
+        encoded = cleaned.encode("utf-8", errors="strict")
     except UnicodeEncodeError:
         raise AwarenessError("invalid_message") from None
+    if len(encoded) > MAX_DISPLAY_NAME_BYTES:
+        raise AwarenessError("invalid_message")
     for ch in cleaned:
         codepoint = ord(ch)
         if codepoint < 0x20 or codepoint == 0x7F or (0x80 <= codepoint <= 0x9F):
+            raise AwarenessError("invalid_message")
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn"):
+            raise AwarenessError("invalid_message")
+        if 0x202A <= codepoint <= 0x202E or 0x2066 <= codepoint <= 0x2069:
             raise AwarenessError("invalid_message")
     return cleaned
 
@@ -230,6 +249,7 @@ class AwarenessActor:
     user_id: str
     session_id: str
     connection_id: str
+    display_name: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tenant_id", _validate_identifier(self.tenant_id))
@@ -239,6 +259,8 @@ class AwarenessActor:
         object.__setattr__(self, "user_id", _validate_identifier(self.user_id))
         object.__setattr__(self, "session_id", _validate_identifier(self.session_id))
         object.__setattr__(self, "connection_id", _validate_identifier(self.connection_id))
+        if self.display_name is not None:
+            object.__setattr__(self, "display_name", _validate_display_name(self.display_name))
 
     @property
     def document_key(self) -> DocumentKey:
@@ -250,8 +272,8 @@ class AwarenessActor:
         )
 
     @property
-    def consent_key(self) -> tuple[DocumentKey, str, str]:
-        return (self.document_key, self.user_id, self.session_id)
+    def preference_key(self) -> tuple[str, str]:
+        return (self.tenant_id, self.user_id)
 
 
 @dataclass(frozen=True)
@@ -281,6 +303,29 @@ class AuthorizationDecision:
 
 
 Authorizer = Callable[[AuthorizationRequest], AuthorizationDecision]
+
+
+@dataclass(frozen=True)
+class AwarenessPreference:
+    """Per-user awareness preference; default ON once the deployment gate is enabled."""
+
+    tenant_id: str
+    user_id: str
+    opted_in: bool = True
+    opt_out: bool = False
+    display_name: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tenant_id", _validate_identifier(self.tenant_id))
+        object.__setattr__(self, "user_id", _validate_identifier(self.user_id))
+        if type(self.opted_in) is not bool or type(self.opt_out) is not bool:
+            raise ValueError("opted_in and opt_out must be strict bools")
+        if self.opt_out:
+            object.__setattr__(self, "opted_in", False)
+        elif not self.opted_in:
+            object.__setattr__(self, "opt_out", True)
+        if self.display_name is not None:
+            object.__setattr__(self, "display_name", _validate_display_name(self.display_name))
 
 
 @dataclass(frozen=True)
@@ -347,6 +392,7 @@ class AwarenessFrame:
     epoch: str
     state: Literal["active", "clear"]
     selection: RelativeSelection | None
+    display_name: str | None = None
 
 
 def _validate_anchor_wire(raw: Any) -> RelativeAnchor:
@@ -480,13 +526,18 @@ def validate_awareness_frame(
         if keys != {"type", "version", "epoch", "state"}:
             raise AwarenessError("invalid_message")
         selection = None
+        display_name = None
     else:
         required = {"type", "version", "epoch", "state"}
-        allowed = required | {"selection"}
+        allowed = required | {"selection", "display_name"}
         if not required.issubset(keys) or not keys.issubset(allowed):
             raise AwarenessError("invalid_message")
         raw_selection = payload.get("selection")
         selection = None if raw_selection is None else _validate_selection_wire(raw_selection)
+        if "display_name" in payload:
+            display_name = _validate_display_name(payload["display_name"])
+        else:
+            display_name = None
 
     epoch = _validate_uuid(payload.get("epoch"))
     if canonical_expected_epoch is not None and epoch != canonical_expected_epoch:
@@ -497,6 +548,7 @@ def validate_awareness_frame(
         epoch=epoch,
         state=state,
         selection=selection,
+        display_name=display_name,
     )
 
 
@@ -504,11 +556,11 @@ def validate_awareness_frame(
 class AwarenessConfig:
     """Configuration for EphemeralAwarenessRegistry.
 
-    Defaults strictly fail closed (`enabled=False`, `viewer_can_read_presence=False`).
+    Deployment gate strictly fails closed (`enabled=False`). Once enabled,
+    editor-only visibility and default-ON opt-out preferences apply.
     """
 
     enabled: bool = False
-    viewer_can_read_presence: bool = False
     reverify_participants_on_read: bool = True
     ttl_seconds: float = DEFAULT_TTL_SECONDS
     max_frame_bytes: int = MAX_FRAME_BYTES
@@ -523,7 +575,7 @@ class AwarenessConfig:
     max_frames_per_window_per_tenant: int = 200
 
     def __post_init__(self) -> None:
-        for flag_name in ("enabled", "viewer_can_read_presence", "reverify_participants_on_read"):
+        for flag_name in ("enabled", "reverify_participants_on_read"):
             if type(getattr(self, flag_name)) is not bool:
                 raise ValueError(f"{flag_name} must be a strict bool")
         if not _is_finite_number(self.ttl_seconds) or not (
@@ -561,7 +613,7 @@ class ParticipantView:
     color: str
     selection: RelativeSelection | None
     ttl_remaining_ms: int
-    display_label: str | None = None
+    display_name: str | None = None
 
     def to_wire(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -570,8 +622,8 @@ class ParticipantView:
             "selection": self.selection.to_wire() if self.selection is not None else None,
             "ttl_remaining_ms": self.ttl_remaining_ms,
         }
-        if self.display_label is not None:
-            payload["display_label"] = self.display_label
+        if self.display_name is not None:
+            payload["display_name"] = self.display_name
         return payload
 
 
@@ -605,21 +657,11 @@ class PublishResult:
 
 @dataclass(frozen=True)
 class PurgeResult:
-    """Summary of immediately purged ephemeral handles, connections, and consents."""
+    """Summary of immediately purged ephemeral handles, connections, and preferences."""
 
     purged_handles: dict[DocumentKey, tuple[str, ...]]
     purged_connections: tuple[str, ...]
     purged_consents: int
-
-
-@dataclass
-class _ConsentRecord:
-    doc_key: DocumentKey
-    user_id: str
-    session_id: str
-    access_version: int
-    granted_at: float
-    display_label: str | None
 
 
 @dataclass
@@ -631,7 +673,7 @@ class _PresenceEntry:
     updated_at: float
     expires_at: float
     access_version: int
-    display_label: str | None
+    display_name: str | None
 
 
 class EphemeralAwarenessRegistry:
@@ -659,7 +701,7 @@ class EphemeralAwarenessRegistry:
         # Pure in-memory ephemeral state.
         self._entries: dict[DocumentKey, dict[str, _PresenceEntry]] = {}
         self._subscribers: dict[DocumentKey, dict[str, AwarenessActor]] = {}
-        self._consents: dict[tuple[DocumentKey, str, str], _ConsentRecord] = {}
+        self._consents: dict[tuple[str, str], AwarenessPreference] = {}
         self._doc_seq: dict[DocumentKey, int] = {}
 
         # Sliding monotonic frame-rate buckets.
@@ -774,9 +816,12 @@ class EphemeralAwarenessRegistry:
         return decision.role in WRITABLE_ROLES and decision.can_write
 
     def _authorize_read_decision(self, decision: AuthorizationDecision) -> bool:
-        if decision.role == "viewer" and not self._config.viewer_can_read_presence:
-            return False
-        return decision.can_read and decision.role in ("owner", "editor", "viewer")
+        # Owner policy (item 1814 e24282): editor-only visibility, never viewers.
+        return (
+            decision.can_read
+            and decision.can_write
+            and decision.role in WRITABLE_ROLES
+        )
 
     def _next_seq_locked(self, doc_key: DocumentKey) -> int:
         seq = self._doc_seq.get(doc_key, 0) + 1
@@ -796,7 +841,7 @@ class EphemeralAwarenessRegistry:
             color=entry.color,
             selection=entry.selection,
             ttl_remaining_ms=remaining_ms,
-            display_label=entry.display_label,
+            display_name=entry.display_name,
         )
 
     def _purge_expired_locked(self, now: float) -> dict[DocumentKey, tuple[str, ...]]:
@@ -887,16 +932,29 @@ class EphemeralAwarenessRegistry:
         if tenant_total >= self._config.max_participants_per_tenant:
             raise AwarenessError("capacity")
 
-    def _purge_user_on_doc_locked(self, doc_key: DocumentKey, user_id: str) -> None:
+    def _purge_user_on_doc_locked(
+        self, doc_key: DocumentKey, user_id: str
+    ) -> tuple[list[tuple[str, str]], list[str]]:
+        removed_entries: list[tuple[str, str]] = []
+        removed_conns: list[str] = []
         room = self._entries.get(doc_key)
         if room is not None:
             for conn_id in [cid for cid, e in room.items() if e.actor.user_id == user_id]:
-                room.pop(conn_id, None)
+                popped = room.pop(conn_id, None)
+                if popped is not None:
+                    removed_entries.append((conn_id, popped.handle))
+                    removed_conns.append(conn_id)
             if not room:
                 self._entries.pop(doc_key, None)
-                self._prune_inactive_doc_seq_locked((doc_key,))
-        for ckey in [k for k in self._consents if k[0] == doc_key and k[1] == user_id]:
-            self._consents.pop(ckey, None)
+        subs = self._subscribers.get(doc_key)
+        if subs is not None:
+            for conn_id in [cid for cid, a in subs.items() if a.user_id == user_id]:
+                subs.pop(conn_id, None)
+                removed_conns.append(conn_id)
+            if not subs:
+                self._subscribers.pop(doc_key, None)
+        self._prune_inactive_doc_seq_locked((doc_key,))
+        return removed_entries, removed_conns
 
     def _reverify_doc_entries(
         self,
@@ -966,12 +1024,10 @@ class EphemeralAwarenessRegistry:
                 with self._lock:
                     room = self._entries.get(doc_key)
                     if room is not None and entry.actor.connection_id in room:
-                        popped = room.pop(entry.actor.connection_id)
-                        evicted.append((entry.actor.connection_id, popped.handle))
-                        if not room:
-                            self._entries.pop(doc_key, None)
-                            self._prune_inactive_doc_seq_locked((doc_key,))
-                    self._consents.pop(entry.actor.consent_key, None)
+                        removed_entries, _removed_conns = self._purge_user_on_doc_locked(
+                            doc_key, entry.actor.user_id
+                        )
+                        evicted.extend(removed_entries)
             else:
                 with self._lock:
                     room = self._entries.get(doc_key)
@@ -1006,12 +1062,14 @@ class EphemeralAwarenessRegistry:
             try:
                 decision = self._evaluate_authorizer(recipient, "read")
             except AwarenessError:
-                evicted.append(recipient.connection_id)
-                self._evict_subscriber(doc_key, recipient)
+                for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                    if cid not in evicted:
+                        evicted.append(cid)
                 continue
             if not self._authorize_read_decision(decision):
-                evicted.append(recipient.connection_id)
-                self._evict_subscriber(doc_key, recipient)
+                for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                    if cid not in evicted:
+                        evicted.append(cid)
                 continue
             with self._lock:
                 if expected_revocation_gen is not None and self._revocation_gen != expected_revocation_gen:
@@ -1027,36 +1085,34 @@ class EphemeralAwarenessRegistry:
             evicted_connections=tuple(evicted),
         )
 
-    def _evict_subscriber(self, doc_key: DocumentKey, recipient: AwarenessActor) -> None:
+    def _evict_subscriber(self, doc_key: DocumentKey, recipient: AwarenessActor) -> list[str]:
         with self._lock:
-            subs = self._subscribers.get(doc_key)
-            if subs is not None:
-                subs.pop(recipient.connection_id, None)
-                if not subs:
-                    self._subscribers.pop(doc_key, None)
-            room = self._entries.get(doc_key)
-            if room is not None and recipient.connection_id in room:
-                room.pop(recipient.connection_id, None)
-                if not room:
-                    self._entries.pop(doc_key, None)
-            self._prune_inactive_doc_seq_locked((doc_key,))
+            _removed_entries, removed_conns = self._purge_user_on_doc_locked(
+                doc_key, recipient.user_id
+            )
+            return removed_conns
 
     def opt_in(
         self,
         actor: AwarenessActor,
         *,
-        consent_granted: bool,
-        share_display_label: bool = False,
-        display_label: str | None = None,
+        consent_granted: bool = True,
+        display_name: str | None = None,
     ) -> None:
-        """Record explicit per-session/per-document opt-in consent before publishing."""
+        """Re-enable awareness presence (default ON) and optionally set display name."""
         self._require_enabled()
         if not isinstance(actor, AwarenessActor):
             raise AwarenessError("invalid_message")
-        if type(consent_granted) is not bool or type(share_display_label) is not bool:
+        if type(consent_granted) is not bool:
             raise AwarenessError("invalid_message")
+        if not consent_granted:
+            self.opt_out(actor)
+            return
+        sanitized_name = (
+            _validate_display_name(display_name) if display_name is not None else None
+        )
 
-        # Live authorization runs BEFORE role/consent checks so hidden notes are never discoverable.
+        # Live authorization runs BEFORE preference checks so hidden notes are never discoverable.
         for _attempt in range(2):
             with self._lock:
                 gen_before = self._revocation_gen
@@ -1065,63 +1121,81 @@ class EphemeralAwarenessRegistry:
                 with self._lock:
                     self._purge_user_on_doc_locked(actor.document_key, actor.user_id)
                 raise AwarenessError("forbidden_viewer")
-            if not consent_granted:
-                raise AwarenessError("consent_required")
-
-            sanitized_label: str | None = None
-            if share_display_label:
-                sanitized_label = _validate_display_label(display_label)
-
-            now = self._now()
             with self._lock:
                 if self._revocation_gen != gen_before:
                     continue
-                self._consents[actor.consent_key] = _ConsentRecord(
-                    doc_key=actor.document_key,
+                existing = self._consents.get(actor.preference_key)
+                chosen_name = sanitized_name
+                if chosen_name is None and existing is not None:
+                    chosen_name = existing.display_name
+                if chosen_name is None:
+                    chosen_name = actor.display_name
+                self._consents[actor.preference_key] = AwarenessPreference(
+                    tenant_id=actor.tenant_id,
                     user_id=actor.user_id,
-                    session_id=actor.session_id,
-                    access_version=decision.access_version,
-                    granted_at=now,
-                    display_label=sanitized_label,
+                    opted_in=True,
+                    opt_out=False,
+                    display_name=chosen_name,
                 )
                 return
         raise AwarenessError("unauthorized")
 
+    def get_preference(self, actor: AwarenessActor) -> AwarenessPreference:
+        """Return the per-user preference (default-ON opt-out model)."""
+        if not isinstance(actor, AwarenessActor):
+            raise AwarenessError("invalid_message")
+        with self._lock:
+            pref = self._consents.get(actor.preference_key)
+            if pref is not None:
+                return pref
+        return AwarenessPreference(
+            tenant_id=actor.tenant_id,
+            user_id=actor.user_id,
+            opted_in=True,
+            opt_out=False,
+            display_name=actor.display_name,
+        )
+
+    def set_opt_out(self, actor: AwarenessActor, opt_out: bool) -> PurgeResult:
+        """Set the per-user opt-out setting (True hides and purges; False re-enables)."""
+        if type(opt_out) is not bool:
+            raise AwarenessError("invalid_message")
+        if opt_out:
+            return self.opt_out(actor)
+        self.opt_in(actor, consent_granted=True)
+        return PurgeResult(purged_handles={}, purged_connections=(), purged_consents=0)
+
     def opt_out(self, actor: AwarenessActor) -> PurgeResult:
-        """Withdraw consent and immediately purge presence for this session/document.
+        """Turn off awareness presence and purge all tabs/documents for the user.
 
         Always succeeds even when awareness is disabled so cleanup cannot fail.
         """
         if not isinstance(actor, AwarenessActor):
             raise AwarenessError("invalid_message")
-        doc_key = actor.document_key
         with self._lock:
-            self._revocation_gen += 1
-            purged_consents = 1 if self._consents.pop(actor.consent_key, None) is not None else 0
-            room = self._entries.get(doc_key)
-            removed_handles: list[str] = []
-            removed_conns: list[str] = []
-            if room is not None:
-                for conn_id in [
-                    cid
-                    for cid, entry in room.items()
-                    if entry.actor.user_id == actor.user_id
-                    and entry.actor.session_id == actor.session_id
-                ]:
-                    removed_handles.append(room.pop(conn_id).handle)
-                    removed_conns.append(conn_id)
-                if not room:
-                    self._entries.pop(doc_key, None)
-                    self._prune_inactive_doc_seq_locked((doc_key,))
-            purged_map = {doc_key: tuple(removed_handles)} if removed_handles else {}
-            return PurgeResult(
-                purged_handles=purged_map,
-                purged_connections=tuple(removed_conns),
-                purged_consents=purged_consents,
+            existing = self._consents.get(actor.preference_key)
+            display_name = existing.display_name if existing is not None else actor.display_name
+            self._consents[actor.preference_key] = AwarenessPreference(
+                tenant_id=actor.tenant_id,
+                user_id=actor.user_id,
+                opted_in=False,
+                opt_out=True,
+                display_name=display_name,
+            )
+            return self._purge_matching_locked(
+                entry_predicate=lambda e: (
+                    e.actor.tenant_id == actor.tenant_id
+                    and e.actor.user_id == actor.user_id
+                ),
+                sub_predicate=lambda a: (
+                    a.tenant_id == actor.tenant_id
+                    and a.user_id == actor.user_id
+                ),
+                consent_predicate=lambda _p: False,
             )
 
     def subscribe(self, actor: AwarenessActor) -> None:
-        """Register a connection to receive authorized awareness fanout."""
+        """Register an editor connection to receive authorized awareness fanout."""
         self._require_enabled()
         if not isinstance(actor, AwarenessActor):
             raise AwarenessError("invalid_message")
@@ -1130,11 +1204,16 @@ class EphemeralAwarenessRegistry:
                 gen_before = self._revocation_gen
             decision = self._evaluate_authorizer(actor, "read")
             if not self._authorize_read_decision(decision):
+                with self._lock:
+                    self._purge_user_on_doc_locked(actor.document_key, actor.user_id)
                 raise AwarenessError("forbidden_viewer")
+            doc_key = actor.document_key
+            self._reverify_doc_entries(
+                doc_key, observed_access_version=decision.access_version
+            )
             with self._lock:
                 if self._revocation_gen != gen_before:
                     continue
-                doc_key = actor.document_key
                 subs = self._subscribers.setdefault(doc_key, {})
                 if actor.connection_id not in subs and len(subs) >= self._config.max_participants_per_document * 2:
                     raise AwarenessError("capacity")
@@ -1159,13 +1238,18 @@ class EphemeralAwarenessRegistry:
         self,
         actor: AwarenessActor,
         raw_frame: bytes | bytearray | str | dict[str, Any],
+        *,
+        display_name: str | None = None,
     ) -> PublishResult:
         """Validate, authorize, rate-limit, record, and fan out an awareness frame."""
         self._require_enabled()
         if not isinstance(actor, AwarenessActor):
             raise AwarenessError("invalid_message")
+        explicit_display_name = (
+            _validate_display_name(display_name) if display_name is not None else None
+        )
 
-        # Live authorization runs before consent/frame/quota checks (zero hidden-note discovery).
+        # Live authorization runs before preference/frame/quota checks (zero hidden-note discovery).
         for _attempt in range(2):
             with self._lock:
                 gen_before = self._revocation_gen
@@ -1178,8 +1262,8 @@ class EphemeralAwarenessRegistry:
             with self._lock:
                 if self._revocation_gen != gen_before:
                     continue
-                consent = self._consents.get(actor.consent_key)
-                if consent is None:
+                pref = self._consents.get(actor.preference_key)
+                if pref is not None and pref.opt_out:
                     raise AwarenessError("consent_required")
                 break
         else:
@@ -1191,15 +1275,25 @@ class EphemeralAwarenessRegistry:
             max_bytes=self._config.max_frame_bytes,
         )
 
-        now = self._now()
         doc_key = actor.document_key
+        # Purge any revoked/downgraded participants before exposure on publish too.
+        self._reverify_doc_entries(doc_key, observed_access_version=decision.access_version)
+
+        now = self._now()
         with self._lock:
             if self._revocation_gen != gen_before:
                 raise AwarenessError("unauthorized")
             self._purge_expired_locked(now)
-            consent = self._consents.get(actor.consent_key)
-            if consent is None:
+            pref = self._consents.get(actor.preference_key)
+            if pref is not None and pref.opt_out:
                 raise AwarenessError("consent_required")
+            effective_name = explicit_display_name
+            if effective_name is None:
+                effective_name = frame.display_name
+            if effective_name is None and pref is not None:
+                effective_name = pref.display_name
+            if effective_name is None:
+                effective_name = actor.display_name
             self._check_and_record_rate_locked(actor, now)
 
             if frame.state == "clear":
@@ -1248,7 +1342,7 @@ class EphemeralAwarenessRegistry:
                     updated_at=now,
                     expires_at=now + float(self._config.ttl_seconds),
                     access_version=decision.access_version,
-                    display_label=consent.display_label,
+                    display_name=effective_name,
                 )
                 room[actor.connection_id] = entry
                 seq = self._next_seq_locked(doc_key)
@@ -1288,11 +1382,13 @@ class EphemeralAwarenessRegistry:
         with self._lock:
             gen_before = self._revocation_gen
         decision = self._evaluate_authorizer(actor, "read")
+        doc_key = actor.document_key
         if not self._authorize_read_decision(decision):
+            with self._lock:
+                self._purge_user_on_doc_locked(doc_key, actor.user_id)
             raise AwarenessError("forbidden_viewer")
 
         now = self._now()
-        doc_key = actor.document_key
         with self._lock:
             self._purge_expired_locked(now)
 
@@ -1305,6 +1401,8 @@ class EphemeralAwarenessRegistry:
         if raced:
             final_decision = self._evaluate_authorizer(actor, "read")
             if not self._authorize_read_decision(final_decision):
+                with self._lock:
+                    self._purge_user_on_doc_locked(doc_key, actor.user_id)
                 raise AwarenessError("forbidden_viewer")
 
         now = self._now()
@@ -1361,12 +1459,14 @@ class EphemeralAwarenessRegistry:
             try:
                 decision = self._evaluate_authorizer(recipient, "read")
             except AwarenessError:
-                evicted.append(recipient.connection_id)
-                self._evict_subscriber(doc_key, recipient)
+                for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                    if cid not in evicted:
+                        evicted.append(cid)
                 continue
             if not self._authorize_read_decision(decision):
-                evicted.append(recipient.connection_id)
-                self._evict_subscriber(doc_key, recipient)
+                for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                    if cid not in evicted:
+                        evicted.append(cid)
                 continue
             max_access_version = max(max_access_version, decision.access_version)
             authorized_recipients.append(recipient)
@@ -1385,12 +1485,14 @@ class EphemeralAwarenessRegistry:
                 try:
                     decision = self._evaluate_authorizer(recipient, "read")
                 except AwarenessError:
-                    evicted.append(recipient.connection_id)
-                    self._evict_subscriber(doc_key, recipient)
+                    for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                        if cid not in evicted:
+                            evicted.append(cid)
                     continue
                 if not self._authorize_read_decision(decision):
-                    evicted.append(recipient.connection_id)
-                    self._evict_subscriber(doc_key, recipient)
+                    for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                        if cid not in evicted:
+                            evicted.append(cid)
                     continue
                 still_authorized.append(recipient)
             authorized_recipients = still_authorized
@@ -1434,7 +1536,7 @@ class EphemeralAwarenessRegistry:
         *,
         entry_predicate: Callable[[_PresenceEntry], bool],
         sub_predicate: Callable[[AwarenessActor], bool],
-        consent_predicate: Callable[[_ConsentRecord], bool],
+        consent_predicate: Callable[[AwarenessPreference], bool],
     ) -> PurgeResult:
         self._revocation_gen += 1
         purged_handles: dict[DocumentKey, tuple[str, ...]] = {}
@@ -1475,6 +1577,35 @@ class EphemeralAwarenessRegistry:
 
         self._prune_inactive_doc_seq_locked(set(empty_entry_docs) | set(empty_sub_docs))
 
+        active_conns = {
+            entry.actor.connection_id
+            for room in self._entries.values()
+            for entry in room.values()
+        } | {
+            actor.connection_id
+            for subs in self._subscribers.values()
+            for actor in subs.values()
+        }
+        active_users = {
+            (entry.actor.tenant_id, entry.actor.user_id)
+            for room in self._entries.values()
+            for entry in room.values()
+        } | {
+            (actor.tenant_id, actor.user_id)
+            for subs in self._subscribers.values()
+            for actor in subs.values()
+        }
+        active_docs = set(self._entries) | set(self._subscribers)
+        active_tenants = {doc_key.tenant_id for doc_key in active_docs}
+        for conn_id in [k for k in self._conn_rates if k not in active_conns]:
+            self._conn_rates.pop(conn_id, None)
+        for user_key in [k for k in self._user_rates if k not in active_users]:
+            self._user_rates.pop(user_key, None)
+        for doc_key in [k for k in self._doc_rates if k not in active_docs]:
+            self._doc_rates.pop(doc_key, None)
+        for tenant_id in [k for k in self._tenant_rates if k not in active_tenants]:
+            self._tenant_rates.pop(tenant_id, None)
+
         return PurgeResult(
             purged_handles=purged_handles,
             purged_connections=tuple(sorted(purged_conns)),
@@ -1499,7 +1630,7 @@ class EphemeralAwarenessRegistry:
         *,
         tenant_id: str | None = None,
     ) -> PurgeResult:
-        """Immediately purge all tabs/documents and consents for a logged-out session."""
+        """Immediately purge all tabs/documents for a logged-out session."""
         uid = _validate_identifier(user_id)
         sid = _validate_identifier(session_id)
         tid = _validate_identifier(tenant_id) if tenant_id is not None else None
@@ -1515,11 +1646,7 @@ class EphemeralAwarenessRegistry:
                     and a.session_id == sid
                     and (tid is None or a.tenant_id == tid)
                 ),
-                consent_predicate=lambda c: (
-                    c.user_id == uid
-                    and c.session_id == sid
-                    and (tid is None or c.doc_key.tenant_id == tid)
-                ),
+                consent_predicate=lambda _c: False,
             )
 
     def on_password_change(
@@ -1528,7 +1655,7 @@ class EphemeralAwarenessRegistry:
         *,
         tenant_id: str | None = None,
     ) -> PurgeResult:
-        """Immediately purge ALL sessions, multi-tab connections, and consents for user."""
+        """Immediately purge ALL sessions and multi-tab connections for user."""
         uid = _validate_identifier(user_id)
         tid = _validate_identifier(tenant_id) if tenant_id is not None else None
         with self._lock:
@@ -1541,10 +1668,7 @@ class EphemeralAwarenessRegistry:
                     a.user_id == uid
                     and (tid is None or a.tenant_id == tid)
                 ),
-                consent_predicate=lambda c: (
-                    c.user_id == uid
-                    and (tid is None or c.doc_key.tenant_id == tid)
-                ),
+                consent_predicate=lambda _c: False,
             )
 
     def on_access_revoked(
@@ -1556,7 +1680,7 @@ class EphemeralAwarenessRegistry:
         epoch: str | None = None,
         user_id: str | None = None,
     ) -> PurgeResult:
-        """Immediately purge all presence, subscriptions, and consents matching scope."""
+        """Immediately purge all presence and subscriptions matching scope."""
         if all(v is None for v in (tenant_id, workspace_id, note_id, epoch, user_id)):
             raise ValueError("on_access_revoked requires at least one scope filter")
         tid = _validate_identifier(tenant_id) if tenant_id is not None else None
@@ -1574,20 +1698,11 @@ class EphemeralAwarenessRegistry:
                 and (uid is None or a.user_id == uid)
             )
 
-        def match_consent(c: _ConsentRecord) -> bool:
-            return (
-                (tid is None or c.doc_key.tenant_id == tid)
-                and (wid is None or c.doc_key.workspace_id == wid)
-                and (nid is None or c.doc_key.note_id == nid)
-                and (ep is None or c.doc_key.epoch == ep)
-                and (uid is None or c.user_id == uid)
-            )
-
         with self._lock:
             result = self._purge_matching_locked(
                 entry_predicate=lambda e: match_actor(e.actor),
                 sub_predicate=match_actor,
-                consent_predicate=match_consent,
+                consent_predicate=lambda _p: False,
             )
             matching_seq_docs = [
                 dkey
@@ -1701,19 +1816,11 @@ class EphemeralAwarenessRegistry:
                     and (uid is None or a.user_id == uid)
                 )
 
-            def in_scope_consent(c: _ConsentRecord) -> bool:
-                return (
-                    (tid is None or c.doc_key.tenant_id == tid)
-                    and (wid is None or c.doc_key.workspace_id == wid)
-                    and (nid is None or c.doc_key.note_id == nid)
-                    and (uid is None or c.user_id == uid)
-                )
-
             if not reauthorize:
                 return self._purge_matching_locked(
                     entry_predicate=lambda e: in_scope_actor(e.actor) and e.access_version < new_version,
                     sub_predicate=in_scope_actor,
-                    consent_predicate=lambda c: in_scope_consent(c) and c.access_version < new_version,
+                    consent_predicate=lambda _p: False,
                 )
 
             candidates_entries = [
@@ -1728,14 +1835,8 @@ class EphemeralAwarenessRegistry:
                 for actor in subs.values()
                 if in_scope_actor(actor)
             ]
-            stale_consents = [
-                ckey
-                for ckey, rec in self._consents.items()
-                if in_scope_consent(rec) and rec.access_version < new_version
-            ]
 
         evict_entries: set[tuple[DocumentKey, str]] = set()
-        verified_consents: dict[tuple[DocumentKey, str, str], int] = {}
         updated_versions: dict[tuple[DocumentKey, str], int] = {}
 
         for doc_key, entry in candidates_entries:
@@ -1749,7 +1850,6 @@ class EphemeralAwarenessRegistry:
                 evict_entries.add((doc_key, entry.actor.connection_id))
             else:
                 updated_versions[(doc_key, entry.actor.connection_id)] = decision.access_version
-                verified_consents[entry.actor.consent_key] = decision.access_version
 
         evict_subs: set[tuple[DocumentKey, str]] = set()
         for doc_key, actor in candidates_subs:
@@ -1769,10 +1869,6 @@ class EphemeralAwarenessRegistry:
                 room = self._entries.get(doc_key)
                 if room is not None and conn_id in room:
                     room[conn_id].access_version = ver
-            for ckey, ver in verified_consents.items():
-                rec = self._consents.get(ckey)
-                if rec is not None:
-                    rec.access_version = ver
             for doc_key, conn_id in evict_entries:
                 room = self._entries.get(doc_key)
                 if room is not None and conn_id in room:
@@ -1787,16 +1883,12 @@ class EphemeralAwarenessRegistry:
                     purged_conns.add(conn_id)
                     if not subs:
                         self._subscribers.pop(doc_key, None)
-            purged_consents = 0
-            for ckey in stale_consents:
-                if ckey not in verified_consents and self._consents.pop(ckey, None) is not None:
-                    purged_consents += 1
             touched_docs = {d for d, _ in evict_entries} | {d for d, _ in evict_subs}
             self._prune_inactive_doc_seq_locked(touched_docs)
             return PurgeResult(
                 purged_handles={k: tuple(v) for k, v in purged_handles.items()},
                 purged_connections=tuple(sorted(purged_conns)),
-                purged_consents=purged_consents,
+                purged_consents=0,
             )
 
     def purge_all(self) -> PurgeResult:

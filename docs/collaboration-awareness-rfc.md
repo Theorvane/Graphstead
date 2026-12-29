@@ -1,21 +1,62 @@
-# RFC: Authorized Ephemeral Awareness Contract (Default-OFF)
+# RFC: Authorized Ephemeral Awareness Contract (Editor-Only, Default-ON Opt-Out, Default-OFF Gate)
 
 Tracking: [Awareness #46](https://github.com/Theorvane/Graphstead/issues/46)
 (parent [C2 #25](https://github.com/Theorvane/Graphstead/issues/25)).
-Base: `a8a29d1b04987e40b9c29844588aee843c806187` (`origin/dev`, including merged
-PR #65 offline outbox & sync-state contract).
-Status: **Contract & pure in-memory implementation only; default-OFF and unmounted.**
-Both `#46` and `#25` remain **OPEN**. C1 WebSocket transport
-(`app/collaboration_transport.py`) is untouched and continues to reject awareness
-frames. Live WebSocket integration, C2 browser UI binding, security review, and
+Base: `52f634ff97b01484ca1e63d6e7695cc05e9dc840` (`origin/dev`, after PR #78).
+Status: **Backend contract & pure in-memory implementation only; deployment gate
+remains default-OFF and unmounted.** Both `#46` and `#25` remain **OPEN**. C1
+WebSocket transport (`app/collaboration_transport.py`) is untouched and continues
+to reject awareness frames. Settings UI, persisted preference migration, live
+WebSocket integration, C2 browser binding, independent security review, and
 owner enablement remain separate gates.
+
+## Ratified Owner Policy Decision (Item 1814 e24282)
+
+- **Visibility scope:** Display name + cursor are visible **only** to users who
+  have live **edit permission on the exact same document**. Viewers,
+  unauthorized users, and cross-document callers receive zero participant
+  handles, zero display names, zero cursors, and zero counts.
+- **Consent UX / default:** **Default ON** when C2 awareness is enabled for the
+  deployment/document. An explicit per-user setting opts out (turns OFF) and
+  immediately hides and purges that user's presence across tabs/documents,
+  blocking subsequent publishes until re-enabled.
+- **Deployment gate:** The deployment/transport-level C1/C2 awareness flag stays
+  strictly default-OFF (`AwarenessConfig.enabled = False`) until separately
+  enabled and WSS-integrated. Nothing activates by default.
+
+### Implemented in this PR
+
+- `app/collaboration_awareness.py`: editor-only publish/read/subscribe/fanout;
+  opt-out default-ON per-user preference; live revocation purge across all tabs;
+  bounded safe `display_name` validation (trimmed non-empty UTF-8, max 64 chars
+  / 128 bytes, no `@`, no ASCII/C1 control characters or newlines, no zero-width
+  or bidi format characters, never auto-populated from email/user ID/session
+  token/IP); opaque per-document handle preservation.
+- `docs/collaboration-awareness-rfc.md`: this policy contract.
+- `tests/test_collaboration_awareness.py`: unit, negative, adversarial, and
+  map-reclamation coverage.
+
+### Follow-up after PR #77 merges (explicitly NOT in this PR)
+
+- **Settings UI toggle** for the per-user opt-out preference.
+- **Persistent preference migration** to store the opt-out setting safely.
+- **C1/WSS integration**: transport-level awareness flag wiring, bounded send
+  timeouts, per-frame shared `POLICY_LOCK` gate, and live enablement review.
+- **Live browser/desktop acceptance** for multi-tab, revocation, opt-out, and
+  390px/desktop flows.
+- **Frontend feature guard / SyncState wiring** (currently still default-OFF and
+  excluded; `frontend/contracts/collaboration-outbox.ts` and
+  `frontend/application/collaboration-outbox-service.ts` remain untouched).
+- `app/collaboration_transport.py`, `app/migrations.py`,
+  `frontend/presentation/workspace.tsx`, `frontend/contracts/wiki.ts`, and
+  `i18n` are owned by active PR #77 and are untouched here.
 
 ## Scope and Strict Exclusions
 
-Owned new files (100% disjoint from existing backend/frontend/migration modules):
+Owned files (100% disjoint from PR #77):
 
-- `app/collaboration_awareness.py` — pure, default-OFF, zero-persistence wire
-  validator and in-memory TTL registry.
+- `app/collaboration_awareness.py` — pure, default-OFF deployment-gated,
+  zero-persistence wire validator and in-memory TTL registry.
 - `docs/collaboration-awareness-rfc.md` — this protocol and security contract.
 - `tests/test_collaboration_awareness.py` — deterministic unit, negative, and
   adversarial tests.
@@ -25,7 +66,9 @@ Explicitly untouched and excluded:
 - `app/collaboration_transport.py` (C1 still rejects `type: "awareness"` with
   `invalid_message`).
 - `app/access.py`, `app/store.py`, `app/main.py`, `app/infra/storage.py`,
-  `app/collaboration_store.py`, `migrations`, `frontend/`.
+  `app/collaboration_store.py`, `app/migrations.py`, `migrations`,
+  `frontend/presentation/workspace.tsx`, `frontend/contracts/wiki.ts`, `i18n`
+  (PR #77 owns those files), and `frontend/application/collaboration-feature-guard.ts`.
 - Arbitrary JSON relay, stored presence, hidden-note participant discovery,
   external provider calls, production enablement, or deployment.
 
@@ -48,6 +91,7 @@ When `state == "active"`:
   "version": 1,
   "epoch": "00000000-0000-4000-8000-000000000003",
   "state": "active",
+  "display_name": "Alice",
   "selection": {
     "root": "body",
     "anchor": { "kind": "item", "client": 101, "clock": 42, "assoc": -1 },
@@ -82,10 +126,14 @@ Strict field allowlist and validation rules:
 | `client` | Strict `int` (not `bool`), `0 <= client <= (1 << 53) - 1` | `invalid_message` |
 | `clock` | Strict `int` (not `bool`), `0 <= clock <= 0x7FFFFFFF` | `invalid_message` |
 | `assoc` | Strict `int` (not `bool`), strictly `-1` or `0` | `invalid_message` |
+| `display_name` | Optional on `active` only; trimmed non-empty UTF-8 string, `<= 64` chars and `<= 128` UTF-8 bytes, no `@`, no C0/C1 controls/newlines, no zero-width or bidi format characters | `invalid_message` |
 | Extra keys | Any unlisted key (e.g., `user_id`, `email`, `handle`, `color`, `role`, `meta`) | `invalid_message` |
 
 Clients can **never** supply or influence their own handle, color, role, user ID,
-session ID, IP address, or arbitrary JSON attributes.
+session ID, IP address, or arbitrary JSON attributes. `display_name` is a
+bounded, server-validated profile field only; it is never auto-populated with
+email, user ID, session token, or IP unless explicitly supplied as a clean
+non-PII name.
 
 ### 1.2 Server-Assigned Opaque Identity & Outbound Frames
 
@@ -99,9 +147,9 @@ room, the server assigns:
   `("coral", "amber", "teal", "cobalt", "plum", "olive", "crimson", "slate")`
   via SHA-256 of the opaque `handle` alone — never derived from user ID, email,
   session, or IP.
-- `display_label`: omitted by default (`None`). Attached only when explicitly
-  consented during server-side `opt_in(..., share_display_label=True)` and
-  validated (`1..32` printable non-control characters, no `@` / email pattern).
+- `display_name`: omitted by default (`None`), or the bounded validated name
+  explicitly supplied through the server-validated profile/frame. It is never
+  auto-filled from account or session identifiers.
 
 Outbound snapshot frame (`read_snapshot` / `fanout_snapshot`):
 
@@ -115,6 +163,7 @@ Outbound snapshot frame (`read_snapshot` / `fanout_snapshot`):
     {
       "handle": "ah_...",
       "color": "teal",
+      "display_name": "Alice",
       "selection": {
         "root": "body",
         "anchor": { "kind": "item", "client": 101, "clock": 42, "assoc": -1 },
@@ -135,25 +184,32 @@ Outbound payloads **never** include `user_id`, `tenant_id`, `workspace_id`,
 `note_id`, `email`, `session_id`, `connection_id`, IP address, role, or
 `access_version`.
 
-## 2. Default-OFF, Opt-In Consent, and Viewer RBAC
+## 2. Editor-Only Visibility, Default-ON Opt-Out, and Deployment Gate
 
 | Gate | Default | Behavior |
 | --- | --- | --- |
-| Feature flag (`AwarenessConfig.enabled`) | `False` | `opt_in`, `subscribe`, `publish`, `read_snapshot`, `fanout_snapshot` fail closed with `awareness_disabled`. Cleanup/purge methods always succeed. |
-| Per-session/per-document opt-in | Required before publish | Keyed by `(tenant_id, workspace_id, note_id, epoch, user_id, session_id)`. Missing consent fails closed with `consent_required`. Consent does not carry across documents, epochs, or new login sessions. |
-| Viewer publish | Forbidden | Any `role == "viewer"` or `can_write == False` fails closed with `forbidden_viewer` and purges any stale entry/consent for that user on the document. Even if a buggy callback returned `role="viewer"` with `can_write=True`, publish is still denied. |
-| Viewer read (`viewer_can_read_presence`) | `False` | Conservative fail-closed default: viewers cannot read presence unless explicitly enabled by configuration; even when enabled, viewers still cannot opt in or publish. |
+| Deployment feature flag (`AwarenessConfig.enabled`) | `False` | `opt_in`, `set_opt_out(False)`, `subscribe`, `publish`, `read_snapshot`, and `fanout_snapshot` fail closed with `awareness_disabled`. Cleanup/purge methods always succeed. |
+| Per-user awareness preference | `opted_in=True`, `opt_out=False` once enabled | No explicit opt-in call is required; publishing works by default. Preference is keyed per `(tenant_id, user_id)`. `set_opt_out(actor, True)` or `opt_out(actor)` records `opt_out=True` (`opted_in=False`), immediately purges all active presence, subscriptions, and rate buckets for that user across all tabs/documents, and rejects subsequent publishes with `consent_required` until re-enabled via `opt_in`/`set_opt_out(False)`. |
+| Editor publish | Required | Only `role in ("owner", "editor")` with live `can_write=True` may publish. Any viewer, downgraded editor, or unauthorized caller fails closed with `forbidden_viewer` and purges stale presence across all tabs for that user on the document. Even a buggy callback returning `role="viewer"` with `can_write=True` is denied. |
+| Editor read/fanout | Required | Only `role in ("owner", "editor")` with live `can_read=True` and `can_write=True` may `subscribe`, `read_snapshot`, receive publish fanout, or receive `fanout_snapshot`. Viewers are always denied (`forbidden_viewer`) and evicted from fanout; they receive zero handles, display names, cursors, or counts. There is no viewer-read override flag. |
+| Bounded display name | Optional | Validated server-side as described in section 1; invalid/blank/oversized/control/zero-width names fail with `invalid_message`. |
+
+Viewers cannot opt in, publish, subscribe, read snapshots, or receive fanout
+deliveries. Cross-document actors are never routed into another document's room
+and are evicted if passed explicitly as recipients.
 
 ## 3. Live Document-Authorization Exposure Barrier
 
 Every `opt_in`, `subscribe`, `publish`, `read_snapshot`, and per-recipient
 `fanout` invokes the injected live `authorizer(AuthorizationRequest) -> AuthorizationDecision`
-callback **before** touching room state, quotas, or epoch comparisons:
+callback **before** touching room state, preference checks, quotas, or epoch
+comparisons:
 
 1. **Zero hidden-note participant discovery**: unauthorized callers receive an
    identical detached `AwarenessError("unauthorized")` whether the note has
    active participants, is at room capacity, has a different epoch, or does not
-   exist.
+   exist. Viewers receive `forbidden_viewer` with zero names, cursors, handles,
+   or counts.
 2. **Detached sanitized errors**: ordinary `Exception` instances raised by the
    policy callback are caught and re-raised as `AwarenessError("unauthorized") from None`
    (`__cause__ is None`, `__suppress_context__ is True`), stripping all DB/SQL,
@@ -163,12 +219,17 @@ callback **before** touching room state, quotas, or epoch comparisons:
    and propagate intact.
 4. **Live participant re-verification & revocation generation fence**:
    `read_snapshot` and `fanout_snapshot` re-verify active participants against
-   live publish authorization (immediately purging revoked or downgraded
-   publishers) and re-check the caller/recipients if a concurrent revocation
-   incremented the registry's revocation generation mid-flight.
+   live edit authorization (immediately purging revoked or downgraded
+   participants across all their tabs on that document) and re-check the
+   caller/recipients if a concurrent revocation incremented the registry's
+   revocation generation mid-flight.
 5. **Monotonic `access_version` floor**: `on_access_version_bump(new_version)`
    raises monotonic version floors so stale cached authorization decisions with
    `access_version < floor` fail closed as `unauthorized`.
+6. **Immediate opt-out purge**: `opt_out` increments the revocation generation,
+   records the per-user opt-out preference, and removes every active entry,
+   subscription, and rate bucket for that user across tabs/documents in the
+   tenant.
 
 ## 4. Quotas, Monotonic TTL Expiry, and Immediate Revocation Cleanup
 
@@ -189,27 +250,36 @@ All caps are strictly validated positive integers (`AwarenessConfig`):
 
 Updating an already-active connection replaces its entry in place without
 consuming an additional participant slot. Expired entries are purged before cap
-checks. Rate checks run only after live authorization succeeds so unauthorized
-callers cannot probe document activity.
+checks. Rate checks run only after live authorization and opt-out preference
+checks succeed so unauthorized or opted-out callers cannot probe document
+activity.
 
 ### 4.2 Bounded Monotonic TTL Expiry
 
 - Injectable monotonic clock (`clock: Callable[[], float] = time.monotonic`).
 - Bounded TTL: default `30.0s`, allowed range `1.0s..60.0s`.
 - Strict expiry boundary: an entry is expired when `now >= expires_at`.
-- Expired entries and stale sliding-window rate buckets are pruned on every
-  operation and via `purge_expired()`, preventing unbounded memory growth.
+- Expired entries, retired `_doc_seq` keys, and stale sliding-window rate buckets
+  are pruned on every operation and via `purge_expired()`, preventing unbounded
+  memory growth.
 
 ### 4.3 Immediate Revocation Cleanup Across Multi-Tab Sessions
 
 | Trigger | Method | Immediate Effect |
 | --- | --- | --- |
+| User setting OFF (opt-out) | `opt_out(actor)` / `set_opt_out(actor, True)` | Records `opt_out=True`, purges all multi-tab entries, subscriptions, and rate buckets for that user across documents, and blocks publishes with `consent_required` until re-enabled. |
+| User setting ON (opt-in) | `opt_in(actor, display_name=...)` / `set_opt_out(actor, False)` | Records `opted_in=True`, `opt_out=False`, preserving or updating the bounded display name. |
 | Single tab/socket disconnect | `on_disconnect(connection_id)` | Purges only that connection's entry, subscription, and connection rate bucket; sibling tabs remain active. |
-| Session logout | `on_logout(user_id, session_id)` | Purges all multi-tab entries, subscriptions, and consents for `(user_id, session_id)` across all documents. |
-| Password change / reset | `on_password_change(user_id)` | Purges all sessions, multi-tab entries, subscriptions, and consents for `user_id` across all documents. |
-| Grant/membership/note revocation | `on_access_revoked(...)` | Purges all matching entries, subscriptions, and consents for the revoked scope. |
-| Document epoch reset/change | `on_epoch_changed(...)` | Purges all entries, subscriptions, and consents for the superseded epoch. |
-| Global/scoped `access_version` bump | `on_access_version_bump(v, reauthorize=...)` | Raises monotonic version floor; default `reauthorize=False` immediately purges all stale entries/subscriptions/consents; `reauthorize=True` re-evaluates live auth and purges any revoked/downgraded entries and unverified consents. |
+| Session logout | `on_logout(user_id, session_id)` | Purges all multi-tab entries and subscriptions for `(user_id, session_id)` across all documents; per-user preference persists. |
+| Password change / reset | `on_password_change(user_id)` | Purges all sessions, multi-tab entries, and subscriptions for `user_id` across all documents; per-user preference persists. |
+| Grant/membership/note revocation | `on_access_revoked(...)` | Purges all matching entries and subscriptions for the revoked scope. |
+| Document epoch reset/change | `on_epoch_changed(...)` | Purges all entries, subscriptions, and rate buckets for the superseded epoch. |
+| Global/scoped `access_version` bump | `on_access_version_bump(v, reauthorize=...)` | Raises monotonic version floor; default `reauthorize=False` immediately purges all stale entries/subscriptions; `reauthorize=True` re-evaluates live editor auth and purges any revoked/downgraded entries. |
+
+`purge_all()` clears every internal state map (all 12 maps including preferences,
+entries, subscribers, document sequences, rate buckets, and scoped version
+floors). Expiry and revocation reclaim their scoped maps as covered by the
+tests.
 
 ## 5. Zero-Persistence Guarantee
 
@@ -219,21 +289,28 @@ callers cannot probe document activity.
   FastAPI, or loggers).
 - `EphemeralAwarenessRegistry` explicitly rejects `pickle` serialization
   (`__getstate__` and `__reduce__` raise `TypeError`).
-- Awareness state is never written to PostgreSQL, S3, Neo4j, Redis, disk,
-  version history, search indexes, backups, or application logs.
+- Awareness state and the in-memory opt-out preference are never written to
+  PostgreSQL, S3, Neo4j, Redis, disk, version history, search indexes, backups,
+  or application logs. Persisted preference migration is a follow-up gate.
 
 ## 6. Verification Scope and Remaining Blockers
 
 `tests/test_collaboration_awareness.py` provides deterministic unit, negative,
 and adversarial verification without Docker, live WebSockets, databases, or
-external providers. Unit tests are contract evidence only and do not substitute
-for live WebSocket/DB/browser acceptance.
+external providers. It covers editor-only display name + cursor visibility,
+viewer denial with zero discovery, cross-document isolation, default-ON
+behavior, opt-out purge/block/re-enable, bounded display name rejection,
+editor-to-viewer downgrade purge across tabs, default-OFF deployment failure,
+detached policy errors, and all-12-map reclamation. Unit tests are contract
+evidence only and do not substitute for live WebSocket/DB/browser acceptance.
 
 Remaining blockers before `#46` or `#25` can close or enable:
 
-- **#46**: independent security review of this contract, explicit WSS adapter
-  wiring in a separately scoped PR (preserving C1's per-frame shared `POLICY_LOCK`
-  gate and bounded send timeouts), explicit opt-in consent UX, viewer visibility
-  product sign-off, and multi-tab / revoke / password-change live-stack acceptance.
+- **#46 follow-up after PR #77 merges**: Settings UI toggle for the per-user
+  opt-out preference, persistent preference migration, explicit WSS adapter
+  wiring (preserving C1's per-frame shared `POLICY_LOCK` gate and bounded send
+  timeouts), frontend feature-guard/SyncState integration, independent security
+  review, and multi-tab / revoke / opt-out / password-change live-stack
+  acceptance.
 - **#25**: C2 browser relative-position editor binding, real multi-browser
   IndexedDB/WSS acceptance, and C3 operational enablement authorization.

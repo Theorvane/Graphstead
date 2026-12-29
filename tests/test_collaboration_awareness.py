@@ -22,12 +22,15 @@ from app.collaboration_awareness import (
     HANDLE_PREFIX,
     MAX_CRDT_CLIENT_ID,
     MAX_CRDT_CLOCK,
+    MAX_DISPLAY_NAME_BYTES,
+    MAX_DISPLAY_NAME_CHARS,
     MAX_FRAME_BYTES,
     PERSISTENCE_MODE,
     SAFE_PALETTE,
     AwarenessActor,
     AwarenessConfig,
     AwarenessError,
+    AwarenessPreference,
     AuthorizationDecision,
     AuthorizationRequest,
     DocumentKey,
@@ -139,6 +142,7 @@ def make_actor(
     user_id: str = "user-alice",
     session_id: str = "sess-alice-1",
     connection_id: str = "conn-alice-tab1",
+    display_name: str | None = None,
 ) -> AwarenessActor:
     return AwarenessActor(
         tenant_id=tenant_id,
@@ -148,6 +152,7 @@ def make_actor(
         user_id=user_id,
         session_id=session_id,
         connection_id=connection_id,
+        display_name=display_name,
     )
 
 
@@ -174,19 +179,22 @@ def valid_frame(
 
 
 class DefaultOffTests(unittest.TestCase):
-    def test_defaults_are_strictly_disabled(self):
+    def test_defaults_are_strictly_disabled_and_preference_defaults_on(self):
         cfg = AwarenessConfig()
         self.assertFalse(cfg.enabled)
-        self.assertFalse(cfg.viewer_can_read_presence)
         self.assertEqual(AWARENESS_PROTOCOL, "graphstead-awareness-v1")
         self.assertEqual(AWARENESS_SCHEMA_VERSION, 1)
+        pref = AwarenessPreference(tenant_id=TENANT_A, user_id="user-alice")
+        self.assertTrue(pref.opted_in)
+        self.assertFalse(pref.opt_out)
+        self.assertIsNone(pref.display_name)
 
     def test_non_bool_enabled_rejected(self):
         for bad in (1, 0, "true", "1", None):
             with self.assertRaises(ValueError):
                 AwarenessConfig(enabled=bad)  # type: ignore[arg-type]
             with self.assertRaises(ValueError):
-                AwarenessConfig(viewer_can_read_presence=bad)  # type: ignore[arg-type]
+                AwarenessConfig(reverify_participants_on_read=bad)  # type: ignore[arg-type]
 
     def test_disabled_registry_fails_closed_without_invoking_authorizer(self):
         policy = PolicyFixture()
@@ -197,6 +205,7 @@ class DefaultOffTests(unittest.TestCase):
 
         for op in (
             lambda: registry.opt_in(actor, consent_granted=True),
+            lambda: registry.set_opt_out(actor, False),
             lambda: registry.subscribe(actor),
             lambda: registry.publish(actor, valid_frame()),
             lambda: registry.read_snapshot(actor),
@@ -210,11 +219,13 @@ class DefaultOffTests(unittest.TestCase):
 
         # Cleanup hooks still succeed when disabled so revocation never fails.
         self.assertEqual(registry.opt_out(actor).purged_consents, 0)
+        self.assertTrue(registry.get_preference(actor).opt_out)
         self.assertEqual(registry.on_disconnect(actor.connection_id).purged_connections, ())
         self.assertEqual(registry.on_logout(actor.user_id, actor.session_id).purged_connections, ())
         self.assertEqual(registry.on_password_change(actor.user_id).purged_connections, ())
         self.assertEqual(registry.on_access_revoked(user_id=actor.user_id).purged_connections, ())
         self.assertEqual(registry.purge_all().purged_connections, ())
+        self.assertFalse(registry.get_preference(actor).opt_out)
 
 
 class WireSchemaValidationTests(unittest.TestCase):
@@ -257,6 +268,55 @@ class WireSchemaValidationTests(unittest.TestCase):
         parsed_clear = validate_awareness_frame(valid_frame(state="clear"), expected_epoch=EPOCH_1)
         self.assertEqual(parsed_clear.state, "clear")
         self.assertIsNone(parsed_clear.selection)
+        self.assertIsNone(parsed_clear.display_name)
+
+    def test_validates_bounded_display_name_in_frame(self):
+        frame = valid_frame()
+        frame["display_name"] = "  Alice  "
+        parsed = validate_awareness_frame(frame, expected_epoch=EPOCH_1)
+        self.assertEqual(parsed.display_name, "Alice")
+
+        max_ascii = "a" * MAX_DISPLAY_NAME_CHARS
+        self.assertEqual(len(max_ascii.encode("utf-8")), MAX_DISPLAY_NAME_BYTES // 2)
+        for valid_name in (max_ascii, "é" * 64):
+            ok_frame = valid_frame()
+            ok_frame["display_name"] = valid_name
+            self.assertEqual(
+                validate_awareness_frame(ok_frame, expected_epoch=EPOCH_1).display_name,
+                valid_name,
+            )
+
+        for bad_name in (
+            "",
+            "   ",
+            "\n",
+            "Bad\nName",
+            "Bad\tName",
+            "Bad\rName",
+            "alice@example.invalid",
+            "a" * (MAX_DISPLAY_NAME_CHARS + 1),
+            "é" * 65,
+            "😀" * 40,
+            "Ali\u200bce",
+            "Ali\u200dce",
+            "\u202eAlice",
+            "Ali\ufeffce",
+            "bad\x7fname",
+            "bad\ud800name",
+            123,
+            None,
+        ):
+            bad_frame = valid_frame()
+            bad_frame["display_name"] = bad_name
+            with self.assertRaises(AwarenessError) as ctx:
+                validate_awareness_frame(bad_frame, expected_epoch=EPOCH_1)
+            self.assertEqual(ctx.exception.code, "invalid_message")
+
+        clear_with_name = valid_frame(state="clear")
+        clear_with_name["display_name"] = "Alice"
+        with self.assertRaises(AwarenessError) as ctx:
+            validate_awareness_frame(clear_with_name, expected_epoch=EPOCH_1)
+        self.assertEqual(ctx.exception.code, "invalid_message")
 
     def test_rejects_arbitrary_json_keys_and_extra_fields(self):
         base = valid_frame()
@@ -441,10 +501,9 @@ class OpaqueIdentityAndConsentTests(unittest.TestCase):
         self.policy.grant(TENANT_A, WS_1, NOTE_2, alice_doc2.user_id, alice_doc2.session_id, role="editor")
         self.policy.grant(TENANT_A, WS_1, NOTE_1, bob_doc1.user_id, bob_doc1.session_id, role="editor")
 
-        self.registry.opt_in(alice_doc1, consent_granted=True)
-        self.registry.opt_in(alice_doc2, consent_granted=True)
         self.registry.subscribe(bob_doc1)
 
+        # Default-ON once enabled: no explicit opt-in is required.
         pub1 = self.registry.publish(alice_doc1, valid_frame(clock=10))
         pub1_again = self.registry.publish(alice_doc1, valid_frame(clock=15))
         pub2 = self.registry.publish(alice_doc2, valid_frame(clock=20))
@@ -467,7 +526,7 @@ class OpaqueIdentityAndConsentTests(unittest.TestCase):
         self.assertEqual(len(snap["participants"]), 1)
         p = snap["participants"][0]
         self.assertIn(p["color"], SAFE_PALETTE)
-        self.assertNotIn("display_label", p)
+        self.assertNotIn("display_name", p)
 
         serialized = json.dumps({"snapshot": snap, "fanout": [d.payload for d in pub1.fanout.deliveries]})
         for private_value in (
@@ -483,72 +542,97 @@ class OpaqueIdentityAndConsentTests(unittest.TestCase):
         ):
             self.assertNotIn(private_value, serialized)
 
-    def test_opt_in_consent_is_per_session_and_per_document_and_validates_display_label(self):
-        alice_s1_d1 = make_actor(note_id=NOTE_1, session_id="sess-1", connection_id="c1")
-        alice_s1_d2 = make_actor(note_id=NOTE_2, session_id="sess-1", connection_id="c2")
-        alice_s2_d1 = make_actor(note_id=NOTE_1, session_id="sess-2", connection_id="c3")
-        self.policy.grant(TENANT_A, WS_1, NOTE_1, alice_s1_d1.user_id, "sess-1", role="editor")
-        self.policy.grant(TENANT_A, WS_1, NOTE_2, alice_s1_d2.user_id, "sess-1", role="editor")
-        self.policy.grant(TENANT_A, WS_1, NOTE_1, alice_s2_d1.user_id, "sess-2", role="editor")
+    def test_default_on_opt_out_purges_all_tabs_and_documents_until_reenabled(self):
+        alice_t1 = make_actor(note_id=NOTE_1, user_id="user-alice", session_id="sess-1", connection_id="a-d1-t1")
+        alice_t2 = make_actor(note_id=NOTE_1, user_id="user-alice", session_id="sess-1", connection_id="a-d1-t2")
+        alice_d2 = make_actor(note_id=NOTE_2, user_id="user-alice", session_id="sess-1", connection_id="a-d2-t1")
+        bob = make_actor(note_id=NOTE_1, user_id="user-bob", session_id="sess-b", connection_id="b-d1-t1")
+        for actor in (alice_t1, alice_d2, bob):
+            self.policy.grant(TENANT_A, WS_1, actor.note_id, actor.user_id, actor.session_id, role="editor")
 
-        # Cannot publish before opting in.
-        with self.assertRaises(AwarenessError) as ctx:
-            self.registry.publish(alice_s1_d1, valid_frame())
-        self.assertEqual(ctx.exception.code, "consent_required")
+        # Default-ON when deployment gate is enabled: no explicit opt-in required.
+        pref = self.registry.get_preference(alice_t1)
+        self.assertTrue(pref.opted_in)
+        self.assertFalse(pref.opt_out)
+        self.assertIsNone(pref.display_name)
 
-        # Explicit consent_granted=False rejected.
-        with self.assertRaises(AwarenessError) as ctx:
-            self.registry.opt_in(alice_s1_d1, consent_granted=False)
-        self.assertEqual(ctx.exception.code, "consent_required")
+        self.registry.opt_in(alice_t1, display_name="  Alice  ")
+        pref = self.registry.get_preference(alice_t1)
+        self.assertEqual(pref.display_name, "Alice")
+        pub_a1 = self.registry.publish(alice_t1, valid_frame(clock=1))
+        pub_a2 = self.registry.publish(alice_t2, valid_frame(clock=2))
+        pub_ad2 = self.registry.publish(alice_d2, valid_frame(clock=3))
+        pub_b = self.registry.publish(bob, valid_frame(clock=4))
+        self.assertEqual(self.registry.active_count(), 4)
+        assert pub_a1.participant is not None and pub_b.participant is not None
+        self.assertEqual(pub_a1.participant.display_name, "Alice")
+        self.assertIsNone(pub_b.participant.display_name)
 
-        # Consented display label rejects email addresses, control chars, and oversized text.
-        for bad_label in ("alice@example.invalid", "bad\nlabel", "", "   ", "x" * 33):
-            with self.assertRaises(AwarenessError) as ctx:
-                self.registry.opt_in(
-                    alice_s1_d1,
-                    consent_granted=True,
-                    share_display_label=True,
-                    display_label=bad_label,
-                )
-            self.assertEqual(ctx.exception.code, "invalid_message")
-
-        # Opt-in on (sess-1, NOTE_1) with safe label works only for that session/doc.
-        self.registry.opt_in(
-            alice_s1_d1,
-            consent_granted=True,
-            share_display_label=True,
-            display_label="Alice",
+        # Turning the user setting OFF immediately purges every tab and document.
+        purged = self.registry.set_opt_out(alice_t1, True)
+        self.assertEqual(purged.purged_consents, 0)
+        self.assertEqual(
+            set(purged.purged_connections),
+            {alice_t1.connection_id, alice_t2.connection_id, alice_d2.connection_id},
         )
-        res = self.registry.publish(alice_s1_d1, valid_frame())
-        assert res.participant is not None
-        self.assertEqual(res.participant.display_label, "Alice")
+        self.assertEqual(
+            len(purged.purged_handles.get(alice_t1.document_key, ())), 2
+        )
+        self.assertEqual(self.registry.active_count(), 1)
+        pref = self.registry.get_preference(alice_t1)
+        self.assertFalse(pref.opted_in)
+        self.assertTrue(pref.opt_out)
+        self.assertEqual(pref.display_name, "Alice")
 
-        # Consent does NOT carry to NOTE_2 or sess-2.
-        for other in (alice_s1_d2, alice_s2_d1):
+        bob_snap = self.registry.read_snapshot(bob)
+        self.assertEqual([p["handle"] for p in bob_snap["participants"]], [pub_b.handle])
+        self.assertNotIn("Alice", json.dumps(bob_snap))
+        self.assertNotIn(pub_a1.handle, json.dumps(bob_snap))
+
+        # Subsequent publishes are rejected across tabs and documents until re-enabled.
+        for actor in (alice_t1, alice_t2, alice_d2):
             with self.assertRaises(AwarenessError) as ctx:
-                self.registry.publish(other, valid_frame())
+                self.registry.publish(actor, valid_frame())
             self.assertEqual(ctx.exception.code, "consent_required")
+        self.assertEqual(self.registry.active_count(), 1)
 
-        # opt_out removes consent and purges active presence immediately.
-        purged = self.registry.opt_out(alice_s1_d1)
-        self.assertEqual(purged.purged_consents, 1)
-        self.assertEqual(self.registry.active_count(), 0)
-        with self.assertRaises(AwarenessError) as ctx:
-            self.registry.publish(alice_s1_d1, valid_frame())
-        self.assertEqual(ctx.exception.code, "consent_required")
+        # Re-enabling restores default-ON publishing with a fresh opaque handle.
+        self.registry.set_opt_out(alice_t1, False)
+        pref = self.registry.get_preference(alice_t1)
+        self.assertTrue(pref.opted_in)
+        self.assertFalse(pref.opt_out)
+        self.assertEqual(pref.display_name, "Alice")
+        resumed = self.registry.publish(alice_t1, valid_frame(clock=5))
+        self.assertNotEqual(resumed.handle, pub_a1.handle)
+        assert resumed.participant is not None
+        self.assertEqual(resumed.participant.display_name, "Alice")
 
-    def test_viewer_rbac_cannot_opt_in_publish_or_read_by_default(self):
-        viewer = make_actor(user_id="user-viewer", session_id="sess-v", connection_id="conn-v")
-        editor = make_actor(user_id="user-editor", session_id="sess-e", connection_id="conn-e")
-        # Even if a buggy authorizer erroneously sets can_write=True on a viewer, fail closed!
-        self.policy.grant(TENANT_A, WS_1, NOTE_1, viewer.user_id, viewer.session_id, role="viewer", can_write=True)
+        # The direct opt_out() entry point applies the same global purge semantics.
+        purged2 = self.registry.opt_out(alice_t1)
+        self.assertEqual(purged2.purged_connections, (alice_t1.connection_id,))
+        self.assertTrue(self.registry.get_preference(alice_t1).opt_out)
+        self.assertEqual(self.registry.active_count(), 1)
+
+    def test_editor_only_visibility_denies_viewers_with_zero_presence_discovery(self):
+        viewer = make_actor(
+            user_id="user-viewer", session_id="sess-v", connection_id="conn-v", display_name="Viewer"
+        )
+        editor = make_actor(
+            user_id="user-editor", session_id="sess-e", connection_id="conn-e", display_name="Editor"
+        )
+        # Even if a buggy authorizer erroneously sets can_write=True on a viewer, fail closed.
+        self.policy.grant(
+            TENANT_A, WS_1, NOTE_1, viewer.user_id, viewer.session_id, role="viewer", can_write=True
+        )
         self.policy.grant(TENANT_A, WS_1, NOTE_1, editor.user_id, editor.session_id, role="editor")
 
-        self.registry.opt_in(editor, consent_granted=True)
-        self.registry.publish(editor, valid_frame())
+        pub = self.registry.publish(editor, valid_frame())
+        assert pub.participant is not None
+        self.assertEqual(pub.participant.display_name, "Editor")
+        self.assertEqual(len(self.registry.read_snapshot(editor)["participants"]), 1)
 
         for op in (
-            lambda: self.registry.opt_in(viewer, consent_granted=True),
+            lambda: self.registry.opt_in(viewer),
             lambda: self.registry.publish(viewer, valid_frame()),
             lambda: self.registry.subscribe(viewer),
             lambda: self.registry.read_snapshot(viewer),
@@ -556,46 +640,116 @@ class OpaqueIdentityAndConsentTests(unittest.TestCase):
             with self.assertRaises(AwarenessError) as ctx:
                 op()
             self.assertEqual(ctx.exception.code, "forbidden_viewer")
+            self.assertNotIn("Editor", repr(ctx.exception))
+            self.assertNotIn(pub.handle or "", str(ctx.exception))
 
-        # When viewer_can_read_presence=True is explicitly configured, viewer can read
-        # but STILL cannot opt in or publish.
-        read_enabled = EphemeralAwarenessRegistry(
-            self.policy,
-            config=AwarenessConfig(enabled=True, viewer_can_read_presence=True),
-            clock=self.clock,
+        # Viewer cannot receive publish fanout or snapshot fanout.
+        fanout = self.registry.fanout_snapshot(
+            editor.document_key, recipients=(editor, viewer)
         )
-        read_enabled.opt_in(editor, consent_granted=True)
-        read_enabled.subscribe(viewer)
-        pub = read_enabled.publish(editor, valid_frame())
-        self.assertEqual(len(pub.fanout.deliveries), 1)
-        self.assertEqual(pub.fanout.deliveries[0].connection_id, viewer.connection_id)
-        self.assertEqual(len(read_enabled.read_snapshot(viewer)["participants"]), 1)
+        self.assertEqual(
+            [d.connection_id for d in fanout.deliveries], [editor.connection_id]
+        )
+        self.assertIn(viewer.connection_id, fanout.evicted_connections)
 
-        with self.assertRaises(AwarenessError) as ctx:
-            read_enabled.opt_in(viewer, consent_granted=True)
-        self.assertEqual(ctx.exception.code, "forbidden_viewer")
-        with self.assertRaises(AwarenessError) as ctx:
-            read_enabled.publish(viewer, valid_frame())
-        self.assertEqual(ctx.exception.code, "forbidden_viewer")
+        # Viewer never holds presence, and editor snapshot contains only editor.
+        snap = self.registry.read_snapshot(editor)
+        self.assertEqual(len(snap["participants"]), 1)
+        serialized = json.dumps(snap)
+        self.assertNotIn("Viewer", serialized)
+        self.assertNotIn("Viewer", json.dumps([d.payload for d in pub.fanout.deliveries]))
 
-    def test_editor_downgraded_to_viewer_is_purged_immediately(self):
-        alice = make_actor(user_id="user-alice", session_id="sess-a", connection_id="conn-a")
-        bob = make_actor(user_id="user-bob", session_id="sess-b", connection_id="conn-b")
-        self.policy.grant(TENANT_A, WS_1, NOTE_1, alice.user_id, alice.session_id, role="editor")
-        self.policy.grant(TENANT_A, WS_1, NOTE_1, bob.user_id, bob.session_id, role="editor")
+    def test_display_name_validation_rejects_unsafe_and_bounds_cleanly(self):
+        editor = make_actor(user_id="user-editor", session_id="sess-e", connection_id="conn-e")
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, editor.user_id, editor.session_id, role="editor")
 
-        self.registry.opt_in(alice, consent_granted=True)
-        self.registry.publish(alice, valid_frame())
-        self.assertEqual(len(self.registry.read_snapshot(bob)["participants"]), 1)
+        for bad_name in (
+            "alice@example.invalid",
+            "bad\nlabel",
+            "bad\tlabel",
+            "",
+            "   ",
+            "Ali\u200bce",
+            "\u202eAlice",
+            "x" * (MAX_DISPLAY_NAME_CHARS + 1),
+            "é" * 65,
+            "😀" * 40,
+        ):
+            with self.subTest(bad_name=bad_name[:10]):
+                with self.assertRaises(AwarenessError) as ctx:
+                    self.registry.opt_in(editor, display_name=bad_name)
+                self.assertEqual(ctx.exception.code, "invalid_message")
+                with self.assertRaises(AwarenessError) as ctx:
+                    self.registry.publish(editor, valid_frame(), display_name=bad_name)
+                self.assertEqual(ctx.exception.code, "invalid_message")
 
-        # Downgrade Alice to viewer: read_snapshot by Bob immediately purges Alice!
-        self.policy.downgrade_to_viewer(TENANT_A, WS_1, NOTE_1, alice.user_id)
+        with self.assertRaises(AwarenessError):
+            make_actor(display_name="alice@example.invalid")
+        with self.assertRaises(AwarenessError):
+            make_actor(display_name="\u202eAlice")
+
+        # Trimmed bounded names work through preference, actor profile, frame, and explicit arg.
+        self.registry.opt_in(editor, display_name="  " + ("a" * MAX_DISPLAY_NAME_CHARS) + "  ")
+        pub = self.registry.publish(editor, valid_frame())
+        assert pub.participant is not None
+        self.assertEqual(pub.participant.display_name, "a" * MAX_DISPLAY_NAME_CHARS)
+
+        frame = valid_frame()
+        frame["display_name"] = "Frame Name"
+        pub2 = self.registry.publish(editor, frame)
+        assert pub2.participant is not None
+        self.assertEqual(pub2.participant.display_name, "Frame Name")
+
+        # Never auto-populate from account identifiers; only explicit clean names appear.
+        actor_profile = make_actor(
+            user_id="user-secret-id",
+            session_id="sess-secret",
+            connection_id="conn-secret",
+        )
+        self.policy.grant(
+            TENANT_A, WS_1, NOTE_1, actor_profile.user_id, actor_profile.session_id, role="editor"
+        )
+        pub3 = self.registry.publish(actor_profile, valid_frame())
+        assert pub3.participant is not None
+        self.assertIsNone(pub3.participant.display_name)
+        wire = json.dumps(pub3.participant.to_wire())
+        for private in (actor_profile.user_id, actor_profile.session_id, actor_profile.connection_id):
+            self.assertNotIn(private, wire)
+
+    def test_editor_downgraded_to_viewer_loses_read_publish_and_purges_across_tabs(self):
+        alice_t1 = make_actor(note_id=NOTE_1, user_id="user-alice", session_id="sess-a", connection_id="conn-a1", display_name="Alice")
+        alice_t2 = make_actor(note_id=NOTE_1, user_id="user-alice", session_id="sess-a", connection_id="conn-a2")
+        bob = make_actor(note_id=NOTE_1, user_id="user-bob", session_id="sess-b", connection_id="conn-b")
+        for actor in (alice_t1, bob):
+            self.policy.grant(TENANT_A, WS_1, NOTE_1, actor.user_id, actor.session_id, role="editor")
+
+        pub1 = self.registry.publish(alice_t1, valid_frame(clock=1))
+        pub2 = self.registry.publish(alice_t2, valid_frame(clock=2))
+        self.assertEqual(self.registry.active_count(), 2)
+        snap = self.registry.read_snapshot(bob)
+        self.assertEqual(len(snap["participants"]), 2)
+        self.assertIn("Alice", json.dumps(snap))
+
+        # Downgrade Alice to viewer: reading editor immediately purges all her tabs.
+        self.policy.downgrade_to_viewer(TENANT_A, WS_1, NOTE_1, alice_t1.user_id)
         self.assertEqual(self.registry.read_snapshot(bob)["participants"], [])
         self.assertEqual(self.registry.active_count(), 0)
 
-        with self.assertRaises(AwarenessError) as ctx:
-            self.registry.publish(alice, valid_frame())
-        self.assertEqual(ctx.exception.code, "forbidden_viewer")
+        for op in (
+            lambda: self.registry.publish(alice_t1, valid_frame()),
+            lambda: self.registry.publish(alice_t2, valid_frame()),
+            lambda: self.registry.read_snapshot(alice_t1),
+            lambda: self.registry.subscribe(alice_t2),
+        ):
+            with self.assertRaises(AwarenessError) as ctx:
+                op()
+            self.assertEqual(ctx.exception.code, "forbidden_viewer")
+        self.assertEqual(self.registry.active_count(), 0)
+
+        # Direct publish/read by the downgraded viewer also cannot reveal stale names/cursors.
+        hidden_after_downgrade = json.dumps(self.registry.read_snapshot(bob))
+        for leaked in (pub1.handle, pub2.handle, "Alice"):
+            self.assertNotIn(leaked or "", hidden_after_downgrade)
 
 
 class LiveAuthorizationBarrierTests(unittest.TestCase):
@@ -931,13 +1085,13 @@ class TtlExpiryAndRevocationCleanupTests(unittest.TestCase):
         # 2. Logout of s1 purges ALL remaining s1 tabs across NOTE_1 and NOTE_2 + consents, leaving s2 and Bob intact.
         logout = self.registry.on_logout("u-alice", "s1")
         self.assertEqual(set(logout.purged_connections), {a_s1_t2.connection_id, a_s1_d2.connection_id})
-        self.assertEqual(logout.purged_consents, 2)
+        self.assertEqual(logout.purged_consents, 0)
         self.assertEqual(self.registry.active_count(), 2)  # a_s2_d1 + bob
 
         # 3. Password change purges ALL sessions of u-alice across all docs, leaving Bob intact.
         pw = self.registry.on_password_change("u-alice")
         self.assertEqual(pw.purged_connections, (a_s2_d1.connection_id,))
-        self.assertEqual(pw.purged_consents, 1)
+        self.assertEqual(pw.purged_consents, 0)
         self.assertEqual(self.registry.active_count(), 1)
         self.assertEqual(len(self.registry.read_snapshot(bob)["participants"]), 1)
 
@@ -1149,6 +1303,146 @@ class TtlExpiryAndRevocationCleanupTests(unittest.TestCase):
         self.registry.on_access_version_bump(self.policy.access_version + 1, reauthorize=False)
         self.assertEqual(self.registry._doc_seq, {})
         self.assertEqual(self.registry._note_min_access_version, {})
+
+
+class EditorVisibilityAndReclamationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.clock = FakeClock(500.0)
+        self.policy = PolicyFixture()
+
+    def test_editor_sees_editor_display_name_and_cursor_on_same_document(self):
+        registry = EphemeralAwarenessRegistry(
+            self.policy,
+            config=AwarenessConfig(enabled=True),
+            clock=self.clock,
+        )
+        alice = make_actor(user_id="u-alice", session_id="s-a", connection_id="c-a")
+        bob = make_actor(user_id="u-bob", session_id="s-b", connection_id="c-b")
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, alice.user_id, alice.session_id, role="editor")
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, bob.user_id, bob.session_id, role="editor")
+        registry.opt_in(alice, display_name="  Alice  ")
+        registry.opt_in(bob, display_name="Bob")
+        registry.subscribe(bob)
+
+        pub = registry.publish(alice, valid_frame(clock=42))
+        self.assertEqual(len(pub.fanout.deliveries), 1)
+        delivery = pub.fanout.deliveries[0]
+        self.assertEqual(delivery.connection_id, bob.connection_id)
+        sent = delivery.payload["participant"]
+        self.assertEqual(sent["display_name"], "Alice")
+        self.assertEqual(sent["selection"]["root"], "body")
+        self.assertEqual(sent["selection"]["anchor"], {
+            "kind": "item",
+            "client": 101,
+            "clock": 42,
+            "assoc": -1,
+        })
+        self.assertEqual(sent["selection"]["head"], {
+            "kind": "item",
+            "client": 101,
+            "clock": 44,
+            "assoc": 0,
+        })
+        self.assertTrue(sent["handle"].startswith(HANDLE_PREFIX))
+
+        snap_for_bob = registry.read_snapshot(bob)
+        self.assertEqual(len(snap_for_bob["participants"]), 1)
+        self.assertEqual(snap_for_bob["participants"][0]["display_name"], "Alice")
+
+        registry.publish(bob, valid_frame(clock=7))
+        snap_for_alice = registry.read_snapshot(alice)
+        bob_view = next(
+            p for p in snap_for_alice["participants"] if p["display_name"] == "Bob"
+        )
+        self.assertEqual(bob_view["selection"]["anchor"]["clock"], 7)
+        self.assertNotEqual(bob_view["handle"], pub.handle)
+
+    def test_editor_on_document_x_cannot_see_document_y(self):
+        registry = EphemeralAwarenessRegistry(
+            self.policy,
+            config=AwarenessConfig(enabled=True),
+            clock=self.clock,
+        )
+        alice = make_actor(note_id=NOTE_1, user_id="u-alice", session_id="s-a", connection_id="c-a")
+        bob = make_actor(note_id=NOTE_2, user_id="u-bob", session_id="s-b", connection_id="c-b")
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, alice.user_id, alice.session_id, role="editor")
+        self.policy.grant(TENANT_A, WS_1, NOTE_2, bob.user_id, bob.session_id, role="editor")
+        alice_pub = registry.publish(alice, valid_frame(clock=1), display_name="Alice")
+        bob_pub = registry.publish(bob, valid_frame(clock=2), display_name="Bob")
+
+        alice_snap = registry.read_snapshot(alice)
+        bob_snap = registry.read_snapshot(bob)
+        self.assertEqual(
+            [p["handle"] for p in alice_snap["participants"]], [alice_pub.handle]
+        )
+        self.assertEqual(
+            [p["handle"] for p in bob_snap["participants"]], [bob_pub.handle]
+        )
+        self.assertNotIn("Bob", json.dumps(alice_snap))
+        self.assertNotIn("Alice", json.dumps(bob_snap))
+
+        # Cross-document recipient is evicted without receiving document Y snapshot.
+        cross = registry.fanout_snapshot(
+            bob.document_key, recipients=(alice, bob)
+        )
+        self.assertEqual([d.connection_id for d in cross.deliveries], [bob.connection_id])
+        self.assertEqual(cross.evicted_connections, (alice.connection_id,))
+        self.assertEqual(len(cross.deliveries[0].payload["participants"]), 1)
+        self.assertEqual(
+            cross.deliveries[0].payload["participants"][0]["display_name"], "Bob"
+        )
+
+    def test_all_twelve_state_maps_reclaimed_on_expiry_revoke_and_purge_all(self):
+        state_maps = (
+            "_entries",
+            "_subscribers",
+            "_consents",
+            "_doc_seq",
+            "_conn_rates",
+            "_user_rates",
+            "_doc_rates",
+            "_tenant_rates",
+            "_tenant_min_access_version",
+            "_workspace_min_access_version",
+            "_note_min_access_version",
+            "_user_min_access_version",
+        )
+        registry = EphemeralAwarenessRegistry(
+            self.policy,
+            config=AwarenessConfig(enabled=True, ttl_seconds=30.0),
+            clock=self.clock,
+        )
+        alice = make_actor(user_id="u-alice", session_id="s-a", connection_id="c-a")
+        bob = make_actor(user_id="u-bob", session_id="s-b", connection_id="c-b")
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, alice.user_id, alice.session_id, role="editor")
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, bob.user_id, bob.session_id, role="editor")
+
+        registry.publish(alice, valid_frame(clock=1))
+        self.clock.advance(31.0)
+        registry.purge_expired()
+        for attr in state_maps:
+            self.assertEqual(getattr(registry, attr), {}, f"Expected empty {attr} after expiry")
+
+        pub_revoked = registry.publish(alice, valid_frame(clock=2))
+        registry.subscribe(bob)
+        revoked = registry.on_access_revoked(note_id=NOTE_1)
+        self.assertEqual(
+            revoked.purged_connections, (alice.connection_id, bob.connection_id)
+        )
+        self.assertEqual(
+            revoked.purged_handles[alice.document_key], (pub_revoked.handle,)
+        )
+        for attr in state_maps:
+            self.assertEqual(getattr(registry, attr), {}, f"Expected empty {attr} after revoke")
+
+        registry.opt_in(alice, display_name="Alice")
+        registry.publish(alice, valid_frame(clock=3))
+        registry.on_access_version_bump(1, note_id=NOTE_1)
+        registry.subscribe(bob)
+        registry.purge_all()
+        for attr in state_maps:
+            self.assertEqual(getattr(registry, attr), {}, f"Expected empty {attr} after purge_all")
+        self.assertEqual(registry.read_snapshot(bob)["participants"], [])
 
 
 class ZeroPersistenceAndC1UntouchedTests(unittest.TestCase):
