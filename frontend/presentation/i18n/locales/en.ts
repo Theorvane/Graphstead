@@ -1296,6 +1296,7 @@ export const en: TranslationResources = {
     sortUpdated: "Last updated",
     addProperty: "Add property",
     newRow: "New",
+    newTask: "New task",
     untitledRow: "Untitled item",
     colTitle: "Name",
     openPage: "Open",
@@ -1410,6 +1411,7 @@ export const en: TranslationResources = {
     linkAvailable: "Available",
     linkUnavailable: "Unavailable",
     linkNone: "None",
+    linkedPageOpenFailed: "Page linked, but it could not be opened. {{message}}",
     linkedPageUnavailable:
       "This row already has a linked page that is restricted or deleted. It was not overwritten.",
     inspectorTitle: "Row details",
@@ -1430,6 +1432,8 @@ export const en: TranslationResources = {
     checked: "Checked",
     unchecked: "Unchecked",
     boardGroupLabel: "Board grouping property",
+    moveToColumn: "Move to column",
+    multiSelectCap: "You can select up to {{max}} tags. Remove one to add another.",
     shownOfTotal: "{{shown}} of {{total}}",
     previousMonth: "Previous month",
     nextMonth: "Next month",
@@ -1483,7 +1487,7 @@ export const en: TranslationResources = {
       orange: "Orange",
     },
     cellErrors: {
-      invalid_list: "Enter a comma-separated list.",
+      invalid_list: "Enter up to 20 tags separated by commas.",
       invalid_option: "Invalid option value.",
       unknown_option: "Choose a configured option.",
       invalid_checkbox: "Checkbox requires true or false.",
