@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "graphstead": {
+      "httpUrl": "${GRAPHSTEAD_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${GRAPHSTEAD_MCP_TOKEN}"
+      },
+      "includeTools": [
+        "list_notes",
+        "search",
+        "read",
+        "backlinks",
+        "links"
+      ],
+      "trust": false,
+      "timeout": 30000
+    }
+  }
+}

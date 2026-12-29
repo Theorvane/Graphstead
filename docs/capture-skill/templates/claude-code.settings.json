@@ -1,0 +1,14 @@
+{
+  "enabledMcpjsonServers": [
+    "graphstead"
+  ],
+  "permissions": {
+    "allow": [
+      "mcp__graphstead__list_notes",
+      "mcp__graphstead__search",
+      "mcp__graphstead__read",
+      "mcp__graphstead__backlinks",
+      "mcp__graphstead__links"
+    ]
+  }
+}
