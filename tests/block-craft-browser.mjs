@@ -89,8 +89,14 @@ async function open(body, name = "Editor check") {
   created.push(note.id);
   act("goto", "--url", `${proxy}/?note=${note.id}`);
   wait("#blocks");
-  if (body.replace(/^\ufeff/, "").trim()) wait(".blk [data-block-body] p, .blk [data-block-body] pre, .blk [data-block-body] h1");
-  else wait('[contenteditable="true"]');
+  if (baseline) {
+    if (body.replace(/^\ufeff/, "").trim()) wait(".blk [data-block-body] p, .blk [data-block-body] pre, .blk [data-block-body] h1");
+    else wait('[contenteditable="true"]');
+  } else {
+    wait('#blocks [contenteditable="true"]');
+    act("wait","--fn","!document.querySelector('#blocks')?.dataset.readonly && [...document.querySelectorAll('#blocks .rich-segment [contenteditable=\"true\"]')].length > 0");
+    if (body.includes("```")) wait(".cm-content");
+  }
   act("wait","--fn",`document.querySelector('#note-title')?.value===${JSON.stringify(title)} && !document.querySelector('[aria-label="Save page"]')?.hasAttribute('data-dirty')`);
   act("eval","--expression","new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
   return note.id;
@@ -152,6 +158,7 @@ try {
   profile = command(["tab", "profile", "create", "--label", "M2 block craft", "--scope", "isolated"]).profile.id;
   page = command(["tab", "create", "--url", proxy, "--profile", profile]).browserPageId;
   act("snapshot", "--interactive");
+  command(["fill", "--page", page, "--selector", 'input[name="username"]', "--value-stdin"], access.username);
   command(["fill", "--page", page, "--selector", 'input[name="password"]', "--value-stdin"], access.password);
   click('button[type="submit"]'); wait("#app");
   const sample = "# Field notes\n\nA quiet place to shape an idea. Select a passage to format it, or use the block menu to keep writing.\n\n- [x] Gather observations\n- [ ] Share the next draft\n\n> Small details make useful tools feel calm.\n\n```javascript\nconst next = { clarity: true, noise: false };\nconsole.log(next);\n```\n\n| Focus | Next step |\n| --- | --- |\n| Editor | Refine interactions |\n| Notes | Preserve the source |\n\n---\n\nKeep every idea connected.";
@@ -161,28 +168,21 @@ try {
     act("viewport", "--width", String(width), "--height", width === 390 ? "844" : "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
     for (const theme of ["light", "dark"]) {
       act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
-      if (!baseline && width === 1440) act("fill", "--selector", '#side .filter input', "--value", "Block editor field notes");
+      if (!baseline) act("wait","--fn","document.querySelector('#note-title')?.value==='Product: Block editor field notes' && !document.querySelector('#blocks')?.dataset.readonly && [...document.querySelectorAll('#blocks .rich-segment [contenteditable=\"true\"]')].length > 0");
       if (read('document.documentElement.dataset.theme') !== theme) {
         if (width === 390) click('[aria-label="Toggle sidebar"]');
         click(width === 390 ? '.drawer .account-strip button:first-child' : '#side .account-strip button:first-child');
         if (width === 390) key("Escape");
       }
-      act("hover", "--selector", '.blk[data-t="p"]');
+      act("hover", "--selector", baseline ? '.blk[data-t="p"]' : '#blocks .rich-segment .milkdown h1');
+      if (!baseline) act("wait","--fn","!document.querySelector('#blocks')?.dataset.readonly && !!document.querySelector('#blocks .rich-segment [contenteditable=\"true\"]')");
       check(`${width} ${theme} document stays within viewport`, read('document.documentElement.scrollWidth <= innerWidth'));
       const capture = act("screenshot");
       report.captures.push({ width, theme, capture });
       // The CLI returns an owned PNG path, copied by the outer evidence collector.
       if (!baseline) {
-        measure('.blk[data-t="p"] .block-add',"control");
-        if(width === 1440) measure('.blk[data-t="p"] .block-handle',"control");
-        else check("touch uses actual move menu instead of a drag-only grip", read('getComputedStyle(document.querySelector(\'.blk[data-t="p"] .block-handle\')).display==="none"'));
-        measure('.blk[data-t="p"] .block-action-trigger',"control");
-        act("focus","--selector",'.blk[data-t="p"] .block-add'); key("Tab");
-        measure('.blk[data-t="p"] .block-action-trigger',"focus");
-        click('.blk[data-t="p"] .block-action-trigger');
-        measure('.block-actions .it:not([data-disabled])');
-        measure('.block-actions .block-shortcut'); key("Escape");
-        click('.blk[data-t="p"] [data-block-body]'); wait('[contenteditable="true"]');
+        measure('#blocks .rich-segment .milkdown .editor');
+        click('#blocks .rich-segment .milkdown h1'); wait('[contenteditable="true"]');
         key("Meta+A"); type("/");
         act("wait", "--selector", '.block-command-option');
         check(`${width} ${theme} slash has descriptive grouped options`, read('document.querySelectorAll(".block-command-heading").length===3 && [...document.querySelectorAll(".block-command-option")].every(n=>n.querySelector("svg")&&n.querySelector("small")?.textContent.length>8)'));
@@ -211,10 +211,12 @@ try {
         key("Escape");
         // Return to the saved synthetic sample before the next matrix case.
         act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
-        wait('.blk[data-t="code"] [data-block-body] pre code');
+        wait('#blocks .rich-segment [contenteditable="true"]');
+        wait('.cm-content');
         act("wait","--fn","!document.querySelector('[aria-label=\"Save page\"]')?.hasAttribute('data-dirty')");
         act("eval","--expression","new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
-        act("focus", "--selector", '.blk[data-t="code"]'); key("Enter"); wait('.cm-content');
+        act("eval","--expression","document.querySelector('.milkdown-code-block')?.scrollIntoView({block:'center'})");
+        wait('.cm-content');
         check(`${width} ${theme} code language and copy are actual controls`, read('!!document.querySelector(".milkdown-code-block .language-button") && !!document.querySelector(".milkdown-code-block .copy-button")'));
         check(`${width} ${theme} code UI is English and code data is neutral`, read('document.querySelector(".copy-button").closest("[lang]").getAttribute("lang")==="en" && document.querySelector(".cm-content").closest("[lang]").getAttribute("lang")===""'));
         measure('.milkdown-code-block .language-button');
@@ -236,22 +238,22 @@ try {
   if (!baseline) {
     const prefix="\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n", suffix="\r\n\r\n[[Synthetic target|Cafe\u0301]]\r\n";
     const table=await open(prefix+"| First | Second |\r\n| --- | --- |\r\n| Alpha | Beta |"+suffix,"Table persistence");
-    act("focus","--selector",'.blk[data-t="table"]'); key("Enter"); wait('.milkdown-table-block td p');
+    wait('.milkdown-table-block td p');
     click('.milkdown-table-block td p'); type(" Edited");
     const tableSaved=await save(table);
     report.syntheticTablePersistence={body:tableSaved.body,prefix:tableSaved.body.startsWith(prefix),suffix:tableSaved.body.endsWith(suffix)};
     check("real table save preserves BOM/frontmatter/wiki/CRLF neighbors",tableSaved.body.startsWith(prefix)&&tableSaved.body.endsWith(suffix)&&tableSaved.body.includes("Alpha Edited")&&tableSaved.body.includes("Beta"));
-    act("reload"); wait("#blocks"); act("focus","--selector",'.blk[data-t="table"]'); key("Enter"); wait('.milkdown-table-block td p');
+    act("reload"); wait("#blocks"); wait('.milkdown-table-block td p');
     check("real table edit survives reload",read('document.querySelector(".milkdown-table-block").textContent.includes("Alpha Edited")'));
     const checklist=await open(prefix+"- [ ] A task"+suffix,"Checklist persistence");
-    act("focus","--selector",'.blk[data-t="todo"]'); key("Enter"); wait('.label.unchecked'); click('.list-item .label-wrapper');
+    wait('.label.unchecked'); click('.list-item .label-wrapper');
     const taskSaved=await save(checklist);
     check("real checklist save preserves exact source neighbors",taskSaved.body.startsWith(prefix)&&taskSaved.body.endsWith(suffix)&&/\[[xX]\] A task/.test(taskSaved.body));
-    act("reload"); wait("#blocks"); act("focus","--selector",'.blk[data-t="todo"]'); key("Enter"); wait('.label.checked');
+    act("reload"); wait("#blocks"); wait('.label.checked');
     check("real checklist state survives reload",read('!!document.querySelector(".label.checked")'));
     const codeNote=await open(prefix+"```javascript\r\nconst point = 1;\r\n```"+suffix,"Code caret persistence");
-    wait('.blk[data-t="code"] [data-block-body] pre code');
-    const point=read('(()=>{const n=document.querySelector(\'.blk[data-t="code"] [data-block-body] pre code\').firstChild,r=document.createRange();r.setStart(n,6);r.collapse(true);const b=r.getBoundingClientRect();return {x:b.x+.5,y:b.y+b.height/2}})()');
+    wait('.cm-content');
+    const point=read('(()=>{const line=document.querySelector(".cm-content .cm-line");const walker=document.createTreeWalker(line,NodeFilter.SHOW_TEXT);let rem=6,node;while((node=walker.nextNode())){const len=node.textContent.length;if(rem<=len){const r=document.createRange();r.setStart(node,rem);r.collapse(true);const b=r.getBoundingClientRect();return {x:b.x+.5,y:b.y+b.height/2}}rem-=len;}throw Error("code offset missing")})()');
     act("mouse","click","--x",String(point.x),"--y",String(point.y)); wait(".cm-content");
     type("X");
     const codeSaved=await save(codeNote);
@@ -260,8 +262,8 @@ try {
     check("real code edit preserves exact source neighbors",codeSaved.body.startsWith(prefix)&&codeSaved.body.endsWith(suffix));
     const longLine='const detail = "'+"Every synthetic column remains reachable. ".repeat(12)+'";';
     const longNote=await open(prefix+"```javascript\r\n"+longLine+"\r\n```"+suffix,"Long code persistence");
-    wait('.blk[data-t="code"] [data-block-body] pre code');
-    const start=read('(()=>{const n=document.querySelector(\'.blk[data-t="code"] [data-block-body] pre code\').firstChild,r=document.createRange();r.setStart(n,0);r.collapse(true);const b=r.getBoundingClientRect();return {x:b.x+.5,y:b.y+b.height/2}})()');
+    wait('.cm-content');
+    const start=read('(()=>{const line=document.querySelector(".cm-content .cm-line");const walker=document.createTreeWalker(line,NodeFilter.SHOW_TEXT);const node=walker.nextNode();const r=document.createRange();r.setStart(node,0);r.collapse(true);const b=r.getBoundingClientRect();return {x:b.x+.5,y:b.y+b.height/2}})()');
     act("mouse","click","--x",String(start.x),"--y",String(start.y));wait(".cm-content");
     key("End");act("wait","--fn","document.querySelector('.cm-scroller').scrollLeft>0");
     const right=read("document.querySelector('.cm-scroller').scrollLeft");
@@ -277,8 +279,8 @@ try {
     check("real long-code scrolling does not overflow the document",caret.documentWidth<=caret.width);
     const longSaved=await save(longNote);
     check("real long-code save preserves every column and exact source neighbors",longSaved.body===prefix+"```javascript\r\n"+longLine+"Z\r\n```"+suffix);
-    act("reload");wait('.blk[data-t="code"] [data-block-body] pre code');
-    check("real long code survives reload without lost columns",read('document.querySelector(\'.blk[data-t="code"] [data-block-body] pre code\').textContent').trimEnd()===longLine+"Z");
+    act("reload");wait('.cm-content');
+    check("real long code survives reload without lost columns",read('document.querySelector(".cm-content").textContent').trimEnd()===longLine+"Z");
   }
   if (!baseline && process.env.GRAPHSTEAD_A1_STATUS === "1") {
     const body="\ufeff---\r\nkind: synthetic\r\n---\r\n\r\nCanonical integration Cafe\u0301.\r\n\r\n[[Synthetic target|Exact source]]\r\n";
