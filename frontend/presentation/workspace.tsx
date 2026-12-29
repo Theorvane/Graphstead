@@ -57,7 +57,7 @@ import { CommandPalettePanel, type PaletteCommand } from "./command-palette";
 import { PluginMarketplacePanel } from "./plugin-marketplace";
 import { AgentPanel, AgentSettingsSection, useAgentChat } from "./agent-panel";
 import { useChatSessions } from "./use-chat-sessions";
-import { CreateDatabasePanel, DatabaseView } from "./database-view";
+import { CreateDatabasePanel, DatabaseView, type RowPageOrigin } from "./database-view";
 import {
   BUILTIN_TEMPLATES,
   buildStructuredRagPrompt,
@@ -914,6 +914,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         localStorage.setItem("graphstead-workspace", active.id);
       } catch {}
       await refresh();
+      clearHistoryUrl(undefined, true);
       return;
     }
     setNotes(notes);
@@ -971,6 +972,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setFilterOpen(false);
     clearContext();
     await refresh();
+    clearHistoryUrl(undefined, true);
     return true;
   }
   async function createNewWorkspace(wsName: string) {
@@ -990,6 +992,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setFilterOpen(false);
     clearContext();
     await refresh();
+    clearHistoryUrl(undefined, true);
     notify(t("share.workspaceCreated"));
   }
   async function moveNote(noteId: string, parentId: string | null) {
@@ -1416,10 +1419,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       anchor,
       revision,
       fromHistory = false,
+      rowPageOrigin,
     }: {
       anchor?: string | null;
       revision?: number;
       fromHistory?: boolean;
+      rowPageOrigin?: RowPageOrigin;
     } = {},
   ): Promise<boolean> {
     const previousRaw = state.current.raw,
@@ -1430,6 +1435,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     )
       return false;
     const epoch = ++contextEpoch.current;
+    // The row action now owns this note attempt, including any load error.
+    if (rowPageOrigin) rowPageOrigin.epoch = epoch;
     try {
       const [n, g, b, a] = await Promise.all([
         api<Note>("/notes/" + id),
@@ -1438,8 +1445,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         api<Annotations>("/notes/" + id + "/annotations"),
       ]);
       if (epoch !== contextEpoch.current) return false;
+      if (rowPageOrigin && !isRowPageOriginCurrent(rowPageOrigin)) return false;
       manualNavDone.current = true;
-      clearHistoryUrl();
+      clearHistoryUrl(n.id);
       setHistoryTarget(null);
       setNote(n);
       setSessionTabs((prev) => openSessionTab(prev, n.id));
@@ -1909,18 +1917,31 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     workspaceRole,
     visibleNotes,
   ]);
-  function clearHistoryUrl() {
+  function clearHistoryUrl(noteId?: string, clearWorkspaceLink = false) {
     const params = new URLSearchParams(location.search);
-    if (params.has("history") || params.has("version")) {
-      params.delete("history");
-      params.delete("version");
-      const qs = params.toString();
-      window.history.replaceState(
-        null,
-        "",
-        location.pathname + (qs ? "?" + qs : "") + location.hash,
-      );
+    const hadHistory = params.has("history") || params.has("version");
+    const wsId = workspaceIdRef.current;
+    const nextNote =
+      noteId &&
+      (params.get("note") !== noteId || (wsId !== null && params.get("workspace") !== wsId));
+    const workspaceLinkKeys = ["workspace", "note", "title", "anchor", "rev", "history", "version"];
+    const hadWorkspaceLink = clearWorkspaceLink && workspaceLinkKeys.some((key) => params.has(key));
+    if (!hadHistory && !nextNote && !hadWorkspaceLink) return;
+    if (clearWorkspaceLink) {
+      for (const key of workspaceLinkKeys) params.delete(key);
+    } else {
+      if (hadHistory) {
+        params.delete("history");
+        params.delete("version");
+      }
+      if (noteId) {
+        params.delete("title");
+        if (wsId) params.set("workspace", wsId);
+        params.set("note", noteId);
+      }
     }
+    const qs = params.toString();
+    window.history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
   }
   function closeVersionHistory() {
     pendingHistory.current = null;
@@ -2970,6 +2991,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const currentDb = useRef<string | null>(null);
   currentDb.current = view === "database" ? (activeDatabase?.database.id ?? null) : null;
 
+  function isRowPageOriginCurrent(origin: RowPageOrigin) {
+    return (
+      Boolean(origin.databaseId) &&
+      origin.databaseId === currentDb.current &&
+      origin.workspaceId === workspaceIdRef.current &&
+      origin.epoch === contextEpoch.current &&
+      !origin.hasConflict()
+    );
+  }
+
   async function openDatabase(
     dbId: string,
     page = 1,
@@ -2979,7 +3010,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     if (reload && currentDb.current !== dbId) return null;
     const wsId = workspaceIdRef.current;
     const applyResponse = beginDbRequest(dbId, reload ? "reload" : "navigation", wsId ?? "");
-    const epoch = contextEpoch.current;
+    const epoch = reload ? contextEpoch.current : ++contextEpoch.current;
     const detail = await api<DatabaseDetail>(
       `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
     );
@@ -5722,9 +5753,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   initialQuery={dbEntryView.q ?? ""}
                   onReload={(id, page) => openDatabase(id, page, true)}
                   onDeleteDatabase={removeDatabase}
-                  onOpenRowPage={async (nid) => {
+                  captureRowPageOrigin={(hasConflict) => ({
+                    databaseId: currentDb.current,
+                    workspaceId: workspaceIdRef.current,
+                    epoch: contextEpoch.current,
+                    hasConflict,
+                  })}
+                  isRowPageOriginCurrent={isRowPageOriginCurrent}
+                  onOpenRowPage={async (nid, origin) => {
+                    if (!isRowPageOriginCurrent(origin)) return;
                     await refresh();
-                    await openNote(nid);
+                    if (!isRowPageOriginCurrent(origin)) return;
+                    await openNote(nid, { rowPageOrigin: origin });
                   }}
                   onNotify={notify}
                 />
