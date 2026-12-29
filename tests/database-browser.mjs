@@ -3121,6 +3121,82 @@ try {
     });
   });
 
+  for (const pending of ["initial", "post-delete", "recovery 503"]) {
+    await scenario(`create during first-page replacement: ${pending}`, async () => {
+      await withPage(browser, { fixtureOptions: { manyDbs: true } }, async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName, openCreateDb } = helpers;
+        const group = page.locator('#side .nav-group:has(button[aria-label="New database"])');
+        const names = group.locator(".pinned-page > span:nth-child(2)");
+        const more = group.locator(".db-sidebar-load-more");
+        const firstPage = "**/api/databases?*offset=0&*";
+        const stale = Promise.withResolvers();
+        const fresh = Promise.withResolvers();
+        const serve = fixture.serve;
+        let replacements = 0;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (req.method() === "GET" && url.pathname === "/api/databases" && url.searchParams.get("offset") === "0") {
+            const read = ++replacements;
+            if (read === 1) await stale.promise;
+            if (read === 2) {
+              await fresh.promise;
+              if (pending === "recovery 503") return route.fulfill({ status: 503, json: { detail: "List unavailable" } });
+            }
+          }
+          return serve(route);
+        };
+        const started = page.waitForRequest(firstPage);
+        if (pending === "post-delete") {
+          await openDatabaseByName("Roadmap");
+          await l(".db-header-actions .btn.icon").click();
+          await l(".pop").getByText("Delete database").click();
+          await l(".db-confirm-dlg [data-confirm-action]").click();
+          await page.waitForFunction(() => !document.querySelector(".db-shell"));
+        } else {
+          await page.reload();
+        }
+        const older = await started;
+        await openCreateDb("en");
+        await l(".db-create-panel input[aria-label]").first().fill("Committed DB");
+        const replacement = page.waitForRequest(firstPage);
+        await l(".db-create-panel button[type=submit]").click();
+        await page.waitForFunction(() => document.querySelector(".db-title-input")?.value === "Committed DB");
+        assert.equal(await names.filter({ hasText: "Committed DB" }).count(), 1, "immediate committed summary");
+        const newer = await replacement;
+        if (pending === "post-delete") {
+          stale.resolve();
+          await (await older.response()).finished();
+          await l("#toast").filter({ hasText: "Database deleted" }).waitFor();
+          assert.equal(await more.isDisabled(), true, "stale response cannot enable the old cursor");
+        }
+        fresh.resolve();
+        await (await newer.response()).finished();
+        if (pending === "recovery 503") {
+          await group.locator(".db-sidebar-error").waitFor();
+          assert.equal(await names.filter({ hasText: "Committed DB" }).count(), 1, "failed recovery keeps summary");
+          await group.getByRole("button", { name: "Retry" }).click();
+        }
+        await group.getByRole("button", { name: "Load more" }).waitFor();
+        if (pending !== "post-delete") {
+          stale.resolve();
+          await (await older.response()).finished();
+        }
+        if (pending !== "recovery 503") {
+          assert.equal(await names.filter({ hasText: "Committed DB" }).count(), 1, "replacement keeps the new summary");
+        }
+        await more.click();
+        await more.waitFor({ state: "detached" });
+        const expected = [...fixture.dbs.values()].map((db) => db.name).sort();
+        assert.equal(expected.length, pending === "post-delete" ? 107 : 108);
+        assert.equal(expected.includes("Roadmap"), pending !== "post-delete");
+        assert.deepEqual((await names.allTextContents()).sort(), expected);
+        assert.equal(fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases").length, 1);
+        assert.equal(replacements, pending === "recovery 503" ? 3 : 2);
+      });
+    });
+  }
+
   await scenario("paginated database list waits for replacement after deletion", async () => {
     await withPage(browser, { fixtureOptions: { manyDbs: true } }, async ({ page, fixture, helpers }) => {
       const { l, openDatabaseByName } = helpers;

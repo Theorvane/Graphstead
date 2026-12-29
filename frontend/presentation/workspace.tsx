@@ -597,6 +597,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     clearEpoch = useRef(0),
     notesRefreshSeq = useRef(0),
     dbListSeq = useRef(0),
+    dbReplacementPending = useRef(false),
     source = useRef<HTMLTextAreaElement>(null),
     canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
@@ -820,6 +821,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setDatabases([]);
     setDatabasesError(null);
     setDatabaseCursor(null);
+    dbReplacementPending.current = false;
     setDatabasesLoading(false);
     setActiveDatabase(null);
     setDbEntryView({});
@@ -854,7 +856,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const next = Number(res.headers.get("X-Databases-Next-Offset") ?? offset + items.length);
     return { items, hasMore, nextOffset: Number.isFinite(next) ? next : offset + items.length };
   }
-  async function loadDatabases(cursor: typeof databaseCursor = null) {
+  async function loadDatabases(cursor: typeof databaseCursor = null, committed?: DatabaseSummary) {
     const wsId = workspaceIdRef.current;
     const epoch = clearEpoch.current;
     // Only a replacement starts a generation. An append belongs to the displayed page.
@@ -862,12 +864,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const seq = cursor?.seq ?? ++dbListSeq.current;
     const current = () =>
       seq === dbListSeq.current && epoch === clearEpoch.current && wsId === workspaceIdRef.current;
+    if (!cursor) dbReplacementPending.current = true;
     setDatabasesLoading(true);
     try {
       const page = await fetchDatabasePage(wsId ?? "", cursor?.offset ?? 0, currentLanguage());
       if (!current()) return;
       setDatabases((list) => {
-        if (!cursor) return page.items;
+        if (!cursor) {
+          return committed && !page.items.some((item) => item.id === committed.id)
+            ? [committed, ...page.items]
+            : page.items;
+        }
         const seen = new Set(list.map((item) => item.id));
         return [...list, ...page.items.filter((item) => !seen.has(item.id))];
       });
@@ -876,12 +883,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     } catch (err) {
       if (!current()) return;
       if (!cursor) {
-        setDatabases([]);
+        setDatabases(committed ? [committed] : []);
         setDatabaseCursor(null);
       }
       setDatabasesError(formatError(err));
     } finally {
-      if (current()) setDatabasesLoading(false);
+      if (current()) {
+        if (!cursor) dbReplacementPending.current = false;
+        setDatabasesLoading(false);
+      }
     }
   }
   function notesRefreshCurrent(seq: number, wsId: string | null, epoch: number) {
@@ -3076,10 +3086,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       body: { ...payload, create_pages: true, lang: lang === "en" ? "en" : "ko" },
     });
     if (wsId !== workspaceIdRef.current || epoch !== clearEpoch.current) return;
-    const seq = ++dbListSeq.current;
-    setDatabaseCursor((cursor) => cursor && { ...cursor, seq });
-    setDatabasesLoading(false);
     setDatabases((list) => [created, ...list.filter((item) => item.id !== created.id)]);
+    if (dbReplacementPending.current) {
+      // The displayed list may be empty or predate a deletion. Rebuild it after the commit.
+      void loadDatabases(null, created);
+    } else {
+      const seq = ++dbListSeq.current;
+      setDatabaseCursor((cursor) => cursor && { ...cursor, seq });
+      setDatabasesLoading(false);
+    }
     setCreateDbOpen(false);
     notify(t("database.createdToast"));
     void openDatabase(created.id).catch((err) => {
