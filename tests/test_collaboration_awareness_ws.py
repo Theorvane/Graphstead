@@ -931,10 +931,15 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         self.gate.grant("user-bob", NOTE_1, "editor")
         self.gate.grant("user-bob", NOTE_2, "editor")
         self.state = {"enabled": True}
+        self.mount_runtime(deployment_enabled_callback=lambda: self.state["enabled"])
+        self.sockets: list[MockSocket] = []
+        self.server_tasks: list[asyncio.Task] = []
+
+    def mount_runtime(self, deployment_enabled_callback=None):
         self.app = FastAPI()
         self.runtime = create_awareness_runtime(
             gate=self.gate,
-            deployment_enabled_callback=lambda: self.state["enabled"],
+            deployment_enabled_callback=deployment_enabled_callback,
             revalidate_seconds=30.0,
             send_timeout=2.0,
         )
@@ -945,8 +950,6 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             for route in self.app.routes
             if getattr(route, "path", None) == "/api/notes/{note_id}/awareness/ws"
         )
-        self.sockets: list[MockSocket] = []
-        self.server_tasks: list[asyncio.Task] = []
 
     async def asyncTearDown(self) -> None:
         for socket in self.sockets:
@@ -1136,23 +1139,43 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             ):
                 yield update
 
-    async def test_settings_and_default_runtime_share_live_deployment_flag(self):
-        with patch.object(awareness_api, "DEPLOYMENT_ENABLED", True):
-            runtime = create_awareness_runtime(gate=self.gate)
-            self.registry = runtime.registry
+    async def test_default_off_runtime_tracks_settings_through_live_subscription(self):
+        with patch.object(awareness_api, "DEPLOYMENT_ENABLED", False):
+            self.mount_runtime()
             async with (
                 self.alice_settings() as update,
                 httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=self.app), base_url=ORIGIN
                 ) as client,
             ):
-                for enabled in (True, False, True):
-                    awareness_api.DEPLOYMENT_ENABLED = enabled
+                async def check_flag(enabled):
                     settings = await update(False)
                     read = await client.get("/api/settings/awareness")
                     self.assertIs(settings["deployment_enabled"], enabled)
                     self.assertIs(read.json()["deployment_enabled"], enabled)
-                    self.assertIs(runtime.is_enabled(), enabled)
+                    self.assertIs(self.runtime.is_enabled(), enabled)
+                    self.assertIs(self.registry.enabled, enabled)
+                    self.assertIs(self.registry.config.enabled, enabled)
+
+                await check_flag(False)
+                awareness_api.DEPLOYMENT_ENABLED = True
+                alice, task, snapshot = await self.connect_and_snapshot("alice-1")
+                self.assertEqual(snapshot["seq"], 0)
+                await check_flag(True)
+                alice.send_text(json.dumps(valid_frame()))
+                self.assertEqual((await alice.recv_json())["action"], "upsert")
+
+                awareness_api.DEPLOYMENT_ENABLED = False
+                await check_flag(False)
+                alice.send_text(json.dumps(valid_frame(clock=2)))
+                await asyncio.wait_for(task, 1)
+                self.assertEqual(alice.closed_code, CLOSE_AWARENESS_DISABLED)
+                self.assertEqual(alice.outgoing.get_nowait()["type"], "_close")
+                rejected, task = await self.connect("alice-1")
+                await asyncio.wait_for(task, 1)
+                self.assertFalse(rejected.accepted)
+                self.assertEqual(rejected.closed_code, CLOSE_AWARENESS_DISABLED)
+                self.assert_registry_clean()
 
     async def test_prepared_join_snapshot_excludes_purged_participant(self):
         alice, _, _ = await self.connect_and_snapshot("alice-1")
@@ -1212,7 +1235,9 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         alice, _, _ = await self.connect_and_snapshot("alice-1")
         record = next(iter(self.runtime.connections.values()))
         alice.send_text(json.dumps(valid_frame()))
-        self.assertEqual((await alice.recv_json())["seq"], 1)
+        old_epoch = record.subscription_epoch
+        old_event = await alice.recv_json()
+        self.assertEqual(old_event["seq"], 1)
         async with self.alice_settings() as update:
             await update(True)
             await self.wait_until(lambda: record.opt_out)
@@ -1225,6 +1250,14 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
         event = await alice.recv_json()
         self.assertEqual(event["type"], "awareness_event")
         self.assertEqual(event["seq"], 1)
+        # The sequence is reused. Even a matching live handle cannot bypass
+        # the old subscription epoch at the final send boundary.
+        for delta in (old_event, event):
+            self.assertIsNone(
+                self.runtime._current_frame(
+                    record, delta, record, record.actor.document_key, old_epoch
+                )
+            )
         self.assertIsNone(alice.closed_code)
 
     async def test_unrelated_disconnect_during_publish_only_drops_raced_frame(self):

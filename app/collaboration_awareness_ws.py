@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import secrets
 from typing import Callable
@@ -294,11 +294,25 @@ class _ObservedConsents(dict):
 class ObservableAwarenessRegistry(EphemeralAwarenessRegistry):
     """Ephemeral registry that publishes committed purge/re-enable outcomes."""
 
-    def __init__(self, *args, **kwargs) -> None:
-        super().__init__(*args, **kwargs)
+    def __init__(self, gate, deployment: Callable[[], bool]) -> None:
+        super().__init__(_gated_authorizer(gate, deployment))
+        self._deployment = deployment
         self._purge_listeners: list[Callable[[PurgeResult], None]] = []
         self._re_enabled_listeners: list[Callable[[str], None]] = []
         self._consents = _ObservedConsents(self._emit_re_enabled)
+
+    @property
+    def enabled(self) -> bool:
+        return _enabled_flag(self._deployment)
+
+    @property
+    def config(self) -> AwarenessConfig:
+        # Report the live gate without mutating the frozen registry limits.
+        return replace(super().config, enabled=self.enabled)
+
+    def _require_enabled(self) -> None:
+        if not self.enabled:
+            raise AwarenessError("awareness_disabled")
 
     def add_purge_listener(self, listener: Callable[[PurgeResult], None]) -> None:
         self._purge_listeners.append(listener)
@@ -929,10 +943,7 @@ def create_awareness_runtime(
     )
     gate = gate if gate is not None else LiveAwarenessGate()
     if registry is None:
-        registry = ObservableAwarenessRegistry(
-            _gated_authorizer(gate, deployment),
-            config=AwarenessConfig(enabled=_enabled_flag(deployment)),
-        )
+        registry = ObservableAwarenessRegistry(gate, deployment)
     return AwarenessWebSocketRuntime(
         registry,
         gate,
