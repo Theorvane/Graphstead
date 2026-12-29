@@ -1838,6 +1838,14 @@ class AgentTools(unittest.TestCase):
                 ('definitive_400_with_user_role_sentence', json.dumps({
                     'error': {'message': 'This model does not support tools. Use the user role instead.'}
                 }).encode()),
+                ('definitive_400_newline_role_after', json.dumps({
+                    'error': {'message': 'This model does not support tools\nUse the user role instead.'}
+                }).encode()),
+                ('definitive_400_newline_role_before', json.dumps({
+                    'error': {'message': 'Use the user role instead\nThis model does not support tools'}
+                }).encode()),
+                ('definitive_400_newline_role_after_plain', b'This model does not support tools\nUse the user role instead.'),
+                ('definitive_400_newline_role_before_plain', b'Use the user role instead\nThis model does not support tools'),
                 ('tool_choice_top_level', json.dumps({
                     'error': {'message': 'Unsupported parameter: tool_choice'}
                 }).encode()),
@@ -1912,18 +1920,26 @@ class AgentTools(unittest.TestCase):
                 api._classify_http_error(400, bracket_plain, tool_payload, responses=True), 'tools_unsupported')
             self.assertEqual(
                 api._classify_http_error(400, bracket_plain, tool_payload, responses=False), 'tools_unsupported')
-        # 8,191 / 8,192 / 8,193-byte debug-only JSON containers never fall back to plain text.
-        prefix = '{"debug":"Tools are not supported.","padding":"'
-        suffix = '"}'
-        for total_len in (8191, 8192, 8193):
-            pad = 'x' * (total_len - len(prefix) - len(suffix))
-            blob_bytes = (prefix + pad + suffix).encode()
-            self.assertEqual(len(blob_bytes), total_len)
-            self.assertEqual(api._error_records(blob_bytes), [])
-            self.assertEqual(
-                api._classify_http_error(400, blob_bytes[:8192], tool_payload, responses=True), 'request')
-            self.assertEqual(
-                api._classify_http_error(400, blob_bytes[:8192], tool_payload, responses=False), 'request')
+        # 8,191 / 8,192 / 8,193-byte debug-only JSON containers (including tagged strings in arrays)
+        # never fall back to plain text.
+        for prefix, suffix in (
+            ('{"debug":"Tools are not supported.","padding":"', '"}'),
+            ('[{"debug":"[ERROR] This model does not support tools.","padding":"', '"}]'),
+            ('[{"debug":"[400] This model does not support tools.","padding":"', '"}]'),
+        ):
+            for total_len in (8191, 8192, 8193):
+                pad = 'x' * (total_len - len(prefix) - len(suffix))
+                blob_bytes = (prefix + pad + suffix).encode()
+                self.assertEqual(len(blob_bytes), total_len)
+                self.assertEqual(api._error_records(blob_bytes[:8192]), [])
+                self.assertEqual(
+                    api._classify_http_error(400, blob_bytes[:8192], tool_payload, responses=True), 'request')
+                self.assertEqual(
+                    api._classify_http_error(400, blob_bytes[:8192], tool_payload, responses=False), 'request')
+        short_truncated = b'[{"debug":"[400] This model does not support tools."'
+        self.assertEqual(api._error_records(short_truncated), [])
+        self.assertEqual(
+            api._classify_http_error(400, short_truncated, tool_payload, responses=True), 'request')
         # Explicit missing-model evidence beats free-text tool wording on both transports.
         ambiguous_cases = [
             ('model_not_found_with_tools_text', 'gpt-6.2-sol', 'one',

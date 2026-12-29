@@ -632,10 +632,16 @@ _ROLE_RESTRICTION_RE = re.compile(
     r'(?i)(?:\brole(?:\s*[:=]\s*|\s+)[\'"`\u2018\u2019]?(?:tool|system|assistant|user|developer|function)[\'"`\u2018\u2019]?'
     r'|\b(?:tool|system|assistant|user|developer|function)\s+role\b)'
 )
-_BRACKET_LOG_PREFIX_RE = re.compile(r'^\s*\[[^\]\r\n]{1,32}\]\s+[A-Za-z]')
+_BRACKET_LOG_PREFIX_RE = re.compile(r'^\s*\[[A-Za-z0-9_.-]{1,32}\]\s+[A-Za-z]')
 _JSON_CONTAINER_PREFIX_RE = re.compile(
     r'^\s*(?:\{|\[(?:\s*(?:$|\{|\[|"|\]|(?:true|false|null)\b|-?[0-9])))'
 )
+
+
+def _split_error_clauses(text):
+    """Split on sentence/line boundaries while keeping wrapped role labels intact."""
+    folded = re.sub(r'(?i)(\brole\s*[:=]?)[ \t]*\r?\n[ \t]*', r'\1 ', text)
+    return re.split(r'(?:\.(?=\s|$)|;|\r?\n)+', folded)
 
 
 def _error_records(body_bytes):
@@ -760,7 +766,7 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         if obj_allows_tool_match and any(
             not _ROLE_RESTRICTION_RE.search(clause) and _TOOL_UNSUPPORTED_RE.search(clause)
             for m in obj_msgs
-            for clause in re.split(r'(?:\.(?=\s|$)|;|\n\s*\n)', m)
+            for clause in _split_error_clauses(m)
         ):
             record_rejects_tools = True
             break
