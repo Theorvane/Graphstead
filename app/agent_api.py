@@ -576,9 +576,9 @@ _TOOL_SCHEMA_RE = re.compile(
     r'|json schema|invalid_tool|tools?\[[0-9]+\]\.parameters)'
 )
 _NESTED_TOOL_PARAM_RE = re.compile(
-    r'(?i)(?:(?:^|[\s:\'"`])(?:tools?|functions?)\s*(?:\[[0-9]+\]|\.)[a-z0-9_.\[\]-]+'
+    r'(?i)(?:(?:^|[\s:\'"`])(?:tools?|tool_choice|functions?)\s*(?:\[[0-9]+\]|\.)[a-z0-9_.\[\]-]+'
     r'|(?:unsupported|unknown|unrecognized|invalid|missing|extra inputs are not permitted)'
-    r'.{0,40}(?:parameter|value|argument)?\s*[:=]?\s*(?:tools?|functions?)\s*(?:\[[0-9]+\]|\.)[a-z0-9_.\[\]-]+)'
+    r'.{0,40}(?:parameter|value|argument)?\s*[:=]?\s*(?:tools?|tool_choice|functions?)\s*(?:\[[0-9]+\]|\.)[a-z0-9_.\[\]-]+)'
 )
 _TOOL_KW = (
     r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|(?:tool|function)[ _-]?calling|functions?)'
@@ -632,6 +632,10 @@ _ROLE_RESTRICTION_RE = re.compile(
     r'(?i)(?:\brole(?:\s*[:=]\s*|\s+)[\'"`\u2018\u2019]?(?:tool|system|assistant|user|developer|function)[\'"`\u2018\u2019]?'
     r'|\b(?:tool|system|assistant|user|developer|function)\s+role\b)'
 )
+_BRACKET_LOG_PREFIX_RE = re.compile(r'^\s*\[[^\]\r\n]{1,32}\]\s+[A-Za-z]')
+_JSON_CONTAINER_PREFIX_RE = re.compile(
+    r'^\s*(?:\{|\[(?:\s*(?:$|\{|\[|"|\]|(?:true|false|null)\b|-?[0-9])))'
+)
 
 
 def _error_records(body_bytes):
@@ -681,7 +685,8 @@ def _error_records(body_bytes):
                 visit(item, depth + 1)
 
     visit(data)
-    if not records and not isinstance(data, (dict, list)) and not raw.lstrip().startswith(('{', '[')):
+    is_json_container = bool(_JSON_CONTAINER_PREFIX_RE.match(raw)) and not _BRACKET_LOG_PREFIX_RE.match(raw)
+    if not records and not isinstance(data, (dict, list)) and not is_json_container:
         records.append(([], [], [raw[:480]]))
     return records
 
@@ -710,7 +715,7 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
     if any(c.strip().lower() in model_codes for c in codes):
         return 'model'
     nested_tool_param = any(
-        re.match(r'(?i)^(?:tools?|functions?)\s*[\[.]', p.strip())
+        re.match(r'(?i)^(?:tools?|tool_choice|functions?)\s*[\[.]', p.strip())
         for p in params
     )
     if _TOOL_SCHEMA_RE.search(blob) or nested_tool_param or _NESTED_TOOL_PARAM_RE.search(blob):
@@ -755,7 +760,7 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         if obj_allows_tool_match and any(
             not _ROLE_RESTRICTION_RE.search(clause) and _TOOL_UNSUPPORTED_RE.search(clause)
             for m in obj_msgs
-            for clause in re.split(r'[.;\n]+', m)
+            for clause in re.split(r'(?:\.(?=\s|$)|;|\n\s*\n)', m)
         ):
             record_rejects_tools = True
             break

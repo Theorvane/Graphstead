@@ -1765,6 +1765,24 @@ class AgentTools(unittest.TestCase):
                         {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
                     ]
                 }),
+                ('tool_choice_type_nested', {
+                    'error': {'message': 'Unsupported parameter: tool_choice.type'}
+                }),
+                ('tool_choice_name_nested_mixed', {
+                    'error': [
+                        {'message': "Unknown parameter: 'tool_choice.name'."},
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                    ]
+                }),
+                ('role_wrapped_newline', {
+                    'error': {'message': "The role\n 'tool' is not allowed as the first message."}
+                }),
+                ('role_colon_wrapped_newline_mixed', {
+                    'error': [
+                        {'message': "Invalid role:\n 'tool' is not allowed as the first message."},
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                    ]
+                }),
                 ('unrecognized_json_key', {
                     'debug': 'Tools are not supported.'
                 }),
@@ -1820,6 +1838,11 @@ class AgentTools(unittest.TestCase):
                 ('definitive_400_with_user_role_sentence', json.dumps({
                     'error': {'message': 'This model does not support tools. Use the user role instead.'}
                 }).encode()),
+                ('tool_choice_top_level', json.dumps({
+                    'error': {'message': 'Unsupported parameter: tool_choice'}
+                }).encode()),
+                ('bracket_error_prefix_plain', b'[ERROR] This model does not support tools.'),
+                ('bracket_400_prefix_plain', b'[400] This model does not support tools.'),
                 ('structured_tools_unsupported', structured_unsupported),
                 ('unsupported_parameter_tools', json.dumps({'error': {'code': 'unsupported_parameter', 'param': 'tools'}}).encode()),
                 ('split_error_same_obj_tools', json.dumps({'error': [
@@ -1868,14 +1891,27 @@ class AgentTools(unittest.TestCase):
         self.assertLessEqual(sum(len(c) + len(p) + len(m) for c, p, m in recs), 24)
         self.assertEqual(api._error_records(b'plain text failure'), [([], [], ['plain text failure'])])
         self.assertEqual(api._error_records(json.dumps({'debug': 'Tools are not supported.'}).encode()), [])
-        # Role-only plain text (space, colon, equals) stays 1 POST too.
+        # Role-only and nested tool_choice plain text stay 1 POST too.
         for role_plain in (
             b"The role 'tool' is not allowed as the first message.",
             b"Invalid role: 'tool' is not allowed as the first message.",
             b"role='tool' is not allowed as the first message.",
+            b"The role\n 'tool' is not allowed as the first message.",
+            b"Invalid role:\n 'tool' is not allowed as the first message.",
+            b'Unsupported parameter: tool_choice.type',
+            b"Unknown parameter: 'tool_choice.name'.",
         ):
             self.assertEqual(
                 api._classify_http_error(400, role_plain, tool_payload, responses=True), 'request')
+        # Bracketed diagnostic prefixes remain eligible plain-text capability rejections.
+        for bracket_plain in (
+            b'[ERROR] This model does not support tools.',
+            b'[400] This model does not support tools.',
+        ):
+            self.assertEqual(
+                api._classify_http_error(400, bracket_plain, tool_payload, responses=True), 'tools_unsupported')
+            self.assertEqual(
+                api._classify_http_error(400, bracket_plain, tool_payload, responses=False), 'tools_unsupported')
         # 8,191 / 8,192 / 8,193-byte debug-only JSON containers never fall back to plain text.
         prefix = '{"debug":"Tools are not supported.","padding":"'
         suffix = '"}'
