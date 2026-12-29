@@ -87,6 +87,8 @@ import { validatePermissions } from "../domain/share-scope";
 import { useNavigation } from "./use-navigation";
 import { NavigationSettingsSection } from "./navigation-settings";
 import { SettingsSearch } from "./settings-search";
+import { EmbeddingSettingsSection } from "./embedding-settings";
+import { AwarenessSettingsSection } from "./awareness-settings";
 import { MAX_PINNED_NOTES, RECENT_PREVIEW_COUNT } from "../domain/navigation";
 import {
   closeOtherSessionTabs,
@@ -5959,6 +5961,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 <Icon name="spark" />
                 {t("settings.tabAgent")}
               </Tabs.Trigger>
+              {settingsCapabilities.owner && (
+                <Tabs.Trigger value="embedding">
+                  <Icon name="remote" />
+                  {t("settings.tabEmbedding")}
+                </Tabs.Trigger>
+              )}
               <Tabs.Trigger value="organization">
                 <Icon name="auto" />
                 {t("settings.tabOrganization")}
@@ -5988,6 +5996,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     members: t("settings.tabPeople"),
                     organization: t("settings.tabOrganization"),
                     agent: t("settings.tabAgent"),
+                    embedding: t("settings.tabEmbedding"),
                     mcp: t("settings.tabMcp"),
                     admin: t("settings.tabAdmin"),
                   }[settingsTab]
@@ -6048,6 +6057,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   </Button>
                 </div>
               </div>
+              <AwarenessSettingsSection api={api} onNotify={notify} />
             </Tabs.Content>
 
             <Tabs.Content value="workspace" className="settings-tab-body">
@@ -6336,6 +6346,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 onSaved={() => setAgentSettingsVersion((v) => v + 1)}
                 api={api}
                 isMember={Boolean(workspaceId && workspaceRole)}
+                onNotify={notify}
+              />
+            </Tabs.Content>
+
+            <Tabs.Content value="embedding" className="settings-tab-body">
+              <WorkspaceScopeBadge name={activeWorkspaceName} />
+              <EmbeddingSettingsSection
+                key={workspaceId ?? "none"}
+                api={api}
+                isOwner={settingsCapabilities.owner}
                 onNotify={notify}
               />
             </Tabs.Content>

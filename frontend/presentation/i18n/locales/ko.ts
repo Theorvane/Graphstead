@@ -509,6 +509,7 @@ export const ko = {
     tabPreferences: "기본 설정",
     tabPeople: "사람",
     tabAgent: "AI 에이전트",
+    tabEmbedding: "임베딩",
     headWorkspace: "워크스페이스 일반",
     groupWorkspace: "워크스페이스",
     groupFeatures: "기능",
@@ -555,6 +556,158 @@ export const ko = {
     groupMembersCount: "{{count}}명",
     groupCreated: "그룹을 만들었습니다.",
     groupSaved: "그룹 멤버를 저장했습니다.",
+  },
+  embedding: {
+    heading: "임베딩 모델 API",
+    description:
+      "로컬 MiniLM 백엔드를 유지하거나 외부 OpenAI 호환 / IAMRouter 임베딩 설정을 준비합니다. 외부 사용은 기본적으로 꺼져 있으며 이 설정 화면에서는 /v1/embeddings 요청을 보내지 않습니다.",
+    loading: "임베딩 설정을 불러오는 중…",
+    ownerOnly: "워크스페이스 소유자만 임베딩 설정을 보고 변경할 수 있습니다.",
+    loadFailed: "임베딩 설정을 불러오지 못했습니다.",
+    statusHeading: "색인 세대 호환성",
+    compatible: "설정한 백엔드, 모델, 차원이 활성 색인 세대와 일치합니다.",
+    noActiveGeneration:
+      "아직 활성 색인 세대가 초기화되지 않았습니다. 색인이 시작되면 호환성을 확인합니다.",
+    cutoverRequired:
+      "설정한 백엔드, 모델, 차원이 활성 색인 세대와 다릅니다. 전환하기 전에 새 원자적 색인 세대를 빌드하고 게시하세요. 벡터가 조용히 섞이지 않습니다.",
+    backendLabel: "임베딩 백엔드",
+    backendLocal: "로컬 MiniLM (기본)",
+    localDescription:
+      "이 서버에서 384차원 벡터로 실행하며 외부 네트워크 요청을 보내지 않습니다. 로컬 MiniLM을 저장하면 저장된 외부 API 키도 제거됩니다.",
+    backendExternal: "외부 OpenAI 호환 / IAMRouter API",
+    externalDescription:
+      "공급자, HTTPS 엔드포인트, 모델, 차원과 암호화된 API 키를 준비합니다. 기본은 꺼짐입니다.",
+    enableExternal: "외부 임베딩 API 사용",
+    enableExternalDescription:
+      "기본은 꺼짐입니다. 저장해도 공급자를 호출하지 않으며 별도로 검증된 전송이 활성화되기 전까지 /v1/embeddings는 비활성입니다.",
+    providerLabel: "공급자",
+    providerPlaceholder: "iamrouter",
+    providerHint: "예시: iamrouter, openai-compatible",
+    baseUrlLabel: "HTTPS 기본 URL",
+    baseUrlPlaceholder: "https://router.invalid/v1",
+    baseUrlHint:
+      "https://host 또는 https://host/v1 형식을 사용하세요. 인증 정보, 쿼리, 프래그먼트와 사설 대역은 차단됩니다.",
+    modelLabel: "모델",
+    modelPlaceholder: "text-embedding-model",
+    dimensionLabel: "차원",
+    dimensionHint: "1부터 16384까지의 양의 정수이며 대상 모델과 일치해야 합니다.",
+    apiKeyLabel: "API 키",
+    apiKeyPlaceholderSaved: "저장된 키는 숨겨져 있습니다. 바꾸려면 새 키를 입력하세요.",
+    apiKeyPlaceholderEmpty: "API 키 입력",
+    apiKeyHint:
+      "서버에는 암호화된 봉투만 저장됩니다. 저장된 키는 다시 표시되지 않으며, 저장된 키를 제거하려면 로컬 MiniLM으로 전환해 저장하세요.",
+    apiKeySaved: "저장됨",
+    apiKeyReplace: "교체",
+    apiKeyNotSet: "없음",
+    replaceKey: "교체",
+    clearKey: "입력 지우기",
+    loopbackLabel: "루프백 엔드포인트 허용 (소유자 로컬 테스트 전용)",
+    loopbackHint:
+      "명시적으로 허용한 경우에만 HTTPS의 localhost, 127.0.0.1 또는 [::1]을 사용합니다.",
+    save: "임베딩 설정 저장",
+    saving: "저장 중…",
+    saved: "임베딩 설정을 저장했습니다.",
+    externalDisabledError: "외부 임베딩 설정을 저장하려면 외부 임베딩 API를 먼저 켜세요.",
+    keyRequiredError: "외부 임베딩 API에는 API 키가 필요합니다.",
+    keyInvalidError: "512자 이하의 출력 가능한 ASCII API 키를 입력하세요.",
+    dimensionInvalidError: "차원은 1부터 16384까지의 양의 정수여야 합니다.",
+    encryptionKeyUnavailable:
+      "서버 암호화 키(GRAPHSTEAD_LLM_KEY)가 설정되지 않았습니다. 기존 설정은 변경되지 않았습니다.",
+    credentialUnreadable:
+      "저장된 임베딩 API 키를 현재 서버 키로 복호화할 수 없습니다. 새 키를 입력하거나, 이전 키를 GRAPHSTEAD_LLM_KEY_PREVIOUS에 설정하거나, 로컬 MiniLM으로 전환하세요. 기존 설정은 변경되지 않았습니다.",
+    invalidConfiguration: "공급자, 기본 URL, 모델, 차원과 API 키를 확인하세요.",
+    endpointBlocked: "이 기본 URL은 SSRF 또는 허용 목록 규칙으로 차단됩니다.",
+    baseUrlInvalid: "경로가 없거나 /v1만 있는 올바른 HTTPS 기본 URL을 입력하세요.",
+    providerInvalid: "공급자는 iamrouter 같은 소문자 슬러그여야 합니다.",
+    modelInvalid: "128자 이하의 올바른 모델 식별자를 입력하세요.",
+    saveFailed: "임베딩 설정을 저장하지 못했습니다.",
+    noLiveCallNote: "설정만 저장합니다. 이 화면에서는 외부 임베딩 요청을 보내지 않습니다.",
+  },
+  adoption: {
+    sectionTitle: "파생 채택 미리보기",
+    heading: "파생 채택 검토",
+    description:
+      "파생 지식은 원본 문서의 권한을 상속하며 접근 권한을 넓히지 않습니다. 차이를 검토하고 명시적으로 확인하기 전까지는 아무것도 적용되지 않습니다.",
+    unavailableHeading: "파생 채택 꺼짐",
+    unavailableBody:
+      "이 배포에서는 파생 채택이 비활성화되어 있습니다. 미리보기, 확인 또는 쓰기 요청을 보내지 않습니다.",
+    unavailable404:
+      "이 배포에서 파생 채택이 비활성화되어 404가 반환되었습니다. 아무것도 적용되지 않았습니다.",
+    permissionsLabel: "원본 상속 권한",
+    permissionsBody:
+      "상속된 모든 원본을 읽을 수 있는 사람만 이 파생 제안을 볼 수 있습니다. 원본 접근은 실시간으로 확인되며, 제한된 원본은 여기에 이름이나 개수로 표시되지 않습니다.",
+    inheritedSources: "접근 가능한 상속 원본",
+    noAccessibleSources: "표시할 수 있는 상속 원본 이름이 없습니다.",
+    restrictedHidden: "제한되거나 접근할 수 없는 원본은 표시하거나 집계하지 않습니다.",
+    canonicalHeading: "정규 Markdown (현재)",
+    derivedHeading: "파생 제안 (미적용)",
+    canonicalEmpty: "이 차이에 표시할 제거된 정규 줄이 없습니다.",
+    derivedEmpty: "이 차이에 표시할 추가된 파생 줄이 없습니다.",
+    diffHeading: "검토 가능한 차이",
+    diffDescription:
+      "제거된 정규 줄과 추가된 파생 줄을 분리해 표시합니다. 이 제안을 적용해도 수동 주석은 변경되지 않습니다.",
+    manualHeading: "수동 주석 보존",
+    manualBody: "수동 태그, 분류, 관련 링크와 숨김 규칙은 버전 {{rev}}에서 그대로 유지됩니다.",
+    manualTags: "수동 태그",
+    manualCategories: "수동 분류",
+    manualNone: "없음",
+    markersLabel: "인코딩 및 줄바꿈 보호 설정",
+    markerBom: "UTF-8 BOM: {{state}}",
+    markerPreserved: "보존됨",
+    markerChanged: "보존되지 않음",
+    markerLineEnding: "줄바꿈: {{ending}}",
+    markerFinalNewline: "마지막 줄바꿈: {{state}}",
+    markerYes: "있음",
+    markerNo: "없음",
+    staleBanner:
+      "이 미리보기는 오래되었습니다. 대상 버전이 바뀌었으므로 확인하기 전에 미리보기를 새로고침하세요.",
+    staleTargetMismatch:
+      "이 미리보기는 버전 {{expected}}을 대상으로 하지만 현재 버전은 {{current}}입니다.",
+    targetHeading: "대상 문서",
+    targetMeta: "{{title}} · 예상 버전 {{rev}} · 모드 {{mode}}",
+    targetUntitled: "제목 없는 대상",
+    confirmHeading: "명시적 확인",
+    confirmCheckbox:
+      "정규 Markdown, 파생 제안 및 원본 상속 권한을 검토했습니다. 이 제안을 채택용으로 제출하는 것을 확인합니다.",
+    confirmButton: "확인 후 채택 제출",
+    confirmPending: "확인 제출 중…",
+    confirmNote:
+      "확인 시 검토된 제안 다이제스트와 예상 버전만 전송합니다. 렌더링 시나 자동으로 적용하지 않습니다.",
+    digestLabel: "제안 다이제스트",
+    unsupported:
+      "사람 확인 요구 사항, 검토된 다이제스트 또는 안전한 수동 주석 보장이 없어 이 제안을 확인할 수 없습니다.",
+    confirmedStatus: "채택 확인을 제출했습니다.",
+    confirmForbidden: "이 제안을 확인할 권한이 더 이상 없습니다.",
+    confirmStale:
+      "대상 버전 또는 제안 다이제스트가 변경되었습니다. 확인하기 전에 미리보기를 새로고침하세요.",
+    confirmMissing: "이 채택 미리보기를 더 이상 사용할 수 없습니다.",
+    confirmConflict:
+      "사전 조건이 변경되어 제안을 확인할 수 없습니다. 미리보기를 새로고침한 뒤 다시 시도하세요.",
+    confirmFailed: "채택 확인을 제출하지 못했습니다.",
+  },
+  awareness: {
+    heading: "프레즌스",
+    description:
+      "같은 문서의 편집자가 내 이름과 커서를 볼 수 있는지 설정합니다. 이 설정은 내 계정에 적용됩니다.",
+    loading: "프레즌스 설정을 불러오는 중…",
+    loadFailed: "프레즌스 설정을 불러오지 못했습니다.",
+    statusHeading: "실시간 커서 동기화",
+    statusOff: "이 배포에서는 꺼짐",
+    statusLive: "켜짐",
+    deploymentOff:
+      "이 배포에서는 실시간 커서 동기화가 현재 꺼져 있습니다. 설정은 활성화될 때를 위해 저장됩니다.",
+    deploymentOn:
+      "같은 문서의 편집 권한이 있는 사용자에게 실시간 커서 동기화가 활성화되어 있습니다.",
+    toggle: "같은 문서의 편집자에게 내 이름과 커서 표시",
+    toggleDescription:
+      "실시간 커서 동기화가 활성화되면 기본으로 켜집니다. 같은 문서의 편집자만 내 이름과 커서를 볼 수 있습니다.",
+    visibilityNote:
+      "같은 문서에 편집 권한이 있는 사용자에게만 표시됩니다. 보기 권한 사용자는 프레즌스를 보거나 전송하지 못합니다. 끄면 열려 있는 모든 탭에서 내 프레즌스가 즉시 숨겨집니다.",
+    save: "프레즌스 설정 저장",
+    saving: "저장 중…",
+    saved: "프레즌스 설정을 저장했습니다.",
+    saveFailed: "프레즌스 설정을 저장하지 못했습니다.",
+    footnote: "내 계정에 저장됩니다.",
   },
   dialogs: {
     discardBeforeNavigate: "저장하지 않은 편집을 버리고 이동할까요?",

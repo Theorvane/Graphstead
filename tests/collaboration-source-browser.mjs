@@ -1526,7 +1526,7 @@ try {
       probe.status !== 0 &&
         probe.status !== null &&
         probeStderr.includes("ERR_MODULE_NOT_FOUND") &&
-        probeStderr.includes(missingModule),
+        probeStderr.includes(`Cannot find module '${missingModule}'`),
     );
     check(
       "scenario e missing Playwright path leaves zero leftover temp dirs",

@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "graphstead": {
+      "type": "http",
+      "url": "${GRAPHSTEAD_MCP_URL}",
+      "headers": {
+        "Authorization": "Bearer ${GRAPHSTEAD_MCP_TOKEN}"
+      }
+    }
+  }
+}

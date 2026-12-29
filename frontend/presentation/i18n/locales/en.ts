@@ -515,6 +515,7 @@ export const en: TranslationResources = {
     tabPreferences: "Preferences",
     tabPeople: "People",
     tabAgent: "AI agent",
+    tabEmbedding: "Embeddings",
     headWorkspace: "Workspace general",
     groupWorkspace: "Workspace",
     groupFeatures: "Features",
@@ -563,6 +564,158 @@ export const en: TranslationResources = {
     groupMembersCount: "{{count}} members",
     groupCreated: "Group created.",
     groupSaved: "Group members saved.",
+  },
+  embedding: {
+    heading: "Embedding model API",
+    description:
+      "Choose the local MiniLM backend or prepare an external OpenAI-compatible / IAMRouter embedding configuration. External use stays off by default and no /v1/embeddings call is sent from these settings.",
+    loading: "Loading embedding settings…",
+    ownerOnly: "Only workspace owners can view or change embedding settings.",
+    loadFailed: "Could not load embedding settings.",
+    statusHeading: "Index generation compatibility",
+    compatible: "The configured backend, model, and dimension match the active index generation.",
+    noActiveGeneration:
+      "No active index generation is initialized yet. Compatibility will be checked once indexing starts.",
+    cutoverRequired:
+      "The configured backend, model, and dimension differ from the active index generation. Build and publish a fresh atomic index generation before switching; vectors are never silently mixed.",
+    backendLabel: "Embedding backend",
+    backendLocal: "Local MiniLM (default)",
+    localDescription:
+      "Runs on this server with 384-dimensional vectors and makes no external network calls. Saving Local MiniLM removes any stored external API key.",
+    backendExternal: "External OpenAI-compatible / IAMRouter API",
+    externalDescription:
+      "Prepare a provider, HTTPS endpoint, model, dimension, and encrypted API key. Default off.",
+    enableExternal: "Enable external embedding API",
+    enableExternalDescription:
+      "Off by default. Saving does not call the provider; /v1/embeddings remains disabled until a separately verified transport is enabled.",
+    providerLabel: "Provider",
+    providerPlaceholder: "iamrouter",
+    providerHint: "Presets: iamrouter, openai-compatible",
+    baseUrlLabel: "HTTPS base URL",
+    baseUrlPlaceholder: "https://router.invalid/v1",
+    baseUrlHint:
+      "Use https://host or https://host/v1. Credentials, queries, fragments, and private ranges are blocked.",
+    modelLabel: "Model",
+    modelPlaceholder: "text-embedding-model",
+    dimensionLabel: "Dimension",
+    dimensionHint: "Positive whole number up to 16384. It must match the target model.",
+    apiKeyLabel: "API key",
+    apiKeyPlaceholderSaved: "Stored key is hidden. Enter a new key to replace it.",
+    apiKeyPlaceholderEmpty: "Enter API key",
+    apiKeyHint:
+      "The server stores only an encrypted envelope. Saved keys are never shown again; to remove a stored key, switch to Local MiniLM and save.",
+    apiKeySaved: "Saved",
+    apiKeyReplace: "Replace",
+    apiKeyNotSet: "Not set",
+    replaceKey: "Replace",
+    clearKey: "Clear input",
+    loopbackLabel: "Allow loopback endpoint (owner local testing only)",
+    loopbackHint: "Only localhost, 127.0.0.1, or [::1] over HTTPS with explicit opt-in.",
+    save: "Save embedding settings",
+    saving: "Saving…",
+    saved: "Embedding settings saved.",
+    externalDisabledError:
+      "Enable the external embedding API before saving an external configuration.",
+    keyRequiredError: "An API key is required for an external embedding API.",
+    keyInvalidError: "Enter a printable ASCII API key up to 512 characters.",
+    dimensionInvalidError: "Dimension must be a positive whole number up to 16384.",
+    encryptionKeyUnavailable:
+      "The server encryption key (GRAPHSTEAD_LLM_KEY) is not configured. Existing settings were not changed.",
+    credentialUnreadable:
+      "The stored embedding API key cannot be decrypted with the current server key. Enter a replacement key, configure GRAPHSTEAD_LLM_KEY_PREVIOUS with the previous key, or switch to Local MiniLM. Existing settings were not changed.",
+    invalidConfiguration: "Check the provider, base URL, model, dimension, and API key.",
+    endpointBlocked: "This base URL is blocked by SSRF or allowlist rules.",
+    baseUrlInvalid: "Enter a valid HTTPS base URL with no path or /v1 only.",
+    providerInvalid: "Provider must be a lowercase slug such as iamrouter.",
+    modelInvalid: "Enter a valid model identifier up to 128 characters.",
+    saveFailed: "Could not save embedding settings.",
+    noLiveCallNote: "Configuration only: no external embedding request is sent from this page.",
+  },
+  adoption: {
+    sectionTitle: "Derived adoption preview",
+    heading: "Review derived adoption",
+    description:
+      "Derived knowledge inherits source document permissions and never broadens access. Nothing is applied until you review the diff and explicitly confirm.",
+    unavailableHeading: "Derived adoption is off",
+    unavailableBody:
+      "Derived adoption is disabled in this deployment. No preview, confirmation, or write request is sent.",
+    unavailable404:
+      "Derived adoption returned 404 because it is disabled in this deployment. Nothing was applied.",
+    permissionsLabel: "Source-inherited permissions",
+    permissionsBody:
+      "Only people who can read every inherited source can see this derived proposal. Source access is checked live, and restricted sources are never named or counted here.",
+    inheritedSources: "Accessible inherited sources",
+    noAccessibleSources: "No inherited source names are available to display.",
+    restrictedHidden: "Restricted or inaccessible sources are not shown or counted.",
+    canonicalHeading: "Canonical Markdown (current)",
+    derivedHeading: "Derived proposal (not applied)",
+    canonicalEmpty: "No removed canonical lines are shown in this diff.",
+    derivedEmpty: "No added derived lines are shown in this diff.",
+    diffHeading: "Reviewable diff",
+    diffDescription:
+      "Removed canonical lines and added derived lines are separated. Applying this proposal keeps manual annotations untouched.",
+    manualHeading: "Manual annotations preserved",
+    manualBody:
+      "Manual tags, categories, related links, and suppressions stay untouched at revision {{rev}}.",
+    manualTags: "Manual tags",
+    manualCategories: "Manual categories",
+    manualNone: "None",
+    markersLabel: "Encoding and line-ending safeguards",
+    markerBom: "UTF-8 BOM: {{state}}",
+    markerPreserved: "preserved",
+    markerChanged: "not preserved",
+    markerLineEnding: "Line ending: {{ending}}",
+    markerFinalNewline: "Final newline: {{state}}",
+    markerYes: "yes",
+    markerNo: "no",
+    staleBanner:
+      "This preview is stale. Refresh the preview before confirming; the target revision changed.",
+    staleTargetMismatch:
+      "This preview targets revision {{expected}}, but the current revision is {{current}}.",
+    targetHeading: "Target page",
+    targetMeta: "{{title}} · expected revision {{rev}} · mode {{mode}}",
+    targetUntitled: "Untitled target",
+    confirmHeading: "Explicit confirmation",
+    confirmCheckbox:
+      "I reviewed the canonical Markdown, the derived proposal, and the inherited source permissions. I confirm this proposal should be submitted for adoption.",
+    confirmButton: "Confirm and submit adoption",
+    confirmPending: "Submitting confirmation…",
+    confirmNote:
+      "Confirmation sends only this reviewed proposal digest and expected revision. It never applies on render or automatically.",
+    digestLabel: "Proposal digest",
+    unsupported:
+      "This proposal cannot be confirmed because it is missing a human confirmation requirement, a reviewed digest, or safe manual-annotation guarantees.",
+    confirmedStatus: "Adoption confirmation submitted.",
+    confirmForbidden: "You no longer have permission to confirm this proposal.",
+    confirmStale:
+      "The target revision or proposal digest changed. Refresh the preview before confirming.",
+    confirmMissing: "This adoption preview is no longer available.",
+    confirmConflict:
+      "The proposal could not be confirmed because its preconditions changed. Refresh the preview and try again.",
+    confirmFailed: "Could not submit the adoption confirmation.",
+  },
+  awareness: {
+    heading: "Awareness",
+    description:
+      "Control whether editors on the same page can see your name and cursor. This setting applies to your account.",
+    loading: "Loading awareness settings…",
+    loadFailed: "Could not load awareness settings.",
+    statusHeading: "Live cursor sync",
+    statusOff: "Off for this deployment",
+    statusLive: "On",
+    deploymentOff:
+      "Live cursor sync is currently off for this deployment. Your preference is saved for when it is enabled.",
+    deploymentOn: "Live cursor sync is enabled for authorized editors on the same page.",
+    toggle: "Show my name and cursor to editors on the same page",
+    toggleDescription:
+      "On by default when live cursor sync is available. Only editors on the same page can see your name and cursor.",
+    visibilityNote:
+      "Visible only to users with edit permission on the same page. Viewers never see or broadcast presence. Turning this off hides your presence immediately across open tabs.",
+    save: "Save awareness settings",
+    saving: "Saving…",
+    saved: "Awareness settings saved.",
+    saveFailed: "Could not save awareness settings.",
+    footnote: "Saved to your account.",
   },
   dialogs: {
     discardBeforeNavigate: "Discard unsaved edits and navigate away?",
