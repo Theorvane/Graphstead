@@ -92,6 +92,12 @@ export function SettingsSearch({
         koT("sidebar.designSystem"),
         enT("sidebar.designSystem"),
       ),
+      "general.awareness": entry(
+        "general.awareness",
+        "general",
+        koT("awareness.heading"),
+        enT("awareness.heading"),
+      ),
       "workspace.name": entry(
         "workspace.name",
         "workspace",

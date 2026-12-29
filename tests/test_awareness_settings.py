@@ -1,0 +1,470 @@
+"""Tests for per-user awareness opt-out settings and migration 35.
+
+Tracking: Graphstead issue #46 (parent C2 #25). Runs with GRAPHSTEAD_TEST_POSTGRES=1
+against an isolated private Unix-socket cluster: zero Docker, zero live WSS,
+zero deployment enablement, and zero external network.
+"""
+from __future__ import annotations
+
+import os
+import secrets
+import unittest
+import uuid
+from unittest.mock import MagicMock, patch
+
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+
+from app import access, awareness_api, workspace_api
+from app.access import AccessScope
+from app.collaboration_awareness import (
+    AwarenessActor,
+    AwarenessConfig,
+    AuthorizationDecision,
+    EphemeralAwarenessRegistry,
+)
+from app.domain.access import Principal
+from app.migrations import migrate
+from app.workspace_migration import DEFAULT, POLICY_LOCK
+
+try:
+    import test_knowledge_sql as fixture
+except ModuleNotFoundError:
+    from tests import test_knowledge_sql as fixture
+
+
+class AwarenessSettingsValidationUnit(unittest.TestCase):
+    def setUp(self):
+        app = FastAPI()
+        scope = MagicMock()
+        awareness_api.register_awareness_api(
+            app,
+            lambda: {"scope": scope},
+            lambda: {"scope": scope},
+        )
+        self.routes = {r.name: r.endpoint for r in app.routes}
+        self.scope = scope
+
+    def test_put_rejects_invalid_payloads_before_any_mutation(self):
+        invalid_bodies = (
+            {},
+            {"opt_out": 1},
+            {"opt_out": 0},
+            {"opt_out": "true"},
+            {"opt_out": "false"},
+            {"opt_out": None},
+            {"opt_out": []},
+            {"opt_out": True, "extra": False},
+            {"opt_out": False, "user_id": "00000000-0000-0000-0000-000000000099"},
+            ["not", "an", "object"],
+        )
+        with patch.object(
+            awareness_api,
+            "mutation",
+            side_effect=AssertionError("mutation must not run for invalid payload"),
+        ):
+            for body in invalid_bodies:
+                with self.subTest(body=body):
+                    with self.assertRaises(HTTPException) as caught:
+                        self.routes["update_awareness_settings"](body, {"scope": self.scope})
+                    self.assertEqual(caught.exception.status_code, 400)
+                    self.assertEqual(
+                        caught.exception.detail,
+                        "Invalid awareness settings request",
+                    )
+        self.scope.authenticate.assert_not_called()
+
+
+class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
+    def setUp(self):
+        super().setUp()
+        with patch.dict(os.environ, ORIGIN="https://example.invalid"):
+            from app import main as main_mod
+
+        self.main = main_mod
+        for module in (main_mod, awareness_api, access, workspace_api):
+            self.patches.enter_context(patch.object(module, "db", self.db))
+        self.alice_id = str(uuid.uuid4())
+        self.bob_id = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO app_users(id,username,display_name) VALUES(%s,%s,%s),(%s,%s,%s)",
+                (self.alice_id, "alice", "Alice Secret", self.bob_id, "bob", "Bob Secret"),
+            )
+            c.execute(
+                "INSERT INTO workspace_members VALUES(%s,%s,'editor'),(%s,%s,'viewer')",
+                (DEFAULT, self.alice_id, DEFAULT, self.bob_id),
+            )
+        self.alice = AccessScope(Principal(self.alice_id, DEFAULT))
+        self.bob = AccessScope(Principal(self.bob_id, DEFAULT))
+
+    def client_for(self, user_id, csrf):
+        token = secrets.token_hex(16)
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO sessions(token,csrf,expires,user_id) "
+                "VALUES(%s,%s,now()+interval '1 hour',%s)",
+                (self.main.digest(token), csrf, user_id),
+            )
+        client = TestClient(self.main.app, base_url=self.main.ORIGIN)
+        self.addCleanup(client.close)
+        client.cookies.set("__Host-wiki", token)
+        return client, {"Origin": self.main.ORIGIN, "X-CSRF": csrf}
+
+    def test_migration_35_fresh_upgrade_cascade_and_idempotent_rerun(self):
+        with self.db() as c:
+            self.assertEqual(
+                c.execute(
+                    "SELECT count(*) AS n FROM schema_migrations WHERE version=35"
+                ).fetchone()["n"],
+                1,
+            )
+            self.assertEqual(
+                c.execute("SELECT to_regclass('user_awareness_preferences') AS t").fetchone()["t"],
+                "user_awareness_preferences",
+            )
+            columns = {
+                row["column_name"]: row
+                for row in c.execute(
+                    "SELECT column_name,data_type,is_nullable,column_default "
+                    "FROM information_schema.columns WHERE table_schema=%s "
+                    "AND table_name='user_awareness_preferences'",
+                    (self.schema,),
+                ).fetchall()
+            }
+            self.assertEqual(set(columns), {"user_id", "opt_out", "updated_at"})
+            self.assertEqual(columns["user_id"]["data_type"], "uuid")
+            self.assertEqual(columns["user_id"]["is_nullable"], "NO")
+            self.assertEqual(columns["opt_out"]["data_type"], "boolean")
+            self.assertEqual(columns["opt_out"]["is_nullable"], "NO")
+            self.assertEqual(columns["opt_out"]["column_default"], "false")
+            self.assertEqual(columns["updated_at"]["data_type"], "timestamp with time zone")
+            self.assertEqual(columns["updated_at"]["is_nullable"], "NO")
+            self.assertIn("now()", columns["updated_at"]["column_default"])
+            primary_keys = [
+                row["def"]
+                for row in c.execute(
+                    "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint "
+                    "WHERE conrelid='user_awareness_preferences'::regclass AND contype='p'"
+                ).fetchall()
+            ]
+            self.assertEqual(primary_keys, ["PRIMARY KEY (user_id)"])
+            foreign_keys = [
+                row["def"]
+                for row in c.execute(
+                    "SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint "
+                    "WHERE conrelid='user_awareness_preferences'::regclass AND contype='f'"
+                ).fetchall()
+            ]
+            self.assertEqual(len(foreign_keys), 1)
+            self.assertIn(
+                "FOREIGN KEY (user_id) REFERENCES app_users(id) ON DELETE CASCADE",
+                foreign_keys[0],
+            )
+            notes_before = c.execute("SELECT count(*) AS n FROM notes").fetchone()["n"]
+            # Simulate an existing migration-34 database awaiting migration 35.
+            c.execute("DROP TABLE user_awareness_preferences")
+            c.execute("DELETE FROM schema_migrations WHERE version=35")
+
+        with self.db() as c:
+            migrate(c)
+            migrate(c)
+            self.assertEqual(
+                c.execute(
+                    "SELECT count(*) AS n FROM schema_migrations WHERE version=35"
+                ).fetchone()["n"],
+                1,
+            )
+            self.assertEqual(
+                c.execute("SELECT to_regclass('user_awareness_preferences') AS t").fetchone()["t"],
+                "user_awareness_preferences",
+            )
+            self.assertEqual(
+                c.execute("SELECT count(*) AS n FROM notes").fetchone()["n"],
+                notes_before,
+            )
+            c.execute(
+                "INSERT INTO user_awareness_preferences(user_id,opt_out) VALUES(%s,true)",
+                (self.alice_id,),
+            )
+            # Re-running with the table present but the version row missing must
+            # remain idempotent and preserve stored preferences.
+            c.execute("DELETE FROM schema_migrations WHERE version=35")
+            migrate(c)
+            migrate(c)
+            self.assertEqual(
+                c.execute(
+                    "SELECT count(*) AS n FROM schema_migrations WHERE version=35"
+                ).fetchone()["n"],
+                1,
+            )
+            self.assertTrue(
+                c.execute(
+                    "SELECT opt_out FROM user_awareness_preferences WHERE user_id=%s",
+                    (self.alice_id,),
+                ).fetchone()["opt_out"]
+            )
+            cascade_id = str(uuid.uuid4())
+            c.execute(
+                "INSERT INTO app_users(id,username) VALUES(%s,%s)",
+                (cascade_id, "cascade-" + cascade_id),
+            )
+            c.execute(
+                "INSERT INTO user_awareness_preferences(user_id,opt_out) VALUES(%s,true)",
+                (cascade_id,),
+            )
+            c.execute("DELETE FROM app_users WHERE id=%s", (cascade_id,))
+            self.assertIsNone(
+                c.execute(
+                    "SELECT 1 FROM user_awareness_preferences WHERE user_id=%s",
+                    (cascade_id,),
+                ).fetchone()
+            )
+
+    def test_unauthenticated_returns_401_without_pii(self):
+        with patch.object(access, "db", lambda: self.db().connection):
+            client = TestClient(self.main.app, base_url=self.main.ORIGIN)
+            self.addCleanup(client.close)
+            get_response = client.get("/api/settings/awareness")
+            self.assertEqual(get_response.status_code, 401)
+            put_response = client.put(
+                "/api/settings/awareness",
+                json={"opt_out": True},
+                headers={"Origin": self.main.ORIGIN, "X-CSRF": "synthetic"},
+            )
+            self.assertEqual(put_response.status_code, 401)
+            for response in (get_response, put_response):
+                self.assertEqual(response.json(), {"detail": "Login required"})
+                for leaked in ("Alice Secret", "Bob Secret", self.alice_id, self.bob_id):
+                    self.assertNotIn(leaked, response.text)
+        with self.db() as c:
+            self.assertEqual(
+                c.execute("SELECT count(*) AS n FROM user_awareness_preferences").fetchone()["n"],
+                0,
+            )
+
+    def test_default_on_strict_validation_and_user_isolation(self):
+        with patch.object(access, "db", lambda: self.db().connection):
+            alice_client, alice_headers = self.client_for(self.alice_id, "csrf-alice")
+            bob_client, bob_headers = self.client_for(self.bob_id, "csrf-bob")
+
+            response = alice_client.get("/api/settings/awareness")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                response.json(),
+                {"opt_out": False, "deployment_enabled": False, "scope": "editors_only"},
+            )
+            self.assertEqual(set(response.json()), {"opt_out", "deployment_enabled", "scope"})
+            for leaked in ("Alice Secret", "Bob Secret", self.alice_id, self.bob_id):
+                self.assertNotIn(leaked, response.text)
+
+            invalid_bodies = (
+                {},
+                {"opt_out": 1},
+                {"opt_out": 0},
+                {"opt_out": "true"},
+                {"opt_out": "false"},
+                {"opt_out": None},
+                {"opt_out": True, "extra": False},
+                {"opt_out": True, "display_name": "Alice Secret"},
+            )
+            for body in invalid_bodies:
+                with self.subTest(body=body):
+                    rejected = alice_client.put(
+                        "/api/settings/awareness", json=body, headers=alice_headers
+                    )
+                    self.assertEqual(rejected.status_code, 400)
+                    self.assertEqual(rejected.json(), {"detail": "Invalid awareness settings request"})
+                    for leaked in ("Alice Secret", "Bob Secret", self.alice_id, self.bob_id):
+                        self.assertNotIn(leaked, rejected.text)
+            with self.db() as c:
+                self.assertEqual(
+                    c.execute(
+                        "SELECT count(*) AS n FROM user_awareness_preferences"
+                    ).fetchone()["n"],
+                    0,
+                )
+
+            opted_out = alice_client.put(
+                "/api/settings/awareness", json={"opt_out": True}, headers=alice_headers
+            )
+            self.assertEqual(opted_out.status_code, 200)
+            self.assertEqual(
+                opted_out.json(),
+                {"opt_out": True, "deployment_enabled": False, "scope": "editors_only"},
+            )
+            self.assertEqual(set(opted_out.json()), {"opt_out", "deployment_enabled", "scope"})
+            for leaked in ("Alice Secret", "Bob Secret", self.alice_id, self.bob_id):
+                self.assertNotIn(leaked, opted_out.text)
+
+            # Bob reads only his own default (ON), independent of Alice's opt-out.
+            bob_get = bob_client.get("/api/settings/awareness")
+            self.assertEqual(bob_get.status_code, 200)
+            self.assertEqual(
+                bob_get.json(),
+                {"opt_out": False, "deployment_enabled": False, "scope": "editors_only"},
+            )
+            bob_put = bob_client.put(
+                "/api/settings/awareness", json={"opt_out": False}, headers=bob_headers
+            )
+            self.assertEqual(bob_put.status_code, 200)
+            self.assertEqual(bob_put.json()["opt_out"], False)
+            for leaked in ("Alice Secret", "Bob Secret", self.alice_id, self.bob_id):
+                self.assertNotIn(leaked, bob_get.text)
+                self.assertNotIn(leaked, bob_put.text)
+
+            # Bob cannot modify Alice through an extra field or spoofed identity.
+            spoof = bob_client.put(
+                "/api/settings/awareness",
+                json={"opt_out": False, "user_id": self.alice_id},
+                headers=bob_headers,
+            )
+            self.assertEqual(spoof.status_code, 400)
+            self.assertNotIn(self.alice_id, spoof.text)
+            with self.db() as c:
+                rows = c.execute(
+                    "SELECT user_id,opt_out,updated_at FROM user_awareness_preferences "
+                    "ORDER BY user_id"
+                ).fetchall()
+                stored = {str(row["user_id"]): row["opt_out"] for row in rows}
+                self.assertEqual(stored, {self.alice_id: True, self.bob_id: False})
+                for row in rows:
+                    self.assertIsNotNone(row["updated_at"])
+
+            bob_opt_out = bob_client.put(
+                "/api/settings/awareness", json={"opt_out": True}, headers=bob_headers
+            )
+            self.assertEqual(bob_opt_out.status_code, 200)
+            self.assertTrue(bob_opt_out.json()["opt_out"])
+            alice_back_on = alice_client.put(
+                "/api/settings/awareness", json={"opt_out": False}, headers=alice_headers
+            )
+            self.assertEqual(alice_back_on.status_code, 200)
+            self.assertFalse(alice_back_on.json()["opt_out"])
+            with self.db() as c:
+                rows = c.execute(
+                    "SELECT user_id,opt_out FROM user_awareness_preferences ORDER BY user_id"
+                ).fetchall()
+                stored = {str(row["user_id"]): row["opt_out"] for row in rows}
+                self.assertEqual(stored, {self.alice_id: False, self.bob_id: True})
+
+    def test_opt_out_true_immediately_purges_registry_across_tabs(self):
+        class AllowEditors:
+            def __call__(self, request):
+                return AuthorizationDecision(
+                    allowed=True,
+                    can_read=True,
+                    can_write=True,
+                    role="editor",
+                    session_active=True,
+                    access_version=1,
+                )
+
+        registry = EphemeralAwarenessRegistry(
+            AllowEditors(),
+            config=AwarenessConfig(enabled=True),
+        )
+        workspace_id = DEFAULT
+        note_one = self.nid
+        note_two = str(uuid.uuid4())
+        epoch_one = str(uuid.uuid4())
+        epoch_two = str(uuid.uuid4())
+
+        def actor(user_id, note_id, epoch, session_id, connection_id, display_name):
+            return AwarenessActor(
+                tenant_id=awareness_api.AWARENESS_TENANT_ID,
+                workspace_id=workspace_id,
+                note_id=note_id,
+                epoch=epoch,
+                user_id=user_id,
+                session_id=session_id,
+                connection_id=connection_id,
+                display_name=display_name,
+            )
+
+        def frame(epoch, clock):
+            return {
+                "type": "awareness",
+                "version": 1,
+                "epoch": epoch,
+                "state": "active",
+                "selection": {
+                    "root": "body",
+                    "anchor": {"kind": "item", "client": 7, "clock": clock, "assoc": -1},
+                    "head": {"kind": "item", "client": 7, "clock": clock + 1, "assoc": 0},
+                },
+            }
+
+        alice_tab_one_note_one = actor(
+            self.alice_id, note_one, epoch_one, "alice-session", "alice-tab-1", "Alice"
+        )
+        alice_tab_two_note_one = actor(
+            self.alice_id, note_one, epoch_one, "alice-session", "alice-tab-2", "Alice"
+        )
+        alice_tab_one_note_two = actor(
+            self.alice_id, note_two, epoch_two, "alice-session", "alice-tab-3", "Alice"
+        )
+        bob_note_one = actor(
+            self.bob_id, note_one, epoch_one, "bob-session", "bob-tab-1", "Bob"
+        )
+        registry.publish(alice_tab_one_note_one, frame(epoch_one, 1))
+        registry.publish(alice_tab_two_note_one, frame(epoch_one, 2))
+        registry.publish(alice_tab_one_note_two, frame(epoch_two, 3))
+        registry.publish(bob_note_one, frame(epoch_one, 4))
+        self.assertEqual(registry.active_count(), 4)
+
+        app = FastAPI()
+        awareness_api.register_awareness_api(
+            app,
+            lambda: {"scope": self.alice},
+            lambda: {"scope": self.alice},
+            registry=registry,
+        )
+        routes = {r.name: r.endpoint for r in app.routes}
+        observed_lock_free = []
+        original_opt_out = registry.opt_out
+
+        def observe_purge(actor_arg):
+            with self.db() as other:
+                ok = other.execute(
+                    "SELECT pg_try_advisory_xact_lock(%s) AS ok", (POLICY_LOCK,)
+                ).fetchone()["ok"]
+            observed_lock_free.append(ok)
+            return original_opt_out(actor_arg)
+
+        with patch.object(registry, "opt_out", side_effect=observe_purge):
+            result = routes["update_awareness_settings"](
+                {"opt_out": True}, {"scope": self.alice}
+            )
+        self.assertEqual(
+            result,
+            {"opt_out": True, "deployment_enabled": False, "scope": "editors_only"},
+        )
+        # POLICY_LOCK was released before the registry purge hook ran.
+        self.assertEqual(observed_lock_free, [True])
+        # All Alice tabs/documents were purged immediately; Bob's presence remains.
+        self.assertEqual(registry.active_count(), 1)
+        self.assertEqual(len(registry.read_snapshot(bob_note_one)["participants"]), 1)
+        self.assertTrue(registry.get_preference(alice_tab_one_note_one).opt_out)
+        with self.db() as c:
+            self.assertTrue(
+                c.execute(
+                    "SELECT opt_out FROM user_awareness_preferences WHERE user_id=%s",
+                    (self.alice_id,),
+                ).fetchone()["opt_out"]
+            )
+
+        with patch.object(registry, "opt_out") as purge_mock:
+            back_on = routes["update_awareness_settings"](
+                {"opt_out": False}, {"scope": self.alice}
+            )
+        self.assertEqual(
+            back_on,
+            {"opt_out": False, "deployment_enabled": False, "scope": "editors_only"},
+        )
+        purge_mock.assert_not_called()
+        self.assertEqual(registry.active_count(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
