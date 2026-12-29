@@ -45,6 +45,7 @@ try {
         const errors = [];
         page.on("pageerror", (error) => errors.push(error.message));
         const puts = [];
+        let nextPutError = null;
         let state = embeddingState();
         const wid = "00000000-0000-0000-0000-000000000001";
         const note = {
@@ -78,6 +79,11 @@ try {
             return route.fulfill({ json: state });
           }
           if (api === "/settings/embedding" && req.method() === "PUT") {
+            if (nextPutError) {
+              const failure = nextPutError;
+              nextPutError = null;
+              return route.fulfill({ status: failure.status, json: { detail: failure.detail } });
+            }
             const body = req.postDataJSON();
             puts.push(body);
             const external = body.backend === "external_api";
@@ -242,6 +248,58 @@ try {
             await section.locator(".embedding-key-badge").getAttribute("data-embedding-key-state"),
             lang === "ko" ? "저장됨" : "Saved",
           );
+          // 503 llm_credential_unreadable means the stored envelope cannot be
+          // decrypted with the current key, not that the server key is missing.
+          nextPutError = { status: 503, detail: "llm_credential_unreadable" };
+          await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.url().endsWith("/api/settings/embedding") &&
+                response.request().method() === "PUT" &&
+                response.status() === 503,
+            ),
+            saveButton.click(),
+          ]);
+          const unreadableError = section.locator(".embedding-error[role='alert']");
+          await unreadableError.waitFor();
+          const unreadableText = await unreadableError.innerText();
+          if (lang === "ko") {
+            assert.ok(unreadableText.includes("복호화할 수 없습니다"), unreadableText);
+            assert.ok(unreadableText.includes("GRAPHSTEAD_LLM_KEY_PREVIOUS"), unreadableText);
+            assert.ok(unreadableText.includes("로컬 MiniLM"), unreadableText);
+            assert.equal(unreadableText.includes("설정되지 않았습니다"), false, unreadableText);
+          } else {
+            assert.ok(unreadableText.includes("cannot be decrypted"), unreadableText);
+            assert.ok(unreadableText.includes("GRAPHSTEAD_LLM_KEY_PREVIOUS"), unreadableText);
+            assert.ok(unreadableText.includes("Local MiniLM"), unreadableText);
+            assert.equal(unreadableText.includes("is not configured"), false, unreadableText);
+          }
+          assert.equal(puts.length, 1);
+          assert.equal(await keyInput.inputValue(), "");
+          assert.equal(
+            await section.locator(".embedding-key-badge").getAttribute("data-embedding-key-state"),
+            lang === "ko" ? "저장됨" : "Saved",
+          );
+          // Missing/malformed server key keeps its distinct copy.
+          nextPutError = { status: 503, detail: "llm_encryption_key_unavailable" };
+          await Promise.all([
+            page.waitForResponse(
+              (response) =>
+                response.url().endsWith("/api/settings/embedding") &&
+                response.request().method() === "PUT" &&
+                response.status() === 503,
+            ),
+            saveButton.click(),
+          ]);
+          await unreadableError.waitFor();
+          const missingKeyText = await unreadableError.innerText();
+          if (lang === "ko") {
+            assert.ok(missingKeyText.includes("설정되지 않았습니다"), missingKeyText);
+          } else {
+            assert.ok(missingKeyText.includes("is not configured"), missingKeyText);
+          }
+          assert.equal(missingKeyText.includes("GRAPHSTEAD_LLM_KEY_PREVIOUS"), false, missingKeyText);
+          assert.equal(puts.length, 1);
           // Clear now discards only unsaved input, leaving the stored key reusable.
           await keyInput.fill("synthetic-unsaved-replacement");
           assert.equal(

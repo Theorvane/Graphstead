@@ -1464,3 +1464,64 @@ button.db-view-tab { cursor: pointer; white-space: nowrap; border: 0; background
   .db-cal-add { width: 44px; height: 44px; }
   .db-row-open-btn, .db-row-menu-btn { opacity: 1; }
 }
+
+/* Derived adoption preview: source-inherited permissions, diff separation, explicit confirmation. */
+.adoption-preview { display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; padding: 10px; border: 1px solid var(--line); border-radius: var(--r-control); background: var(--surface); color: var(--ink); }
+.adoption-preview *, .adoption-preview *::before, .adoption-preview *::after { box-sizing: border-box; }
+.adoption-header { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.adoption-header h4 { margin: 0; font-size: 13px; font-weight: 650; line-height: 1.35; color: var(--ink); overflow-wrap: anywhere; }
+.adoption-header p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); overflow-wrap: anywhere; }
+.adoption-dismiss { align-self: flex-start; min-height: 28px; font-size: 12px; }
+.adoption-notice { display: flex; flex-direction: column; gap: 5px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-control); background: var(--ground); }
+.adoption-permissions { border-color: color-mix(in srgb, var(--in) 40%, var(--line)); background: var(--in-soft); }
+.adoption-notice h5 { margin: 0; font-size: 12.5px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.adoption-notice p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
+.adoption-notice b { font-size: 11.5px; font-weight: 600; color: var(--ink); }
+.adoption-muted { margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.adoption-source-list { display: flex; flex-wrap: wrap; gap: 4px; margin: 0; padding: 0; list-style: none; min-width: 0; }
+.adoption-source-list li { max-width: 100%; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--ink); font-size: 11.5px; line-height: 1.4; overflow-wrap: anywhere; }
+.adoption-banner { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-control); background: var(--ground); }
+.adoption-banner.is-off, .adoption-banner.is-stale { border-color: var(--warn); background: var(--warn-soft); }
+.adoption-banner b { font-size: 12px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.adoption-banner p { margin: 0; font-size: 12px; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
+.adoption-target { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.adoption-target span { font-size: 11px; font-weight: 600; color: var(--ink-2); }
+.adoption-target b { font-size: 12.5px; font-weight: 600; color: var(--ink); overflow-wrap: anywhere; }
+.adoption-target small { font-size: 11.5px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.adoption-diff-section { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.adoption-diff-section h5, .adoption-confirm h5 { margin: 0; font-size: 12px; font-weight: 650; color: var(--ink); }
+.adoption-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+.adoption-column { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: var(--r-control); background: var(--ground); }
+.adoption-canonical { border-color: color-mix(in srgb, var(--line-control) 65%, var(--line)); }
+.adoption-derived { border-color: color-mix(in srgb, var(--out) 35%, var(--line)); }
+.adoption-column h6 { margin: 0; font-size: 11.5px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.adoption-column pre { margin: 0; padding: 7px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--ink); font: 11.5px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; max-height: 220px; overflow-y: auto; overflow-x: hidden; }
+.adoption-manual { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding-top: 7px; border-top: 1px solid var(--line); }
+.adoption-manual b { font-size: 11.5px; font-weight: 650; color: var(--ink); overflow-wrap: anywhere; }
+.adoption-manual p { margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.adoption-manual ul { display: flex; flex-direction: column; gap: 2px; margin: 0; padding-inline-start: 16px; font-size: 11.5px; line-height: 1.45; color: var(--ink); overflow-wrap: anywhere; }
+.adoption-markers { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; }
+.adoption-markers dt { font-size: 11.5px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
+.adoption-unified { min-width: 0; }
+.adoption-diff-lines { display: flex; flex-direction: column; gap: 0; margin: 0; padding: 0; list-style: none; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); max-width: 100%; max-height: 240px; overflow-y: auto; overflow-x: hidden; }
+.adoption-line { display: grid; grid-template-columns: 14px minmax(0, 1fr); gap: 4px; align-items: start; min-width: 0; padding: 2px 6px; color: var(--ink); font: 11.5px/1.45 var(--mono); }
+.adoption-line span { color: var(--ink-2); text-align: center; user-select: none; }
+.adoption-line code { min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; }
+.adoption-line.is-add { background: color-mix(in srgb, var(--in) 10%, var(--surface)); }
+.adoption-line.is-remove { background: color-mix(in srgb, var(--danger) 10%, var(--surface)); }
+.adoption-line.is-meta { background: var(--ground); color: var(--ink-2); }
+.adoption-confirm { display: flex; flex-direction: column; gap: 8px; min-width: 0; padding-top: 10px; border-top: 1px solid var(--line); }
+.adoption-digest { display: flex; flex-direction: column; gap: 2px; margin: 0; min-width: 0; font-size: 11.5px; color: var(--ink-2); }
+.adoption-digest code { font: 11px/1.45 var(--mono); color: var(--ink); overflow-wrap: anywhere; word-break: break-all; }
+.adoption-check { display: flex; align-items: flex-start; gap: 8px; min-width: 0; font-size: 12.5px; line-height: 1.5; color: var(--ink); cursor: pointer; }
+.adoption-check input { flex: none; width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--out); }
+.adoption-check:has(input:disabled) { cursor: default; opacity: .7; }
+.adoption-check span { min-width: 0; overflow-wrap: anywhere; }
+.adoption-error { margin: 0; font-size: 12px; line-height: 1.5; color: var(--danger); overflow-wrap: anywhere; }
+.adoption-success { margin: 0; font-size: 12px; line-height: 1.5; color: var(--in); overflow-wrap: anywhere; }
+.adoption-submit { max-width: 100%; min-height: 32px; justify-content: center; white-space: normal; overflow-wrap: anywhere; }
+.adoption-preview button:focus-visible, .adoption-preview input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+@media (max-width: 520px) {
+  .adoption-columns { grid-template-columns: minmax(0, 1fr); }
+  .adoption-preview { padding: 8px; }
+}

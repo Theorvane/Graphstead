@@ -84,7 +84,7 @@ export function EmbeddingSettingsSection({
           return;
         }
         setFailed(true);
-        setResult(t("embedding.loadFailed"));
+        setResult(errorText(err));
       });
     return () => {
       active = false;
@@ -95,7 +95,8 @@ export function EmbeddingSettingsSection({
     const status = apiStatus(err);
     const msg = err instanceof Error ? err.message : "";
     if (status === 403) return t("embedding.ownerOnly");
-    if (status === 503 || msg === "llm_encryption_key_unavailable") {
+    if (msg === "llm_credential_unreadable") return t("embedding.credentialUnreadable");
+    if (msg === "llm_encryption_key_unavailable" || status === 503) {
       return t("embedding.encryptionKeyUnavailable");
     }
     const known: Record<string, string> = {
@@ -380,7 +381,11 @@ export function EmbeddingSettingsSection({
                     ? t("embedding.apiKeyPlaceholderSaved")
                     : t("embedding.apiKeyPlaceholderEmpty")
                 }
-                onChange={(e) => setApiKey(e.target.value)}
+                onChange={(e) => {
+                  setApiKey(e.target.value);
+                  setFailed(false);
+                  setResult("");
+                }}
               />
               <span className="embedding-key-badge" data-embedding-key-state={keyBadge}>
                 {keyBadge}
@@ -401,6 +406,8 @@ export function EmbeddingSettingsSection({
                 disabled={busy || !apiKey}
                 onClick={() => {
                   setApiKey("");
+                  setFailed(false);
+                  setResult("");
                   keyInputRef.current?.focus();
                 }}
               >
