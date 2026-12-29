@@ -11,6 +11,7 @@ preference never activates live cursor sync.
 from __future__ import annotations
 
 import json
+import threading
 
 from fastapi import Depends, HTTPException, Request
 
@@ -22,6 +23,8 @@ SCOPE = 'editors_only'
 DEPLOYMENT_ENABLED = False
 # Single-tenant deployment key used to purge the user's ephemeral presence.
 AWARENESS_TENANT_ID = 'graphstead'
+# Serializes process-local registry reconciliation after DB commits.
+_RECONCILE_LOCK = threading.Lock()
 
 
 def register_awareness_api(app, current, write_guard, *, registry=None):
@@ -72,35 +75,48 @@ def register_awareness_api(app, current, write_guard, *, registry=None):
                      updated_at=now()''',
                 (scope.principal.user_id, opt_out),
             )
+        persisted_opt_out = opt_out
         if registry is not None:
-            actor = AwarenessActor(
-                tenant_id=AWARENESS_TENANT_ID,
-                workspace_id='00000000-0000-4000-8000-000000000000',
-                note_id='00000000-0000-4000-8000-000000000000',
-                epoch='00000000-0000-4000-8000-000000000000',
-                user_id=scope.principal.user_id,
-                session_id='awareness-settings',
-                connection_id='awareness-settings',
-            )
-            if opt_out:
-                registry.opt_out(actor)
-            else:
-                # Clear an existing opt-out record while preserving its chosen
-                # display name; already-enabled or absent preferences are left
-                # untouched. Later publishes remain gated by live document
-                # authorization and the deployment flag inside the registry.
-                with registry._lock:
-                    existing = registry._consents.get(actor.preference_key)
-                    if existing is not None and existing.opt_out:
-                        registry._consents[actor.preference_key] = AwarenessPreference(
-                            tenant_id=existing.tenant_id,
-                            user_id=existing.user_id,
-                            opted_in=True,
-                            opt_out=False,
-                            display_name=existing.display_name,
-                        )
+            # Reconcile in commit order independently of request finish order:
+            # a single process lock plus a fresh read of the latest committed
+            # preference prevents stale overlapping PUTs from regressing the
+            # in-memory registry.
+            with _RECONCILE_LOCK:
+                with db() as c:
+                    latest = c.execute(
+                        'SELECT opt_out FROM user_awareness_preferences WHERE user_id=%s',
+                        (scope.principal.user_id,),
+                    ).fetchone()
+                persisted_opt_out = bool(latest['opt_out']) if latest else opt_out
+                actor = AwarenessActor(
+                    tenant_id=AWARENESS_TENANT_ID,
+                    workspace_id='00000000-0000-4000-8000-000000000000',
+                    note_id='00000000-0000-4000-8000-000000000000',
+                    epoch='00000000-0000-4000-8000-000000000000',
+                    user_id=scope.principal.user_id,
+                    session_id='awareness-settings',
+                    connection_id='awareness-settings',
+                )
+                if persisted_opt_out:
+                    registry.opt_out(actor)
+                else:
+                    # Clear an existing opt-out record while preserving its
+                    # chosen display name; already-enabled or absent preferences
+                    # are left untouched. Later publishes remain gated by live
+                    # document authorization and the deployment flag inside the
+                    # registry.
+                    with registry._lock:
+                        existing = registry._consents.get(actor.preference_key)
+                        if existing is not None and existing.opt_out:
+                            registry._consents[actor.preference_key] = AwarenessPreference(
+                                tenant_id=existing.tenant_id,
+                                user_id=existing.user_id,
+                                opted_in=True,
+                                opt_out=False,
+                                display_name=existing.display_name,
+                            )
         return {
-            'opt_out': opt_out,
+            'opt_out': persisted_opt_out,
             'deployment_enabled': DEPLOYMENT_ENABLED,
             'scope': SCOPE,
         }

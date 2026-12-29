@@ -7,6 +7,7 @@ zero deployment enablement, and zero external network.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import secrets
 import threading
@@ -470,6 +471,127 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
                     (self.alice_id,),
                 ).fetchone()["opt_out"]
             )
+
+    def test_overlapping_put_reconciliation_converges_to_latest_commit(self):
+        class AllowEditors:
+            def __call__(self, request):
+                return AuthorizationDecision(
+                    allowed=True,
+                    can_read=True,
+                    can_write=True,
+                    role="editor",
+                    session_active=True,
+                    access_version=1,
+                )
+
+        epoch = str(uuid.uuid4())
+        alice_actor = AwarenessActor(
+            tenant_id=awareness_api.AWARENESS_TENANT_ID,
+            workspace_id=DEFAULT,
+            note_id=self.nid,
+            epoch=epoch,
+            user_id=self.alice_id,
+            session_id="alice-session",
+            connection_id="alice-tab",
+            display_name="Alice",
+        )
+        frame = {"type": "awareness", "version": 1, "epoch": epoch, "state": "active"}
+
+        for first_opt_out, second_opt_out in ((True, False), (False, True)):
+            with self.subTest(first=first_opt_out, second=second_opt_out):
+                registry = EphemeralAwarenessRegistry(
+                    AllowEditors(),
+                    config=AwarenessConfig(enabled=True),
+                )
+                registry.opt_in(alice_actor, display_name="Editor Alias")
+                registry.publish(alice_actor, frame)
+                self.assertEqual(registry.active_count(), 1)
+
+                app = FastAPI()
+                awareness_api.register_awareness_api(
+                    app,
+                    lambda: {"scope": self.alice},
+                    lambda: {"scope": self.alice},
+                    registry=registry,
+                )
+                endpoint = next(
+                    route.endpoint
+                    for route in app.routes
+                    if getattr(route, "name", None) == "update_awareness_settings"
+                )
+                first_committed = threading.Event()
+                second_done = threading.Event()
+                labels = threading.local()
+                original_mutation = workspace_api.mutation
+
+                @contextlib.contextmanager
+                def ordered_mutation(scope, admin=False):
+                    label = getattr(labels, "label", "")
+                    with original_mutation(scope, admin) as c:
+                        yield c
+                    if label == "first":
+                        first_committed.set()
+                        self.assertTrue(second_done.wait(5))
+
+                results = {}
+                errors = []
+
+                def run(label, value):
+                    labels.label = label
+                    try:
+                        if label == "second":
+                            self.assertTrue(first_committed.wait(5))
+                        results[label] = endpoint(
+                            row={"scope": self.alice},
+                            body={"opt_out": value},
+                        )
+                    except BaseException as exc:
+                        errors.append((label, exc))
+                    finally:
+                        if label == "second":
+                            second_done.set()
+
+                with patch.object(awareness_api, "mutation", ordered_mutation):
+                    first = threading.Thread(
+                        target=run, args=("first", first_opt_out), daemon=True
+                    )
+                    second = threading.Thread(
+                        target=run, args=("second", second_opt_out), daemon=True
+                    )
+                    first.start()
+                    second.start()
+                    first.join(10)
+                    second.join(10)
+                self.assertFalse(first.is_alive())
+                self.assertFalse(second.is_alive())
+                self.assertEqual(errors, [])
+                self.assertTrue(first_committed.is_set())
+                for label in ("first", "second"):
+                    self.assertEqual(
+                        results[label],
+                        {
+                            "opt_out": second_opt_out,
+                            "deployment_enabled": False,
+                            "scope": "editors_only",
+                        },
+                    )
+                preference = registry.get_preference(alice_actor)
+                self.assertEqual(preference.opt_out, second_opt_out)
+                self.assertEqual(preference.display_name, "Editor Alias")
+                self.assertEqual(
+                    registry.active_count(),
+                    0 if second_opt_out else 1,
+                )
+                self.assertEqual(
+                    set(registry._consents),
+                    {(awareness_api.AWARENESS_TENANT_ID, self.alice_id)},
+                )
+                with self.db() as c:
+                    row = c.execute(
+                        "SELECT opt_out FROM user_awareness_preferences WHERE user_id=%s",
+                        (self.alice_id,),
+                    ).fetchone()
+                    self.assertEqual(row["opt_out"], second_opt_out)
 
     def test_opt_out_true_immediately_purges_registry_across_tabs(self):
         workspace_id = DEFAULT
