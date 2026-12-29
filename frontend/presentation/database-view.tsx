@@ -76,6 +76,7 @@ const NON_CONFLICT_409 = new Set([
 ]);
 
 type RowPreconditions = { expectedRev: number; expectedDbRev: number };
+type AcknowledgedCell = { rev: number; value: unknown };
 type MutationResult = {
   ok: boolean;
   status?: number;
@@ -331,6 +332,7 @@ function CellEditor({
   canEdit,
   hasConflict = false,
   resetToken,
+  acknowledgedCell = null,
   getOriginRev,
   getOriginDbRev,
   onCommit,
@@ -344,6 +346,7 @@ function CellEditor({
   canEdit: boolean;
   hasConflict?: boolean;
   resetToken: number;
+  acknowledgedCell?: AcknowledgedCell | null;
   getOriginRev?: (rowId: string, displayedRev: number) => number;
   getOriginDbRev?: () => number;
   onCommit: (
@@ -361,7 +364,9 @@ function CellEditor({
   commitKey?: string;
 }) {
   const { t } = useTranslation();
-  const rawValue = row.values[prop.id];
+  const activeAck = acknowledgedCell && acknowledgedCell.rev > row.rev ? acknowledgedCell : null;
+  const rawValue = activeAck ? activeAck.value : row.values[prop.id];
+  const sourceRev = activeAck ? activeAck.rev : row.rev;
   const serverText = rawDisplay(prop, rawValue);
   const serverChecked = Boolean(rawValue);
   const serverUnset = prop.type === "checkbox" && (rawValue === undefined || rawValue === null);
@@ -379,7 +384,7 @@ function CellEditor({
   const inFlight = useRef<Promise<boolean> | null>(null);
   const inFlightValueRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const queuedRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
-  const ackRevRef = useRef(row.rev);
+  const ackRevRef = useRef(sourceRev);
   const latestDraftRef = useRef<unknown>(
     prop.type === "checkbox"
       ? serverChecked
@@ -415,7 +420,7 @@ function CellEditor({
     queuedRef.current = { has: false, raw: undefined };
     draftOriginRef.current = null;
     conflictedRef.current = false;
-    ackRevRef.current = row.rev;
+    ackRevRef.current = sourceRev;
     latestDraftRef.current =
       prop.type === "checkbox"
         ? serverChecked
@@ -432,8 +437,8 @@ function CellEditor({
   }, [resetToken]);
   useEffect(() => {
     if (dirty) return;
-    if (row.rev < ackRevRef.current) return;
-    ackRevRef.current = row.rev;
+    if (sourceRev < ackRevRef.current) return;
+    ackRevRef.current = sourceRev;
     latestDraftRef.current =
       prop.type === "checkbox"
         ? serverChecked
@@ -444,7 +449,7 @@ function CellEditor({
     setChecked(serverChecked);
     setUnset(serverUnset);
     setSelected(serverMulti);
-  }, [serverText, serverChecked, serverUnset, serverMultiKey, row.rev, dirty]);
+  }, [serverText, serverChecked, serverUnset, serverMultiKey, sourceRev, dirty]);
 
   async function commitRaw(
     raw: unknown,
@@ -1911,6 +1916,9 @@ export function DatabaseView({
   const [saveState, setSaveState] = useState<SaveState>({ state: "idle" });
   const [conflict, setConflict] = useState<{ message: string } | null>(null);
   const [resetToken, setResetToken] = useState(0);
+  const [acknowledgedCells, setAcknowledgedCells] = useState<Map<string, AcknowledgedCell>>(
+    () => new Map(),
+  );
   const rowQueuesRef = useRef<Map<string, Promise<MutationResult>>>(new Map());
   const rowAckChainRef = useRef<Map<string, Map<number, number>>>(new Map());
   const rowAckListenersRef = useRef<Map<string, Set<(fromRev: number, toRev: number) => void>>>(
@@ -2055,6 +2063,24 @@ export function DatabaseView({
     !searchQ &&
     (activeView?.filters?.length ?? 0) === 0 &&
     (activeView?.sorts?.length ?? 0) === 0;
+
+  useEffect(() => {
+    if (acknowledgedCells.size === 0) return;
+    setAcknowledgedCells((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Map(prev);
+      for (const [key, ack] of prev) {
+        const rowId = key.slice(0, key.indexOf(":"));
+        const displayed = liveRows.find((row) => row.id === rowId);
+        if (displayed && displayed.rev >= ack.rev) {
+          next.delete(key);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [liveRows, acknowledgedCells]);
 
   useEffect(() => {
     if (viewsDirty) return;
@@ -2279,7 +2305,21 @@ export function DatabaseView({
     preconditions?: RowPreconditions,
   ): Promise<MutationResult> {
     if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
-    return performRowPatch(row.id, { values: { [prop.id]: value } }, undefined, preconditions);
+    const result = await performRowPatch(
+      row.id,
+      { values: { [prop.id]: value } },
+      undefined,
+      preconditions,
+    );
+    if (result.ok && typeof result.rowRev === "number") {
+      const rev = result.rowRev;
+      setAcknowledgedCells((prev) => {
+        const next = new Map(prev);
+        next.set(`${row.id}:${prop.id}`, { rev, value });
+        return next;
+      });
+    }
+    return result;
   }
 
   async function updateTitle(
@@ -3786,6 +3826,7 @@ export function DatabaseView({
                 canEdit={canEdit}
                 hasConflict={conflict !== null}
                 resetToken={resetToken}
+                acknowledgedCell={acknowledgedCells.get(`${row.id}:${p.id}`) ?? null}
                 getOriginRev={walkRowAckChain}
                 getOriginDbRev={() => database.rev}
                 onCommit={updateCell}
@@ -4590,6 +4631,7 @@ export function DatabaseView({
                               canEdit={canEdit}
                               hasConflict={conflict !== null}
                               resetToken={resetToken}
+                              acknowledgedCell={acknowledgedCells.get(`${row.id}:${p.id}`) ?? null}
                               getOriginRev={walkRowAckChain}
                               getOriginDbRev={() => database.rev}
                               onCommit={updateCell}
@@ -5214,6 +5256,9 @@ export function DatabaseView({
                           canEdit={canEdit}
                           hasConflict={conflict !== null}
                           resetToken={resetToken}
+                          acknowledgedCell={
+                            acknowledgedCells.get(`${effectiveInspectorRow.id}:${prop.id}`) ?? null
+                          }
                           getOriginRev={walkRowAckChain}
                           getOriginDbRev={() => database.rev}
                           onCommit={updateCell}

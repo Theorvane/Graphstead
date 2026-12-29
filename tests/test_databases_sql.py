@@ -231,6 +231,14 @@ class DatabaseTemplateLocaleTests(DatabaseSQLFixture):
             self.assertTrue(any(row['values'].get('tags') for row in new_page['rows']))
             with self.assertRaises(ValueError):
                 databases_api.validate_row_values({'tags': ['RAG']}, old_props)
+            old_wiki_props = [
+                p for p in catalog['wiki_hub']['properties'] if p['id'] != 'tags'
+            ]
+            with self.assertRaisesRegex(ValueError, 'Unknown property id: tags'):
+                self.routes['create_database']({
+                    'name': f'Old wiki hub {lang}', 'template': 'wiki_hub', 'lang': lang,
+                    'properties': old_wiki_props, 'seed_samples': True,
+                }, self.owner)
 
 
 class DatabasePOLifecycleTests(DatabaseSQLFixture):

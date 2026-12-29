@@ -457,27 +457,6 @@ def _validate_row_patch(values, properties: list[dict]) -> dict:
     return changes
 
 
-def _seed_sample_values(sample_values, properties: list[dict]):
-    if not isinstance(sample_values, dict) or 'tags' not in sample_values:
-        return sample_values
-    prop_map = {p['id']: p for p in properties if isinstance(p, dict) and isinstance(p.get('id'), str)}
-    tags_prop = prop_map.get('tags')
-    raw_tags = sample_values.get('tags')
-    compatible = (
-        tags_prop is not None
-        and tags_prop.get('type') == 'multi_select'
-        and isinstance(raw_tags, list)
-    )
-    if compatible:
-        options = _option_set(tags_prop)
-        compatible = all(
-            isinstance(value, str) and (not options or value in options) for value in raw_tags
-        )
-    if compatible:
-        return sample_values
-    return {key: value for key, value in sample_values.items() if key != 'tags'}
-
-
 def _visible_values(values, properties: list[dict]) -> dict:
     if not isinstance(values, dict):
         return {}
@@ -1794,6 +1773,29 @@ def register_databases_api(app, current, write_guard):
                     default_view_col = chosen['kind']
         else:
             default_view_id = None
+        seed_task_tags = False
+        if seed and template_key == 'tasks':
+            tags_prop = next(
+                (p for p in properties if isinstance(p, dict) and p.get('id') == 'tags'),
+                None,
+            )
+            if isinstance(tags_prop, dict) and tags_prop.get('type') == 'multi_select':
+                allowed_tags = {
+                    o.get('value') for o in (tags_prop.get('options') or [])
+                    if isinstance(o, dict) and isinstance(o.get('value'), str)
+                }
+                seed_task_tags = True
+                for sample in tpl.get('sample_rows', []):
+                    sample_values = sample.get('values', {})
+                    if not isinstance(sample_values, dict) or 'tags' not in sample_values:
+                        continue
+                    raw_tags = sample_values.get('tags')
+                    if not isinstance(raw_tags, list) or any(
+                        not isinstance(tag, str) or (allowed_tags and tag not in allowed_tags)
+                        for tag in raw_tags
+                    ):
+                        seed_task_tags = False
+                        break
         did = str(uuid.uuid4())
         with mutation(scope, False) as c:
             scope.can_create(c)
@@ -1808,7 +1810,16 @@ def register_databases_api(app, current, write_guard):
             sample_rows = tpl.get('sample_rows', []) if seed else []
             for idx, sample in enumerate(sample_rows):
                 rid = str(uuid.uuid4())
-                sample_values = _seed_sample_values(sample.get('values', {}), properties)
+                sample_values = sample.get('values', {})
+                if (
+                    template_key == 'tasks'
+                    and not seed_task_tags
+                    and isinstance(sample_values, dict)
+                    and 'tags' in sample_values
+                ):
+                    sample_values = {
+                        key: value for key, value in sample_values.items() if key != 'tags'
+                    }
                 vals = validate_row_values(sample_values, properties)
                 c.execute(
                     """INSERT INTO database_rows(id,database_id,workspace_id,title,icon,cover,values,position)

@@ -1,10 +1,14 @@
+import json
 import math
 import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
 
+from app import databases_api
 from app.databases_api import (
     STARTER_TEMPLATES,
     STARTER_TEMPLATES_EN,
-    _seed_sample_values,
     reject_nul,
     validate_properties,
     validate_row_values,
@@ -69,40 +73,144 @@ class DatabaseValidationTests(unittest.TestCase):
                     self.assertEqual(vals["tags"], row["values"]["tags"])
                     self.assertLessEqual(len(vals["tags"]), 20)
 
-    def test_tasks_seed_tags_require_compatible_multi_select(self):
-        for lang, catalog in (("ko", STARTER_TEMPLATES), ("en", STARTER_TEMPLATES_EN)):
-            tpl = catalog["tasks"]
-            old_props = validate_properties(
-                [prop for prop in tpl["properties"] if prop["id"] != "tags"]
+    def test_tasks_seed_tags_scope_and_wiki_hub_strict_validation(self):
+        def run_create(body):
+            routes = {}
+
+            class FakeApp:
+                def _route(self, method, path):
+                    def register(fn):
+                        routes[(method, path)] = fn
+                        return fn
+
+                    return register
+
+                def get(self, path):
+                    return self._route("GET", path)
+
+                def post(self, path):
+                    return self._route("POST", path)
+
+                def put(self, path):
+                    return self._route("PUT", path)
+
+                def delete(self, path):
+                    return self._route("DELETE", path)
+
+            databases_api.register_databases_api(FakeApp(), current=None, write_guard=None)
+            inserted = []
+
+            class FakeConnection:
+                def execute(self, sql, params=None):
+                    inserted.append((sql, params))
+                    rec = None
+                    if "INSERT INTO workspace_databases" in sql:
+                        (
+                            did,
+                            wid,
+                            name,
+                            icon,
+                            description,
+                            props,
+                            default_view,
+                            views,
+                            default_view_id,
+                            user_id,
+                        ) = params
+                        rec = {
+                            "id": did,
+                            "workspace_id": wid,
+                            "name": name,
+                            "icon": icon,
+                            "description": description,
+                            "properties": json.loads(props),
+                            "default_view": default_view,
+                            "views": json.loads(views),
+                            "default_view_id": default_view_id,
+                            "rev": 1,
+                            "content_rev": 1,
+                            "created": "2026-01-01T00:00:00Z",
+                            "updated": "2026-01-01T00:00:00Z",
+                        }
+                    return SimpleNamespace(fetchone=lambda: rec)
+
+            @contextmanager
+            def fake_mutation(scope, flag):
+                yield FakeConnection()
+
+            scope = SimpleNamespace(
+                principal=SimpleNamespace(workspace_id="workspace", user_id="user"),
+                can_create=lambda c: None,
             )
-            self.assertNotIn("tags", {prop["id"] for prop in old_props})
-            for sample in tpl["sample_rows"]:
-                seeded = _seed_sample_values(sample["values"], old_props)
-                self.assertNotIn("tags", seeded)
-                vals = validate_row_values(seeded, old_props)
-                self.assertNotIn("tags", vals)
-            with self.assertRaisesRegex(ValueError, "Unknown property id: tags"):
-                validate_row_values({"tags": ["RAG"]}, old_props)
-            new_props = validate_properties(tpl["properties"])
-            for sample in tpl["sample_rows"]:
-                seeded = _seed_sample_values(sample["values"], new_props)
-                self.assertIn("tags", seeded)
-                self.assertEqual(
-                    validate_row_values(seeded, new_props)["tags"], sample["values"]["tags"]
+            with patch.object(databases_api, "mutation", fake_mutation):
+                result = routes[("POST", "/api/databases")](
+                    {"name": "Seeded", **body}, {"scope": scope}
                 )
-            narrow_props = validate_properties(
-                [
-                    {**prop, "options": [{"value": "Only", "color": "gray"}]}
-                    if prop["id"] == "tags"
-                    else prop
-                    for prop in tpl["properties"]
-                ]
+            return result, inserted
+
+        for lang, catalog in (("ko", STARTER_TEMPLATES), ("en", STARTER_TEMPLATES_EN)):
+            old_tasks_props = [
+                prop for prop in catalog["tasks"]["properties"] if prop["id"] != "tags"
+            ]
+            result, inserted = run_create(
+                {
+                    "template": "tasks",
+                    "lang": lang,
+                    "properties": old_tasks_props,
+                    "seed_samples": True,
+                }
             )
-            self.assertNotIn(
-                "tags", _seed_sample_values(tpl["sample_rows"][0]["values"], narrow_props)
+            self.assertEqual(result["row_count"], 3)
+            task_rows = [params for sql, params in inserted if "INSERT INTO database_rows" in sql]
+            self.assertEqual(len(task_rows), 3)
+            for params in task_rows:
+                self.assertNotIn("tags", json.loads(params[6]))
+            with self.assertRaisesRegex(ValueError, "Unknown property id: tags"):
+                validate_row_values({"tags": ["RAG"]}, validate_properties(old_tasks_props))
+            new_result, new_inserted = run_create(
+                {
+                    "template": "tasks",
+                    "lang": lang,
+                    "properties": catalog["tasks"]["properties"],
+                    "seed_samples": True,
+                }
             )
-            with self.assertRaises(ValueError):
-                validate_row_values({"unknown_property": "x"}, new_props)
+            self.assertEqual(new_result["row_count"], 3)
+            new_rows = [
+                params for sql, params in new_inserted if "INSERT INTO database_rows" in sql
+            ]
+            self.assertTrue(any("tags" in json.loads(params[6]) for params in new_rows))
+            narrow_props = [
+                {**prop, "options": [{"value": "Only", "color": "gray"}]}
+                if prop["id"] == "tags"
+                else prop
+                for prop in catalog["tasks"]["properties"]
+            ]
+            _, narrow_inserted = run_create(
+                {
+                    "template": "tasks",
+                    "lang": lang,
+                    "properties": narrow_props,
+                    "seed_samples": True,
+                }
+            )
+            narrow_rows = [
+                params for sql, params in narrow_inserted if "INSERT INTO database_rows" in sql
+            ]
+            for params in narrow_rows:
+                self.assertNotIn("tags", json.loads(params[6]))
+            old_wiki_props = [
+                prop for prop in catalog["wiki_hub"]["properties"] if prop["id"] != "tags"
+            ]
+            with self.assertRaisesRegex(ValueError, "Unknown property id: tags"):
+                run_create(
+                    {
+                        "template": "wiki_hub",
+                        "lang": lang,
+                        "properties": old_wiki_props,
+                        "seed_samples": True,
+                    }
+                )
 
     def test_multi_select_lossless_bounds_and_option_validation(self):
         props = validate_properties(
