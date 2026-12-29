@@ -439,6 +439,12 @@ function CellEditor({
   }, [resetToken]);
   // Synchronize before an unlocked sibling can receive its next input.
   React.useLayoutEffect(() => {
+    // A sibling saved this field after our failed edit. A row revision alone
+    // may be an unrelated save, in which case the draft is still retryable.
+    if (status === "rejected" && acknowledgedCell && acknowledgedCell.rev > ackRevRef.current) {
+      clearToServer();
+      return;
+    }
     if (dirty) return;
     if (sourceRev < ackRevRef.current) return;
     ackRevRef.current = sourceRev;
@@ -452,7 +458,16 @@ function CellEditor({
     setChecked(serverChecked);
     setUnset(serverUnset);
     setSelected(serverMulti);
-  }, [serverText, serverChecked, serverUnset, serverMultiKey, sourceRev, dirty]);
+  }, [
+    serverText,
+    serverChecked,
+    serverUnset,
+    serverMultiKey,
+    sourceRev,
+    dirty,
+    status,
+    acknowledgedCell,
+  ]);
 
   async function commitRaw(
     raw: unknown,
@@ -698,7 +713,7 @@ function CellEditor({
           <button
             type="button"
             className="db-cell-retry"
-            disabled={hasConflict || conflictedRef.current}
+            disabled={disabled || hasConflict || conflictedRef.current}
             onClick={() => void commitDraft()}
           >
             {t("database.retry")}

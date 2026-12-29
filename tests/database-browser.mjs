@@ -3742,6 +3742,66 @@ try {
     });
   }
 
+  for (const field of ["Wiki", "Done"]) {
+    for (const reloadStatus of [200, 503]) {
+      await scenario(`rejected tag retry after inspector saves ${field} with reload ${reloadStatus}`, async () => {
+        await withPage(browser, {}, async ({ page, fixture, helpers }) => {
+          await helpers.openDatabaseByName("Roadmap");
+          const table = page.locator('tr[data-row-id="r1"]');
+          const inspector = page.locator(".db-inspector");
+          const rag = table.getByRole("checkbox", { name: "RAG" });
+          const retry = table.locator('[data-prop="tags"] .db-cell-retry');
+          const row = fixture.row("db1", "r1");
+          const puts = () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1"));
+          fixture.controls.failNextRowPut = { status: 503, detail: "Temporary write failure" };
+          await rag.uncheck();
+          await retry.waitFor();
+          assert.equal(await rag.isChecked(), false);
+          assert.deepEqual(puts()[0].body.values, { tags: [] });
+          assert.deepEqual(row.values.tags, ["RAG"]);
+
+          await table.locator(".db-row-open-btn").click();
+          if (reloadStatus === 503) {
+            const serve = fixture.serve;
+            fixture.serve = async (route) => {
+              const req = route.request();
+              if (req.method() === "GET" && new URL(req.url()).pathname === "/api/databases/db1") {
+                fixture.serve = serve;
+                return route.fulfill({ status: 503, json: { detail: "Reload failed" } });
+              }
+              return serve(route);
+            };
+          }
+          const reload = page.waitForResponse((res) => new URL(res.url()).pathname === "/api/databases/db1");
+          await inspector.getByRole("checkbox", { name: field }).check();
+          assert.equal((await reload).status(), reloadStatus);
+          await inspector.locator('[data-save-state="saved"]').waitFor();
+          await inspector.getByRole("button", { name: "Close row details" }).click();
+          await inspector.waitFor({ state: "hidden" });
+          assert.equal(row.rev, 2);
+          assert.equal(puts().length, 2);
+
+          if (field === "Wiki") {
+            assert.equal(await retry.count(), 0, "a newer tag save supersedes the rejected draft");
+            assert.equal(await rag.isChecked(), true);
+            assert.equal(await table.getByRole("checkbox", { name: "Wiki" }).isChecked(), true);
+            assert.deepEqual(row.values.tags, ["RAG", "Wiki"]);
+            await rag.uncheck();
+          } else {
+            assert.equal(await rag.isChecked(), false, "an unrelated save retains the rejected draft");
+            await retry.click();
+          }
+          await table.locator('[data-prop="tags"][data-save-state="saved"]').waitFor();
+          const tags = field === "Wiki" ? ["Wiki"] : [];
+          assert.equal(puts().length, 3);
+          assert.deepEqual(puts()[2].body, { values: { tags }, expected_rev: 2, expected_db_rev: 1 });
+          assert.deepEqual(row.values.tags, tags);
+          assert.equal(row.values.done, field === "Done");
+        });
+      });
+    }
+  }
+
   await scenario("kanban failed reload retains grouped Done and inspector tags", async () => {
     await withPage(browser, { width: 390 }, async ({ page, fixture, helpers }) => {
       await helpers.openDatabaseByName("Roadmap");
