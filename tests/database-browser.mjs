@@ -2048,6 +2048,149 @@ try {
       }
     }
   });
+
+  // 15. Concurrent change before 1st detail refresh conflicts queued 2nd edit; First->Second->First sends 1 PUT.
+  await scenario("queued same-input edit conflicts on early concurrent write and coalesces active return", async () => {
+    for (const field of ["title", "note"]) {
+      // Part A: concurrent write between PUT 1 and its detail GET refresh.
+      const fixture = createFixture({ role: "owner", lang: "en" });
+      const originalServe = fixture.serve;
+      const holds = [];
+      let putCount = 0;
+      fixture.serve = async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+          putCount += 1;
+          if (putCount === 1) {
+            await new Promise((resolve) => {
+              holds.push(resolve);
+            });
+            const res = await originalServe(route);
+            const target = fixture.row("db1", "r1");
+            if (field === "title") target.title = "Concurrent";
+            else target.values.note = "Concurrent";
+            target.rev = 3;
+            fixture.db("db1").content_rev += 1;
+            return res;
+          }
+        }
+        return originalServe(route);
+      };
+      const context = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const page = await context.newPage();
+      page.setDefaultTimeout(7000);
+      await page.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return fixture.serve(route);
+      });
+      try {
+        await page.goto("https://example.invalid/?workspace=w&note=a");
+        await page.locator("#note-title").waitFor();
+        const helpers = makePageHelpers(page, fixture);
+        await helpers.openDatabaseByName("Roadmap");
+        await page.locator(".db-table tbody tr").first().waitFor();
+        const input =
+          field === "title"
+            ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+            : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+        await input.fill("First");
+        await input.press("Enter");
+        const deadline = Date.now() + 5000;
+        while (holds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
+        assert.equal(holds.length, 1);
+        await input.fill("Second");
+        await input.press("Enter");
+        holds[0]();
+        await page.locator(".db-conflict-banner").waitFor();
+        await page.waitForTimeout(300);
+        const puts = fixture.mutations.filter(
+          (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+        );
+        assert.equal(puts.length, 2, `${field}: expected 2 PUTs`);
+        assert.equal(puts[0].body.expected_rev, 1);
+        assert.equal(puts[1].body.expected_rev, 2, `${field}: queued 2nd PUT must use ack rev 2`);
+        assert.equal(await input.inputValue(), "Second", `${field}: draft retained after 409`);
+        const currentVal =
+          field === "title" ? fixture.row("db1", "r1").title : fixture.row("db1", "r1").values.note;
+        assert.equal(currentVal, "Concurrent", `${field}: Concurrent preserved`);
+      } finally {
+        while (holds.length) holds.shift()();
+        await context.close();
+      }
+
+      // Part B: First -> Second -> First during held PUT 1 sends exactly 1 PUT.
+      const f2 = createFixture({ role: "owner", lang: "en" });
+      const orig2 = f2.serve;
+      const holds2 = [];
+      let pc2 = 0;
+      f2.serve = async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+          pc2 += 1;
+          if (pc2 === 1) {
+            await new Promise((resolve) => {
+              holds2.push(resolve);
+            });
+          }
+        }
+        return orig2(route);
+      };
+      const ctx2 = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const p2 = await ctx2.newPage();
+      p2.setDefaultTimeout(7000);
+      await p2.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await p2.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return f2.serve(route);
+      });
+      try {
+        await p2.goto("https://example.invalid/?workspace=w&note=a");
+        await p2.locator("#note-title").waitFor();
+        const h2 = makePageHelpers(p2, f2);
+        await h2.openDatabaseByName("Roadmap");
+        await p2.locator(".db-table tbody tr").first().waitFor();
+        const inp2 =
+          field === "title"
+            ? p2.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+            : p2.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+        await inp2.fill("First");
+        await inp2.press("Enter");
+        const deadline = Date.now() + 5000;
+        while (holds2.length < 1 && Date.now() < deadline) await p2.waitForTimeout(20);
+        assert.equal(holds2.length, 1);
+        await inp2.fill("Second");
+        await inp2.press("Enter");
+        await inp2.fill("First");
+        await inp2.press("Enter");
+        holds2[0]();
+        await p2.waitForTimeout(450);
+        const puts2 = f2.mutations.filter(
+          (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+        );
+        assert.equal(puts2.length, 1, `${field}: First->Second->First must send exactly 1 PUT`);
+      } finally {
+        while (holds2.length) holds2.shift()();
+        await ctx2.close();
+      }
+    }
+  });
 } finally {
   await browser.close();
 }

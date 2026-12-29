@@ -74,7 +74,14 @@ const NON_CONFLICT_409 = new Set([
   "view_dependency",
 ]);
 
-type MutationResult = { ok: boolean; status?: number; message?: string; rowRev?: number };
+type RowPreconditions = { expectedRev: number; expectedDbRev: number };
+type MutationResult = {
+  ok: boolean;
+  status?: number;
+  message?: string;
+  rowRev?: number;
+  dbRev?: number;
+};
 type SaveState = {
   state: "idle" | "saving" | "saved" | "rejected" | "refresh-failed";
   message?: string;
@@ -330,7 +337,12 @@ function CellEditor({
   prop: DatabaseProperty;
   canEdit: boolean;
   resetToken: number;
-  onCommit: (row: DatabaseRow, prop: DatabaseProperty, value: unknown) => Promise<MutationResult>;
+  onCommit: (
+    row: DatabaseRow,
+    prop: DatabaseProperty,
+    value: unknown,
+    preconditions?: RowPreconditions,
+  ) => Promise<MutationResult>;
   registry?: CommitRegistry;
   commitKey?: string;
 }) {
@@ -364,38 +376,39 @@ function CellEditor({
     setChecked(serverChecked);
   }, [serverText, serverChecked, dirty]);
 
-  async function commitRaw(raw: unknown): Promise<boolean> {
-    if (!canEdit) return true;
+  async function commitRaw(
+    raw: unknown,
+    preconditions?: RowPreconditions,
+  ): Promise<MutationResult> {
+    if (!canEdit) return { ok: true };
     const serialized = serializeCellValue(prop, raw);
     if (!serialized.ok) {
       setStatus("rejected");
       setError(t(`database.cellErrors.${serialized.error}` as never));
-      return false;
+      return { ok: false };
     }
     setStatus("saving");
     setError(null);
     inFlightValueRef.current = { has: true, raw };
-    const result = await onCommit(row, prop, serialized.value);
+    const result = await onCommit(row, prop, serialized.value, preconditions);
     if (result.ok) {
       if (!queuedRef.current.has && Object.is(latestDraftRef.current, raw)) {
         setDirty(false);
         setStatus("saved");
       }
-      return true;
+      return result;
     }
     queuedRef.current = { has: false, raw: undefined };
     setStatus("rejected");
     setError(result.message || t("errors.requestFailed"));
-    return false;
+    return result;
   }
 
   function commitValue(raw: unknown): Promise<boolean> {
     if (inFlight.current) {
-      if (
-        !queuedRef.current.has &&
-        inFlightValueRef.current.has &&
-        Object.is(inFlightValueRef.current.raw, raw)
-      ) {
+      if (inFlightValueRef.current.has && Object.is(inFlightValueRef.current.raw, raw)) {
+        // Clear any superseded queued value when returning to the active write value.
+        queuedRef.current = { has: false, raw: undefined };
         return inFlight.current;
       }
       queuedRef.current = { has: true, raw };
@@ -404,12 +417,16 @@ function CellEditor({
     }
     const pending = (async (): Promise<boolean> => {
       let nextRaw = raw;
+      let nextPre: RowPreconditions | undefined;
       while (true) {
-        const ok = await commitRaw(nextRaw);
-        if (!ok) return false;
+        const result = await commitRaw(nextRaw, nextPre);
+        if (!result.ok) return false;
         if (!queuedRef.current.has) return true;
         nextRaw = queuedRef.current.raw;
         queuedRef.current = { has: false, raw: undefined };
+        if (typeof result.rowRev === "number" && typeof result.dbRev === "number") {
+          nextPre = { expectedRev: result.rowRev, expectedDbRev: result.dbRev };
+        }
       }
     })().finally(() => {
       inFlight.current = null;
@@ -552,7 +569,11 @@ function TitleEditor({
   row: DatabaseRow;
   canEdit: boolean;
   resetToken: number;
-  onCommit: (row: DatabaseRow, title: string) => Promise<MutationResult>;
+  onCommit: (
+    row: DatabaseRow,
+    title: string,
+    preconditions?: RowPreconditions,
+  ) => Promise<MutationResult>;
   registry?: CommitRegistry;
   commitKey?: string;
   onDraftChange?: (value: string) => void;
@@ -585,16 +606,20 @@ function TitleEditor({
     onDraftChange?.(row.title);
   }, [row.title, dirty]);
 
-  async function performCommit(rawTitle = draft, force = false): Promise<boolean> {
-    if (!canEdit) return true;
+  async function performCommit(
+    rawTitle = draft,
+    force = false,
+    preconditions?: RowPreconditions,
+  ): Promise<MutationResult> {
+    if (!canEdit) return { ok: true };
     if (!force && !dirty && queuedDraftRef.current === null && inFlightTitleRef.current === null) {
-      return true;
+      return { ok: true };
     }
     const title = rawTitle.trim();
     if (!title) {
       setStatus("rejected");
       setError(t("database.titleRequired"));
-      return false;
+      return { ok: false };
     }
     if (
       !force &&
@@ -603,32 +628,30 @@ function TitleEditor({
       inFlightTitleRef.current === null
     ) {
       setDirty(false);
-      return true;
+      return { ok: true };
     }
     setStatus("saving");
     setError(null);
     inFlightTitleRef.current = title;
-    const result = await onCommit(row, title);
+    const result = await onCommit(row, title, preconditions);
     if (result.ok) {
       if (queuedDraftRef.current === null && latestDraftRef.current.trim() === title) {
         setDirty(false);
         setStatus("saved");
       }
-      return true;
+      return result;
     }
     queuedDraftRef.current = null;
     setStatus("rejected");
     setError(result.message || t("errors.requestFailed"));
-    return false;
+    return result;
   }
   function commit(): Promise<boolean> {
     if (inFlight.current) {
       const trimmed = latestDraftRef.current.trim();
-      if (
-        queuedDraftRef.current === null &&
-        inFlightTitleRef.current !== null &&
-        trimmed === inFlightTitleRef.current
-      ) {
+      if (inFlightTitleRef.current !== null && trimmed === inFlightTitleRef.current) {
+        // Clear any superseded queued value when returning to the active write title.
+        queuedDraftRef.current = null;
         return inFlight.current;
       }
       queuedDraftRef.current = latestDraftRef.current;
@@ -638,14 +661,18 @@ function TitleEditor({
     const pending = (async (): Promise<boolean> => {
       let nextTitle = latestDraftRef.current;
       let force = false;
+      let nextPre: RowPreconditions | undefined;
       while (true) {
-        const ok = await performCommit(nextTitle, force);
-        if (!ok) return false;
+        const result = await performCommit(nextTitle, force, nextPre);
+        if (!result.ok) return false;
         const queued = queuedDraftRef.current;
         if (queued === null) return true;
         queuedDraftRef.current = null;
         nextTitle = queued;
         force = true;
+        if (typeof result.rowRev === "number" && typeof result.dbRev === "number") {
+          nextPre = { expectedRev: result.rowRev, expectedDbRev: result.dbRev };
+        }
       }
     })().finally(() => {
       inFlight.current = null;
@@ -1778,10 +1805,11 @@ export function DatabaseView({
     rowId: string,
     patch: Record<string, unknown>,
     move?: { beforeRowId: string | null },
+    preconditions?: RowPreconditions,
   ): Promise<MutationResult> {
     const originRow = resolveRow(rowId);
-    const originRev = originRow?.rev ?? null;
-    const originDbRev = latestRef.current.rev;
+    const originRev = preconditions?.expectedRev ?? originRow?.rev ?? null;
+    const originDbRev = preconditions?.expectedDbRev ?? latestRef.current.rev;
     const originContentRev = latestRef.current.content_rev;
     const previous = rowQueuesRef.current.get(rowId);
     const run = (async (): Promise<MutationResult> => {
@@ -1794,15 +1822,23 @@ export function DatabaseView({
       // Advance queued edits strictly from the acknowledged local write rev,
       // never from a concurrently reloaded snapshot.
       const expectedRev =
-        prior !== null
-          ? prior.ok && typeof prior.rowRev === "number"
-            ? prior.rowRev
-            : originRev
-          : canAdvance
-            ? (currentRow?.rev ?? originRev)
-            : originRev;
+        preconditions !== undefined
+          ? preconditions.expectedRev
+          : prior !== null
+            ? prior.ok && typeof prior.rowRev === "number"
+              ? prior.rowRev
+              : originRev
+            : canAdvance
+              ? (currentRow?.rev ?? originRev)
+              : originRev;
       const expectedDbRev =
-        prior !== null ? originDbRev : canAdvance ? latestRef.current.rev : originDbRev;
+        preconditions !== undefined
+          ? preconditions.expectedDbRev
+          : prior !== null
+            ? originDbRev
+            : canAdvance
+              ? latestRef.current.rev
+              : originDbRev;
       const body: Record<string, unknown> = {
         ...patch,
         expected_rev: expectedRev,
@@ -1823,7 +1859,11 @@ export function DatabaseView({
           ackRowRev = updated.rev;
         }
       });
-      return { ...res, rowRev: ackRowRev };
+      return {
+        ...res,
+        rowRev: ackRowRev,
+        dbRev: typeof expectedDbRev === "number" ? expectedDbRev : undefined,
+      };
     })();
     rowQueuesRef.current.set(rowId, run);
     void run.finally(() => {
@@ -1836,14 +1876,19 @@ export function DatabaseView({
     row: DatabaseRow,
     prop: DatabaseProperty,
     value: unknown,
+    preconditions?: RowPreconditions,
   ): Promise<MutationResult> {
     if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
-    return performRowPatch(row.id, { values: { [prop.id]: value } });
+    return performRowPatch(row.id, { values: { [prop.id]: value } }, undefined, preconditions);
   }
 
-  async function updateTitle(row: DatabaseRow, title: string): Promise<MutationResult> {
+  async function updateTitle(
+    row: DatabaseRow,
+    title: string,
+    preconditions?: RowPreconditions,
+  ): Promise<MutationResult> {
     if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
-    return performRowPatch(row.id, { title });
+    return performRowPatch(row.id, { title }, undefined, preconditions);
   }
 
   async function updateMetaValue(row: DatabaseRow, patch: { icon?: string; cover?: string }) {
