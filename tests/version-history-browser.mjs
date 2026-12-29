@@ -10,7 +10,7 @@ const dist = process.argv[2] || "frontend/dist";
 const browser = await chromium.launch({ channel: "chrome", headless: true });
 const failures = [];
 try {
-	for (const width of [1280, 390]) {
+	for (const width of [1440, 390]) {
 		const page = await browser.newPage({
 			viewport: { width, height: width === 390 ? 844 : 900 },
 			locale: width === 390 ? "ko-KR" : "en-US",
@@ -19,6 +19,11 @@ try {
 		page.on("pageerror", (e) => failures.push(e.message));
 		const common = "unchanged\n".repeat(14);
 		const old = "\ufeff<img src=x>\r\n" + common + "old";
+		const bodies = {
+			1: "alpha-v1-line\n" + common + "beta-v1-line\n",
+			2: old,
+			3: "gamma-v3-line\n" + common + "delta-v3-line\n",
+		};
 		let note = {
 			id: "n",
 			workspace_id: "w",
@@ -29,7 +34,9 @@ try {
 		};
 		let mode = "normal",
 			posts = [],
-			reads = 0;
+			reads = 0,
+			delayed = false,
+			pendingDelays = [];
 		const navMock=navigationFixture();
 	await page.route("**/*", async (route) => {
         if(new URL(route.request().url()).pathname==="/api/workspace/me/navigation")return navMock.serve(route);
@@ -87,14 +94,40 @@ try {
 				note = { ...note, rev: 4, title: "Restored", body: old };
 				return route.fulfill({ json: { id: "n", rev: 4, restored_from: 2 } });
 			}
-			if (key.includes("/versions/"))
-				return route.fulfill({
-					json: {
-						...row,
-						...items.find((r) => r.rev === Number(key.at(-1))),
-						body: old,
-					},
-				});
+			if (key === "/notes/n/versions" && delayed) {
+				const response = (async () => {
+					await new Promise((resolve) => setTimeout(resolve, 120));
+					try {
+						return await route.fulfill({ json: data[key] });
+					} catch (err) {
+						if (!delayed) throw err;
+					}
+				})();
+				pendingDelays.push(response);
+				return response;
+			}
+			if (key.includes("/versions/")) {
+				const rev = Number(key.at(-1));
+				const response = (async () => {
+					if (delayed)
+						await new Promise((resolve) =>
+							setTimeout(resolve, rev === 1 ? 220 : rev === 3 ? 40 : 100),
+						);
+					try {
+						return await route.fulfill({
+							json: {
+								...row,
+								...items.find((r) => r.rev === rev),
+								body: bodies[rev],
+							},
+						});
+					} catch (err) {
+						if (!delayed) throw err;
+					}
+				})();
+				if (delayed) pendingDelays.push(response);
+				return response;
+			}
 			return route.fulfill({ json: data[key] ?? [] });
 		});
 		const loc = (s) => page.locator(s);
@@ -150,6 +183,88 @@ try {
 				width,
 				"diff, EOL, collapse, raw, navigation and cancel passed",
 			);
+			await loc(".version-head-actions .icon").click();
+			delayed = true;
+			pendingDelays = [];
+			await open();
+			await loc(".version-item").first().waitFor();
+			await page.evaluate(() => {
+				window.__staleDiffs = [];
+				const root = document.querySelector(".version-panel");
+				const check = () => {
+					const active = root
+						?.querySelector('.version-item[aria-current="true"] b')
+						?.textContent?.trim();
+					const meta = root
+						?.querySelector(".version-detail-meta h3")
+						?.textContent?.match(/v(\d+)\s*→/);
+					const diff = root?.querySelector(".version-diff");
+					if (!active || !meta || !diff) return;
+					if (diff.getBoundingClientRect().height > 0 && `v${meta[1]}` !== active)
+						window.__staleDiffs.push(`${active} vs ${meta[0]}`);
+				};
+				new MutationObserver(check).observe(root, {
+					childList: true,
+					subtree: true,
+					characterData: true,
+					attributes: true,
+					attributeFilter: ["class", "aria-current"],
+				});
+				window.__checkStaleDiffs = check;
+			});
+			const mounted = await page.evaluate(
+				() =>
+					new Promise((resolve) => {
+						window.dispatchEvent(new Event("focus"));
+						requestAnimationFrame(() =>
+							resolve(document.querySelectorAll(".version-item").length),
+						);
+					}),
+			);
+			assert.equal(mounted, 3, `${width} version list detached during reload`);
+			await loc(".version-item").last().click();
+			await page.waitForFunction(() => {
+				const meta = document.querySelector(".version-detail-meta h3")?.textContent || "";
+				const diff = document.querySelector(".version-diff")?.textContent || "";
+				return (
+					meta.includes("v1 →") &&
+					diff.includes("alpha-v1-line") &&
+					diff.includes("beta-v1-line")
+				);
+			});
+			for (const rev of [1, 2, 1, 3]) {
+				if (width === 390) {
+					await loc(".version-back-btn").click();
+					await loc(".version-list").waitFor();
+				}
+				await loc(".version-item").nth(3 - rev).click();
+			}
+			await page.waitForFunction(() => {
+				const meta = document.querySelector(".version-detail-meta h3")?.textContent || "";
+				const diff = document.querySelector(".version-diff");
+				const text = diff?.textContent || "";
+				return (
+					meta.includes("v3 →") &&
+					text.includes("gamma-v3-line") &&
+					text.includes("delta-v3-line") &&
+					Boolean(diff) &&
+					diff.getBoundingClientRect().height > 0
+				);
+			});
+			await Promise.allSettled(pendingDelays);
+			await page.evaluate(
+				() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+			);
+			delayed = false;
+			assert.match(await loc(".version-detail-meta").innerText(), /v3/);
+			assert.match(await loc(".version-diff").innerText(), /gamma-v3-line/);
+			assert.match(await loc(".version-diff").innerText(), /delta-v3-line/);
+			const staleDiffs = await page.evaluate(() => {
+				window.__checkStaleDiffs();
+				return window.__staleDiffs;
+			});
+			assert.deepEqual(staleDiffs, [], `${width} stale diff rendered after selection change`);
+			console.log(width, "delayed and rapid repeat switching passed");
 			for (mode of ["stale", "collab", "normal"]) {
 				await loc(".version-head-actions .icon").click();
 				await open();

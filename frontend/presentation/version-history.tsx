@@ -444,7 +444,7 @@ export function VersionHistoryPanel({
 
       <div className="version-layout">
         <aside className="version-list-pane" aria-label={t("history.listLabel")}>
-          {listLoading ? (
+          {listLoading && items.length === 0 ? (
             <p className="share-empty" role="status" aria-live="polite">
               {t("history.loading")}
             </p>
@@ -470,6 +470,13 @@ export function VersionHistoryPanel({
                         className={"version-item" + (active ? " active" : "")}
                         aria-current={active ? "true" : undefined}
                         onClick={() => {
+                          if (row.rev !== selectedRev) {
+                            detailSeq.current += 1;
+                            detailAbort.current?.abort();
+                            setDetail(null);
+                            setDetailError("");
+                            setDetailLoading(true);
+                          }
                           setSelectedRev(row.rev);
                           setMobileDetail(true);
                         }}
