@@ -38,7 +38,8 @@ def control(nid, action, expected, scope):
             raise HTTPException(409, 'Revision changed; retry request')
         if action == 'retry':
             c.execute('''INSERT INTO jobs(note_id,wanted) VALUES(%s,%s) ON CONFLICT(note_id)
-              DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL,cancelled=false''', (nid, expected))
+              DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL,cancelled=false
+              WHERE jobs.wanted<>excluded.wanted OR jobs.next_try<=clock_timestamp() OR NOT starts_with(coalesce(jobs.error,''),'claim:')''', (nid, expected))
         else:
             c.execute("UPDATE jobs SET cancelled=true,error='cancelled' WHERE note_id=%s AND wanted=%s", (nid, expected))
         scope.stamp(c)

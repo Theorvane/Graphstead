@@ -420,14 +420,14 @@ def global_owner(row):
 def status(row=Depends(current)):
     ids=row['scope'].ids()
     with db() as c:
-        jobs=c.execute("SELECT note_id,wanted,attempts,CASE WHEN error IS NOT NULL THEN 'projection_failed' END AS error,next_try,cancelled,attempts>=6 AS dead_letter FROM jobs WHERE note_id=ANY(%s::uuid[]) ORDER BY next_try LIMIT 100",(ids,)).fetchall()
+        jobs=c.execute("SELECT note_id,wanted,attempts,CASE WHEN error IS NOT NULL AND NOT starts_with(error,'claim:') THEN 'projection_failed' END AS error,next_try,cancelled,attempts>=6 AS dead_letter FROM jobs WHERE note_id=ANY(%s::uuid[]) ORDER BY next_try LIMIT 100",(ids,)).fetchall()
         n=c.execute('SELECT count(*) AS total,count(*) FILTER(WHERE indexed=rev) AS indexed FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[])',(ids,)).fetchone()
     return {**n,'jobs':jobs,'embedding':'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (local CPU)','revision':os.getenv('SOURCE_REVISION','development')}
 @app.post('/api/reindex')
 def rebuild(row=Depends(write_guard)):
     with mutation(row['scope'],False) as c:
         row['scope'].can_create(c)
-        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE id=ANY(%s::uuid[]) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL',(row['scope'].ids(c,'write'),))
+        c.execute("INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE id=ANY(%s::uuid[]) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL WHERE jobs.wanted<>excluded.wanted OR jobs.next_try<=clock_timestamp() OR NOT starts_with(coalesce(jobs.error,''),'claim:')",(row['scope'].ids(c,'write'),))
     return {'ok':True}
 
 @app.get('/api/notes/{nid}/knowledge')

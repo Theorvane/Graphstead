@@ -188,7 +188,7 @@ def _has_external_candidate():
         return row is not None
 
 
-def _record_external_failure(note_id, wanted, claim=None):
+def _record_external_failure(note_id=None, wanted=None, claim=None, previous_error=None):
     if note_id is None or wanted is None:
         return
     with db() as c:
@@ -196,13 +196,13 @@ def _record_external_failure(note_id, wanted, claim=None):
         c.execute("SET LOCAL statement_timeout='30s'")
         c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
         row = c.execute(
-            'SELECT attempts,cancelled,error FROM jobs WHERE note_id=%s AND wanted=%s FOR UPDATE',
+            'SELECT attempts,cancelled,error,next_try<=clock_timestamp() AS due FROM jobs WHERE note_id=%s AND wanted=%s FOR UPDATE',
             (note_id, wanted),
         ).fetchone()
         if not row or row['cancelled']:
             return
         if claim is None:
-            if str(row['error'] or '').startswith('claim:'):
+            if not row['due'] or row['error'] != previous_error:
                 return
         elif row['error'] != claim:
             return
@@ -242,6 +242,7 @@ def _external_preflight(holder=None):
             job = dict(job, wanted=note['rev'], attempts=0, error=None)
         if holder is not None:
             holder['wanted'] = job['wanted']
+            holder['previous_error'] = job['error']
         policy_epoch = version(c)
         snapshot = identity(note, policy_epoch)
         if job['wanted'] != snapshot['revision']:
@@ -406,11 +407,6 @@ def _external_tick():
         data = _external_preflight(holder)
         if data is None:
             return False
-        note_id = data['note_id']
-        wanted = data['wanted']
-        holder['note_id'] = note_id
-        holder['wanted'] = wanted
-        holder['claim'] = data['claim']
         fetched = {}
         if data['pending']:
             vectors = provider.embed_workspace_texts(
@@ -432,7 +428,7 @@ def _external_tick():
                 fetched[key] = vector(checked)
         return _external_commit(data, fetched)
     except Exception:
-        _record_external_failure(holder.get('note_id'), holder.get('wanted'), holder.get('claim'))
+        _record_external_failure(**holder)
         return holder.get('note_id') is not None
 
 

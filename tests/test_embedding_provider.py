@@ -5,6 +5,7 @@ a disposable Unix-socket cluster owned by the fixture and cleaned up completely.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import math
@@ -321,15 +322,15 @@ class _TlsFixture:
             context.minimum_version = ssl.TLSVersion.TLSv1_2
             context.check_hostname = True
             context.verify_mode = ssl.CERT_REQUIRED
-            return provider._PinnedTLSContext(context)
+            return context
         return factory
 
     def socket_factory(self):
         sockets = []
-        def factory():
+        def factory(version=4):
             raw = _BridgeSocket(self.server.port)
             sockets.append(raw)
-            return provider._SocketProxy(raw, time.monotonic() + provider.TOTAL_TIMEOUT)
+            return raw
         factory.sockets = sockets
         return factory
 
@@ -636,6 +637,14 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
             self.assertGreater(events[0]['bytes'], 0)
             self.assertNotIn('synthetic-secret-key', json.dumps(dict(events[0]), default=str))
             self.assertNotIn('first synthetic input', json.dumps(dict(events[0]), default=str))
+
+    def test_peer_mismatch_stops_before_tls_handshake(self):
+        with self.enable_flag(), patch.object(_BridgeSocket, 'getpeername', return_value=('127.0.0.1', 443)):
+            with self.assertRaises(SecurityError) as caught:
+                self.call()
+        self.assertEqual(caught.exception.code, 'ssrf')
+        self.assertEqual(self.server.sni, [])
+        self.assertEqual(self.server.requests, [])
 
     def test_mixed_dns_and_loopback_rejected_before_connect(self):
         with self.enable_flag():
@@ -1140,7 +1149,7 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             with provider._ADMISSION_LOCK:
-                if provider._ACTIVE_DISPATCHES == 0 and not provider._DEFERRED_DISPATCHES:
+                if not provider._ACTIVE_DISPATCHES:
                     return
             time.sleep(0.01)
         self.fail('external dispatch slot did not release')
@@ -1224,6 +1233,66 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
                 job = c.execute('SELECT cancelled,error FROM jobs WHERE note_id=%s', (self.nid,)).fetchone()
                 self.assertTrue(job['cancelled'])
                 self.assertEqual(job['error'], 'cancelled')
+
+    def test_expired_claim_preflight_failure_backs_off_only_observed_token(self):
+        self._prepare_staged_external()
+        expired = worker._external_preflight()
+        self.due()
+        self._configure(model='changed-model')
+        self.assertTrue(worker.tick())
+        self.assertFalse(worker.tick())
+        with self.db() as c:
+            job = c.execute("SELECT attempts,error,next_try>clock_timestamp() AS delayed FROM jobs").fetchone()
+            self.assertEqual(job, {'attempts': 1, 'error': 'projection_failed', 'delayed': True})
+            newer = 'claim:' + uuid.uuid4().hex
+            c.execute("UPDATE jobs SET error=%s,next_try=clock_timestamp()+interval '60 seconds'", (newer,))
+        for live in (True, False):
+            if not live:
+                self.due()
+            worker._record_external_failure(self.nid, expired['wanted'], previous_error=expired['claim'])
+            with self.db() as c:
+                self.assertEqual(c.execute('SELECT attempts,error FROM jobs').fetchone(),
+                                 {'attempts': 1, 'error': newer})
+
+    def test_final_dispatch_blocks_expired_lease_during_dns(self):
+        self._assert_final_work_denied_zero_paid(lambda _original, _gid: self.due())
+
+    def test_retry_and_reindex_preserve_inflight_claim_and_status(self):
+        with patch.dict(os.environ, {'ORIGIN': 'https://example.invalid'}):
+            from app import main
+        self._prepare_staged_external()
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold_response(request):
+            entered.set()
+            release.wait(5)
+            return self.server.default_handler(request)
+
+        self.server.handler = hold_response
+        bridge = self.tls.socket_factory()
+        with self.enable_flag(), patch.object(main, 'db', self.db), \
+                patch.object(workspace_api, 'db', self.db), \
+                patch.object(provider, '_default_socket_factory', bridge), \
+                patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()), \
+                patch.object(provider, '_default_resolver', self.resolver):
+            thread = threading.Thread(target=worker.tick)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(3))
+                row = {'scope': self.scope}
+                status = main.status(row)['jobs'][0]
+                self.assertIsNone(status['error'])
+                knowledge_service.control(self.nid, 'retry', self.note['rev'], self.scope)
+                main.rebuild(row)
+                self.assertEqual(main.status(row)['jobs'][0], status)
+                self.assertFalse(worker.tick())
+            finally:
+                release.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(main.status(row)['jobs'], [])
+        self.assertEqual(len(self.server.requests), 1)
 
     def test_final_dispatch_blocks_note_edit_during_dns(self):
         def mutate(_original, _gid):
@@ -1393,6 +1462,109 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
                 c.execute("SELECT count(*) AS n FROM embedding_egress_events WHERE bytes>0").fetchone()['n'], 1,
             )
 
+    def test_slow_preflight_connection_is_bounded_before_dns(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def slow_connection():
+            entered.set()
+            release.wait(5)
+            return self.db()
+
+        bridge = self.tls.socket_factory()
+        with self.enable_flag(), patch.object(provider, 'TOTAL_TIMEOUT', 0.15):
+            try:
+                start = time.monotonic()
+                with self.assertRaises(SecurityError) as caught:
+                    self.call(connection_factory=slow_connection, socket_factory=bridge)
+                self.assertEqual(caught.exception.code, 'transport')
+                self.assertLess(time.monotonic() - start, 1.0)
+                self.assertTrue(entered.is_set())
+                with provider._ADMISSION_LOCK:
+                    self.assertEqual(len(provider._ACTIVE_DISPATCHES), 1)
+            finally:
+                release.set()
+                self._wait_dispatch_idle()
+        self.assertEqual(self.resolver_calls, [])
+        self._assert_zero_paid_dispatch(bridge)
+
+    def test_interrupt_during_start_keeps_other_admission_and_blocks_late_work(self):
+        original_start = threading.Thread.start
+        launched = []
+        bridge = self.tls.socket_factory()
+
+        def interrupt_start(thread):
+            original_start(thread)
+            launched.append(thread)
+            raise KeyboardInterrupt()
+
+        other = threading.current_thread()
+        with provider._ADMISSION_LOCK:
+            provider._ACTIVE_DISPATCHES.add(other)
+        try:
+            with self.enable_flag(), patch.object(threading.Thread, 'start', interrupt_start):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.call(socket_factory=bridge)
+            launched[0].join(2)
+            self.assertFalse(launched[0].is_alive())
+            with provider._ADMISSION_LOCK:
+                self.assertEqual(provider._ACTIVE_DISPATCHES, {other})
+        finally:
+            with provider._ADMISSION_LOCK:
+                provider._ACTIVE_DISPATCHES.discard(other)
+        self.assertEqual(self.resolver_calls, [])
+        self._assert_zero_paid_dispatch(bridge)
+
+    def test_timeout_cannot_reregister_worker_after_it_released_admission(self):
+        release = threading.Event()
+        original_run = threading.Thread.run
+        workers = []
+
+        def delay_exit(thread):
+            workers.append(thread)
+            original_run(thread)
+            release.wait(5)
+
+        def timeout_after_release(done, deadline):
+            self.assertTrue(done.wait(3))
+            self.assertTrue(workers[0].is_alive())
+            return False
+
+        try:
+            with self.enable_flag(), patch.object(threading.Thread, 'run', delay_exit), \
+                    patch.object(provider, '_wait_for_dispatch', timeout_after_release):
+                with self.assertRaises(SecurityError):
+                    self.call(resolver=lambda host, port: [])
+        finally:
+            release.set()
+            for thread in workers:
+                thread.join(2)
+        self._wait_dispatch_idle()
+
+    def test_cancellation_during_timeout_cleanup_propagates(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold_response(request):
+            entered.set()
+            release.wait(5)
+            return self.server.default_handler(request)
+
+        def timeout(done, deadline):
+            self.assertTrue(entered.wait(3))
+            done.wait = unittest.mock.Mock(side_effect=asyncio.CancelledError)
+            return False
+
+        self.server.handler = hold_response
+        try:
+            with self.enable_flag(), patch.object(provider, '_wait_for_dispatch', timeout):
+                with self.assertRaises(asyncio.CancelledError):
+                    self.call()
+                self._wait_dispatch_idle()
+        finally:
+            release.set()
+        self.assertEqual(len(self.server.requests), 1)
+
     def test_slow_dns_exhausts_total_deadline_holds_slot_until_worker_exits(self):
         entered = threading.Event()
         release = threading.Event()
@@ -1427,7 +1599,7 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
                 self.assertLess(time.monotonic() - started, 1.0)
                 self.assertTrue(entered.is_set())
                 with provider._ADMISSION_LOCK:
-                    self.assertEqual(provider._ACTIVE_DISPATCHES, 1)
+                    self.assertEqual(len(provider._ACTIVE_DISPATCHES), 1)
                 # The worker still holds its mutable key buffer until it exits.
                 self.assertTrue(tracked)
                 self.assertNotEqual(tracked[0], bytearray(len(tracked[0])))
@@ -1439,7 +1611,7 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
                 release.set()
                 self._wait_dispatch_idle()
                 with provider._ADMISSION_LOCK:
-                    self.assertEqual(provider._ACTIVE_DISPATCHES, 0)
+                    self.assertEqual(len(provider._ACTIVE_DISPATCHES), 0)
                 for buffer in tracked:
                     self.assertEqual(buffer, bytearray(len(buffer)))
                 # The released slow-DNS worker never reserved quota or sent anything.
@@ -1476,7 +1648,7 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
                     self.call(resolver=slow_resolver, socket_factory=bridge,
                               tls_context_factory=self.tls.client_factory())
                 with provider._ADMISSION_LOCK:
-                    self.assertEqual(provider._ACTIVE_DISPATCHES, 1)
+                    self.assertEqual(len(provider._ACTIVE_DISPATCHES), 1)
             finally:
                 release.set()
         self._wait_dispatch_idle()
