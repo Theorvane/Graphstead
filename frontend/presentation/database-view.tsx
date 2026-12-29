@@ -333,6 +333,7 @@ function CellEditor({
   hasConflict = false,
   resetToken,
   acknowledgedCell = null,
+  pending,
   getOriginRev,
   getOriginDbRev,
   onCommit,
@@ -347,6 +348,7 @@ function CellEditor({
   hasConflict?: boolean;
   resetToken: number;
   acknowledgedCell?: AcknowledgedCell | null;
+  pending: boolean;
   getOriginRev?: (rowId: string, displayedRev: number) => number;
   getOriginDbRev?: () => number;
   onCommit: (
@@ -435,7 +437,8 @@ function CellEditor({
     setStatus("idle");
     setError(null);
   }, [resetToken]);
-  useEffect(() => {
+  // Synchronize before an unlocked sibling can receive its next input.
+  React.useLayoutEffect(() => {
     if (dirty) return;
     if (sourceRev < ackRevRef.current) return;
     ackRevRef.current = sourceRev;
@@ -550,6 +553,9 @@ function CellEditor({
     setError(null);
   }
 
+  // The active editor can coalesce its own drafts. Other editors must wait
+  // for that field to settle before deriving another value from it.
+  const disabled = !canEdit || (pending && !inFlight.current);
   let control: React.ReactNode;
   if (prop.type === "checkbox") {
     control = (
@@ -562,7 +568,7 @@ function CellEditor({
           if (el) el.indeterminate = unset;
         }}
         checked={checked}
-        disabled={!canEdit}
+        disabled={disabled}
         onChange={(e) => {
           captureOrigin();
           const next = e.target.checked;
@@ -583,7 +589,7 @@ function CellEditor({
         className={`db-pill-select color-${colorForOption(prop, draft)}`}
         aria-label={prop.name}
         value={draft}
-        disabled={!canEdit}
+        disabled={disabled}
         onChange={(e) => {
           captureOrigin();
           const next = e.target.value;
@@ -614,7 +620,7 @@ function CellEditor({
               <input
                 type="checkbox"
                 checked={isSelected}
-                disabled={!canEdit || atCap}
+                disabled={disabled || atCap}
                 onChange={(e) => {
                   const next = e.target.checked
                     ? [...selected, opt.value]
@@ -641,7 +647,7 @@ function CellEditor({
         type={prop.type === "date" ? "date" : prop.type === "url" ? "url" : "text"}
         inputMode={prop.type === "number" ? "decimal" : undefined}
         value={draft}
-        disabled={!canEdit}
+        disabled={disabled}
         placeholder={
           prop.type === "url" ? "https://…" : prop.type === "multi_select" ? "a, b" : "—"
         }
@@ -2009,8 +2015,8 @@ export function DatabaseView({
   const [createPageError, setCreatePageError] = useState<string | null>(null);
   const [createPageBusy, setCreatePageBusy] = useState(false);
   const [openPageBusy, setOpenPageBusy] = useState(false);
-  const boardMoveInFlightRef = useRef<Set<string>>(new Set());
-  const [boardMoveBusyIds, setBoardMoveBusyIds] = useState<Set<string>>(new Set());
+  const pendingCellsRef = useRef(new Set<string>());
+  const [pendingCells, setPendingCells] = useState<Set<string>>(new Set());
   const boardDragRef = useRef<{ rowId: string; rowRev: number; dbRev: number } | null>(null);
 
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
@@ -2050,7 +2056,21 @@ export function DatabaseView({
   // Never advance database rev/content_rev from query responses; only loaded
   // snapshot refreshes (applyFresh) represent the views currently in state.
 
-  const liveRows = queryResult?.rows ?? detail.rows;
+  const snapshots = queryResult?.rows ?? detail.rows;
+  // Overlay accepted fields without advancing the displayed revision used for CAS.
+  const liveRows = useMemo(() => {
+    if (!acknowledgedCells.size) return snapshots;
+    return snapshots.map((row) => {
+      let values = row.values;
+      for (const prop of properties) {
+        const ack = acknowledgedCells.get(`${row.id}:${prop.id}`);
+        if (!ack || ack.rev <= row.rev) continue;
+        if (values === row.values) values = { ...row.values };
+        values[prop.id] = ack.value;
+      }
+      return values === row.values ? row : { ...row, values };
+    });
+  }, [snapshots, acknowledgedCells, properties]);
   mainRowsRef.current = liveRows;
   undatedRowsRef.current = undatedRows;
   liveRowsRef.current = undatedRows.length > 0 ? [...liveRows, ...undatedRows] : liveRows;
@@ -2072,15 +2092,16 @@ export function DatabaseView({
       const next = new Map(prev);
       for (const [key, ack] of prev) {
         const rowId = key.slice(0, key.indexOf(":"));
-        const displayed = liveRows.find((row) => row.id === rowId);
-        if (displayed && displayed.rev >= ack.rev) {
+        const displayed =
+          snapshots.find((row) => row.id === rowId) ?? undatedRows.find((row) => row.id === rowId);
+        if (displayed ? displayed.rev >= ack.rev : rowId !== inspectorRowId) {
           next.delete(key);
           changed = true;
         }
       }
       return changed ? next : prev;
     });
-  }, [liveRows, acknowledgedCells]);
+  }, [snapshots, undatedRows, inspectorRowId, acknowledgedCells]);
 
   useEffect(() => {
     if (viewsDirty) return;
@@ -2214,7 +2235,7 @@ export function DatabaseView({
 
   function performRowPatch(
     rowId: string,
-    patch: Record<string, unknown>,
+    patch: Record<string, unknown> & { values?: Record<string, unknown> },
     move?: { beforeRowId: string | null },
     preconditions?: RowPreconditions,
   ): Promise<MutationResult> {
@@ -2271,6 +2292,16 @@ export function DatabaseView({
         if (updated?.id) {
           latestRef.current.rows.set(updated.id, updated);
           ackRowRev = updated.rev;
+          const values = patch.values;
+          if (values) {
+            setAcknowledgedCells((prev) => {
+              const next = new Map(prev);
+              for (const propId of Object.keys(values)) {
+                next.set(`${rowId}:${propId}`, { rev: updated.rev, value: updated.values[propId] });
+              }
+              return next;
+            });
+          }
           if (typeof expectedRev === "number" && updated.rev > expectedRev) {
             let chain = rowAckChainRef.current.get(rowId);
             if (!chain) {
@@ -2305,21 +2336,21 @@ export function DatabaseView({
     preconditions?: RowPreconditions,
   ): Promise<MutationResult> {
     if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
-    const result = await performRowPatch(
-      row.id,
-      { values: { [prop.id]: value } },
-      undefined,
-      preconditions,
-    );
-    if (result.ok && typeof result.rowRev === "number") {
-      const rev = result.rowRev;
-      setAcknowledgedCells((prev) => {
-        const next = new Map(prev);
-        next.set(`${row.id}:${prop.id}`, { rev, value });
-        return next;
-      });
+    const key = `${row.id}:${prop.id}`;
+    if (pendingCellsRef.current.has(key)) return { ok: false };
+    pendingCellsRef.current.add(key);
+    setPendingCells(new Set(pendingCellsRef.current));
+    try {
+      return await performRowPatch(
+        row.id,
+        { values: { [prop.id]: value } },
+        undefined,
+        preconditions,
+      );
+    } finally {
+      pendingCellsRef.current.delete(key);
+      setPendingCells(new Set(pendingCellsRef.current));
     }
-    return result;
   }
 
   async function updateTitle(
@@ -2342,7 +2373,6 @@ export function DatabaseView({
     preconditions?: RowPreconditions,
   ) {
     if (!canEdit || !boardGroupProp || conflict !== null) return;
-    if (boardMoveInFlightRef.current.has(row.id)) return;
     const displayed = liveRows.find((r) => r.id === row.id);
     if (!displayed) return;
     if (boardGroupProp.type === "checkbox") {
@@ -2360,23 +2390,12 @@ export function DatabaseView({
     } else if (colKey === null ? raw === undefined || raw === null || raw === "" : raw === colKey) {
       return;
     }
-    boardMoveInFlightRef.current.add(row.id);
-    setBoardMoveBusyIds((prev) => new Set(prev).add(row.id));
-    try {
-      await performRowPatch(
-        row.id,
-        { values: { [boardGroupProp.id]: colKey } },
-        undefined,
-        preconditions ?? { expectedRev: displayed.rev, expectedDbRev: database.rev },
-      );
-    } finally {
-      boardMoveInFlightRef.current.delete(row.id);
-      setBoardMoveBusyIds((prev) => {
-        const next = new Set(prev);
-        next.delete(row.id);
-        return next;
-      });
-    }
+    await updateCell(
+      row,
+      boardGroupProp,
+      colKey,
+      preconditions ?? { expectedRev: displayed.rev, expectedDbRev: database.rev },
+    );
   }
 
   async function addRow(
@@ -3404,7 +3423,17 @@ export function DatabaseView({
   const boardColumns = useMemo<BoardColumn[]>(() => {
     if (!boardGroupProp) return [];
     const rowsForBoard = liveRows;
-    const totals: DatabaseGroupTotal[] = queryResult?.group_totals ?? [];
+    const totals: DatabaseGroupTotal[] = (queryResult?.group_totals ?? []).map((g) => ({ ...g }));
+    // Keep paginated lane totals in step with moves overlaid on this query.
+    for (const [index, row] of rowsForBoard.entries()) {
+      const before = snapshots[index].values[boardGroupProp.id] ?? null;
+      const after = row.values[boardGroupProp.id] ?? null;
+      if (before === after) continue;
+      const source = totals.find((g) => g.key === before);
+      const target = totals.find((g) => g.key === after);
+      if (source) source.count--;
+      if (target) target.count++;
+    }
     if (boardGroupProp.type === "checkbox") {
       const columns = [
         {
@@ -3484,7 +3513,7 @@ export function DatabaseView({
       });
     }
     return columns;
-  }, [boardGroupProp, liveRows, queryResult?.group_totals, t]);
+  }, [boardGroupProp, liveRows, snapshots, queryResult?.group_totals, t]);
 
   const calendarRowsByDate = useMemo(() => {
     const map = new Map<string, DatabaseRow[]>();
@@ -3783,7 +3812,7 @@ export function DatabaseView({
           const raw = row.values[p.id];
           const isUnset = raw === undefined || raw === null;
           const isChecked = raw === true;
-          const busy = conflict !== null || boardMoveBusyIds.has(row.id);
+          const busy = conflict !== null || pendingCells.has(`${row.id}:${p.id}`);
           return (
             <span key={p.id} className="db-card-prop" data-prop={p.id}>
               <span className="db-field-caption">{p.name}: </span>
@@ -3826,6 +3855,7 @@ export function DatabaseView({
                 canEdit={canEdit}
                 hasConflict={conflict !== null}
                 resetToken={resetToken}
+                pending={pendingCells.has(`${row.id}:${p.id}`)}
                 acknowledgedCell={acknowledgedCells.get(`${row.id}:${p.id}`) ?? null}
                 getOriginRev={walkRowAckChain}
                 getOriginDbRev={() => database.rev}
@@ -4631,6 +4661,7 @@ export function DatabaseView({
                               canEdit={canEdit}
                               hasConflict={conflict !== null}
                               resetToken={resetToken}
+                              pending={pendingCells.has(`${row.id}:${p.id}`)}
                               acknowledgedCell={acknowledgedCells.get(`${row.id}:${p.id}`) ?? null}
                               getOriginRev={walkRowAckChain}
                               getOriginDbRev={() => database.rev}
@@ -4853,7 +4884,10 @@ export function DatabaseView({
                                   className="field db-card-move"
                                   aria-label="Move to column"
                                   value={currentLane}
-                                  disabled={conflict !== null || boardMoveBusyIds.has(row.id)}
+                                  disabled={
+                                    conflict !== null ||
+                                    pendingCells.has(`${row.id}:${boardGroupProp.id}`)
+                                  }
                                   draggable={false}
                                   onClick={(e) => e.stopPropagation()}
                                   onPointerDown={(e) => e.stopPropagation()}
@@ -5256,6 +5290,7 @@ export function DatabaseView({
                           canEdit={canEdit}
                           hasConflict={conflict !== null}
                           resetToken={resetToken}
+                          pending={pendingCells.has(`${effectiveInspectorRow.id}:${prop.id}`)}
                           acknowledgedCell={
                             acknowledgedCells.get(`${effectiveInspectorRow.id}:${prop.id}`) ?? null
                           }

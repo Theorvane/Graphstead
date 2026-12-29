@@ -1,9 +1,10 @@
 import json
 import math
 import unittest
-from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from fastapi import FastAPI
 
 from app import databases_api
 from app.databases_api import (
@@ -74,79 +75,20 @@ class DatabaseValidationTests(unittest.TestCase):
                     self.assertLessEqual(len(vals["tags"]), 20)
 
     def test_tasks_seed_tags_scope_and_wiki_hub_strict_validation(self):
+        app = FastAPI()
+        scope = Mock()
+        scope.principal = SimpleNamespace(workspace_id="workspace", user_id="user")
+        databases_api.register_databases_api(app, current=lambda: None, write_guard=lambda: None)
+        create = next(route.endpoint for route in app.routes if route.name == "create_database")
+
         def run_create(body):
-            routes = {}
-
-            class FakeApp:
-                def _route(self, method, path):
-                    def register(fn):
-                        routes[(method, path)] = fn
-                        return fn
-
-                    return register
-
-                def get(self, path):
-                    return self._route("GET", path)
-
-                def post(self, path):
-                    return self._route("POST", path)
-
-                def put(self, path):
-                    return self._route("PUT", path)
-
-                def delete(self, path):
-                    return self._route("DELETE", path)
-
-            databases_api.register_databases_api(FakeApp(), current=None, write_guard=None)
-            inserted = []
-
-            class FakeConnection:
-                def execute(self, sql, params=None):
-                    inserted.append((sql, params))
-                    rec = None
-                    if "INSERT INTO workspace_databases" in sql:
-                        (
-                            did,
-                            wid,
-                            name,
-                            icon,
-                            description,
-                            props,
-                            default_view,
-                            views,
-                            default_view_id,
-                            user_id,
-                        ) = params
-                        rec = {
-                            "id": did,
-                            "workspace_id": wid,
-                            "name": name,
-                            "icon": icon,
-                            "description": description,
-                            "properties": json.loads(props),
-                            "default_view": default_view,
-                            "views": json.loads(views),
-                            "default_view_id": default_view_id,
-                            "rev": 1,
-                            "content_rev": 1,
-                            "created": "2026-01-01T00:00:00Z",
-                            "updated": "2026-01-01T00:00:00Z",
-                        }
-                    return SimpleNamespace(fetchone=lambda: rec)
-
-            @contextmanager
-            def fake_mutation(scope, flag):
-                yield FakeConnection()
-
-            scope = SimpleNamespace(
-                principal=SimpleNamespace(workspace_id="workspace", user_id="user"),
-                can_create=lambda c: None,
-            )
-            with patch.object(databases_api, "mutation", fake_mutation):
-                result = routes[("POST", "/api/databases")](
-                    {"name": "Seeded", **body}, {"scope": scope}
-                )
-            return result, inserted
+            with (
+                patch.object(databases_api, "mutation") as mutation,
+                patch.object(databases_api, "_format_db", side_effect=lambda rec, count, lang: {"row_count": count}),
+            ):
+                connection = mutation.return_value.__enter__.return_value
+                result = create({"name": "Seeded", **body}, {"scope": scope})
+                return result, [call.args for call in connection.execute.call_args_list]
 
         for lang, catalog in (("ko", STARTER_TEMPLATES), ("en", STARTER_TEMPLATES_EN)):
             old_tasks_props = [

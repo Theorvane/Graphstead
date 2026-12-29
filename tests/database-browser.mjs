@@ -3640,149 +3640,141 @@ try {
     });
   });
 
-  // 27. Round 2 P1: acknowledged tag state survives table <-> inspector handoffs and clears on fresh rev.
-  await scenario("tag acknowledged state survives editor handoffs and clears on refresh", async () => {
-    const tagInputFor = async (page, scopeSelector, text) => {
-      const scope = page.locator(scopeSelector);
-      const labels = scope.locator(".db-multi-options label");
-      const count = await labels.count();
-      for (let i = 0; i < count; i++) {
-        const label = labels.nth(i);
-        if ((await label.textContent())?.trim() === text) return label.locator("input");
-      }
-      throw new Error(`missing tag checkbox ${text} in ${scopeSelector}`);
-    };
-    const makeWrapper = (fixture, page) => {
-      const origServe = fixture.serve;
-      let putCount = 0;
-      let failNextDetail = false;
-      let failedDetail = false;
+  // 27. The accepted field must be visible before the detail reload settles.
+  for (const [from, hold, outcome] of [
+    ["table", "GET", "edit"],
+    ["inspector", "GET", "edit"],
+    ["table", "PUT", "edit"],
+    ["inspector", "PUT", "edit"],
+    ["table", "GET", "conflict"],
+    ["table", "GET", "equal refresh"],
+    ["table", "GET", "newer refresh"],
+  ]) {
+    await scenario(`tag handoff from ${from} during ${hold} with ${outcome}`, async () => {
+      await withPage(browser, {}, async ({ page, fixture, helpers }) => {
+        await helpers.openDatabaseByName("Roadmap");
+        const table = page.locator('tr[data-row-id="r1"]');
+        const inspector = page.locator(".db-inspector");
+        const tag = (scope, name) => scope.getByRole("checkbox", { name, exact: true });
+        const source = from === "table" ? table : inspector;
+        const sibling = from === "table" ? inspector : table;
+        await table.waitFor();
+        if (from === "inspector") await table.locator(".db-row-open-btn").click();
+
+        const serve = fixture.serve;
+        const rowPath = "/api/databases/db1/rows/r1";
+        const puts = [];
+        let failDetail = false;
+        const held = page.waitForRequest((req) =>
+          req.method() === hold && new URL(req.url()).pathname === (hold === "PUT" ? rowPath : "/api/databases/db1"));
+        const release = Promise.withResolvers();
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const path = new URL(req.url()).pathname;
+          if (req.method() === "PUT" && path === rowPath) {
+            puts.push(req.postDataJSON());
+            failDetail = puts.length === 1;
+            if (failDetail && hold === "PUT") await release.promise;
+          } else if (failDetail && req.method() === "GET" && path === "/api/databases/db1") {
+            failDetail = false;
+            if (hold === "GET") await release.promise;
+            return route.fulfill({ status: 503, json: { detail: "Reload failed" } });
+          }
+          return serve(route);
+        };
+        await tag(source, "Wiki").check();
+        await held;
+        try {
+          assert.deepEqual(puts[0], { values: { tags: ["RAG", "Wiki"] }, expected_rev: 1, expected_db_rev: 1 });
+          if (from === "table") {
+            await table.locator(".db-row-open-btn").click();
+          } else {
+            await inspector.getByRole("button", { name: "Close row details" }).click();
+            await inspector.waitFor({ state: "hidden" });
+          }
+          const rag = tag(sibling, "RAG");
+          await rag.waitFor();
+          assert.equal(await tag(sibling, "Wiki").isChecked(), hold === "GET");
+          assert.equal(await rag.isDisabled(), true);
+          await rag.evaluate((el) => el.click());
+          assert.equal(await rag.isChecked(), true);
+          assert.equal(await tag(sibling, "Done").isEnabled(), true);
+          assert.equal(await page.locator('tr[data-row-id="r2"] .db-multi-options input').first().isEnabled(), true);
+        } finally {
+          release.resolve();
+        }
+        await page.locator(".db-retry-btn").waitFor();
+        assert.equal(await tag(sibling, "Wiki").isChecked(), true);
+        assert.equal(puts.length, 1);
+        const row = fixture.row("db1", "r1");
+        if (outcome === "conflict" || outcome === "newer refresh") {
+          row.rev = 3;
+          row.values.tags = outcome === "conflict" ? ["RAG"] : ["Wiki"];
+          fixture.db("db1").content_rev += 1;
+        }
+        if (outcome.endsWith("refresh")) {
+          await inspector.getByRole("button", { name: "Close row details" }).click();
+          const queried = page.waitForResponse("**/api/databases/db1/query");
+          await page.locator(".db-retry-btn").click();
+          await queried;
+          await page.locator(".db-query-loading").waitFor({ state: "hidden" });
+          await table.locator(".db-row-open-btn").click();
+          assert.equal(await tag(inspector, "Wiki").isChecked(), true);
+          assert.equal(await tag(inspector, "RAG").isChecked(), outcome === "equal refresh");
+          assert.equal(puts.length, 1);
+          return;
+        }
+        const saved = page.waitForResponse((res) =>
+          new URL(res.url()).pathname === rowPath && res.request().method() === "PUT");
+        await tag(sibling, "RAG").uncheck();
+        assert.equal((await saved).status(), outcome === "conflict" ? 409 : 200);
+        assert.deepEqual(puts[1], { values: { tags: ["Wiki"] }, expected_rev: 2, expected_db_rev: 1 });
+        if (outcome === "conflict") await page.locator(".db-conflict-banner").waitFor();
+        assert.deepEqual(fixture.row("db1", "r1").values.tags, outcome === "conflict" ? ["RAG"] : ["Wiki"]);
+        assert.equal(puts.length, 2);
+      });
+    });
+  }
+
+  await scenario("kanban failed reload retains grouped Done and inspector tags", async () => {
+    await withPage(browser, { width: 390 }, async ({ page, fixture, helpers }) => {
+      await helpers.openDatabaseByName("Roadmap");
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await page.getByRole("button", { name: "Group by" }).first().click();
+      await page.locator(".db-group-builder select").selectOption("done");
+      const card = page.locator('.db-card[data-row-id="r1"]');
+      const done = card.getByRole("checkbox", { name: "Done" });
+      const inspector = page.locator(".db-inspector");
+      await page.locator('.db-board-col[data-column="false"] .db-card[data-row-id="r1"]').waitFor();
+      const serve = fixture.serve;
       fixture.serve = async (route) => {
         const req = route.request();
-        const url = new URL(req.url());
-        if (failNextDetail && url.pathname === "/api/databases/db1" && req.method() === "GET") {
-          failNextDetail = false;
-          failedDetail = true;
+        if (req.method() === "GET" && new URL(req.url()).pathname === "/api/databases/db1") {
           return route.fulfill({ status: 503, json: { detail: "Reload failed" } });
         }
-        if (url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
-          putCount += 1;
-          if (putCount === 1) failNextDetail = true;
-        }
-        return origServe(route);
+        return serve(route);
       };
-      const r1Puts = () =>
-        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
-      const waitPuts = async (count) => {
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          if (r1Puts().length >= count) return;
-          await page.waitForTimeout(20);
-        }
-        throw new Error(`timed out waiting for PUT #${count}`);
-      };
-      const waitFailedDetail = async () => {
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          if (failedDetail) return;
-          await page.waitForTimeout(20);
-        }
-        throw new Error("timed out waiting for 503 detail failure");
-      };
-      return { origServe, r1Puts, waitPuts, waitFailedDetail };
-    };
-
-    // (a) table -> inspector
-    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
-      const { l, openDatabaseByName } = helpers;
-      const wrapper = makeWrapper(fixture, page);
-      await openDatabaseByName("Roadmap");
-      await l(".db-table tbody tr").first().waitFor();
-      await (await tagInputFor(page, 'tr[data-row-id="r1"]', "Wiki")).check();
-      await wrapper.waitPuts(1);
-      await wrapper.waitFailedDetail();
-      const first = wrapper.r1Puts()[0];
-      assert.deepEqual(first.body.values.tags, ["RAG", "Wiki"]);
-      assert.equal(first.body.expected_rev, 1);
-      await page.locator('tr[data-row-id="r1"] .db-row-open-btn').click();
-      await l(".db-inspector").waitFor();
-      await l(".db-inspector .db-multi-options").waitFor();
-      assert.equal(
-        await (await tagInputFor(page, ".db-inspector", "Wiki")).isChecked(),
-        true,
-        "inspector receives acknowledged Wiki after failed detail reload",
-      );
-      assert.equal(await (await tagInputFor(page, ".db-inspector", "RAG")).isChecked(), true);
-      await (await tagInputFor(page, ".db-inspector", "RAG")).uncheck();
-      await wrapper.waitPuts(2);
-      const second = wrapper.r1Puts()[1];
-      assert.equal(second.body.expected_rev, 2);
-      assert.deepEqual(second.body.values.tags, ["Wiki"], "inspector edit preserves acknowledged Wiki");
-      assert.deepEqual(fixture.row("db1", "r1").values.tags, ["Wiki"]);
-      assert.equal(await page.locator(".db-conflict-banner").count(), 0);
-    });
-
-    // (b) inspector -> table
-    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
-      const { l, openDatabaseByName } = helpers;
-      const wrapper = makeWrapper(fixture, page);
-      await openDatabaseByName("Roadmap");
-      await l(".db-table tbody tr").first().waitFor();
-      await page.locator('tr[data-row-id="r1"] .db-row-open-btn').click();
-      await l(".db-inspector").waitFor();
-      await l(".db-inspector .db-multi-options").waitFor();
-      await (await tagInputFor(page, ".db-inspector", "Wiki")).check();
-      await wrapper.waitPuts(1);
-      await wrapper.waitFailedDetail();
-      const first = wrapper.r1Puts()[0];
-      assert.deepEqual(first.body.values.tags, ["RAG", "Wiki"]);
-      assert.equal(first.body.expected_rev, 1);
-      await l(".db-inspector button[aria-label='Close row details']").click();
-      await l(".db-inspector").waitFor({ state: "hidden" });
-      assert.equal(
-        await (await tagInputFor(page, 'tr[data-row-id="r1"]', "Wiki")).isChecked(),
-        true,
-        "table receives acknowledged Wiki after inspector edit and failed reload",
-      );
-      await (await tagInputFor(page, 'tr[data-row-id="r1"]', "RAG")).uncheck();
-      await wrapper.waitPuts(2);
-      const second = wrapper.r1Puts()[1];
-      assert.equal(second.body.expected_rev, 2);
-      assert.deepEqual(second.body.values.tags, ["Wiki"], "table edit preserves acknowledged Wiki");
-      assert.deepEqual(fixture.row("db1", "r1").values.tags, ["Wiki"]);
-      assert.equal(await page.locator(".db-conflict-banner").count(), 0);
-    });
-
-    // (c) fresh newer-rev refresh clears the retained acknowledged entry without extra writes.
-    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
-      const { l, openDatabaseByName } = helpers;
-      const wrapper = makeWrapper(fixture, page);
-      await openDatabaseByName("Roadmap");
-      await l(".db-table tbody tr").first().waitFor();
-      await (await tagInputFor(page, 'tr[data-row-id="r1"]', "Wiki")).check();
-      await wrapper.waitPuts(1);
-      await wrapper.waitFailedDetail();
-      await l(".db-retry-btn").waitFor();
-      assert.equal(
-        await (await tagInputFor(page, 'tr[data-row-id="r1"]', "Wiki")).isChecked(),
-        true,
-        "retained Wiki remains visible before refresh",
-      );
-      const row = fixture.row("db1", "r1");
-      row.values.tags = ["Wiki"];
-      row.rev = 3;
-      fixture.db("db1").content_rev += 1;
-      fixture.serve = wrapper.origServe;
-      await l(".db-retry-btn").click();
-      await page.waitForFunction(() => {
-        const labels = [...document.querySelectorAll('tr[data-row-id="r1"] .db-multi-options label')];
-        const rag = labels.find((el) => el.textContent.trim() === "RAG")?.querySelector("input");
-        const wiki = labels.find((el) => el.textContent.trim() === "Wiki")?.querySelector("input");
-        return Boolean(rag && !rag.checked && wiki && wiki.checked);
-      });
-      await page.waitForTimeout(120);
-      assert.equal(wrapper.r1Puts().length, 1, "newer-rev refresh sends no extra PUT");
-      assert.deepEqual(fixture.row("db1", "r1").values.tags, ["Wiki"]);
+      for (const value of [true, false]) {
+        await done.click();
+        await page.locator(`.db-board-col[data-column="${value}"] .db-card[data-row-id="r1"]`).waitFor();
+        await page.locator(".db-retry-btn").waitFor();
+        assert.equal(await done.isChecked(), value);
+        assert.equal(await card.locator(".db-card-move").inputValue(), String(value));
+        await card.locator(".db-card-details-btn").click();
+        assert.equal(await inspector.getByRole("checkbox", { name: "Done" }).isChecked(), value);
+        if (value) await inspector.getByRole("button", { name: "Close row details" }).click();
+      }
+      const reload = page.waitForResponse((res) => new URL(res.url()).pathname === "/api/databases/db1");
+      await inspector.getByRole("checkbox", { name: "Wiki" }).check();
+      assert.equal((await reload).status(), 503);
+      await card.locator('[data-prop="tags"]').getByText("Wiki", { exact: true }).waitFor();
+      assert.equal(await card.locator('[data-prop="tags"]').getByText("RAG", { exact: true }).isVisible(), true);
+      const puts = fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+      assert.deepEqual(puts.map((m) => m.body), [
+        { values: { done: true }, expected_rev: 1, expected_db_rev: 1 },
+        { values: { done: false }, expected_rev: 2, expected_db_rev: 1 },
+        { values: { tags: ["RAG", "Wiki"] }, expected_rev: 3, expected_db_rev: 1 },
+      ]);
     });
   });
 
