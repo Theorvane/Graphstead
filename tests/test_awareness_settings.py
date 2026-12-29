@@ -12,7 +12,7 @@ import unittest
 import uuid
 from unittest.mock import MagicMock, patch
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from app import access, awareness_api, workspace_api
@@ -20,6 +20,7 @@ from app.access import AccessScope
 from app.collaboration_awareness import (
     AwarenessActor,
     AwarenessConfig,
+    AwarenessError,
     AuthorizationDecision,
     EphemeralAwarenessRegistry,
 )
@@ -36,41 +37,52 @@ except ModuleNotFoundError:
 class AwarenessSettingsValidationUnit(unittest.TestCase):
     def setUp(self):
         app = FastAPI()
-        scope = MagicMock()
+        self.scope = MagicMock()
         awareness_api.register_awareness_api(
             app,
-            lambda: {"scope": scope},
-            lambda: {"scope": scope},
+            lambda: {"scope": self.scope},
+            lambda: {"scope": self.scope},
         )
-        self.routes = {r.name: r.endpoint for r in app.routes}
-        self.scope = scope
+        self.client = TestClient(app)
+        self.addCleanup(self.client.close)
 
     def test_put_rejects_invalid_payloads_before_any_mutation(self):
         invalid_bodies = (
-            {},
-            {"opt_out": 1},
-            {"opt_out": 0},
-            {"opt_out": "true"},
-            {"opt_out": "false"},
-            {"opt_out": None},
-            {"opt_out": []},
-            {"opt_out": True, "extra": False},
-            {"opt_out": False, "user_id": "00000000-0000-0000-0000-000000000099"},
-            ["not", "an", "object"],
+            b"",
+            b"{",
+            b'{"opt_out":',
+            b'\xff{"opt_out":true}',
+            b"1",
+            b'"yes"',
+            b"[]",
+            b"null",
+            b"true",
+            b"{}",
+            b'{"opt_out": 0}',
+            b'{"opt_out": 1}',
+            b'{"opt_out": "true"}',
+            b'{"opt_out": "false"}',
+            b'{"opt_out": null}',
+            b'{"opt_out": 1.0}',
+            b'{"opt_out": true, "extra": false}',
+            b'{"opt_out": false, "user_id": "00000000-0000-0000-0000-000000000099"}',
         )
         with patch.object(
             awareness_api,
             "mutation",
             side_effect=AssertionError("mutation must not run for invalid payload"),
         ):
-            for body in invalid_bodies:
-                with self.subTest(body=body):
-                    with self.assertRaises(HTTPException) as caught:
-                        self.routes["update_awareness_settings"](body, {"scope": self.scope})
-                    self.assertEqual(caught.exception.status_code, 400)
+            for raw in invalid_bodies:
+                with self.subTest(raw=raw):
+                    response = self.client.put(
+                        "/api/settings/awareness",
+                        content=raw,
+                        headers={"content-type": "application/json"},
+                    )
+                    self.assertEqual(response.status_code, 400)
                     self.assertEqual(
-                        caught.exception.detail,
-                        "Invalid awareness settings request",
+                        response.json(),
+                        {"detail": "Invalid awareness settings request"},
                     )
         self.scope.authenticate.assert_not_called()
 
@@ -348,27 +360,96 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
                 stored = {str(row["user_id"]): row["opt_out"] for row in rows}
                 self.assertEqual(stored, {self.alice_id: False, self.bob_id: True})
 
-    def test_opt_out_true_immediately_purges_registry_across_tabs(self):
-        class AllowEditors:
-            def __call__(self, request):
-                return AuthorizationDecision(
-                    allowed=True,
-                    can_read=True,
-                    can_write=True,
-                    role="editor",
-                    session_active=True,
-                    access_version=1,
+    def test_put_malformed_and_non_object_json_returns_400(self):
+        with patch.object(access, "db", lambda: self.db().connection):
+            alice_client, alice_headers = self.client_for(self.alice_id, "csrf-alice")
+            raw_bodies = (
+                b"",
+                b"{",
+                b'{"opt_out":',
+                b"\xff{\"opt_out\":true}",
+                b"1",
+                b'"yes"',
+                b"[]",
+                b"null",
+                b"true",
+                b"{}",
+                b'{"opt_out": 0}',
+                b'{"opt_out": 1}',
+                b'{"opt_out": "true"}',
+                b'{"opt_out": "false"}',
+                b'{"opt_out": null}',
+                b'{"opt_out": 1.0}',
+                b'{"opt_out": true, "extra": false}',
+                b'{"opt_out": true, "display_name": "Alice Secret"}',
+            )
+            for raw in raw_bodies:
+                with self.subTest(raw=raw):
+                    response = alice_client.put(
+                        "/api/settings/awareness",
+                        content=raw,
+                        headers={**alice_headers, "content-type": "application/json"},
+                    )
+                    self.assertEqual(response.status_code, 400)
+                    self.assertEqual(
+                        response.json(),
+                        {"detail": "Invalid awareness settings request"},
+                    )
+                    for leaked in ("Alice Secret", "Bob Secret", self.alice_id, self.bob_id):
+                        self.assertNotIn(leaked, response.text)
+            with self.db() as c:
+                self.assertEqual(
+                    c.execute(
+                        "SELECT count(*) AS n FROM user_awareness_preferences"
+                    ).fetchone()["n"],
+                    0,
                 )
 
-        registry = EphemeralAwarenessRegistry(
-            AllowEditors(),
-            config=AwarenessConfig(enabled=True),
-        )
+    def test_opt_out_true_immediately_purges_registry_across_tabs(self):
         workspace_id = DEFAULT
         note_one = self.nid
         note_two = str(uuid.uuid4())
         epoch_one = str(uuid.uuid4())
         epoch_two = str(uuid.uuid4())
+        grants = {
+            (note_one, epoch_one, self.alice_id): ("editor", True),
+            (note_two, epoch_two, self.alice_id): ("editor", True),
+            (note_one, epoch_one, self.bob_id): ("editor", True),
+        }
+
+        class StrictAuthorizer:
+            def __call__(self, request):
+                if request.user_id == "viewer-user":
+                    return AuthorizationDecision(
+                        allowed=True,
+                        can_read=True,
+                        can_write=False,
+                        role="viewer",
+                        session_active=True,
+                        access_version=1,
+                    )
+                role, can_write = grants.get(
+                    (request.note_id, request.epoch, request.user_id), ("none", False)
+                )
+                if role == "none":
+                    return AuthorizationDecision(
+                        allowed=False,
+                        session_active=True,
+                        access_version=1,
+                    )
+                return AuthorizationDecision(
+                    allowed=True,
+                    can_read=True,
+                    can_write=can_write,
+                    role=role,
+                    session_active=True,
+                    access_version=1,
+                )
+
+        registry = EphemeralAwarenessRegistry(
+            StrictAuthorizer(),
+            config=AwarenessConfig(enabled=True),
+        )
 
         def actor(user_id, note_id, epoch, session_id, connection_id, display_name):
             return AwarenessActor(
@@ -420,7 +501,8 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
             lambda: {"scope": self.alice},
             registry=registry,
         )
-        routes = {r.name: r.endpoint for r in app.routes}
+        client = TestClient(app)
+        self.addCleanup(client.close)
         observed_lock_free = []
         original_opt_out = registry.opt_out
 
@@ -433,11 +515,10 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
             return original_opt_out(actor_arg)
 
         with patch.object(registry, "opt_out", side_effect=observe_purge):
-            result = routes["update_awareness_settings"](
-                {"opt_out": True}, {"scope": self.alice}
-            )
+            result = client.put("/api/settings/awareness", json={"opt_out": True})
+        self.assertEqual(result.status_code, 200)
         self.assertEqual(
-            result,
+            result.json(),
             {"opt_out": True, "deployment_enabled": False, "scope": "editors_only"},
         )
         # POLICY_LOCK was released before the registry purge hook ran.
@@ -446,6 +527,9 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(registry.active_count(), 1)
         self.assertEqual(len(registry.read_snapshot(bob_note_one)["participants"]), 1)
         self.assertTrue(registry.get_preference(alice_tab_one_note_one).opt_out)
+        with self.assertRaises(AwarenessError) as blocked:
+            registry.publish(alice_tab_one_note_one, frame(epoch_one, 5))
+        self.assertEqual(blocked.exception.code, "consent_required")
         with self.db() as c:
             self.assertTrue(
                 c.execute(
@@ -455,15 +539,47 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
             )
 
         with patch.object(registry, "opt_out") as purge_mock:
-            back_on = routes["update_awareness_settings"](
-                {"opt_out": False}, {"scope": self.alice}
-            )
+            back_on = client.put("/api/settings/awareness", json={"opt_out": False})
+        self.assertEqual(back_on.status_code, 200)
         self.assertEqual(
-            back_on,
+            back_on.json(),
             {"opt_out": False, "deployment_enabled": False, "scope": "editors_only"},
         )
         purge_mock.assert_not_called()
-        self.assertEqual(registry.active_count(), 1)
+        self.assertFalse(registry.get_preference(alice_tab_one_note_one).opt_out)
+        republished = registry.publish(alice_tab_one_note_one, frame(epoch_one, 5))
+        self.assertEqual(republished.action, "upsert")
+        self.assertEqual(registry.active_count(), 2)
+
+        viewer = actor(
+            "viewer-user", note_one, epoch_one, "viewer-session", "viewer-tab", "Viewer"
+        )
+        with self.assertRaises(AwarenessError) as denied:
+            registry.publish(viewer, frame(epoch_one, 6))
+        self.assertEqual(denied.exception.code, "forbidden_viewer")
+
+        disabled_registry = EphemeralAwarenessRegistry(
+            StrictAuthorizer(),
+            config=AwarenessConfig(),
+        )
+        disabled_app = FastAPI()
+        awareness_api.register_awareness_api(
+            disabled_app,
+            lambda: {"scope": self.alice},
+            lambda: {"scope": self.alice},
+            registry=disabled_registry,
+        )
+        disabled_client = TestClient(disabled_app)
+        self.addCleanup(disabled_client.close)
+        disabled_put = disabled_client.put(
+            "/api/settings/awareness", json={"opt_out": False}
+        )
+        self.assertEqual(disabled_put.status_code, 200)
+        self.assertFalse(disabled_put.json()["deployment_enabled"])
+        self.assertFalse(disabled_registry.enabled)
+        with self.assertRaises(AwarenessError) as disabled:
+            disabled_registry.publish(alice_tab_one_note_one, frame(epoch_one, 7))
+        self.assertEqual(disabled.exception.code, "awareness_disabled")
 
 
 if __name__ == "__main__":
