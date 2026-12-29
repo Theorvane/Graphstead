@@ -9,7 +9,7 @@ roles, ancestry, grants, link scopes/expiry and MCP delegation coverage.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timezone
+from datetime import datetime, timezone
 from uuid import UUID
 
 from .artifact_service import MAX_NODES, MAX_SOURCES, RULE, SCHEMA
@@ -561,3 +561,354 @@ def review_adoption_audience(
         declassification_required=declassification_required,
         summary=summary,
     )
+
+
+def channel_key(channel: object):
+    """Stable identity for a channel snapshot or live channel."""
+    if not isinstance(channel, dict):
+        return None
+    kind = channel.get('kind')
+    if kind == 'share_link':
+        link_id = channel.get('link_id')
+        return ('share_link', str(link_id)) if link_id is not None else None
+    if kind == 'mcp_delegation':
+        token_id = channel.get('token_id')
+        return ('mcp_delegation', str(token_id)) if token_id is not None else None
+    return None
+
+
+def channels_by_key(items):
+    if not isinstance(items, list):
+        return None
+    result = {}
+    for item in items:
+        key = channel_key(item)
+        if key is None:
+            return None
+        result[key] = item
+    return result
+
+
+def _expiry_value(value):
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value.astimezone(timezone.utc)
+    if isinstance(value, str):
+        try:
+            parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+        except ValueError:
+            return False
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    return False
+
+
+def _expiry_within(current, allowed):
+    current_expiry = _expiry_value(current)
+    allowed_expiry = _expiry_value(allowed)
+    if current_expiry is False or allowed_expiry is False:
+        return False
+    if allowed_expiry is None:
+        return True
+    if current_expiry is None:
+        return False
+    return current_expiry <= allowed_expiry
+
+
+def channel_within(current, allowed):
+    """True when the current channel capability is no broader than allowed."""
+    if not isinstance(current, dict) or not isinstance(allowed, dict):
+        return False
+    if channel_key(current) is None or channel_key(current) != channel_key(allowed):
+        return False
+    kind = current.get('kind')
+    if current.get('scope_type') != allowed.get('scope_type'):
+        return False
+    current_role = _ROLE_RANK.get(current.get('role'))
+    allowed_role = _ROLE_RANK.get(allowed.get('role'))
+    if current_role is None or allowed_role is None or current_role > allowed_role:
+        return False
+    if not _expiry_within(current.get('expires'), allowed.get('expires')):
+        return False
+    if kind == 'share_link':
+        return (
+            current.get('access_mode') == allowed.get('access_mode')
+            and (current.get('access_mode') != 'public_read'
+                 or current.get('role') == 'viewer')
+        )
+    if kind == 'mcp_delegation':
+        current_scopes = current.get('scopes')
+        allowed_scopes = allowed.get('scopes')
+        if not isinstance(current_scopes, list) or not isinstance(allowed_scopes, list):
+            return False
+        if not set(current_scopes) <= set(allowed_scopes):
+            return False
+        current_allow = current.get('note_allowlist')
+        allowed_allow = allowed.get('note_allowlist')
+        if allowed_allow is None:
+            if current_allow is not None and not isinstance(current_allow, list):
+                return False
+        else:
+            if not isinstance(allowed_allow, list) or not isinstance(current_allow, list):
+                return False
+            if not set(current_allow) <= set(allowed_allow):
+                return False
+        for field in ('issuer_id', 'token_workspace_id'):
+            if (
+                field in allowed and field in current
+                and str(current[field]) != str(allowed[field])
+            ):
+                return False
+        return True
+    return False
+
+
+def live_audience(c, workspace_id: str, focus_ids) -> dict:
+    """Compute live readers, writers and channels for the requested notes.
+
+    Mirrors the adoption review semantics against the current database state,
+    without exposing hidden identities or bearer tokens.
+    """
+    wid = str(workspace_id)
+    focus = tuple(dict.fromkeys(str(nid) for nid in focus_ids))
+    if not focus:
+        return {}
+
+    notes = {}
+    for row in c.execute(
+        'SELECT id,parent_id,restricted,deleted FROM notes WHERE workspace_id=%s',
+        (wid,),
+    ).fetchall():
+        notes[str(row['id'])] = {
+            'parent_id': str(row['parent_id']) if row['parent_id'] else None,
+            'restricted': bool(row['restricted']),
+            'deleted': bool(row['deleted']),
+        }
+
+    members = {}
+    for row in c.execute(
+        '''SELECT m.user_id,m.role FROM workspace_members m
+           JOIN app_users u ON u.id=m.user_id
+           WHERE m.workspace_id=%s AND NOT u.disabled''',
+        (wid,),
+    ).fetchall():
+        role = row['role']
+        if role in _ROLE_RANK:
+            members[str(row['user_id'])] = role
+
+    groups = {}
+    for row in c.execute(
+        'SELECT group_id,user_id FROM group_members WHERE workspace_id=%s',
+        (wid,),
+    ).fetchall():
+        groups.setdefault(str(row['user_id']), set()).add(str(row['group_id']))
+
+    grants: dict[str, set[tuple[str, str]]] = {}
+    for row in c.execute(
+        '''SELECT g.note_id,g.subject_kind,g.subject_id FROM note_grants g
+           JOIN notes n ON n.id=g.note_id
+           WHERE n.workspace_id=%s''',
+        (wid,),
+    ).fetchall():
+        kind = row['subject_kind']
+        if kind in ('user', 'group'):
+            grants.setdefault(str(row['note_id']), set()).add(
+                (kind, str(row['subject_id']))
+            )
+
+    shares: dict[tuple[str, str], str] = {}
+    for row in c.execute(
+        '''SELECT s.note_id,s.user_id,s.role FROM note_shares s
+           JOIN notes n ON n.id=s.note_id
+           JOIN app_users u ON u.id=s.user_id
+           WHERE n.workspace_id=%s AND NOT n.deleted AND NOT u.disabled''',
+        (wid,),
+    ).fetchall():
+        role = row['role']
+        if role in ('viewer', 'editor'):
+            shares[(str(row['note_id']), str(row['user_id']))] = role
+
+    channels: dict[str, list[dict]] = {nid: [] for nid in focus}
+    for row in c.execute(
+        '''SELECT id,scope_type,note_id,access_mode,role,expires
+           FROM share_links
+           WHERE workspace_id=%s AND NOT revoked AND (expires IS NULL OR expires>now())
+           ORDER BY id''',
+        (wid,),
+    ).fetchall():
+        scope_type = row['scope_type']
+        access_mode = row['access_mode']
+        role = row['role']
+        if (
+            scope_type not in ('note', 'workspace')
+            or access_mode not in ('public_read', 'invite')
+            or role not in ('viewer', 'editor')
+            or (access_mode == 'public_read' and role != 'viewer')
+        ):
+            continue
+        link_id = str(row['id'])
+        expires = _iso(row['expires'])
+        scoped_note = str(row['note_id']) if row['note_id'] else None
+        for nid in focus:
+            if scope_type == 'note':
+                covered = scoped_note == nid and _live_path(
+                    notes, nid, require_unrestricted=False
+                )
+            else:
+                covered = _live_path(notes, nid, require_unrestricted=True)
+            if covered:
+                channels[nid].append({
+                    'kind': 'share_link',
+                    'link_id': link_id,
+                    'scope_type': scope_type,
+                    'access_mode': access_mode,
+                    'role': role,
+                    'expires': expires,
+                })
+
+    token_rows = c.execute(
+        '''SELECT t.id,t.workspace_id,t.issuer_id,t.note_ids,t.scopes,t.scope_type,t.expires
+           FROM mcp_tokens t
+           JOIN app_users u ON u.id=t.issuer_id AND NOT u.disabled
+           JOIN workspace_members m
+             ON m.workspace_id=t.workspace_id AND m.user_id=t.issuer_id
+           WHERE NOT t.revoked AND t.expires>now()
+             AND (t.workspace_id=%s OR (t.scope_type='notes' AND t.note_ids && %s::uuid[]))
+           ORDER BY t.id''',
+        (wid, list(focus)),
+    ).fetchall()
+    token_defs = []
+    for row in token_rows:
+        scope_type = row['scope_type']
+        scopes = row['scopes']
+        if (
+            scope_type not in ('notes', 'workspace')
+            or not isinstance(scopes, list)
+            or any(type(item) is not str for item in scopes)
+        ):
+            continue
+        known_scopes = sorted({item for item in scopes if item in _MCP_SCOPES})
+        unknown_scopes = sorted({item for item in scopes if item not in _MCP_SCOPES})
+        if not known_scopes:
+            continue
+        note_allowlist = None
+        if scope_type == 'notes':
+            raw_ids = row['note_ids']
+            if not isinstance(raw_ids, list):
+                continue
+            note_allowlist = tuple(str(item) for item in raw_ids)
+        token_defs.append({
+            'token_id': str(row['id']),
+            'workspace_id': str(row['workspace_id']),
+            'issuer_id': str(row['issuer_id']),
+            'scope_type': scope_type,
+            'scopes': known_scopes,
+            'unknown_scopes': unknown_scopes,
+            'note_allowlist': note_allowlist,
+            'expires': _iso(row['expires']),
+        })
+
+    reader_sets: dict[str, set[str]] = {}
+    writer_sets: dict[str, set[str]] = {}
+    detail_sets: dict[str, dict] = {}
+    for nid in focus:
+        node = notes.get(nid)
+        if not node or node['deleted']:
+            reader_sets[nid] = set()
+            writer_sets[nid] = set()
+            detail_sets[nid] = {'share_roles': {}, 'path': []}
+            continue
+        path, valid_path = _path_entries(notes, grants, nid)
+        ancestors = [
+            {
+                'restricted': entry['restricted'],
+                'subjects': grants.get(entry['note_id'], set()),
+            }
+            for entry in path
+        ]
+        candidates = set(members)
+        candidates.update(uid for (share_note, uid) in shares if share_note == nid)
+        readers: set[str] = set()
+        writers: set[str] = set()
+        for uid in candidates:
+            member_role = members.get(uid)
+            share_role = shares.get((nid, uid))
+            user_groups = groups.get(uid, set())
+            workspace_read = False
+            workspace_write = False
+            if member_role:
+                if member_role == 'owner':
+                    if permits('owner', uid, user_groups, [], 'read'):
+                        workspace_read = True
+                        workspace_write = permits('owner', uid, user_groups, [], 'write')
+                elif valid_path and permits(member_role, uid, user_groups, ancestors, 'read'):
+                    workspace_read = True
+                    workspace_write = permits(member_role, uid, user_groups, ancestors, 'write')
+            share_read = share_role in ('viewer', 'editor')
+            share_write = share_role == 'editor'
+            if workspace_read or share_read:
+                readers.add(uid)
+            if workspace_write or share_write:
+                writers.add(uid)
+        reader_sets[nid] = readers
+        writer_sets[nid] = writers
+        detail_sets[nid] = {
+            'share_roles': {
+                uid: role for (share_note, uid), role in shares.items()
+                if share_note == nid
+            },
+            'path': path,
+        }
+
+    for token in token_defs:
+        issuer_id = token['issuer_id']
+        covered_ids = []
+        for nid in focus:
+            node = notes.get(nid)
+            if not node or node['deleted']:
+                continue
+            if token['scope_type'] == 'workspace':
+                covered = (
+                    token['workspace_id'] == wid
+                    and issuer_id in reader_sets[nid]
+                )
+            else:
+                allowlist = token['note_allowlist'] or ()
+                if token['workspace_id'] == wid:
+                    issuer_reads = issuer_id in reader_sets[nid]
+                else:
+                    issuer_reads = (nid, issuer_id) in shares
+                covered = nid in allowlist and issuer_reads
+            if covered:
+                covered_ids.append(nid)
+        if token['unknown_scopes']:
+            continue
+        for nid in covered_ids:
+            channels[nid].append({
+                'kind': 'mcp_delegation',
+                'token_id': token['token_id'],
+                'token_workspace_id': token['workspace_id'],
+                'issuer_id': issuer_id,
+                'scope_type': token['scope_type'],
+                'role': 'viewer',
+                'scopes': list(token['scopes']),
+                'note_allowlist': (
+                    list(token['note_allowlist'])
+                    if token['note_allowlist'] is not None else None
+                ),
+                'expires': token['expires'],
+            })
+
+    result = {}
+    for nid in focus:
+        result[nid] = {
+            'readers': reader_sets[nid],
+            'writers': writer_sets[nid],
+            'channels': channels_by_key(channels[nid]) or {},
+            'share_roles': detail_sets[nid]['share_roles'],
+        }
+    return result

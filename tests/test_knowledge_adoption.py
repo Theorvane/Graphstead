@@ -21,6 +21,7 @@ import uuid
 from unittest.mock import patch
 
 import httpx
+from fastapi import HTTPException
 from fastapi.staticfiles import StaticFiles
 from psycopg.errors import CheckViolation
 
@@ -39,7 +40,12 @@ from app.knowledge_artifacts import (
     _compute_adoption_diff,
 )
 from app.migrations import migrate
-from app.workspace_migration import DEFAULT, OWNER, POLICY_LOCK
+from app.workspace_migration import (
+    CONTINUING_POLICY_DETAIL,
+    DEFAULT,
+    OWNER,
+    POLICY_LOCK,
+)
 
 try:
     import test_knowledge_sql as fixture
@@ -2437,6 +2443,489 @@ class KnowledgeAdoptionReviewRound2(_AdoptionFixture):
         )
         self.assertNotIn('Access changed; retry request', response.text)
         self.assertEqual(response.headers['cache-control'], 'no-store')
+
+
+class KnowledgeAdoptionContinuingPolicy(_AdoptionFixture):
+    def http_module(self):
+        module = self.http_fixture()
+        from app import share_links, workspace_api
+
+        self.patches.enter_context(patch.object(share_links, 'db', self.db))
+        self.patches.enter_context(patch.object(workspace_api, 'db', self.db))
+        return module
+
+    def call(self, module, headers, method, path, body=None):
+        async def send():
+            transport = httpx.ASGITransport(app=module.app)
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url='https://fixture.invalid',
+                headers=headers,
+            ) as client:
+                return await client.request(method, path, json=body)
+
+        return asyncio.run(send())
+
+    def confirm_adoption(self, source_ids, target, *, declassification=False):
+        artifact = self.publish_artifact(source_ids)
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertEqual(
+                proposal['declassification_required'],
+                declassification,
+            )
+            result = adoption.confirm(
+                self.confirm_body(
+                    artifact['id'],
+                    target,
+                    proposal['confirmation_digest'],
+                    1,
+                    audience_diff_digest=proposal['audience_diff_digest'],
+                    declassification_confirmed=declassification,
+                ),
+                self.scope,
+            )
+        self.assertEqual(result['revision'], 2)
+        return artifact, result
+
+    def test_normal_note_acl_mutations_unchanged_without_receipt(self):
+        module = self.http_module()
+        headers = self.create_session()
+        viewer = self.add_user(role='viewer', username='normal-viewer@example.invalid')
+        note = store.save('Normal Note', '# Normal\nBody', scope=self.scope)
+        viewer_scope = AccessScope(Principal(viewer, DEFAULT))
+        self.assertIn(note, viewer_scope.ids())
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{note}/permissions',
+            {'restricted': True, 'parent_id': None, 'grants': []},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(note, viewer_scope.ids())
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{note}/permissions',
+            {
+                'restricted': True,
+                'parent_id': None,
+                'grants': [{'subject_kind': 'user', 'subject_id': viewer}],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(note, viewer_scope.ids())
+        response = self.call(
+            module, headers, 'POST', f'/api/notes/{note}/share-links',
+            {'access_mode': 'public_read'},
+        )
+        self.assertEqual(response.status_code, 200)
+        link = response.json()
+        response = self.call(
+            module, headers, 'DELETE', f'/api/notes/{note}/share-links/{link["id"]}',
+        )
+        self.assertEqual(response.status_code, 200)
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{note}/parent', {'parent_id': None},
+        )
+        self.assertEqual(response.status_code, 200)
+        with self.db() as c:
+            self.assertEqual(
+                c.execute(
+                    'SELECT count(*) AS n FROM knowledge_adoption_confirmations'
+                ).fetchone()['n'],
+                0,
+            )
+
+    def test_source_narrowing_quarantines_unauthorized_reader_without_blocking(self):
+        from app import read_service
+
+        module = self.http_module()
+        headers = self.create_session()
+        editor_id, editor = self.add_editor()
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        self.grant_note(source, 'user', editor_id)
+        self.confirm_adoption([source], target)
+        self.assertIn(target, editor.ids())
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{source}/permissions',
+            {'restricted': True, 'parent_id': None, 'grants': []},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(target, editor.ids())
+        self.assertIn(target, self.scope.ids())
+        with self.assertRaises(HTTPException) as caught:
+            read_service.read_note(target, editor)
+        self.assertEqual(caught.exception.status_code, 404)
+        self.assertEqual(str(read_service.read_note(target, self.scope)['id']), target)
+
+    def test_source_deletion_quarantines_unauthorized_reader_without_blocking(self):
+        module = self.http_module()
+        headers = self.create_session()
+        editor_id, editor = self.add_editor()
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        self.grant_note(source, 'user', editor_id)
+        self.confirm_adoption([source], target)
+        self.assertIn(target, editor.ids())
+        response = self.call(
+            module, headers, 'DELETE', f'/api/notes/{source}', {'rev': 1},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(target, editor.ids())
+        self.assertIn(target, self.scope.ids())
+
+    def test_source_narrowing_keeps_confirmed_added_reader_unaffected(self):
+        viewer = self.add_user(role='viewer', username='confirmed-viewer@example.invalid')
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        self.restrict_note(target)
+        self.grant_note(target, 'user', viewer)
+        self.confirm_adoption([source], target, declassification=True)
+        viewer_scope = AccessScope(Principal(viewer, DEFAULT))
+        self.assertIn(target, viewer_scope.ids())
+        with self.db() as c:
+            c.execute('UPDATE notes SET deleted=true WHERE id=%s', (source,))
+        self.assertIn(target, viewer_scope.ids())
+        self.assertIn(target, self.scope.ids())
+
+    def test_new_workspace_member_widening_rejected_409_sanitized(self):
+        module = self.http_module()
+        headers = self.create_session()
+        editor_id, _editor = self.add_editor()
+        newbie = self.add_user(role=None, username='hidden-newbie@example.invalid', display_name='Hidden Newbie')
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        self.grant_note(source, 'user', editor_id)
+        self.confirm_adoption([source], target)
+        before = self.snapshot()
+        response = self.call(
+            module, headers, 'PUT', f'/api/workspace/members/{newbie}',
+            {'role': 'viewer'},
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {'detail': CONTINUING_POLICY_DETAIL})
+        for marker in (
+            newbie, 'hidden-newbie@example.invalid', 'Hidden Newbie',
+            'Synthetic Target', source, target,
+        ):
+            self.assertNotIn(marker, response.text)
+        self.assertEqual(self.snapshot(), before)
+        with self.db() as c:
+            self.assertIsNone(c.execute(
+                'SELECT 1 FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                (DEFAULT, newbie),
+            ).fetchone())
+
+    def test_group_membership_widening_rejected_409(self):
+        module = self.http_module()
+        headers = self.create_session()
+        editor_id, _editor = self.add_editor()
+        newbie = self.add_user(role='viewer', username='group-newbie@example.invalid')
+        group = self.add_group([editor_id])
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        self.grant_note(source, 'user', editor_id)
+        self.restrict_note(target)
+        self.grant_note(target, 'group', group)
+        self.confirm_adoption([source], target)
+        response = self.call(
+            module, headers, 'PUT', f'/api/workspace/groups/{group}',
+            {'user_ids': [editor_id, newbie]},
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {'detail': CONTINUING_POLICY_DETAIL})
+        with self.db() as c:
+            members = {
+                str(row['user_id']) for row in c.execute(
+                    'SELECT user_id FROM group_members WHERE group_id=%s', (group,),
+                ).fetchall()
+            }
+        self.assertEqual(members, {editor_id})
+
+    def test_target_grant_widening_rejected_409(self):
+        module = self.http_module()
+        headers = self.create_session()
+        editor_id, _editor = self.add_editor()
+        newbie = self.add_user(role='viewer', username='grant-newbie@example.invalid')
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        self.grant_note(source, 'user', editor_id)
+        self.restrict_note(target)
+        self.grant_note(target, 'user', editor_id)
+        self.confirm_adoption([source], target)
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{target}/permissions',
+            {
+                'restricted': True,
+                'parent_id': None,
+                'grants': [
+                    {'subject_kind': 'user', 'subject_id': editor_id},
+                    {'subject_kind': 'user', 'subject_id': newbie},
+                ],
+            },
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {'detail': CONTINUING_POLICY_DETAIL})
+        with self.db() as c:
+            grants = {
+                str(row['subject_id']) for row in c.execute(
+                    'SELECT subject_id FROM note_grants WHERE note_id=%s', (target,),
+                ).fetchall()
+            }
+        self.assertEqual(grants, {editor_id})
+
+    def test_share_link_creation_widening_rejected_409(self):
+        module = self.http_module()
+        headers = self.create_session()
+        editor_id, _editor = self.add_editor()
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        self.grant_note(source, 'user', editor_id)
+        self.confirm_adoption([source], target)
+        for path, body in (
+            (f'/api/notes/{target}/share-links', {'access_mode': 'public_read'}),
+            (f'/api/notes/{target}/share-links', {'access_mode': 'invite', 'role': 'viewer'}),
+            ('/api/workspace/share-links', {'access_mode': 'public_read'}),
+        ):
+            response = self.call(module, headers, 'POST', path, body)
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {'detail': CONTINUING_POLICY_DETAIL})
+            self.assertNotIn(target, response.text)
+            self.assertNotIn('Synthetic Target', response.text)
+        with self.db() as c:
+            self.assertEqual(
+                c.execute('SELECT count(*) AS n FROM share_links').fetchone()['n'],
+                0,
+            )
+
+    def test_tree_move_into_broader_parent_rejected_and_narrowing_allowed(self):
+        module = self.http_module()
+        headers = self.create_session()
+        editor_id, editor = self.add_editor()
+        newbie = self.add_user(role='viewer', username='move-newbie@example.invalid')
+        source = self.nid
+        parent = store.save('Restricted Parent', '# Parent', scope=self.scope)
+        target = store.save('Move Target', '# Move', scope=self.scope, parent_id=parent)
+        self.restrict_note(parent)
+        self.grant_note(parent, 'user', editor_id)
+        self.restrict_note(source)
+        self.grant_note(source, 'user', editor_id)
+        self.confirm_adoption([source], target)
+        self.assertIn(target, editor.ids())
+        broader = store.save('Broader Parent', '# Broader', scope=self.scope)
+        self.restrict_note(broader)
+        self.grant_note(broader, 'user', editor_id)
+        self.grant_note(broader, 'user', newbie)
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{target}/parent',
+            {'parent_id': broader},
+        )
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json(), {'detail': CONTINUING_POLICY_DETAIL})
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{target}/parent',
+            {'parent_id': None},
+        )
+        self.assertEqual(response.status_code, 409)
+        with self.db() as c:
+            self.assertEqual(
+                str(c.execute('SELECT parent_id FROM notes WHERE id=%s', (target,)).fetchone()['parent_id']),
+                parent,
+            )
+        narrower = store.save('Owner Parent', '# Narrow', scope=self.scope)
+        self.restrict_note(narrower)
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{target}/parent',
+            {'parent_id': narrower},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(target, editor.ids())
+        self.assertIn(target, self.scope.ids())
+
+    def test_public_link_quarantined_after_source_narrowing_and_expiry(self):
+        module = self.http_module()
+        headers = self.create_session()
+        source = self.nid
+        marker = 'ADOPTED-TARGET-PUBLIC-MARKER-7741'
+        target = self.create_target(
+            title='Adopted Public Target',
+            body='# Target\n' + marker + '\n',
+        )
+        workspace_link = self.add_share_link(
+            scope_type='workspace', access_mode='public_read',
+        )
+        self.confirm_adoption([source], target)
+        response = self.call(
+            module, headers, 'GET', f'/api/public/share/{workspace_link["token"]}',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(target, [note['id'] for note in response.json()['notes']])
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{source}/permissions',
+            {'restricted': True, 'parent_id': None, 'grants': []},
+        )
+        self.assertEqual(response.status_code, 200)
+        response = self.call(
+            module, headers, 'GET',
+            f'/api/public/share/{workspace_link["token"]}?note={target}',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(target, [note['id'] for note in response.json()['notes']])
+        self.assertNotIn(marker, response.text)
+        self.assertNotIn('Adopted Public Target', response.text)
+
+        note_target = self.create_target(
+            title='Expiring Adopted Target',
+            body='# Expiring\nEXPIRING-TARGET-MARKER-5521\n',
+        )
+        note_link = self.add_share_link(
+            scope_type='note', note_id=note_target, access_mode='public_read',
+        )
+        artifact = self.publish_artifact([source])
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], note_target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            adoption.confirm(
+                self.confirm_body(
+                    artifact['id'], note_target, proposal['confirmation_digest'], 1,
+                    audience_diff_digest=proposal['audience_diff_digest'],
+                    declassification_confirmed=True,
+                ),
+                self.scope,
+            )
+        response = self.call(
+            module, headers, 'GET', f'/api/public/share/{note_link["token"]}',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('EXPIRING-TARGET-MARKER-5521', response.text)
+        with self.db() as c:
+            c.execute(
+                "UPDATE share_links SET expires=clock_timestamp()-interval '1 minute' WHERE id=%s",
+                (note_link['id'],),
+            )
+        response = self.call(
+            module, headers, 'GET', f'/api/public/share/{note_link["token"]}',
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn('EXPIRING-TARGET-MARKER-5521', response.text)
+        self.assertNotIn('Expiring Adopted Target', response.text)
+
+    def test_regrant_confirmed_addition_allowed_while_source_valid(self):
+        module = self.http_module()
+        headers = self.create_session()
+        viewer = self.add_user(role='viewer', username='regrant-viewer@example.invalid')
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        self.restrict_note(target)
+        self.grant_note(target, 'user', viewer)
+        self.confirm_adoption([source], target, declassification=True)
+        viewer_scope = AccessScope(Principal(viewer, DEFAULT))
+        self.assertIn(target, viewer_scope.ids())
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{target}/permissions',
+            {'restricted': True, 'parent_id': None, 'grants': []},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(target, viewer_scope.ids())
+        response = self.call(
+            module, headers, 'PUT', f'/api/notes/{target}/permissions',
+            {
+                'restricted': True,
+                'parent_id': None,
+                'grants': [{'subject_kind': 'user', 'subject_id': viewer}],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIn(target, viewer_scope.ids())
+
+    def test_confirmed_invite_redemption_allowed_and_revocation_quarantines(self):
+        module = self.http_module()
+        owner_headers = self.create_session()
+        outsider = self.add_user(role=None, username='invite-redemption@example.invalid')
+        source = self.nid
+        target = self.create_target()
+        self.restrict_note(source)
+        invite = self.add_share_link(
+            scope_type='note', note_id=target, access_mode='invite',
+            role='viewer', expires_days=14,
+        )
+        self.confirm_adoption([source], target, declassification=True)
+        outsider_headers = self.create_session(user_id=outsider)
+        response = self.call(
+            module, outsider_headers, 'POST',
+            f'/api/share/{invite["token"]}/accept',
+        )
+        self.assertEqual(response.status_code, 200)
+        outsider_scope = AccessScope(Principal(outsider, DEFAULT))
+        self.assertIn(target, outsider_scope.ids())
+        response = self.call(
+            module, owner_headers, 'DELETE',
+            f'/api/notes/{target}/share-links/{invite["id"]}',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(target, outsider_scope.ids())
+
+    def test_policy_errors_never_leak_hidden_identities_or_content(self):
+        module = self.http_module()
+        headers = self.create_session()
+        editor_id, _editor = self.add_editor()
+        outsider = self.add_user(
+            role=None,
+            username='policy-hidden-outsider@example.invalid',
+            display_name='Policy Hidden Outsider',
+        )
+        secret_source_title = 'HIDDEN SOURCE TITLE 8831'
+        secret_source_marker = 'HIDDEN-SOURCE-MARKER-8831'
+        secret_target_title = 'Hidden Target Title 9912'
+        secret_target_marker = 'HIDDEN-TARGET-MARKER-9912'
+        source = store.save(
+            secret_source_title,
+            '# Secret\n' + secret_source_marker + '\n',
+            scope=self.scope,
+        )
+        target = self.create_target(
+            title=secret_target_title,
+            body='# Target\n' + secret_target_marker + '\n',
+        )
+        self.restrict_note(source)
+        self.grant_note(source, 'user', editor_id)
+        artifact = self.publish_artifact([source])
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            adoption.confirm(
+                self.confirm_body(
+                    artifact['id'], target, proposal['confirmation_digest'], 1,
+                    audience_diff_digest=proposal['audience_diff_digest'],
+                    declassification_confirmed=proposal['declassification_required'],
+                ),
+                self.scope,
+            )
+        responses = [
+            self.call(
+                module, headers, 'PUT', f'/api/workspace/members/{outsider}',
+                {'role': 'viewer'},
+            ),
+            self.call(
+                module, headers, 'POST', '/api/workspace/share-links',
+                {'access_mode': 'public_read'},
+            ),
+        ]
+        forbidden = (
+            outsider, 'policy-hidden-outsider@example.invalid',
+            'Policy Hidden Outsider', secret_source_title, secret_source_marker,
+            secret_target_title, secret_target_marker, source, target,
+        )
+        for response in responses:
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json(), {'detail': CONTINUING_POLICY_DETAIL})
+            for marker in forbidden:
+                self.assertNotIn(marker, response.text)
 
 
 if __name__ == '__main__':

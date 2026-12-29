@@ -23,7 +23,13 @@ from starlette.responses import JSONResponse
 from . import agent_stream
 from .domain.access import Principal, permits
 from .infra.storage import db
-from .workspace_migration import DEFAULT, POLICY_LOCK
+from .workspace_migration import (
+    DEFAULT,
+    POLICY_LOCK,
+    filter_adopted_targets,
+    remember_continuing_state,
+    validate_continuing_mutation,
+)
 
 SEND_TIMEOUT_SECONDS = 30
 
@@ -80,6 +86,7 @@ class AccessScope:
     state: dict | None = field(default=None,compare=False)
 
     def stamp(self,c):
+        validate_continuing_mutation(self,c)
         if self.state is not None:self.state['policy_version']=version(c)
 
     def authenticate(self,c):
@@ -87,6 +94,7 @@ class AccessScope:
         if not c.execute('SELECT 1 FROM app_users WHERE id=%s AND NOT disabled',(self.principal.user_id,)).fetchone():raise HTTPException(401,'Login required')
         if self.state and self.state.get('auth_session'):
             if not c.execute('SELECT 1 FROM sessions WHERE token=%s AND user_id=%s AND expires>now()',(self.state['auth_session'],self.principal.user_id)).fetchone():raise HTTPException(401,'Login required')
+        remember_continuing_state(self,c)
 
     def ids(self, connection=None, action='read'):
         if connection is None:
@@ -138,6 +146,8 @@ class AccessScope:
                 if token and token['scope_type']=='workspace' and str(s['workspace_id'])!=p.workspace_id:continue
                 if allowlist is not None and nid not in allowlist:continue
                 result.add(nid)
+        if result and action in ('read','write'):
+            result=set(filter_adopted_targets(c,p,sorted(result),action))
         return sorted(result)
 
     def require(self, nid, action='read', connection=None):

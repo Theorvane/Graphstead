@@ -8,7 +8,15 @@ from fastapi import Depends, HTTPException
 from .domain.preview import render_preview
 from .infra.storage import db
 from .workspace_api import identifier, mutation
-from .workspace_migration import POLICY_LOCK
+from .workspace_migration import (
+    CONTINUING_POLICY_DETAIL,
+    POLICY_LOCK,
+    public_link_allowed_targets,
+    redeemable_invite_link,
+    remember_continuing_state,
+    remember_redeemed_invite,
+    validate_continuing_mutation,
+)
 
 TOKEN_PATTERN = re.compile(r'^[A-Za-z0-9_-]{16,128}$')
 ROLE_RANK = {'viewer': 1, 'editor': 2, 'owner': 3}
@@ -117,6 +125,7 @@ def _format_link(row: dict, origin: str) -> dict:
 def _upsert_link(c, scope, scope_type: str, note_id: str | None, body: dict, origin: str) -> dict:
     access_mode, role, expires_days, reset = validate_share_link_request(body)
     wid = scope.principal.workspace_id
+    remember_continuing_state(scope, c)
     if scope_type == 'note':
         note = c.execute(
             'SELECT workspace_id FROM notes WHERE id=%s AND NOT deleted',
@@ -151,7 +160,9 @@ def _upsert_link(c, scope, scope_type: str, note_id: str | None, body: dict, ori
                 'UPDATE share_links SET role=%s, expires=now()+make_interval(days=>%s) WHERE id=%s RETURNING *',
                 (role, expires_days, existing['id']),
             ).fetchone()
-        return _format_link(row, origin)
+        result = _format_link(row, origin)
+        validate_continuing_mutation(scope, c)
+        return result
 
     if existing and reset:
         c.execute('UPDATE share_links SET revoked=true WHERE id=%s', (existing['id'],))
@@ -170,7 +181,9 @@ def _upsert_link(c, scope, scope_type: str, note_id: str | None, body: dict, ori
                VALUES(%s,%s,%s,%s,%s,%s,%s,now()+make_interval(days=>%s),%s) RETURNING *""",
             (lid, token, scope_type, wid, note_id, access_mode, role, expires_days, scope.principal.user_id),
         ).fetchone()
-    return _format_link(row, origin)
+    result = _format_link(row, origin)
+    validate_continuing_mutation(scope, c)
+    return result
 
 
 def _public_resolver(public_notes: list[dict]):
@@ -298,6 +311,10 @@ def register_share_links(app, origin: str, current, write_guard):
                 note_title = None
                 note_icon = ''
                 if link['scope_type'] == 'note':
+                    if not redeemable_invite_link(
+                        c, link['workspace_id'], link, link['note_id'],
+                    ):
+                        raise HTTPException(404, 'Shared page is no longer available')
                     nrow = c.execute(
                         _live_note_sql('title, icon'),
                         (link['note_id'],link['note_id']),
@@ -324,6 +341,10 @@ def register_share_links(app, origin: str, current, write_guard):
                 ).fetchone()
                 if not nrow:
                     raise HTTPException(404, 'Published page is no longer available')
+                if str(link['note_id']) not in public_link_allowed_targets(
+                    c, link['workspace_id'], link, [str(link['note_id'])],
+                ):
+                    raise HTTPException(404, 'Published page is no longer available')
                 rendered = render_preview({'body': nrow['body']}, lambda _t: None)
                 return {
                     'kind': 'public_read',
@@ -345,7 +366,12 @@ def register_share_links(app, origin: str, current, write_guard):
                 'SELECT id, parent_id, restricted FROM notes WHERE workspace_id=%s AND NOT deleted',
                 (link['workspace_id'],),
             ).fetchall()
-            allowed = [r['id'] for r in filter_public_workspace_notes(ancestry)]
+            allowed = [
+                str(r['id']) for r in filter_public_workspace_notes(ancestry)
+            ]
+            allowed = public_link_allowed_targets(
+                c, link['workspace_id'], link, allowed,
+            )
             public_rows = c.execute(
                 """SELECT id, title, parent_id, icon, cover, updated, rev
                    FROM notes WHERE workspace_id=%s AND id=ANY(%s::uuid[])
@@ -418,6 +444,10 @@ def register_share_links(app, origin: str, current, write_guard):
                          (link['id'], uid)).fetchone():
                 raise HTTPException(403, 'Ask the owner for a new invitation')
             wid = str(link['workspace_id'])
+            if link['scope_type'] == 'note' and not redeemable_invite_link(
+                c, wid, link, link['note_id'],
+            ):
+                raise HTTPException(409, CONTINUING_POLICY_DETAIL)
             if link['scope_type'] == 'workspace':
                 existing = c.execute(
                     'SELECT role FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
@@ -453,6 +483,7 @@ def register_share_links(app, origin: str, current, write_guard):
                    ON CONFLICT(note_id,user_id) DO UPDATE SET role=excluded.role""",
                 (nid, uid, final_role, link['created_by']),
             )
+            remember_redeemed_invite(c, uid, final_role)
             return {
                 'ok': True,
                 'scope_type': 'note',
