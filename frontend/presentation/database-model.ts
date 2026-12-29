@@ -233,6 +233,7 @@ export function defaultColumnWidth(propId: string): number {
 
 export type CellSerializeResult = { ok: true; value: unknown } | { ok: false; error: string };
 
+export const MAX_MULTI_SELECT = 20;
 const CONTROL_RE = /[\p{Cc}\p{Cf}]/u;
 
 export function serializeCellValue(prop: DatabaseProperty, raw: unknown): CellSerializeResult {
@@ -251,6 +252,7 @@ export function serializeCellValue(prop: DatabaseProperty, raw: unknown): CellSe
       }
       if (!cleaned.includes(value)) cleaned.push(value);
     }
+    if (cleaned.length > MAX_MULTI_SELECT) return { ok: false, error: "invalid_list" };
     const optionValues = (prop.options || []).map((o) => o.value);
     if (optionValues.length > 0 && cleaned.some((v) => !optionValues.includes(v))) {
       return { ok: false, error: "unknown_option" };

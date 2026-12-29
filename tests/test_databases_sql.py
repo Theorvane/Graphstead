@@ -195,6 +195,51 @@ class DatabaseTemplateLocaleTests(DatabaseSQLFixture):
         with self.assertRaises(ValueError):
             self.routes['create_database']({'name': 'Bad lang', 'lang': 'fr'}, self.owner)
 
+    def test_tasks_template_includes_tags_and_seeded_values(self):
+        for lang, tag_name, expected_tag in (("ko", "태그", "기획"), ("en", "Tags", "Planning")):
+            db = self.routes['create_database'](
+                {'name': f'Tasks {lang}', 'template': 'tasks', 'lang': lang}, self.owner)
+            by_id = {p['id']: p for p in db['properties']}
+            self.assertTrue({'status', 'priority', 'due', 'tags', 'owner', 'done'} <= set(by_id))
+            self.assertEqual(by_id['tags']['name'], tag_name)
+            self.assertEqual(by_id['tags']['type'], 'multi_select')
+            self.assertIn(expected_tag, [o['value'] for o in by_id['tags']['options']])
+            page = self.get_page(db['id'])
+            self.assertTrue(any(
+                expected_tag in (r['values'].get('tags') or []) for r in page['rows']))
+            self.assertTrue(all(
+                r['values'].get('done') is not None for r in page['rows']))
+
+    def test_explicit_old_tasks_schema_seeds_without_tags(self):
+        for lang, catalog in (("ko", databases_api.STARTER_TEMPLATES), ("en", databases_api.STARTER_TEMPLATES_EN)):
+            old_props = [p for p in catalog['tasks']['properties'] if p['id'] != 'tags']
+            db = self.routes['create_database']({
+                'name': f'Old tasks {lang}', 'template': 'tasks', 'lang': lang,
+                'properties': old_props, 'seed_samples': True,
+            }, self.owner)
+            self.assertEqual(db['row_count'], 3)
+            self.assertNotIn('tags', {p['id'] for p in db['properties']})
+            page = self.get_page(db['id'])
+            self.assertEqual(len(page['rows']), 3)
+            for row in page['rows']:
+                self.assertNotIn('tags', row['values'])
+            new_db = self.routes['create_database']({
+                'name': f'New tasks {lang}', 'template': 'tasks', 'lang': lang,
+                'properties': catalog['tasks']['properties'], 'seed_samples': True,
+            }, self.owner)
+            new_page = self.get_page(new_db['id'])
+            self.assertTrue(any(row['values'].get('tags') for row in new_page['rows']))
+            with self.assertRaises(ValueError):
+                databases_api.validate_row_values({'tags': ['RAG']}, old_props)
+            old_wiki_props = [
+                p for p in catalog['wiki_hub']['properties'] if p['id'] != 'tags'
+            ]
+            with self.assertRaisesRegex(ValueError, 'Unknown property id: tags'):
+                self.routes['create_database']({
+                    'name': f'Old wiki hub {lang}', 'template': 'wiki_hub', 'lang': lang,
+                    'properties': old_wiki_props, 'seed_samples': True,
+                }, self.owner)
+
 
 class DatabasePOLifecycleTests(DatabaseSQLFixture):
     def test_p0_1_open_page_upload_outside_lock_cleanup_and_ambiguous_commit(self):
@@ -491,7 +536,8 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             {'done': 'false'}, {'done': 1}, {'pts': '42'}, {'pts': True},
             {'due': '2026-02-31'}, {'due': '2026-1-1'}, {'link': 'javascript:alert(1)'},
             {'status': 'Other'}, {'tags': ['RAG', 'RAG']}, {'tags': ['Other']},
-            {'tags': ['x'] * 21}, {'note': 'x' * 301}, {'note': ''},
+            {'tags': ['x'] * 21}, {'tags': ['a\x00b']}, {'tags': ['x' * 61]},
+            {'tags': ['line\nbreak']}, {'note': 'x' * 301}, {'note': ''},
         ]
         for values in bad_values:
             with self.subTest(values=values), self.assertRaises(ValueError):
@@ -770,6 +816,76 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             self.routes['create_row'](did, {'title': 'x', 'expected_db_rev': 1}, self.viewer)
         self.assertEqual(viewer_create.exception.status_code, 403)
 
+    def test_multi_select_tags_lossless_cap_cas_and_denied_writes(self):
+        props = [
+            {'id': 'tags', 'name': 'Tags', 'type': 'multi_select', 'options': [
+                {'value': 'In progress, review', 'color': 'blue'},
+                {'value': 'RAG', 'color': 'purple'},
+            ]},
+            {'id': 'labels', 'name': 'Labels', 'type': 'multi_select', 'options': []},
+            {'id': 'done', 'name': 'Done', 'type': 'checkbox'},
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'Todo', 'color': 'gray'}, {'value': 'Done', 'color': 'green'},
+            ]},
+        ]
+        db = self.create_db('Tags', props)
+        did = db['id']
+        twenty = [f't{i}' for i in range(20)]
+        row = self.add_row(did, {
+            'title': 'Task', 'expected_db_rev': 1,
+            'values': {
+                'tags': ['In progress, review', 'RAG'],
+                'labels': twenty,
+                'done': False,
+                'status': 'Todo',
+            },
+        })
+        rid = row['id']
+        self.assertEqual(row['values']['tags'], ['In progress, review', 'RAG'])
+        self.assertEqual(row['values']['labels'], twenty)
+        self.assertIs(row['values']['done'], False)
+        updated = self.routes['update_row'](did, rid, {
+            'values': {'tags': ['In progress, review'], 'done': False, 'status': None},
+            'expected_rev': 1, 'expected_db_rev': 1,
+        }, self.editor)
+        self.assertEqual(updated['values']['tags'], ['In progress, review'])
+        self.assertIs(updated['values']['done'], False)
+        self.assertNotIn('status', updated['values'])
+        self.assertEqual(updated['rev'], 2)
+        bad_patches = (
+            {'tags': ['x' * 61]},
+            {'tags': ['a\x00b']},
+            {'labels': twenty + ['t20']},
+            {'labels': ['dup', 'dup']},
+            {'tags': ['Other']},
+            {'tags': 'RAG'},
+        )
+        for bad in bad_patches:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.routes['update_row'](did, rid, {
+                    'values': bad, 'expected_rev': 2, 'expected_db_rev': 1,
+                }, self.editor)
+        with self.assertRaises(HTTPException) as stale:
+            self.routes['update_row'](did, rid, {
+                'values': {'tags': []}, 'expected_rev': 1, 'expected_db_rev': 1,
+            }, self.editor)
+        self.assertEqual(stale.exception.status_code, 409)
+        with self.db() as c:
+            stored = c.execute('SELECT rev, values FROM database_rows WHERE id=%s', (rid,)).fetchone()
+            self.assertEqual(int(stored['rev']), 2)
+            self.assertEqual(stored['values']['tags'], ['In progress, review'])
+            self.assertEqual(stored['values']['labels'], twenty)
+        for who in (self.viewer, self.nonmember, self.foreign):
+            with self.subTest(who=who), self.assertRaises(HTTPException) as denied:
+                self.routes['update_row'](did, rid, {
+                    'values': {'tags': []}, 'expected_rev': 2, 'expected_db_rev': 1,
+                }, who)
+            self.assertIn(denied.exception.status_code, (403, 404))
+        with self.db() as c:
+            stored = c.execute('SELECT rev, values FROM database_rows WHERE id=%s', (rid,)).fetchone()
+            self.assertEqual(int(stored['rev']), 2)
+            self.assertEqual(stored['values']['tags'], ['In progress, review'])
+
     def test_p0_5_unavailable_links_titles_and_existing_page(self):
         db = self.create_db('Pages', [{'id': 'note', 'name': 'Note', 'type': 'text'}])
         did = db['id']
@@ -806,6 +922,16 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             self.assertEqual(c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'], before_notes)
             for name, nid in (('trashed', trashed), ('restricted', restricted)):
                 self.assertEqual(str(c.execute('SELECT note_id FROM database_rows WHERE id=%s', (rows[name],)).fetchone()['note_id']), nid)
+        # Viewer cannot create a page for an unlinked row; outsiders cannot open existing links.
+        with self.assertRaises(HTTPException) as viewer_create:
+            self.routes['open_or_create_row_page'](
+                did, rows['unlinked'], {'expected_rev': 1, 'expected_db_rev': 1}, self.viewer)
+        self.assertEqual(viewer_create.exception.status_code, 403)
+        for who in (self.nonmember, self.foreign):
+            with self.subTest(who=who), self.assertRaises(HTTPException) as denied:
+                self.routes['open_or_create_row_page'](
+                    did, rows['live'], {'expected_rev': 1, 'expected_db_rev': 1}, who)
+            self.assertIn(denied.exception.status_code, (403, 404))
         # 181-character row title is rejected before uploading anything.
         with self.assertRaises(ValueError):
             self.routes['open_or_create_row_page'](

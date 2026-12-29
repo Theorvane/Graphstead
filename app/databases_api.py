@@ -69,13 +69,24 @@ _STARTER_TEMPLATES_KO = {
                 ],
             },
             {'id': 'due', 'name': '마감일', 'type': 'date'},
+            {
+                'id': 'tags',
+                'name': '태그',
+                'type': 'multi_select',
+                'options': [
+                    {'value': '기획', 'color': 'blue'},
+                    {'value': '개발', 'color': 'green'},
+                    {'value': '버그', 'color': 'red'},
+                    {'value': '긴급', 'color': 'orange'},
+                ],
+            },
             {'id': 'owner', 'name': '담당자', 'type': 'text'},
             {'id': 'done', 'name': '완료', 'type': 'checkbox'},
         ],
         'sample_rows': [
-            {'title': 'LLM Wiki 아키텍처 정리', 'icon': 'i:sense', 'values': {'status': '진행 중', 'priority': '높음', 'done': False}},
-            {'title': 'MCP 도구 권한 점검', 'icon': 'i:lock', 'values': {'status': '할 일', 'priority': '보통', 'done': False}},
-            {'title': '첫 지식 베이스 세팅', 'icon': 'i:spark', 'values': {'status': '완료', 'priority': '낮음', 'done': True}},
+            {'title': 'LLM Wiki 아키텍처 정리', 'icon': 'i:sense', 'values': {'status': '진행 중', 'priority': '높음', 'tags': ['기획', '개발'], 'done': False}},
+            {'title': 'MCP 도구 권한 점검', 'icon': 'i:lock', 'values': {'status': '할 일', 'priority': '보통', 'tags': ['버그'], 'done': False}},
+            {'title': '첫 지식 베이스 세팅', 'icon': 'i:spark', 'values': {'status': '완료', 'priority': '낮음', 'tags': ['개발'], 'done': True}},
         ],
     },
     'wiki_hub': {
@@ -158,13 +169,24 @@ _STARTER_TEMPLATES_EN = {
                 ],
             },
             {'id': 'due', 'name': 'Due date', 'type': 'date'},
+            {
+                'id': 'tags',
+                'name': 'Tags',
+                'type': 'multi_select',
+                'options': [
+                    {'value': 'Planning', 'color': 'blue'},
+                    {'value': 'Development', 'color': 'green'},
+                    {'value': 'Bug', 'color': 'red'},
+                    {'value': 'Urgent', 'color': 'orange'},
+                ],
+            },
             {'id': 'owner', 'name': 'Owner', 'type': 'text'},
             {'id': 'done', 'name': 'Done', 'type': 'checkbox'},
         ],
         'sample_rows': [
-            {'title': 'LLM Wiki architecture notes', 'icon': 'i:sense', 'values': {'status': 'In progress', 'priority': 'High', 'done': False}},
-            {'title': 'MCP tool permission audit', 'icon': 'i:lock', 'values': {'status': 'To do', 'priority': 'Medium', 'done': False}},
-            {'title': 'Initial knowledge base setup', 'icon': 'i:spark', 'values': {'status': 'Done', 'priority': 'Low', 'done': True}},
+            {'title': 'LLM Wiki architecture notes', 'icon': 'i:sense', 'values': {'status': 'In progress', 'priority': 'High', 'tags': ['Planning', 'Development'], 'done': False}},
+            {'title': 'MCP tool permission audit', 'icon': 'i:lock', 'values': {'status': 'To do', 'priority': 'Medium', 'tags': ['Bug'], 'done': False}},
+            {'title': 'Initial knowledge base setup', 'icon': 'i:spark', 'values': {'status': 'Done', 'priority': 'Low', 'tags': ['Development'], 'done': True}},
         ],
     },
     'wiki_hub': {
@@ -1751,6 +1773,29 @@ def register_databases_api(app, current, write_guard):
                     default_view_col = chosen['kind']
         else:
             default_view_id = None
+        seed_task_tags = False
+        if seed and template_key == 'tasks':
+            tags_prop = next(
+                (p for p in properties if isinstance(p, dict) and p.get('id') == 'tags'),
+                None,
+            )
+            if isinstance(tags_prop, dict) and tags_prop.get('type') == 'multi_select':
+                allowed_tags = {
+                    o.get('value') for o in (tags_prop.get('options') or [])
+                    if isinstance(o, dict) and isinstance(o.get('value'), str)
+                }
+                seed_task_tags = True
+                for sample in tpl.get('sample_rows', []):
+                    sample_values = sample.get('values', {})
+                    if not isinstance(sample_values, dict) or 'tags' not in sample_values:
+                        continue
+                    raw_tags = sample_values.get('tags')
+                    if not isinstance(raw_tags, list) or any(
+                        not isinstance(tag, str) or (allowed_tags and tag not in allowed_tags)
+                        for tag in raw_tags
+                    ):
+                        seed_task_tags = False
+                        break
         did = str(uuid.uuid4())
         with mutation(scope, False) as c:
             scope.can_create(c)
@@ -1765,7 +1810,17 @@ def register_databases_api(app, current, write_guard):
             sample_rows = tpl.get('sample_rows', []) if seed else []
             for idx, sample in enumerate(sample_rows):
                 rid = str(uuid.uuid4())
-                vals = validate_row_values(sample.get('values', {}), properties)
+                sample_values = sample.get('values', {})
+                if (
+                    template_key == 'tasks'
+                    and not seed_task_tags
+                    and isinstance(sample_values, dict)
+                    and 'tags' in sample_values
+                ):
+                    sample_values = {
+                        key: value for key, value in sample_values.items() if key != 'tags'
+                    }
+                vals = validate_row_values(sample_values, properties)
                 c.execute(
                     """INSERT INTO database_rows(id,database_id,workspace_id,title,icon,cover,values,position)
                        VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s)""",

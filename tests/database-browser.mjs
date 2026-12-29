@@ -1131,8 +1131,8 @@ try {
             await tabs.nth(1).click();
             await page.waitForTimeout(120);
             assert.equal(fixture.mutations.length, before, "switching view writes nothing");
-            // Open inspector by clicking a card; should not mutate.
-            await l(".db-card").click();
+            // Open inspector via the explicit card details control; should not mutate.
+            await l(".db-card .db-card-details-btn").click();
             await l(".db-inspector").waitFor();
             assert.equal(fixture.mutations.length, before, "opening inspector writes nothing");
             await l(".db-inspector button[aria-label]").first().click();
@@ -1202,7 +1202,10 @@ try {
       const before = fixture.mutations.length;
       const tabs = page.locator('.db-view-tabs [role="tab"]');
       await tabs.nth(1).click();
+      await l(".db-board").waitFor();
       await page.waitForTimeout(150);
+      assert.equal(await page.locator(".db-card-move").count(), 0, "viewer has no column move controls");
+      assert.equal(await page.locator(".db-board-add-input").count(), 0, "viewer has no quick add input");
       await tabs.nth(2).click();
       await page.waitForTimeout(150);
       await l(".db-gallery-card").first().click();
@@ -1371,11 +1374,11 @@ try {
       assert.deepEqual(putBody.values, { note: "Draft kept after failure" });
 
       // Controlled checkbox and select serialization.
-      const doneBox = page.locator('tr[data-row-id="r1"] input[type=checkbox]');
+      const doneBox = page.locator('tr[data-row-id="r1"] input[type=checkbox][aria-label="Done"]');
       await doneBox.check();
       await page.waitForFunction(
         () =>
-          document.querySelector('tr[data-row-id="r1"] input[type=checkbox]')?.checked === true,
+          document.querySelector('tr[data-row-id="r1"] input[type=checkbox][aria-label="Done"]')?.checked === true,
       );
       const statusSelect = page.locator('tr[data-row-id="r1"] select[aria-label="Status"]');
       await statusSelect.selectOption("Done");
@@ -2395,7 +2398,7 @@ try {
           while (holds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
           await input.fill("Second");
           await input.press("Enter");
-          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox][aria-label="Done"]').check();
           holds[0]();
           await page.waitForTimeout(550);
           const curVal =
@@ -2527,7 +2530,7 @@ try {
           await helpers.openDatabaseByName("Roadmap");
           await page.locator(".db-table tbody tr").first().waitFor();
           // Check Done to bump r1 from rev 1 -> 2, and hold the subsequent query.
-          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox][aria-label="Done"]').check();
           const deadline = Date.now() + 5000;
           while (queryHolds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
           assert.equal(queryHolds.length, 1, `${field}/${order}: expected held query`);
@@ -2648,7 +2651,7 @@ try {
         };
         const { ctx, page } = await openTestPage(fixture);
         try {
-          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox][aria-label="Done"]').check();
           await waitUntil(page, () => queryHolds.length === 1, `${field}/${injectExternal}: held query`);
           const input = inputFor(page, field);
           const expectedShown = field === "title" ? "Kickoff" : "Alpha";
@@ -2709,7 +2712,7 @@ try {
         };
         const { ctx, page } = await openTestPage(fixture);
         try {
-          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox][aria-label="Done"]').check();
           await waitUntil(page, () => doneHolds.length === 1, `${field}/19B-${doneOk}: held Done PUT`);
           const input = inputFor(page, field);
           await input.fill("Queued behind done");
@@ -2760,7 +2763,7 @@ try {
         };
         const { ctx, page } = await openTestPage(fixture);
         try {
-          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox][aria-label="Done"]').check();
           await waitUntil(page, () => doneHolds.length === 1, `${field}/19B-after-${injectExternal}: held Done PUT`);
           const input = inputFor(page, field);
           await input.fill("Second");
@@ -2841,7 +2844,7 @@ try {
         };
         const { ctx, page } = await openTestPage(fixture);
         try {
-          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox][aria-label="Done"]').check();
           await waitUntil(page, () => detailHolds.length === 1, `${field}/19B-schema: held detail GET`);
           const input = inputFor(page, field);
           await input.fill("Schema 1 draft");
@@ -2943,7 +2946,7 @@ try {
         await titleInput.fill("Kickoff");
         await titleInput.press("Enter");
         const prevDetail = detailDone;
-        await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+        await page.locator('tr[data-row-id="r1"] input[type=checkbox][aria-label="Done"]').check();
         await waitUntil(page, () => detailDone > prevDetail, "19C-restore: Done detail refreshed");
         const targetDetail = detailDone;
         await waitUntil(page, () => queryDoneAfterDetail >= targetDetail, "19C-restore: Done query refreshed");
@@ -2964,6 +2967,905 @@ try {
       }
     }
   });
+
+  // 20. Kanban unseeded lanes, labelled metadata, native linked title, IME quick-add, 503/409 draft recovery.
+  await scenario("kanban lanes cards native title ime quick add and draft recovery", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+      const kickoff = page.locator('.db-card[data-row-id="r1"]');
+      const titleLink = kickoff.locator("a.db-card-title");
+      assert.equal(await titleLink.count(), 1, "linked board card exposes a native anchor title");
+      const href = await titleLink.getAttribute("href");
+      assert.ok(href.includes("workspace=w") && href.includes("note=n-linked"), href);
+      const cardText = await kickoff.textContent();
+      for (const label of ["Status:", "Due:", "Tags:", "Done:"]) {
+        assert.ok(cardText.includes(label), `kanban metadata label ${label}`);
+      }
+      const before = fixture.mutations.length;
+      await kickoff.locator(".db-card-details-btn").click();
+      await l(".db-inspector").waitFor();
+      assert.equal(fixture.mutations.length, before, "details control writes nothing");
+      assert.ok(await l(".db-shell").isVisible(), "details stays in database view");
+      await l(".db-inspector button[aria-label='Close row details']").click();
+      await titleLink.click();
+      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Kickoff page");
+      assert.equal(fixture.mutations.length, before, "native linked title opens page without writes");
+      // Reopen and simulate a seeded-empty task board: configured lanes stay usable.
+      await openDatabaseByName("Roadmap");
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      fixture.db("db1").rows = [];
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Table" }).click();
+      await l(".db-table").waitFor();
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      await page.waitForFunction(() => document.querySelector(".db-query-counts")?.textContent?.includes("0 of 0"));
+      for (const column of ["Todo", "Doing", "Done", "empty"]) {
+        assert.ok(await page.locator(`.db-board-col[data-column="${column}"]`).isVisible(), `lane ${column} visible`);
+      }
+      assert.equal(await page.locator(".db-state-empty").count(), 0, "configured lanes stay visible with zero rows");
+      const todoInput = page.locator('.db-board-col[data-column="Todo"] .db-board-add-input');
+      await todoInput.fill("회의 준비");
+      const postsBefore = fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases/db1/rows").length;
+      await todoInput.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+      await todoInput.dispatchEvent("keydown", { key: "Enter", keyCode: 229, which: 229, isComposing: true, bubbles: true });
+      await page.waitForTimeout(100);
+      assert.equal(
+        fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases/db1/rows").length,
+        postsBefore,
+        "Enter during composition never POSTs",
+      );
+      assert.equal(await todoInput.inputValue(), "회의 준비", "composition keeps draft text");
+      await todoInput.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+      await todoInput.press("Enter");
+      await page.waitForFunction(() => document.querySelectorAll('.db-board-col[data-column="Todo"] .db-card').length === 1);
+      const rowPosts = fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases/db1/rows");
+      assert.equal(rowPosts.length, postsBefore + 1, "quick-add sends exactly one POST");
+      assert.equal(rowPosts.at(-1).body.title, "회의 준비");
+      assert.deepEqual(rowPosts.at(-1).body.values, { status: "Todo" });
+      assert.equal(await todoInput.inputValue(), "", "draft clears after successful POST");
+
+      const origServe = fixture.serve;
+      let failOnce = true;
+      let failedPosts = 0;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (failOnce && url.pathname === "/api/databases/db1/rows" && req.method() === "POST") {
+          failOnce = false;
+          failedPosts += 1;
+          return route.fulfill({ status: 503, json: { detail: "Temporary failure" } });
+        }
+        return origServe(route);
+      };
+      const doneInput = page.locator('.db-board-col[data-column="Done"] .db-board-add-input');
+      await doneInput.fill("복구 초안");
+      await doneInput.press("Enter");
+      await l('.db-board-col[data-column="Done"] .db-inline-error').waitFor();
+      assert.equal(failedPosts, 1);
+      assert.equal(await doneInput.inputValue(), "복구 초안", "503 preserves quick-add draft");
+      assert.equal(
+        fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases/db1/rows").length,
+        postsBefore + 1,
+        "failed POST is not recorded as success or replayed",
+      );
+      await doneInput.press("Enter");
+      await page.waitForFunction(() => document.querySelectorAll('.db-board-col[data-column="Done"] .db-card').length === 1);
+      assert.equal(
+        fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases/db1/rows").length,
+        postsBefore + 2,
+      );
+      assert.equal(await doneInput.inputValue(), "");
+      let detailGets = 0;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const res = await origServe(route);
+        if (url.pathname === "/api/databases/db1" && req.method() === "GET") detailGets += 1;
+        return res;
+      };
+      fixture.db("db1").rev += 1;
+      const doingInput = page.locator('.db-board-col[data-column="Doing"] .db-board-add-input');
+      await doingInput.fill("충돌 초안");
+      await doingInput.press("Enter");
+      await l(".db-conflict-banner").waitFor();
+      assert.equal(await doingInput.inputValue(), "충돌 초안", "409 preserves quick-add draft");
+      const getsBeforeReload = detailGets;
+      await l(".db-conflict-banner").getByText("Reload", { exact: true }).click();
+      await l(".db-conflict-banner").waitFor({ state: "hidden" });
+      while (detailGets <= getsBeforeReload) await page.waitForTimeout(20);
+      await l(".db-save-state.saved").waitFor();
+      await page.waitForFunction(() => {
+        const input = document.querySelector('.db-board-col[data-column="Doing"] .db-board-add-input');
+        return Boolean(input && !input.disabled);
+      });
+      fixture.serve = origServe;
+      assert.equal(await doingInput.inputValue(), "충돌 초안", "draft survives conflict reload");
+      await doingInput.press("Enter");
+      await page.waitForFunction(() => document.querySelectorAll('.db-board-col[data-column="Doing"] .db-card').length === 1);
+      assert.equal(await doingInput.inputValue(), "");
+    });
+  });
+
+  // 21. Kanban accessible select, internal drag, false/null clear, unknown/external/duplicate rejection, failed reload ack.
+  await scenario("kanban move reliability drag false null pinning and failed reload", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+      const rowPuts = (rowId) =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === `/api/databases/db1/rows/${rowId}`);
+      const waitPut = async (rowId, count) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if (rowPuts(rowId).length >= count) return;
+          await page.waitForTimeout(20);
+        }
+        throw new Error(`timed out waiting for PUT ${rowId} #${count}`);
+      };
+      const revBefore = fixture.row("db1", "r1").rev;
+      await page.locator('.db-card[data-row-id="r1"] .db-card-move').selectOption("Done");
+      await waitPut("r1", 1);
+      const first = rowPuts("r1")[0];
+      assert.deepEqual(first.body.values, { status: "Done" });
+      assert.equal(first.body.expected_rev, revBefore);
+      assert.equal(first.body.expected_db_rev, fixture.db("db1").rev);
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="Done"] .db-card[data-row-id="r1"]')),
+      );
+      // Clear status to the empty lane with explicit null in one grouped PUT.
+      await page.locator('.db-card[data-row-id="r1"] .db-card-move').selectOption("");
+      await waitPut("r1", 2);
+      const second = rowPuts("r1")[1];
+      assert.ok(Object.prototype.hasOwnProperty.call(second.body.values, "status"));
+      assert.equal(second.body.values.status, null);
+      assert.equal(second.body.expected_rev, revBefore + 1);
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="empty"] .db-card[data-row-id="r1"]')),
+      );
+      // External drops and unknown destinations are ignored.
+      const mutBeforeDrops = fixture.mutations.length;
+      await page.evaluate(() => {
+        const col = document.querySelector('.db-board-col[data-column="Todo"]');
+        const external = new DataTransfer();
+        external.setData("text/plain", "r3");
+        col.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: external }));
+        const spoof = new DataTransfer();
+        spoof.setData("application/x-graphstead-database-row", "r3");
+        col.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: spoof }));
+      });
+      await page.waitForTimeout(100);
+      assert.equal(fixture.mutations.length, mutBeforeDrops, "external drops are ignored");
+      await page.evaluate(() => {
+        const card = document.querySelector('.db-card[data-row-id="r3"]');
+        const unknown = document.querySelector('.db-board-col[data-column="unknown"]');
+        const dt = new DataTransfer();
+        card.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        unknown.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        unknown.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        card.dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      });
+      await page.waitForTimeout(100);
+      assert.equal(fixture.mutations.length, mutBeforeDrops, "unknown destination is ignored");
+      // Internal drag moves r3 to Todo with pinned displayed rev.
+      const r3Rev = fixture.row("db1", "r3").rev;
+      await page.evaluate(() => {
+        const card = document.querySelector('.db-card[data-row-id="r3"]');
+        const target = document.querySelector('.db-board-col[data-column="Todo"]');
+        const dt = new DataTransfer();
+        card.dispatchEvent(new DragEvent("dragstart", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        target.dispatchEvent(new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+        card.dispatchEvent(new DragEvent("dragend", { bubbles: true, cancelable: true, dataTransfer: dt }));
+      });
+      await waitPut("r3", 1);
+      assert.deepEqual(rowPuts("r3")[0].body.values, { status: "Todo" });
+      assert.equal(rowPuts("r3")[0].body.expected_rev, r3Rev);
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="Todo"] .db-card[data-row-id="r3"]')),
+      );
+      // Duplicate in-flight move request is ignored while the first PUT is held.
+      const origServe = fixture.serve;
+      let holdResolve = null;
+      let held = false;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (!held && url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
+          held = true;
+          await new Promise((resolve) => {
+            holdResolve = resolve;
+          });
+        }
+        return origServe(route);
+      };
+      const putsBeforeHold = rowPuts("r1").length;
+      const r1Select = page.locator('.db-card[data-row-id="r1"] .db-card-move');
+      await r1Select.selectOption("Todo");
+      while (!held) await page.waitForTimeout(20);
+      await r1Select.evaluate((el) => {
+        el.disabled = false;
+        el.value = "Doing";
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await page.waitForTimeout(120);
+      assert.equal(rowPuts("r1").length, putsBeforeHold, "duplicate in-flight move is ignored");
+      holdResolve();
+      await waitPut("r1", putsBeforeHold + 1);
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="Todo"] .db-card[data-row-id="r1"]')),
+      );
+      fixture.serve = origServe;
+      // Checkbox group: move to false saves false; move to empty saves explicit null.
+      await page.getByRole("button", { name: "Group by" }).first().click();
+      await page.locator(".db-group-builder select").selectOption("done");
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="true"] .db-card[data-row-id="r2"]')),
+      );
+      await page.locator('.db-card[data-row-id="r2"] .db-card-move').selectOption("false");
+      await waitPut("r2", 1);
+      assert.deepEqual(rowPuts("r2")[0].body.values, { done: false });
+      assert.ok(Object.prototype.hasOwnProperty.call(rowPuts("r2")[0].body.values, "done"));
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="false"] .db-card[data-row-id="r2"]')),
+      );
+      await page.locator('.db-card[data-row-id="r3"] .db-card-move').selectOption("");
+      await waitPut("r3", 2);
+      assert.ok(Object.prototype.hasOwnProperty.call(rowPuts("r3")[1].body.values, "done"));
+      assert.equal(rowPuts("r3")[1].body.values.done, null);
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="empty"] .db-card[data-row-id="r3"]')),
+      );
+      // Successful write followed by failed reload: retry reload sends no extra writes.
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Table" }).click();
+      await l(".db-table").waitFor();
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      await page.getByRole("button", { name: "Group by" }).first().click();
+      await page.locator(".db-group-builder select").selectOption("status");
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="Todo"] .db-card[data-row-id="r3"]')),
+      );
+      let failNextDetail = false;
+      let failNextDetailRow = "r1";
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (failNextDetail && url.pathname === "/api/databases/db1" && req.method() === "GET") {
+          failNextDetail = false;
+          return route.fulfill({ status: 503, json: { detail: "Reload failed" } });
+        }
+        if (
+          failNextDetailRow &&
+          url.pathname === `/api/databases/db1/rows/${failNextDetailRow}` &&
+          req.method() === "PUT"
+        ) {
+          failNextDetailRow = null;
+          failNextDetail = true;
+        }
+        return origServe(route);
+      };
+      const putsAtFailure = rowPuts("r1").length;
+      await page.locator('.db-card[data-row-id="r1"] .db-card-move').selectOption("Doing");
+      await waitPut("r1", putsAtFailure + 1);
+      await l(".db-retry-btn").waitFor();
+      assert.equal(rowPuts("r1").length, putsAtFailure + 1, "failed reload never replays the write");
+      const retryQuery = page.waitForResponse("**/api/databases/db1/query");
+      await l(".db-retry-btn").click();
+      await retryQuery;
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="Doing"] .db-card[data-row-id="r1"]')),
+      );
+      assert.equal(rowPuts("r1").length, putsAtFailure + 1, "retry reload sends no extra writes");
+      // Local ack advances a stale displayed rev after another failed reload.
+      const r3RevDisplayed = fixture.row("db1", "r3").rev;
+      const r3PutsBefore = rowPuts("r3").length;
+      failNextDetailRow = "r3";
+      const r3Select = page.locator('.db-card[data-row-id="r3"] .db-card-move');
+      await r3Select.selectOption("Doing");
+      await waitPut("r3", r3PutsBefore + 1);
+      await l(".db-retry-btn").waitFor();
+      await page.waitForFunction(() => {
+        const select = document.querySelector('.db-card[data-row-id="r3"] .db-card-move');
+        return Boolean(select && !select.disabled);
+      });
+      const moveQuery = page.waitForResponse("**/api/databases/db1/query");
+      await page.locator('.db-card[data-row-id="r3"] .db-card-move').selectOption("Done");
+      await moveQuery;
+      await waitPut("r3", r3PutsBefore + 2);
+      const nextMove = rowPuts("r3")[r3PutsBefore + 1];
+      assert.deepEqual(nextMove.body.values, { status: "Done" });
+      assert.equal(nextMove.body.expected_rev, r3RevDisplayed + 1, "local ack rev advances stale click");
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0, "no false conflict after local ack");
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="Done"] .db-card[data-row-id="r3"]')),
+      );
+      fixture.serve = origServe;
+      // Stale external revision conflicts and disables further move controls.
+      fixture.row("db1", "r2").rev += 1;
+      await page.locator('.db-card[data-row-id="r2"] .db-card-move').selectOption("Todo");
+      await l(".db-conflict-banner").waitFor();
+      assert.equal(fixture.row("db1", "r2").values.status, "Doing", "stale move does not overwrite server");
+      assert.equal(await page.locator('.db-card[data-row-id="r2"] .db-card-move').isDisabled(), true);
+    });
+  });
+
+  // 22. Linked open flushes pending edits; explicit create only for unlinked; busy resets after failure.
+  await scenario("linked open flush and unlinked page creation recovery", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const origServe = fixture.serve;
+      await page.locator('tr[data-row-id="r1"] .db-row-open-btn').click();
+      await l(".db-inspector").waitFor();
+      const titleInput = l(".db-inspector .db-inspector-title-input");
+      await titleInput.fill("Pending linked rename");
+      const putsBefore = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length;
+      const opensBefore = fixture.mutations.filter((m) => m.path.endsWith("/open-page")).length;
+      await l(".db-inspector").getByText("Open linked page", { exact: true }).click();
+      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Kickoff page");
+      const r1Puts = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1"));
+      assert.equal(r1Puts.length, putsBefore + 1, "Open flushed the pending title edit");
+      assert.equal(r1Puts.at(-1).body.title, "Pending linked rename");
+      assert.equal(fixture.row("db1", "r1").title, "Pending linked rename");
+      assert.equal(
+        fixture.mutations.filter((m) => m.path.endsWith("/open-page")).length,
+        opensBefore,
+        "existing linked open performs no page-creation POST",
+      );
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator('tr[data-row-id="r2"] .db-row-open-btn').click();
+      await l(".db-inspector").waitFor();
+      assert.equal(await l(".db-inspector .db-create-page-btn").count(), 1, "unlinked row offers page creation");
+      let failOpenPage = true;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (failOpenPage && url.pathname === "/api/databases/db1/rows/r2/open-page" && req.method() === "POST") {
+          failOpenPage = false;
+          return route.fulfill({ status: 503, json: { detail: "Temporary page failure" } });
+        }
+        return origServe(route);
+      };
+      await l(".db-inspector .db-create-page-btn").click();
+      await l(".db-inspector .db-inline-error").waitFor();
+      assert.equal(await l(".db-inspector .db-create-page-btn").isDisabled(), false, "busy resets in finally");
+      await l(".db-inspector .db-create-page-btn").click();
+      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Review");
+      assert.equal(fixture.row("db1", "r2").note_id !== null, true);
+      fixture.serve = origServe;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator('tr[data-row-id="r5"] .db-row-open-btn').click();
+      await l(".db-inspector").waitFor();
+      await l(".db-inspector .db-create-page-btn").click();
+      await l(".db-inspector .db-link-warning").waitFor();
+      assert.equal(await l(".db-inspector .db-link-status").getAttribute("data-link-status"), "unavailable");
+      assert.equal(
+        await l(".db-inspector .db-create-page-btn").count(),
+        0,
+        "unavailable linked row hides page creation",
+      );
+      assert.equal(fixture.row("db1", "r5").note_id, "note-restricted");
+    });
+  });
+
+  // 23. Multi-select tags checkbox list preserves configured comma values and enforces 20-item UI cap.
+  await scenario("multi select tags lossless configured values and ui cap", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      const tagsProp = fixture.db("db1").properties.find((p) => p.id === "tags");
+      tagsProp.options = [
+        { value: "In progress, review", color: "blue" },
+        ...Array.from({ length: 20 }, (_, i) => ({ value: `Tag ${i}`, color: "gray" })),
+      ];
+      fixture.row("db1", "r1").values.tags = [
+        "In progress, review",
+        ...Array.from({ length: 19 }, (_, i) => `Tag ${i}`),
+      ];
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const row = page.locator('tr[data-row-id="r1"]');
+      await row.locator(".db-multi-options").waitFor();
+      const tagInput = async (text) => {
+        const labels = row.locator(".db-multi-options label");
+        const count = await labels.count();
+        for (let i = 0; i < count; i++) {
+          const label = labels.nth(i);
+          if ((await label.textContent())?.trim() === text) return label.locator("input");
+        }
+        throw new Error(`missing tag checkbox ${text}`);
+      };
+      assert.equal(await (await tagInput("In progress, review")).isChecked(), true);
+      assert.equal(await (await tagInput("Tag 19")).isDisabled(), true, "unchecked option disabled at cap");
+      const puts = () => fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+      const waitPuts = async (count) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if (puts().length >= count) return;
+          await page.waitForTimeout(20);
+        }
+        throw new Error(`timed out waiting for tag PUT #${count}`);
+      };
+      await (await tagInput("Tag 18")).uncheck();
+      await waitPuts(1);
+      const firstPut = puts()[0];
+      assert.equal(firstPut.body.values.tags.length, 19);
+      assert.ok(firstPut.body.values.tags.includes("In progress, review"), "comma option preserved losslessly");
+      await page.waitForFunction(() => {
+        const labels = [...document.querySelectorAll('tr[data-row-id="r1"] .db-multi-options label')];
+        const target = labels.find((el) => el.textContent.trim() === "Tag 19");
+        return Boolean(target && !target.querySelector("input").disabled);
+      });
+      await (await tagInput("Tag 19")).check();
+      await waitPuts(2);
+      const secondPut = puts()[1];
+      assert.equal(secondPut.body.values.tags.length, 20);
+      assert.ok(secondPut.body.values.tags.includes("In progress, review"));
+      assert.ok(secondPut.body.values.tags.includes("Tag 19"));
+      await page.waitForFunction(() => {
+        const labels = [...document.querySelectorAll('tr[data-row-id="r1"] .db-multi-options label')];
+        const target = labels.find((el) => el.textContent.trim() === "Tag 18");
+        return Boolean(target && target.querySelector("input").disabled);
+      });
+    });
+  });
+
+  // 24. P1: acknowledged tag selection survives a failed detail reload.
+  await scenario("tag edit retains acknowledged selection across failed reload", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      const origServe = fixture.serve;
+      let putCount = 0;
+      let failNextDetail = false;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (failNextDetail && url.pathname === "/api/databases/db1" && req.method() === "GET") {
+          failNextDetail = false;
+          return route.fulfill({ status: 503, json: { detail: "Reload failed" } });
+        }
+        if (url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
+          putCount += 1;
+          if (putCount === 1) failNextDetail = true;
+        }
+        return origServe(route);
+      };
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const row = page.locator('tr[data-row-id="r1"]');
+      await row.locator(".db-multi-options").waitFor();
+      const tagInput = async (text) => {
+        const labels = row.locator(".db-multi-options label");
+        const count = await labels.count();
+        for (let i = 0; i < count; i++) {
+          const label = labels.nth(i);
+          if ((await label.textContent())?.trim() === text) return label.locator("input");
+        }
+        throw new Error(`missing tag checkbox ${text}`);
+      };
+      const r1Puts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+      const waitPuts = async (count) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if (r1Puts().length >= count) return;
+          await page.waitForTimeout(20);
+        }
+        throw new Error(`timed out waiting for tag PUT #${count}`);
+      };
+      const tagState = async (text) =>
+        page.evaluate((wanted) => {
+          const labels = [...document.querySelectorAll('tr[data-row-id="r1"] .db-multi-options label')];
+          const label = labels.find((el) => el.textContent.trim() === wanted);
+          return Boolean(label?.querySelector("input")?.checked);
+        }, text);
+      assert.equal(await (await tagInput("RAG")).isChecked(), true);
+      assert.equal(await (await tagInput("Wiki")).isChecked(), false);
+      await (await tagInput("Wiki")).check();
+      await waitPuts(1);
+      const firstPut = r1Puts()[0];
+      assert.deepEqual(firstPut.body.values.tags, ["RAG", "Wiki"]);
+      assert.equal(firstPut.body.expected_rev, 1);
+      await l(".db-retry-btn").waitFor();
+      await page.waitForTimeout(80);
+      assert.equal(await tagState("Wiki"), true, "acknowledged Wiki remains selected after 503 reload");
+      assert.equal(await tagState("RAG"), true);
+      assert.deepEqual(fixture.row("db1", "r1").values.tags, ["RAG", "Wiki"]);
+      await (await tagInput("RAG")).uncheck();
+      await waitPuts(2);
+      const secondPut = r1Puts()[1];
+      assert.equal(secondPut.body.expected_rev, 2);
+      assert.deepEqual(secondPut.body.values.tags, ["Wiki"], "second tag edit preserves acknowledged Wiki");
+      await page.waitForFunction(() => {
+        const labels = [...document.querySelectorAll('tr[data-row-id="r1"] .db-multi-options label')];
+        const rag = labels.find((el) => el.textContent.trim() === "RAG")?.querySelector("input");
+        const wiki = labels.find((el) => el.textContent.trim() === "Wiki")?.querySelector("input");
+        return Boolean(rag && !rag.checked && wiki && wiki.checked);
+      });
+      assert.deepEqual(fixture.row("db1", "r1").values.tags, ["Wiki"]);
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0);
+    });
+  });
+
+  // 25. P2: grouped Done checkbox shares the guarded move path and conflict lock.
+  await scenario("kanban grouped checkbox shares move guard and conflict lock", async () => {
+    await withPage(browser, { width: 390, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+      await page.getByRole("button", { name: "Group by" }).first().click();
+      await page.locator(".db-group-builder select").selectOption("done");
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="false"] .db-card[data-row-id="r1"]')),
+      );
+      const origServe = fixture.serve;
+      let r1Attempts = 0;
+      let release = null;
+      let held = false;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
+          r1Attempts += 1;
+          if (!held) {
+            held = true;
+            await new Promise((resolve) => {
+              release = resolve;
+            });
+          }
+        }
+        return origServe(route);
+      };
+      await page.locator('.db-card[data-row-id="r1"] .db-card-move').selectOption("true");
+      const deadline = Date.now() + 5000;
+      while (!held && Date.now() < deadline) await page.waitForTimeout(20);
+      assert.equal(held, true, "selector PUT held");
+      assert.equal(r1Attempts, 1);
+      const pendingDone = page.locator(
+        '.db-card[data-row-id="r1"] input[type=checkbox][aria-label="Done"]',
+      );
+      assert.equal(await pendingDone.isDisabled(), true, "grouped Done checkbox disabled while move pending");
+      await pendingDone.evaluate((el) => el.click());
+      await page.waitForTimeout(100);
+      assert.equal(r1Attempts, 1, "pending move blocks duplicate checkbox PUT");
+      const moveQuery = page.waitForResponse("**/api/databases/db1/query");
+      release();
+      await moveQuery;
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.db-board-col[data-column="true"] .db-card[data-row-id="r1"]')),
+      );
+      assert.equal(r1Attempts, 1);
+      assert.equal(fixture.row("db1", "r1").values.done, true);
+      fixture.serve = origServe;
+      fixture.row("db1", "r2").rev += 1;
+      await page.locator('.db-card[data-row-id="r2"] .db-card-move').selectOption("false");
+      await l(".db-conflict-banner").waitFor();
+      const conflictDone = page.locator(
+        '.db-card[data-row-id="r1"] input[type=checkbox][aria-label="Done"]',
+      );
+      assert.equal(await conflictDone.isDisabled(), true, "grouped Done checkbox disabled during conflict");
+      const r1PutsBefore = fixture.mutations.filter(
+        (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+      ).length;
+      await conflictDone.evaluate((el) => {
+        el.disabled = false;
+        el.click();
+      });
+      await page.waitForTimeout(120);
+      assert.equal(
+        fixture.mutations.filter(
+          (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+        ).length,
+        r1PutsBefore,
+        "conflict lock rejects grouped checkbox move",
+      );
+      assert.equal(fixture.row("db1", "r1").values.done, true);
+    });
+  });
+
+  // 26. P2: quick-added card shows an unset Done checkbox distinct from false.
+  await scenario("kanban quick added card exposes unset done checkbox", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+      const todoInput = page.locator('.db-board-col[data-column="Todo"] .db-board-add-input');
+      await todoInput.fill("Done control task");
+      await todoInput.press("Enter");
+      await page.waitForFunction(
+        () => document.querySelectorAll('.db-board-col[data-column="Todo"] .db-card').length === 2,
+      );
+      const created = fixture.db("db1").rows.find((row) => row.title === "Done control task");
+      assert.ok(created, "quick-added row exists");
+      assert.equal(Object.prototype.hasOwnProperty.call(created.values, "done"), false);
+      const card = page.locator(`.db-card[data-row-id="${created.id}"]`);
+      const box = card.locator('input[type=checkbox][aria-label="Done"]');
+      assert.equal(await box.count(), 1, "quick-added card renders Done checkbox for unset value");
+      assert.equal(await box.isVisible(), true);
+      assert.equal(await box.isChecked(), false);
+      assert.equal(await box.evaluate((el) => el.indeterminate), true, "unset Done is indeterminate");
+      assert.equal(await box.getAttribute("data-unset"), "true");
+      const createdPuts = () =>
+        fixture.mutations.filter(
+          (m) => m.method === "PUT" && m.path === `/api/databases/db1/rows/${created.id}`,
+        );
+      assert.equal(createdPuts().length, 0, "rendering unset Done sends no PUT");
+      const seededBox = page.locator(
+        '.db-card[data-row-id="r1"] input[type=checkbox][aria-label="Done"]',
+      );
+      assert.equal(await seededBox.isChecked(), false);
+      assert.equal(await seededBox.evaluate((el) => el.indeterminate), false);
+      assert.equal(await seededBox.getAttribute("data-unset"), "false");
+      assert.equal(fixture.row("db1", "r1").values.done, false);
+      await box.check();
+      const waitPuts = async (count) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if (createdPuts().length >= count) return;
+          await page.waitForTimeout(20);
+        }
+        throw new Error(`timed out waiting for done PUT #${count}`);
+      };
+      await waitPuts(1);
+      assert.deepEqual(createdPuts()[0].body.values, { done: true });
+      await page.waitForFunction((id) => {
+        const input = document.querySelector(
+          `.db-card[data-row-id="${id}"] input[type=checkbox][aria-label="Done"]`,
+        );
+        return Boolean(input && input.checked === true && input.indeterminate === false);
+      }, created.id);
+      assert.equal(fixture.row("db1", created.id).values.done, true);
+      await box.uncheck();
+      await waitPuts(2);
+      assert.deepEqual(createdPuts()[1].body.values, { done: false });
+      await page.waitForFunction((id) => {
+        const input = document.querySelector(
+          `.db-card[data-row-id="${id}"] input[type=checkbox][aria-label="Done"]`,
+        );
+        return Boolean(input && input.checked === false && input.indeterminate === false);
+      }, created.id);
+      assert.equal(fixture.row("db1", created.id).values.done, false);
+      assert.equal(await box.getAttribute("data-unset"), "false");
+    });
+  });
+
+  // 27. The accepted field must be visible before the detail reload settles.
+  for (const [from, hold, outcome] of [
+    ["table", "GET", "edit"],
+    ["inspector", "GET", "edit"],
+    ["table", "PUT", "edit"],
+    ["inspector", "PUT", "edit"],
+    ["table", "GET", "conflict"],
+    ["table", "GET", "equal refresh"],
+    ["table", "GET", "newer refresh"],
+  ]) {
+    await scenario(`tag handoff from ${from} during ${hold} with ${outcome}`, async () => {
+      await withPage(browser, {}, async ({ page, fixture, helpers }) => {
+        await helpers.openDatabaseByName("Roadmap");
+        const table = page.locator('tr[data-row-id="r1"]');
+        const inspector = page.locator(".db-inspector");
+        const tag = (scope, name) => scope.getByRole("checkbox", { name, exact: true });
+        const source = from === "table" ? table : inspector;
+        const sibling = from === "table" ? inspector : table;
+        await table.waitFor();
+        if (from === "inspector") await table.locator(".db-row-open-btn").click();
+
+        const serve = fixture.serve;
+        const rowPath = "/api/databases/db1/rows/r1";
+        const puts = [];
+        let failDetail = false;
+        const held = page.waitForRequest((req) =>
+          req.method() === hold && new URL(req.url()).pathname === (hold === "PUT" ? rowPath : "/api/databases/db1"));
+        const release = Promise.withResolvers();
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const path = new URL(req.url()).pathname;
+          if (req.method() === "PUT" && path === rowPath) {
+            puts.push(req.postDataJSON());
+            failDetail = puts.length === 1;
+            if (failDetail && hold === "PUT") await release.promise;
+          } else if (failDetail && req.method() === "GET" && path === "/api/databases/db1") {
+            failDetail = false;
+            if (hold === "GET") await release.promise;
+            return route.fulfill({ status: 503, json: { detail: "Reload failed" } });
+          }
+          return serve(route);
+        };
+        await tag(source, "Wiki").check();
+        await held;
+        try {
+          assert.deepEqual(puts[0], { values: { tags: ["RAG", "Wiki"] }, expected_rev: 1, expected_db_rev: 1 });
+          if (from === "table") {
+            await table.locator(".db-row-open-btn").click();
+          } else {
+            await inspector.getByRole("button", { name: "Close row details" }).click();
+            await inspector.waitFor({ state: "hidden" });
+          }
+          const rag = tag(sibling, "RAG");
+          await rag.waitFor();
+          assert.equal(await tag(sibling, "Wiki").isChecked(), hold === "GET");
+          assert.equal(await rag.isDisabled(), true);
+          await rag.evaluate((el) => el.click());
+          assert.equal(await rag.isChecked(), true);
+          assert.equal(await tag(sibling, "Done").isEnabled(), true);
+          assert.equal(await page.locator('tr[data-row-id="r2"] .db-multi-options input').first().isEnabled(), true);
+        } finally {
+          release.resolve();
+        }
+        await page.locator(".db-retry-btn").waitFor();
+        assert.equal(await tag(sibling, "Wiki").isChecked(), true);
+        assert.equal(puts.length, 1);
+        const row = fixture.row("db1", "r1");
+        if (outcome === "conflict" || outcome === "newer refresh") {
+          row.rev = 3;
+          row.values.tags = outcome === "conflict" ? ["RAG"] : ["Wiki"];
+          fixture.db("db1").content_rev += 1;
+        }
+        if (outcome.endsWith("refresh")) {
+          await inspector.getByRole("button", { name: "Close row details" }).click();
+          const queried = page.waitForResponse("**/api/databases/db1/query");
+          await page.locator(".db-retry-btn").click();
+          await queried;
+          await page.locator(".db-query-loading").waitFor({ state: "hidden" });
+          await table.locator(".db-row-open-btn").click();
+          assert.equal(await tag(inspector, "Wiki").isChecked(), true);
+          assert.equal(await tag(inspector, "RAG").isChecked(), outcome === "equal refresh");
+          assert.equal(puts.length, 1);
+          return;
+        }
+        const saved = page.waitForResponse((res) =>
+          new URL(res.url()).pathname === rowPath && res.request().method() === "PUT");
+        await tag(sibling, "RAG").uncheck();
+        assert.equal((await saved).status(), outcome === "conflict" ? 409 : 200);
+        assert.deepEqual(puts[1], { values: { tags: ["Wiki"] }, expected_rev: 2, expected_db_rev: 1 });
+        if (outcome === "conflict") await page.locator(".db-conflict-banner").waitFor();
+        assert.deepEqual(fixture.row("db1", "r1").values.tags, outcome === "conflict" ? ["RAG"] : ["Wiki"]);
+        assert.equal(puts.length, 2);
+      });
+    });
+  }
+
+  for (const field of ["Wiki", "Done"]) {
+    for (const reloadStatus of [200, 503]) {
+      await scenario(`rejected tag retry after inspector saves ${field} with reload ${reloadStatus}`, async () => {
+        await withPage(browser, {}, async ({ page, fixture, helpers }) => {
+          await helpers.openDatabaseByName("Roadmap");
+          const table = page.locator('tr[data-row-id="r1"]');
+          const inspector = page.locator(".db-inspector");
+          const rag = table.getByRole("checkbox", { name: "RAG" });
+          const retry = table.locator('[data-prop="tags"] .db-cell-retry');
+          const row = fixture.row("db1", "r1");
+          const puts = () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1"));
+          fixture.controls.failNextRowPut = { status: 503, detail: "Temporary write failure" };
+          await rag.uncheck();
+          await retry.waitFor();
+          assert.equal(await rag.isChecked(), false);
+          assert.deepEqual(puts()[0].body.values, { tags: [] });
+          assert.deepEqual(row.values.tags, ["RAG"]);
+
+          await table.locator(".db-row-open-btn").click();
+          if (reloadStatus === 503) {
+            const serve = fixture.serve;
+            fixture.serve = async (route) => {
+              const req = route.request();
+              if (req.method() === "GET" && new URL(req.url()).pathname === "/api/databases/db1") {
+                fixture.serve = serve;
+                return route.fulfill({ status: 503, json: { detail: "Reload failed" } });
+              }
+              return serve(route);
+            };
+          }
+          const reload = page.waitForResponse((res) => new URL(res.url()).pathname === "/api/databases/db1");
+          await inspector.getByRole("checkbox", { name: field }).check();
+          assert.equal((await reload).status(), reloadStatus);
+          await inspector.locator('[data-save-state="saved"]').waitFor();
+          await inspector.getByRole("button", { name: "Close row details" }).click();
+          await inspector.waitFor({ state: "hidden" });
+          assert.equal(row.rev, 2);
+          assert.equal(puts().length, 2);
+
+          if (field === "Wiki") {
+            assert.equal(await retry.count(), 0, "a newer tag save supersedes the rejected draft");
+            assert.equal(await rag.isChecked(), true);
+            assert.equal(await table.getByRole("checkbox", { name: "Wiki" }).isChecked(), true);
+            assert.deepEqual(row.values.tags, ["RAG", "Wiki"]);
+            await rag.uncheck();
+          } else {
+            assert.equal(await rag.isChecked(), false, "an unrelated save retains the rejected draft");
+            await retry.click();
+          }
+          await table.locator('[data-prop="tags"][data-save-state="saved"]').waitFor();
+          const tags = field === "Wiki" ? ["Wiki"] : [];
+          assert.equal(puts().length, 3);
+          assert.deepEqual(puts()[2].body, { values: { tags }, expected_rev: 2, expected_db_rev: 1 });
+          assert.deepEqual(row.values.tags, tags);
+          assert.equal(row.values.done, field === "Done");
+        });
+      });
+    }
+  }
+
+  await scenario("kanban failed reload retains grouped Done and inspector tags", async () => {
+    await withPage(browser, { width: 390 }, async ({ page, fixture, helpers }) => {
+      await helpers.openDatabaseByName("Roadmap");
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await page.getByRole("button", { name: "Group by" }).first().click();
+      await page.locator(".db-group-builder select").selectOption("done");
+      const card = page.locator('.db-card[data-row-id="r1"]');
+      const done = card.getByRole("checkbox", { name: "Done" });
+      const inspector = page.locator(".db-inspector");
+      await page.locator('.db-board-col[data-column="false"] .db-card[data-row-id="r1"]').waitFor();
+      const serve = fixture.serve;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        if (req.method() === "GET" && new URL(req.url()).pathname === "/api/databases/db1") {
+          return route.fulfill({ status: 503, json: { detail: "Reload failed" } });
+        }
+        return serve(route);
+      };
+      for (const value of [true, false]) {
+        await done.click();
+        await page.locator(`.db-board-col[data-column="${value}"] .db-card[data-row-id="r1"]`).waitFor();
+        await page.locator(".db-retry-btn").waitFor();
+        assert.equal(await done.isChecked(), value);
+        assert.equal(await card.locator(".db-card-move").inputValue(), String(value));
+        await card.locator(".db-card-details-btn").click();
+        assert.equal(await inspector.getByRole("checkbox", { name: "Done" }).isChecked(), value);
+        if (value) await inspector.getByRole("button", { name: "Close row details" }).click();
+      }
+      const reload = page.waitForResponse((res) => new URL(res.url()).pathname === "/api/databases/db1");
+      await inspector.getByRole("checkbox", { name: "Wiki" }).check();
+      assert.equal((await reload).status(), 503);
+      await card.locator('[data-prop="tags"]').getByText("Wiki", { exact: true }).waitFor();
+      assert.equal(await card.locator('[data-prop="tags"]').getByText("RAG", { exact: true }).isVisible(), true);
+      const puts = fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+      assert.deepEqual(puts.map((m) => m.body), [
+        { values: { done: true }, expected_rev: 1, expected_db_rev: 1 },
+        { values: { done: false }, expected_rev: 2, expected_db_rev: 1 },
+        { values: { tags: ["RAG", "Wiki"] }, expected_rev: 3, expected_db_rev: 1 },
+      ]);
+    });
+  });
+
+  if (process.env.SCREENSHOT_PREFIX) {
+    await scenario("kanban screenshots", async () => {
+      for (const width of [1440, 390]) {
+        for (const theme of ["light", "dark"]) {
+          await withPage(browser, { width, lang: "en", theme }, async ({ page, helpers }) => {
+            const { l, openDatabaseByName } = helpers;
+            await openDatabaseByName("Roadmap");
+            await l(".db-table tbody tr").first().waitFor();
+            await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+            await l(".db-board").waitFor();
+            await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+            await page.waitForTimeout(150);
+            const height = width === 390 ? 844 : 900;
+            await page.screenshot({
+              path: `/tmp/graphstead-db-kanban-1977/${process.env.SCREENSHOT_PREFIX}-${width}x${height}-${theme}.png`,
+              fullPage: false,
+            });
+          });
+        }
+      }
+    });
+  }
 } finally {
   await browser.close();
 }

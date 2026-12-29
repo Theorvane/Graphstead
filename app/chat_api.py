@@ -93,6 +93,11 @@ def filter_messages_for_display(messages: list[dict], allowed_ids: set[str], lan
             'truncated': bool(u.get('truncated')),
         })
         resp = a.get('response') if isinstance(a.get('response'), dict) else None
+        if resp is not None:
+            resp = dict(resp)
+            if 'steps' in resp:
+                raw_steps = resp.get('steps')
+                resp['steps'] = chat_outbox.sanitize_steps(raw_steps if isinstance(raw_steps, list) else [])
         out.append({
             'id': a['id'],
             'turn_id': a.get('turn_id', ''),

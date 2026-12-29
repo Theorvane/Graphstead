@@ -148,12 +148,112 @@ class ConnectionTests(unittest.TestCase):
                     with self.assertRaises(agent.ModelFailure) as exc:
                         agent._call_external_llm({**cfg, 'api_key': ''}, 's', 'u')
                     self.assertEqual(str(exc.exception), 'auth')
-                    self.assertEqual([i['id'] for i in agent._discover_catalog(cfg)], ['beta-model', 'fixture-model'])
+                    self.assertEqual([i['id'] for i in agent._discover_catalog(cfg)], ['fixture-model', 'beta-model'])
                     self.assertRaises(agent.ModelFailure, agent._discover_catalog, {**cfg, 'api_key': ''})
                     self.assertNotIn('reasoning_effort', server.last)
+                    self.assertEqual(agent._call_external_llm({**cfg, 'reasoning_effort': 'high'}, 's', 'u'), 'ORBIT-42')
+                    self.assertEqual(server.last['reasoning_effort'], 'high')
             finally:
                 server.shutdown()
                 thread.join()
+
+    def test_catalog_normalization_explicit_efforts_and_cap_order(self):
+        transport_items = [
+            {'id': 'a-zeta', 'efforts': ['high', 'low', 'low'], 'default_effort': 'high'},
+            {'id': 'a-conflict', 'efforts': ['low']},
+            {'id': 'a-conflict', 'efforts': ['high']},
+            {'id': 'a-plain'},
+            {'id': 'a-bad-effort', 'efforts': ['turbo', 'medium'], 'default_effort': 'turbo'},
+            {'id': 'a-snap-2026-01-01'},
+        ] + [{'id': f'model-{i:03d}'} for i in range(70)]
+        cfg = {'kind': 'custom', 'base_url': 'https://example.invalid/v1', 'api_key': ''}
+        with patch.object(agent, '_list_models', AsyncMock(return_value=transport_items)):
+            items = agent._discover_catalog(cfg)
+            by_id = {item['id']: item for item in items}
+            self.assertEqual(len(items), 60)
+            self.assertEqual(by_id['a-zeta']['efforts'], ['low', 'high'])
+            self.assertEqual(by_id['a-zeta']['default_effort'], 'high')
+            self.assertEqual(by_id['a-conflict']['efforts'], [])
+            self.assertIsNone(by_id['a-conflict']['default_effort'])
+            self.assertEqual(by_id['a-plain']['efforts'], [])
+            self.assertEqual(by_id['a-bad-effort']['efforts'], ['medium'])
+            self.assertIsNone(by_id['a-bad-effort']['default_effort'])
+            # A previously saved model outside the alphabetical first 60 is retained first.
+            saved_cfg = {**cfg, 'model': 'model-069'}
+            saved = agent._discover_catalog(saved_cfg)
+            self.assertEqual(len(saved), 60)
+            self.assertEqual(saved[0]['id'], 'model-069')
+            self.assertIn('model-069', [i['id'] for i in saved])
+            self.assertNotIn('model-059', [i['id'] for i in saved])
+        # OpenAI built-in catalog uses the conservative table and omits specialized variants.
+        openai_items = [
+            {'id': 'gpt-5.4'}, {'id': 'gpt-5.1'}, {'id': 'gpt-5.5'}, {'id': 'gpt-6.2-sol'},
+            {'id': 'gpt-5-pro'}, {'id': 'gpt-5.4-pro'}, {'id': 'gpt-5.4-2026-01-15'},
+            {'id': 'gpt-5-chat-latest'}, {'id': 'gpt-5-search-api'}, {'id': 'gpt-realtime'},
+            {'id': 'gpt-audio'}, {'id': 'o1-mini'}, {'id': 'o1-preview'}, {'id': 'o3-deep-research'},
+        ]
+        oc = {'kind': 'openai', 'base_url': agent.OPENAI_URL, 'api_key': ''}
+        with patch.object(agent, '_list_models', AsyncMock(return_value=openai_items)):
+            items = agent._discover_catalog(oc)
+        ids = {i['id'] for i in items}
+        for excluded in ('gpt-5-chat-latest', 'gpt-5-search-api', 'gpt-realtime',
+                         'gpt-audio', 'o1-mini', 'o1-preview', 'o3-deep-research'):
+            self.assertNotIn(excluded, ids)
+        by_id = {i['id']: i for i in items}
+        self.assertEqual(by_id['gpt-5.4']['efforts'], ['low', 'medium', 'high', 'xhigh'])
+        self.assertIsNone(by_id['gpt-5.4']['default_effort'])
+        self.assertEqual(by_id['gpt-5.1']['efforts'], ['low', 'medium', 'high'])
+        self.assertIsNone(by_id['gpt-5.1']['default_effort'])
+        self.assertEqual(by_id['gpt-5.5']['default_effort'], 'medium')
+        self.assertEqual(by_id['gpt-6.2-sol']['efforts'], ['low', 'medium', 'high', 'xhigh', 'max'])
+        self.assertIsNone(by_id['gpt-6.2-sol']['default_effort'])
+        self.assertEqual(by_id['gpt-5-pro']['efforts'], ['high'])
+        self.assertEqual(by_id['gpt-5.4-pro']['efforts'], ['medium', 'high', 'xhigh'])
+        self.assertEqual(by_id['gpt-5.4-pro']['default_effort'], 'medium')
+        self.assertEqual(by_id['gpt-5.4-2026-01-15']['efforts'], ['low', 'medium', 'high', 'xhigh'])
+
+    def test_select_model_null_stale_effort_and_custom_eligibility(self):
+        cfg = {'kind': 'custom', 'name': 'Team', 'base_url': 'https://example.invalid/v1',
+               'api_key': '', 'model': 'a-zeta', 'reasoning_effort': None,
+               'config_id': '00000000-0000-0000-0000-000000000012'}
+        items = [
+            {'id': 'a-zeta', 'label': 'a-zeta', 'efforts': ['low', 'high'], 'default_effort': None},
+            {'id': 'a-plain', 'label': 'a-plain', 'efforts': [], 'default_effort': None},
+        ]
+        with patch.object(agent, '_discover_catalog', return_value=items):
+            sel = agent._select_model({'model': 'a-zeta', 'reasoning_effort': 'high'}, dict(cfg))
+            self.assertEqual((sel['model'], sel['reasoning_effort']), ('a-zeta', 'high'))
+            reset = agent._select_model({'model': 'a-zeta', 'reasoning_effort': None}, dict(cfg))
+            self.assertEqual((reset['model'], reset['reasoning_effort']), ('a-zeta', None))
+            with self.assertRaises(HTTPException) as exc:
+                agent._select_model({'model': 'a-zeta', 'reasoning_effort': 'medium'}, dict(cfg))
+            self.assertEqual(exc.exception.status_code, 409)
+            with self.assertRaises(HTTPException) as exc:
+                agent._select_model({'model': 'unlisted'}, dict(cfg))
+            self.assertEqual(exc.exception.status_code, 409)
+            with self.assertRaises(HTTPException) as exc:
+                agent._select_model({'model': 'a-plain', 'reasoning_effort': 'high'}, dict(cfg))
+            self.assertEqual(exc.exception.status_code, 409)
+            saved_cfg = dict(cfg, reasoning_effort='high')
+            same = agent._select_model({}, saved_cfg)
+            self.assertEqual(same['reasoning_effort'], 'high')
+            changed = agent._select_model({'model': 'a-plain'}, saved_cfg)
+            self.assertIsNone(changed['reasoning_effort'])
+            with self.assertRaises(HTTPException) as exc:
+                agent._select_model({'expected_config_id': '00000000-0000-0000-0000-000000000099'}, saved_cfg)
+            self.assertEqual(exc.exception.status_code, 409)
+
+    def test_responses_effort_forwarded_and_null_omitted(self):
+        cfg = {'kind': 'openai', 'base_url': agent.OPENAI_URL, 'model': 'gpt-5.4',
+               'api_key': '', 'reasoning_effort': 'xhigh'}
+        with patch.object(agent, '_validate_configured_provider'), \
+                patch.object(agent, '_auth_headers', return_value={}), \
+                patch.object(agent, '_responses_turn', return_value={'text': 'ok', 'output': []}) as turn:
+            self.assertEqual(agent._call_external_llm(cfg, 's', 'u'), 'ok')
+            self.assertEqual(turn.call_args.args[2]['reasoning'], {'effort': 'xhigh'})
+            self.assertEqual(turn.call_args.args[2]['store'], False)
+            agent._call_external_llm({**cfg, 'reasoning_effort': None}, 's', 'u')
+            self.assertNotIn('reasoning', turn.call_args.args[2])
 
     def test_model_listing_pins_public_endpoints(self):
         private = [(socket.AF_INET, socket.SOCK_STREAM, 6, '', ('10.0.0.8', 443))]

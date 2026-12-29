@@ -4,6 +4,7 @@ and conservative idle_in_transaction_session_timeout configuration.
 import asyncio
 import contextlib
 import io
+import json
 import os
 import secrets
 import threading
@@ -1055,3 +1056,99 @@ class ProposalPolicyLockPostgresTests(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(objects, {})
         with self.db() as c:
             self.assertEqual(int(c.execute('SELECT rev FROM notes WHERE id=%s', (self.target_id,)).fetchone()['rev']), 2)
+
+    def _assert_stream_lock_free(self):
+        with self.db() as c:
+            c.execute("SET LOCAL lock_timeout='250ms'")
+            c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+            holders = c.execute(
+                "SELECT count(*) AS n FROM pg_locks WHERE locktype='advisory' "
+                "AND objid=%s AND pid<>pg_backend_pid()",
+                (POLICY_LOCK,),
+            ).fetchone()['n']
+            self.assertEqual(holders, 0)
+
+    def _stream_stall(self, mode):
+        from app import agent_api as agent, agent_stream
+        scope = AccessScope(Principal(OWNER, DEFAULT), state={'policy_version': 1})
+        queue = asyncio.Queue()
+
+        async def receive():
+            return await queue.get()
+
+        async def scenario():
+            held = asyncio.Event()
+            release = asyncio.Event()
+            sent = []
+
+            async def turn(progress):
+                await progress.astatus('preparing')
+                if mode == 'provider':
+                    held.set()
+                    await release.wait()
+                elif mode == 'send':
+                    # Producer is blocked waiting for acknowledgement while outer send stalls.
+                    held.set()
+                    await release.wait()
+                else:
+                    held.set()
+                    await release.wait()
+                return {'mode': 'local_rag'}
+
+            stream = agent_stream.AgentRunStream(
+                turn_factory=turn,
+                gate=lambda snapshot, final=False: agent._check_stream_frame(
+                    scope, snapshot, final=final
+                ),
+            )
+
+            async def send(message):
+                if (
+                    mode == 'send'
+                    and message.get('type') == 'http.response.body'
+                    and message.get('body')
+                ):
+                    held.set()
+                    await release.wait()
+                sent.append(message)
+
+            task = asyncio.create_task(stream.serve(
+                receive, send, {'type': 'http.response.start', 'status': 200, 'headers': []}
+            ))
+            if mode == 'queue':
+                # Stall the writer's first delivery by blocking the outer send on start? Start is
+                # sent before offers; instead wait until producer is queued behind idle work.
+                await asyncio.wait_for(held.wait(), 2)
+            else:
+                await asyncio.wait_for(held.wait(), 2)
+            return task, release, sent
+
+        with patch.object(agent, 'db', self.db), \
+                patch.object(agent_stream, 'IDLE_RECHECK_SECONDS', 5.0):
+            async def run():
+                task, release, sent = await scenario()
+                await asyncio.to_thread(self._assert_stream_lock_free)
+                # No open gate transaction or lock may remain during the stall.
+                with self.db() as c:
+                    busy = c.execute(
+                        "SELECT count(*) AS n FROM pg_stat_activity "
+                        "WHERE datname=current_database() AND state LIKE 'idle in transaction%' "
+                        "AND pid<>pg_backend_pid()"
+                    ).fetchone()['n']
+                self.assertEqual(busy, 0)
+                release.set()
+                await asyncio.wait_for(task, 3)
+                frames = []
+                for message in sent:
+                    if message.get('type') == 'http.response.body' and message.get('body'):
+                        for line in message['body'].splitlines():
+                            if line:
+                                frames.append(json.loads(line))
+                self.assertEqual(frames[-1]['type'], 'done')
+            asyncio.run(run())
+
+    def test_stream_provider_stall_holds_no_policy_lock(self):
+        self._stream_stall('provider')
+
+    def test_stream_queue_and_send_stall_hold_no_policy_lock(self):
+        self._stream_stall('send')
