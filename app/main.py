@@ -59,7 +59,6 @@ ph=PasswordHasher()
 ORIGIN=os.environ['ORIGIN']
 from .collaboration_awareness_ws import create_awareness_runtime, register_awareness_ws
 awareness_runtime=create_awareness_runtime()
-awareness_api.DEPLOYMENT_ENABLED=awareness_runtime.is_enabled()
 OWNER_HASH=owner_setup.environment_hash()
 
 def digest(token): return hashlib.sha256(token.encode()).hexdigest()

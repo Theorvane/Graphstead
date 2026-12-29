@@ -27,20 +27,11 @@ synchronously in worker threads (never on the asyncio event loop). No
 persistent database write occurs on the WebSocket path; only the existing
 read-only preference lookup is consulted, and live state stays in memory.
 
-Send-boundary reconciliation with the RFC per-frame policy:
-The RFC requires a live policy check before every exposure and the option of a
-shared per-frame policy barrier. This default-OFF runtime keeps database/auth
-I/O off the event loop and outside ``POLICY_LOCK``: every registry operation
-runs in a worker thread, and immediately before a snapshot/event is written to
-a socket (after serializing on the per-document order gate and the recipient
-send lock) the final send boundary re-reads deployment, publisher eligibility,
-recipient editor eligibility, opt-out, session/revocation state, and document
-epoch in a worker thread. If policy changed while the frame waited behind an
-earlier send, the frame is dropped rather than written. Per-document ordering
-is serialized so a snapshot is always written before later deltas, and
-publisher/fanout sequences cannot overtake each other. Settings opt-out/purge
-results are reconciled across leader/sibling sockets and peers are refreshed
-from the committed purge result rather than waiting for TTL expiry.
+The RFC requires a shared per-frame POLICY_LOCK gate. This default-OFF
+adapter instead rechecks live policy in a worker after acquiring the send
+lock, then checks subscription and participant handles under the in-memory
+registry lock immediately before writing. Reconcile this discrepancy in
+docs/collaboration-awareness-rfc.md before deployment enablement.
 """
 from __future__ import annotations
 
@@ -54,6 +45,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import WebSocket, WebSocketDisconnect
 
+from . import awareness_api
 from .access import AccessScope
 from .collaboration_awareness import (
     AWARENESS_PROTOCOL,
@@ -71,9 +63,6 @@ from .domain.access import Principal
 from .workspace_migration import DEFAULT
 
 TENANT_ID = "graphstead"
-# Deployment gate: must match awareness_api.DEPLOYMENT_ENABLED and stay OFF
-# until a separately authorized enablement gate explicitly flips it.
-DEPLOYMENT_ENABLED = False
 CLOSE_POLICY_VIOLATION = 1008
 CLOSE_AWARENESS_DISABLED = 4403
 CLOSE_INTERNAL_ERROR = 1011
@@ -83,8 +72,8 @@ MAX_COOKIE_CHARS = 256
 
 
 def deployment_enabled() -> bool:
-    """Return the explicit deployment gate; strictly OFF by default."""
-    return DEPLOYMENT_ENABLED is True
+    """Read the same default-OFF flag as settings GET and PUT on every check."""
+    return awareness_api.DEPLOYMENT_ENABLED is True
 
 
 def _enabled_flag(callback: Callable[[], bool]) -> bool:
@@ -335,91 +324,6 @@ class ObservableAwarenessRegistry(EphemeralAwarenessRegistry):
         self._emit_purge(result)
         return result
 
-    def on_logout(
-        self,
-        user_id: str,
-        session_id: str,
-        *,
-        tenant_id: str | None = None,
-    ) -> PurgeResult:
-        result = super().on_logout(user_id, session_id, tenant_id=tenant_id)
-        self._emit_purge(result)
-        return result
-
-    def on_password_change(
-        self,
-        user_id: str,
-        *,
-        tenant_id: str | None = None,
-    ) -> PurgeResult:
-        result = super().on_password_change(user_id, tenant_id=tenant_id)
-        self._emit_purge(result)
-        return result
-
-    def on_access_revoked(
-        self,
-        *,
-        tenant_id: str | None = None,
-        workspace_id: str | None = None,
-        note_id: str | None = None,
-        epoch: str | None = None,
-        user_id: str | None = None,
-    ) -> PurgeResult:
-        result = super().on_access_revoked(
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            note_id=note_id,
-            epoch=epoch,
-            user_id=user_id,
-        )
-        self._emit_purge(result)
-        return result
-
-    def on_epoch_changed(
-        self,
-        tenant_id: str,
-        workspace_id: str,
-        note_id: str,
-        *,
-        old_epoch: str | None = None,
-    ) -> PurgeResult:
-        result = super().on_epoch_changed(
-            tenant_id, workspace_id, note_id, old_epoch=old_epoch
-        )
-        self._emit_purge(result)
-        return result
-
-    def on_access_version_bump(
-        self,
-        new_version: int,
-        *,
-        tenant_id: str | None = None,
-        workspace_id: str | None = None,
-        note_id: str | None = None,
-        user_id: str | None = None,
-        reauthorize: bool = False,
-    ) -> PurgeResult:
-        result = super().on_access_version_bump(
-            new_version,
-            tenant_id=tenant_id,
-            workspace_id=workspace_id,
-            note_id=note_id,
-            user_id=user_id,
-            reauthorize=reauthorize,
-        )
-        self._emit_purge(result)
-        return result
-
-    def purge_expired(self) -> PurgeResult:
-        result = super().purge_expired()
-        self._emit_purge(result)
-        return result
-
-    def purge_all(self) -> PurgeResult:
-        result = super().purge_all()
-        self._emit_purge(result)
-        return result
-
 
 async def _blocking(function, *args):
     task = asyncio.create_task(asyncio.to_thread(function, *args))
@@ -453,6 +357,7 @@ class _Connection:
     opt_out: bool = False
     closing: bool = False
     closed: bool = False
+    subscription_epoch: int = 0
     last_seq: int = -1
 
 
@@ -691,28 +596,49 @@ class AwarenessWebSocketRuntime:
             and self.connections.get(record.connection_id) is record
         )
 
-    def _frame_still_fresh(
+    def _current_frame(
         self,
         record: _Connection,
+        payload: dict,
         publisher: _Connection | None,
         doc_key,
-        seq,
-        require_subscribed: bool,
-    ) -> bool:
+        subscription_epoch: int,
+    ) -> dict | None:
         if (
             not self.is_enabled()
             or not self._record_active(record)
+            or not record.subscribed
+            or record.subscription_epoch != subscription_epoch
             or record.actor.document_key != doc_key
-            or (require_subscribed and not record.subscribed)
-            or (type(seq) is int and seq < record.last_seq)
+            or payload["seq"] < record.last_seq
+            or (publisher is not None and not self._record_active(publisher))
         ):
-            return False
-        if publisher is not None and (
-            not self._record_active(publisher)
-            or publisher.actor.document_key != doc_key
-        ):
-            return False
-        return True
+            return None
+
+        # The document gate serializes publishes and joins, but settings and
+        # disconnects can remove entries without advancing the room sequence.
+        # A new opt-in cannot resurrect the opaque handles in a queued frame.
+        with self.registry._lock:
+            subscribers = self.registry._subscribers.get(doc_key, {})
+            if subscribers.get(record.connection_id) is not record.actor:
+                return None
+            if payload["seq"] != self.registry._doc_seq.get(doc_key, 0):
+                return None
+            room = self.registry._entries.get(doc_key, {})
+            now = self.registry._now()
+            if publisher is None:
+                live = {e.handle for e in room.values() if e.expires_at > now}
+                participants = [p for p in payload["participants"] if p["handle"] in live]
+                return {**payload, "participants": participants}
+            if payload["action"] == "upsert":
+                entry = room.get(publisher.connection_id)
+                if (
+                    entry is None
+                    or entry.expires_at <= now
+                    or entry.handle != payload["participant"]["handle"]
+                ):
+                    return None
+            return payload
 
     async def _send_frame(
         self,
@@ -721,39 +647,25 @@ class AwarenessWebSocketRuntime:
         *,
         publisher: _Connection | None,
         doc_key,
-        require_subscribed: bool = True,
     ) -> str:
-        seq = payload.get("seq")
-        if not self._frame_still_fresh(
-            record, publisher, doc_key, seq, require_subscribed
-        ):
-            return "stale"
+        subscription_epoch = record.subscription_epoch
         try:
             async with asyncio.timeout(self.send_timeout):
                 async with record.send_lock:
-                    if not self._frame_still_fresh(
-                        record, publisher, doc_key, seq, require_subscribed
-                    ):
-                        return "stale"
                     if not await self._final_boundary_ok(record, publisher, doc_key):
                         return "stale"
-                    if not self._frame_still_fresh(
-                        record, publisher, doc_key, seq, require_subscribed
-                    ):
+                    frame = self._current_frame(
+                        record, payload, publisher, doc_key, subscription_epoch
+                    )
+                    if frame is None:
                         return "stale"
-                    await record.socket.send_json(payload)
-                    if type(seq) is int:
-                        record.last_seq = seq
+                    await record.socket.send_json(frame)
+                    record.last_seq = frame["seq"]
                     return "ok"
         except Exception:
             return "failed"
 
-    async def _revalidate_locked(
-        self,
-        record: _Connection,
-        *,
-        send_snapshot: bool = True,
-    ) -> str:
+    async def _revalidate_locked(self, record: _Connection) -> str:
         if not self._record_active(record):
             return "denied"
         if not self.is_enabled():
@@ -817,25 +729,18 @@ class AwarenessWebSocketRuntime:
             if not self._record_active(record):
                 record.subscribed = False
                 return "denied"
+            record.subscription_epoch += 1
+            record.last_seq = -1
             record.subscribed = True
-            if send_snapshot:
-                sent = await self._send_frame(
-                    record,
-                    snapshot,
-                    publisher=None,
-                    doc_key=actor.document_key,
-                    require_subscribed=True,
-                )
-                if sent != "ok":
-                    return "denied"
+            sent = await self._send_frame(
+                record, snapshot, publisher=None, doc_key=actor.document_key
+            )
+            if sent != "ok":
+                record.subscribed = False
+                return "denied"
         return "ok"
 
-    async def revalidate(
-        self,
-        record: _Connection,
-        *,
-        send_snapshot: bool = True,
-    ) -> str:
+    async def revalidate(self, record: _Connection) -> str:
         if not self._record_active(record):
             return "denied"
         if not self.is_enabled():
@@ -843,9 +748,7 @@ class AwarenessWebSocketRuntime:
         doc_key = record.actor.document_key
         async with self._doc_section(doc_key):
             async with record.registry_lock:
-                return await self._revalidate_locked(
-                    record, send_snapshot=send_snapshot
-                )
+                return await self._revalidate_locked(record)
 
     async def _deliver_locked(self, fanout, *, publisher, doc_key) -> None:
         for delivery in fanout.deliveries:
@@ -857,7 +760,6 @@ class AwarenessWebSocketRuntime:
                 delivery.payload,
                 publisher=publisher,
                 doc_key=doc_key,
-                require_subscribed=True,
             )
             if status == "failed":
                 await self.terminate(record.connection_id, close_code=CLOSE_INTERNAL_ERROR)
@@ -924,7 +826,7 @@ class AwarenessWebSocketRuntime:
         for record in affected:
             if self.connections.get(record.connection_id) is not record:
                 continue
-            status = await self.revalidate(record, send_snapshot=True)
+            status = await self.revalidate(record)
             close = _close_for_status(status)
             if close is not None:
                 await self.terminate(
@@ -942,7 +844,7 @@ class AwarenessWebSocketRuntime:
         for record in records:
             if self.connections.get(record.connection_id) is not record:
                 continue
-            status = await self.revalidate(record, send_snapshot=True)
+            status = await self.revalidate(record)
             close = _close_for_status(status)
             if close is not None:
                 await self.terminate(
@@ -963,8 +865,10 @@ class AwarenessWebSocketRuntime:
             async with record.registry_lock:
                 if not self._record_active(record):
                     return "terminated", None
-                status = await self._revalidate_locked(record, send_snapshot=True)
+                status = await self._revalidate_locked(record)
                 if status == "ok":
+                    with self.registry._lock:
+                        generation = self.registry._revocation_gen
                     try:
                         result = await _blocking(self.registry.publish, record.actor, raw_text)
                     except AwarenessError as err:
@@ -974,12 +878,18 @@ class AwarenessWebSocketRuntime:
                             record.opt_out = True
                             record.subscribed = False
                             return "consent_required", None
-                        return "close", err.code
+                        # Disconnects in other rooms also invalidate a publish.
+                        # Never replay it. Confirm the local policy before closing.
+                        with self.registry._lock:
+                            raced = generation != self.registry._revocation_gen
+                        if err.code != "unauthorized" or not raced:
+                            return "close", err.code
+                        status = await self._revalidate_locked(record)
                     except Exception:
                         return "internal", None
-                elif status == "opted_out":
+                if status == "opted_out":
                     return "consent_required", None
-                else:
+                if status != "ok":
                     close = _close_for_status(status)
                     if close is None:
                         return "close", "unauthorized"

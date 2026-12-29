@@ -249,7 +249,7 @@ class AwarenessWebSocketTests(unittest.TestCase):
     def setUp(self) -> None:
         # Ensure the real deployment default is OFF before every test.
         self.assertFalse(awareness_ws.deployment_enabled())
-        self.assertFalse(awareness_ws.DEPLOYMENT_ENABLED)
+        self.assertFalse(awareness_api.DEPLOYMENT_ENABLED)
         self.gate = FakeGate()
         self.gate.add_session("alice-1", "user-alice", "sess-alice-1")
         self.gate.add_session("alice-2", "user-alice", "sess-alice-1b")
@@ -1005,7 +1005,9 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.registry._consents, {})
 
     def register_settings(self, user_id: str):
-        scope = SimpleNamespace(principal=SimpleNamespace(user_id=user_id))
+        scope = SimpleNamespace(
+            principal=SimpleNamespace(user_id=user_id), authenticate=lambda c: None
+        )
         awareness_api.register_awareness_api(
             self.app,
             lambda: {"scope": scope},
@@ -1113,86 +1115,150 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(event2["participant"]["display_name"], "Bob2")
                 await bob2.recv_json(timeout=1.0)
 
-    async def test_final_send_boundary_drops_stale_queued_upsert_after_opt_out(self):
+    @contextlib.asynccontextmanager
+    async def alice_settings(self):
         store, fake_mutation = self.register_settings("user-alice")
-        alice, _, _ = await self.connect_and_snapshot("alice-1", NOTE_1)
-        bob, _, _ = await self.connect_and_snapshot("bob-1", NOTE_1)
-        bob_record = next(
-            record
-            for record in self.runtime.connections.values()
-            if record.actor.user_id == "user-bob"
-        )
-        lock_held = asyncio.Event()
-        release_lock = asyncio.Event()
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app), base_url=ORIGIN
+        ) as client:
+            async def update(opt_out):
+                response = await client.put(
+                    "/api/settings/awareness", json={"opt_out": opt_out}
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertIs(response.json()["opt_out"], opt_out)
+                return response.json()
 
-        async def hold_send_lock():
-            async with bob_record.send_lock:
-                lock_held.set()
-                await release_lock.wait()
+            with (
+                patch.object(awareness_api, "mutation", fake_mutation),
+                patch.object(awareness_api, "db", lambda: _StoreConn(store)),
+            ):
+                yield update
 
-        holder = asyncio.create_task(hold_send_lock())
-        transport = httpx.ASGITransport(app=self.app)
-        try:
-            await asyncio.wait_for(lock_held.wait(), timeout=1.0)
-            alice.send_text(
-                json.dumps(valid_frame(epoch=EPOCH_1, clock=1, display_name="Stale"))
-            )
-            own = await alice.recv_json(timeout=1.0)
-            self.assertEqual(own["participant"]["display_name"], "Stale")
-            await asyncio.sleep(0.02)
+    async def test_settings_and_default_runtime_share_live_deployment_flag(self):
+        with patch.object(awareness_api, "DEPLOYMENT_ENABLED", True):
+            runtime = create_awareness_runtime(gate=self.gate)
+            self.registry = runtime.registry
+            async with (
+                self.alice_settings() as update,
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=self.app), base_url=ORIGIN
+                ) as client,
+            ):
+                for enabled in (True, False, True):
+                    awareness_api.DEPLOYMENT_ENABLED = enabled
+                    settings = await update(False)
+                    read = await client.get("/api/settings/awareness")
+                    self.assertIs(settings["deployment_enabled"], enabled)
+                    self.assertIs(read.json()["deployment_enabled"], enabled)
+                    self.assertIs(runtime.is_enabled(), enabled)
 
-            # A committed settings opt-out occurs while the upsert is waiting
-            # behind the recipient send lock; the final boundary must re-check
-            # the publisher's live opt-out before writing.
-            async with httpx.AsyncClient(
-                transport=transport, base_url=ORIGIN
-            ) as client:
-                with (
-                    patch.object(awareness_api, "mutation", fake_mutation),
-                    patch.object(awareness_api, "db", lambda: _StoreConn(store)),
-                ):
-                    opted_out = await client.put(
-                        "/api/settings/awareness", json={"opt_out": True}
-                    )
-            self.assertEqual(opted_out.status_code, 200)
-            self.assertTrue(opted_out.json()["opt_out"])
-            release_lock.set()
-            await asyncio.wait_for(holder, timeout=1.0)
+    async def test_prepared_join_snapshot_excludes_purged_participant(self):
+        alice, _, _ = await self.connect_and_snapshot("alice-1")
+        alice.send_text(json.dumps(valid_frame(display_name="Stale")))
+        await alice.recv_json()
+        prepared = asyncio.Event()
+        release = asyncio.Event()
+        send = self.runtime._send_frame
 
-            # The only frame Bob may receive here is the sanitized removal
-            # snapshot refresh, never the stale queued upsert.
-            removal = await bob.recv_json(timeout=1.0)
+        async def delay(record, payload, **kwargs):
+            if record.actor.user_id == "user-bob" and not prepared.is_set():
+                self.assertEqual(payload["participants"][0]["display_name"], "Stale")
+                prepared.set()
+                await release.wait()
+            return await send(record, payload, **kwargs)
+
+        with patch.object(self.runtime, "_send_frame", delay):
+            bob, _ = await self.connect("bob-1")
+            try:
+                await asyncio.wait_for(prepared.wait(), 1)
+                async with self.alice_settings() as update:
+                    await update(True)
+            finally:
+                release.set()
+            snapshot = await bob.recv_json()
+            self.assertEqual(snapshot["type"], "awareness_snapshot")
+            self.assertEqual(snapshot["participants"], [])
+
+    async def test_final_send_boundary_drops_stale_queued_upsert_after_opt_out(self):
+        await self.check_queued_upsert(reenable_before_send=False)
+
+    async def test_queued_upsert_dropped_across_opt_out_and_immediate_reenable(self):
+        await self.check_queued_upsert(reenable_before_send=True)
+
+    async def check_queued_upsert(self, *, reenable_before_send):
+        alice, _, _ = await self.connect_and_snapshot("alice-1")
+        bob, _, _ = await self.connect_and_snapshot("bob-1")
+        recipient = next(r for r in self.runtime.connections.values() if r.socket is bob)
+        async with self.alice_settings() as update:
+            async with recipient.send_lock:
+                alice.send_text(json.dumps(valid_frame(display_name="Stale")))
+                own = await alice.recv_json()
+                self.assertEqual(own["participant"]["display_name"], "Stale")
+                await update(True)
+                if reenable_before_send:
+                    await update(False)
+            removal = await bob.recv_json()
             self.assertEqual(removal["type"], "awareness_snapshot")
             self.assertEqual(removal["participants"], [])
-            self.assertNotIn("Stale", json.dumps(removal))
+            if not reenable_before_send:
+                await update(False)
+        self.assertEqual((await alice.recv_json())["type"], "awareness_snapshot")
+        alice.send_text(json.dumps(valid_frame(clock=2, display_name="Fresh")))
+        self.assertEqual((await bob.recv_json())["participant"]["display_name"], "Fresh")
 
-            # Re-enable via settings and publish fresh.
-            async with httpx.AsyncClient(
-                transport=transport, base_url=ORIGIN
-            ) as client:
-                with (
-                    patch.object(awareness_api, "mutation", fake_mutation),
-                    patch.object(awareness_api, "db", lambda: _StoreConn(store)),
-                ):
-                    back_on = await client.put(
-                        "/api/settings/awareness", json={"opt_out": False}
-                    )
-            self.assertEqual(back_on.status_code, 200)
-            self.assertFalse(back_on.json()["opt_out"])
-            resub = await alice.recv_json(timeout=1.0)
-            self.assertEqual(resub["type"], "awareness_snapshot")
-            bob.send_text(
-                json.dumps(valid_frame(epoch=EPOCH_1, clock=2, display_name="Fresh"))
-            )
-            fresh = await bob.recv_json(timeout=1.0)
-            self.assertEqual(fresh["type"], "awareness_event")
-            self.assertEqual(fresh["participant"]["display_name"], "Fresh")
-            self.assertNotIn("Stale", json.dumps(fresh))
-        finally:
-            release_lock.set()
-            if not holder.done():
-                holder.cancel()
-                await asyncio.gather(holder, return_exceptions=True)
+    async def test_last_subscriber_rejoins_pruned_room_at_zero(self):
+        alice, _, _ = await self.connect_and_snapshot("alice-1")
+        record = next(iter(self.runtime.connections.values()))
+        alice.send_text(json.dumps(valid_frame()))
+        self.assertEqual((await alice.recv_json())["seq"], 1)
+        async with self.alice_settings() as update:
+            await update(True)
+            await self.wait_until(lambda: record.opt_out)
+            self.assertEqual(self.registry._doc_seq, {})
+            await update(False)
+        snapshot = await alice.recv_json()
+        self.assertEqual(snapshot["type"], "awareness_snapshot")
+        self.assertEqual(snapshot["seq"], 0)
+        alice.send_text(json.dumps(valid_frame(clock=2)))
+        event = await alice.recv_json()
+        self.assertEqual(event["type"], "awareness_event")
+        self.assertEqual(event["seq"], 1)
+        self.assertIsNone(alice.closed_code)
+
+    async def test_unrelated_disconnect_during_publish_only_drops_raced_frame(self):
+        alice, _, _ = await self.connect_and_snapshot("alice-1")
+        bob, bob_task, _ = await self.connect_and_snapshot("bob-1", NOTE_2)
+        alice.send_text(json.dumps(valid_frame()))
+        self.assertEqual((await alice.recv_json())["seq"], 1)
+        entered = threading.Event()
+        release = threading.Event()
+        authorize = self.registry._authorizer
+        calls = 0
+
+        def pause_recheck(request):
+            nonlocal calls
+            if request.note_id == NOTE_1 and request.action == "publish":
+                calls += 1
+                if calls == 2:  # Participant recheck after publisher authorization.
+                    entered.set()
+                    release.wait(3)
+            return authorize(request)
+
+        with patch.object(self.registry, "_authorizer", pause_recheck):
+            alice.send_text(json.dumps(valid_frame(clock=2, display_name="Raced")))
+            try:
+                await self.wait_until(entered.is_set)
+                bob.disconnect()
+                await asyncio.wait_for(bob_task, 1)
+            finally:
+                release.set()
+            alice.send_text(json.dumps(valid_frame(clock=3, display_name="Fresh")))
+            event = await alice.recv_json()
+            self.assertEqual(event["type"], "awareness_event")
+            self.assertEqual(event["seq"], 2)
+            self.assertEqual(event["participant"]["display_name"], "Fresh")
+            self.assertIsNone(alice.closed_code)
 
     async def test_delayed_refresh_concurrent_with_terminate_leaves_no_orphans(self):
         alice, server_task, _ = await self.connect_and_snapshot("alice-1", NOTE_1)
