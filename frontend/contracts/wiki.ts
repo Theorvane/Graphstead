@@ -115,6 +115,7 @@ export interface ClientOptions {
   method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   headers?: Record<string, string>;
   body?: unknown;
+  onAgentProgress?: (event: AgentRunProgress) => void;
 }
 export interface UserProfile {
   id: string;
@@ -348,12 +349,58 @@ export interface MarketplaceResponse {
   catalog: MarketplacePlugin[];
   custom: InstalledPlugin[];
 }
+export type AgentStepKind =
+  | "search"
+  | "read"
+  | "list"
+  | "tree"
+  | "graph"
+  | "database"
+  | "tasks"
+  | "propose"
+  | "reasoning"
+  | "synth"
+  | "fallback"
+  | "error";
 export interface AgentStep {
   tool: string;
   label: string;
   status: "done" | "running" | "error";
   detail: string;
+  kind?: AgentStepKind;
+  target?: string;
+  duration_ms?: number;
+  summary?: string;
+  partial?: boolean;
 }
+export type AgentRunStage =
+  "preparing" | "choosing" | "continuing" | "searching" | "generating" | "saving" | "recovering";
+export interface AgentLiveStart {
+  tool: string;
+  label: string;
+  kind: AgentStepKind;
+  status: "running";
+  detail: "";
+}
+export interface AgentLiveEnd {
+  tool: string;
+  label: string;
+  kind: AgentStepKind;
+  status: "done" | "error";
+  detail: string;
+  duration_ms: number;
+  target?: string;
+  partial?: true;
+}
+export type AgentRunProgress =
+  | { type: "status"; stage: AgentRunStage }
+  | { type: "step_start"; id: number; step: AgentLiveStart }
+  | { type: "step_end"; id: number; step: AgentLiveEnd };
+export type AgentRunEvent =
+  | AgentRunProgress
+  | { type: "heartbeat" }
+  | { type: "done"; result: AgentRunResponse }
+  | { type: "error"; status: number; detail: string };
 export interface AgentCitation {
   id: string;
   title: string;
@@ -713,6 +760,13 @@ export interface WikiClient {
   ): Promise<{ enabled: boolean; signup_enabled?: boolean }>;
   (path: "/logout" | "/reindex", options?: ClientOptions): Promise<{ ok: boolean }>;
   (path: "/graph", options?: ClientOptions): Promise<Graph>;
+  (
+    path: "/agent/run",
+    options: ClientOptions & {
+      method: "POST";
+      onAgentProgress: (event: AgentRunProgress) => void;
+    },
+  ): Promise<AgentRunResponse>;
   (path: "/preview", options?: ClientOptions): Promise<{ html: string }>;
   (path: "/preview-blocks", options?: ClientOptions): Promise<{ html: string[] }>;
   (path: "/import", options?: ClientOptions): Promise<{ created: string[] }>;

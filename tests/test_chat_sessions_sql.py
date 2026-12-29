@@ -1218,3 +1218,393 @@ class ChatSQL(_KnowledgeDatabaseFixture):
         self.assertEqual(row['status'], 'cancelled')
         self.assertIsNone(row['payload'])
         self.assertIsNotNone(row['decided_at'])
+    def _stream_ask(self, sid, rev, prompt, **kw):
+        return self.client.post(
+            '/api/agent/run',
+            json=dict(session_id=sid, expected_session_rev=rev, prompt=prompt, **kw),
+            headers={'Accept': 'application/x-ndjson'},
+        )
+
+    @staticmethod
+    def _stream_events(response):
+        return [json.loads(line) for line in response.text.splitlines() if line.strip()]
+
+    def test_stream_exact_accept_headers_events_and_durable_result(self):
+        sid = self.create()
+        call = dict(
+            tool_calls=[dict(call_id='s1', name='list_notes',
+                             arguments=json.dumps(dict(query=None, limit=None)))],
+            assistant_message={'role': 'assistant'},
+        )
+        with patch.object(agent, '_completion_turn', side_effect=[call, {'text': 'stream answer'}]), \
+                patch.object(agent.read_service, 'search_notes', return_value=[]):
+            res = self._stream_ask(sid, 1, 'show inventory', lang='en')
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertTrue(res.headers['content-type'].startswith('application/x-ndjson'))
+        self.assertEqual(res.headers['cache-control'], 'no-store')
+        self.assertEqual(res.headers['x-accel-buffering'], 'no')
+        self.assertEqual(res.headers['vary'], 'Accept')
+        self.assertNotIn('content-length', res.headers)
+        self.assertIn("default-src 'self'", res.headers['content-security-policy'])
+        self.assertEqual(res.headers['x-content-type-options'], 'nosniff')
+        self.assertEqual(res.headers['referrer-policy'], 'no-referrer')
+        events = self._stream_events(res)
+        self.assertEqual(events[0], {'type': 'status', 'stage': 'preparing'})
+        self.assertEqual(events[-1]['type'], 'done')
+        self.assertTrue(any(e.get('type') == 'status' and e.get('stage') == 'choosing' for e in events))
+        starts = [e for e in events if e.get('type') == 'step_start']
+        ends = [e for e in events if e.get('type') == 'step_end']
+        self.assertTrue(starts and ends)
+        for start in starts:
+            self.assertEqual(set(start), {'type', 'id', 'step'})
+            self.assertEqual(set(start['step']), {'tool', 'label', 'kind', 'status', 'detail'})
+            self.assertEqual(start['step']['status'], 'running')
+            self.assertEqual(start['step']['detail'], '')
+            self.assertNotIn('target', start['step'])
+        for start in starts:
+            match = next((e for e in ends if e['id'] == start['id']), None)
+            self.assertIsNotNone(match)
+            self.assertEqual(match['step']['tool'], start['step']['tool'])
+            self.assertIn(match['step']['status'], ('done', 'error'))
+            self.assertIsInstance(match['step']['duration_ms'], int)
+            self.assertTrue(0 <= match['step']['duration_ms'] <= 120000)
+        done = events[-1]
+        self.assertEqual(set(done), {'type', 'result'})
+        self.assertEqual(done['result']['answer'], 'stream answer')
+        self.assertEqual([s['tool'] for s in done['result']['steps']],
+                         [s['tool'] for s in done['result']['steps']])
+        self.assertIn('list_notes', [s['tool'] for s in done['result']['steps']])
+        # The durable pair exists exactly once and a buffered replay is idempotent.
+        meta, stored_msgs, _titles = store.get_session(*self.identity, sid)
+        self.assertEqual(meta['rev'], 2)
+        self.assertEqual(len([m for m in stored_msgs if m['role'] == 'assistant']), 1)
+        with patch.object(agent, '_completion_turn') as provider:
+            replay = self.client.post('/api/agent/run', json=dict(
+                session_id=sid, expected_session_rev=1, turn_id=done['result']['turn_id'],
+                prompt='show inventory', lang='en',
+            ))
+        self.assertEqual(replay.status_code, 200, replay.text)
+        provider.assert_not_called()
+        self.assertEqual(replay.json()['turn_id'], done['result']['turn_id'])
+        self.assertEqual(replay.json()['answer'], 'stream answer')
+        self.assertEqual(replay.json()['steps'], done['result']['steps'])
+
+    def test_stream_revocation_before_read_end_and_during_provider(self):
+        sid = self.create()
+        # Revocation between completed read and the second bounds check.
+        orig_read = agent.read_service.read_note
+
+        def revoke_after_read(nid, allowed_ids):
+            note = orig_read(nid, allowed_ids)
+            with self.db() as c:
+                c.execute('UPDATE notes SET restricted=true WHERE id=%s', (self.nid,))
+            return note
+
+        call = dict(
+            tool_calls=[dict(call_id='r1', name='read_note',
+                             arguments=json.dumps(dict(note_id=self.nid)))],
+            assistant_message={'role': 'assistant'},
+        )
+        with patch.object(agent, '_completion_turn', side_effect=[call, {'text': 'must not finish'}]), \
+                patch.object(agent.read_service, 'read_note', side_effect=revoke_after_read):
+            res = self._stream_ask(sid, 1, 'read the note', scope='workspace', lang='en')
+        self.assertEqual(res.status_code, 200, res.text)
+        events = self._stream_events(res)
+        starts = [e for e in events if e.get('type') == 'step_start']
+        ends = [e for e in events if e.get('type') == 'step_end']
+        self.assertTrue(any(s['step']['tool'] == 'read_note' for s in starts))
+        self.assertFalse(any(s['step'].get('target') for s in starts))
+        # The aborted read has no end and no target; terminal error is sanitized.
+        self.assertFalse(any(e['step']['tool'] == 'read_note' for e in ends))
+        self.assertFalse(any(e.get('type') == 'done' for e in events))
+        self.assertEqual(events[-1]['type'], 'error')
+        self.assertEqual(events[-1]['status'], 403)
+        self.assertEqual(events[-1]['detail'], 'Source access revoked')
+        meta, stored_msgs, _titles = store.get_session(*self.identity, sid)
+        self.assertEqual(meta['rev'], 1)
+        self.assertEqual([m for m in stored_msgs if m['role'] == 'assistant'], [])
+
+        # Revocation while a second provider call is held after a tool source was collected.
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=false WHERE id=%s', (self.nid,))
+        sid2 = self.create()
+        first = dict(
+            tool_calls=[dict(call_id='l1', name='list_notes',
+                             arguments=json.dumps(dict(query=None, limit=None)))],
+            assistant_message={'role': 'assistant'},
+        )
+
+        calls = []
+
+        def provider(*args, **kwargs):
+            if not calls:
+                calls.append(args)
+                return first
+            with self.db() as c:
+                c.execute('UPDATE notes SET restricted=true WHERE id=%s', (self.nid,))
+            calls.append(args)
+            return {'text': 'must discard after revocation'}
+
+        with patch.object(agent, '_completion_turn', side_effect=provider), \
+                patch.object(agent.read_service, 'search_notes', return_value=[]):
+            res2 = self._stream_ask(sid2, 1, 'show inventory', lang='en')
+        self.assertEqual(res2.status_code, 200, res2.text)
+        events2 = self._stream_events(res2)
+        self.assertEqual(len(calls), 2)
+        self.assertFalse(any(e.get('type') == 'done' for e in events2))
+        self.assertEqual(events2[-1]['type'], 'error')
+        self.assertEqual(events2[-1]['status'], 409)
+        self.assertEqual(events2[-1]['detail'], 'Source access changed')
+        meta2, stored_msgs2, _titles2 = store.get_session(*self.identity, sid2)
+        self.assertEqual(meta2['rev'], 1)
+        self.assertEqual([m for m in stored_msgs2 if m['role'] == 'assistant'], [])
+
+    def test_stream_preterminal_frames_never_leak_secrets_or_private_data(self):
+        sid = self.create()
+        secret = 'sk-' + 'q' * 32
+        with self.db() as c:
+            c.execute('UPDATE notes SET title=%s, body=%s WHERE id=%s',
+                      ('Stream Title https://private.invalid/x ' + secret,
+                       'DRAFT_BODY_SECRET ' + secret, self.nid))
+        first = dict(
+            tool_calls=[
+                dict(call_id='a1', name='search_notes',
+                     arguments=json.dumps({'query': '2026', 'mode': 'keyword'})),
+                dict(call_id='a2', name='read_note',
+                     arguments=json.dumps({'note_id': self.nid})),
+            ],
+            assistant_message={'role': 'assistant'},
+        )
+        with patch.object(agent, '_completion_turn', side_effect=[first, {'text': 'safe answer'}]), \
+                patch.object(agent.read_service, 'search_notes', return_value=[]):
+            res = self._stream_ask(sid, 1, '2026 질문', scope='note', note_id=self.nid,
+                                   draft_body='DRAFT_BODY_SECRET', lang='ko')
+        self.assertEqual(res.status_code, 200, res.text)
+        events = self._stream_events(res)
+        preterminal = events[:-1]
+        raw = '\n'.join(json.dumps(e, ensure_ascii=False) for e in preterminal)
+        for forbidden in (secret, 'DRAFT_BODY_SECRET', 'https://private.invalid',
+                          self.nid, 'sk-'):
+            self.assertNotIn(forbidden, raw)
+        for event in preterminal:
+            self.assertIn(event['type'], {'status', 'step_start', 'step_end', 'heartbeat'})
+            if event['type'] in ('step_start', 'step_end'):
+                self.assertNotIn('summary', event['step'])
+                self.assertNotEqual(event['step']['tool'], 'reasoning')
+                if event['type'] == 'step_start':
+                    self.assertEqual(event['step']['status'], 'running')
+                    self.assertNotIn('target', event['step'])
+                if event['type'] == 'step_end':
+                    target = event['step'].get('target')
+                    if target is not None:
+                        self.assertEqual(target, '2026')
+        self.assertEqual(events[-1]['type'], 'done')
+        self.assertEqual(events[-1]['result']['answer'], 'safe answer')
+
+    def test_failed_tool_metadata_source_hides_pair_and_steps_persist_sanitized(self):
+        sid = self.create()
+        call = dict(tool_calls=[dict(call_id='abc', name='list_notes',
+                                     arguments=json.dumps(dict(query=None, limit=None)))],
+                    assistant_message={'role': 'assistant'})
+        with patch.object(agent, '_completion_turn', side_effect=[call, agent.ModelFailure('timeout')]), \
+                patch.object(agent.read_service, 'search_notes', return_value=[]):
+            res = self.ask(sid, 1, 'show inventory', lang='en')
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(body['mode'], 'local_rag')
+        tools = [s['tool'] for s in body['steps']]
+        self.assertIn('list_notes', tools)
+        self.assertIn('llm_fallback', tools)
+        allowed = {'tool', 'label', 'status', 'detail', 'kind', 'target', 'duration_ms', 'summary', 'partial'}
+        for step in body['steps']:
+            self.assertTrue(set(step).issubset(allowed))
+            self.assertIsInstance(step['duration_ms'], int)
+            self.assertLessEqual(len(step['detail']), 120)
+        # Authorized session detail exposes sanitized persisted steps.
+        detail = self.client.get(self.base + '/' + sid).json()
+        for msg in detail['messages']:
+            if msg.get('response'):
+                for step in msg['response']['steps']:
+                    self.assertTrue(set(step).issubset(allowed))
+        # The metadata-only note returned by list_notes is in the persisted provenance set.
+        meta, stored_msgs, _titles = store.get_session(*self.ids[0])
+        source_ids = set(stored_msgs[-1].get('source_ids') or [])
+        self.assertIn(self.nid, source_ids)
+        self.assertNotIn('body', json.dumps(stored_msgs[-1]['response']['steps']))
+        # Revoking that metadata-only source hides the entire pair.
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=true WHERE id=%s', (self.nid,))
+        hidden = self.client.get(self.base + '/' + sid).json()
+        self.assertTrue(all(m.get('unavailable') for m in hidden['messages']))
+        self.assertNotIn('show inventory', json.dumps(hidden))
+
+    def test_direct_response_steps_normalized_and_sanitized(self):
+        secret = 'sk-' + 'v' * 32
+        with patch.object(agent, '_call_external_llm', return_value='hi') as plain:
+            res = self.client.post('/api/agent/run', json={'scope': 'chat', 'prompt': 'hello', 'lang': 'en'})
+        self.assertEqual(res.status_code, 200, res.text)
+        data = res.json()
+        self.assertEqual(data['answer'], 'hi')
+        self.assertTrue(data['steps'])
+        allowed = {'tool', 'label', 'status', 'detail', 'kind', 'target', 'duration_ms', 'summary', 'partial'}
+        for step in data['steps']:
+            self.assertTrue(set(step).issubset(allowed))
+            self.assertNotIn(secret, json.dumps(step))
+        synth = [s for s in data['steps'] if s['tool'] == 'llm_synthesis']
+        self.assertTrue(synth)
+        self.assertEqual(synth[-1]['kind'], 'synth')
+        self.assertIsInstance(synth[-1]['duration_ms'], int)
+        self.assertFalse(data['replace_allowed'])
+
+    def test_title_only_draft_suppresses_reasoning_across_persistence(self):
+        reasoning = {
+            'type': 'reasoning', 'id': 'rs_1',
+            'summary': [{'type': 'summary_text', 'text': 'Private draft marker.'}],
+        }
+        message = {
+            'type': 'message', 'id': 'msg_1', 'status': 'completed',
+            'content': [{'type': 'output_text', 'text': 'answer'}],
+        }
+        with self.db() as c:
+            saved_body = c.execute('SELECT body FROM notes WHERE id=%s', (self.nid,)).fetchone()['body']
+        for scope, extra in (('workspace', {'draft_body': saved_body}), ('note', {})):
+            sid = self.create()
+            with patch.object(agent, '_uses_openai_responses', return_value=True), \
+                    patch.object(agent, '_responses_turn', return_value={
+                        'text': 'answer', 'output': [reasoning, message]}):
+                res = self.ask(
+                    sid, 1, 'please help', scope=scope, note_id=self.nid,
+                    draft_title='Private draft marker.', lang='en', **extra,
+                )
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            self.assertNotIn('reasoning', [step['tool'] for step in body['steps']])
+            self.assertNotIn('Private draft marker.', json.dumps(body['steps']))
+            meta, stored_msgs, _titles = store.get_session(*self.identity, sid)
+            assistant = [msg for msg in stored_msgs if msg['role'] == 'assistant'][-1]
+            self.assertNotIn('Private draft marker.', json.dumps(assistant['response']['steps']))
+            detail = self.client.get(self.base + '/' + sid)
+            self.assertEqual(detail.status_code, 200, detail.text)
+            detail_assistant = [
+                msg for msg in detail.json()['messages'] if msg['role'] == 'assistant'
+            ][-1]
+            self.assertNotIn('Private draft marker.', json.dumps(detail_assistant['response']['steps']))
+            self.assertNotIn('Private draft marker.', detail.text)
+
+    def test_search_and_list_targets_require_contiguous_prompt_fragment_across_persistence(self):
+        long_prompt = ' '.join(f'a{i}' for i in range(16))
+        cases = [
+            (long_prompt, long_prompt + ' private draft', None),
+            ('alpha', 'alpha X Y Z', None),
+            ('2026으로 시작하는 문서', '2026', '2026'),
+        ]
+        for prompt, query, expected in cases:
+            sid = self.create()
+            first = {
+                'tool_calls': [
+                    {'call_id': 'c1', 'name': 'search_notes',
+                     'arguments': json.dumps({'query': query, 'mode': 'keyword'})},
+                    {'call_id': 'c2', 'name': 'list_notes',
+                     'arguments': json.dumps({'query': query, 'limit': 1})},
+                ],
+                'assistant_message': {'role': 'assistant'},
+            }
+            with patch.object(agent, '_completion_turn', side_effect=[first, {'text': 'answer'}]):
+                res = self.ask(sid, 1, prompt, lang='en')
+            self.assertEqual(res.status_code, 200, res.text)
+            body = res.json()
+            steps = body['steps']
+            for tool in ('search_notes', 'list_notes'):
+                step = next(s for s in steps if s['tool'] == tool)
+                if expected is None:
+                    self.assertNotIn('target', step)
+                else:
+                    self.assertEqual(step.get('target'), expected)
+            meta, stored_msgs, _titles = store.get_session(*self.identity, sid)
+            assistant = [msg for msg in stored_msgs if msg['role'] == 'assistant'][-1]
+            redis_steps = assistant['response']['steps']
+            detail = self.client.get(self.base + '/' + sid)
+            self.assertEqual(detail.status_code, 200, detail.text)
+            detail_assistant = [
+                msg for msg in detail.json()['messages'] if msg['role'] == 'assistant'
+            ][-1]
+            detail_steps = detail_assistant['response']['steps']
+            for view in (redis_steps, detail_steps):
+                for tool in ('search_notes', 'list_notes'):
+                    step = next(s for s in view if s['tool'] == tool)
+                    if expected is None:
+                        self.assertNotIn('target', step)
+                    else:
+                        self.assertEqual(step.get('target'), expected)
+
+    def test_stream_direct_and_fallback_events_are_real(self):
+        with patch.object(agent, '_call_external_llm', return_value='hi'):
+            res = self.client.post(
+                '/api/agent/run',
+                json={'scope': 'chat', 'prompt': 'hello', 'lang': 'en'},
+                headers={'Accept': 'application/x-ndjson'},
+            )
+        self.assertEqual(res.status_code, 200, res.text)
+        events = self._stream_events(res)
+        self.assertEqual(events[0], {'type': 'status', 'stage': 'preparing'})
+        self.assertTrue(any(e == {'type': 'status', 'stage': 'generating'} for e in events))
+        self.assertFalse(any(e.get('type') == 'step_start' for e in events))
+        self.assertEqual(events[-1]['type'], 'done')
+        self.assertEqual(events[-1]['result']['answer'], 'hi')
+
+        with self.db() as c:
+            c.execute("UPDATE notes SET body=%s WHERE id=%s", ('- [ ] Task One', self.nid))
+        res2 = self.client.post(
+            '/api/agent/run',
+            json={'scope': 'workspace', 'prompt': 'tasks', 'action': 'extract_tasks', 'lang': 'en'},
+            headers={'Accept': 'application/x-ndjson'},
+        )
+        self.assertEqual(res2.status_code, 200, res2.text)
+        events2 = self._stream_events(res2)
+        search_start = next(
+            e for e in events2 if e.get('type') == 'step_start' and e['step']['tool'] == 'hybrid_search'
+        )
+        search_end = next(
+            e for e in events2 if e.get('type') == 'step_end' and e['id'] == search_start['id']
+        )
+        self.assertEqual(search_end['step']['tool'], 'hybrid_search')
+        task_start = next(
+            e for e in events2 if e.get('type') == 'step_start' and e['step']['tool'] == 'extract_tasks'
+        )
+        task_end = next(
+            e for e in events2 if e.get('type') == 'step_end' and e['id'] == task_start['id']
+        )
+        self.assertEqual(task_end['step']['status'], 'done')
+        self.assertIn('1', task_end['step']['detail'])
+        self.assertFalse(any(
+            e.get('type') == 'step_start' and e['step']['tool'] == 'llm_synthesis'
+            for e in events2
+        ))
+        self.assertEqual(events2[-1]['type'], 'done')
+
+        with patch.object(agent, '_completion_turn',
+                          side_effect=agent.ToolUnsupported('tools_unsupported')), \
+                patch.object(agent, '_call_external_llm', return_value='fallback ok'), \
+                patch.object(agent.read_service, 'search_notes', return_value=[]):
+            res3 = self.client.post(
+                '/api/agent/run',
+                json={'scope': 'workspace', 'prompt': 'beta', 'lang': 'en'},
+                headers={'Accept': 'application/x-ndjson'},
+            )
+        self.assertEqual(res3.status_code, 200, res3.text)
+        events3 = self._stream_events(res3)
+        self.assertTrue(any(e == {'type': 'status', 'stage': 'searching'} for e in events3))
+        fb_start = next(
+            e for e in events3 if e.get('type') == 'step_start' and e['step']['tool'] == 'hybrid_search'
+        )
+        fb_end = next(
+            e for e in events3 if e.get('type') == 'step_end' and e['id'] == fb_start['id']
+        )
+        self.assertEqual(fb_end['step']['status'], 'done')
+        self.assertIn('citation', fb_end['step']['detail'])
+        self.assertFalse(any(
+            e.get('type') == 'step_start' and e['step']['tool'] in ('llm_synthesis', 'llm_fallback')
+            for e in events3
+        ))
+        self.assertEqual(events3[-1]['type'], 'done')
+        self.assertEqual(events3[-1]['result']['answer'], 'fallback ok')

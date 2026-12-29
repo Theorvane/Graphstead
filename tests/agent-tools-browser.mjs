@@ -1,4 +1,4 @@
-import {chatFixture} from "./chat-fixture.mjs";
+import {chatFixture, heldAgentStream, appendHeldResult} from "./chat-fixture.mjs";
 import { createRequire } from "node:module";
 import { join, basename } from "node:path";
 import { existsSync } from "node:fs";
@@ -85,6 +85,10 @@ async function check(width, ko) {
 }
 try {
   for(const width of [1280,390]) for(const ko of [true,false]) { await check(width,ko); await proposalCheck(width,ko); }
+  for(const width of [1440,390]) for(const ko of [true,false]) for(const theme of ["light","dark"])
+    await activityCheck(width,ko,theme);
+  for(const width of [1440,390]) for(const ko of [true,false]) for(const theme of ["light","dark"])
+    await heldStreamCheck(width,ko,theme);
 } finally {await browser.close();}
 
 async function proposalCheck(width, ko) {
@@ -810,6 +814,1523 @@ async function proposalCheck(width, ko) {
     releasePreview?.();
     for (const release of heldReleases.splice(0)) release();
     await page.waitForTimeout(50).catch(() => {});
+    await page.close();
+  }
+}
+
+
+async function activityCheck(width, ko, theme) {
+  const page = await browser.newPage({
+    locale: ko ? "ko-KR" : "en-US",
+    viewport: { width, height: width === 390 ? 844 : 900 },
+  });
+  await page.addInitScript((value) => localStorage.setItem("wiki-theme", value), theme);
+  page.setDefaultTimeout(9000);
+  const errors = [];
+  const consoleErrors = [];
+  const nav = navigationFixture();
+  const notes = ["a", "b"].map((id) => ({
+    id,
+    title: "Page " + id,
+    body: "Fixture",
+    rev: 1,
+    workspace_id: "w",
+  }));
+  const data = {
+    "/session": {
+      csrf: "fixture",
+      workspace_id: "w",
+      role: "owner",
+      user: { id: "admin", display_name: "User", is_admin: true },
+    },
+    "/workspaces": [{ id: "w", role: "owner", name: "Alpha" }],
+    "/notes": notes,
+    "/notes/a": notes[0],
+    "/notes/b": notes[1],
+    "/graph": { nodes: [], edges: [] },
+    "/status": { jobs: [], indexed: 0, total: 0 },
+    "/organization/settings": { enabled: false },
+    "/setup/status": { enabled: false },
+    "/databases": [],
+    "/agent/settings": {
+      enabled: true,
+      provider_id: "p1",
+      config_id: "cfg",
+      base_url: "https://fixture.invalid",
+      model: "one",
+      reasoning_effort: null,
+      has_api_key: true,
+      providers: [
+        {
+          provider_id: "p1",
+          provider_rev: "r1",
+          kind: "custom",
+          name: "Fixture",
+          base_url: "https://fixture.invalid",
+          has_api_key: true,
+        },
+      ],
+    },
+    "/agent/models": {
+      config_id: "cfg",
+      groups: [
+        {
+          provider_id: "p1",
+          provider_rev: "r1",
+          name: "Fixture",
+          items: [{ id: "one", label: "One", efforts: [], default_effort: null }],
+          error: null,
+        },
+      ],
+    },
+  };
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  const chats = chatFixture();
+  let gate = null;
+  const longTarget =
+    (ko ? "아주 긴 검색어 " : "a very long query ") +
+    "가나다라마바사아자차카타파하".repeat(3) +
+    ' <img src=x onerror="window.__xss=1"> [x](javascript:window.__xss=2)';
+  const richSteps = [
+    {
+      tool: "reasoning",
+      label: "raw label",
+      status: "done",
+      detail: "",
+      kind: "reasoning",
+      summary: ko ? "워크스페이스 근거를 확인했습니다." : "Checked workspace evidence.",
+      duration_ms: 500,
+    },
+    {
+      tool: "search_notes",
+      label: "raw label",
+      status: "done",
+      detail: "3",
+      kind: "search",
+      target: longTarget,
+      duration_ms: 120,
+      partial: true,
+    },
+    {
+      tool: "read_note",
+      label: "raw label",
+      status: "done",
+      detail: "v1",
+      kind: "read",
+      target: "2026-12-28 (v1)",
+      duration_ms: 40,
+    },
+    {
+      tool: "list_notes",
+      label: "raw label",
+      status: "done",
+      detail: "2",
+      kind: "list",
+      target: "2026",
+      duration_ms: 0,
+    },
+    {
+      tool: "get_graph_neighbors",
+      label: "raw label",
+      status: "error",
+      detail: "unavailable",
+      kind: "graph",
+    },
+    {
+      tool: "llm_synthesis",
+      label: "raw label",
+      status: "done",
+      detail: "done",
+      kind: "synth",
+      duration_ms: 1300,
+    },
+  ];
+  const fallbackReasons = [
+    "effort",
+    "model",
+    "request",
+    "auth",
+    "quota",
+    "timeout",
+    "network",
+    "incomplete",
+  ];
+  const fallbackSteps = [
+    {
+      tool: "tools_fallback",
+      label: "raw label",
+      status: "done",
+      detail: "fallback",
+      kind: "fallback",
+    },
+    ...fallbackReasons.map((reason) => ({
+      tool: "llm_fallback",
+      label: "raw label",
+      status: "error",
+      detail: reason,
+      kind: "fallback",
+    })),
+  ];
+  const neutralSteps = [
+    {
+      tool: "reasoning",
+      label: "raw label",
+      status: "done",
+      detail: "",
+      kind: "reasoning",
+    },
+    {
+      tool: "llm_synthesis",
+      label: "raw label",
+      status: "done",
+      detail: "done",
+      kind: "synth",
+      duration_ms: 44,
+    },
+  ];
+  const localSteps = [
+    {
+      tool: "get_page_tree",
+      label: "raw label",
+      status: "done",
+      detail: "3",
+      kind: "tree",
+      duration_ms: 20,
+    },
+  ];
+  const omitTimeSteps = [
+    {
+      tool: "search_notes",
+      label: "raw label",
+      status: "done",
+      detail: "2",
+      kind: "search",
+    },
+    {
+      tool: "read_note",
+      label: "raw label",
+      status: "done",
+      detail: "v1",
+      kind: "read",
+      duration_ms: 10,
+    },
+    {
+      tool: "list_notes",
+      label: "raw label",
+      status: "running",
+      detail: "in progress",
+      kind: "list",
+      duration_ms: 5,
+    },
+  ];
+  const answers = {
+    "trace-a": ko ? "Trace A 응답" : "Trace A answer",
+    "trace-fallback": ko ? "Trace fallback 응답" : "Trace fallback answer",
+    "trace-neutral": ko ? "Trace neutral 응답" : "Trace neutral answer",
+    "trace-local": ko ? "Trace local 응답" : "Trace local answer",
+    "trace-omit-time": ko ? "Trace omit 응답" : "Trace omit answer",
+  };
+  const citation = {
+    id: "b",
+    title: "Page b",
+    revision: 1,
+    anchor: "",
+    snippet: "x",
+    heading: "Page b",
+  };
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const k = path.slice(4);
+    if (k.startsWith("/agent/sessions")) return chats.serve(route);
+    if (path === "/") return route.fulfill({ path: "app/static/index.html" });
+    if (path.startsWith("/static/")) {
+      const f = join(process.argv[2], basename(path));
+      return route.fulfill({ path: existsSync(f) ? f : join("app", path) });
+    }
+    if (k === "/workspace/me/navigation") return nav.serve(route);
+    if (k.endsWith("/annotations"))
+      return route.fulfill({
+        json: { manual: { tags: [], categories: [], related: [] }, related: [], derived: null },
+      });
+    if (k === "/preview-blocks")
+      return route.fulfill({ json: { html: ["<p>Fixture</p>"] } });
+    if (k.endsWith("/permissions"))
+      return route.fulfill({
+        json: { read: true, write: true, admin: true, parent_id: null, restricted: false, grants: [] },
+      });
+    if (k === "/agent/run") {
+      if (gate) {
+        const wait = gate;
+        gate = null;
+        await wait.promise;
+      }
+      const body = req.postDataJSON();
+      const prompt = String(body.prompt || "");
+      let answer = answers[prompt] || "Trace answer";
+      let mode = "llm_rag";
+      let steps = richSteps;
+      let sourceTruncated = false;
+      let citations = [];
+      if (prompt === "trace-a") {
+        sourceTruncated = true;
+        citations = [citation];
+      } else if (prompt === "trace-fallback") {
+        steps = fallbackSteps;
+      } else if (prompt === "trace-neutral") {
+        steps = neutralSteps;
+      } else if (prompt === "trace-local") {
+        mode = "local_rag";
+        steps = localSteps;
+      } else if (prompt === "trace-omit-time") {
+        steps = omitTimeSteps;
+      }
+      const response = {
+        mode,
+        source_truncated: sourceTruncated,
+        replace_allowed: false,
+        action: "ask",
+        answer,
+        insertable_markdown: "Result",
+        suggested_title: "",
+        citations,
+        suggested_links: [],
+        tasks: [],
+        steps,
+      };
+      const appended = chats.append(body, answer, {
+        mode,
+        source_truncated: sourceTruncated,
+        action: "ask",
+        citations,
+        steps,
+      });
+      return route.fulfill({ json: { ...response, ...appended } });
+    }
+    return route.fulfill({ json: data[k] ?? [] });
+  });
+  const l = (selector) => page.locator(selector).first();
+  const answerCard = (prompt) =>
+    page
+      .locator(".agent-msg-assistant")
+      .filter({ hasText: answers[prompt] })
+      .last();
+  const openAI = async () => {
+    await page.goto("https://example.invalid/?workspace=w&note=a");
+    await l("#note-title").waitFor();
+    if (width === 390) await l("[data-sidebar-toggle=true]:visible").click();
+    await page
+      .locator(".nav-quick-item:visible")
+      .getByText(ko ? "AI 에이전트" : "AI agent", { exact: true })
+      .click();
+    await l(".agent-composer-model:visible").getByText(/One/).waitFor();
+  };
+  const sendPrompt = async (prompt, hold = false) => {
+    if (prompt === "trace-neutral") await l(".agent-scope-select:visible").selectOption("chat");
+    else if (prompt === "trace-local")
+      await l(".agent-scope-select:visible").selectOption("workspace");
+    let release;
+    if (hold) {
+      gate = {};
+      gate.promise = new Promise((resolve) => {
+        release = resolve;
+      });
+    }
+    await l(".agent-composer-input:visible").fill(prompt);
+    await l(".agent-send-btn:visible").click();
+    if (hold) {
+      const runningRow = l(".agent-running-row[role=status]");
+      await runningRow.waitFor();
+      assert.equal(
+        (await runningRow.innerText()).trim(),
+        ko ? "처리 중…" : "Working…",
+        "neutral pending label",
+      );
+      assert.equal(await page.locator(".agent-steps-list li").count(), 0, "no invented live tools");
+      assert.equal(await page.locator(".agent-warning").count(), 0, "no invented fallback warning");
+      release();
+    }
+    await answerCard(prompt).waitFor();
+    return answerCard(prompt);
+  };
+  const expectedLabels = ko
+    ? ["추론", "문서 검색", "문서 읽기", "문서 목록 조회", "그래프 이웃 조회", "LLM 응답 생성"]
+    : ["Reasoning", "Search notes", "Read note", "List notes", "Graph neighbors", "LLM response"];
+  const expectedWarnings = ko
+    ? [
+        "제공자가 도구 호출을 지원하지 않아 단일 검색 폴백을 사용했습니다.",
+        "선택한 추론 강도를 이 제공자가 지원하지 않습니다.",
+        "선택한 모델을 사용할 수 없습니다.",
+        "모델 요청이 거부되었습니다. 모델 설정을 확인한 뒤 다시 시도하세요.",
+        "API 키와 모델 접근 권한을 확인하세요.",
+        "제공자의 요청 한도 또는 잔액을 확인하세요.",
+        "모델 응답 시간이 초과되었습니다.",
+        "서버에 연결할 수 없습니다. 주소와 서버 실행 상태를 확인하세요.",
+        "모델 응답이 중간에 끊겨 부분 응답을 사용하지 않았습니다.",
+      ]
+    : [
+        "The provider does not support tool calling. A single-turn search fallback was used.",
+        "The selected reasoning effort is not supported by this provider.",
+        "The selected model is unavailable.",
+        "The model request was rejected. Check the model settings and try again.",
+        "Check the API key and model permissions.",
+        "Check rate limits or provider credit.",
+        "Model request timed out.",
+        "Check the server URL and whether the model server is running.",
+        "The model stopped early. The partial response was discarded.",
+      ];
+  const ensureLayout = async (layout) => {
+    const panel = page.locator(`.agent-panel.agent-${layout}:visible`).first();
+    if ((await panel.count()) === 0) {
+      await l(".agent-panel:visible .chat-resize").click();
+      await panel.waitFor();
+    }
+    return panel;
+  };
+  const verifyLayout = async (layout, first) => {
+    const panel = await ensureLayout(layout);
+    assert.ok(await panel.evaluate((el, name) => el.classList.contains("agent-" + name), layout));
+    if (first) {
+      const rich = answerCard("trace-a");
+      const fallback = answerCard("trace-fallback");
+      const neutral = answerCard("trace-neutral");
+      const local = answerCard("trace-local");
+      const omit = answerCard("trace-omit-time");
+      for (const card of [rich, fallback, neutral, local, omit]) {
+        const toggle = card.locator(".agent-steps-toggle");
+        assert.equal(await toggle.getAttribute("aria-expanded"), "false", "collapsed default");
+        const listId = await toggle.getAttribute("aria-controls");
+        assert.ok(listId, "aria-controls present");
+        const list = card.locator("ol.agent-steps-list");
+        assert.equal(await list.getAttribute("id"), listId, "aria-controls target id");
+        assert.equal(
+          await page.evaluate(
+            (id) => document.getElementById(id)?.tagName.toLowerCase(),
+            listId,
+          ),
+          "ol",
+          "ordered list target",
+        );
+        assert.equal(await list.evaluate((el) => el.hidden), true, "list hidden by default");
+      }
+      const richToggle = rich.locator(".agent-steps-toggle");
+      const richList = rich.locator("ol.agent-steps-list");
+      const chevron = rich.locator(".agent-steps-chevron .ic");
+      assert.equal(await chevron.evaluate((el) => getComputedStyle(el).transform), "none");
+      await richToggle.focus();
+      await page.keyboard.press("Enter");
+      assert.equal(await richToggle.getAttribute("aria-expanded"), "true");
+      assert.equal(await richList.evaluate((el) => el.hidden), false);
+      await page.waitForFunction(
+        (id) => {
+          const list = document.getElementById(id);
+          const btn = list?.previousElementSibling;
+          const svg = btn?.querySelector(".agent-steps-chevron .ic");
+          return svg && getComputedStyle(svg).transform !== "none";
+        },
+        await richToggle.getAttribute("aria-controls"),
+      );
+      assert.equal(
+        await fallback.locator("ol.agent-steps-list").evaluate((el) => el.hidden),
+        true,
+        "independent collapse",
+      );
+      await page.keyboard.press("Space");
+      assert.equal(await richToggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await richList.evaluate((el) => el.hidden), true);
+      await page.keyboard.press("Enter");
+      assert.equal(await richToggle.getAttribute("aria-expanded"), "true");
+      await fallback.locator(".agent-steps-toggle").click();
+      assert.equal(
+        await fallback.locator("ol.agent-steps-list").evaluate((el) => el.hidden),
+        false,
+      );
+      assert.equal(await richList.evaluate((el) => el.hidden), false, "independent expansion");
+      await richToggle.focus();
+      await page.keyboard.press("Space");
+      assert.equal(await richList.evaluate((el) => el.hidden), true);
+      assert.equal(
+        await fallback.locator("ol.agent-steps-list").evaluate((el) => el.hidden),
+        false,
+        "other message stays open",
+      );
+      await richToggle.click();
+      assert.equal(await richList.evaluate((el) => el.hidden), false);
+      // Rich card content and safety.
+      const richHeader = rich.locator(".agent-steps-toggle");
+      assert.equal(
+        (await rich.locator(".agent-steps-summary").innerText()).trim(),
+        ko ? "도구 실행 3건 완료 · 1건 실패" : "3 tools completed · 1 failed",
+      );
+      assert.equal(
+        (await rich.locator(".agent-step-row").nth(4).locator(".agent-step-detail").innerText()).trim(),
+        ko ? "사용할 수 없음" : "Unavailable",
+      );
+      assert.equal(
+        (await rich.locator(".agent-step-row").nth(5).locator(".agent-step-detail").innerText()).trim(),
+        ko ? "완료" : "Completed",
+      );
+      assert.equal(
+        (await rich.locator(".agent-steps-time").innerText()).trim(),
+        ko ? "도구 시간 160ms" : "Tool time 160ms",
+      );
+      assert.equal((await rich.locator(".agent-mode-tag").innerText()).trim(), "LLM + RAG");
+      assert.deepEqual(await rich.locator(".agent-step-label").allInnerTexts(), expectedLabels);
+      assert.equal(await rich.locator(".agent-step-row").count(), 6);
+      assert.deepEqual(
+        await rich.locator(".agent-step-row").evaluateAll((rows) => rows.map((r) => r.dataset.kind)),
+        ["reasoning", "search", "read", "list", "graph", "synth"],
+      );
+      const rows = rich.locator(".agent-step-row");
+      assert.equal(await rows.nth(0).locator(".agent-step-ok svg").count(), 1);
+      assert.ok(
+        (await rows.nth(0).locator(".agent-step-summary").innerText()).includes(
+          ko ? "추론 요약" : "Reasoning summary",
+        ),
+      );
+      assert.ok(
+        (await rows.nth(0).locator(".agent-step-summary").innerText()).includes(
+          ko ? "워크스페이스 근거를 확인했습니다." : "Checked workspace evidence.",
+        ),
+      );
+      assert.equal(await rows.nth(1).locator(".agent-step-partial").innerText(), ko ? "부분" : "Partial");
+      assert.equal(
+        (await rows.nth(1).locator(".agent-step-time").innerText()).trim(),
+        "120ms",
+      );
+      const searchTarget = rows.nth(1).locator(".agent-step-target");
+      const searchTargetText = await searchTarget.innerText();
+      assert.ok(searchTargetText.includes("<img src=x onerror="), "inert injected text");
+      assert.ok(searchTargetText.includes("[x](javascript:"), "inert markdown text");
+      assert.ok(searchTargetText.includes("가나다라마바사아자차카타파하"), "long target retained");
+      assert.ok(
+        searchTargetText.startsWith(ko ? "검색어: “" : "Query: “"),
+        "localized query punctuation",
+      );
+      assert.equal(await page.evaluate(() => window.__xss), undefined, "no injected execution");
+      assert.equal(await rich.locator(".agent-steps-list img, .agent-steps-list script, .agent-steps-list a").count(), 0);
+      assert.equal(
+        (await rows.nth(2).locator(".agent-step-target").innerText()).trim(),
+        (ko ? "문서: “" : "Note: “") + "2026-12-28 (v1)”",
+      );
+      assert.equal((await rows.nth(2).locator(".agent-step-time").innerText()).trim(), "40ms");
+      assert.equal((await rows.nth(3).locator(".agent-step-time").innerText()).trim(), "0ms");
+      assert.equal(
+        (await rows.nth(3).locator(".agent-step-target").innerText()).trim(),
+        (ko ? "필터: “" : "Filter: “") + "2026”",
+      );
+      assert.equal(await rows.nth(4).locator(".agent-step-err svg").count(), 1);
+      assert.equal(await rows.nth(4).locator(".agent-step-time").count(), 0);
+      assert.equal(
+        (await rows.nth(4).locator(".agent-step-detail").innerText()).trim(),
+        ko ? "사용할 수 없음" : "Unavailable",
+      );
+      assert.equal(
+        (await rows.nth(5).locator(".agent-step-detail").innerText()).trim(),
+        ko ? "완료" : "Completed",
+      );
+      assert.equal(await rows.nth(5).locator(".agent-step-time").innerText(), "1.3s");
+      for (const row of await rows.all()) {
+        assert.equal(
+          await row.locator(".agent-step-status-text").innerText(),
+          (await row.getAttribute("data-status")) === "error"
+            ? ko ? "실패" : "Failed"
+            : ko ? "완료" : "Done",
+        );
+      }
+      // Non-tool markers inside the list do not rotate.
+      assert.equal(
+        await rows.nth(1).locator(".agent-step-kind .ic").evaluate((el) => getComputedStyle(el).transform),
+        "none",
+      );
+      assert.equal(
+        await rows.nth(1).locator(".agent-step-ok .ic").evaluate((el) => getComputedStyle(el).transform),
+        "none",
+      );
+      // Source warning and replace guard.
+      const sourceWarning = rich.locator(".agent-source-warning");
+      await sourceWarning.waitFor();
+      assert.equal(
+        (await sourceWarning.innerText()).trim(),
+        ko
+          ? "일부 내용만 사용했습니다. 본문 교체는 비활성화됩니다."
+          : "Only part of the source was used. Page replacement is disabled.",
+      );
+      assert.ok(!(await rich.innerText()).includes("4,000"));
+      assert.equal(
+        await rich.getByRole("button", { name: ko ? "본문 교체" : "Replace page" }).count(),
+        0,
+      );
+      // Fallback warnings stay visible while collapsed.
+      assert.equal(
+        (await fallback.locator(".agent-steps-summary").innerText()).trim(),
+        ko ? "활동 · 제공자 오류 8건" : "Activity · 8 provider failures",
+      );
+      const fallbackWarnings = await fallback.locator(".agent-warning").allInnerTexts();
+      assert.equal(fallbackWarnings.length, 9);
+      for (const expected of expectedWarnings) {
+        assert.ok(fallbackWarnings.includes(expected), "missing warning: " + expected);
+      }
+      // Neutral chat-only activity.
+      assert.equal((await neutral.locator(".agent-steps-summary").innerText()).trim(), ko ? "활동" : "Activity");
+      assert.equal((await neutral.locator(".agent-mode-tag").innerText()).trim(), "LLM");
+      assert.equal(await neutral.locator(".agent-steps-time").count(), 0);
+      await neutral.locator(".agent-steps-toggle").click();
+      assert.equal(await neutral.locator(".agent-step-summary").count(), 0);
+      assert.equal(await neutral.locator(".agent-step-row").count(), 2);
+      await neutral.locator(".agent-steps-toggle").click();
+      // Local badge, singular English count, and total time.
+      assert.equal(
+        (await local.locator(".agent-steps-summary").innerText()).trim(),
+        ko ? "도구 실행 1건 완료" : "1 tool completed",
+      );
+      assert.equal(
+        (await local.locator(".agent-mode-tag").innerText()).trim(),
+        ko ? "로컬 RAG" : "Local RAG",
+      );
+      assert.equal(
+        (await local.locator(".agent-steps-time").innerText()).trim(),
+        ko ? "도구 시간 20ms" : "Tool time 20ms",
+      );
+      // Missing duration omits the total; running status is distinct from success.
+      assert.equal(
+        (await omit.locator(".agent-steps-summary").innerText()).trim(),
+        ko ? "도구 실행 2건 완료" : "2 tools completed",
+      );
+      assert.equal(await omit.locator(".agent-steps-time").count(), 0);
+      await omit.locator(".agent-steps-toggle").click();
+      assert.equal(await omit.locator(".agent-step-running").count(), 1);
+      assert.equal(await omit.locator(".agent-step-running .agent-step-status-text").innerText(), ko ? "실행 중" : "Running");
+      assert.equal(await omit.locator(".agent-step-ok").count(), 2);
+      await omit.locator(".agent-steps-toggle").click();
+      await rich.locator(".agent-steps-toggle").click();
+      await fallback.locator(".agent-steps-toggle").click();
+    }
+    // Bounds, wrapping, tap targets, no horizontal overflow in either layout.
+    const geometry = await panel.evaluate((root) => {
+      const boxes = [...root.querySelectorAll(".agent-steps-box")];
+      const toggles = [...root.querySelectorAll(".agent-steps-toggle")];
+      const rows = [...root.querySelectorAll(".agent-step-row")];
+      return {
+        docOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+        panelOverflow: root.scrollWidth > root.clientWidth + 1,
+        boxes: boxes.map((el) => ({
+          scroll: el.scrollWidth,
+          client: el.clientWidth,
+          right: el.getBoundingClientRect().right,
+          panelRight: root.getBoundingClientRect().right,
+        })),
+        rows: rows.map((el) => ({
+          scroll: el.scrollWidth,
+          client: el.clientWidth,
+          right: el.getBoundingClientRect().right,
+          boxRight: el.closest(".agent-steps-box").getBoundingClientRect().right,
+        })),
+        minToggleHeight: Math.min(...toggles.map((el) => el.getBoundingClientRect().height)),
+        viewportHeight: innerHeight,
+      };
+    });
+    assert.equal(geometry.docOverflow, false, "document horizontal overflow");
+    assert.equal(geometry.panelOverflow, false, "panel horizontal overflow");
+    for (const box of geometry.boxes) {
+      assert.ok(box.scroll <= box.client + 1, "steps box overflow");
+      assert.ok(box.right <= box.panelRight + 1, "steps box exceeds panel");
+    }
+    for (const row of geometry.rows) {
+      assert.ok(row.scroll <= row.client + 1, "step row overflow");
+      assert.ok(row.right <= row.boxRight + 1, "step row exceeds box");
+    }
+    if (width === 390) assert.ok(geometry.minToggleHeight >= 44 - 0.5, "mobile tap target");
+    if (layout === "side" && width === 1440) {
+      const widthSide = await panel.evaluate((el) => el.getBoundingClientRect().width);
+      assert.ok(widthSide < 500, "side panel stays narrow");
+    }
+  };
+  try {
+    await openAI();
+    // Delayed first run shows the neutral pending state.
+    await sendPrompt("trace-a", true);
+    await sendPrompt("trace-fallback");
+    await sendPrompt("trace-neutral");
+    await sendPrompt("trace-local");
+    await sendPrompt("trace-omit-time");
+    await verifyLayout("full", true);
+    await verifyLayout("side", false);
+    // Reload preserves stored steps and resets expansion.
+    await page.reload();
+    await l("#note-title").waitFor();
+    if (width === 390) await l("[data-sidebar-toggle=true]:visible").click();
+    await page
+      .locator(".nav-quick-item:visible")
+      .getByText(ko ? "AI 에이전트" : "AI agent", { exact: true })
+      .click();
+    const reloaded = answerCard("trace-a");
+    await reloaded.waitFor();
+    assert.equal(
+      await reloaded.locator(".agent-steps-toggle").getAttribute("aria-expanded"),
+      "false",
+    );
+    assert.equal(
+      (await reloaded.locator(".agent-steps-summary").innerText()).trim(),
+      ko ? "도구 실행 3건 완료 · 1건 실패" : "3 tools completed · 1 failed",
+    );
+    await reloaded.locator(".agent-steps-toggle").click();
+    assert.ok(
+      (await reloaded.locator(".agent-step-target").first().innerText()).includes("<img src=x"),
+    );
+    // Citation click still navigates to the cited page.
+    await reloaded.locator(".agent-cite-pill").click();
+    await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Page b");
+    assert.deepEqual(errors, [], "page errors");
+    assert.deepEqual(consoleErrors, [], "console errors");
+    console.log("PASS activity", width, ko ? "ko" : "en", theme);
+  } catch (e) {
+    console.error(
+      "FAIL activity",
+      width,
+      ko ? "ko" : "en",
+      theme,
+      e.stack.slice(0, 1600),
+      errors,
+      consoleErrors,
+      (await page.locator("body").innerText()).slice(-900),
+    );
+    process.exitCode = 1;
+  } finally {
+    await page.close();
+  }
+}
+
+
+async function heldStreamCheck(width, ko, theme) {
+  const page = await browser.newPage({
+    locale: ko ? "ko-KR" : "en-US",
+    viewport: { width, height: width === 390 ? 844 : 900 },
+  });
+  await page.addInitScript((value) => localStorage.setItem("wiki-theme", value), theme);
+  await page.addInitScript(() => {
+    window.__copied = [];
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text) => {
+          window.__copied.push(String(text));
+        },
+      },
+    });
+  });
+  const reduced = theme === "dark" && ko;
+  if (reduced) await page.emulateMedia({ reducedMotion: "reduce" });
+  page.setDefaultTimeout(9000);
+  const errors = [];
+  const consoleErrors = [];
+  const evilRequests = [];
+  const nav = navigationFixture();
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  page.on("request", (req) => {
+    if (new URL(req.url()).hostname === "evil.invalid") evilRequests.push(req.url());
+  });
+  const notes = ["a", "b"].map((id) => ({
+    id,
+    title: "Page " + id,
+    body: "Fixture",
+    rev: 1,
+    workspace_id: "w",
+  }));
+  const data = {
+    "/session": {
+      csrf: "fixture",
+      workspace_id: "w",
+      role: "owner",
+      user: { id: "admin", display_name: "User", is_admin: true },
+    },
+    "/workspaces": [{ id: "w", role: "owner", name: "Alpha" }],
+    "/notes": notes,
+    "/notes/a": notes[0],
+    "/notes/b": notes[1],
+    "/graph": { nodes: [], edges: [] },
+    "/status": { jobs: [], indexed: 0, total: 0 },
+    "/organization/settings": { enabled: false },
+    "/setup/status": { enabled: false },
+    "/agent/settings": {
+      enabled: true,
+      provider_id: "p1",
+      config_id: "cfg",
+      base_url: "https://fixture.invalid",
+      model: "one",
+      reasoning_effort: null,
+      has_api_key: true,
+      providers: [
+        {
+          provider_id: "p1",
+          provider_rev: "r1",
+          kind: "custom",
+          name: "Fixture",
+          base_url: "https://fixture.invalid",
+          has_api_key: true,
+        },
+      ],
+    },
+    "/agent/models": {
+      config_id: "cfg",
+      groups: [
+        {
+          provider_id: "p1",
+          provider_rev: "r1",
+          name: "Fixture",
+          items: [{ id: "one", label: "One", efforts: [], default_effort: null }],
+          error: null,
+        },
+      ],
+    },
+  };
+  const chats = chatFixture();
+  const held = await heldAgentStream(page);
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    const path = new URL(req.url()).pathname;
+    const k = path.slice(4);
+    if (k.startsWith("/agent/sessions")) return chats.serve(route);
+    if (path === "/") return route.fulfill({ path: "app/static/index.html" });
+    if (path.startsWith("/static/")) {
+      const f = join(process.argv[2], basename(path));
+      return route.fulfill({ path: existsSync(f) ? f : join("app", path) });
+    }
+    if (k === "/workspace/me/navigation") return nav.serve(route);
+    if (k.endsWith("/annotations"))
+      return route.fulfill({
+        json: { manual: { tags: [], categories: [], related: [] }, related: [], derived: null },
+      });
+    if (k === "/preview-blocks") return route.fulfill({ json: { html: ["<p>Fixture</p>"] } });
+    if (k.endsWith("/permissions"))
+      return route.fulfill({
+        json: { read: true, write: true, admin: true, parent_id: null, restricted: false, grants: [] },
+      });
+    return route.fulfill({ json: data[k] ?? [] });
+  });
+  const l = (selector) => page.locator(selector).first();
+  const rec = (value) => JSON.stringify(value) + "\n";
+  const copy = {
+    working: ko ? "처리 중…" : "Working…",
+    choosing: ko ? "분석 및 도구 선택 중…" : "Analyzing and choosing tools…",
+    generating: ko ? "응답 생성 중…" : "Generating response…",
+    list: ko ? "문서 목록 조회" : "List notes",
+    read: ko ? "문서 읽기" : "Read note",
+    graph: ko ? "그래프 이웃 조회" : "Graph neighbors",
+    reasoning: ko ? "추론" : "Reasoning",
+    synth: ko ? "LLM 응답 생성" : "LLM response",
+    running: ko ? "실행 중" : "Running",
+    done: ko ? "완료" : "Done",
+    failed: ko ? "실패" : "Failed",
+    unavailable: ko ? "사용할 수 없음" : "Unavailable",
+    partial: ko ? "부분" : "Partial",
+    listRunning: ko ? "문서 목록 조회 중…" : "Running List notes…",
+    readRunning: ko ? "문서 읽기 중…" : "Running Read note…",
+    listTarget: ko ? "필터: “2번 본문”" : "Filter: “2번 본문”",
+    readTarget: ko ? "문서: “2026-12-28 (v1)”" : "Note: “2026-12-28 (v1)”",
+    summaryFinal: ko ? "도구 실행 2건 완료" : "2 tools completed",
+    toolsTime: ko ? "도구 시간 160ms" : "Tool time 160ms",
+    toolsTimeZero: ko ? "도구 시간 0ms" : "Tool time 0ms",
+  };
+  const openAI = async () => {
+    await page.goto("https://example.invalid/?workspace=w&note=a");
+    await l("#note-title").waitFor();
+    if (width === 390) await l("[data-sidebar-toggle=true]:visible").click();
+    await page
+      .locator(".nav-quick-item:visible")
+      .getByText(ko ? "AI 에이전트" : "AI agent", { exact: true })
+      .click();
+    await l(".agent-composer-model:visible").getByText(/One/).waitFor();
+  };
+  const ensureLayout = async (layout) => {
+    const panel = page.locator(`.agent-panel.agent-${layout}:visible`).first();
+    if ((await panel.count()) === 0) {
+      await l(".agent-panel:visible .chat-resize").click();
+      await panel.waitFor();
+    }
+    return panel;
+  };
+  const assertLiveMarkdown = async (answerBody, layoutPanel) => {
+    const card = page.locator(".agent-msg-assistant:not(.agent-live-turn)").first();
+    assert.equal(await card.locator(".agent-answer-body h1").innerText(), ko ? "답변 제목" : "Answer title");
+    assert.equal(await card.locator(".agent-answer-body h1").count(), 1);
+    assert.ok((await card.locator(".agent-answer-body strong").first().innerText()).includes(ko ? "굵게" : "bold"));
+    assert.ok((await card.locator(".agent-answer-body em").first().innerText()).includes(ko ? "기울임" : "italic"));
+    const checkboxes = card.locator('.agent-answer-body input[type="checkbox"]');
+    assert.equal(await checkboxes.count(), 5);
+    assert.equal(await checkboxes.nth(0).isChecked(), false);
+    assert.equal(await checkboxes.nth(1).isChecked(), true);
+    assert.equal(await checkboxes.nth(2).isChecked(), false);
+    assert.equal(await checkboxes.nth(3).isChecked(), true);
+    assert.equal(await checkboxes.nth(4).isChecked(), true);
+    for (let index = 0; index < 5; index += 1) {
+      assert.equal(await checkboxes.nth(index).isDisabled(), true);
+    }
+    assert.equal(await card.locator(".agent-answer-body ol li").count(), 2);
+    assert.equal((await card.locator(".agent-answer-body blockquote").innerText()).trim(), ko ? "인용문" : "Quote line");
+    const code = card.locator(".agent-answer-body pre code");
+    assert.ok((await code.first().innerText()).includes("<script>window.__heldXss=1</script>"));
+    assert.ok((await code.first().innerText()).includes("    indented();"));
+    const links = card.locator(".agent-answer-body a");
+    assert.equal(await links.count(), 1);
+    assert.equal(await links.first().getAttribute("href"), "https://example.com/docs");
+    assert.equal(await links.first().getAttribute("target"), "_blank");
+    assert.equal(await links.first().getAttribute("rel"), "noopener noreferrer");
+    assert.equal(await card.locator(".agent-answer-body img, .agent-answer-body script, .agent-answer-body iframe").count(), 0);
+    assert.equal(await page.evaluate(() => window.__heldXss), undefined);
+    assert.equal(await card.locator(".agent-answer-body table").count(), 1);
+    assert.equal(await card.locator(".agent-answer-body table th[scope=col]").count(), 20);
+    assert.equal(await card.locator(".agent-answer-body table thead th").count(), 20);
+    assert.equal(await card.locator(".agent-answer-body table tbody tr").count(), 1);
+    const answerText = await card.locator(".agent-answer-body").innerText();
+    assert.ok(answerText.includes("EXTRA-CANARY"), "malformed table row stays visible");
+    assert.ok(answerText.includes("-|x"), "malformed separator stays plain text");
+    assert.equal(await card.locator(".agent-proposal").count(), 0);
+    assert.equal(await card.locator(".agent-steps-list .agent-answer-body").count(), 0);
+    const geometry = await layoutPanel.evaluate((root) => {
+      const tableWrap = root.querySelector(".agent-answer-table-wrap");
+      const codeBlocks = [...root.querySelectorAll(".agent-answer-body pre:not(.agent-answer-raw)")];
+      const longPre = codeBlocks[codeBlocks.length - 1];
+      const answer = root.querySelector(".agent-answer-body");
+      return {
+        docOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+        panelOverflow: root.scrollWidth > root.clientWidth + 1,
+        tableScrollable: Boolean(tableWrap && tableWrap.scrollWidth > tableWrap.clientWidth + 1),
+        codeScrollable: Boolean(longPre && longPre.scrollWidth > longPre.clientWidth + 1),
+        tableFits: Boolean(tableWrap && tableWrap.getBoundingClientRect().right <= root.getBoundingClientRect().right + 1),
+        answerFits: Boolean(answer && answer.getBoundingClientRect().right <= root.getBoundingClientRect().right + 1),
+      };
+    });
+    assert.equal(geometry.docOverflow, false, "document overflow");
+    assert.equal(geometry.panelOverflow, false, "panel overflow");
+    assert.equal(geometry.tableScrollable, true, "wide table scrolls locally");
+    assert.equal(geometry.codeScrollable, true, "wide code scrolls locally");
+    assert.equal(geometry.tableFits, true, "table wrapper stays inside panel");
+    assert.equal(geometry.answerFits, true, "answer stays inside panel");
+    void answerBody;
+  };
+  try {
+    await openAI();
+    await ensureLayout("full");
+    // Turn 1: live progress, docking, final markdown, collapse, reload.
+    const markdownAnswer =
+      (ko ? "# 답변 제목" : "# Answer title") +
+      "\n\n" +
+      (ko ? "문단 " : "Paragraph ") +
+      `**${ko ? "굵게" : "bold"}** *${ko ? "기울임" : "italic"}* \`code\` ` +
+      `[${ko ? "안전 링크" : "Safe link"}](https://example.com/docs) ` +
+      `[${ko ? "위험" : "Bad"}](javascript:alert(1)) ` +
+      `![${ko ? "이미지" : "Image"}](https://evil.invalid/p.png)\n\n` +
+      `- [ ] ${ko ? "미완료" : "Unchecked"}\n- [x] ${ko ? "완료" : "Checked"}\n- [ ]\n- [x]\n- [X]\n\n` +
+      `1. ${ko ? "하나" : "One"}\n2. ${ko ? "둘" : "Two"}\n\n` +
+      `> ${ko ? "인용문" : "Quote line"}\n\n` +
+      '```ts\nconst value = "<script>window.__heldXss=1</script>";\n    indented();\n```\n\n' +
+      "| " +
+      Array.from({ length: 20 }, (_, i) => `헤더${i}`).join(" | ") +
+      " |\n| " +
+      Array.from({ length: 20 }, () => "---").join(" | ") +
+      " |\n| " +
+      Array.from({ length: 20 }, (_, i) => `긴값${i} 콘텐츠 내용`).join(" | ") +
+      " |\n\n" +
+      "| A | B |\n| --- | --- |\n| 1 | 2 | EXTRA-CANARY |\n\n" +
+      `|a|b|\n${" ".repeat(256)}-|x\n\n` +
+      "```text\nvery-long-code-line-" +
+      "x".repeat(500) +
+      "\n```\n\n" +
+      "<script>window.__heldXss=2</script>\n\n" +
+      (ko ? "Create page approve reject" : "Create page approve reject");
+    const finalSteps = [
+      {
+        tool: "reasoning",
+        label: "raw label",
+        kind: "reasoning",
+        status: "done",
+        detail: "",
+        summary: ko ? "최종 요약" : "Final summary",
+        duration_ms: 500,
+      },
+      {
+        tool: "search_notes",
+        label: "raw label",
+        kind: "search",
+        status: "done",
+        detail: "3",
+        target: "2026",
+        duration_ms: 120,
+        partial: true,
+      },
+      {
+        tool: "read_note",
+        label: "raw label",
+        kind: "read",
+        status: "done",
+        detail: "v1",
+        target: "2026-12-28 (v1)",
+        duration_ms: 40,
+      },
+      {
+        tool: "llm_synthesis",
+        label: "raw label",
+        kind: "synth",
+        status: "done",
+        detail: "done",
+        duration_ms: 1300,
+      },
+    ];
+    await l(".agent-composer-input:visible").fill("2번 본문 내용 줘봐");
+    await l(".agent-send-btn:visible").click();
+    await held.waitForCall(1);
+    const call1 = held.calls[0];
+    assert.equal(call1.method, "POST");
+    assert.equal(call1.accept, "application/x-ndjson");
+    assert.equal(call1.headers["x-csrf"], "fixture");
+    const body1 = JSON.parse(call1.body);
+    assert.equal(body1.prompt, "2번 본문 내용 줘봐");
+    const neutral = l(".agent-running-row[role=status]");
+    await neutral.waitFor();
+    assert.equal((await neutral.innerText()).trim(), copy.working);
+    assert.equal(await page.locator(".agent-steps-box").count(), 0);
+    assert.equal(await page.locator(".agent-steps-list li").count(), 0);
+
+    await held.pushText(rec({ type: "status", stage: "choosing" }));
+    const liveBox = l('.agent-steps-box[data-live="true"]');
+    await liveBox.waitFor();
+    assert.equal(await page.locator(".agent-running-row").count(), 0);
+    assert.equal(await l(".agent-steps-toggle").getAttribute("aria-expanded"), "true");
+    assert.equal((await l(".agent-steps-summary").innerText()).trim(), copy.choosing);
+    assert.equal(await page.locator(".agent-steps-list li").count(), 0);
+    assert.equal(await liveBox.locator('[role="status"][aria-live="polite"][aria-atomic="true"]').count(), 1);
+    assert.equal(
+      (await liveBox.locator('[role="status"][aria-live="polite"][aria-atomic="true"]').innerText()).trim(),
+      copy.choosing,
+    );
+    const elapsedBefore = await liveBox.locator(".agent-steps-elapsed").innerText();
+    await page.waitForTimeout(650);
+    const elapsedAfter = await liveBox.locator(".agent-steps-elapsed").innerText();
+    assert.notEqual(elapsedBefore, elapsedAfter, "live elapsed clock updates");
+    assert.equal(
+      (await liveBox.locator('[role="status"][aria-live="polite"][aria-atomic="true"]').innerText()).trim(),
+      copy.choosing,
+      "timer ticks stay out of announcements",
+    );
+    if (width === 390) {
+      const liveHeight = await l(".agent-steps-toggle").evaluate((el) => el.getBoundingClientRect().height);
+      assert.ok(liveHeight >= 44 - 0.5, "mobile live toggle tap target");
+    }
+    if (reduced) {
+      const motion = await liveBox.evaluate((el) => {
+        const box = getComputedStyle(el);
+        const chevron = el.querySelector(".agent-steps-chevron .ic");
+        const running = el.querySelector(".agent-step-running .agent-step-status .ic");
+        return {
+          boxAnimation: box.animationName,
+          chevronTransition: chevron ? getComputedStyle(chevron).transitionDuration : "0s",
+          runningAnimation: running ? getComputedStyle(running).animationName : "none",
+        };
+      });
+      assert.equal(motion.boxAnimation, "none");
+      assert.equal(motion.chevronTransition, "0s");
+      assert.equal(motion.runningAnimation, "none");
+    }
+
+    await held.pushText(
+      rec({
+        type: "step_start",
+        id: 1,
+        step: {
+          tool: "list_notes",
+          label: "문서 목록 조회",
+          kind: "list",
+          status: "running",
+          detail: "",
+        },
+      }),
+    );
+    await l('[data-live-id="1"]').waitFor();
+    assert.equal(await page.locator(".agent-step-row").count(), 1);
+    assert.equal(
+      (await l('[data-live-id="1"] .agent-step-label').innerText()).trim(),
+      copy.list,
+    );
+    assert.equal(
+      (await l('[data-live-id="1"] .agent-step-status-text').innerText()).trim(),
+      copy.running,
+    );
+    assert.equal(await l('[data-live-id="1"] .agent-step-target').count(), 0);
+    assert.ok((await l('[data-live-id="1"] .agent-step-running svg').count()) >= 1);
+    assert.equal((await l(".agent-steps-summary").innerText()).trim(), copy.listRunning);
+
+    const listEndText = rec({
+      type: "step_end",
+      id: 1,
+      step: {
+        tool: "list_notes",
+        label: "문서 목록 조회",
+        kind: "list",
+        status: "done",
+        detail: "2",
+        duration_ms: 17,
+        target: "2번 본문",
+      },
+    });
+    const listEndBytes = Buffer.from(listEndText, "utf8");
+    const koreanIndex = listEndBytes.indexOf(Buffer.from("본", "utf8"));
+    assert.ok(koreanIndex > 0);
+    await held.pushBytes(listEndBytes.subarray(0, koreanIndex + 1));
+    await page.waitForTimeout(60);
+    assert.equal(await l('[data-live-id="1"]').getAttribute("data-status"), "running");
+    await held.pushBytes(listEndBytes.subarray(koreanIndex + 1));
+    await page.waitForFunction(
+      () => document.querySelector('[data-live-id="1"]')?.getAttribute("data-status") === "done",
+    );
+    assert.equal(await page.locator(".agent-step-row").count(), 1);
+    assert.equal((await l('[data-live-id="1"] .agent-step-time').innerText()).trim(), "17ms");
+    assert.ok((await l('[data-live-id="1"] .agent-step-ok svg').count()) >= 1);
+    assert.equal(
+      (await l('[data-live-id="1"] .agent-step-target').innerText()).trim(),
+      copy.listTarget,
+    );
+    assert.equal((await l(".agent-steps-summary").innerText()).trim(), copy.choosing);
+
+    const readStartText = rec({
+      type: "step_start",
+      id: 2,
+      step: {
+        tool: "read_note",
+        label: "문서 읽기",
+        kind: "read",
+        status: "running",
+        detail: "",
+      },
+    });
+    const readStartBytes = Buffer.from(readStartText, "utf8");
+    const hangulByte = readStartBytes.indexOf(Buffer.from("문", "utf8"));
+    assert.ok(hangulByte > 0);
+    await held.pushBytes(readStartBytes.subarray(0, hangulByte + 1));
+    await page.waitForTimeout(50);
+    assert.equal(await page.locator('[data-live-id="2"]').count(), 0);
+    await held.pushBytes(readStartBytes.subarray(hangulByte + 1));
+    await l('[data-live-id="2"]').waitFor();
+    assert.equal((await l(".agent-steps-summary").innerText()).trim(), copy.readRunning);
+    assert.equal(
+      (await l('[data-live-id="2"] .agent-step-status-text').innerText()).trim(),
+      copy.running,
+    );
+    assert.equal(await l('[data-live-id="2"] .agent-step-target').count(), 0, "running read has no title");
+    assert.equal((await l(".agent-steps-box").innerText()).includes("2026-12-28 (v1)"), false);
+
+    await held.pushText(
+      rec({
+        type: "step_end",
+        id: 2,
+        step: {
+          tool: "read_note",
+          label: "문서 읽기",
+          kind: "read",
+          status: "done",
+          detail: "v1",
+          duration_ms: 13,
+          target: "2026-12-28 (v1)",
+        },
+      }),
+    );
+    await page.waitForFunction(
+      () => document.querySelector('[data-live-id="2"]')?.getAttribute("data-status") === "done",
+    );
+    assert.equal(
+      (await l('[data-live-id="2"] .agent-step-target').innerText()).trim(),
+      copy.readTarget,
+    );
+    assert.equal((await l('[data-live-id="2"] .agent-step-time').innerText()).trim(), "13ms");
+
+    await held.pushText(
+      rec({
+        type: "step_start",
+        id: 3,
+        step: {
+          tool: "get_graph_neighbors",
+          label: "그래프 이웃 조회",
+          kind: "graph",
+          status: "running",
+          detail: "",
+        },
+      }),
+    );
+    await l('[data-live-id="3"]').waitFor();
+    assert.equal((await l(".agent-steps-summary").innerText()).trim(), ko ? "그래프 이웃 조회 중…" : "Running Graph neighbors…");
+    await held.pushText(
+      rec({
+        type: "step_end",
+        id: 3,
+        step: {
+          tool: "get_graph_neighbors",
+          label: "그래프 이웃 조회",
+          kind: "graph",
+          status: "error",
+          detail: "unavailable",
+          duration_ms: 5,
+        },
+      }),
+    );
+    await page.waitForFunction(
+      () => document.querySelector('[data-live-id="3"]')?.getAttribute("data-status") === "error",
+    );
+    assert.equal(await page.locator(".agent-step-row").count(), 3);
+    assert.equal((await l('[data-live-id="3"] .agent-step-status-text').innerText()).trim(), copy.failed);
+    assert.equal((await l('[data-live-id="3"] .agent-step-detail').innerText()).trim(), copy.unavailable);
+    assert.ok((await l('[data-live-id="3"] .agent-step-err svg').count()) >= 1);
+
+    await held.pushText(rec({ type: "status", stage: "generating" }));
+    await page.waitForFunction(
+      (text) => document.querySelector(".agent-steps-summary")?.textContent?.trim() === text,
+      copy.generating,
+    );
+    assert.equal(await page.locator(".agent-answer-body").count(), 0, "no premature answer");
+    assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 0);
+
+    // Docking during the live turn preserves rows, stage and one request.
+    const beforeLayout = await l(".agent-panel:visible").evaluate((el) =>
+      el.classList.contains("agent-full") ? "full" : "side",
+    );
+    await l(".agent-panel:visible .chat-resize").click();
+    const afterLayout = beforeLayout === "full" ? "side" : "full";
+    await page.locator(`.agent-panel.agent-${afterLayout}:visible`).first().waitFor();
+    await page.locator(`.agent-panel.agent-${afterLayout}:visible .agent-steps-box[data-live="true"]`).waitFor();
+    assert.equal(
+      (await page.locator(`.agent-panel.agent-${afterLayout}:visible .agent-steps-summary`).innerText()).trim(),
+      copy.generating,
+    );
+    assert.equal(
+      await page.locator(`.agent-panel.agent-${afterLayout}:visible .agent-step-row`).count(),
+      3,
+    );
+    assert.equal(held.calls.length, 1);
+    await ensureLayout("full");
+
+    const finalBase = {
+      mode: "llm_rag",
+      source_truncated: false,
+      replace_allowed: true,
+      action: "ask",
+      answer: markdownAnswer,
+      insertable_markdown: markdownAnswer,
+      suggested_title: "",
+      citations: [
+        { id: "b", title: "Page b", heading: "Page b", anchor: "", snippet: "x", revision: 1 },
+      ],
+      suggested_links: [],
+      tasks: [],
+      steps: finalSteps,
+    };
+    const final1 = appendHeldResult(chats, body1, finalBase);
+    await held.pushText(rec({ type: "done", result: final1 }));
+    await page.locator(".agent-msg-assistant:not(.agent-live-turn)").first().waitFor();
+    assert.equal(await page.locator(".agent-live-turn").count(), 0);
+    assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 1);
+    assert.equal(await page.locator(".agent-msg-user").count(), 1);
+    const finalCard = page.locator(".agent-msg-assistant:not(.agent-live-turn)").first();
+    const finalToggle = finalCard.locator(".agent-steps-toggle");
+    assert.equal(await finalToggle.getAttribute("aria-expanded"), "false", "default collapse");
+    assert.equal((await finalCard.locator(".agent-steps-summary").innerText()).trim(), copy.summaryFinal);
+    assert.equal((await finalCard.locator(".agent-steps-time").innerText()).trim(), copy.toolsTime);
+    assert.equal(await finalCard.locator(".agent-steps-list").evaluate((el) => el.hidden), true);
+    assert.equal(await finalCard.locator(".agent-mode-tag").innerText(), "LLM + RAG");
+    await finalCard.locator(".agent-steps-toggle").click();
+    const finalRows = finalCard.locator(".agent-step-row");
+    assert.equal(await finalRows.count(), 4);
+    assert.deepEqual(
+      await finalRows.evaluateAll((rows) => rows.map((row) => row.getAttribute("data-kind"))),
+      ["reasoning", "search", "read", "synth"],
+    );
+    assert.deepEqual(
+      await finalCard.locator(".agent-step-label").allInnerTexts(),
+      [copy.reasoning, ko ? "문서 검색" : "Search notes", copy.read, copy.synth],
+    );
+    assert.equal(await finalRows.nth(1).locator(".agent-step-partial").innerText(), copy.partial);
+    assert.equal(await finalRows.nth(1).locator(".agent-step-time").innerText(), "120ms");
+    assert.equal(await finalRows.nth(2).locator(".agent-step-time").innerText(), "40ms");
+    assert.equal(await finalRows.nth(3).locator(".agent-step-time").innerText(), "1.3s");
+    assert.equal(await finalCard.locator("[data-live-id]").count(), 0);
+    assert.equal(await finalCard.locator(".agent-step-err").count(), 0);
+    assert.equal(
+      (await finalCard.locator(".agent-step-target").first().innerText()).trim(),
+      ko ? "검색어: “2026”" : "Query: “2026”",
+    );
+    assert.equal(
+      (await finalRows.nth(0).locator(".agent-step-summary").innerText()).includes(ko ? "최종 요약" : "Final summary"),
+      true,
+    );
+    const fullPanel = await ensureLayout("full");
+    await assertLiveMarkdown(finalCard.locator(".agent-answer-body"), fullPanel);
+    const sidePanel = await ensureLayout("side");
+    await assertLiveMarkdown(finalCard.locator(".agent-answer-body"), sidePanel);
+    // Expanded disclosure state survives docking.
+    assert.equal(await finalCard.locator(".agent-steps-toggle").getAttribute("aria-expanded"), "true");
+    assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 1);
+    assert.equal(await page.locator(".agent-live-turn").count(), 0);
+    // Raw copy preserves Markdown rather than rendered DOM text.
+    await finalCard.getByRole("button", { name: ko ? "응답 복사" : "Copy response" }).click();
+    await page.waitForFunction(() => window.__copied.length >= 1);
+    assert.equal(await page.evaluate(() => window.__copied.at(-1)), markdownAnswer);
+    assert.equal(await finalCard.locator(".agent-source-warning").count(), 0);
+    assert.equal(await finalCard.getByRole("button", { name: ko ? "본문 교체" : "Replace page" }).count(), 1);
+    assert.equal(await finalCard.locator(".agent-cite-pill").count(), 1);
+
+    // Turn 2: chat-only zero-step completion with neutral preflight and explicit live close.
+    await ensureLayout("full");
+    await l(".agent-scope-select:visible").selectOption("chat");
+    await l(".agent-composer-input:visible").fill("chat only zero steps");
+    await l(".agent-send-btn:visible").click();
+    await held.waitForCall(2);
+    const neutral2 = l(".agent-running-row[role=status]");
+    await neutral2.waitFor();
+    assert.equal((await neutral2.innerText()).trim(), copy.working);
+    await held.pushText(rec({ type: "status", stage: "generating" }));
+    const live2 = page.locator('.agent-steps-box[data-live="true"]').last();
+    await live2.waitFor();
+    assert.equal(await live2.locator(".agent-step-row").count(), 0);
+    assert.equal((await live2.locator(".agent-steps-summary").innerText()).trim(), copy.generating);
+    await live2.locator(".agent-steps-toggle").click();
+    assert.equal(await live2.locator(".agent-steps-toggle").getAttribute("aria-expanded"), "false");
+    const body2 = JSON.parse(held.calls[1].body);
+    const final2 = appendHeldResult(chats, body2, {
+      mode: "llm_rag",
+      source_truncated: false,
+      replace_allowed: false,
+      action: "ask",
+      answer: "Chat only answer",
+      insertable_markdown: "Chat only answer",
+      suggested_title: "",
+      citations: [],
+      suggested_links: [],
+      tasks: [],
+      steps: [],
+    });
+    await held.pushText(rec({ type: "done", result: final2 }));
+    await page.getByText("Chat only answer", { exact: true }).waitFor();
+    assert.equal(await page.locator(".agent-live-turn").count(), 0);
+    assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 2);
+    const secondCard = page.locator(".agent-msg-assistant:not(.agent-live-turn)").nth(1);
+    assert.equal(await secondCard.locator(".agent-steps-box").count(), 0, "zero-step completion has no disclosure");
+    assert.equal(await secondCard.locator(".agent-mode-tag").count(), 0);
+    assert.equal(await secondCard.locator(".agent-answer-body").innerText(), "Chat only answer");
+
+    // Turn 3: explicit reopen retained, focus handoff, zero duration authoritative time.
+    await l(".agent-scope-select:visible").selectOption("workspace");
+    await l(".agent-composer-input:visible").fill("third turn");
+    await l(".agent-send-btn:visible").click();
+    await held.waitForCall(3);
+    await held.pushText(rec({ type: "status", stage: "choosing" }));
+    await held.pushText(
+      rec({
+        type: "step_start",
+        id: 1,
+        step: {
+          tool: "list_notes",
+          label: "문서 목록 조회",
+          kind: "list",
+          status: "running",
+          detail: "",
+        },
+      }),
+    );
+    const live3 = page.locator('.agent-steps-box[data-live="true"]').last();
+    await live3.waitFor();
+    await live3.locator(".agent-steps-toggle").click();
+    assert.equal(await live3.locator(".agent-steps-toggle").getAttribute("aria-expanded"), "false");
+    await live3.locator(".agent-steps-toggle").click();
+    assert.equal(await live3.locator(".agent-steps-toggle").getAttribute("aria-expanded"), "true");
+    await held.pushText(
+      rec({
+        type: "step_end",
+        id: 1,
+        step: {
+          tool: "list_notes",
+          label: "문서 목록 조회",
+          kind: "list",
+          status: "done",
+          detail: "1",
+          duration_ms: 11,
+        },
+      }),
+    );
+    await page.waitForFunction(
+      () => document.querySelector('[data-live-id="1"]')?.getAttribute("data-status") === "done",
+    );
+    const body3 = JSON.parse(held.calls[2].body);
+    const final3 = appendHeldResult(chats, body3, {
+      mode: "llm_rag",
+      source_truncated: false,
+      replace_allowed: false,
+      action: "ask",
+      answer: "Third answer",
+      insertable_markdown: "Third answer",
+      suggested_title: "",
+      citations: [],
+      suggested_links: [],
+      tasks: [],
+      steps: [
+        {
+          tool: "read_note",
+          label: "raw",
+          kind: "read",
+          status: "done",
+          detail: "v1",
+          target: "2026-12-28 (v1)",
+          duration_ms: 0,
+        },
+      ],
+    });
+    await held.pushText(rec({ type: "done", result: final3 }));
+    await page.getByText("Third answer", { exact: true }).waitFor();
+    const thirdCard = page.locator(".agent-msg-assistant:not(.agent-live-turn)").nth(2);
+    assert.equal(await thirdCard.locator(".agent-steps-toggle").getAttribute("aria-expanded"), "true");
+    assert.equal(await thirdCard.locator(".agent-step-row").count(), 1);
+    assert.equal(await thirdCard.locator(".agent-step-row .agent-step-label").innerText(), copy.read);
+    assert.equal(await thirdCard.locator(".agent-step-time").innerText(), "0ms");
+    assert.equal((await thirdCard.locator(".agent-steps-time").innerText()).trim(), copy.toolsTimeZero);
+    await page.waitForFunction(
+      () => document.activeElement?.classList?.contains("agent-steps-toggle"),
+    );
+    assert.equal(
+      await page.evaluate(() => document.activeElement === [...document.querySelectorAll(".agent-steps-toggle")].at(-1)),
+      true,
+      "focus transfers to canonical disclosure",
+    );
+    assert.equal(held.calls.length, 3);
+
+    // Turn 4: explicit close retained with final steps.
+    await l(".agent-composer-input:visible").fill("fourth turn");
+    await l(".agent-send-btn:visible").click();
+    await held.waitForCall(4);
+    await held.pushText(rec({ type: "status", stage: "searching" }));
+    await held.pushText(
+      rec({
+        type: "step_start",
+        id: 1,
+        step: {
+          tool: "search_notes",
+          label: "문서 검색",
+          kind: "search",
+          status: "running",
+          detail: "",
+        },
+      }),
+    );
+    const live4 = page.locator('.agent-steps-box[data-live="true"]').last();
+    await live4.waitFor();
+    await live4.locator(".agent-steps-toggle").click();
+    assert.equal(await live4.locator(".agent-steps-toggle").getAttribute("aria-expanded"), "false");
+    await held.pushText(
+      rec({
+        type: "step_end",
+        id: 1,
+        step: {
+          tool: "search_notes",
+          label: "문서 검색",
+          kind: "search",
+          status: "done",
+          detail: "1",
+          duration_ms: 9,
+        },
+      }),
+    );
+    await page.waitForFunction(
+      () => document.querySelector('[data-live-id="1"]')?.getAttribute("data-status") === "done",
+    );
+    const body4 = JSON.parse(held.calls[3].body);
+    const final4 = appendHeldResult(chats, body4, {
+      mode: "llm_rag",
+      source_truncated: false,
+      replace_allowed: false,
+      action: "ask",
+      answer: "Fourth answer",
+      insertable_markdown: "Fourth answer",
+      suggested_title: "",
+      citations: [],
+      suggested_links: [],
+      tasks: [],
+      steps: [
+        {
+          tool: "search_notes",
+          label: "raw",
+          kind: "search",
+          status: "done",
+          detail: "1",
+          duration_ms: 0,
+        },
+      ],
+    });
+    await held.pushText(rec({ type: "done", result: final4 }));
+    await page.getByText("Fourth answer", { exact: true }).waitFor();
+    const fourthCard = page.locator(".agent-msg-assistant:not(.agent-live-turn)").nth(3);
+    assert.equal(await fourthCard.locator(".agent-steps-toggle").getAttribute("aria-expanded"), "false");
+    assert.equal(await fourthCard.locator(".agent-steps-list").evaluate((el) => el.hidden), true);
+    assert.equal(await fourthCard.locator(".agent-step-row").count(), 1);
+    assert.equal(await fourthCard.locator(".agent-step-row .agent-step-label").innerText(), ko ? "문서 검색" : "Search notes");
+    await page.waitForFunction(
+      () => {
+        const toggles = [...document.querySelectorAll(".agent-msg-assistant:not(.agent-live-turn) .agent-steps-toggle")];
+        return document.activeElement === toggles.at(-1);
+      },
+    );
+    assert.equal(held.calls.length, 4);
+    assert.equal(await page.locator(".agent-msg-user").count(), 4);
+    assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 4);
+
+    // Reload restores persisted final traces and Markdown, with no live preview leak.
+    await page.reload();
+    await l("#note-title").waitFor();
+    if (width === 390) await l("[data-sidebar-toggle=true]:visible").click();
+    await page
+      .locator(".nav-quick-item:visible")
+      .getByText(ko ? "AI 에이전트" : "AI agent", { exact: true })
+      .click();
+    await page.locator(".agent-msg-assistant:not(.agent-live-turn)").first().waitFor();
+    assert.equal(await page.locator(".agent-live-turn").count(), 0);
+    assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 4);
+    const reloaded = page.locator(".agent-msg-assistant:not(.agent-live-turn)").first();
+    // Open the reloaded first disclosure to verify persisted final-only trace.
+    assert.equal(await reloaded.locator(".agent-steps-toggle").getAttribute("aria-expanded"), "false");
+    await reloaded.locator(".agent-steps-toggle").click();
+    assert.equal(await reloaded.locator(".agent-step-row").count(), 4);
+    assert.equal(await reloaded.locator(".agent-step-err").count(), 0);
+    assert.equal(await reloaded.locator("[data-live-id]").count(), 0);
+    assert.equal(
+      (await reloaded.locator(".agent-steps-summary").innerText()).trim(),
+      copy.summaryFinal,
+    );
+    await assertLiveMarkdown(
+      reloaded.locator(".agent-answer-body"),
+      await ensureLayout("full"),
+    );
+    await reloaded.locator(".agent-cite-pill").click();
+    await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Page b");
+    assert.equal(await reloaded.locator(".agent-live-turn").count(), 0);
+    assert.deepEqual(errors, [], "page errors");
+    assert.deepEqual(consoleErrors, [], "console errors");
+    assert.deepEqual(evilRequests, [], "no external image requests");
+    console.log("PASS held tools", width, ko ? "ko" : "en", theme);
+  } catch (e) {
+    console.error(
+      "FAIL held tools",
+      width,
+      ko ? "ko" : "en",
+      theme,
+      e.stack.slice(0, 1800),
+      errors,
+      consoleErrors,
+      (await page.locator("body").innerText()).slice(-1200),
+    );
+    process.exitCode = 1;
+  } finally {
     await page.close();
   }
 }

@@ -20,11 +20,53 @@ from psycopg import OperationalError
 from psycopg.errors import LockNotAvailable, QueryCanceled
 from starlette.responses import JSONResponse
 
+from . import agent_stream
 from .domain.access import Principal, permits
 from .infra.storage import db
 from .workspace_migration import DEFAULT, POLICY_LOCK
 
 SEND_TIMEOUT_SECONDS = 30
+
+_STREAM_ENFORCED_HEADERS = frozenset({
+    b'content-type', b'cache-control', b'x-accel-buffering', b'vary',
+    b'content-length',
+})
+
+
+def _stream_placeholder(messages):
+    """Return final stream start headers only for an empty 200 NDJSON start."""
+    starts = [m for m in messages if m.get('type') == 'http.response.start']
+    if len(starts) != 1 or messages[0].get('type') != 'http.response.start':
+        return None
+    start = starts[0]
+    if start.get('status') != 200:
+        return None
+    headers = list(start.get('headers') or [])
+    content_types = [
+        value for key, value in headers if bytes(key).lower() == b'content-type'
+    ]
+    if (
+        len(content_types) != 1
+        or bytes(content_types[0]).decode('latin-1').strip().lower()
+        != agent_stream.NDJSON_CONTENT_TYPE.lower()
+    ):
+        return None
+    for message in messages[1:]:
+        if message.get('type') != 'http.response.body':
+            return None
+        if message.get('body', b''):
+            return None
+    final = [
+        (key, value) for key, value in headers
+        if bytes(key).lower() not in _STREAM_ENFORCED_HEADERS
+    ]
+    final.extend((key.lower().encode('ascii'), value.encode('ascii'))
+                 for key, value in agent_stream.STREAM_HEADERS.items())
+    return {
+        'type': 'http.response.start',
+        'status': 200,
+        'headers': final,
+    }
 
 
 def version(c):
@@ -129,7 +171,18 @@ def workspace(value):
 
 
 class PolicyBoundary:
-    """Bounded non-streaming private response gate, also covering MCP envelopes."""
+    """Bounded private response gate, with one typed deferred NDJSON exception.
+
+    All API/MCP responses are buffered and rechecked under a shared transaction
+    lock.  The sole exception is an exact ``POST /api/agent/run`` with the exact
+    single ``Accept: application/x-ndjson`` value: the route may install one
+    typed ``AgentRunStream`` plus an empty 200 NDJSON placeholder for the private
+    capability issued here.  Only that exact capability/instance/placeholder is
+    consumed; the stream's writer then authorizes each immutable frame in its
+    own short transaction (closing before the outer send) and owns the real
+    response start/body sends.  Dependency failures, buffered JSON, MCP and
+    every malformed or unmarked response stay on the existing buffered gate.
+    """
     def __init__(self, app):self.app=app
 
     async def __call__(self, scope, receive, send):
@@ -139,6 +192,8 @@ class PolicyBoundary:
             with db() as c:return version(c)
         initial=await asyncio.to_thread(snapshot)
         state=scope.setdefault('state',{});state['policy_version']=initial
+        if agent_stream.is_ndjson_request(scope):
+            state[agent_stream.CAPABILITY_KEY]=agent_stream.CAPABILITY
         messages=[];size=0
         async def buffer(message):
             nonlocal size
@@ -146,6 +201,26 @@ class PolicyBoundary:
             if size>64*1024*1024:raise RuntimeError('Private response exceeds bounded buffer')
             messages.append(message)
         await self.app(scope,receive,buffer)
+        capability=state.pop(agent_stream.CAPABILITY_KEY,None)
+        stream=state.pop(agent_stream.STREAM_KEY,None)
+        if stream is not None:
+            start_msg=None
+            if (
+                capability is agent_stream.CAPABILITY
+                and isinstance(stream,agent_stream.AgentRunStream)
+                and scope.get('method')=='POST'
+                and scope.get('path')=='/api/agent/run'
+                and agent_stream.is_ndjson_request(scope)
+            ):
+                start_msg=_stream_placeholder(messages)
+            if start_msg is None:
+                # Marked but malformed: fail closed before starting any work.
+                await JSONResponse(
+                    {'detail':'chat_unavailable'},503,headers={'Cache-Control':'no-store'}
+                )(scope,receive,send)
+                return
+            await stream.serve(receive,send,start_msg)
+            return
         def gate():
             deadline = state.get('policy_lock_deadline')
             flagged = isinstance(deadline, (int, float))

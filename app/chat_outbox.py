@@ -53,6 +53,88 @@ RESULT_FIELDS = (
     'tasks',
 )
 
+KNOWN_TOOL_NAMES = frozenset({
+    'get_workspace_info', 'list_notes', 'read_note', 'search_notes',
+    'get_graph_neighbors', 'get_backlinks', 'list_databases', 'extract_tasks',
+    'get_page_tree', 'get_database_schema', 'query_database_rows',
+    'create_page', 'update_page', 'move_page', 'trash_page',
+    'create_database', 'add_database_property', 'create_database_row',
+    'update_database_row', 'delete_database_row',
+    'hybrid_search', 'graph_neighbors', 'link_matcher', 'llm_synthesis',
+    'tools_fallback', 'llm_fallback', 'reasoning', 'unknown_tool', 'tool_error',
+})
+STEP_KINDS = frozenset({
+    'search', 'read', 'list', 'tree', 'graph', 'database', 'tasks',
+    'propose', 'reasoning', 'synth', 'fallback', 'error',
+})
+_TOOL_KINDS = {
+    'search_notes': 'search', 'hybrid_search': 'search',
+    'read_note': 'read',
+    'list_notes': 'list', 'get_workspace_info': 'list',
+    'get_page_tree': 'tree',
+    'get_graph_neighbors': 'graph', 'get_backlinks': 'graph',
+    'graph_neighbors': 'graph', 'link_matcher': 'graph',
+    'list_databases': 'database', 'get_database_schema': 'database', 'query_database_rows': 'database',
+    'extract_tasks': 'tasks',
+    'create_page': 'propose', 'update_page': 'propose', 'move_page': 'propose',
+    'trash_page': 'propose', 'create_database': 'propose', 'add_database_property': 'propose',
+    'create_database_row': 'propose', 'update_database_row': 'propose', 'delete_database_row': 'propose',
+    'reasoning': 'reasoning',
+    'llm_synthesis': 'synth',
+    'tools_fallback': 'fallback', 'llm_fallback': 'fallback',
+    'unknown_tool': 'error', 'tool_error': 'error',
+}
+MAX_STEPS = 32
+MAX_STEPS_BYTES = 12_288
+MAX_CONCRETE_STEPS = 16
+_STEP_CONTROL_RE = re.compile(r'[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+')
+# No leading word boundary: URLs directly adjoining non-ASCII text (e.g. 한글https://…) must match.
+_STEP_URL_RE = re.compile(r'(?i)(?:[a-z][a-z0-9+.-]{1,15}://|www\.)[^\s<>"\']+')
+# Unicode word boundaries let identifiers touching Hangul slip through; use explicit
+# hex-class lookarounds so adjacency to non-ASCII text still redacts.
+_STEP_UUID_RE = re.compile(
+    r'(?i)(?<![0-9a-f])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9a-f])'
+)
+_STEP_HEX_RE = re.compile(r'(?i)(?<![0-9a-f])[0-9a-f]{24,}(?![0-9a-f])')
+_STEP_OPAQUE_RE = re.compile(r'(?<![A-Za-z0-9])[A-Za-z0-9_-]{32,}={0,2}(?![A-Za-z0-9])')
+_STEP_WHITESPACE_RE = re.compile(r'\s+')
+_STEP_TARGET_RE = re.compile(r'^[\w .\-()]{1,80}$', re.UNICODE)
+_STEP_READ_TARGET_RE = re.compile(r'^.{1,70} \(v[0-9]{1,10}\)$', re.UNICODE)
+_SAFE_DETAIL_CODES = frozenset({
+    'done', 'unavailable', 'timeout', 'quota', 'auth', 'request', 'model', 'effort',
+    'incomplete', 'partial', 'provider', 'network', 'format', 'endpoint', 'bridge',
+    'tool_limit_reached', 'budget_exhausted', 'invalid_arguments', 'not_allowed',
+    'tool_unavailable', 'result_too_large', 'note_unavailable', 'anchor_restricted',
+    'graph_too_large', 'limit_exceeded', 'ambiguous_path', 'duplicate_call',
+    'mixed_batch', 'tools_unsupported',
+    'empty', 'no_evidence', 'fallback', 'ok', 'error', 'draft', 'draft_response',
+    'review required', '검토 대기', 'awaiting review', '초안', '초안 응답',
+    '[REDACTED]', '',
+})
+_SAFE_DETAIL_TEXT = frozenset({
+    'Tool-assisted response completed', '도구 기반 응답 완료',
+    'Using enriched single-turn fallback', '단일 검색 폴백 사용',
+    'Single-turn fallback response completed', '단일 턴 폴백 응답 완료',
+    'RAG 근거 기반 생성 완료', 'Grounded response generated',
+})
+_DETAIL_GENERATED_RES = (
+    re.compile(r'^[0-9]+$'),
+    re.compile(r'^[0-9]+건\+?$'),
+    re.compile(r'^[0-9]+건 (?:추출|추천)$'),
+    re.compile(r'^[0-9]+개$'),
+    re.compile(r'^[0-9]+ (?:note\(s\)\+?|citation\(s\)|task\(s\)|tasks found|suggested|linked pages|row\(s\)|edge\(s\)|hit\(s\)|link\(s\)|db\(s\))$'),
+    re.compile(r'^[0-9]+ hit\(s\) \(keyword fallback\)$'),
+    re.compile(r'^(?:출처|결과|연결 문서) [0-9]+건$'),
+    re.compile(r'^결과 [0-9]+건 \(키워드 폴백\)$'),
+    re.compile(r'^v[0-9]{1,10}(?: \((?:truncated|잘림|empty|비어 있음)\))?$'),
+    re.compile(r'^(?:draft|초안)(?: \((?:truncated|잘림)\))?$'),
+)
+_CONCRETE_TOOLS = KNOWN_TOOL_NAMES - frozenset({
+    'reasoning', 'llm_synthesis', 'tools_fallback', 'llm_fallback',
+    'unknown_tool', 'tool_error',
+})
+
+
 _SECRET_RE = re.compile(
     r'(?:sk-[A-Za-z0-9_-]{16,}|enc:v1:[A-Za-z0-9_=+/-]{12,}|Bearer\s+[A-Za-z0-9._~+/=-]{16,}'
     r'|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}'
@@ -233,6 +315,206 @@ def _sanitize_text(text: str) -> str:
     return _SECRET_RE.sub('[REDACTED]', text)
 
 
+def _step_unsafe(value: str) -> bool:
+    return bool(
+        _STEP_CONTROL_RE.search(value)
+        or _SECRET_RE.search(value)
+        or _STEP_URL_RE.search(value)
+        or _STEP_UUID_RE.search(value)
+        or _STEP_HEX_RE.search(value)
+        or _STEP_OPAQUE_RE.search(value)
+    )
+
+
+def _clean_step_text(value, limit: int):
+    if not isinstance(value, str):
+        return None
+    text = _sanitize_text(value)
+    text = _STEP_URL_RE.sub(' ', text)
+    text = _STEP_UUID_RE.sub(' ', text)
+    text = _STEP_HEX_RE.sub(' ', text)
+    text = _STEP_OPAQUE_RE.sub(' ', text)
+    text = _STEP_CONTROL_RE.sub(' ', text)
+    text = _STEP_WHITESPACE_RE.sub(' ', text).strip()
+    return text[:limit]
+
+
+def _project_step_detail(raw: str) -> str:
+    """Project legacy/free-form detail onto fixed codes or bounded generated text.
+
+    Historic rows may contain arbitrary free text or credentials. Only known
+    reason codes and generated count/version/status phrases are retained.
+    """
+    if not isinstance(raw, str):
+        return ''
+    if _SECRET_RE.search(raw):
+        return '[REDACTED]'
+    if (
+        _STEP_CONTROL_RE.search(raw)
+        or _STEP_URL_RE.search(raw)
+        or _STEP_UUID_RE.search(raw)
+        or _STEP_HEX_RE.search(raw)
+        or _STEP_OPAQUE_RE.search(raw)
+    ):
+        return ''
+    text = _STEP_WHITESPACE_RE.sub(' ', raw).strip()
+    if text in _SAFE_DETAIL_CODES or text in _SAFE_DETAIL_TEXT:
+        return text[:120]
+    if any(pattern.fullmatch(text) for pattern in _DETAIL_GENERATED_RES):
+        return text[:120]
+    return ''
+
+
+def _derive_step_kind(tool: str) -> str:
+    return _TOOL_KINDS.get(tool, 'error')
+
+
+def sanitize_steps(raw: list) -> list[dict]:
+    """Normalize activity rows to the exact public wire contract.
+
+    Pure function: no database, provider or app-module dependency. Redaction
+    happens before truncation and every bound is in Unicode code points.
+    """
+    if not isinstance(raw, list):
+        return []
+    rows = []
+    aggregate_overflow = False
+    concrete = 0
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        tool_raw = item.get('tool')
+        label_raw = item.get('label')
+        status_raw = item.get('status')
+        detail_raw = item.get('detail')
+        if not all(isinstance(value, str) for value in (tool_raw, label_raw, status_raw, detail_raw)):
+            continue
+        if status_raw not in ('done', 'running', 'error'):
+            continue
+        tool = tool_raw if tool_raw in KNOWN_TOOL_NAMES else 'unknown_tool'
+        kind = _derive_step_kind(tool)
+        label = _clean_step_text(label_raw, 80)
+        detail = _project_step_detail(detail_raw)
+        if label is None:
+            continue
+        if tool in _CONCRETE_TOOLS:
+            if concrete >= MAX_CONCRETE_STEPS:
+                aggregate_overflow = True
+                continue
+            concrete += 1
+        row = {
+            'tool': tool,
+            'label': label,
+            'status': status_raw,
+            'detail': detail,
+            'kind': kind,
+        }
+        target_raw = item.get('target')
+        if (
+            isinstance(target_raw, str)
+            and target_raw
+            and status_raw == 'done'
+            and tool in ('search_notes', 'hybrid_search', 'list_notes', 'read_note')
+            and not _step_unsafe(target_raw)
+        ):
+            if tool == 'read_note':
+                match = re.fullmatch(r'(.*) \(v([0-9]{1,10})\)', target_raw)
+                if match and match.group(1).strip():
+                    title = (_clean_step_text(match.group(1), 60) or '').strip()
+                    if title:
+                        target = f'{title} (v{match.group(2)})'
+                        if _STEP_READ_TARGET_RE.fullmatch(target) and len(target) <= 80:
+                            row['target'] = target
+            else:
+                target = _clean_step_text(target_raw, 80)
+                if target and _STEP_TARGET_RE.fullmatch(target):
+                    row['target'] = target
+        duration = item.get('duration_ms')
+        if type(duration) is int and 0 <= duration <= 120_000:
+            row['duration_ms'] = duration
+        if tool == 'reasoning' and kind == 'reasoning':
+            if rows and rows[-1]['tool'] == 'reasoning':
+                continue
+            summary_raw = item.get('summary')
+            if isinstance(summary_raw, str) and not _step_unsafe(summary_raw):
+                summary = _clean_step_text(summary_raw, 160)
+                if summary:
+                    row['summary'] = summary
+        if item.get('partial') is True:
+            row['partial'] = True
+        rows.append(row)
+    if aggregate_overflow:
+        aggregate = {
+            'tool': 'tool_error',
+            'label': '도구 한도' if any(r['label'] and any('\uac00' <= ch <= '\ud7a3' for ch in r['label']) for r in rows) else 'Tool limit',
+            'status': 'error',
+            'detail': 'tool_limit_reached',
+            'kind': 'error',
+        }
+        insert_at = len(rows)
+        while insert_at > 0 and rows[insert_at - 1]['tool'] in ('llm_synthesis', 'tools_fallback', 'llm_fallback'):
+            insert_at -= 1
+        rows.insert(insert_at, aggregate)
+    rows = _prune_steps(rows)
+    return rows
+
+
+def _steps_bytes(rows: list[dict]) -> int:
+    return len(
+        json.dumps(rows, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode('utf-8')
+    )
+
+
+def _prune_steps(rows: list[dict]) -> list[dict]:
+    if not rows:
+        return []
+    terminal = {'llm_synthesis', 'tools_fallback', 'llm_fallback', 'tool_error'}
+    # Keep up to 16 concrete calls; drop optional summaries first when over 32 rows.
+    while len(rows) > MAX_STEPS:
+        idx = next((i for i, row in enumerate(rows) if row['tool'] == 'reasoning'), None)
+        if idx is None:
+            break
+        rows.pop(idx)
+    while len(rows) > MAX_STEPS:
+        removable = [
+            i for i, row in enumerate(rows)
+            if i != len(rows) - 1 and row['status'] != 'error' and row['tool'] not in terminal
+        ]
+        if not removable:
+            removable = [i for i in range(len(rows) - 1) if rows[i]['status'] != 'error']
+        if not removable:
+            removable = [0]
+        rows.pop(removable[0])
+    if _steps_bytes(rows) <= MAX_STEPS_BYTES:
+        return rows
+    # Strip optional text fields from the end first.
+    for optional in ('summary', 'target'):
+        for row in rows:
+            row.pop(optional, None)
+        if _steps_bytes(rows) <= MAX_STEPS_BYTES:
+            break
+    while _steps_bytes(rows) > MAX_STEPS_BYTES and len(rows) > 1:
+        removable = [
+            i for i, row in enumerate(rows)
+            if i != len(rows) - 1 and row['status'] != 'error' and row['tool'] not in terminal
+        ]
+        if not removable:
+            removable = [i for i in range(len(rows) - 1) if rows[i]['status'] != 'error']
+        if not removable:
+            removable = [0]
+        rows.pop(removable[0])
+    while _steps_bytes(rows) > MAX_STEPS_BYTES and rows:
+        # Required fields are already bounded; drop the oldest row to fit.
+        if len(rows) == 1:
+            row = rows[0]
+            row['label'] = row['label'][:40]
+            row['detail'] = row['detail'][:60]
+            if _steps_bytes(rows) <= MAX_STEPS_BYTES:
+                break
+        rows.pop(0)
+    return rows
+
+
 def _scrub(value):
     if isinstance(value, str):
         return _sanitize_text(value)
@@ -272,10 +554,16 @@ def sanitize_result(result: dict) -> dict:
                 raise OutboxDataError('Invalid result field')
             else:
                 out[field] = _sanitize_text(value)
+        elif field == 'steps':
+            if not isinstance(value, list):
+                raise OutboxDataError('Invalid result field')
+            out[field] = sanitize_steps(value)
         else:
             if not isinstance(value, list):
                 raise OutboxDataError('Invalid result field')
             out[field] = _scrub(value)
+    if out.get('source_truncated') and 'replace_allowed' in out:
+        out['replace_allowed'] = False
     return out
 
 
@@ -377,6 +665,12 @@ def _scrub_message_json(raw, key: TurnKey, allowed_sources: set[str]) -> str:
     if not isinstance(msg.get('content', ''), str):
         raise OutboxDataError('Invalid message content')
     scrubbed = _scrub(msg)
+    response = scrubbed.get('response')
+    if isinstance(response, dict) and 'steps' in response:
+        raw_steps = response.get('steps')
+        if not isinstance(raw_steps, list):
+            raise OutboxDataError('Invalid steps')
+        response['steps'] = sanitize_steps(raw_steps)
     return json.dumps(scrubbed, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
 
 
