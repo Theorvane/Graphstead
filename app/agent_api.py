@@ -628,6 +628,12 @@ _NEGATED_OR_NESTED_RE = re.compile(
 )
 
 
+_ROLE_RESTRICTION_RE = re.compile(
+    r'(?i)(?:\brole\s+[\'"`\u2018\u2019]?(?:tool|system|assistant|user|developer|function)[\'"`\u2018\u2019]?'
+    r'|\b(?:tool|system|assistant|user|developer|function)\s+role\b)'
+)
+
+
 def _error_records(body_bytes):
     try:
         raw = body_bytes.decode('utf-8', errors='ignore')
@@ -639,33 +645,35 @@ def _error_records(body_bytes):
         data = None
     records = []
     field_count = 0
+    max_fields = 24
 
-    def take_fields(obj, keys, limit):
-        nonlocal field_count
-        vals = []
-        for key in keys:
-            if field_count > 24:
-                break
-            value = obj.get(key)
-            if isinstance(value, str):
-                vals.append(value[:limit])
-                field_count += 1
-        return vals
+    def collect_fields(obj, keys, limit):
+        return [
+            obj[key][:limit]
+            for key in keys
+            if isinstance(obj.get(key), str)
+        ]
 
     def visit(obj, depth=0):
         nonlocal field_count
-        if depth > 3 or field_count > 24:
+        if depth > 3 or field_count >= max_fields:
             return
         if isinstance(obj, dict):
-            obj_codes = take_fields(obj, ('code', 'type'), 120)
-            obj_params = take_fields(obj, ('param', 'parameter', 'field'), 120)
-            obj_msgs = take_fields(obj, ('message', 'detail'), 480)
+            obj_codes = collect_fields(obj, ('code', 'type'), 120)
+            obj_params = collect_fields(obj, ('param', 'parameter', 'field'), 120)
+            obj_msgs = collect_fields(obj, ('message', 'detail'), 480)
             err = obj.get('error')
-            if isinstance(err, str) and field_count <= 24:
+            if isinstance(err, str):
                 obj_msgs.append(err[:480])
-                field_count += 1
-            if obj_codes or obj_params or obj_msgs:
+            needed = len(obj_codes) + len(obj_params) + len(obj_msgs)
+            if needed:
+                # Never append a partially read record that could retain a
+                # capability code while dropping its excluding parameter.
+                if field_count + needed > max_fields:
+                    field_count = max_fields
+                    return
                 records.append((obj_codes, obj_params, obj_msgs))
+                field_count += needed
             if isinstance(err, (dict, list)):
                 visit(err, depth + 1)
         elif isinstance(obj, list):
@@ -673,7 +681,7 @@ def _error_records(body_bytes):
                 visit(item, depth + 1)
 
     visit(data)
-    if not records:
+    if not records and not isinstance(data, (dict, list)):
         records.append(([], [], [raw[:480]]))
     return records
 
@@ -744,7 +752,10 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         obj_negated_or_nested = any(_NEGATED_OR_NESTED_RE.search(m) for m in obj_msgs)
         if obj_negated_or_nested:
             continue
-        if obj_allows_tool_match and any(_TOOL_UNSUPPORTED_RE.search(m) for m in obj_msgs):
+        if obj_allows_tool_match and any(
+            not _ROLE_RESTRICTION_RE.search(m) and _TOOL_UNSUPPORTED_RE.search(m)
+            for m in obj_msgs
+        ):
             record_rejects_tools = True
             break
         if obj_top_level_tool_param and obj_has_tool_param_code and not negated_or_nested_msg:

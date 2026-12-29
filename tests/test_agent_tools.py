@@ -1738,6 +1738,49 @@ class AgentTools(unittest.TestCase):
                         },
                     ]
                 }),
+                ('role_only_message', {
+                    'error': {'message': "The role 'tool' is not allowed as the first message."}
+                }),
+                ('role_only_mixed_with_too_many_tools', {
+                    'error': [
+                        {'message': "The role 'tool' is not allowed as the first message."},
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                    ]
+                }),
+                ('unrecognized_json_key', {
+                    'debug': 'Tools are not supported.'
+                }),
+                ('depth_4_ignored_json', {
+                    'error': {'error': {'error': {'error': {
+                        'param': 'input[0].role' if kind == 'openai' else 'messages[0].role',
+                        'message': "The role 'tool' is not allowed as the first message.",
+                    }}}}
+                }),
+                ('fifth_array_element_ignored_json', {
+                    'error': [{}, {}, {}, {}, {
+                        'param': 'input[0].role' if kind == 'openai' else 'messages[0].role',
+                        'message': "The role 'tool' is not allowed as the first message.",
+                    }]
+                }),
+                ('budget_straddle_partial_record', {
+                    'error': [
+                        [{'code': 'invalid_value', 'param': 'store', 'message': 'Expected a boolean.'} for _ in range(4)],
+                        [
+                            {'code': 'invalid_value', 'param': 'store', 'message': 'Expected a boolean.'},
+                            {'code': 'invalid_value', 'param': 'store', 'message': 'Expected a boolean.'},
+                            {'code': 'invalid_value', 'param': 'store', 'message': 'Expected a boolean.'},
+                            {'code': 'invalid_value', 'param': 'store'},
+                        ],
+                        [{'code': 'tools_unsupported', 'param': 'tools[0].strict'}],
+                    ]
+                }),
+                ('field_25_record_dropped', {
+                    'error': [
+                        [{'code': 'invalid_value', 'param': 'store', 'message': 'Expected a boolean.'} for _ in range(4)],
+                        [{'code': 'invalid_value', 'param': 'store', 'message': 'Expected a boolean.'} for _ in range(4)],
+                        [{'code': 'tools_unsupported', 'param': 'tools[0].strict'}],
+                    ]
+                }),
             )
             for err_label, err_obj in unrelated_errors:
                 with self.subTest(route_unrelated=err_label, kind=kind):
@@ -1801,8 +1844,13 @@ class AgentTools(unittest.TestCase):
                 api._classify_http_error(400, many_errors, tool_payload, responses=True), 'request')
         self.assertEqual(loads_calls, 1)
         recs = api._error_records(many_errors)
-        self.assertLessEqual(sum(len(c) + len(p) + len(m) for c, p, m in recs), 25)
+        self.assertLessEqual(sum(len(c) + len(p) + len(m) for c, p, m in recs), 24)
         self.assertEqual(api._error_records(b'plain text failure'), [([], [], ['plain text failure'])])
+        self.assertEqual(api._error_records(json.dumps({'debug': 'Tools are not supported.'}).encode()), [])
+        # Role-only plain text stays 1 POST too.
+        role_plain = b"The role 'tool' is not allowed as the first message."
+        self.assertEqual(
+            api._classify_http_error(400, role_plain, tool_payload, responses=True), 'request')
         # Explicit missing-model evidence beats free-text tool wording on both transports.
         ambiguous_cases = [
             ('model_not_found_with_tools_text', 'gpt-6.2-sol', 'one',
