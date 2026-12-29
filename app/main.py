@@ -22,6 +22,7 @@ from . import agent_api
 from . import chat_outbox
 from . import databases_api
 from . import embedding_api
+from . import awareness_api
 from . import knowledge_service
 from . import generation_service
 from . import artifact_service
@@ -111,8 +112,13 @@ async def invalid_request(request,error):
         or request.url.path.startswith('/api/agent/sessions')
     )
     is_embedding_path = request.url.path == '/api/settings/embedding'
-    if credential_route(request) or is_agent_path or is_embedding_path:
-        detail = 'Invalid embedding settings request' if is_embedding_path else 'Invalid authentication request'
+    is_awareness_path = request.url.path == '/api/settings/awareness'
+    if credential_route(request) or is_agent_path or is_embedding_path or is_awareness_path:
+        detail = (
+            'Invalid embedding settings request' if is_embedding_path else (
+                'Invalid awareness settings request' if is_awareness_path else 'Invalid authentication request'
+            )
+        )
         return JSONResponse({'detail':detail},422)
     return await request_validation_exception_handler(request,error)
 
@@ -124,7 +130,9 @@ async def bad_value(r,e):
     )
     safe_msg = 'Invalid authentication request' if credential_route(r) else (
         'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
-            'Invalid agent request' if is_agent_path else str(e)
+            'Invalid awareness settings request' if r.url.path == '/api/settings/awareness' else (
+                'Invalid agent request' if is_agent_path else str(e)
+            )
         )
     )
     return JSONResponse({'detail': safe_msg}, 400)
@@ -542,6 +550,7 @@ from . import chat_api
 chat_api.register_chat_api(app,current,write_guard)
 databases_api.register_databases_api(app,current,write_guard)
 embedding_api.register_embedding_api(app,current,write_guard)
+awareness_api.register_awareness_api(app,current,write_guard)
 from .trash_api import register_trash_api
 register_trash_api(app,current,write_guard)
 from .version_api import register_version_api

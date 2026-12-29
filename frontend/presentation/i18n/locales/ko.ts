@@ -621,6 +621,30 @@ export const ko = {
     saveFailed: "임베딩 설정을 저장하지 못했습니다.",
     noLiveCallNote: "설정만 저장합니다. 이 화면에서는 외부 임베딩 요청을 보내지 않습니다.",
   },
+  awareness: {
+    heading: "프레즌스",
+    description:
+      "같은 문서의 편집자가 내 이름과 커서를 볼 수 있는지 설정합니다. 이 설정은 내 계정에 적용됩니다.",
+    loading: "프레즌스 설정을 불러오는 중…",
+    loadFailed: "프레즌스 설정을 불러오지 못했습니다.",
+    statusHeading: "실시간 커서 동기화",
+    statusOff: "이 배포에서는 꺼짐",
+    statusLive: "켜짐",
+    deploymentOff:
+      "이 배포에서는 실시간 커서 동기화가 현재 꺼져 있습니다. 설정은 활성화될 때를 위해 저장됩니다.",
+    deploymentOn:
+      "같은 문서의 편집 권한이 있는 사용자에게 실시간 커서 동기화가 활성화되어 있습니다.",
+    toggle: "같은 문서의 편집자에게 내 이름과 커서 표시",
+    toggleDescription:
+      "실시간 커서 동기화가 활성화되면 기본으로 켜집니다. 같은 문서의 편집자만 내 이름과 커서를 볼 수 있습니다.",
+    visibilityNote:
+      "같은 문서에 편집 권한이 있는 사용자에게만 표시됩니다. 보기 권한 사용자는 프레즌스를 보거나 전송하지 못합니다. 끄면 열려 있는 모든 탭에서 내 프레즌스가 즉시 숨겨집니다.",
+    save: "프레즌스 설정 저장",
+    saving: "저장 중…",
+    saved: "프레즌스 설정을 저장했습니다.",
+    saveFailed: "프레즌스 설정을 저장하지 못했습니다.",
+    footnote: "내 계정에 저장됩니다.",
+  },
   dialogs: {
     discardBeforeNavigate: "저장하지 않은 편집을 버리고 이동할까요?",
     discardBeforeNew: "저장하지 않은 편집을 버릴까요?",

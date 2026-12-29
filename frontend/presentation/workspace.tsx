@@ -88,6 +88,7 @@ import { useNavigation } from "./use-navigation";
 import { NavigationSettingsSection } from "./navigation-settings";
 import { SettingsSearch } from "./settings-search";
 import { EmbeddingSettingsSection } from "./embedding-settings";
+import { AwarenessSettingsSection } from "./awareness-settings";
 import { MAX_PINNED_NOTES, RECENT_PREVIEW_COUNT } from "../domain/navigation";
 import {
   closeOtherSessionTabs,
@@ -6056,6 +6057,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   </Button>
                 </div>
               </div>
+              <AwarenessSettingsSection api={api} onNotify={notify} />
             </Tabs.Content>
 
             <Tabs.Content value="workspace" className="settings-tab-body">
