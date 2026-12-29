@@ -2191,6 +2191,170 @@ try {
       }
     }
   });
+
+  // 16. Post-409 focused blur/Reload/Discard never send a 3rd PUT; intervening checkbox 200/503 advances rev safely.
+  await scenario("focused post-409 actions preserve Concurrent and interleaved checkbox advances local ack rev", async () => {
+    for (const field of ["title", "note"]) {
+      for (const action of ["blur", "reload", "discard"]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        const holds = [];
+        let pc = 0;
+        fixture.serve = async (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+            pc += 1;
+            if (pc === 1) {
+              await new Promise((resolve) => {
+                holds.push(resolve);
+              });
+              const res = await orig(route);
+              const target = fixture.row("db1", "r1");
+              if (field === "title") target.title = "Concurrent";
+              else target.values.note = "Concurrent";
+              target.rev = 3;
+              fixture.db("db1").content_rev += 1;
+              return res;
+            }
+          }
+          return orig(route);
+        };
+        const ctx = await browser.newContext({
+          locale: "en-US",
+          viewport: { width: 1440, height: 900 },
+          colorScheme: "light",
+        });
+        const page = await ctx.newPage();
+        page.setDefaultTimeout(7000);
+        await page.addInitScript(() => {
+          localStorage.setItem("graphstead-lang", "en");
+          localStorage.setItem("wiki-theme", "light");
+        });
+        await page.route("**/*", (route) => {
+          const url = new URL(route.request().url());
+          if (url.hostname !== "example.invalid") return route.abort();
+          return fixture.serve(route);
+        });
+        try {
+          await page.goto("https://example.invalid/?workspace=w&note=a");
+          await page.locator("#note-title").waitFor();
+          const helpers = makePageHelpers(page, fixture);
+          await helpers.openDatabaseByName("Roadmap");
+          await page.locator(".db-table tbody tr").first().waitFor();
+          const input =
+            field === "title"
+              ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+              : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+          await input.fill("First");
+          await input.press("Enter");
+          const deadline = Date.now() + 5000;
+          while (holds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
+          await input.fill("Second");
+          await input.press("Enter");
+          holds[0]();
+          await page.locator(".db-conflict-banner").waitFor();
+          if (action === "blur") await input.blur();
+          else if (action === "reload")
+            await page.locator(".db-conflict-banner").getByText("Reload", { exact: true }).click();
+          else
+            await page
+              .locator(".db-conflict-banner")
+              .getByText("Discard draft", { exact: true })
+              .click();
+          await page.waitForTimeout(350);
+          const puts = fixture.mutations.filter(
+            (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+          );
+          assert.equal(puts.length, 2, `${field}/${action}: must not send a 3rd PUT`);
+          const curVal =
+            field === "title" ? fixture.row("db1", "r1").title : fixture.row("db1", "r1").values.note;
+          assert.equal(curVal, "Concurrent", `${field}/${action}: Concurrent preserved`);
+          assert.equal(fixture.row("db1", "r1").rev, 3, `${field}/${action}: rev remains 3`);
+          if (action !== "blur") {
+            assert.equal(
+              await input.inputValue(),
+              "Concurrent",
+              `${field}/${action}: rejected draft cleared`,
+            );
+          }
+        } finally {
+          while (holds.length) holds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // Interleaved checkbox (200 ok vs 503 failure).
+      for (const failCheckbox of [false, true]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        const holds = [];
+        let pc = 0;
+        fixture.serve = async (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+            pc += 1;
+            const body = route.request().postDataJSON();
+            if (pc === 1) {
+              await new Promise((resolve) => {
+                holds.push(resolve);
+              });
+            } else if (failCheckbox && body?.values && Object.prototype.hasOwnProperty.call(body.values, "done")) {
+              return route.fulfill({ status: 503, json: { detail: "checkbox failed" } });
+            }
+          }
+          return orig(route);
+        };
+        const ctx = await browser.newContext({
+          locale: "en-US",
+          viewport: { width: 1440, height: 900 },
+          colorScheme: "light",
+        });
+        const page = await ctx.newPage();
+        page.setDefaultTimeout(7000);
+        await page.addInitScript(() => {
+          localStorage.setItem("graphstead-lang", "en");
+          localStorage.setItem("wiki-theme", "light");
+        });
+        await page.route("**/*", (route) => {
+          const url = new URL(route.request().url());
+          if (url.hostname !== "example.invalid") return route.abort();
+          return fixture.serve(route);
+        });
+        try {
+          await page.goto("https://example.invalid/?workspace=w&note=a");
+          await page.locator("#note-title").waitFor();
+          const helpers = makePageHelpers(page, fixture);
+          await helpers.openDatabaseByName("Roadmap");
+          await page.locator(".db-table tbody tr").first().waitFor();
+          const input =
+            field === "title"
+              ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+              : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+          await input.fill("First");
+          await input.press("Enter");
+          const deadline = Date.now() + 5000;
+          while (holds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
+          await input.fill("Second");
+          await input.press("Enter");
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          holds[0]();
+          await page.waitForTimeout(550);
+          const curVal =
+            field === "title" ? fixture.row("db1", "r1").title : fixture.row("db1", "r1").values.note;
+          assert.equal(curVal, "Second", `${field}/failCb=${failCheckbox}: Second committed`);
+          assert.equal(
+            fixture.row("db1", "r1").values.done,
+            !failCheckbox,
+            `${field}/failCb=${failCheckbox}: checkbox outcome preserved`,
+          );
+          assert.equal(await page.locator(".db-conflict-banner").count(), 0, `${field}/failCb=${failCheckbox}: no false conflict`);
+        } finally {
+          while (holds.length) holds.shift()();
+          await ctx.close();
+        }
+      }
+    }
+  });
 } finally {
   await browser.close();
 }

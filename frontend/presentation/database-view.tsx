@@ -358,10 +358,12 @@ function CellEditor({
   const inFlightValueRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const queuedRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const latestDraftRef = useRef<unknown>(prop.type === "checkbox" ? serverChecked : serverText);
+  const conflictedRef = useRef(false);
   const ime = useIme();
 
   useEffect(() => {
     queuedRef.current = { has: false, raw: undefined };
+    conflictedRef.current = false;
     latestDraftRef.current = prop.type === "checkbox" ? serverChecked : serverText;
     setDraft(serverText);
     setChecked(serverChecked);
@@ -399,6 +401,7 @@ function CellEditor({
       return result;
     }
     queuedRef.current = { has: false, raw: undefined };
+    if (result.status === 409) conflictedRef.current = true;
     setStatus("rejected");
     setError(result.message || t("errors.requestFailed"));
     return result;
@@ -444,6 +447,7 @@ function CellEditor({
   useCommitRegistration(registry, commitKey ?? "", commitDraft);
 
   function clearToServer() {
+    conflictedRef.current = false;
     setDraft(serverText);
     setChecked(serverChecked);
     setDirty(false);
@@ -509,6 +513,7 @@ function CellEditor({
           prop.type === "url" ? "https://…" : prop.type === "multi_select" ? "a, b" : "—"
         }
         onChange={(e) => {
+          conflictedRef.current = false;
           latestDraftRef.current = e.target.value;
           setDraft(e.target.value);
           setDirty(true);
@@ -516,7 +521,11 @@ function CellEditor({
         }}
         onCompositionStart={ime.onCompositionStart}
         onCompositionEnd={ime.onCompositionEnd}
-        onBlur={() => ime.blur(() => void commitDraft())}
+        onBlur={() =>
+          ime.blur(() => {
+            if (!conflictedRef.current) void commitDraft();
+          })
+        }
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             if (ime.enterBlocked(e)) {
@@ -588,10 +597,12 @@ function TitleEditor({
   const inFlightTitleRef = useRef<string | null>(null);
   const queuedDraftRef = useRef<string | null>(null);
   const latestDraftRef = useRef<string>(row.title);
+  const conflictedRef = useRef(false);
   const ime = useIme();
 
   useEffect(() => {
     queuedDraftRef.current = null;
+    conflictedRef.current = false;
     latestDraftRef.current = row.title;
     setDraft(row.title);
     setDirty(false);
@@ -642,6 +653,7 @@ function TitleEditor({
       return result;
     }
     queuedDraftRef.current = null;
+    if (result.status === 409) conflictedRef.current = true;
     setStatus("rejected");
     setError(result.message || t("errors.requestFailed"));
     return result;
@@ -691,6 +703,7 @@ function TitleEditor({
         value={draft}
         disabled={!canEdit}
         onChange={(e) => {
+          conflictedRef.current = false;
           latestDraftRef.current = e.target.value;
           setDraft(e.target.value);
           onDraftChange?.(e.target.value);
@@ -700,7 +713,11 @@ function TitleEditor({
         }}
         onCompositionStart={ime.onCompositionStart}
         onCompositionEnd={ime.onCompositionEnd}
-        onBlur={() => ime.blur(() => void commit())}
+        onBlur={() =>
+          ime.blur(() => {
+            if (!conflictedRef.current) void commit();
+          })
+        }
         onKeyDown={(e) => {
           if (e.key === "Enter") {
             if (ime.enterBlocked(e)) {
@@ -710,6 +727,7 @@ function TitleEditor({
             e.preventDefault();
             void commit();
           } else if (e.key === "Escape") {
+            conflictedRef.current = false;
             setDraft(row.title);
             onDraftChange?.(row.title);
             setDirty(false);
@@ -1612,6 +1630,7 @@ export function DatabaseView({
   const [conflict, setConflict] = useState<{ message: string } | null>(null);
   const [resetToken, setResetToken] = useState(0);
   const rowQueuesRef = useRef<Map<string, Promise<MutationResult>>>(new Map());
+  const rowAckChainRef = useRef<Map<string, Map<number, number>>>(new Map());
   const [titleDraft, setTitleDraft] = useState(database.name);
   const titleDraftRef = useRef(database.name);
   const [titleDirty, setTitleDirty] = useState(false);
@@ -1819,9 +1838,9 @@ export function DatabaseView({
       if (!currentRow && originRev === null) {
         return { ok: false, status: 404, message: t("database.errors.rowNotFound") };
       }
-      // Advance queued edits strictly from the acknowledged local write rev,
-      // never from a concurrently reloaded snapshot.
-      const expectedRev =
+      // Advance queued edits strictly through successful same-row local
+      // acknowledgments, never through concurrently reloaded snapshots.
+      let expectedRev =
         preconditions !== undefined
           ? preconditions.expectedRev
           : prior !== null
@@ -1831,6 +1850,16 @@ export function DatabaseView({
             : canAdvance
               ? (currentRow?.rev ?? originRev)
               : originRev;
+      if (typeof expectedRev === "number") {
+        const chain = rowAckChainRef.current.get(rowId);
+        if (chain) {
+          const seen = new Set<number>();
+          while (chain.has(expectedRev) && !seen.has(expectedRev)) {
+            seen.add(expectedRev);
+            expectedRev = chain.get(expectedRev)!;
+          }
+        }
+      }
       const expectedDbRev =
         preconditions !== undefined
           ? preconditions.expectedDbRev
@@ -1857,6 +1886,14 @@ export function DatabaseView({
         if (updated?.id) {
           latestRef.current.rows.set(updated.id, updated);
           ackRowRev = updated.rev;
+          if (typeof expectedRev === "number" && updated.rev > expectedRev) {
+            let chain = rowAckChainRef.current.get(rowId);
+            if (!chain) {
+              chain = new Map();
+              rowAckChainRef.current.set(rowId, chain);
+            }
+            chain.set(expectedRev, updated.rev);
+          }
         }
       });
       return {
@@ -3431,6 +3468,7 @@ export function DatabaseView({
                 className="btn pri"
                 onClick={() => {
                   setConflict(null);
+                  rowAckChainRef.current.clear();
                   viewsBaseRevRef.current = null;
                   setViewsDirty(false);
                   setResetToken((n) => n + 1);
@@ -3460,6 +3498,7 @@ export function DatabaseView({
                 className="btn line"
                 onClick={() => {
                   setConflict(null);
+                  rowAckChainRef.current.clear();
                   viewsBaseRevRef.current = null;
                   setViewsDirty(false);
                   setResetToken((n) => n + 1);
