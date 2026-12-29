@@ -3076,7 +3076,8 @@ export function DatabaseView({
 
   function reportPageFailure(row: DatabaseRow, message: string, warning = false) {
     setPageFeedback({ rowId: row.id, message, warning });
-    setSaveState({ state: "rejected", pageRowId: row.id, message: `${row.title} — ${message}` });
+    const title = resolveRow(row.id)?.title ?? row.title;
+    setSaveState({ state: "rejected", pageRowId: row.id, message: `${title} — ${message}` });
   }
 
   async function openLinkedPage(row: DatabaseRow) {

@@ -5017,6 +5017,8 @@ try {
 
         const rowButton = l(`tr[data-row-id="${rowId}"] .db-row-open-btn`);
         await rowButton.click();
+        const renamed = `Revised title ${rowId}`;
+        await l(".db-inspector-title-input").fill(renamed);
         const started = page.waitForRequest(note);
         await l(".db-inspector")
           .getByText(create ? "Create wiki page" : "Open linked page", { exact: true })
@@ -5039,7 +5041,8 @@ try {
         await page.keyboard.press("Escape");
         await other.waitFor({ state: "hidden" });
         const status = await l(".db-save-state.rejected").innerText();
-        assert.ok(status.startsWith(fixture.row("db1", rowId).title));
+        assert.equal(fixture.row("db1", rowId).title, renamed);
+        assert.ok(status.startsWith(`${renamed} — `), status);
         await rowButton.click();
         const error = l(".db-inspector .db-inline-error");
         await error.waitFor();
