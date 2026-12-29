@@ -3258,7 +3258,9 @@ try {
       await waitPut("r1", putsAtFailure + 1);
       await l(".db-retry-btn").waitFor();
       assert.equal(rowPuts("r1").length, putsAtFailure + 1, "failed reload never replays the write");
+      const retryQuery = page.waitForResponse("**/api/databases/db1/query");
       await l(".db-retry-btn").click();
+      await retryQuery;
       await page.waitForFunction(() =>
         Boolean(document.querySelector('.db-board-col[data-column="Doing"] .db-card[data-row-id="r1"]')),
       );
@@ -3275,7 +3277,9 @@ try {
         const select = document.querySelector('.db-card[data-row-id="r3"] .db-card-move');
         return Boolean(select && !select.disabled);
       });
+      const moveQuery = page.waitForResponse("**/api/databases/db1/query");
       await page.locator('.db-card[data-row-id="r3"] .db-card-move').selectOption("Done");
+      await moveQuery;
       await waitPut("r3", r3PutsBefore + 2);
       const nextMove = rowPuts("r3")[r3PutsBefore + 1];
       assert.deepEqual(nextMove.body.values, { status: "Done" });
@@ -3538,7 +3542,9 @@ try {
       await pendingDone.evaluate((el) => el.click());
       await page.waitForTimeout(100);
       assert.equal(r1Attempts, 1, "pending move blocks duplicate checkbox PUT");
+      const moveQuery = page.waitForResponse("**/api/databases/db1/query");
       release();
+      await moveQuery;
       await page.waitForFunction(() =>
         Boolean(document.querySelector('.db-board-col[data-column="true"] .db-card[data-row-id="r1"]')),
       );
