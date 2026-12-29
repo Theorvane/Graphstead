@@ -4895,47 +4895,44 @@ try {
             "stale linked GET after note round trip",
           );
 
-          // 3. Held checkbox PUT + create-linked-page callback + switch to Big table.
-          await openRoadmapBoard();
-          const createHold = holdPut("/api/databases/db1/rows/r2");
-          const createMark = requests.length;
-          const openPagesBefore = fixture.mutations.filter((m) =>
-            m.path.endsWith("/open-page"),
-          ).length;
-          await doneBox("r2").click();
-          await createHold.started;
-          await l('.db-card[data-row-id="r2"] .db-card-details-btn').click();
-          await l(".db-inspector").waitFor();
-          await l(".db-inspector .db-create-page-btn").click();
-          await page.waitForTimeout(80);
-          await page.keyboard.press("Escape");
-          await l(".db-inspector").waitFor({ state: "hidden" });
-          await openDatabaseByName("Big table");
-          await l(".db-table tbody tr").first().waitFor();
-          await page.waitForFunction(
-            () => document.querySelector(".db-title-input")?.value === "Big table",
-          );
-          createHold.release();
-          await page.waitForTimeout(250);
-          assert.equal(await l(".db-title-input").inputValue(), "Big table");
-          assert.equal(
-            fixture.mutations.filter((m) => m.path.endsWith("/open-page")).length,
-            openPagesBefore,
-            "stale create-linked-page POST is not sent",
-          );
-          assert.equal(
-            requests
-              .slice(createMark)
-              .some((r) => r.method === "POST" && r.path.endsWith("/open-page")),
-            false,
-          );
-          assert.equal(
-            requests
-              .slice(createMark)
-              .some((r) => r.method === "GET" && r.path.startsWith("/api/notes/")),
-            false,
-            "stale create-linked-page does not fetch a note",
-          );
+          // 3. Returning to the same database must not revive either held action.
+          for (const rowId of ["r1", "r2"]) {
+            await openRoadmapBoard();
+            const hold = holdPut(`/api/databases/db1/rows/${rowId}`);
+            const mark = requests.length;
+            const url = page.url();
+            await doneBox(rowId).click();
+            await hold.started;
+            if (rowId === "r1") {
+              await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+            } else {
+              await l('.db-card[data-row-id="r2"] .db-card-details-btn').click();
+              await l(".db-inspector .db-create-page-btn").click();
+              await page.keyboard.press("Escape");
+              await l(".db-inspector").waitFor({ state: "hidden" });
+            }
+            await openDatabaseByName("Big table");
+            await page.waitForFunction(
+              () => document.querySelector(".db-title-input")?.value === "Big table",
+            );
+            await openRoadmapBoard();
+            const finished = page.waitForResponse(
+              (res) => res.request().method() === "PUT" && res.url().endsWith(`/rows/${rowId}`),
+            );
+            hold.release();
+            await finished;
+            await page.waitForTimeout(250);
+            assert.equal(page.url(), url);
+            assert.equal(await l(".db-title-input").inputValue(), "Roadmap");
+            assert.equal(await l(".db-board").isVisible(), true);
+            assert.deepEqual(
+              requests.slice(mark).filter((r) =>
+                r.path.endsWith("/open-page") || r.path.startsWith("/api/notes/"),
+              ),
+              [],
+              `no stale page creation or note load after ${rowId} round trip`,
+            );
+          }
 
           // 4. Held checkbox PUT becomes 409; conflict stays visible and no linked GET/URL change.
           await openRoadmapBoard();
@@ -4961,6 +4958,115 @@ try {
             false,
             "conflicted wait never fetches linked note",
           );
+        });
+      });
+    }
+  }
+
+  for (const status of [200, 503]) {
+    await scenario(`linked navigation ignores superseded note GET ${status}`, async () => {
+      await withPage(browser, {}, async ({ page, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+        const url = page.url();
+        const gate = Promise.withResolvers();
+        const target = "**/api/notes/n-linked";
+        await page.route(target, async (route) => {
+          await gate.promise;
+          if (status === 503) return route.fulfill({ status, json: { detail: "Stale failure" } });
+          return route.fallback();
+        });
+        const started = page.waitForRequest(target);
+        await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+        await started;
+        await openDatabaseByName("Big table");
+        await page.waitForFunction(
+          () => document.querySelector(".db-title-input")?.value === "Big table",
+        );
+        const finished = page.waitForResponse(target);
+        gate.resolve();
+        assert.equal((await finished).status(), status);
+        await page.waitForTimeout(200);
+        assert.equal(page.url(), url);
+        assert.equal(await l(".db-title-input").inputValue(), "Big table");
+        assert.equal(await l(".db-table").isVisible(), true);
+        assert.equal(await page.getByText("Stale failure").count(), 0);
+      });
+    });
+  }
+
+  for (const action of ["open", "create"]) {
+    for (const failure of ["refresh conflict", "note 503"]) {
+      await scenario(`linked navigation ${action} ${failure}`, async () => {
+        await withPage(browser, {}, async ({ page, fixture, helpers }) => {
+          const { l, openDatabaseByName } = helpers;
+          await openDatabaseByName("Roadmap");
+          await l(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+          await l(".db-card").waitFor();
+          const url = page.url();
+          const create = action === "create";
+          const target = create ? "n-new-1" : "n-linked";
+          const gate = Promise.withResolvers();
+          const notes = /\/api\/notes(?:\?.*)?$/;
+          const refresh = page.waitForRequest(notes);
+          let loads = 0;
+          let posts = 0;
+          page.on("request", (req) => {
+            if (req.url().endsWith(`/api/notes/${target}`)) loads++;
+            if (req.method() === "POST" && req.url().endsWith("/open-page")) posts++;
+          });
+          if (failure === "refresh conflict") {
+            await page.route(notes, async (route) => {
+              await gate.promise;
+              return route.fallback();
+            });
+          } else {
+            await page.route(
+              `**/api/notes/${target}`,
+              (route) => route.fulfill({ status: 503, json: { detail: "Temporary note failure" } }),
+              { times: 1 },
+            );
+          }
+          if (create) {
+            await l('.db-card[data-row-id="r2"] .db-card-details-btn').click();
+            await l(".db-inspector .db-create-page-btn").click();
+          } else {
+            await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+          }
+          await refresh;
+          if (failure === "refresh conflict") {
+            if (create) {
+              await page.keyboard.press("Escape");
+              await l(".db-inspector").waitFor({ state: "hidden" });
+            }
+            fixture.row("db1", "r1").rev++;
+            fixture.db("db1").content_rev++;
+            await l('.db-card[data-row-id="r1"] input[aria-label="Done"]').click();
+            await l(".db-conflict-banner").waitFor();
+            const finished = page.waitForResponse(notes);
+            gate.resolve();
+            await finished;
+            await page.waitForTimeout(200);
+            assert.equal(await l(".db-conflict-banner").isVisible(), true);
+            assert.equal(page.url(), url);
+            assert.equal(loads, 0);
+          } else {
+            const error = l(create ? ".db-inspector .db-inline-error" : ".db-save-state.rejected");
+            await error.waitFor();
+            assert.match(await error.innerText(), /Temporary note failure/);
+            assert.equal(page.url(), url);
+            assert.equal(loads, 1);
+            if (create) {
+              assert.match(await error.innerText(), /Page linked/);
+              assert.equal(fixture.row("db1", "r2").note_id, target);
+              assert.equal(await l(".db-create-page-btn").count(), 0);
+              await l(".db-inspector").getByText("Open linked page").click();
+              await page.waitForURL((u) => u.searchParams.get("note") === target);
+              assert.equal(loads, 2);
+            }
+          }
+          assert.equal(posts, create ? 1 : 0);
         });
       });
     }

@@ -1411,6 +1411,7 @@ export const en: TranslationResources = {
     linkAvailable: "Available",
     linkUnavailable: "Unavailable",
     linkNone: "None",
+    linkedPageOpenFailed: "Page linked, but it could not be opened. {{message}}",
     linkedPageUnavailable:
       "This row already has a linked page that is restricted or deleted. It was not overwritten.",
     inspectorTitle: "Row details",

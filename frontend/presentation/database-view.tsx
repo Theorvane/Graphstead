@@ -1876,6 +1876,7 @@ export type RowPageOrigin = {
   databaseId: string | null;
   workspaceId: string | null;
   epoch: number;
+  hasConflict: () => boolean;
 };
 
 type ConfirmRequest =
@@ -1923,7 +1924,7 @@ export function DatabaseView({
   onReload: (dbId: string, page?: number) => Promise<DatabaseDetail | null | void>;
   onDeleteDatabase: (dbId: string, expected: { rev: number; content_rev: number }) => Promise<void>;
   onOpenRowPage: (noteId: string, origin: RowPageOrigin) => Promise<void>;
-  captureRowPageOrigin: () => RowPageOrigin;
+  captureRowPageOrigin: (hasConflict: () => boolean) => RowPageOrigin;
   isRowPageOriginCurrent: (origin: RowPageOrigin) => boolean;
   onNotify: (msg: string) => void;
 }) {
@@ -2052,9 +2053,9 @@ export function DatabaseView({
   const [inspectorRowId, setInspectorRowId] = useState<string | null>(null);
   const [inspectorSnapshot, setInspectorSnapshot] = useState<DatabaseRow | null>(null);
   const [inspectorTitle, setInspectorTitle] = useState("");
-  const [linkStatus, setLinkStatus] = useState<
-    Record<string, "available" | "unavailable" | "none">
-  >({});
+  const [linkStatus, setLinkStatus] = useState<Record<string, { noteId: string } | "unavailable">>(
+    {},
+  );
   const [linkWarning, setLinkWarning] = useState<string | null>(null);
   const [createPageError, setCreatePageError] = useState<string | null>(null);
   const [createPageBusy, setCreatePageBusy] = useState(false);
@@ -3055,7 +3056,7 @@ export function DatabaseView({
 
   const getLinkStatus = (row: DatabaseRow): "available" | "unavailable" | "none" => {
     const explicit = linkStatus[row.id];
-    if (explicit) return explicit;
+    if (explicit) return explicit === "unavailable" ? explicit : "available";
     return row.note_id ? "available" : "none";
   };
 
@@ -3080,17 +3081,13 @@ export function DatabaseView({
       setLinkWarning(t("database.linkedPageUnavailable"));
       return;
     }
-    const origin = captureRowPageOrigin();
+    const origin = captureRowPageOrigin(() => conflictRef.current !== null);
     setOpenPageBusy(true);
     setCreatePageError(null);
     try {
       const flushed = await flushPendingForRow(row.id);
       if (!isRowPageOriginCurrent(origin)) return;
       if (!flushed) {
-        if (conflictRef.current !== null || conflict !== null) {
-          setCreatePageError(t("database.conflictDescription"));
-          return;
-        }
         setCreatePageError(t("database.pendingEditsBlocked"));
         return;
       }
@@ -3112,16 +3109,14 @@ export function DatabaseView({
           }
         }
       }
-      if (conflictRef.current !== null || conflict !== null) {
-        setCreatePageError(t("database.conflictDescription"));
-        return;
-      }
       if (failedMessage) {
         setCreatePageError(failedMessage);
         return;
       }
       const latest = resolveRow(row.id) ?? row;
-      const noteId = latest.note_id ?? row.note_id;
+      const link = linkStatus[row.id];
+      const noteId =
+        latest.note_id ?? row.note_id ?? (link && link !== "unavailable" ? link.noteId : null);
       if (!noteId) {
         setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
         setLinkWarning(t("database.linkedPageUnavailable"));
@@ -3149,7 +3144,8 @@ export function DatabaseView({
       setCreatePageError(titleErrorMessage);
       return;
     }
-    const origin = captureRowPageOrigin();
+    const origin = captureRowPageOrigin(() => conflictRef.current !== null);
+    let pageLinked = false;
     setCreatePageBusy(true);
     setCreatePageError(null);
     setLinkWarning(null);
@@ -3157,10 +3153,6 @@ export function DatabaseView({
       const flushed = await flushPendingForRow(row.id);
       if (!isRowPageOriginCurrent(origin)) return;
       if (!flushed) {
-        if (conflictRef.current !== null || conflict !== null) {
-          setCreatePageError(t("database.conflictDescription"));
-          return;
-        }
         setCreatePageError(t("database.pendingEditsBlocked"));
         return;
       }
@@ -3181,10 +3173,6 @@ export function DatabaseView({
             failedMessage = (value as { message?: string }).message || t("errors.requestFailed");
           }
         }
-      }
-      if (conflictRef.current !== null || conflict !== null) {
-        setCreatePageError(t("database.conflictDescription"));
-        return;
       }
       if (failedMessage) {
         setCreatePageError(failedMessage);
@@ -3207,7 +3195,8 @@ export function DatabaseView({
         },
       );
       if (!isRowPageOriginCurrent(origin)) return;
-      setLinkStatus((prev) => ({ ...prev, [row.id]: "available" }));
+      pageLinked = true;
+      setLinkStatus((prev) => ({ ...prev, [row.id]: { noteId: res.note_id } }));
       try {
         const fresh = await onReload(database.id, detail.page);
         if (fresh) applyFresh(fresh);
@@ -3217,6 +3206,12 @@ export function DatabaseView({
       await onOpenRowPage(res.note_id, origin);
     } catch (error) {
       if (!isRowPageOriginCurrent(origin)) return;
+      if (pageLinked) {
+        const message = t("database.linkedPageOpenFailed", { message: dbErrorText(error) });
+        setCreatePageError(message);
+        setSaveState({ state: "rejected", message });
+        return;
+      }
       const raw = rawError(error);
       if (errorStatus(error) === 409 && raw === "linked_page_unavailable") {
         setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
@@ -5441,17 +5436,16 @@ export function DatabaseView({
                           : t("database.linkNone")}
                     </b>
                   </div>
-                  {getLinkStatus(effectiveInspectorRow) === "available" &&
-                    effectiveInspectorRow.note_id && (
-                      <button
-                        type="button"
-                        className="btn pri"
-                        disabled={openPageBusy || createPageBusy || conflict !== null}
-                        onClick={() => void openLinkedPage(effectiveInspectorRow)}
-                      >
-                        {t("database.openLinkedPage")}
-                      </button>
-                    )}
+                  {getLinkStatus(effectiveInspectorRow) === "available" && (
+                    <button
+                      type="button"
+                      className="btn pri"
+                      disabled={openPageBusy || createPageBusy || conflict !== null}
+                      onClick={() => void openLinkedPage(effectiveInspectorRow)}
+                    >
+                      {t("database.openLinkedPage")}
+                    </button>
+                  )}
                   {canEdit &&
                     !effectiveInspectorRow.note_id &&
                     getLinkStatus(effectiveInspectorRow) === "none" && (

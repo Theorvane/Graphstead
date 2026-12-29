@@ -1400,6 +1400,7 @@ export const ko = {
     linkAvailable: "사용 가능",
     linkUnavailable: "사용 불가",
     linkNone: "없음",
+    linkedPageOpenFailed: "문서를 연결했지만 열지 못했습니다. {{message}}",
     linkedPageUnavailable: "이 행의 연결된 문서가 제한되었거나 삭제되어 덮어쓰지 않았습니다.",
     inspectorTitle: "행 상세 정보",
     inspectorDescription: "행 속성, 연결 및 위키 문서 상태를 확인합니다.",
