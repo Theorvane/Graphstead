@@ -918,6 +918,13 @@ function createFixture(options = {}) {
         let title;
         try {
           values = validateCellPatch(db, body.values || {});
+          if (
+            body.create_page === true &&
+            Object.prototype.hasOwnProperty.call(body, "title") &&
+            typeof body.title !== "string"
+          ) {
+            throw new Error("Invalid row title");
+          }
           title = body.create_page === true ? linkedTitle(body.title) : rowTitle(body.title, undefined);
         } catch (error) {
           return fail(route, 400, error.message);
@@ -1973,7 +1980,98 @@ try {
     });
   });
 
-  // 3h. Delayed add/duplicate must not trigger notes GET in the next workspace.
+  // 3g2. Stale focus read resolving while the newer linked refresh is still busy.
+  await scenario("stale focus notes GET cannot clear busy or overwrite newer refresh", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const origServe = fixture.serve;
+      let focusStartedResolve;
+      const focusStarted = new Promise((resolve) => {
+        focusStartedResolve = resolve;
+      });
+      let focusRelease;
+      const focusHeld = new Promise((resolve) => {
+        focusRelease = resolve;
+      });
+      let refreshStartedResolve;
+      const refreshStarted = new Promise((resolve) => {
+        refreshStartedResolve = resolve;
+      });
+      let refreshRelease;
+      const refreshHeld = new Promise((resolve) => {
+        refreshRelease = resolve;
+      });
+      let focusCaptured = false;
+      let refreshCaptured = false;
+      let stalePayload = null;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "GET" && url.pathname === "/api/notes") {
+          if (!focusCaptured) {
+            focusCaptured = true;
+            stalePayload = [...fixture.notes.values()].map((note) => ({
+              id: note.id,
+              workspace_id: note.workspace_id,
+              title: note.title,
+              rev: note.rev,
+              indexed: note.indexed,
+              updated: note.updated,
+              icon: note.icon,
+              cover: note.cover,
+            }));
+            focusStartedResolve();
+            await focusHeld;
+            return route.fulfill({
+              status: 200,
+              contentType: "application/json",
+              body: JSON.stringify(stalePayload),
+            });
+          }
+          if (!refreshCaptured) {
+            refreshCaptured = true;
+            refreshStartedResolve();
+            await refreshHeld;
+          }
+        }
+        return origServe(route);
+      };
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await focusStarted;
+      const linkedTitle = "Untitled item";
+      await l(".db-toolbar-actions .btn.pri").click();
+      await refreshStarted;
+      await page.waitForFunction(() => document.querySelector(".pages-group")?.getAttribute("aria-busy") === "true");
+      const detailDone = page.waitForResponse(
+        (res) => new URL(res.url()).pathname === "/api/notes/a" && res.request().method() === "GET",
+      );
+      focusRelease();
+      await detailDone;
+      await page.waitForTimeout(150);
+      assert.equal(
+        await l(".pages-group").getAttribute("aria-busy"),
+        "true",
+        "stale focus completion leaves newer busy state intact",
+      );
+      assert.equal(
+        await page.locator("#side .pages-group .doc").filter({ hasText: linkedTitle }).count(),
+        0,
+        "stale focus payload not applied",
+      );
+      refreshRelease();
+      await page.locator("#side .pages-group .doc").filter({ hasText: linkedTitle }).waitFor();
+      await page.waitForFunction(() => !document.querySelector('.pages-group[aria-busy="true"]'));
+      assert.ok(
+        Array.isArray(stalePayload) && !stalePayload.some((note) => note.title === linkedTitle),
+        "held focus payload was stale",
+      );
+      fixture.serve = origServe;
+    });
+  });
+
+  // 3h. Delayed add/duplicate must not trigger notes GET in the next workspace or after clear.
   await scenario("delayed add and duplicate never refresh notes in next workspace", async () => {
     await withPage(
       browser,
@@ -1984,28 +2082,32 @@ try {
         await l(".db-table tbody tr").first().waitFor();
         const origServe = fixture.serve;
         let noteGets = 0;
-        let heldPost = null;
+        let heldRequest = null;
         fixture.serve = async (route) => {
           const req = route.request();
           const url = new URL(req.url());
           if (req.method() === "GET" && url.pathname === "/api/notes") noteGets += 1;
-          if (heldPost && req.method() === "POST" && url.pathname === heldPost.path) {
-            const held = heldPost;
-            heldPost = null;
+          if (
+            heldRequest &&
+            req.method() === heldRequest.method &&
+            url.pathname === heldRequest.path
+          ) {
+            const held = heldRequest;
+            heldRequest = null;
             held.markStarted();
             await held.released;
           }
           return origServe(route);
         };
-        function holdPost(path) {
-          const held = { path };
+        function holdRequest(method, path) {
+          const held = { method, path };
           held.started = new Promise((resolve) => {
             held.markStarted = resolve;
           });
           held.released = new Promise((resolve) => {
             held.release = resolve;
           });
-          heldPost = held;
+          heldRequest = held;
           return held;
         }
         async function switchWorkspace(name) {
@@ -2022,7 +2124,7 @@ try {
           );
           await page.waitForTimeout(100);
         }
-        const addHold = holdPost("/api/databases/db1/rows");
+        const addHold = holdRequest("POST", "/api/databases/db1/rows");
         await l(".db-toolbar-actions .btn.pri").click();
         await addHold.started;
         await switchWorkspace("Beta");
@@ -2033,7 +2135,7 @@ try {
         await switchWorkspace("Alpha");
         await openDatabaseByName("Roadmap");
         await l(".db-table tbody tr").first().waitFor();
-        const dupHold = holdPost("/api/databases/db1/rows/r1/duplicate");
+        const dupHold = holdRequest("POST", "/api/databases/db1/rows/r1/duplicate");
         await page.locator('tr[data-row-id="r1"] .db-row-menu-btn').click();
         await page.locator(".db-row-menu").getByText("Duplicate row", { exact: true }).click();
         await dupHold.started;
@@ -2047,6 +2149,38 @@ try {
           "delayed duplicate does not trigger notes GET in next workspace",
         );
         assert.equal(await page.evaluate(() => localStorage.getItem("graphstead-workspace")), "w2");
+        // Switching while the post-add detail GET is pending also never refreshes the next workspace.
+        await switchWorkspace("Alpha");
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        const detailHold = holdRequest("GET", "/api/databases/db1");
+        await l(".db-toolbar-actions .btn.pri").click();
+        await detailHold.started;
+        await switchWorkspace("Beta");
+        const notesAfterDetailSwitch = noteGets;
+        detailHold.release();
+        await page.waitForTimeout(250);
+        assert.equal(
+          noteGets,
+          notesAfterDetailSwitch,
+          "delayed detail GET does not trigger notes GET in next workspace",
+        );
+        // Clearing context by signing out while the detail GET is pending is also guarded.
+        await switchWorkspace("Alpha");
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        const clearHold = holdRequest("GET", "/api/databases/db1");
+        await l(".db-toolbar-actions .btn.pri").click();
+        await clearHold.started;
+        await page.locator(".account:visible").first().click();
+        await l(".account-menu").waitFor();
+        await page.locator(".account-menu").getByText("Sign out", { exact: true }).click();
+        await page.waitForFunction(() => localStorage.getItem("graphstead-workspace") === null);
+        await page.waitForTimeout(100);
+        const notesAfterClear = noteGets;
+        clearHold.release();
+        await page.waitForTimeout(250);
+        assert.equal(noteGets, notesAfterClear, "cleared context does not trigger notes GET");
       },
     );
   });
@@ -2100,6 +2234,44 @@ try {
       assert.equal(await page.locator(".db-card").filter({ hasText: "Quick add held" }).count(), 1);
       release();
       await page.locator("#side .pages-group .doc").filter({ hasText: "Quick add held" }).waitFor();
+      // A failed background notes GET keeps quick-add ready and recovers with GET only.
+      let failOnce = true;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (failOnce && req.method() === "GET" && url.pathname === "/api/notes") {
+          failOnce = false;
+          return route.fulfill({ status: 503, json: { detail: "Quick notes unavailable" } });
+        }
+        return origServe(route);
+      };
+      const postsBeforeFailure = fixture.mutations.filter(
+        (m) => m.method === "POST" && /\/rows$/.test(m.path),
+      ).length;
+      await quick.fill("Quick add failure");
+      await quick.press("Enter");
+      await l(".pages-group .db-sidebar-error").waitFor();
+      assert.ok((await l(".pages-group .db-sidebar-error").textContent()).includes("Quick notes unavailable"));
+      await page.waitForFunction(() => {
+        const input = document.querySelector('.db-board-col[data-column="Todo"] .db-board-add-input');
+        return Boolean(input && !input.disabled && input.value === "");
+      });
+      assert.equal(
+        fixture.mutations.filter((m) => m.method === "POST" && /\/rows$/.test(m.path)).length,
+        postsBeforeFailure + 1,
+      );
+      const retryNotes = page.waitForResponse(
+        (res) => new URL(res.url()).pathname === "/api/notes" && res.request().method() === "GET",
+      );
+      await l(".pages-group .db-sidebar-error button").click();
+      await retryNotes;
+      await l(".pages-group .db-sidebar-error").waitFor({ state: "hidden" });
+      assert.equal(
+        fixture.mutations.filter((m) => m.method === "POST" && /\/rows$/.test(m.path)).length,
+        postsBeforeFailure + 1,
+        "quick-add notes retry is GET-only",
+      );
+      await page.locator("#side .pages-group .doc").filter({ hasText: "Quick add failure" }).waitFor();
       fixture.serve = origServe;
     });
   });
