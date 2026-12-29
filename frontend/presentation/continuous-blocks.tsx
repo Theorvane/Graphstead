@@ -813,6 +813,7 @@ export function Blocks({
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
     if (isComposing(event.nativeEvent) || canvasComposingRef.current) return;
     const target = event.target as HTMLElement | null;
+    if (target?.closest(".cm-editor, .milkdown-code-block")) return;
     const segEl = target?.closest<HTMLElement>("[data-segment-index]");
     if (!segEl) return;
     const index = Number(segEl.dataset.segmentIndex);
@@ -837,7 +838,7 @@ export function Blocks({
         column = caret - lineStart;
       } else return;
     } else {
-      const editor = target?.closest<HTMLElement>('[contenteditable="true"]');
+      const editor = target?.closest<HTMLElement>(".milkdown .editor");
       if (!editor) return;
       const selection = window.getSelection();
       if (!selection || !selection.isCollapsed || selection.rangeCount === 0) return;

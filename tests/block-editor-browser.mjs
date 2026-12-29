@@ -38,14 +38,21 @@ const initial = [
     body: "\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n# Title\r\n\r\nBody text\r\n\r\n[[Synthetic target|Caf\u00e9]]\r\n\r\n> [!NOTE]\r\n> Raw callout\r\n"
   },
   { id: "rawonly", workspace_id: "w", title: "Raw only", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "[[x]]" },
-  { id: "html", workspace_id: "w", title: "Raw HTML", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "<script>window.__rawPwned = true</script>\n\nBody" }
+  { id: "html", workspace_id: "w", title: "Raw HTML", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "<script>window.__rawPwned = true</script>\n\nBody" },
+  { id: "rowseam", workspace_id: "w", title: "Row move", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "First.\n\nSecond.\n\nThird." },
+  { id: "rowinsert", workspace_id: "w", title: "Row insert", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "First paragraph.\n\n" },
+  { id: "rowpending", workspace_id: "w", title: "Row pending", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "First paragraph." },
+  { id: "rowseamlossless", workspace_id: "w", title: "Row seam", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "\ufeffFirst Cafe\u0301.\r\n\r\nSecond.\r\n\r\n[[Third|\ubcc4]]\r\n" },
+  { id: "rowselect", workspace_id: "w", title: "Row select", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "First paragraph.\n\nSecond paragraph." },
+  { id: "rowlinks", workspace_id: "w", title: "Row links", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "Passage tail" }
 ];
 let saved = null;
 try { saved = JSON.parse(sessionStorage.getItem(STORAGE) || "null"); } catch {}
 const notes = saved && Array.isArray(saved.notes) ? saved.notes : initial;
 const pending = [];
 window.fixture = {
-  notes, pending, calls: [], savedEdits: 0,
+  notes, pending, calls: [], savedEdits: 0, writePuts: 0,
+  holdPermissions: false, pendingPermissions: [],
   role: params.get("role") || "owner",
   authenticated: params.get("auth") !== "0",
   write: params.get("write") !== "0",
@@ -107,11 +114,23 @@ const api = (path, options) => {
   if (path.endsWith("/permissions")) {
     const id = path.split("/")[2];
     if (window.fixture.permStatus) return Promise.reject(Object.assign(new Error("Denied"), { status: window.fixture.permStatus }));
+    if (window.fixture.holdPermissions) {
+      return new Promise((resolve, reject) => {
+        const entry = {
+          write: window.fixture.write,
+          signal: options?.signal,
+          resolve: () => resolve({ id, read: true, write: entry.write, admin: window.fixture.admin, restricted: false, parent_id: null, grants: [] }),
+          reject: (status) => reject(Object.assign(new Error("Denied"), { status }))
+        };
+        window.fixture.pendingPermissions.push(entry);
+      });
+    }
     return Promise.resolve({ id, read: true, write: window.fixture.write, admin: window.fixture.admin, restricted: false, parent_id: null, grants: [] });
   }
   if (path.endsWith("/knowledge")) return Promise.resolve({ revision: 1, indexed: 1, state: "ready", chunks: 0, derived: { enabled: false }, projection: null, max_attempts: 6 });
   if (path.endsWith("/shares") || path.endsWith("/share-links") || path === "/workspace/share-links") return Promise.resolve([]);
   if (/^\/notes\/[^/]+$/.test(path) && method === "PUT") {
+    window.fixture.writePuts += 1;
     const id = path.slice(7);
     const note = notes.find(n => n.id === id);
     if (!note) return Promise.reject(Object.assign(new Error("Not found"), { status: 404 }));
@@ -241,6 +260,32 @@ try {
         (node) => node.querySelector('[contenteditable="true"]'),
       ),
     );
+  }
+  async function openLegacy(noteId) {
+    await page.evaluate(() => localStorage.setItem("graphstead-editor-surface-v1", "legacy-rows"));
+    await page.goto(`${origin}/?fresh=1&workspace=w&note=${noteId}`);
+    await page.waitForSelector("#blocks .blk");
+    await page.waitForFunction(() => {
+      const title = document.querySelector("#note-title");
+      const blocks = [...document.querySelectorAll("#blocks .blk")];
+      return (
+        title &&
+        title.readOnly === false &&
+        blocks.length > 0 &&
+        blocks.every((block) => {
+          const body = block.querySelector("[data-block-body]");
+          return body && body.textContent && body.textContent.trim() !== "…";
+        })
+      );
+    });
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.waitForTimeout(180);
+  }
+  async function openLegacyEditor(index = 0) {
+    await page.locator("#blocks .blk").nth(index).locator("[data-block-body]").click();
+    await page.waitForSelector('#blocks .blk.edit [contenteditable="true"]');
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.waitForTimeout(120);
   }
   async function openMenu() {
     await page.locator('[aria-label="Page menu"]').first().click();
@@ -527,6 +572,26 @@ try {
     await page.waitForTimeout(180);
     check("ArrowRight at the end of a raw segment returns to the next rich segment", await page.evaluate(() => document.activeElement?.matches('[contenteditable="true"]')));
   }
+  {
+    await openFresh("alpha");
+    await page.locator("#blocks .cm-content .cm-line").first().click();
+    await page.keyboard.press("End");
+    await page.keyboard.press("ArrowRight");
+    await page.waitForTimeout(180);
+    const afterCodeArrow = await page.evaluate(() => {
+      const active = document.activeElement;
+      return {
+        raw: Boolean(active?.matches(".raw-textarea")),
+        inCode: Boolean(active?.closest(".cm-editor")),
+        inMilkdown: Boolean(active?.closest(".milkdown")),
+        selection: window.getSelection()?.toString() || "",
+      };
+    });
+    check(
+      "ArrowRight from CodeMirror stays in adjacent rich content instead of skipping table and divider",
+      !afterCodeArrow.raw && (afterCodeArrow.inCode || afterCodeArrow.inMilkdown),
+    );
+  }
 
   // 10. Pending separator bug and synchronous save/reload mixed-source fidelity.
   await page.evaluate(() => sessionStorage.clear());
@@ -607,6 +672,118 @@ try {
   await page.evaluate(() => window.fixture.setPermStatus(403));
   await page.waitForFunction(() => !document.querySelector("#blocks"));
   check("403 permission refresh clears the editor and leaves no editable surface", await page.locator('#blocks [contenteditable="true"], #blocks textarea').count() === 0 && await page.locator("#note-title").count() === 0);
+
+  // 12b. Immediate access downgrade and transient failure preserve recent typing and dirty state.
+  await openFresh("blank");
+  await editor().click();
+  await page.keyboard.type("rev");
+  await page.evaluate(() => window.fixture.setWrite(false));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === true &&
+      document.querySelectorAll('#blocks [contenteditable="true"]').length === 0 &&
+      document.querySelector("#blocks")?.textContent.includes("rev"),
+  );
+  check(
+    "immediate write-to-read-only refresh keeps recent typing and dirty state",
+    (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0,
+  );
+  await page.evaluate(() => window.fixture.setWrite(true));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === false &&
+      document.querySelector('#blocks [contenteditable="true"]')?.textContent.includes("rev"),
+  );
+  check(
+    "write recovery keeps typed text editable and dirty without any save request",
+    (await page.locator('#blocks [contenteditable="true"]').textContent()).includes("rev") &&
+      (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0,
+  );
+
+  await openFresh("blank");
+  await editor().click();
+  await page.keyboard.type("Q");
+  await page.evaluate(() => window.fixture.setPermStatus(500));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === true &&
+      document.querySelector("#blocks")?.textContent.includes("Q"),
+  );
+  check(
+    "transient permission 500 preserves recent typing and dirty state without a save request",
+    (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0,
+  );
+  await page.evaluate(() => window.fixture.setPermStatus(0));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === false &&
+      document.querySelector('#blocks [contenteditable="true"]')?.textContent.includes("Q"),
+  );
+  check(
+    "transient permission recovery restores typed text and dirty state",
+    (await page.locator('#blocks [contenteditable="true"]').textContent()).includes("Q") &&
+      (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0,
+  );
+
+  // 12c. Superseded permission responses cannot undo a newer write-disabled refresh.
+  await openFresh("alpha");
+  await page.evaluate(() => {
+    window.fixture.holdPermissions = true;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(() => window.fixture.pendingPermissions.length >= 2);
+  await page.evaluate(() => {
+    window.fixture.write = false;
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.waitForFunction(() => window.fixture.pendingPermissions.length >= 4);
+  check(
+    "new permission refresh aborts superseded permission requests",
+    await page.evaluate(
+      () =>
+        window.fixture.pendingPermissions[0].signal?.aborted === true &&
+        window.fixture.pendingPermissions[1].signal?.aborted === true,
+    ),
+  );
+  await page.evaluate(() => {
+    window.fixture.pendingPermissions[2].resolve();
+    window.fixture.pendingPermissions[3].resolve();
+  });
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === true &&
+      document.querySelectorAll('#blocks [contenteditable="true"]').length === 0 &&
+      document.querySelector(".cm-content")?.getAttribute("contenteditable") === "false" &&
+      document.querySelector('button[aria-label="Save page"]')?.disabled === true,
+  );
+  check(
+    "newer write-disabled response keeps title, CodeMirror and save read-only",
+    (await page.evaluate(
+      () =>
+        document.querySelector("#note-title")?.readOnly === true &&
+        document.querySelector(".cm-content")?.getAttribute("contenteditable") === "false" &&
+        document.querySelector('button[aria-label="Save page"]')?.disabled === true,
+    )),
+  );
+  await page.evaluate(() => {
+    window.fixture.pendingPermissions[0].resolve();
+    window.fixture.pendingPermissions[1].resolve();
+  });
+  await page.waitForTimeout(220);
+  check(
+    "late write-enabled response cannot re-enable title, CodeMirror or save",
+    await page.evaluate(
+      () =>
+        document.querySelector("#note-title")?.readOnly === true &&
+        document.querySelectorAll('#blocks [contenteditable="true"]').length === 0 &&
+        document.querySelector(".cm-content")?.getAttribute("contenteditable") === "false" &&
+        document.querySelector('button[aria-label="Save page"]')?.disabled === true,
+    ),
+  );
   await openFresh("alpha", "&auth=0", false);
   await page.waitForSelector(".login-pane");
   check("unauthenticated visitor sees no editor or save action", await page.locator("#blocks, #note-title, #m3-source, button[aria-label='Save page']").count() === 0);
@@ -615,6 +792,146 @@ try {
   await page.setViewportSize({ width: 390, height: 844 });
   await openFresh("alpha");
   check("mobile 390px unified canvas has no document horizontal overflow", await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+
+  // 14. Legacy row opt-out keeps its row-editing regressions covered.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await openLegacy("rowinsert");
+  check("legacy row editor renders row blocks without mode tabs", await page.locator("#blocks .blk").count() === 1 && await page.locator(".m3-editor-modes").count() === 0);
+  await page.locator(".addblk").click();
+  await page.waitForSelector('#blocks .blk.edit [contenteditable="true"]');
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.waitForTimeout(120);
+  await page.locator('#blocks .blk.edit [contenteditable="true"]').click();
+  await page.keyboard.type("Added");
+  await page.waitForFunction(() => window.wikiFlushBlock?.() === "First paragraph.\n\nAdded");
+  check("legacy row add block reuses the trailing separator", (await raw()) === "First paragraph.\n\nAdded");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelectorAll('#blocks [contenteditable="true"]').length === 0);
+
+  await openLegacy("rowpending");
+  const blankRect = await page.locator("#blocks").boundingBox();
+  await page.mouse.click(blankRect.x + blankRect.width - 12, blankRect.y + blankRect.height - 12);
+  await page.waitForSelector('#blocks .blk.edit [contenteditable="true"]');
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.waitForTimeout(120);
+  await page.locator('#blocks .blk.edit [contenteditable="true"]').click();
+  await page.keyboard.type("Added");
+  await page.waitForFunction(() => window.wikiFlushBlock?.() === "First paragraph.\n\nAdded");
+  check("legacy row pending insertion adds exactly one separator", (await raw()) === "First paragraph.\n\nAdded");
+  await page.keyboard.press("ControlOrMeta+A");
+  await page.keyboard.press("Backspace");
+  await page.waitForFunction(() => window.wikiFlushBlock?.() === "First paragraph.");
+  check("legacy row clearing pending insertion restores exact source", (await raw()) === "First paragraph.");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelectorAll('#blocks [contenteditable="true"]').length === 0);
+
+  const losslessSource = "\ufeffFirst Cafe\u0301.\r\n\r\nSecond.\r\n\r\n[[Third|별]]\r\n";
+  await openLegacy("rowseamlossless");
+  await page.getByRole("button", { name: "Add block below", exact: true }).first().click();
+  await page.waitForSelector('#blocks .blk.edit [contenteditable="true"]');
+  check("legacy row gutter insertion is pending until input", (await raw()) === losslessSource);
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await page.waitForTimeout(120);
+  await page.locator('#blocks .blk.edit [contenteditable="true"]').click();
+  await page.keyboard.type("Inserted");
+  await page.waitForFunction(() => window.wikiFlushBlock?.().includes("Inserted"));
+  check(
+    "legacy row gutter inserts at its row with exact lossless neighbors",
+    (await raw()) === losslessSource.replace(".\r\n\r\nSecond", ".\r\n\r\nInserted\r\n\r\nSecond"),
+  );
+  await page.keyboard.press("ControlOrMeta+A");
+  await page.keyboard.press("Backspace");
+  await page.waitForFunction((source) => window.wikiFlushBlock?.() === source, losslessSource);
+  check("legacy row clearing gutter insertion restores exact source", (await raw()) === losslessSource);
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelectorAll('#blocks [contenteditable="true"]').length === 0);
+
+  await openLegacy("rowseam");
+  await openLegacyEditor(0);
+  await page.locator("#blocks .blk.edit .kind").click();
+  await page.getByRole("menuitem", { name: "Move down", exact: true }).click();
+  await page.waitForFunction(() => window.wikiFlushBlock?.() === "Second.\n\nFirst.\n\nThird.");
+  check(
+    "legacy row menu move preserves bytes and closes the editor",
+    (await raw()) === "Second.\n\nFirst.\n\nThird." && await page.locator('#blocks [contenteditable="true"]').count() === 0,
+  );
+
+  await openLegacy("rowseam");
+  await page.locator(".block-handle").first().dragTo(page.locator("#blocks .blk").nth(2));
+  await page.waitForFunction(() => window.wikiFlushBlock?.() === "Second.\n\nThird.\n\nFirst.");
+  check("legacy row drag moves rows with exact bytes", (await raw()) === "Second.\n\nThird.\n\nFirst.");
+
+  await openLegacy("rowseam");
+  await page.locator("#blocks .blk").last().focus();
+  await page.keyboard.press("Alt+ArrowUp");
+  await page.waitForFunction(() => window.wikiFlushBlock?.() === "First.\n\nThird.\n\nSecond.");
+  await page.waitForFunction(() => document.activeElement === document.querySelectorAll("#blocks .blk")[1]);
+  check(
+    "legacy row keyboard move retains focus and exact bytes",
+    (await raw()) === "First.\n\nThird.\n\nSecond." && await page.locator("#blocks .blk").nth(1).evaluate((node) => node === document.activeElement),
+  );
+
+  for (const last of [0, 1]) {
+    await openLegacy("rowselect");
+    const points = await page.evaluate((last) => {
+      const bodies = [...document.querySelectorAll("#blocks .blk [data-block-body]")];
+      function point(index, offset) {
+        const element = bodies[index];
+        const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode();
+        while (node && !node.textContent) node = walker.nextNode();
+        const range = document.createRange();
+        range.setStart(node, Math.min(offset, node.textContent.length));
+        range.collapse(true);
+        const rect = range.getBoundingClientRect();
+        return { x: rect.x, y: rect.y + rect.height / 2 };
+      }
+      return [point(0, 1), point(last, 8)];
+    }, last);
+    await page.mouse.move(points[0].x, points[0].y);
+    await page.mouse.down();
+    await page.mouse.move(points[1].x, points[1].y, { steps: 12 });
+    await page.waitForFunction(() => !window.getSelection().isCollapsed);
+    await page.mouse.up();
+    check(
+      `legacy row drag selection across ${last + 1} blocks stays selected without editing`,
+      (await page.evaluate(() => !window.getSelection().isCollapsed)) &&
+        (await raw()) === "First paragraph.\n\nSecond paragraph." &&
+        (await page.locator('#blocks [contenteditable="true"]').count()) === 0,
+    );
+  }
+
+  for (const href of ["javascript:alert(1)", "data:text/html,unsafe", "https://example.invalid/path?q=1#note"]) {
+    await openLegacy("rowlinks");
+    await openLegacyEditor(0);
+    const rowEditor = page.locator('#blocks .blk.edit [contenteditable="true"]');
+    await rowEditor.locator("p").click({ position: { x: 1, y: 10 } });
+    await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowLeft" : "Home");
+    await page.waitForFunction(() => getSelection()?.isCollapsed && getSelection()?.anchorOffset === 0);
+    for (let i = 0; i < 7; i++) await page.keyboard.press("Shift+ArrowRight");
+    await page.waitForFunction(() => getSelection()?.toString() === "Passage");
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.locator('.milkdown-toolbar button[aria-label="Link"]').click();
+    const input = page.locator(".link-edit input");
+    await input.waitFor({ state: "visible" });
+    await input.fill(href);
+    await input.press("Enter");
+    const safe = href.startsWith("https:");
+    if (safe) {
+      await rowEditor.locator("a").waitFor();
+      await page.waitForFunction(() => window.wikiFlushBlock?.().includes("example.invalid"));
+      await page.waitForFunction(() => !!document.activeElement?.closest(".editor"));
+    } else await page.waitForTimeout(180);
+    check(
+      `legacy row link ${safe ? "keeps safe target and restores editor focus" : `rejects unsafe ${href.split(":")[0]} scheme`}`,
+      safe
+        ? (await raw()) === `[Passage](${href}) tail` &&
+            (await page.evaluate(() => !!document.activeElement?.closest(".editor")))
+        : (await raw()) === "Passage tail",
+    );
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => document.querySelectorAll('#blocks [contenteditable="true"]').length === 0);
+  }
   check("no script errors", failures.length === 0);
   console.log(`Browser regressions: ${checks} passed, 0 failed`);
 } finally {

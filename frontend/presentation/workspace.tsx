@@ -686,35 +686,43 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const key = notePermissionKey;
     let disposed = false;
     let controller = new AbortController();
+    let requestSeq = 0;
     setNoteAccess({ key, state: "loading", perms: null });
-    const load = async (ctrl: AbortController) => {
+    const load = async (ctrl: AbortController, seq: number) => {
+      const current = () => !disposed && !ctrl.signal.aborted && seq === requestSeq;
       try {
         const rawPerm = await api<unknown>(`/notes/${encodeURIComponent(noteId)}/permissions`, {
           signal: ctrl.signal,
         });
-        if (disposed || ctrl.signal.aborted) return;
+        if (!current()) return;
         const valid = validatePermissions(rawPerm, noteId);
         if (!valid || !valid.read) {
           setNoteAccess({ key, state: "error", perms: null });
           return;
         }
+        if (canEditNoteRef.current) window.wikiFlushBlock?.();
         setNoteAccess({ key, state: "ready", perms: valid });
       } catch (err) {
-        if (disposed || ctrl.signal.aborted) return;
+        if (!current()) return;
         if (accessFailure(err)) {
           setNoteAccess({ key, state: "error", perms: null });
           clearContext();
           return;
         }
+        if (canEditNoteRef.current) window.wikiFlushBlock?.();
         setNoteAccess({ key, state: "error", perms: null });
       }
     };
-    void load(controller);
+    const startLoad = () => {
+      controller.abort();
+      controller = new AbortController();
+      const seq = ++requestSeq;
+      void load(controller, seq);
+    };
+    startLoad();
     const refresh = () => {
       if (disposed || document.visibilityState === "hidden") return;
-      const next = new AbortController();
-      controller = next;
-      void load(next);
+      startLoad();
     };
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
