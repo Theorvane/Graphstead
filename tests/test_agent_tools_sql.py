@@ -354,29 +354,52 @@ class ToolSQL(_KnowledgeDatabaseFixture):
         self.assertEqual(schema['name'], 'Local DB')
         self.assertEqual(len(schema['schema_stamp']), 64)
         self.assertEqual(self.invoke(ctx, 'get_database_schema', database_id=foreign_did)['error'], 'unavailable')
-        rows = self.invoke(ctx, 'query_database_rows', database_id=did, query=None, limit=None, offset=None)
+        self.assertIsInstance(schema['rev'], int)
+        self.assertIsInstance(schema['content_rev'], int)
+        self.assertIn('views', schema)
+        rows = self.invoke(ctx, 'query_database_rows', database_id=did, query=None, q=None,
+                           filters=None, sorts=None, group_by=None, limit=None, offset=None)
         self.assertEqual([r['title'] for r in rows['rows']], ['100% done', '100x done', 'Under_score'])
         self.assertEqual(len(rows['schema_stamp']), 64)
+        self.assertIsInstance(rows['rev'], int)
+        self.assertIsInstance(rows['content_rev'], int)
+        self.assertEqual(rows['matched_count'], 3)
         for row in rows['rows']:
             self.assertNotIn('note_id', row)
+            self.assertIsInstance(row['rev'], int)
             self.assertEqual(len(row['row_stamp']), 64)
         self.assertNotIn(hidden_note, json.dumps(rows))
         self.assertNotIn(hidden_note, json.dumps(ctx.steps))
         # literal wildcard search
-        wild = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='%', limit=None, offset=None)
+        wild = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='%', q=None,
+                           filters=None, sorts=None, group_by=None, limit=None, offset=None)
         self.assertEqual([r['title'] for r in wild['rows']], ['100% done'])
-        under = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='_', limit=None, offset=None)
+        under = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='_', q=None,
+                            filters=None, sorts=None, group_by=None, limit=None, offset=None)
         self.assertEqual([r['title'] for r in under['rows']], ['Under_score'])
-        self.assertEqual(self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=foreign_did, query=None, limit=None, offset=None)['error'], 'unavailable')
+        self.assertEqual(self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=foreign_did, query=None, q=None,
+                                     filters=None, sorts=None, group_by=None, limit=None, offset=None)['error'], 'unavailable')
+        # structured query compatibility
+        structured = self.invoke(
+            self.ctx(self.viewer), 'query_database_rows', database_id=did, query=None, q='100x done',
+            filters=[{'field': 'num', 'op': 'gte', 'value': 0}],
+            sorts=[{'field': 'title', 'direction': 'desc'}],
+            group_by='status', limit=None, offset=None,
+        )
+        self.assertEqual(structured['matched_count'], 1)
+        self.assertEqual(structured['group_totals'], [{'key': 'One', 'count': 1}])
+        self.assertEqual([r['title'] for r in structured['rows']], ['100x done'])
         # pagination
-        p1 = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query=None, limit=2, offset=None)
+        p1 = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query=None, q=None,
+                         filters=None, sorts=None, group_by=None, limit=2, offset=None)
         self.assertEqual(len(p1['rows']), 2)
         self.assertEqual(p1['next_offset'], 2)
         # row stamp includes hidden note link internally and changes on value change
         before = rows['rows'][0]['row_stamp']
         with self.db() as c:
             c.execute("UPDATE database_rows SET values='{\"num\": 5}'::jsonb WHERE database_id=%s AND title='100%% done'", (did,))
-        after = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='100%', limit=None, offset=None)['rows'][0]['row_stamp']
+        after = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='100%', q=None,
+                            filters=None, sorts=None, group_by=None, limit=None, offset=None)['rows'][0]['row_stamp']
         self.assertNotEqual(before, after)
         # membership loss blocks next read
         with self.db() as c:
@@ -400,7 +423,8 @@ class ToolSQL(_KnowledgeDatabaseFixture):
                    VALUES(%s,%s,%s,'Big row',%s::jsonb,0)""",
                 (str(uuid4()), big_did, DEFAULT, json.dumps(big_vals)),
             )
-        out = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=big_did, query=None, limit=None, offset=None)
+        out = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=big_did, query=None, q=None,
+                          filters=None, sorts=None, group_by=None, limit=None, offset=None)
         self.assertEqual(out.get('error'), 'result_too_large')
 
     def test_note_only_unsaved(self):

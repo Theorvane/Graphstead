@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
-from . import read_service
+from . import databases_api, read_service
 from .infra.storage import db
 
 MAX_ARG_BYTES = 4_096
@@ -80,6 +80,66 @@ _CELL_SCHEMA = {
         },
     },
     'required': ['property_id', 'value'],
+    'additionalProperties': False,
+}
+_FIELD_REF_SCHEMA = {
+    'anyOf': [
+        {'type': 'string', 'minLength': 1, 'maxLength': 48},
+        {
+            'type': 'object',
+            'properties': {
+                'kind': {'type': 'string', 'enum': ['builtin', 'property']},
+                'name': {'anyOf': [{'type': 'string', 'minLength': 1, 'maxLength': 16}, {'type': 'null'}]},
+                'id': {'anyOf': [_PID_SCHEMA, {'type': 'null'}]},
+            },
+            'required': ['kind', 'name', 'id'],
+            'additionalProperties': False,
+        },
+    ],
+}
+_FILTER_VALUE_SCHEMA = {
+    'anyOf': [
+        {'type': 'string', 'minLength': 1, 'maxLength': 300},
+        {'type': 'number'},
+        {'type': 'boolean'},
+        {
+            'type': 'array',
+            'items': {
+                'anyOf': [
+                    {'type': 'string', 'minLength': 1, 'maxLength': 300},
+                    {'type': 'number'},
+                    {'type': 'boolean'},
+                ],
+            },
+            'minItems': 0,
+            'maxItems': 40,
+        },
+        {'type': 'null'},
+    ],
+}
+_FILTER_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'field': _FIELD_REF_SCHEMA,
+        'op': {
+            'type': 'string',
+            'enum': [
+                'contains', 'equals', 'not_equals', 'gt', 'gte', 'lt', 'lte',
+                'between', 'in', 'any', 'all', 'is_empty', 'is_not_empty',
+            ],
+        },
+        'value': _FILTER_VALUE_SCHEMA,
+    },
+    'required': ['field', 'op', 'value'],
+    'additionalProperties': False,
+}
+_SORT_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'field': _FIELD_REF_SCHEMA,
+        'direction': {'type': 'string', 'enum': ['asc', 'desc']},
+    },
+    'required': ['field', 'direction'],
     'additionalProperties': False,
 }
 
@@ -242,7 +302,7 @@ TOOL_DEFS = [
     },
     {
         'name': 'query_database_rows',
-        'description': 'Query workspace database rows with an optional literal title substring and bounded pagination.',
+        'description': 'Query workspace database rows with literal search, typed filters, sorts, grouping and bounded pagination.',
         'parameters': {
             'type': 'object',
             'properties': {
@@ -253,10 +313,34 @@ TOOL_DEFS = [
                         {'type': 'null'},
                     ],
                 },
+                'q': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 1, 'maxLength': 240},
+                        {'type': 'null'},
+                    ],
+                },
+                'filters': {
+                    'anyOf': [
+                        {'type': 'array', 'items': _FILTER_SCHEMA, 'maxItems': 12},
+                        {'type': 'null'},
+                    ],
+                },
+                'sorts': {
+                    'anyOf': [
+                        {'type': 'array', 'items': _SORT_SCHEMA, 'maxItems': 3},
+                        {'type': 'null'},
+                    ],
+                },
+                'group_by': {
+                    'anyOf': [
+                        {'type': 'string', 'minLength': 1, 'maxLength': 48},
+                        {'type': 'null'},
+                    ],
+                },
                 'limit': {'anyOf': [{'type': 'integer', 'minimum': 1, 'maximum': 50}, {'type': 'null'}]},
                 'offset': {'anyOf': [{'type': 'integer', 'minimum': 0, 'maximum': 10000}, {'type': 'null'}]},
             },
-            'required': ['database_id', 'query', 'limit', 'offset'],
+            'required': ['database_id', 'query', 'q', 'filters', 'sorts', 'group_by', 'limit', 'offset'],
             'additionalProperties': False,
         },
     },
@@ -681,9 +765,13 @@ def _iso_stamp(value) -> str:
 
 def _schema_stamp(row) -> str:
     props = row['properties'] if isinstance(row['properties'], list) else []
+    views = row.get('views') if hasattr(row, 'get') else row['views']
     payload = [
         str(row['workspace_id']), str(row['id']), row['name'], row['icon'],
-        row['description'], row['default_view'], props, _iso_stamp(row['updated']),
+        row['description'], row['default_view'], props,
+        int(row.get('rev') or 1), int(row.get('content_rev') or 1),
+        views if isinstance(views, list) else [],
+        row.get('default_view_id'), _iso_stamp(row['updated']),
     ]
     import hashlib
     return hashlib.sha256(_canonical_json(payload).encode('utf-8')).hexdigest()
@@ -694,6 +782,7 @@ def _row_stamp(row) -> str:
     payload = [
         str(row['workspace_id']), str(row['database_id']), str(row['id']),
         row['title'], row['icon'], row['cover'], values, int(row['position']),
+        int(row.get('rev') or 1),
         str(row['note_id']) if row['note_id'] else None, _iso_stamp(row['updated']),
     ]
     import hashlib
@@ -1141,23 +1230,28 @@ class ToolContext:
             with db() as c:
                 self._current_bounds(c)
                 rows = c.execute(
-                    """SELECT d.id, d.name, d.description, d.default_view,
+                    """SELECT d.id, d.name, d.description, d.default_view, d.default_view_id,
+                              d.views, d.rev, d.content_rev,
                               (SELECT count(*) FROM database_rows r WHERE r.database_id=d.id AND r.workspace_id=d.workspace_id) AS row_count
                        FROM workspace_databases d
                        WHERE d.workspace_id=%s
                        ORDER BY d.updated DESC, d.id LIMIT 30""",
                     (self.scope.principal.workspace_id,),
                 ).fetchall()
-            dbs = [
-                {
+            dbs = []
+            for r in rows:
+                _views, default_view_id = databases_api._effective_views(r)
+                dbs.append({
                     'id': str(r['id']),
                     'name': r['name'],
                     'description': _clamp_str(r['description'] or '', 300),
                     'row_count': int(r['row_count']),
                     'default_view': r['default_view'],
-                }
-                for r in rows
-            ]
+                    'default_view_id': default_view_id,
+                    'default_view_kind': databases_api.effective_default_kind(r),
+                    'rev': int(r['rev']),
+                    'content_rev': int(r['content_rev']),
+                })
             self._record_step(name, 'done', f'{len(dbs)}개' if self.lang == 'ko' else f'{len(dbs)} db(s)')
             return {'databases': dbs, 'count': len(dbs)}
 
@@ -1345,7 +1439,8 @@ class ToolContext:
                 self._current_bounds(c)
                 wid = self.scope.principal.workspace_id
                 row = c.execute(
-                    """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
+                    """SELECT id, workspace_id, name, description, icon, default_view,
+                              default_view_id, properties, views, rev, content_rev, updated
                        FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
                     (did, wid),
                 ).fetchone()
@@ -1354,13 +1449,20 @@ class ToolContext:
                     return {'error': 'unavailable'}
                 props = row['properties'] if isinstance(row['properties'], list) else []
                 stamp = _schema_stamp(row)
+                views, default_view_id = databases_api._effective_views(row)
+                kind = databases_api.effective_default_kind(row)
             data = {
                 'database_id': did,
                 'name': row['name'],
                 'description': row['description'],
                 'icon': row['icon'],
                 'default_view': row['default_view'],
+                'default_view_id': default_view_id,
+                'default_view_kind': kind,
+                'views': views,
                 'properties': props,
+                'rev': int(row['rev']),
+                'content_rev': int(row['content_rev']),
                 'schema_stamp': stamp,
             }
             if len(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > self._result_budget():
@@ -1375,15 +1477,20 @@ class ToolContext:
         if name == 'query_database_rows':
             did = _strict_uuid(args['database_id'])
             query = args.get('query')
-            if query is not None:
-                if not isinstance(query, str) or not 1 <= len(query) <= 240:
-                    raise ValueError('Invalid query')
-                if '\x00' in query:
-                    raise ValueError('Invalid query')
-                try:
-                    query.encode('utf-8')
-                except UnicodeEncodeError:
-                    raise ValueError('Invalid query') from None
+            q = args.get('q')
+            for value in (query, q):
+                if value is not None:
+                    if not isinstance(value, str) or not 1 <= len(value) <= 240:
+                        raise ValueError('Invalid query')
+                    if '\x00' in value:
+                        raise ValueError('Invalid query')
+                    try:
+                        value.encode('utf-8')
+                    except UnicodeEncodeError:
+                        raise ValueError('Invalid query') from None
+            if query is not None and q is not None and query != q:
+                raise ValueError('Conflicting query arguments')
+            term = q if q is not None else query
             limit = args.get('limit')
             if limit is None:
                 limit = 20
@@ -1394,11 +1501,21 @@ class ToolContext:
                 offset = 0
             elif type(offset) is not int or offset < 0 or offset > 10000:
                 raise ValueError('Invalid offset')
+            filters = args.get('filters')
+            if filters is not None and not isinstance(filters, list):
+                raise ValueError('Invalid filters')
+            sorts = args.get('sorts')
+            if sorts is not None and not isinstance(sorts, list):
+                raise ValueError('Invalid sorts')
+            group_by = args.get('group_by')
+            if group_by is not None and not isinstance(group_by, str):
+                raise ValueError('Invalid group_by')
             with db() as c:
                 self._current_bounds(c)
                 wid = self.scope.principal.workspace_id
                 drow = c.execute(
-                    """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
+                    """SELECT id, workspace_id, name, description, icon, default_view,
+                              default_view_id, properties, views, rev, content_rev, updated
                        FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
                     (did, wid),
                 ).fetchone()
@@ -1406,38 +1523,38 @@ class ToolContext:
                     self._record_step(name, 'error', 'unavailable')
                     return {'error': 'unavailable'}
                 stamp = _schema_stamp(drow)
-                if query is None:
-                    rows = c.execute(
-                        """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, updated
-                           FROM database_rows WHERE database_id=%s AND workspace_id=%s
-                           ORDER BY position, created, id LIMIT %s OFFSET %s""",
-                        (did, wid, limit + 1, offset),
-                    ).fetchall()
-                else:
-                    rows = c.execute(
-                        """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, updated
-                           FROM database_rows WHERE database_id=%s AND workspace_id=%s
-                             AND strpos(lower(title), lower(%s)) > 0
-                           ORDER BY position, created, id LIMIT %s OFFSET %s""",
-                        (did, wid, query, limit + 1, offset),
-                    ).fetchall()
-            more = len(rows) > limit
-            page_rows = rows[:limit]
-            if more and offset + len(page_rows) > 10000:
+                result = databases_api.run_database_query(
+                    c, self.scope, drow,
+                    q=term, filters=filters, sorts=sorts, group_by=group_by,
+                    limit=limit, offset=offset, lang=self.lang,
+                )
+            rows = result['rows']
+            more = result['has_more']
+            if more and offset + len(rows) > 10000:
                 self._record_step(name, 'error', 'limit_exceeded')
                 return {'error': 'limit_exceeded'}
+            props = result['properties']
             items = []
-            for row in page_rows:
+            for row in rows:
                 items.append({
                     'row_id': str(row['id']),
                     'title': row['title'],
                     'icon': row['icon'],
                     'cover': row['cover'],
-                    'values': row['values'] if isinstance(row['values'], dict) else {},
+                    'values': databases_api._visible_values(row['values'], props),
                     'position': int(row['position']),
+                    'rev': int(row['rev']),
                     'row_stamp': _row_stamp(row),
                 })
-            base = {'database_id': did, 'schema_stamp': stamp}
+            base = {
+                'database_id': did,
+                'schema_stamp': stamp,
+                'rev': int(drow['rev']),
+                'content_rev': int(drow['content_rev']),
+                'row_count': result['row_count'],
+                'matched_count': result['matched_count'],
+                'group_totals': result['group_totals'],
+            }
             data = self._fit_page(base, 'rows', items, offset, more)
             if 'error' in data:
                 self._record_step(name, 'error', data['error'])
