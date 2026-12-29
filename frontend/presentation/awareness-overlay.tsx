@@ -57,10 +57,6 @@ const COLOR_VALUES: Readonly<Record<AwarenessColor, string>> = {
   slate: "#64748b",
 };
 
-function colorValue(color: unknown): string {
-  return isAwarenessColor(color) ? COLOR_VALUES[color] : COLOR_VALUES.slate;
-}
-
 function resolveStrings(input?: AwarenessOverlayStringsInput): AwarenessOverlayStrings {
   return {
     regionLabel: input?.regionLabel ?? DEFAULT_AWARENESS_OVERLAY_STRINGS.regionLabel,

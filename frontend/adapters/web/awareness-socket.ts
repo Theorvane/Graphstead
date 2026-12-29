@@ -26,7 +26,6 @@ const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 
 export interface AwarenessWebSocketLike {
   readonly readyState: number;
-  onopen: ((event?: unknown) => void) | null;
   onmessage: ((event: { data: unknown }) => void) | null;
   onclose: ((event: { code?: number }) => void) | null;
   onerror: ((event?: unknown) => void) | null;
@@ -200,7 +199,6 @@ export function connectAwareness(options: AwarenessSocketOptions): AwarenessSock
   };
 
   const detachSocket = (target: AwarenessWebSocketLike): void => {
-    target.onopen = null;
     target.onmessage = null;
     target.onclose = null;
     target.onerror = null;
@@ -236,7 +234,6 @@ export function connectAwareness(options: AwarenessSocketOptions): AwarenessSock
     closeActiveSocket();
     hasSnapshot = false;
     pendingActive = false;
-    sendTimes = [];
   };
 
   const disable = (): void => {
@@ -505,7 +502,10 @@ export function connectAwareness(options: AwarenessSocketOptions): AwarenessSock
   const openSocket = (): void => {
     if (stopped) return;
     closeActiveSocket();
+    clearRuntimeTimers();
     generation++;
+    hasSnapshot = false;
+    pendingActive = false;
     setStatus("connecting");
     const token = generation;
     let target: AwarenessWebSocketLike;
@@ -517,9 +517,6 @@ export function connectAwareness(options: AwarenessSocketOptions): AwarenessSock
       return;
     }
     socket = target;
-    target.onopen = () => {
-      if (stopped || token !== generation || socket !== target) return;
-    };
     target.onmessage = (event) => {
       if (stopped || token !== generation || socket !== target) return;
       if (typeof event.data !== "string") {
@@ -565,17 +562,24 @@ export function connectAwareness(options: AwarenessSocketOptions): AwarenessSock
     if (stopped) return;
     const target = socket;
     const clearEpoch = epoch;
-    if (target && clearEpoch && target.readyState === SOCKET_OPEN) {
-      const clear: AwarenessClearFrame = {
-        type: "awareness",
-        version: AWARENESS_SCHEMA_VERSION,
-        epoch: clearEpoch,
-        state: "clear",
-      };
-      try {
-        target.send(JSON.stringify(clear));
-      } catch {
-        // Clear delivery is best effort; local wipe still happens immediately.
+    // Clear requires THIS socket's snapshot (never a prior epoch) and shares
+    // the rolling send budget; teardown stays immediate either way.
+    if (target && target.readyState === SOCKET_OPEN && hasSnapshot && clearEpoch) {
+      const nowMs = monotonicNow();
+      sendTimes = sendTimes.filter((sentAt) => nowMs - sentAt < AWARENESS_RATE_WINDOW_MS);
+      if (sendTimes.length < AWARENESS_MAX_SENDS_PER_SECOND) {
+        const clear: AwarenessClearFrame = {
+          type: "awareness",
+          version: AWARENESS_SCHEMA_VERSION,
+          epoch: clearEpoch,
+          state: "clear",
+        };
+        try {
+          target.send(JSON.stringify(clear));
+          sendTimes.push(nowMs);
+        } catch {
+          // Clear delivery is best effort; local wipe still happens immediately.
+        }
       }
     }
     disable();

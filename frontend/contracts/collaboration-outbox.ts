@@ -31,8 +31,7 @@ export interface FeatureAccessContext {
   readonly consented: boolean;
 }
 
-export type AwarenessPublishContext = Pick<FeatureAccessContext, "role"> &
-  Partial<Pick<FeatureAccessContext, "writable">>;
+export type AwarenessPublishContext = Pick<FeatureAccessContext, "role" | "writable">;
 
 export interface CollaborationFeatureGuard {
   readonly flags: Readonly<CollaborationFeatureFlags>;

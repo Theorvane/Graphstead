@@ -82,7 +82,7 @@ export function createCollaborationFeatureGuard(
         reason: "Viewers cannot publish presence",
       };
     }
-    if (context.writable === false) {
+    if (context.writable !== true) {
       return {
         allowed: false,
         code: "write_forbidden",

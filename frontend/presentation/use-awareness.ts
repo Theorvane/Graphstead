@@ -12,6 +12,19 @@ import { type AwarenessSocketClient, connectAwareness } from "../adapters/web/aw
 
 export const AWARENESS_PREFERENCE_CHANNEL = "graphstead-awareness-preference-v1";
 const PREFERENCE_MESSAGE = { type: "awareness_preference_changed" } as const;
+const EMPTY_PARTICIPANTS: readonly AwarenessParticipant[] = Object.freeze([]);
+
+interface AwarenessViewState {
+  readonly key: string;
+  readonly status: AwarenessConnectionStatus;
+  readonly participants: readonly AwarenessParticipant[];
+  readonly epoch: string | null;
+  readonly seq: number;
+}
+
+function emptyViewState(key: string): AwarenessViewState {
+  return { key, status: "disabled", participants: EMPTY_PARTICIPANTS, epoch: null, seq: 0 };
+}
 
 /** Preference-only cross-tab invalidation: never includes names or settings. */
 export function broadcastAwarenessPreferenceChanged(): void {
@@ -79,6 +92,7 @@ export interface UseAwarenessResult {
 
 /** Ephemeral awareness hook. Requires deployment ON, opt-out OFF and a writable
  * editor/owner; failure or malformed settings fail closed and wipe immediately.
+ * Returned state is scoped to the current session/workspace/note/eligibility key.
  */
 export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
   const {
@@ -95,10 +109,7 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
     allowInsecureLoopback = false,
   } = options;
 
-  const [status, setStatus] = useState<AwarenessConnectionStatus>("disabled");
-  const [participants, setParticipants] = useState<readonly AwarenessParticipant[]>([]);
-  const [epoch, setEpoch] = useState<string | null>(null);
-  const [seq, setSeq] = useState(0);
+  const [viewState, setViewState] = useState<AwarenessViewState>(() => emptyViewState(""));
   const [refreshTick, setRefreshTick] = useState(0);
 
   const socketRef = useRef<AwarenessSocketClient | null>(null);
@@ -122,11 +133,25 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
     isCanonicalAwarenessUuid(noteId) &&
     (role === "owner" || role === "editor") &&
     writable === true;
+  const scopeKey = JSON.stringify([
+    eligible,
+    authenticated,
+    sessionIdentity,
+    workspaceId,
+    noteId,
+    role,
+    writable,
+  ]);
+  const currentView = viewState.key === scopeKey ? viewState : emptyViewState(scopeKey);
 
   useEffect(() => {
     let disposed = false;
     let requestSeq = 0;
     let trackingSocket: AwarenessSocketClient | null = null;
+
+    const wipeState = (): void => {
+      setViewState((previous) => (previous.key === scopeKey ? emptyViewState(scopeKey) : previous));
+    };
 
     const stopSocket = (mode: "leave" | "invalidate"): void => {
       const current = socketRef.current;
@@ -139,11 +164,7 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
 
     const resetDisabled = (): void => {
       stopSocket("invalidate");
-      if (disposed) return;
-      setStatus("disabled");
-      setParticipants([]);
-      setEpoch(null);
-      setSeq(0);
+      wipeState();
     };
 
     if (!eligible || workspaceId === null || noteId === null) {
@@ -153,6 +174,7 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
         disposed = true;
         requestSeq++;
         stopSocket("invalidate");
+        wipeState();
       };
     }
 
@@ -198,42 +220,60 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
           },
           onStatus: (next) => {
             if (disposed || trackingSocket === null || socketRef.current !== trackingSocket) return;
-            setStatus(next);
-            setEpoch(trackingSocket.epoch);
-            setSeq(trackingSocket.seq);
-            if (next === "disabled" || next === "disconnected") {
-              setParticipants([]);
-              if (next === "disabled") {
-                setEpoch(null);
-                setSeq(0);
-                socketRef.current = null;
-                trackingSocket = null;
-              }
+            if (next === "disabled") {
+              const activeSocket = trackingSocket;
+              socketRef.current = null;
+              trackingSocket = null;
+              activeSocket.invalidate();
+              setViewState(emptyViewState(scopeKey));
+              return;
             }
+            const activeSocket = trackingSocket;
+            setViewState((previous) => {
+              const base = previous.key === scopeKey ? previous : emptyViewState(scopeKey);
+              return {
+                ...base,
+                key: scopeKey,
+                status: next,
+                participants: next === "disconnected" ? EMPTY_PARTICIPANTS : base.participants,
+                epoch: activeSocket.epoch,
+                seq: activeSocket.seq,
+              };
+            });
           },
           onParticipants: (next) => {
             if (disposed || trackingSocket === null || socketRef.current !== trackingSocket) return;
-            setParticipants(next);
-            setSeq(trackingSocket.seq);
+            const activeSocket = trackingSocket;
+            setViewState((previous) => {
+              const base = previous.key === scopeKey ? previous : emptyViewState(scopeKey);
+              return {
+                ...base,
+                key: scopeKey,
+                participants: next,
+                epoch: activeSocket.epoch,
+                seq: activeSocket.seq,
+              };
+            });
           },
         });
       } catch {
         if (disposed) return;
-        setStatus("disabled");
-        setParticipants([]);
-        setEpoch(null);
-        setSeq(0);
+        resetDisabled();
         return;
       }
-      trackingSocket = socket;
-      socketRef.current = socket;
       if (disposed) {
         socket.invalidate();
         return;
       }
-      setStatus(socket.status);
-      setEpoch(socket.epoch);
-      setSeq(socket.seq);
+      trackingSocket = socket;
+      socketRef.current = socket;
+      setViewState({
+        key: scopeKey,
+        status: socket.status,
+        participants: socket.participants,
+        epoch: socket.epoch,
+        seq: socket.seq,
+      });
     };
 
     checkSettingsRef.current = () => {
@@ -266,8 +306,8 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
     }
 
     return () => {
-      disposed = true;
       requestSeq++;
+      disposed = true;
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
       if (channel) {
@@ -279,6 +319,7 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
       }
       if (checkSettingsRef.current) checkSettingsRef.current = null;
       stopSocket("leave");
+      wipeState();
     };
   }, [
     api,
@@ -290,6 +331,7 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
     writable,
     eligible,
     allowInsecureLoopback,
+    scopeKey,
   ]);
 
   useEffect(() => {
@@ -309,5 +351,11 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
     current.setSelection(chosenSelection);
   }, [chosenDisplayName, chosenSelection]);
 
-  return { status, participants, epoch, seq, refresh };
+  return {
+    status: currentView.status,
+    participants: currentView.participants,
+    epoch: currentView.epoch,
+    seq: currentView.seq,
+    refresh,
+  };
 }
