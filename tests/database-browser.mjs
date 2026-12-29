@@ -2253,6 +2253,8 @@ try {
           await input.press("Enter");
           holds[0]();
           await page.locator(".db-conflict-banner").waitFor();
+          // Also type one extra character while focused after the 409; blur/Reload/Discard must still send zero extra PUTs.
+          await input.type("!");
           if (action === "blur") await input.blur();
           else if (action === "reload")
             await page.locator(".db-conflict-banner").getByText("Reload", { exact: true }).click();
@@ -2352,6 +2354,61 @@ try {
           while (holds.length) holds.shift()();
           await ctx.close();
         }
+      }
+    }
+  });
+
+  // 17. Conflicted inspector draft blocks Create wiki page (no extra PUT or open-page POST).
+  await scenario("conflicted inspector draft blocks Create wiki page", async () => {
+    for (const field of ["title", "note"]) {
+      const fixture = createFixture({ role: "owner", lang: "en" });
+      const ctx = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const page = await ctx.newPage();
+      page.setDefaultTimeout(7000);
+      await page.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return fixture.serve(route);
+      });
+      try {
+        await page.goto("https://example.invalid/?workspace=w&note=a");
+        await page.locator("#note-title").waitFor();
+        const helpers = makePageHelpers(page, fixture);
+        await helpers.openDatabaseByName("Roadmap");
+        await page.locator(".db-view-tabs").getByRole("tab", { name: "Gallery" }).click();
+        await page.locator('.db-gallery-card[data-row-id="r2"]').click();
+        await page.locator(".db-inspector").waitFor();
+        const target = fixture.row("db1", "r2");
+        if (field === "title") target.title = "Concurrent";
+        else target.values.note = "Concurrent";
+        target.rev = 2;
+        fixture.db("db1").content_rev += 1;
+        const input =
+          field === "title"
+            ? page.locator(".db-inspector .db-inspector-title-input")
+            : page.locator('.db-inspector input[aria-label="Note"]');
+        await input.fill("Local draft");
+        await input.press("Enter");
+        await page.locator(".db-conflict-banner").waitFor();
+        const createBtn = page.locator(".db-inspector .db-create-page-btn");
+        assert.equal(await createBtn.isDisabled(), true, `${field}: Create wiki page disabled while conflicted`);
+        await page.waitForTimeout(250);
+        const puts = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r2"));
+        const opens = fixture.mutations.filter((m) => m.path.endsWith("/rows/r2/open-page"));
+        assert.equal(puts.length, 1, `${field}: zero extra PUT while conflicted`);
+        assert.equal(opens.length, 0, `${field}: zero open-page POST while conflicted`);
+        const curVal = field === "title" ? target.title : target.values.note;
+        assert.equal(curVal, "Concurrent", `${field}: Concurrent preserved`);
+      } finally {
+        await ctx.close();
       }
     }
   });

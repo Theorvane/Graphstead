@@ -328,14 +328,17 @@ function CellEditor({
   row,
   prop,
   canEdit,
+  hasConflict = false,
   resetToken,
   onCommit,
+  onQueueDelta,
   registry,
   commitKey,
 }: {
   row: DatabaseRow;
   prop: DatabaseProperty;
   canEdit: boolean;
+  hasConflict?: boolean;
   resetToken: number;
   onCommit: (
     row: DatabaseRow,
@@ -343,6 +346,7 @@ function CellEditor({
     value: unknown,
     preconditions?: RowPreconditions,
   ) => Promise<MutationResult>;
+  onQueueDelta?: (rowId: string, delta: 1 | -1) => void;
   registry?: CommitRegistry;
   commitKey?: string;
 }) {
@@ -418,6 +422,7 @@ function CellEditor({
       setDirty(true);
       return inFlight.current;
     }
+    onQueueDelta?.(row.id, 1);
     const pending = (async (): Promise<boolean> => {
       let nextRaw = raw;
       let nextPre: RowPreconditions | undefined;
@@ -434,12 +439,14 @@ function CellEditor({
     })().finally(() => {
       inFlight.current = null;
       inFlightValueRef.current = { has: false, raw: undefined };
+      onQueueDelta?.(row.id, -1);
     });
     inFlight.current = pending;
     return pending;
   }
 
   async function commitDraft(): Promise<boolean> {
+    if (hasConflict || conflictedRef.current) return false;
     if (!dirty) return true;
     return commitValue(prop.type === "checkbox" ? checked : draft);
   }
@@ -513,7 +520,6 @@ function CellEditor({
           prop.type === "url" ? "https://…" : prop.type === "multi_select" ? "a, b" : "—"
         }
         onChange={(e) => {
-          conflictedRef.current = false;
           latestDraftRef.current = e.target.value;
           setDraft(e.target.value);
           setDirty(true);
@@ -523,7 +529,7 @@ function CellEditor({
         onCompositionEnd={ime.onCompositionEnd}
         onBlur={() =>
           ime.blur(() => {
-            if (!conflictedRef.current) void commitDraft();
+            if (!hasConflict && !conflictedRef.current) void commitDraft();
           })
         }
         onKeyDown={(e) => {
@@ -568,8 +574,10 @@ function CellEditor({
 function TitleEditor({
   row,
   canEdit,
+  hasConflict = false,
   resetToken,
   onCommit,
+  onQueueDelta,
   registry,
   commitKey,
   onDraftChange,
@@ -577,12 +585,14 @@ function TitleEditor({
 }: {
   row: DatabaseRow;
   canEdit: boolean;
+  hasConflict?: boolean;
   resetToken: number;
   onCommit: (
     row: DatabaseRow,
     title: string,
     preconditions?: RowPreconditions,
   ) => Promise<MutationResult>;
+  onQueueDelta?: (rowId: string, delta: 1 | -1) => void;
   registry?: CommitRegistry;
   commitKey?: string;
   onDraftChange?: (value: string) => void;
@@ -658,7 +668,8 @@ function TitleEditor({
     setError(result.message || t("errors.requestFailed"));
     return result;
   }
-  function commit(): Promise<boolean> {
+  function commit(fromFlush = false): Promise<boolean> {
+    if (fromFlush && (hasConflict || conflictedRef.current)) return Promise.resolve(false);
     if (inFlight.current) {
       const trimmed = latestDraftRef.current.trim();
       if (inFlightTitleRef.current !== null && trimmed === inFlightTitleRef.current) {
@@ -670,6 +681,7 @@ function TitleEditor({
       setDirty(true);
       return inFlight.current;
     }
+    onQueueDelta?.(row.id, 1);
     const pending = (async (): Promise<boolean> => {
       let nextTitle = latestDraftRef.current;
       let force = false;
@@ -689,11 +701,12 @@ function TitleEditor({
     })().finally(() => {
       inFlight.current = null;
       inFlightTitleRef.current = null;
+      onQueueDelta?.(row.id, -1);
     });
     inFlight.current = pending;
     return pending;
   }
-  useCommitRegistration(registry, commitKey ?? "", commit);
+  useCommitRegistration(registry, commitKey ?? "", () => commit(true));
 
   return (
     <div className="db-title-editor" data-save-state={status}>
@@ -703,7 +716,6 @@ function TitleEditor({
         value={draft}
         disabled={!canEdit}
         onChange={(e) => {
-          conflictedRef.current = false;
           latestDraftRef.current = e.target.value;
           setDraft(e.target.value);
           onDraftChange?.(e.target.value);
@@ -715,7 +727,7 @@ function TitleEditor({
         onCompositionEnd={ime.onCompositionEnd}
         onBlur={() =>
           ime.blur(() => {
-            if (!conflictedRef.current) void commit();
+            if (!hasConflict && !conflictedRef.current) void commit();
           })
         }
         onKeyDown={(e) => {
@@ -1631,6 +1643,16 @@ export function DatabaseView({
   const [resetToken, setResetToken] = useState(0);
   const rowQueuesRef = useRef<Map<string, Promise<MutationResult>>>(new Map());
   const rowAckChainRef = useRef<Map<string, Map<number, number>>>(new Map());
+  const editorQueueCountRef = useRef<Map<string, number>>(new Map());
+  function updateEditorQueueCount(rowId: string, delta: 1 | -1) {
+    const next = (editorQueueCountRef.current.get(rowId) ?? 0) + delta;
+    if (next <= 0) {
+      editorQueueCountRef.current.delete(rowId);
+      if (!rowQueuesRef.current.has(rowId)) rowAckChainRef.current.delete(rowId);
+    } else {
+      editorQueueCountRef.current.set(rowId, next);
+    }
+  }
   const [titleDraft, setTitleDraft] = useState(database.name);
   const titleDraftRef = useRef(database.name);
   const [titleDirty, setTitleDirty] = useState(false);
@@ -1904,7 +1926,12 @@ export function DatabaseView({
     })();
     rowQueuesRef.current.set(rowId, run);
     void run.finally(() => {
-      if (rowQueuesRef.current.get(rowId) === run) rowQueuesRef.current.delete(rowId);
+      if (rowQueuesRef.current.get(rowId) === run) {
+        rowQueuesRef.current.delete(rowId);
+        if ((editorQueueCountRef.current.get(rowId) ?? 0) === 0) {
+          rowAckChainRef.current.delete(rowId);
+        }
+      }
     });
     return run;
   }
@@ -2539,6 +2566,7 @@ export function DatabaseView({
   };
 
   async function flushPendingForRow(rowId: string): Promise<boolean> {
+    if (conflict !== null) return false;
     const prefix = `${rowId}:inspector:`;
     const commits = [...pendingCommits.current.entries()]
       .filter(([key]) => key.startsWith(prefix))
@@ -2550,6 +2578,10 @@ export function DatabaseView({
 
   async function createLinkedPage(row: DatabaseRow) {
     if (!canEdit) return;
+    if (conflict !== null) {
+      setCreatePageError(t("database.conflictDescription"));
+      return;
+    }
     const check = titleValidation(inspectorTitle);
     if (!check.ok) {
       setCreatePageError(titleErrorMessage);
@@ -4047,8 +4079,10 @@ export function DatabaseView({
                             <TitleEditor
                               row={row}
                               canEdit={canEdit}
+                              hasConflict={conflict !== null}
                               resetToken={resetToken}
                               onCommit={updateTitle}
+                              onQueueDelta={updateEditorQueueCount}
                             />
                           ) : (
                             <span className="db-cell-readonly">{row.title}</span>
@@ -4062,8 +4096,10 @@ export function DatabaseView({
                               row={row}
                               prop={p}
                               canEdit={canEdit}
+                              hasConflict={conflict !== null}
                               resetToken={resetToken}
                               onCommit={updateCell}
+                              onQueueDelta={updateEditorQueueCount}
                             />
                           ) : (
                             <PropValueDisplay prop={p} value={row.values[p.id]} />
@@ -4529,8 +4565,10 @@ export function DatabaseView({
                       <TitleEditor
                         row={effectiveInspectorRow}
                         canEdit={canEdit}
+                        hasConflict={conflict !== null}
                         resetToken={resetToken}
                         onCommit={updateTitle}
+                        onQueueDelta={updateEditorQueueCount}
                         registry={pendingCommits}
                         commitKey={`${effectiveInspectorRow.id}:inspector:title`}
                         onDraftChange={setInspectorTitle}
@@ -4548,8 +4586,10 @@ export function DatabaseView({
                           row={effectiveInspectorRow}
                           prop={prop}
                           canEdit={canEdit}
+                          hasConflict={conflict !== null}
                           resetToken={resetToken}
                           onCommit={updateCell}
+                          onQueueDelta={updateEditorQueueCount}
                           registry={pendingCommits}
                           commitKey={`${effectiveInspectorRow.id}:inspector:${prop.id}`}
                         />
@@ -4593,7 +4633,7 @@ export function DatabaseView({
                       <button
                         type="button"
                         className="btn line db-create-page-btn"
-                        disabled={!titleCheck.ok || createPageBusy}
+                        disabled={!titleCheck.ok || createPageBusy || conflict !== null}
                         onClick={() => void createLinkedPage(effectiveInspectorRow)}
                       >
                         {t("database.createWikiPage")}
