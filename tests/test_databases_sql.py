@@ -312,7 +312,7 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
                 self.routes['create_row'](
                     did, {'title': 'Row', 'expected_db_rev': 1, 'create_page': bad}, self.editor)
         before_objects = set(self.objects)
-        for bad_title in ('x' * 181, '', '   ', '.hidden', 'bad/title', 5):
+        for bad_title in ('x' * 181, '', '   ', '.hidden', 'bad/title', None, True, 5, {'x': 1}):
             with self.subTest(bad_title=bad_title), self.assertRaises(ValueError):
                 self.routes['create_row'](
                     did, {'title': bad_title, 'expected_db_rev': 1, 'create_page': True}, self.editor)

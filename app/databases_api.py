@@ -2146,13 +2146,15 @@ def register_databases_api(app, current, write_guard):
         create_page = body.get('create_page', False)
         if type(create_page) is not bool:
             raise ValueError('create_page must be a boolean')
-        raw_title = body.get('title')
         if create_page:
-            if raw_title is not None and not isinstance(raw_title, str):
+            if 'title' not in body:
+                title = title_ok('제목 없음')
+            elif not isinstance(body.get('title'), str):
                 raise ValueError('Invalid row title')
-            title = title_ok(raw_title if raw_title is not None else '제목 없음')
+            else:
+                title = title_ok(body.get('title'))
         else:
-            title = _row_title(raw_title, default='제목 없음')
+            title = _row_title(body.get('title'), default='제목 없음')
         icon = _strict_icon(body.get('icon', ''))
         cover = _strict_cover(body.get('cover', ''))
         values = body.get('values', {})

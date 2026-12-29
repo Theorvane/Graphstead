@@ -1905,6 +1905,7 @@ export function DatabaseView({
   detail,
   canEdit,
   workspaceId,
+  clearEpoch,
   lang = "ko",
   initialViewId = null,
   initialQuery = "",
@@ -1912,6 +1913,7 @@ export function DatabaseView({
   onDeleteDatabase,
   onOpenRowPage,
   onRefreshNotes,
+  isWorkspaceOriginCurrent,
   captureRowPageOrigin,
   isRowPageOriginCurrent,
   onNotify,
@@ -1920,13 +1922,15 @@ export function DatabaseView({
   detail: DatabaseDetail;
   canEdit: boolean;
   workspaceId: string;
+  clearEpoch: number;
   lang?: "ko" | "en";
   initialViewId?: string | null;
   initialQuery?: string;
   onReload: (dbId: string, page?: number) => Promise<DatabaseDetail | null | void>;
   onDeleteDatabase: (dbId: string, expected: { rev: number; content_rev: number }) => Promise<void>;
   onOpenRowPage: (noteId: string, origin: RowPageOrigin) => Promise<void>;
-  onRefreshNotes: () => Promise<void>;
+  onRefreshNotes: (origin?: { workspaceId: string; clearEpoch: number }) => Promise<void>;
+  isWorkspaceOriginCurrent: (origin: { workspaceId: string; clearEpoch: number }) => boolean;
   captureRowPageOrigin: (hasConflict: () => boolean) => RowPageOrigin;
   isRowPageOriginCurrent: (origin: RowPageOrigin) => boolean;
   onNotify: (msg: string) => void;
@@ -2474,6 +2478,7 @@ export function DatabaseView({
     title?: string,
   ): Promise<MutationResult> {
     if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
+    const refreshOrigin = { workspaceId, clearEpoch };
     const rawTitle = title ?? t("database.untitledRow");
     const check = titleValidation(rawTitle);
     if (!check.ok) {
@@ -2496,13 +2501,16 @@ export function DatabaseView({
     });
     if (result.ok && newRow) {
       setCreatedRow({ id: (newRow as DatabaseRow).id, title: (newRow as DatabaseRow).title });
-      if ((newRow as DatabaseRow).note_id) await onRefreshNotes().catch(() => {});
+      if ((newRow as DatabaseRow).note_id && isWorkspaceOriginCurrent(refreshOrigin)) {
+        void onRefreshNotes(refreshOrigin).catch(() => {});
+      }
     }
     return result;
   }
 
   async function duplicateRow(row: DatabaseRow) {
     if (!canEdit) return;
+    const refreshOrigin = { workspaceId, clearEpoch };
     const latest = resolveRow(row.id) ?? row;
     const check = titleValidation(latest.title);
     if (!check.ok) {
@@ -2522,8 +2530,13 @@ export function DatabaseView({
       });
       if (createdRow?.id) latestRef.current.rows.set(createdRow.id, createdRow);
     });
-    if (result.ok && createdRow && (createdRow as DatabaseRow).note_id) {
-      await onRefreshNotes().catch(() => {});
+    if (
+      result.ok &&
+      createdRow &&
+      (createdRow as DatabaseRow).note_id &&
+      isWorkspaceOriginCurrent(refreshOrigin)
+    ) {
+      void onRefreshNotes(refreshOrigin).catch(() => {});
     }
   }
 

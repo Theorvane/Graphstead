@@ -84,7 +84,8 @@ class DatabaseValidationTests(unittest.TestCase):
                         {"scope": scope},
                     )
         # Raw title validation happens before placeholder fallback and before any DB access.
-        for bad_title in ("x" * 181, "", "   ", ".hidden", "bad/title", 5):
+        # Explicit null/boolean/non-string titles must not fall back to the placeholder.
+        for bad_title in ("x" * 181, "", "   ", ".hidden", "bad/title", None, True, 5, {"x": 1}):
             with self.subTest(bad_title=bad_title), patch.object(databases_api, "db") as db:
                 with self.assertRaises(ValueError):
                     create_row(
