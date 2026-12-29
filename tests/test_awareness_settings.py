@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import os
 import secrets
 import threading
@@ -20,13 +21,14 @@ import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from app import access, awareness_api, workspace_api
+from app import access, awareness_api, collaboration_awareness_ws, workspace_api
 from app.access import AccessScope
 from app.collaboration_awareness import (
     AwarenessActor,
     AwarenessConfig,
     AwarenessError,
     AuthorizationDecision,
+    AuthorizationRequest,
     EphemeralAwarenessRegistry,
 )
 from app.domain.access import Principal
@@ -39,7 +41,48 @@ except ModuleNotFoundError:
     from tests import test_knowledge_sql as fixture
 
 
+@contextlib.contextmanager
+def awareness_enabled_env(value):
+    previous = os.environ.get("AWARENESS_ENABLED")
+    if value is None:
+        os.environ.pop("AWARENESS_ENABLED", None)
+    else:
+        os.environ["AWARENESS_ENABLED"] = value
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("AWARENESS_ENABLED", None)
+        else:
+            os.environ["AWARENESS_ENABLED"] = previous
+
+
+def restore_awareness_env(previous):
+    if previous is None:
+        os.environ.pop("AWARENESS_ENABLED", None)
+    else:
+        os.environ["AWARENESS_ENABLED"] = previous
+
+
 class AwarenessSettingsValidationUnit(unittest.TestCase):
+    def test_deployment_gate_requires_literal_one(self):
+        cases = (
+            (None, False),
+            ("", False),
+            ("0", False),
+            ("true", False),
+            ("True", False),
+            ("yes", False),
+            ("2", False),
+            (" 1", False),
+            ("1 ", False),
+            ("01", False),
+            ("1", True),
+        )
+        for value, expected in cases:
+            with self.subTest(value=value), awareness_enabled_env(value):
+                self.assertIs(awareness_api.deployment_enabled(), expected)
+
     def setUp(self):
         app = FastAPI()
         self.scope = MagicMock()
@@ -95,11 +138,19 @@ class AwarenessSettingsValidationUnit(unittest.TestCase):
 class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
     def setUp(self):
         super().setUp()
+        previous_env = os.environ.pop("AWARENESS_ENABLED", None)
+        self.addCleanup(restore_awareness_env, previous_env)
         with patch.dict(os.environ, ORIGIN="https://example.invalid"):
             from app import main as main_mod
 
         self.main = main_mod
-        for module in (main_mod, awareness_api, access, workspace_api):
+        for module in (
+            main_mod,
+            awareness_api,
+            access,
+            workspace_api,
+            collaboration_awareness_ws,
+        ):
             self.patches.enter_context(patch.object(module, "db", self.db))
         self.alice_id = str(uuid.uuid4())
         self.bob_id = str(uuid.uuid4())
@@ -787,6 +838,121 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
         with self.assertRaises(AwarenessError) as disabled:
             disabled_registry.publish(alice_tab_one_note_one, frame(epoch_one, 7))
         self.assertEqual(disabled.exception.code, "awareness_disabled")
+
+    def test_env_gate_controls_settings_get_and_put_dynamically(self):
+        with patch.object(access, "db", lambda: self.db().connection):
+            alice_client, alice_headers = self.client_for(
+                self.alice_id, "csrf-env-gate"
+            )
+            cases = (
+                (None, False),
+                ("", False),
+                ("0", False),
+                ("true", False),
+                ("yes", False),
+                ("2", False),
+                (" 1", False),
+                ("1 ", False),
+                ("1", True),
+            )
+            for value, expected in cases:
+                with self.subTest(value=value), awareness_enabled_env(value):
+                    read = alice_client.get("/api/settings/awareness")
+                    self.assertEqual(read.status_code, 200)
+                    self.assertEqual(
+                        read.json(),
+                        {
+                            "opt_out": False,
+                            "deployment_enabled": expected,
+                            "scope": "editors_only",
+                        },
+                    )
+                    wrote = alice_client.put(
+                        "/api/settings/awareness",
+                        json={"opt_out": False},
+                        headers=alice_headers,
+                    )
+                    self.assertEqual(wrote.status_code, 200)
+                    self.assertEqual(
+                        wrote.json(),
+                        {
+                            "opt_out": False,
+                            "deployment_enabled": expected,
+                            "scope": "editors_only",
+                        },
+                    )
+
+    def test_live_gate_rejects_cross_workspace_direct_share(self):
+        other_workspace = "00000000-0000-4000-8000-0000000000ab"
+        charlie_id = str(uuid.uuid4())
+        cookie = secrets.token_hex(16)
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO workspaces(id,name) VALUES(%s,%s)",
+                (other_workspace, "Other workspace"),
+            )
+            c.execute(
+                "INSERT INTO app_users(id,username,display_name) VALUES(%s,%s,%s)",
+                (charlie_id, "charlie", "Charlie Secret"),
+            )
+            c.execute(
+                "INSERT INTO workspace_members VALUES(%s,%s,'editor')",
+                (other_workspace, charlie_id),
+            )
+            c.execute(
+                "INSERT INTO note_shares(note_id,user_id,role,created_by) "
+                "VALUES(%s,%s,'editor',%s)",
+                (self.nid, charlie_id, self.alice_id),
+            )
+            c.execute(
+                "INSERT INTO sessions(token,csrf,expires,user_id) "
+                "VALUES(%s,%s,now()+interval '1 hour',%s)",
+                (self.main.digest(cookie), "csrf-charlie", charlie_id),
+            )
+        gate = collaboration_awareness_ws.LiveAwarenessGate()
+        session_id = hashlib.sha256(cookie.encode()).hexdigest()
+        with self.db() as c:
+            # A direct share alone would include the note under the wrong
+            # workspace; the gate must require note.workspace_id equality.
+            self.assertIn(
+                self.nid,
+                AccessScope(Principal(charlie_id, other_workspace)).ids(c, "write"),
+            )
+        self.assertIsNone(gate.resolve(cookie, None, self.nid))
+        self.assertIsNone(gate.resolve(cookie, other_workspace.upper(), self.nid))
+        self.assertIsNone(gate.resolve(cookie, other_workspace, self.nid))
+        identity = gate.resolve(cookie, DEFAULT, self.nid)
+        self.assertIsNotNone(identity)
+        assert identity is not None
+        self.assertEqual(identity.workspace_id, DEFAULT)
+        self.assertEqual(identity.note_id, self.nid)
+        forged = collaboration_awareness_ws.ConnectionIdentity(
+            user_id=charlie_id,
+            workspace_id=other_workspace,
+            note_id=self.nid,
+            epoch=identity.epoch,
+            session_id=session_id,
+        )
+        self.assertIsNone(gate.check_connection(forged))
+        self.assertIsNotNone(gate.check_connection(identity))
+        request = dict(
+            tenant_id=collaboration_awareness_ws.TENANT_ID,
+            note_id=self.nid,
+            epoch=identity.epoch,
+            user_id=charlie_id,
+            session_id=session_id,
+            connection_id="aw_test",
+            action="publish",
+        )
+        wrong = gate.authorize(
+            AuthorizationRequest(workspace_id=other_workspace, **request)
+        )
+        self.assertFalse(wrong.allowed)
+        right = gate.authorize(AuthorizationRequest(workspace_id=DEFAULT, **request))
+        self.assertTrue(right.allowed)
+        self.assertTrue(right.can_read)
+        self.assertTrue(right.can_write)
+        self.assertEqual(right.role, "editor")
 
 
 if __name__ == "__main__":

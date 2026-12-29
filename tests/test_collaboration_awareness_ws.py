@@ -10,6 +10,7 @@ import ast
 import asyncio
 import contextlib
 import json
+import os
 import pathlib
 import threading
 import time
@@ -22,6 +23,7 @@ import httpx
 from anyio import CancelScope
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers, QueryParams
 from starlette.websockets import WebSocketDisconnect
 
 from app import awareness_api
@@ -47,11 +49,28 @@ from app.collaboration_awareness_ws import (
 ORIGIN = "https://example.invalid"
 HOST = "example.invalid"
 WORKSPACE = "00000000-0000-4000-8000-000000000010"
+WORKSPACE_UPPER = "00000000-0000-4000-8000-0000000000AB"
 NOTE_1 = "00000000-0000-4000-8000-000000000101"
 NOTE_2 = "00000000-0000-4000-8000-000000000102"
 NOTE_MISSING = "00000000-0000-4000-8000-000000000999"
 EPOCH_1 = "00000000-0000-4000-8000-000000001001"
 EPOCH_2 = "00000000-0000-4000-8000-000000001002"
+
+
+@contextlib.contextmanager
+def awareness_env(value):
+    previous = os.environ.get("AWARENESS_ENABLED")
+    if value is None:
+        os.environ.pop("AWARENESS_ENABLED", None)
+    else:
+        os.environ["AWARENESS_ENABLED"] = value
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("AWARENESS_ENABLED", None)
+        else:
+            os.environ["AWARENESS_ENABLED"] = previous
 
 
 def valid_frame(
@@ -138,12 +157,13 @@ class FakeGate:
             user_id, session_id, workspace_id = session
             if (user_id, session_id) not in self.active_sessions:
                 return None
-            if workspace_header is not None:
-                try:
-                    if str(UUID(workspace_header)) != workspace_id:
-                        return None
-                except ValueError:
+            if workspace_header is None:
+                return None
+            try:
+                if str(UUID(workspace_header)) != workspace_id:
                     return None
+            except ValueError:
+                return None
             if self.grants.get((user_id, workspace_id, note_id)) != "editor":
                 return None
             epoch = self.epochs.get(note_id)
@@ -249,8 +269,10 @@ class FakeGate:
 class AwarenessWebSocketTests(unittest.TestCase):
     def setUp(self) -> None:
         # Ensure the real deployment default is OFF before every test.
+        previous_env = os.environ.pop("AWARENESS_ENABLED", None)
+        self.addCleanup(self._restore_env, previous_env)
         self.assertFalse(awareness_ws.deployment_enabled())
-        self.assertFalse(awareness_api.DEPLOYMENT_ENABLED)
+        self.assertFalse(awareness_api.deployment_enabled())
         self.gate = FakeGate()
         self.gate.add_session("alice-1", "user-alice", "sess-alice-1")
         self.gate.add_session("alice-2", "user-alice", "sess-alice-1b")
@@ -287,6 +309,12 @@ class AwarenessWebSocketTests(unittest.TestCase):
         self.client = self.client_context.__enter__()
         self.addCleanup(self.client_context.__exit__, None, None, None)
 
+    def _restore_env(self, previous):
+        if previous is None:
+            os.environ.pop("AWARENESS_ENABLED", None)
+        else:
+            os.environ["AWARENESS_ENABLED"] = previous
+
     # -- helpers ---------------------------------------------------------
 
     def connect(self, cookie: str, note_id: str = NOTE_1, **overrides):
@@ -300,7 +328,9 @@ class AwarenessWebSocketTests(unittest.TestCase):
         protocol = overrides.pop("protocol", AWARENESS_PROTOCOL)
         if protocol is None:
             headers.pop("Sec-WebSocket-Protocol", None)
-        path = overrides.pop("path", f"/api/notes/{note_id}/awareness/ws")
+        path = overrides.pop(
+            "path", f"/api/notes/{note_id}/awareness/ws?workspace={WORKSPACE}"
+        )
         return self.client.websocket_connect(
             path,
             headers=headers,
@@ -415,6 +445,113 @@ class AwarenessWebSocketTests(unittest.TestCase):
                 socket.receive_json()
         self.assertEqual(ctx.exception.code, CLOSE_AWARENESS_DISABLED)
         self.assertEqual(self.gate.resolve_calls, calls_before)
+        self.assertEqual(self.runtime.connections, {})
+        self.assert_registry_clean()
+
+    def test_env_deployment_flag_literal_one_controls_handshake(self):
+        cases = (
+            (None, False),
+            ("", False),
+            ("0", False),
+            ("true", False),
+            ("yes", False),
+            ("2", False),
+            (" 1", False),
+            ("1 ", False),
+            ("1", True),
+        )
+        headers = {
+            "Origin": ORIGIN,
+            "Host": HOST,
+            "Cookie": "__Host-wiki=alice-1",
+            "Sec-WebSocket-Protocol": AWARENESS_PROTOCOL,
+        }
+        path = f"/api/notes/{NOTE_1}/awareness/ws?workspace={WORKSPACE}"
+        for value, expected in cases:
+            with self.subTest(value=value):
+                gate = FakeGate()
+                gate.add_session("alice-1", "user-alice", "sess-alice-1")
+                gate.grant("user-alice", NOTE_1, "editor")
+                app = FastAPI()
+                with awareness_env(value):
+                    runtime = register_awareness_ws(
+                        app,
+                        ORIGIN,
+                        gate=gate,
+                        revalidate_seconds=10.0,
+                        send_timeout=1.0,
+                    )
+                    with TestClient(app, base_url=ORIGIN) as client:
+                        if expected:
+                            with client.websocket_connect(
+                                path,
+                                headers=headers,
+                                subprotocols=[AWARENESS_PROTOCOL],
+                            ) as socket:
+                                message = socket.receive_json()
+                            self.assertEqual(message["type"], "awareness_snapshot")
+                            self.assertGreaterEqual(gate.resolve_calls, 1)
+                        else:
+                            with self.assertRaises(WebSocketDisconnect) as ctx:
+                                with client.websocket_connect(
+                                    path,
+                                    headers=headers,
+                                    subprotocols=[AWARENESS_PROTOCOL],
+                                ) as socket:
+                                    socket.receive_json()
+                            self.assertEqual(ctx.exception.code, CLOSE_AWARENESS_DISABLED)
+                            self.assertEqual(gate.resolve_calls, 0)
+                            self.assertEqual(runtime.connections, {})
+                            self.assertEqual(runtime.registry.active_count(), 0)
+
+    def test_workspace_selector_accepts_query_or_header_and_rejects_invalid(self):
+        with self.connect("alice-1") as socket:
+            self.expect_snapshot(socket)
+        no_query = f"/api/notes/{NOTE_1}/awareness/ws"
+        with self.connect(
+            "alice-1", path=no_query, headers={"X-Workspace-Id": WORKSPACE}
+        ) as socket:
+            self.expect_snapshot(socket)
+        self.wait_until(
+            lambda: self.runtime.connections == {} and self.registry_maps_clean()
+        )
+        resolve_before = self.gate.resolve_calls
+        rejected = (
+            {"path": no_query},
+            {
+                "path": f"{no_query}?workspace={WORKSPACE}",
+                "headers": {"X-Workspace-Id": WORKSPACE},
+            },
+            {"path": f"{no_query}?workspace={WORKSPACE}&workspace={WORKSPACE}"},
+            {"path": f"{no_query}?workspace={WORKSPACE}&workspace={WORKSPACE_UPPER.lower()}"},
+            {"path": f"{no_query}?workspace={WORKSPACE}&debug=1"},
+            {"path": f"{no_query}?debug=1", "headers": {"X-Workspace-Id": WORKSPACE}},
+            {"path": f"{no_query}?workspace=not-a-uuid"},
+            {"path": f"{no_query}?workspace="},
+            {"path": f"{no_query}?workspace={WORKSPACE_UPPER}"},
+            {"path": f"{no_query}?WORKSPACE={WORKSPACE}"},
+            {"path": no_query, "headers": {"X-Workspace-Id": ""}},
+            {"path": no_query, "headers": {"X-Workspace-Id": "not-a-uuid"}},
+            {"path": no_query, "headers": {"X-Workspace-Id": WORKSPACE_UPPER}},
+        )
+        for overrides in rejected:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(WebSocketDisconnect) as ctx:
+                    with self.connect("alice-1", **overrides) as socket:
+                        socket.receive_json()
+                self.assertEqual(ctx.exception.code, CLOSE_POLICY_VIOLATION)
+        self.assertEqual(self.gate.resolve_calls, resolve_before)
+        self.assertIsNone(
+            awareness_ws._workspace_selector(
+                QueryParams(),
+                Headers(
+                    raw=[
+                        (b"x-workspace-id", WORKSPACE.encode()),
+                        (b"x-workspace-id", WORKSPACE.encode()),
+                    ]
+                ),
+            )
+        )
         self.assertEqual(self.runtime.connections, {})
         self.assert_registry_clean()
 
@@ -809,8 +946,8 @@ class AwarenessWebSocketTests(unittest.TestCase):
                 statements.append(sql)
                 if "FROM sessions s JOIN app_users u" in sql:
                     return FakeResult({"user_id": "user-alice"})
-                if "SELECT workspace_id FROM workspace_members" in sql:
-                    return FakeResult({"workspace_id": WORKSPACE})
+                if "SELECT 1 FROM notes WHERE id=%s AND workspace_id=%s" in sql:
+                    return FakeResult({"exists": 1})
                 if "FROM collaboration_documents" in sql:
                     return FakeResult({"epoch": EPOCH_1})
                 if "FROM user_awareness_preferences" in sql:
@@ -819,7 +956,13 @@ class AwarenessWebSocketTests(unittest.TestCase):
 
         gate = awareness_ws.LiveAwarenessGate()
         with patch.object(awareness_ws, "db", lambda: FakeConn()):
-            identity = gate.resolve("synthetic-cookie", None, NOTE_1)
+            before = len(statements)
+            self.assertIsNone(gate.resolve("synthetic-cookie", None, NOTE_1))
+            self.assertIsNone(
+                gate.resolve("synthetic-cookie", WORKSPACE_UPPER, NOTE_1)
+            )
+            self.assertEqual(len(statements), before)
+            identity = gate.resolve("synthetic-cookie", WORKSPACE, NOTE_1)
             self.assertIsNone(identity)
             decision = gate.authorize(
                 AuthorizationRequest(
@@ -835,6 +978,16 @@ class AwarenessWebSocketTests(unittest.TestCase):
             )
             self.assertFalse(decision.allowed)
         self.assertTrue(statements)
+        self.assertTrue(
+            any(
+                "SELECT 1 FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted"
+                in sql
+                for sql in statements
+            )
+        )
+        self.assertFalse(
+            any("SELECT workspace_id FROM workspace_members" in sql for sql in statements)
+        )
         for sql in statements:
             self.assertNotIn("pg_advisory_xact_lock", sql)
             self.assertNotIn("INSERT ", sql.upper())
@@ -846,10 +999,10 @@ class MockSocket:
     """Deterministic in-process WebSocket ASGI peer for concurrency tests."""
 
     def __init__(self, cookie: str) -> None:
-        self.headers = {"origin": ORIGIN, "host": HOST}
+        self.headers = Headers({"origin": ORIGIN, "host": HOST})
         self.cookies = {"__Host-wiki": cookie}
         self.scope = {"subprotocols": [AWARENESS_PROTOCOL]}
-        self.query_params: dict = {}
+        self.query_params = QueryParams({"workspace": WORKSPACE})
         self.incoming: asyncio.Queue = asyncio.Queue()
         self.outgoing: asyncio.Queue = asyncio.Queue()
         self.accepted = False
@@ -921,6 +1074,7 @@ class _StoreConn:
 
 class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
+        self.previous_awareness_env = os.environ.pop("AWARENESS_ENABLED", None)
         self.gate = FakeGate()
         self.gate.add_session("alice-1", "user-alice", "sess-alice-1")
         self.gate.add_session("alice-2", "user-alice", "sess-alice-1b")
@@ -969,6 +1123,10 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
                 except Exception:
                     pass
+        if self.previous_awareness_env is None:
+            os.environ.pop("AWARENESS_ENABLED", None)
+        else:
+            os.environ["AWARENESS_ENABLED"] = self.previous_awareness_env
 
     async def wait_until(self, predicate, timeout: float = 2.0) -> None:
         deadline = time.monotonic() + timeout
@@ -1140,7 +1298,7 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 yield update
 
     async def test_default_off_runtime_tracks_settings_through_live_subscription(self):
-        with patch.object(awareness_api, "DEPLOYMENT_ENABLED", False):
+        with awareness_env(None):
             self.mount_runtime()
             async with (
                 self.alice_settings() as update,
@@ -1158,14 +1316,14 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIs(self.registry.config.enabled, enabled)
 
                 await check_flag(False)
-                awareness_api.DEPLOYMENT_ENABLED = True
+                os.environ["AWARENESS_ENABLED"] = "1"
                 alice, task, snapshot = await self.connect_and_snapshot("alice-1")
                 self.assertEqual(snapshot["seq"], 0)
                 await check_flag(True)
                 alice.send_text(json.dumps(valid_frame()))
                 self.assertEqual((await alice.recv_json())["action"], "upsert")
 
-                awareness_api.DEPLOYMENT_ENABLED = False
+                os.environ["AWARENESS_ENABLED"] = "0"
                 await check_flag(False)
                 alice.send_text(json.dumps(valid_frame(clock=2)))
                 await asyncio.wait_for(task, 1)
@@ -1176,6 +1334,26 @@ class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(rejected.accepted)
                 self.assertEqual(rejected.closed_code, CLOSE_AWARENESS_DISABLED)
                 self.assert_registry_clean()
+
+    async def test_duplicate_workspace_headers_rejected_before_accept(self):
+        socket = MockSocket("alice-1")
+        socket.headers = Headers(
+            raw=[
+                (b"origin", ORIGIN.encode()),
+                (b"host", HOST.encode()),
+                (b"x-workspace-id", WORKSPACE.encode()),
+                (b"x-workspace-id", WORKSPACE.encode()),
+            ]
+        )
+        socket.query_params = QueryParams()
+        before = self.gate.resolve_calls
+        socket, task = await self.connect("alice-1", socket=socket)
+        await asyncio.wait_for(task, 1)
+        self.assertFalse(socket.accepted)
+        self.assertEqual(socket.closed_code, CLOSE_POLICY_VIOLATION)
+        self.assertEqual(self.gate.resolve_calls, before)
+        self.assertEqual(self.runtime.connections, {})
+        self.assert_registry_clean()
 
     async def test_prepared_join_snapshot_excludes_purged_participant(self):
         alice, _, _ = await self.connect_and_snapshot("alice-1")
