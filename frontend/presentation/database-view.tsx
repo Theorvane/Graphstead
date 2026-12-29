@@ -85,6 +85,7 @@ type MutationResult = {
   dbRev?: number;
 };
 type SaveState = {
+  pageRowId?: string;
   state: "idle" | "saving" | "saved" | "rejected" | "refresh-failed";
   message?: string;
 };
@@ -383,6 +384,7 @@ function CellEditor({
   const [dirty, setDirty] = useState(false);
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
   const [error, setError] = useState<string | null>(null);
+  const [capNoticeDismissed, setCapNoticeDismissed] = useState(false);
   const inFlight = useRef<Promise<boolean> | null>(null);
   const inFlightValueRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const queuedRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
@@ -436,6 +438,7 @@ function CellEditor({
     setDirty(false);
     setStatus("idle");
     setError(null);
+    setCapNoticeDismissed(false);
   }, [resetToken]);
   // Synchronize before an unlocked sibling can receive its next input.
   React.useLayoutEffect(() => {
@@ -626,33 +629,49 @@ function CellEditor({
     );
   } else if (multiToggle) {
     control = (
-      <span className="db-pill-row db-multi-options" role="group" aria-label={prop.name}>
-        {multiOptions.map((opt) => {
-          const isSelected = selected.includes(opt.value);
-          const atCap = !isSelected && selected.length >= MAX_MULTI_SELECT;
-          return (
-            <label key={opt.value} className="db-check-inline">
-              <input
-                type="checkbox"
-                checked={isSelected}
-                disabled={disabled || atCap}
-                onChange={(e) => {
-                  const next = e.target.checked
-                    ? [...selected, opt.value]
-                    : selected.filter((v) => v !== opt.value);
-                  captureOrigin();
-                  latestDraftRef.current = next;
-                  setSelected(next);
-                  setDirty(true);
-                  setStatus("idle");
-                  void commitValue(next);
-                }}
-              />
-              <span>{opt.value}</span>
-            </label>
-          );
-        })}
-      </span>
+      <>
+        <span className="db-pill-row db-multi-options" role="group" aria-label={prop.name}>
+          {multiOptions.map((opt) => {
+            const isSelected = selected.includes(opt.value);
+            const atCap = !isSelected && selected.length >= MAX_MULTI_SELECT;
+            return (
+              <label key={opt.value} className="db-check-inline">
+                <input
+                  type="checkbox"
+                  checked={isSelected}
+                  disabled={disabled || atCap}
+                  onChange={(e) => {
+                    const next = e.target.checked
+                      ? [...selected, opt.value]
+                      : selected.filter((v) => v !== opt.value);
+                    if (next.length < MAX_MULTI_SELECT) setCapNoticeDismissed(false);
+                    captureOrigin();
+                    latestDraftRef.current = next;
+                    setSelected(next);
+                    setDirty(true);
+                    setStatus("idle");
+                    void commitValue(next);
+                  }}
+                />
+                <span>{opt.value}</span>
+              </label>
+            );
+          })}
+        </span>
+        {selected.length >= MAX_MULTI_SELECT && !capNoticeDismissed && (
+          <span className="db-multi-cap" role="status" aria-live="polite">
+            <span>{t("database.multiSelectCap", { max: MAX_MULTI_SELECT })}</span>
+            <button
+              type="button"
+              className="db-multi-cap-dismiss"
+              aria-label={t("common.close")}
+              onClick={() => setCapNoticeDismissed(true)}
+            >
+              <Icon name="x" />
+            </button>
+          </span>
+        )}
+      </>
     );
   } else {
     control = (
@@ -1008,7 +1027,6 @@ function BoardQuickAdd({
   return (
     <form
       className="db-board-add-form"
-      style={{ display: "flex", flexDirection: "column", gap: 4 }}
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -1017,8 +1035,8 @@ function BoardQuickAdd({
       <input
         type="text"
         className="field db-board-add-input"
-        aria-label={`${t("database.newRow")} ${label}`}
-        placeholder={`+ ${t("database.newRow")}`}
+        aria-label={`${t("database.newTask")} ${label}`}
+        placeholder={`+ ${t("database.newTask")}`}
         value={draft}
         disabled={disabled || busy}
         onChange={(e) => setDraft(e.target.value)}
@@ -1034,9 +1052,10 @@ function BoardQuickAdd({
       <button
         type="submit"
         className="btn line db-board-add"
+        aria-label={`${t("database.newTask")} ${label}`}
         disabled={disabled || busy || !draft.trim()}
       >
-        + {t("database.newRow")}
+        + {t("database.newTask")}
       </button>
       {error && (
         <span className="db-inline-error" role="alert">
@@ -1854,6 +1873,13 @@ function ColumnResizer({
 
 const BOARD_DRAG_TYPE = "application/x-graphstead-database-row";
 
+export type RowPageOrigin = {
+  databaseId: string | null;
+  workspaceId: string | null;
+  epoch: number;
+  hasConflict: () => boolean;
+};
+
 type ConfirmRequest =
   | { kind: "deleteDatabase" }
   | { kind: "deleteRow"; rowId: string }
@@ -1885,6 +1911,8 @@ export function DatabaseView({
   onReload,
   onDeleteDatabase,
   onOpenRowPage,
+  captureRowPageOrigin,
+  isRowPageOriginCurrent,
   onNotify,
 }: {
   api: WikiClient;
@@ -1896,7 +1924,9 @@ export function DatabaseView({
   initialQuery?: string;
   onReload: (dbId: string, page?: number) => Promise<DatabaseDetail | null | void>;
   onDeleteDatabase: (dbId: string, expected: { rev: number; content_rev: number }) => Promise<void>;
-  onOpenRowPage: (noteId: string) => Promise<void>;
+  onOpenRowPage: (noteId: string, origin: RowPageOrigin) => Promise<void>;
+  captureRowPageOrigin: (hasConflict: () => boolean) => RowPageOrigin;
+  isRowPageOriginCurrent: (origin: RowPageOrigin) => boolean;
   onNotify: (msg: string) => void;
 }) {
   const { t } = useTranslation();
@@ -1936,6 +1966,7 @@ export function DatabaseView({
 
   const [saveState, setSaveState] = useState<SaveState>({ state: "idle" });
   const [conflict, setConflict] = useState<{ message: string } | null>(null);
+  const conflictRef = useRef<{ message: string } | null>(null);
   const [resetToken, setResetToken] = useState(0);
   const [acknowledgedCells, setAcknowledgedCells] = useState<Map<string, AcknowledgedCell>>(
     () => new Map(),
@@ -2023,11 +2054,14 @@ export function DatabaseView({
   const [inspectorRowId, setInspectorRowId] = useState<string | null>(null);
   const [inspectorSnapshot, setInspectorSnapshot] = useState<DatabaseRow | null>(null);
   const [inspectorTitle, setInspectorTitle] = useState("");
-  const [linkStatus, setLinkStatus] = useState<
-    Record<string, "available" | "unavailable" | "none">
-  >({});
-  const [linkWarning, setLinkWarning] = useState<string | null>(null);
-  const [createPageError, setCreatePageError] = useState<string | null>(null);
+  const [linkStatus, setLinkStatus] = useState<Record<string, { noteId: string } | "unavailable">>(
+    {},
+  );
+  const [pageFeedback, setPageFeedback] = useState<{
+    rowId: string;
+    message: string;
+    warning?: boolean;
+  } | null>(null);
   const [createPageBusy, setCreatePageBusy] = useState(false);
   const [openPageBusy, setOpenPageBusy] = useState(false);
   const pendingCellsRef = useRef(new Set<string>());
@@ -2202,7 +2236,9 @@ export function DatabaseView({
 
   function handleConflict(error: unknown) {
     const message = dbErrorText(error);
-    setConflict({ message });
+    const next = { message };
+    conflictRef.current = next;
+    setConflict(next);
     setSaveState({ state: "rejected", message });
     void refreshAfterConflict();
   }
@@ -2993,19 +3029,18 @@ export function DatabaseView({
     : null;
   const inspectorRow = liveInspectorRow ?? inspectorSnapshot;
   const effectiveInspectorRow = inspectorRow;
+  const showSaveState =
+    saveState.state !== "idle" &&
+    (!saveState.pageRowId || !inspectorRowId || saveState.pageRowId === inspectorRowId);
 
   function openInspector(row: DatabaseRow) {
     setInspectorRowId(row.id);
     setInspectorSnapshot(row);
     setInspectorTitle(row.title);
-    setLinkWarning(null);
-    setCreatePageError(null);
   }
   function closeInspector() {
     setInspectorRowId(null);
     setInspectorSnapshot(null);
-    setLinkWarning(null);
-    setCreatePageError(null);
   }
   useEffect(() => {
     if (inspectorRow) setInspectorTitle(inspectorRow.title);
@@ -3024,7 +3059,7 @@ export function DatabaseView({
 
   const getLinkStatus = (row: DatabaseRow): "available" | "unavailable" | "none" => {
     const explicit = linkStatus[row.id];
-    if (explicit) return explicit;
+    if (explicit) return explicit === "unavailable" ? explicit : "available";
     return row.note_id ? "available" : "none";
   };
 
@@ -3039,37 +3074,76 @@ export function DatabaseView({
     return results.every(Boolean);
   }
 
+  function reportPageFailure(row: DatabaseRow, message: string, warning = false) {
+    setPageFeedback({ rowId: row.id, message, warning });
+    const title = resolveRow(row.id)?.title ?? row.title;
+    setSaveState({ state: "rejected", pageRowId: row.id, message: `${title} — ${message}` });
+  }
+
   async function openLinkedPage(row: DatabaseRow) {
     if (openPageBusy || createPageBusy) return;
+    setPageFeedback(null);
+    if (saveState.pageRowId) setSaveState({ state: "idle" });
     if (conflict !== null) {
-      setCreatePageError(t("database.conflictDescription"));
+      setPageFeedback({ rowId: row.id, message: t("database.conflictDescription") });
       return;
     }
     if (getLinkStatus(row) === "unavailable") {
-      setLinkWarning(t("database.linkedPageUnavailable"));
+      setPageFeedback({
+        rowId: row.id,
+        message: t("database.linkedPageUnavailable"),
+        warning: true,
+      });
       return;
     }
+    const origin = captureRowPageOrigin(() => conflictRef.current !== null);
     setOpenPageBusy(true);
-    setCreatePageError(null);
     try {
       const flushed = await flushPendingForRow(row.id);
-      if (flushed) await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
       if (!flushed) {
-        setCreatePageError(t("database.pendingEditsBlocked"));
+        setPageFeedback({ rowId: row.id, message: t("database.pendingEditsBlocked") });
+        return;
+      }
+      const settled = await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
+      let failedMessage: string | null = null;
+      for (const result of settled) {
+        if (result.status === "rejected") {
+          failedMessage = dbErrorText(result.reason);
+        } else {
+          const value = result.value;
+          if (
+            value &&
+            typeof value === "object" &&
+            "ok" in value &&
+            (value as { ok?: unknown }).ok === false
+          ) {
+            failedMessage = (value as { message?: string }).message || t("errors.requestFailed");
+          }
+        }
+      }
+      if (failedMessage) {
+        setPageFeedback({ rowId: row.id, message: failedMessage });
         return;
       }
       const latest = resolveRow(row.id) ?? row;
-      const noteId = latest.note_id ?? row.note_id;
+      const link = linkStatus[row.id];
+      const noteId =
+        latest.note_id ?? row.note_id ?? (link && link !== "unavailable" ? link.noteId : null);
       if (!noteId) {
         setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
-        setLinkWarning(t("database.linkedPageUnavailable"));
+        setPageFeedback({
+          rowId: row.id,
+          message: t("database.linkedPageUnavailable"),
+          warning: true,
+        });
         return;
       }
-      await onOpenRowPage(noteId);
+      await onOpenRowPage(noteId, origin);
     } catch (error) {
-      const message = dbErrorText(error);
-      setCreatePageError(message);
-      setSaveState({ state: "rejected", message });
+      if (!isRowPageOriginCurrent(origin)) return;
+      reportPageFailure(row, dbErrorText(error));
     } finally {
       setOpenPageBusy(false);
     }
@@ -3077,28 +3151,58 @@ export function DatabaseView({
 
   async function createLinkedPage(row: DatabaseRow) {
     if (!canEdit) return;
+    setPageFeedback(null);
+    if (saveState.pageRowId) setSaveState({ state: "idle" });
     if (conflict !== null) {
-      setCreatePageError(t("database.conflictDescription"));
+      setPageFeedback({ rowId: row.id, message: t("database.conflictDescription") });
       return;
     }
     const check = titleValidation(inspectorTitle);
     if (!check.ok) {
-      setCreatePageError(titleErrorMessage);
+      setPageFeedback({
+        rowId: row.id,
+        message: titleErrorMessage ?? t("database.titleInvalidEmpty"),
+      });
       return;
     }
+    const origin = captureRowPageOrigin(() => conflictRef.current !== null);
+    let pageLinked = false;
     setCreatePageBusy(true);
-    setCreatePageError(null);
-    setLinkWarning(null);
     try {
       const flushed = await flushPendingForRow(row.id);
-      if (flushed) await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
       if (!flushed) {
-        setCreatePageError(t("database.pendingEditsBlocked"));
+        setPageFeedback({ rowId: row.id, message: t("database.pendingEditsBlocked") });
+        return;
+      }
+      const settled = await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
+      let failedMessage: string | null = null;
+      for (const result of settled) {
+        if (result.status === "rejected") {
+          failedMessage = dbErrorText(result.reason);
+        } else {
+          const value = result.value;
+          if (
+            value &&
+            typeof value === "object" &&
+            "ok" in value &&
+            (value as { ok?: unknown }).ok === false
+          ) {
+            failedMessage = (value as { message?: string }).message || t("errors.requestFailed");
+          }
+        }
+      }
+      if (failedMessage) {
+        setPageFeedback({ rowId: row.id, message: failedMessage });
         return;
       }
       const latest = resolveRow(row.id) ?? row;
       if (!titleValidation(latest.title).ok) {
-        setCreatePageError(titleErrorMessage ?? t("database.titleInvalidEmpty"));
+        setPageFeedback({
+          rowId: row.id,
+          message: titleErrorMessage ?? t("database.titleInvalidEmpty"),
+        });
         return;
       }
       setSaveState({ state: "saving", message: t("database.savingState") });
@@ -3112,25 +3216,31 @@ export function DatabaseView({
           },
         },
       );
-      setLinkStatus((prev) => ({ ...prev, [row.id]: "available" }));
+      if (!isRowPageOriginCurrent(origin)) return;
+      pageLinked = true;
+      setLinkStatus((prev) => ({ ...prev, [row.id]: { noteId: res.note_id } }));
       try {
         const fresh = await onReload(database.id, detail.page);
         if (fresh) applyFresh(fresh);
       } catch {}
+      if (!isRowPageOriginCurrent(origin)) return;
       setSaveState({ state: "saved", message: t("common.saved") });
-      await onOpenRowPage(res.note_id);
+      await onOpenRowPage(res.note_id, origin);
     } catch (error) {
+      if (!isRowPageOriginCurrent(origin)) return;
+      if (pageLinked) {
+        reportPageFailure(row, t("database.linkedPageOpenFailed", { message: dbErrorText(error) }));
+        return;
+      }
       const raw = rawError(error);
       if (errorStatus(error) === 409 && raw === "linked_page_unavailable") {
         setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
-        setLinkWarning(t("database.linkedPageUnavailable"));
-        setSaveState({ state: "rejected", message: t("database.linkedPageUnavailable") });
+        reportPageFailure(row, t("database.linkedPageUnavailable"), true);
       } else if (isConflict(error)) {
         handleConflict(error);
-        setCreatePageError(dbErrorText(error));
+        setPageFeedback({ rowId: row.id, message: dbErrorText(error) });
       } else {
-        setCreatePageError(dbErrorText(error));
-        setSaveState({ state: "rejected", message: dbErrorText(error) });
+        reportPageFailure(row, dbErrorText(error));
       }
     } finally {
       setCreatePageBusy(false);
@@ -3994,7 +4104,7 @@ export function DatabaseView({
                   <Icon name="more" />
                 </Menu.Trigger>
                 <Menu.Portal>
-                  <Menu.Content className="pop" align="end" sideOffset={4}>
+                  <Menu.Content className="pop db-header-menu" align="end" sideOffset={4}>
                     <Menu.Item className="it" onSelect={() => setPropManagerOpen(true)}>
                       {t("database.manageProperties")}
                     </Menu.Item>
@@ -4016,7 +4126,7 @@ export function DatabaseView({
         </div>
         {database.description && <p className="db-description">{database.description}</p>}
         {!canEdit && <p className="db-readonly-notice">{t("database.readOnlyNotice")}</p>}
-        {(saveState.state !== "idle" || conflict) && (
+        {(showSaveState || conflict) && (
           <div className="db-status-bar">
             <div
               className={`db-save-state ${conflict ? "rejected" : saveState.state}`}
@@ -4074,6 +4184,7 @@ export function DatabaseView({
                 type="button"
                 className="btn pri"
                 onClick={() => {
+                  conflictRef.current = null;
                   setConflict(null);
                   rowAckChainRef.current.clear();
                   viewsBaseRevRef.current = null;
@@ -4104,6 +4215,7 @@ export function DatabaseView({
                 type="button"
                 className="btn line"
                 onClick={() => {
+                  conflictRef.current = null;
                   setConflict(null);
                   rowAckChainRef.current.clear();
                   viewsBaseRevRef.current = null;
@@ -4150,7 +4262,7 @@ export function DatabaseView({
                   {t("database.viewActions")} ▾
                 </Menu.Trigger>
                 <Menu.Portal>
-                  <Menu.Content className="pop" align="end" sideOffset={4}>
+                  <Menu.Content className="pop db-view-menu" align="end" sideOffset={4}>
                     <Menu.Item className="it" onSelect={openNewViewDialog}>
                       {t("database.saveAsNewView")}
                     </Menu.Item>
@@ -4897,7 +5009,7 @@ export function DatabaseView({
                               {canEdit && (
                                 <select
                                   className="field db-card-move"
-                                  aria-label="Move to column"
+                                  aria-label={t("database.moveToColumn")}
                                   value={currentLane}
                                   disabled={
                                     conflict !== null ||
@@ -5342,17 +5454,16 @@ export function DatabaseView({
                           : t("database.linkNone")}
                     </b>
                   </div>
-                  {getLinkStatus(effectiveInspectorRow) === "available" &&
-                    effectiveInspectorRow.note_id && (
-                      <button
-                        type="button"
-                        className="btn pri"
-                        disabled={openPageBusy || createPageBusy || conflict !== null}
-                        onClick={() => void openLinkedPage(effectiveInspectorRow)}
-                      >
-                        {t("database.openLinkedPage")}
-                      </button>
-                    )}
+                  {getLinkStatus(effectiveInspectorRow) === "available" && (
+                    <button
+                      type="button"
+                      className="btn pri"
+                      disabled={openPageBusy || createPageBusy || conflict !== null}
+                      onClick={() => void openLinkedPage(effectiveInspectorRow)}
+                    >
+                      {t("database.openLinkedPage")}
+                    </button>
+                  )}
                   {canEdit &&
                     !effectiveInspectorRow.note_id &&
                     getLinkStatus(effectiveInspectorRow) === "none" && (
@@ -5377,14 +5488,12 @@ export function DatabaseView({
                         )}
                       </>
                     )}
-                  {linkWarning && (
-                    <div className="db-link-warning" role="alert">
-                      {linkWarning}
-                    </div>
-                  )}
-                  {createPageError && (
-                    <div className="db-inline-error" role="alert">
-                      {createPageError}
+                  {pageFeedback?.rowId === effectiveInspectorRow.id && (
+                    <div
+                      className={pageFeedback.warning ? "db-link-warning" : "db-inline-error"}
+                      role="alert"
+                    >
+                      {pageFeedback.message}
                     </div>
                   )}
                 </div>
