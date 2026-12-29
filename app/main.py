@@ -568,3 +568,5 @@ app.add_middleware(PolicyBoundary)
 
 from .collaboration_transport import install as install_collaboration
 install_collaboration(app,ORIGIN,current,write_guard)
+from .collaboration_awareness_ws import register_awareness_ws
+register_awareness_ws(app,ORIGIN)
