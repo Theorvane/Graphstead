@@ -301,6 +301,11 @@ try {
   check("raw unsupported segments mount editable source immediately", await page.locator("#blocks .raw-segment textarea").count() >= 2);
   check("raw segments keep the preserved-source hint and no Edit/Done swap", await page.locator("#blocks .raw-segment .raw-hint").first().textContent().then((text) => text.includes("Raw source preserved")) && await page.locator("#blocks .raw-segment").first().locator("button", { hasText: /^Edit$/ }).count() === 0);
   check("raw segments keep sanitized link previews without raw HTML execution", await page.locator("#blocks .raw-segment .raw-preview a").count() >= 1);
+  await page.locator("#blocks .cm-content .cm-line").last().click();
+  await page.keyboard.press("End");
+  await page.keyboard.type(" // live");
+  await page.waitForFunction(() => window.wikiFlushBlock?.().includes("const value = 1; // live"));
+  check("live code blocks remain editable after permission refresh", await page.locator("#blocks .cm-content").textContent().then((text) => text.includes("// live")));
 
   // 2. Overflow/page-actions raw access, synchronous flush, legacy opt-out.
   await freshBlank();

@@ -5754,7 +5754,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       sourceEditor
                     ) : (
                       <Blocks
-                        key={note.id || "new"}
+                        key={`${note.id || "new"}:${canEditNote ? "edit" : "read"}`}
                         documentKey={note.id || "new"}
                         raw={raw}
                         setRaw={setRaw}
