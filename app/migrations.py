@@ -491,3 +491,36 @@ CREATE INDEX IF NOT EXISTS knowledge_adoption_confirmations_target
   ON knowledge_adoption_confirmations(workspace_id, target_note_id, committed_at DESC);
 INSERT INTO schema_migrations(version) VALUES (36) ON CONFLICT DO NOTHING;
 """)
+    if 37 not in done:
+        c.execute("""
+SELECT pg_advisory_xact_lock(1737001);
+CREATE TABLE IF NOT EXISTS voice_settings(
+  workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+  enabled boolean NOT NULL DEFAULT false,
+  base_url text NOT NULL DEFAULT '' CHECK(length(base_url) <= 2048),
+  model text NOT NULL DEFAULT '' CHECK(model='' OR model ~ '^[A-Za-z0-9_./:-]{1,128}$'),
+  language text NOT NULL DEFAULT 'auto' CHECK(language IN ('auto','ko','en')),
+  api_key_ciphertext text NOT NULL DEFAULT '' CHECK(api_key_ciphertext='' OR api_key_ciphertext LIKE 'enc:v1:%'),
+  api_key_version int CHECK(api_key_version IS NULL OR api_key_version >= 1),
+  api_key_key_id text NOT NULL DEFAULT '' CHECK(api_key_key_id='' OR api_key_key_id ~ '^sha256:[0-9a-f]{16}$'),
+  api_key_present boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES app_users(id) ON DELETE SET NULL,
+  CHECK ((api_key_present AND api_key_ciphertext<>'' AND api_key_version IS NOT NULL
+          AND api_key_key_id<>'' AND base_url<>'' AND model<>'')
+      OR (NOT api_key_present AND api_key_ciphertext='' AND api_key_version IS NULL
+          AND api_key_key_id='')),
+  CHECK (NOT enabled OR api_key_present)
+);
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed' AND tgrelid='voice_settings'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed BEFORE INSERT OR UPDATE OR DELETE ON voice_settings
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+END $$;
+INSERT INTO schema_migrations(version) VALUES (37) ON CONFLICT DO NOTHING;
+""")
