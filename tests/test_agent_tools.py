@@ -1645,6 +1645,21 @@ class AgentTools(unittest.TestCase):
                         'message': "Unsupported role 'system' (supported roles: user, assistant, tool).",
                     }
                 }),
+                ('tools_arent_disabled', {
+                    'error': {
+                        'message': "Tools aren't disabled.",
+                    }
+                }),
+                ('tools_are_not_disabled', {
+                    'error': {
+                        'message': 'Tools are not disabled.',
+                    }
+                }),
+                ('tools_arent_unavailable', {
+                    'error': {
+                        'message': "Tools aren't unavailable.",
+                    }
+                }),
             )
             for err_label, err_obj in unrelated_errors:
                 with self.subTest(route_unrelated=err_label, kind=kind):
@@ -1659,11 +1674,14 @@ class AgentTools(unittest.TestCase):
                     self.assertIn(expected_key, calls[0][1])
                     self.assertTrue(calls[0][1].get('tools'))
                     self.assertNotIn(secret_note_body, json.dumps(calls[0][1]))
-            # Explicit tools_unsupported code makes 2 POSTs: first with tools, second tool-less.
+            # Explicit tools_unsupported code and direct capability phrases make 2 POSTs: first with tools, second tool-less.
             for err_label, err_bytes in (
                 ('definitive_400', unsupported),
                 ('definitive_400_period', unsupported_period),
                 ('structured_tools_unsupported', structured_unsupported),
+                ('tools_arent_supported', json.dumps({'error': {'message': "Tools aren't supported."}}).encode()),
+                ('tool_calling_not_supported', json.dumps({'error': {'message': 'Tool calling is not supported.'}}).encode()),
+                ('tool_calling_disabled', json.dumps({'error': {'message': 'Tool calling is disabled.'}}).encode()),
             ):
                 with self.subTest(route_fallback=err_label, kind=kind):
                     calls = run_route(cfg, 400, err_bytes, fallback_ok=True)

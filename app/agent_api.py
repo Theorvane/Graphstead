@@ -581,16 +581,18 @@ _NESTED_TOOL_PARAM_RE = re.compile(
     r'.{0,40}(?:parameter|value|argument)?\s*[:=]?\s*(?:tools?|functions?)\s*(?:\[[0-9]+\]|\.)[a-z0-9_.\[\]-]+)'
 )
 _TOOL_KW = (
-    r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|function[ _-]?calling|functions?)'
+    r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|(?:tool|function)[ _-]?calling|functions?)'
     r'(?![A-Za-z0-9_-])(?!\s*(?:\[|\.[A-Za-z0-9_]))'
 )
 _TOOL_UNSUPPORTED_RE = re.compile(
     r'(?i)(?:'
     + _TOOL_KW
-    + r'[\'"`]?(?:\s+(?:parameter|argument|field|option))?'
-    r'(?:\s+(?:is|are|was|were|isn\'t|aren\'t))?\s+'
-    r'(?:not\s+supported|unsupported|not\s+allowed|not\s+available|unavailable|disabled)\b'
-    r'|\b(?:does\s+not\s+support|doesn\'t\s+support|do\s+not\s+support|don\'t\s+support|'
+    + r'[\'"`]?(?:\s+(?:parameter|argument|field|option))?\s+(?:'
+    r'(?:(?:is|are|was|were)\s+)?(?:not\s+supported|unsupported|not\s+allowed|not\s+available|unavailable|disabled)'
+    r'|(?:isn[\'\u2019]t|aren[\'\u2019]t|wasn[\'\u2019]t|weren[\'\u2019]t)\s+(?:supported|allowed|available)'
+    r'|(?:is|are|was|were)\s+not\s+(?:supported|allowed|available)'
+    r')\b'
+    r'|\b(?:does\s+not\s+support|doesn[\'\u2019]t\s+support|do\s+not\s+support|don[\'\u2019]t\s+support|'
     r'unsupported\s+(?:parameter|argument|field|feature|option)|'
     r'unknown\s+(?:parameter|argument|field|option)|'
     r'unrecognized\s+(?:request\s+)?(?:argument|parameter|field|option)|'
