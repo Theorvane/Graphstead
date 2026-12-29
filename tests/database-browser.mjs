@@ -1295,6 +1295,54 @@ try {
       await openDatabaseByName("Roadmap");
       await l(".db-table tbody tr").first().waitFor();
       const row = fixture.row("db1", "r1");
+      const origServe = fixture.serve;
+      let detailDoneSeq = 0;
+      let queryDoneSeq = 0;
+      let statusPutDone = false;
+      let statusPutDetailSeq = 0;
+      let reloadDetailBaseline = 0;
+      let lastDetailSeqBeforeQuery = 0;
+      let lastQueryAfterDetailSeq = 0;
+      const waitCond = async (pred, label) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if (pred()) return;
+          await page.waitForTimeout(20);
+        }
+        assert.ok(pred(), label);
+      };
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const method = req.method();
+        const isDetailGet = url.pathname === "/api/databases/db1" && method === "GET";
+        const isQueryPost = url.pathname === "/api/databases/db1/query" && method === "POST";
+        const isRowPut = url.pathname === "/api/databases/db1/rows/r1" && method === "PUT";
+        let isStatusDonePut = false;
+        if (isRowPut) {
+          try {
+            const parsed = req.postDataJSON();
+            isStatusDonePut = parsed?.values?.status === "Done";
+          } catch {}
+        }
+        const queryStartedAfterDetail = isQueryPost ? detailDoneSeq : 0;
+        const res = await origServe(route);
+        if (isStatusDonePut) {
+          statusPutDone = true;
+          statusPutDetailSeq = detailDoneSeq;
+        }
+        if (isDetailGet) {
+          detailDoneSeq += 1;
+        }
+        if (isQueryPost) {
+          queryDoneSeq += 1;
+          lastDetailSeqBeforeQuery = Math.max(lastDetailSeqBeforeQuery, queryStartedAfterDetail);
+          if (queryStartedAfterDetail > 0) {
+            lastQueryAfterDetailSeq = Math.max(lastQueryAfterDetailSeq, queryStartedAfterDetail);
+          }
+        }
+        return res;
+      };
       const noteInput = page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
       await noteInput.fill("Draft kept after failure");
       // Failed PUT retains draft with inline error and retry.
@@ -1305,7 +1353,6 @@ try {
       assert.ok((await page.locator('tr[data-row-id="r1"] .db-cell-error').textContent()).includes("Temporary write failure"));
       assert.equal(await page.locator('tr[data-row-id="r1"] [data-save-state="rejected"]').count(), 1);
       assert.equal(row.values.note, "Alpha", "failed write did not change server");
-      const retryQueryCount = fixture.queries.length;
       await page.locator('tr[data-row-id="r1"] .db-cell-retry').click();
       await page.waitForFunction(() => document.querySelector('tr[data-row-id="r1"] [data-save-state="saved"]'));
       await page.waitForTimeout(350);
@@ -1324,27 +1371,20 @@ try {
           document.querySelector('tr[data-row-id="r1"] input[type=checkbox]')?.checked === true,
       );
       const statusSelect = page.locator('tr[data-row-id="r1"] select[aria-label="Status"]');
-      const selectQueryBaseline = fixture.queries.length;
       await statusSelect.selectOption("Done");
       await page.waitForFunction(
         () =>
           document.querySelector('tr[data-row-id="r1"] select[aria-label="Status"]')?.value ===
           "Done",
       );
-      // Wait for the serialized queue to flush both checkbox and select PUTs AND the select refresh query.
-      const waitPut = async (pred) => {
-        const deadline = Date.now() + 5000;
-        while (Date.now() < deadline) {
-          if (pred()) return;
-          await page.waitForTimeout(30);
-        }
-        assert.ok(pred(), "queued row PUTs should complete");
-      };
-      await waitPut(
-        () => fixture.row("db1", "r1").values.done === true && fixture.row("db1", "r1").values.status === "Done",
+      // Wait for the specific status PUT, its detail GET, and the follow-up query response to finish.
+      await waitCond(() => statusPutDone, "status Done PUT should complete");
+      await waitCond(() => detailDoneSeq > statusPutDetailSeq, "status detail GET should complete");
+      const expectedStatusDetailSeq = detailDoneSeq;
+      await waitCond(
+        () => lastQueryAfterDetailSeq >= expectedStatusDetailSeq,
+        "status follow-up query should complete",
       );
-      await waitPut(() => fixture.queries.length > selectQueryBaseline);
-      await page.waitForTimeout(100);
       const selectBody = fixture.mutations.filter((m) => m.path.endsWith("/rows/r1") && m.method === "PUT").at(-1).body;
       assert.deepEqual(selectBody.values, { status: "Done" });
       assert.equal(selectBody.expected_rev, 3, "serialized second PUT uses rev returned by first PUT");
@@ -1360,8 +1400,15 @@ try {
       assert.equal(await noteInput.inputValue(), "Conflicting draft", "409 keeps unsaved draft visible");
       assert.ok(await l(".db-conflict-banner").getByText("Reload", { exact: true }).isVisible());
       assert.ok(await l(".db-conflict-banner").getByText("Discard draft", { exact: true }).isVisible());
+      reloadDetailBaseline = detailDoneSeq;
       await l(".db-conflict-banner").getByText("Reload", { exact: true }).click();
       await l(".db-conflict-banner").waitFor({ state: "hidden" });
+      await waitCond(() => detailDoneSeq > reloadDetailBaseline, "Reload detail GET should complete");
+      const reloadCompletedDetailSeq = detailDoneSeq;
+      await waitCond(
+        () => lastQueryAfterDetailSeq >= reloadCompletedDetailSeq,
+        "Reload follow-up query should complete",
+      );
       await page.waitForFunction(() => document.querySelector('tr[data-row-id="r1"] input[aria-label="Note"]')?.value === "Server fresh value");
       assert.equal(fixture.row("db1", "r1").values.note, "Server fresh value", "409 never silently overwrote server");
 
@@ -2514,6 +2561,329 @@ try {
           while (queryHolds.length) queryHolds.shift()();
           await ctx.close();
         }
+      }
+    }
+  });
+
+  // 19. Round 10 regressions: unseen detail rev while query held, positive expected_db_rev,
+  //     newer typing advancing through local ack, and unchanged-title origin clearing.
+  await scenario("round 10 draft origin, schema rev, and dirty ack advancement", async () => {
+    const openTestPage = async (fixture) => {
+      const ctx = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const page = await ctx.newPage();
+      page.setDefaultTimeout(7000);
+      await page.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return fixture.serve(route);
+      });
+      await page.goto("https://example.invalid/?workspace=w&note=a");
+      await page.locator("#note-title").waitFor();
+      const helpers = makePageHelpers(page, fixture);
+      await helpers.openDatabaseByName("Roadmap");
+      await page.locator(".db-table tbody tr").first().waitFor();
+      return { ctx, page };
+    };
+    const inputFor = (page, field) =>
+      field === "title"
+        ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+        : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+    const waitUntil = async (page, pred, msg) => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await page.waitForTimeout(20);
+      }
+      assert.ok(pred(), msg);
+    };
+
+    for (const field of ["title", "note"]) {
+      // 19A (P1): detail GET returns external Concurrent at rev 3 while follow-up query is held.
+      // Input still displays Kickoff/Alpha so typing must capture ack rev 2 and conflict with 3.
+      for (const injectExternal of [true, false]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let injected = false;
+        let holdNextQuery = false;
+        const queryHolds = [];
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (holdNextQuery && url.pathname === "/api/databases/db1/query" && req.method() === "POST") {
+            holdNextQuery = false;
+            await new Promise((resolve) => queryHolds.push(resolve));
+          }
+          if (
+            !injected &&
+            url.pathname === "/api/databases/db1" &&
+            req.method() === "GET" &&
+            fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 1
+          ) {
+            injected = true;
+            holdNextQuery = true;
+            if (injectExternal) {
+              const target = fixture.row("db1", "r1");
+              if (field === "title") target.title = "Concurrent";
+              else target.values.note = "Concurrent";
+              target.rev = 3;
+              fixture.db("db1").content_rev += 1;
+            }
+          }
+          return orig(route);
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await waitUntil(page, () => queryHolds.length === 1, `${field}/${injectExternal}: held query`);
+          const input = inputFor(page, field);
+          const expectedShown = field === "title" ? "Kickoff" : "Alpha";
+          assert.equal(await input.inputValue(), expectedShown, `${field}: old value still displayed`);
+          await input.fill("My draft");
+          queryHolds.shift()();
+          await page.waitForTimeout(250);
+          await input.press("Enter");
+          if (injectExternal) {
+            await page.locator(".db-conflict-banner").waitFor();
+            const lastPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+            assert.equal(lastPut.body.expected_rev, 2, `${field}/19A: must use ack rev 2, not unseen detail rev 3`);
+            assert.equal(lastPut.body.expected_db_rev, 1, `${field}/19A: must use positive expected_db_rev`);
+            assert.equal(await input.inputValue(), "My draft");
+            const target = fixture.row("db1", "r1");
+            assert.equal(field === "title" ? target.title : target.values.note, "Concurrent");
+            assert.equal(target.rev, 3);
+          } else {
+            await waitUntil(
+              page,
+              () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+              `${field}/19A-control: second PUT`,
+            );
+            const lastPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+            assert.equal(lastPut.body.expected_rev, 2, `${field}/19A-control: must use ack rev 2`);
+            assert.equal(lastPut.body.expected_db_rev, 1);
+            assert.equal(await page.locator(".db-conflict-banner").count(), 0);
+            const target = fixture.row("db1", "r1");
+            assert.equal(field === "title" ? target.title : target.values.note, "My draft");
+          }
+        } finally {
+          while (queryHolds.length) queryHolds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // 19B (P2.1): queued text edit behind held Done PUT sends real positive expected_db_rev (never -1).
+      for (const doneOk of [true, false]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdDone = true;
+        const doneHolds = [];
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (holdDone && url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
+            holdDone = false;
+            await new Promise((resolve) => doneHolds.push(resolve));
+            if (!doneOk) {
+              return route.fulfill({
+                status: 503,
+                contentType: "application/json",
+                body: JSON.stringify({ detail: "Temporary failure" }),
+              });
+            }
+          }
+          return orig(route);
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await waitUntil(page, () => doneHolds.length === 1, `${field}/19B-${doneOk}: held Done PUT`);
+          const input = inputFor(page, field);
+          await input.fill("Queued behind done");
+          await input.press("Enter");
+          await page.waitForTimeout(80);
+          doneHolds.shift()();
+          await waitUntil(
+            page,
+            () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length >= (doneOk ? 2 : 1),
+            `${field}/19B-${doneOk}: queued text PUT sent`,
+          );
+          const textPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+          assert.equal(textPut.body.expected_rev, doneOk ? 2 : 1, `${field}/19B-${doneOk}: expected_rev`);
+          assert.equal(textPut.body.expected_db_rev, 1, `${field}/19B-${doneOk}: positive expected_db_rev`);
+          assert.equal(await page.locator(".db-conflict-banner").count(), 0, `${field}/19B-${doneOk}: no conflict`);
+          const target = fixture.row("db1", "r1");
+          assert.equal(field === "title" ? target.title : target.values.note, "Queued behind done");
+        } finally {
+          while (doneHolds.length) doneHolds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // 19B-schema (P2.1): draft started at schema 1 with no prior promise at Enter still sends expected_db_rev 1
+      // after a detail refresh advances database.rev to 2.
+      {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdDetail = false;
+        let bumpedSchema = false;
+        const detailHolds = [];
+        let detailDone = 0;
+        let queryDoneAfterDetail = 0;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const isDetail = url.pathname === "/api/databases/db1" && req.method() === "GET";
+          const isQuery = url.pathname === "/api/databases/db1/query" && req.method() === "POST";
+          const qStartDetail = isQuery ? detailDone : 0;
+          if (holdDetail && isDetail) {
+            holdDetail = false;
+            await new Promise((resolve) => detailHolds.push(resolve));
+            if (!bumpedSchema) {
+              bumpedSchema = true;
+              fixture.db("db1").rev = 2;
+            }
+          }
+          const res = await orig(route);
+          if (
+            url.pathname === "/api/databases/db1/rows/r1" &&
+            req.method() === "PUT" &&
+            fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 1
+          ) {
+            holdDetail = true;
+          }
+          if (isDetail) detailDone += 1;
+          if (isQuery && qStartDetail > 0) queryDoneAfterDetail = Math.max(queryDoneAfterDetail, qStartDetail);
+          return res;
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await waitUntil(page, () => detailHolds.length === 1, `${field}/19B-schema: held detail GET`);
+          const input = inputFor(page, field);
+          await input.fill("Schema 1 draft");
+          const prevDetailDone = detailDone;
+          detailHolds.shift()();
+          await waitUntil(page, () => detailDone > prevDetailDone, `${field}/19B-schema: detail refreshed`);
+          const targetDetail = detailDone;
+          await waitUntil(page, () => queryDoneAfterDetail >= targetDetail, `${field}/19B-schema: query refreshed`);
+          await input.press("Enter");
+          await waitUntil(
+            page,
+            () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+            `${field}/19B-schema: text PUT sent`,
+          );
+          const textPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+          assert.equal(textPut.body.expected_rev, 2, `${field}/19B-schema: ack rev 2`);
+          assert.equal(textPut.body.expected_db_rev, 1, `${field}/19B-schema: captured schema rev 1`);
+        } finally {
+          while (detailHolds.length) detailHolds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // 19C (P2.2): hold First at rev 1, type Second keeping focus, release First (200 -> rev 2), press Enter.
+      {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdFirst = true;
+        const firstHolds = [];
+        let detailDone = 0;
+        let queryDoneAfterDetail = 0;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const isDetail = url.pathname === "/api/databases/db1" && req.method() === "GET";
+          const isQuery = url.pathname === "/api/databases/db1/query" && req.method() === "POST";
+          const qStartDetail = isQuery ? detailDone : 0;
+          if (holdFirst && url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
+            holdFirst = false;
+            await new Promise((resolve) => firstHolds.push(resolve));
+          }
+          const res = await orig(route);
+          if (isDetail) detailDone += 1;
+          if (isQuery && qStartDetail > 0) queryDoneAfterDetail = Math.max(queryDoneAfterDetail, qStartDetail);
+          return res;
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          const input = inputFor(page, field);
+          await input.fill("First");
+          await input.press("Enter");
+          await waitUntil(page, () => firstHolds.length === 1, `${field}/19C: First PUT held`);
+          await input.fill("Second");
+          const prevDetail = detailDone;
+          firstHolds.shift()();
+          await waitUntil(page, () => detailDone > prevDetail, `${field}/19C: First detail refreshed`);
+          const targetDetail = detailDone;
+          await waitUntil(page, () => queryDoneAfterDetail >= targetDetail, `${field}/19C: First query refreshed`);
+          await input.press("Enter");
+          await waitUntil(
+            page,
+            () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+            `${field}/19C: Second PUT sent`,
+          );
+          const secondPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+          assert.equal(secondPut.body.expected_rev, 2, `${field}/19C: Second must use ack rev 2`);
+          assert.equal(secondPut.body.expected_db_rev, 1);
+          assert.equal(await page.locator(".db-conflict-banner").count(), 0, `${field}/19C: no false 409`);
+          const target = fixture.row("db1", "r1");
+          assert.equal(field === "title" ? target.title : target.values.note, "Second");
+        } finally {
+          while (firstHolds.length) firstHolds.shift()();
+          await ctx.close();
+        }
+      }
+    }
+
+    // 19C-restore (P2.2): restoring original title clears origin so editing after Done uses rev 2.
+    {
+      const fixture = createFixture({ role: "owner", lang: "en" });
+      const orig = fixture.serve;
+      let detailDone = 0;
+      let queryDoneAfterDetail = 0;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const isDetail = url.pathname === "/api/databases/db1" && req.method() === "GET";
+        const isQuery = url.pathname === "/api/databases/db1/query" && req.method() === "POST";
+        const qStartDetail = isQuery ? detailDone : 0;
+        const res = await orig(route);
+        if (isDetail) detailDone += 1;
+        if (isQuery && qStartDetail > 0) queryDoneAfterDetail = Math.max(queryDoneAfterDetail, qStartDetail);
+        return res;
+      };
+      const { ctx, page } = await openTestPage(fixture);
+      try {
+        const titleInput = inputFor(page, "title");
+        await titleInput.fill("Temp");
+        await titleInput.fill("Kickoff");
+        await titleInput.press("Enter");
+        const prevDetail = detailDone;
+        await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+        await waitUntil(page, () => detailDone > prevDetail, "19C-restore: Done detail refreshed");
+        const targetDetail = detailDone;
+        await waitUntil(page, () => queryDoneAfterDetail >= targetDetail, "19C-restore: Done query refreshed");
+        await titleInput.fill("After restore");
+        await titleInput.press("Enter");
+        await waitUntil(
+          page,
+          () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+          "19C-restore: title PUT sent",
+        );
+        const titlePut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+        assert.equal(titlePut.body.expected_rev, 2, "19C-restore: must use rev 2 after unchanged-title return");
+        assert.equal(titlePut.body.expected_db_rev, 1);
+        assert.equal(await page.locator(".db-conflict-banner").count(), 0);
+        assert.equal(fixture.row("db1", "r1").title, "After restore");
+      } finally {
+        await ctx.close();
       }
     }
   });
