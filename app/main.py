@@ -57,6 +57,8 @@ app.mount('/mcp',surface)
 app.mount('/static',StaticFiles(directory='app/static'),name='static')
 ph=PasswordHasher()
 ORIGIN=os.environ['ORIGIN']
+from .collaboration_awareness_ws import create_awareness_runtime, register_awareness_ws
+awareness_runtime=create_awareness_runtime()
 OWNER_HASH=owner_setup.environment_hash()
 
 def digest(token): return hashlib.sha256(token.encode()).hexdigest()
@@ -550,7 +552,7 @@ from . import chat_api
 chat_api.register_chat_api(app,current,write_guard)
 databases_api.register_databases_api(app,current,write_guard)
 embedding_api.register_embedding_api(app,current,write_guard)
-awareness_api.register_awareness_api(app,current,write_guard)
+awareness_api.register_awareness_api(app,current,write_guard,registry=awareness_runtime.registry)
 from .trash_api import register_trash_api
 register_trash_api(app,current,write_guard)
 from .version_api import register_version_api
@@ -568,3 +570,4 @@ app.add_middleware(PolicyBoundary)
 
 from .collaboration_transport import install as install_collaboration
 install_collaboration(app,ORIGIN,current,write_guard)
+register_awareness_ws(app,ORIGIN,runtime=awareness_runtime)
