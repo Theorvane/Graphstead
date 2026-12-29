@@ -205,6 +205,9 @@ function RichSegmentEditor({
       root.current
         ?.querySelectorAll<HTMLElement>(".language-list [data-language]")
         .forEach((option) => option.setAttribute("role", "option"));
+      root.current
+        ?.querySelectorAll<HTMLElement>(".milkdown .editor")
+        .forEach((editor) => editor.setAttribute("lang", ""));
       const editable = !readOnlyRef.current;
       root.current?.querySelectorAll<HTMLElement>(".cm-content").forEach((content) => {
         const wanted = editable ? "true" : "false";
@@ -401,18 +404,18 @@ function RichSegmentEditor({
       });
       instance.setReadonly(readOnlyRef.current);
       scopeControls();
-      const editor = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
-      if (editor) editor.lang = "";
+      const editor = root.current?.querySelector<HTMLElement>(".milkdown .editor");
+      if (editor) editor.setAttribute("lang", "");
       onHandle({
         read,
         isComposing: () => composingRef.current || Boolean(liveView?.composing),
         focus: (edge = "end") => {
-          const target = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+          const target = root.current?.querySelector<HTMLElement>(".milkdown .editor");
           if (target) placeCaretAtEdge(target, edge);
         },
       });
       if (autoFocus && !readOnlyRef.current) {
-        const target = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+        const target = root.current?.querySelector<HTMLElement>(".milkdown .editor");
         if (target) placeCaretAtEdge(target, "end");
       }
     });
@@ -431,8 +434,11 @@ function RichSegmentEditor({
 
   useEffect(() => {
     crepeRef.current?.setLocale(crepeLocale);
-    const editor = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
-    if (editor) editor.setAttribute("aria-label", ariaLabel);
+    const editor = root.current?.querySelector<HTMLElement>(".milkdown .editor");
+    if (editor) {
+      editor.setAttribute("aria-label", ariaLabel);
+      editor.setAttribute("lang", "");
+    }
   }, [crepeLocale, ariaLabel]);
 
   useEffect(() => {
