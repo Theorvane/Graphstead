@@ -468,3 +468,26 @@ CREATE TABLE IF NOT EXISTS user_awareness_preferences(
 );
 INSERT INTO schema_migrations(version) VALUES (35) ON CONFLICT DO NOTHING;
 """)
+    if 36 not in done:
+        c.execute("""
+CREATE TABLE IF NOT EXISTS knowledge_adoption_confirmations (
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  user_id uuid NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+  target_note_id uuid NOT NULL,
+  derived_artifact_id uuid NOT NULL,
+  derived_artifact_version bigint NOT NULL CHECK (derived_artifact_version > 0),
+  confirmation_digest text NOT NULL CHECK (confirmation_digest ~ '^[0-9a-f]{64}$'),
+  expected_revision bigint NOT NULL CHECK (expected_revision > 0),
+  mode text NOT NULL CHECK (mode IN ('append','replace_body')),
+  request_sha256 text NOT NULL CHECK (request_sha256 ~ '^[0-9a-f]{64}$'),
+  status text NOT NULL CHECK (status IN ('committed')),
+  result jsonb NOT NULL,
+  committed_revision bigint NOT NULL CHECK (committed_revision = expected_revision + 1),
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  committed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (user_id, target_note_id, derived_artifact_id, confirmation_digest, expected_revision)
+);
+CREATE INDEX IF NOT EXISTS knowledge_adoption_confirmations_target
+  ON knowledge_adoption_confirmations(workspace_id, target_note_id, committed_at DESC);
+INSERT INTO schema_migrations(version) VALUES (36) ON CONFLICT DO NOTHING;
+""")
