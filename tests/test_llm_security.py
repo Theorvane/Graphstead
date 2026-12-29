@@ -43,6 +43,7 @@ from app.llm.security import (
     redact_value,
     reject_redirect,
     sanitize_health_output,
+    send_pinned_https_request,
     validate_custody_separation,
     validate_embedding_vector,
     validate_jev_choice_request,
@@ -921,7 +922,8 @@ class MultiLayerEgressGateTests(unittest.TestCase):
         self.assertEqual(decision.audit_record.outcome, 'allow')
         self.assertEqual(decision.audit_record.source_ids, (self.source_a.source_id, self.source_b.source_id))
 
-        # Negative cases across all 3 layers.
+        # Negative cases across all 3 layers must fail closed before DNS resolution.
+        self.resolver_calls = 0
         cases = [
             ('missing_slot', self._approval(), None, consents, 'slot_disabled'),
             ('default_disabled_slot', self._approval(), WorkspaceSlotConfig(self.workspace_id, ConnectorSlot.WIKI_EXTRACTION), consents, 'slot_disabled'),
@@ -944,6 +946,7 @@ class MultiLayerEgressGateTests(unittest.TestCase):
         ]
         for label, approval, slot_cfg, src_consents, expected_code in cases:
             with self.subTest(case=label):
+                resolver_calls_before = self.resolver_calls
                 outbound_called = False
                 a1_called = False
 
@@ -965,6 +968,7 @@ class MultiLayerEgressGateTests(unittest.TestCase):
                         source_consents=src_consents,
                     )
                 self.assertEqual(caught.exception.code, expected_code)
+                self.assertEqual(self.resolver_calls, resolver_calls_before)
                 used_a2, result = gate.evaluate_with_a1_fallback(
                     req,
                     instance_approval=approval,
@@ -973,6 +977,8 @@ class MultiLayerEgressGateTests(unittest.TestCase):
                     invoke=invoke,
                     local_a1_fallback=local_a1,
                 )
+                self.assertEqual(self.resolver_calls, resolver_calls_before)
+                self.assertEqual(self.resolver_calls, 0)
                 self.assertFalse(used_a2)
                 self.assertFalse(outbound_called)
                 self.assertTrue(a1_called)
@@ -1484,6 +1490,788 @@ class ProviderDialectAndJevHookTests(unittest.TestCase):
             with self.subTest(bad_resp=bad_resp), self.assertRaises(SecurityError) as resp_err:
                 validate_jev_choice_response(bad_resp, options)
             self.assertEqual(resp_err.exception.code, 'jev_contract')
+
+
+class _FakePinnedSocket:
+    def __init__(
+        self,
+        response: bytes = b'',
+        *,
+        chunk_size: int | None = None,
+        connect_error: BaseException | None = None,
+        send_error: BaseException | None = None,
+        recv_error: BaseException | None = None,
+    ) -> None:
+        self._response = response
+        self._offset = 0
+        self._chunk_size = chunk_size
+        self._connect_error = connect_error
+        self._send_error = send_error
+        self._recv_error = recv_error
+        self.connect_calls: list[tuple[str, int]] = []
+        self.timeouts: list[float] = []
+        self.sent: list[bytes] = []
+        self.recv_calls = 0
+        self.closed = False
+
+    def settimeout(self, value: float) -> None:
+        self.timeouts.append(value)
+
+    def connect(self, address: tuple[str, int]) -> None:
+        self.connect_calls.append(address)
+        if self._connect_error is not None:
+            raise self._connect_error
+
+    def sendall(self, data: bytes) -> None:
+        if self._send_error is not None:
+            raise self._send_error
+        self.sent.append(data)
+
+    def recv(self, size: int) -> bytes:
+        self.recv_calls += 1
+        if self._recv_error is not None:
+            raise self._recv_error
+        if self._offset >= len(self._response):
+            return b''
+        step = size if self._chunk_size is None else self._chunk_size
+        chunk = self._response[self._offset:self._offset + step]
+        self._offset += len(chunk)
+        return chunk
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeTlsContext:
+    def __init__(
+        self,
+        *,
+        check_hostname: bool = True,
+        verify_mode: int = 2,
+        minimum_version: object = 771,
+        wrap_error: BaseException | None = None,
+    ) -> None:
+        self.check_hostname = check_hostname
+        self.verify_mode = verify_mode
+        self.minimum_version = minimum_version
+        self._wrap_error = wrap_error
+        self.wrap_calls: list[tuple[object, str]] = []
+
+    def wrap_socket(self, raw_socket: object, *, server_hostname: str) -> object:
+        if self._wrap_error is not None:
+            raise self._wrap_error
+        self.wrap_calls.append((raw_socket, server_hostname))
+        return raw_socket
+
+
+class PinnedHttpsRequestTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.workspace_id = str(uuid4())
+        self.approval_id = str(uuid4())
+        self.url = 'https://router.invalid/v1/chat/completions'
+        self.model = 'synthetic-chat-v1'
+        self.now = 1000.0
+        self.source = SourceRef(str(uuid4()), 4, hashlib.sha256(b'pinned-source').hexdigest())
+        self.allowlist = EndpointAllowlist([
+            EndpointRule(
+                approval_id=self.approval_id,
+                host='router.invalid',
+                port=443,
+                allowed_paths=frozenset({'/v1/chat/completions'}),
+            )
+        ])
+        self.audits: list[AuditRecord] = []
+        self.resolver_calls = 0
+        self.gate = EgressGate(
+            allowlist=self.allowlist,
+            resolver=self._resolver,
+            audit_sink=self.audits.append,
+            clock=lambda: self.now,
+        )
+        self.approval = InstanceDestinationApproval(
+            approval_id=self.approval_id,
+            destination_url=self.url,
+            approved=True,
+            revoked=False,
+            allowed_slots=frozenset({ConnectorSlot.WIKI_EXTRACTION}),
+            policy_version=3,
+            expires_at=2000.0,
+        )
+        self.slot = WorkspaceSlotConfig(
+            workspace_id=self.workspace_id,
+            slot=ConnectorSlot.WIKI_EXTRACTION,
+            state=SlotState.ENABLED,
+            destination_approval_id=self.approval_id,
+            model_name=self.model,
+            revoked=False,
+            config_version=1,
+        )
+        self.consent = SourceEgressConsent(
+            workspace_id=self.workspace_id,
+            source_id=self.source.source_id,
+            source_revision=self.source.revision,
+            content_sha256=self.source.content_sha256,
+            slot=ConnectorSlot.WIKI_EXTRACTION,
+            purpose='wiki-extraction',
+            destination_approval_id=self.approval_id,
+            model_name=self.model,
+            policy_version=3,
+            consent_version=1,
+            expires_at=2000.0,
+            granted=True,
+            revoked=False,
+            explicit_confirmation='ALLOW_SOURCE_EGRESS',
+        )
+        self.request = EgressRequest(
+            workspace_id=self.workspace_id,
+            slot=ConnectorSlot.WIKI_EXTRACTION,
+            purpose='wiki-extraction',
+            destination_approval_id=self.approval_id,
+            destination_url=self.url,
+            model_name=self.model,
+            sources=(self.source,),
+        )
+
+    def _resolver(self, host: str, port: int) -> list[str]:
+        self.resolver_calls += 1
+        if self.resolver_calls == 1:
+            return ['93.184.216.34']
+        # Negative control: a repeated lookup would rebind to cloud metadata.
+        return ['169.254.169.254']
+
+    def _request_kwargs(
+        self,
+        *,
+        socket: _FakePinnedSocket | None = None,
+        context: _FakeTlsContext | None = None,
+        **overrides,
+    ) -> dict:
+        sock = _FakePinnedSocket() if socket is None else socket
+        ctx = _FakeTlsContext() if context is None else context
+        kwargs = {
+            'gate': self.gate,
+            'request': self.request,
+            'instance_approval': self.approval,
+            'workspace_slot': self.slot,
+            'source_consents': (self.consent,),
+            'method': 'POST',
+            'headers': {'Content-Type': 'application/json'},
+            'body': b'{}',
+            'connect_timeout': 1.5,
+            'read_timeout': 2.5,
+            'max_response_bytes': 2048,
+            'socket_factory': lambda: sock,
+            'tls_context_factory': lambda: ctx,
+        }
+        kwargs.update(overrides)
+        return kwargs
+
+    def test_pinned_ip_connect_sni_cert_host_header_and_single_dns_resolution(self):
+        secret = 'synthetic-pinned-header-secret-701'
+        response_bytes = b'HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{"ok":true}'
+        sock = _FakePinnedSocket(response_bytes)
+        ctx = _FakeTlsContext()
+        authorization = bytearray(f'Bearer {secret}'.encode('ascii'))
+        api_key = bytearray(b'synthetic-api-key-702')
+        result = send_pinned_https_request(**self._request_kwargs(
+            socket=sock,
+            context=ctx,
+            headers={
+                'Authorization': authorization,
+                'X-Api-Key': api_key,
+                'Content-Type': 'application/json',
+            },
+        ))
+        self.assertEqual(self.resolver_calls, 1)
+        self.assertEqual(sock.connect_calls, [('93.184.216.34', 443)])
+        self.assertNotIn(('169.254.169.254', 443), sock.connect_calls)
+        self.assertEqual(ctx.wrap_calls, [(sock, 'router.invalid')])
+        self.assertEqual(sock.timeouts, [1.5, 2.5])
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, 2)
+        self.assertEqual(ctx.minimum_version, 771)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.body, b'{"ok":true}')
+        self.assertEqual(len(sock.sent), 1)
+        request_bytes = sock.sent[0]
+        self.assertTrue(request_bytes.startswith(b'POST /v1/chat/completions HTTP/1.1\r\n'))
+        self.assertIn(b'Host: router.invalid\r\n', request_bytes)
+        self.assertIn(f'Authorization: Bearer {secret}\r\n'.encode('ascii'), request_bytes)
+        self.assertIn(b'X-Api-Key: synthetic-api-key-702\r\n', request_bytes)
+        self.assertEqual(len(authorization), 0)
+        self.assertEqual(len(api_key), 0)
+        self.assertTrue(sock.closed)
+
+    def test_pinned_host_header_and_connect_use_validated_non_default_port(self):
+        approval_id = str(uuid4())
+        url = 'https://router.invalid:8443/v1/chat/completions'
+        gate = EgressGate(
+            allowlist=EndpointAllowlist([
+                EndpointRule(
+                    approval_id=approval_id,
+                    host='router.invalid',
+                    port=8443,
+                    allowed_paths=frozenset({'/v1/chat/completions'}),
+                )
+            ]),
+            resolver=lambda host, port: ['93.184.216.34'],
+            audit_sink=self.audits.append,
+            clock=lambda: self.now,
+        )
+        approval = InstanceDestinationApproval(
+            approval_id=approval_id,
+            destination_url=url,
+            approved=True,
+            allowed_slots=frozenset({ConnectorSlot.WIKI_EXTRACTION}),
+            policy_version=3,
+            expires_at=2000.0,
+        )
+        slot = WorkspaceSlotConfig(
+            workspace_id=self.workspace_id,
+            slot=ConnectorSlot.WIKI_EXTRACTION,
+            state=SlotState.ENABLED,
+            destination_approval_id=approval_id,
+            model_name=self.model,
+        )
+        consent = SourceEgressConsent(
+            workspace_id=self.workspace_id,
+            source_id=self.source.source_id,
+            source_revision=self.source.revision,
+            content_sha256=self.source.content_sha256,
+            slot=ConnectorSlot.WIKI_EXTRACTION,
+            purpose='wiki-extraction',
+            destination_approval_id=approval_id,
+            model_name=self.model,
+            policy_version=3,
+            consent_version=1,
+            expires_at=2000.0,
+            granted=True,
+            explicit_confirmation='ALLOW_SOURCE_EGRESS',
+        )
+        request = EgressRequest(
+            workspace_id=self.workspace_id,
+            slot=ConnectorSlot.WIKI_EXTRACTION,
+            purpose='wiki-extraction',
+            destination_approval_id=approval_id,
+            destination_url=url,
+            model_name=self.model,
+            sources=(self.source,),
+        )
+        sock = _FakePinnedSocket(b'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n')
+        ctx = _FakeTlsContext()
+        authorization = bytearray(b'Bearer port-secret-706')
+        result = send_pinned_https_request(
+            gate=gate,
+            request=request,
+            instance_approval=approval,
+            workspace_slot=slot,
+            source_consents=(consent,),
+            method='POST',
+            headers={'Authorization': authorization},
+            body=b'{}',
+            connect_timeout=1.0,
+            read_timeout=1.0,
+            max_response_bytes=512,
+            socket_factory=lambda: sock,
+            tls_context_factory=lambda: ctx,
+        )
+        self.assertEqual(sock.connect_calls, [('93.184.216.34', 8443)])
+        self.assertIn(b'Host: router.invalid:8443\r\n', sock.sent[0])
+        self.assertEqual(ctx.wrap_calls, [(sock, 'router.invalid')])
+        self.assertEqual(result.status_code, 204)
+        self.assertEqual(len(authorization), 0)
+
+    def test_unapproved_disabled_or_missing_egress_refuses_before_connect(self):
+        secret = 'synthetic-denied-egress-secret-707'
+        no_resolver_cases = [
+            ('missing_slot', {'workspace_slot': None}, 'slot_disabled'),
+            (
+                'disabled_slot',
+                {'workspace_slot': WorkspaceSlotConfig(
+                    workspace_id=self.workspace_id,
+                    slot=ConnectorSlot.WIKI_EXTRACTION,
+                )},
+                'slot_disabled',
+            ),
+            (
+                'revoked_slot',
+                {'workspace_slot': WorkspaceSlotConfig(
+                    workspace_id=self.workspace_id,
+                    slot=ConnectorSlot.WIKI_EXTRACTION,
+                    state=SlotState.ENABLED,
+                    destination_approval_id=self.approval_id,
+                    model_name=self.model,
+                    revoked=True,
+                )},
+                'revoked',
+            ),
+            ('missing_approval', {'instance_approval': None}, 'consent'),
+            (
+                'unapproved_instance',
+                {'instance_approval': InstanceDestinationApproval(
+                    approval_id=self.approval_id,
+                    destination_url=self.url,
+                    approved=False,
+                    allowed_slots=frozenset({ConnectorSlot.WIKI_EXTRACTION}),
+                    policy_version=3,
+                    expires_at=2000.0,
+                )},
+                'consent',
+            ),
+            (
+                'revoked_approval',
+                {'instance_approval': InstanceDestinationApproval(
+                    approval_id=self.approval_id,
+                    destination_url=self.url,
+                    approved=True,
+                    revoked=True,
+                    allowed_slots=frozenset({ConnectorSlot.WIKI_EXTRACTION}),
+                    policy_version=3,
+                    expires_at=2000.0,
+                )},
+                'revoked',
+            ),
+        ]
+        for label, overrides, expected_code in no_resolver_cases:
+            with self.subTest(case=label):
+                self.resolver_calls = 0
+                sock = _FakePinnedSocket(b'')
+                ctx = _FakeTlsContext()
+                factory_calls = {'socket': 0, 'tls': 0}
+
+                def socket_factory(s=sock, calls=factory_calls):
+                    calls['socket'] += 1
+                    return s
+
+                def tls_factory(c=ctx, calls=factory_calls):
+                    calls['tls'] += 1
+                    return c
+
+                secret_buffer = bytearray(f'Bearer {secret}'.encode('ascii'))
+                with self.assertRaises(SecurityError) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers={'Authorization': secret_buffer},
+                        socket_factory=socket_factory,
+                        tls_context_factory=tls_factory,
+                        **overrides,
+                    ))
+                self.assertEqual(caught.exception.code, expected_code)
+                self.assertIsNone(caught.exception.__cause__)
+                self.assertIsNone(caught.exception.__context__)
+                self.assertEqual(self.resolver_calls, 0)
+                self.assertEqual(factory_calls, {'socket': 0, 'tls': 0})
+                self.assertEqual(sock.connect_calls, [])
+                self.assertEqual(ctx.wrap_calls, [])
+                self.assertEqual(len(secret_buffer), 0)
+
+        consent_cases = [
+            ('missing_consents', {'source_consents': None}, 'consent'),
+            ('empty_consents', {'source_consents': ()}, 'consent'),
+            (
+                'ungranted_consent',
+                {'source_consents': (SourceEgressConsent(
+                    workspace_id=self.workspace_id,
+                    source_id=self.source.source_id,
+                    source_revision=self.source.revision,
+                    content_sha256=self.source.content_sha256,
+                    slot=ConnectorSlot.WIKI_EXTRACTION,
+                    purpose='wiki-extraction',
+                    destination_approval_id=self.approval_id,
+                    model_name=self.model,
+                    policy_version=3,
+                    consent_version=1,
+                    expires_at=2000.0,
+                    granted=False,
+                    explicit_confirmation='ALLOW_SOURCE_EGRESS',
+                ),)},
+                'consent',
+            ),
+            (
+                'revoked_consent',
+                {'source_consents': (SourceEgressConsent(
+                    workspace_id=self.workspace_id,
+                    source_id=self.source.source_id,
+                    source_revision=self.source.revision,
+                    content_sha256=self.source.content_sha256,
+                    slot=ConnectorSlot.WIKI_EXTRACTION,
+                    purpose='wiki-extraction',
+                    destination_approval_id=self.approval_id,
+                    model_name=self.model,
+                    policy_version=3,
+                    consent_version=1,
+                    expires_at=2000.0,
+                    granted=True,
+                    revoked=True,
+                    explicit_confirmation='ALLOW_SOURCE_EGRESS',
+                ),)},
+                'revoked',
+            ),
+        ]
+        for label, overrides, expected_code in consent_cases:
+            with self.subTest(case=label):
+                self.resolver_calls = 0
+                sock = _FakePinnedSocket(b'')
+                ctx = _FakeTlsContext()
+                factory_calls = {'socket': 0, 'tls': 0}
+
+                def socket_factory(s=sock, calls=factory_calls):
+                    calls['socket'] += 1
+                    return s
+
+                def tls_factory(c=ctx, calls=factory_calls):
+                    calls['tls'] += 1
+                    return c
+
+                secret_buffer = bytearray(f'Bearer {secret}'.encode('ascii'))
+                with self.assertRaises(SecurityError) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers={'Authorization': secret_buffer},
+                        socket_factory=socket_factory,
+                        tls_context_factory=tls_factory,
+                        **overrides,
+                    ))
+                self.assertEqual(caught.exception.code, expected_code)
+                self.assertEqual(factory_calls, {'socket': 0, 'tls': 0})
+                self.assertEqual(sock.connect_calls, [])
+                self.assertEqual(ctx.wrap_calls, [])
+                self.assertEqual(self.resolver_calls, 0)
+                self.assertEqual(len(secret_buffer), 0)
+
+    def test_redirects_rejected_without_following(self):
+        for status in (301, 302, 307, 308):
+            with self.subTest(status=status):
+                self.resolver_calls = 0
+                response_bytes = (
+                    f'HTTP/1.1 {status} Redirect\r\n'
+                    'Location: https://evil.invalid/steal\r\n'
+                    'Content-Length: 0\r\n\r\n'
+                ).encode('ascii')
+                sock = _FakePinnedSocket(response_bytes)
+                ctx = _FakeTlsContext()
+                socket_factory_calls: list[int] = []
+
+                def socket_factory(s=sock, calls=socket_factory_calls):
+                    calls.append(1)
+                    return s
+
+                authorization = bytearray(b'Bearer redirect-secret-708')
+                with self.assertRaises(SecurityError) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers={'Authorization': authorization},
+                        socket_factory=socket_factory,
+                    ))
+                error = caught.exception
+                self.assertEqual(error.code, 'redirect')
+                self.assertIsNone(error.__context__)
+                self.assertIsNone(error.__cause__)
+                self.assertEqual(len(socket_factory_calls), 1)
+                self.assertEqual(len(sock.connect_calls), 1)
+                self.assertEqual(len(sock.sent), 1)
+                self.assertEqual(len(authorization), 0)
+                self.assertTrue(sock.closed)
+
+    def test_response_byte_cap_aborts_and_rejects_cleanly(self):
+        secret = 'synthetic-cap-secret-709'
+        response_bytes = (
+            f'HTTP/1.1 200 OK\r\nX-Secret: {secret}\r\nContent-Length: 200\r\n\r\n'.encode('ascii')
+            + b'x' * 200
+        )
+        max_bytes = 128
+        sock = _FakePinnedSocket(response_bytes, chunk_size=16)
+        ctx = _FakeTlsContext()
+        authorization = bytearray(f'Bearer {secret}'.encode('ascii'))
+        with self.assertRaises(SecurityError) as caught:
+            send_pinned_https_request(**self._request_kwargs(
+                socket=sock,
+                context=ctx,
+                headers={'Authorization': authorization},
+                max_response_bytes=max_bytes,
+            ))
+        error = caught.exception
+        self.assertEqual(error.code, 'transport')
+        self.assertIsNone(error.__cause__)
+        self.assertIsNone(error.__context__)
+        self.assertNotIn(secret, repr(error))
+        self.assertNotIn(secret, ''.join(traceback.format_exception(error)))
+        self.assertGreater(len(response_bytes), max_bytes)
+        self.assertEqual(sock.recv_calls, max_bytes // 16 + 1)
+        self.assertLess(sock.recv_calls, (len(response_bytes) + 15) // 16)
+        self.assertTrue(sock.closed)
+        self.assertEqual(len(authorization), 0)
+
+    def test_transport_errors_are_sanitized_detached_and_preserve_interrupts(self):
+        secret = 'synthetic-transport-secret-710'
+        token = f'Bearer {secret}'
+        api_key_plain = 'synthetic-api-key-711'
+        leaked_ip = '93.184.216.34'
+        internal_marker = 'internal-detail-712'
+        cases = [
+            (
+                'connect_timeout',
+                _FakePinnedSocket(
+                    b'',
+                    connect_error=TimeoutError(f'timeout {secret} {leaked_ip} {internal_marker}'),
+                ),
+                _FakeTlsContext(),
+            ),
+            (
+                'connect_socket_error',
+                _FakePinnedSocket(
+                    b'',
+                    connect_error=OSError(f'socket error {secret} {internal_marker}'),
+                ),
+                _FakeTlsContext(),
+            ),
+            (
+                'tls_error',
+                _FakePinnedSocket(b''),
+                _FakeTlsContext(wrap_error=RuntimeError(f'tls handshake {secret} {internal_marker}')),
+            ),
+            (
+                'send_error',
+                _FakePinnedSocket(
+                    b'',
+                    send_error=BrokenPipeError(f'send error {secret} {internal_marker}'),
+                ),
+                _FakeTlsContext(),
+            ),
+            (
+                'read_timeout',
+                _FakePinnedSocket(
+                    b'',
+                    recv_error=TimeoutError(f'read timeout {secret} {internal_marker}'),
+                ),
+                _FakeTlsContext(),
+            ),
+        ]
+        for label, sock, ctx in cases:
+            with self.subTest(case=label):
+                self.resolver_calls = 0
+                authorization = bytearray(token.encode('ascii'))
+                api_key = bytearray(api_key_plain.encode('ascii'))
+                with self.assertRaises(SecurityError) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers={'Authorization': authorization, 'X-Api-Key': api_key},
+                    ))
+                error = caught.exception
+                self.assertEqual(error.code, 'transport')
+                self.assertEqual(str(error), 'transport')
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                rendered = repr(error) + ''.join(traceback.format_exception(error))
+                for leaked in (secret, token, api_key_plain, leaked_ip, internal_marker):
+                    self.assertNotIn(leaked, rendered)
+                self.assertEqual(len(authorization), 0)
+                self.assertEqual(len(api_key), 0)
+                self.assertTrue(sock.closed)
+
+        with self.subTest(case='tls_context_factory_error'):
+            self.resolver_calls = 0
+            authorization = bytearray(token.encode('ascii'))
+
+            def broken_context_factory():
+                raise RuntimeError(f'context factory {secret} {internal_marker}')
+
+            with self.assertRaises(SecurityError) as caught:
+                send_pinned_https_request(**self._request_kwargs(
+                    headers={'Authorization': authorization},
+                    tls_context_factory=broken_context_factory,
+                ))
+            error = caught.exception
+            self.assertEqual(error.code, 'transport')
+            self.assertIsNone(error.__cause__)
+            self.assertIsNone(error.__context__)
+            rendered = repr(error) + ''.join(traceback.format_exception(error))
+            self.assertNotIn(secret, rendered)
+            self.assertNotIn(internal_marker, rendered)
+            self.assertEqual(len(authorization), 0)
+
+        try:
+            raise RuntimeError(f'caller outer context {secret} {internal_marker}')
+        except RuntimeError:
+            self.resolver_calls = 0
+            authorization = bytearray(token.encode('ascii'))
+            with self.assertRaises(SecurityError) as caught:
+                send_pinned_https_request(**self._request_kwargs(
+                    socket=_FakePinnedSocket(
+                        b'',
+                        connect_error=OSError(f'outer {secret} {internal_marker}'),
+                    ),
+                    context=_FakeTlsContext(),
+                    headers={'Authorization': authorization},
+                ))
+            error = caught.exception
+            self.assertEqual(error.code, 'transport')
+            self.assertIsNone(error.__cause__)
+            self.assertIsNone(error.__context__)
+            rendered = repr(error) + ''.join(traceback.format_exception(error))
+            self.assertNotIn(secret, rendered)
+            self.assertNotIn(internal_marker, rendered)
+            self.assertEqual(len(authorization), 0)
+
+    def test_keyboard_interrupt_propagates_unchanged_and_scrubs_headers(self):
+        secret = 'synthetic-interrupt-secret-713'
+        for stage in ('connect', 'tls', 'send', 'recv'):
+            with self.subTest(stage=stage):
+                self.resolver_calls = 0
+                interrupt = KeyboardInterrupt(f'operator stop {secret}')
+                if stage == 'connect':
+                    sock = _FakePinnedSocket(b'', connect_error=interrupt)
+                    ctx = _FakeTlsContext()
+                elif stage == 'tls':
+                    sock = _FakePinnedSocket(b'')
+                    ctx = _FakeTlsContext(wrap_error=interrupt)
+                elif stage == 'send':
+                    sock = _FakePinnedSocket(b'', send_error=interrupt)
+                    ctx = _FakeTlsContext()
+                else:
+                    sock = _FakePinnedSocket(b'', recv_error=interrupt)
+                    ctx = _FakeTlsContext()
+                authorization = bytearray(f'Bearer {secret}'.encode('ascii'))
+                with self.assertRaises(KeyboardInterrupt) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers={'Authorization': authorization},
+                    ))
+                self.assertIs(caught.exception, interrupt)
+                self.assertEqual(len(authorization), 0)
+                self.assertTrue(sock.closed)
+
+    def test_insecure_tls_context_rejected_before_connect(self):
+        for label, overrides in (
+            ('hostname_off', {'check_hostname': False}),
+            ('cert_none', {'verify_mode': 0}),
+            ('tls11', {'minimum_version': 770}),
+            ('no_minimum_version', {'minimum_version': None}),
+        ):
+            with self.subTest(case=label):
+                self.resolver_calls = 0
+                sock = _FakePinnedSocket(b'')
+                ctx = _FakeTlsContext(**overrides)
+                authorization = bytearray(b'Bearer tls-context-secret-714')
+                with self.assertRaises(SecurityError) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers={'Authorization': authorization},
+                    ))
+                error = caught.exception
+                self.assertEqual(error.code, 'configuration')
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                self.assertEqual(sock.connect_calls, [])
+                self.assertEqual(sock.sent, [])
+                self.assertEqual(ctx.wrap_calls, [])
+                self.assertFalse(sock.closed)
+                self.assertEqual(len(authorization), 0)
+
+    def test_early_configuration_errors_scrub_header_buffer_without_calls(self):
+        for label, overrides in (
+            ('zero_connect_timeout', {'connect_timeout': 0}),
+            ('invalid_read_timeout', {'read_timeout': -0.5}),
+            ('zero_max_response_bytes', {'max_response_bytes': 0}),
+            ('non_finite_connect_timeout', {'connect_timeout': math.nan}),
+        ):
+            with self.subTest(case=label):
+                self.resolver_calls = 0
+                sock = _FakePinnedSocket(b'')
+                ctx = _FakeTlsContext()
+                factory_calls = {'socket': 0, 'tls': 0}
+
+                def socket_factory(s=sock, calls=factory_calls):
+                    calls['socket'] += 1
+                    return s
+
+                def tls_factory(c=ctx, calls=factory_calls):
+                    calls['tls'] += 1
+                    return c
+
+                secret_buffer = bytearray(b'Bearer early-config-secret-715')
+                with self.assertRaises(SecurityError) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers={'Authorization': secret_buffer},
+                        socket_factory=socket_factory,
+                        tls_context_factory=tls_factory,
+                        **overrides,
+                    ))
+                error = caught.exception
+                self.assertEqual(error.code, 'configuration')
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                self.assertEqual(secret_buffer, bytearray())
+                self.assertEqual(self.resolver_calls, 0)
+                self.assertEqual(factory_calls, {'socket': 0, 'tls': 0})
+                self.assertEqual(sock.connect_calls, [])
+                self.assertEqual(ctx.wrap_calls, [])
+                self.assertFalse(sock.closed)
+
+    def test_request_header_validation_rejects_bad_names_values_and_reserved_fields(self):
+        header_cases = [
+            ('empty_name', '', 'value'),
+            ('space_in_name', 'Bad Name', 'value'),
+            ('colon_in_name', 'Bad:Name', 'value'),
+            ('crlf_in_name', 'Bad\r\nName', 'value'),
+            ('non_ascii_name', 'Bad\u00e9', 'value'),
+            ('crlf_injection', 'X-Folded', 'ok\r\nX-Injected: 1'),
+            ('lf_injection', 'X-Folded', 'ok\nX-Injected: 1'),
+            ('cr_injection', 'X-Folded', 'ok\rX-Injected: 1'),
+            ('nul_control_value', 'X-Test', 'ok\x00'),
+            ('del_control_value', 'X-Test', 'ok\x7f'),
+            ('non_ascii_value', 'X-Test', 'caf\u00e9'),
+            ('non_ascii_bytearray_value', 'X-Test', b'\xff'),
+            ('non_text_value', 'X-Test', 123),
+            ('caller_host', 'Host', 'evil.invalid'),
+            ('caller_host_case', 'hOsT', 'evil.invalid'),
+            ('reserved_content_length', 'Content-Length', '999'),
+            ('reserved_transfer_encoding', 'Transfer-Encoding', 'chunked'),
+            ('reserved_connection', 'Connection', 'keep-alive'),
+            ('reserved_upgrade', 'Upgrade', 'websocket'),
+            ('reserved_expect', 'Expect', '100-continue'),
+        ]
+        for label, bad_name, bad_value in header_cases:
+            with self.subTest(case=label):
+                self.resolver_calls = 0
+                sock = _FakePinnedSocket(b'')
+                ctx = _FakeTlsContext()
+                authorization = bytearray(b'Bearer header-validation-secret-716')
+                extra_buffers: list[bytearray] = []
+                if type(bad_value) is bytes:
+                    rendered_bad_value: object = bytearray(bad_value)
+                    extra_buffers.append(rendered_bad_value)
+                else:
+                    rendered_bad_value = bad_value
+                headers = {
+                    'Authorization': authorization,
+                    bad_name: rendered_bad_value,
+                }
+                with self.assertRaises(SecurityError) as caught:
+                    send_pinned_https_request(**self._request_kwargs(
+                        socket=sock,
+                        context=ctx,
+                        headers=headers,
+                    ))
+                error = caught.exception
+                self.assertEqual(error.code, 'configuration')
+                self.assertIsNone(error.__cause__)
+                self.assertIsNone(error.__context__)
+                self.assertEqual(authorization, bytearray())
+                for extra_buffer in extra_buffers:
+                    self.assertEqual(extra_buffer, bytearray())
+                self.assertEqual(self.resolver_calls, 0)
+                self.assertEqual(sock.connect_calls, [])
+                self.assertEqual(ctx.wrap_calls, [])
+                self.assertFalse(sock.closed)
 
 
 if __name__ == '__main__':
