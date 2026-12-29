@@ -111,10 +111,11 @@ VALID_ERROR_CODES = frozenset(
 class AwarenessError(Exception):
     """Sanitized, detached awareness protocol error with a fixed code."""
 
-    def __init__(self, code: str) -> None:
+    def __init__(self, code: str, *, document_denied: bool = False) -> None:
         safe_code = code if isinstance(code, str) and code in VALID_ERROR_CODES else "unauthorized"
         super().__init__(safe_code)
         self.code = safe_code
+        self.document_denied = bool(document_denied)
 
 
 def _is_strict_int(value: Any) -> bool:
@@ -157,7 +158,17 @@ def _validate_identifier(value: Any, *, error_code: str = "invalid_message") -> 
 def _validate_display_name(value: Any) -> str:
     if type(value) is not str:
         raise AwarenessError("invalid_message")
-    cleaned = value.strip()
+    for ch in value:
+        codepoint = ord(ch)
+        if codepoint < 0x20 or codepoint == 0x7F or (0x80 <= codepoint <= 0x9F):
+            raise AwarenessError("invalid_message")
+        if codepoint in (0x2028, 0x2029):
+            raise AwarenessError("invalid_message")
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn"):
+            raise AwarenessError("invalid_message")
+        if 0x202A <= codepoint <= 0x202E or 0x2066 <= codepoint <= 0x2069:
+            raise AwarenessError("invalid_message")
+    cleaned = value.strip(" ")
     if not cleaned or len(cleaned) > MAX_DISPLAY_NAME_CHARS:
         raise AwarenessError("invalid_message")
     if "@" in cleaned:
@@ -168,14 +179,6 @@ def _validate_display_name(value: Any) -> str:
         raise AwarenessError("invalid_message") from None
     if len(encoded) > MAX_DISPLAY_NAME_BYTES:
         raise AwarenessError("invalid_message")
-    for ch in cleaned:
-        codepoint = ord(ch)
-        if codepoint < 0x20 or codepoint == 0x7F or (0x80 <= codepoint <= 0x9F):
-            raise AwarenessError("invalid_message")
-        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn"):
-            raise AwarenessError("invalid_message")
-        if 0x202A <= codepoint <= 0x202E or 0x2066 <= codepoint <= 0x2069:
-            raise AwarenessError("invalid_message")
     return cleaned
 
 
@@ -778,9 +781,13 @@ class EphemeralAwarenessRegistry:
             connection_id=actor.connection_id,
             action=action,
         )
+        decision: AuthorizationDecision | None = None
+        policy_failed = False
         try:
             decision = self._authorizer(request)
         except Exception:
+            policy_failed = True
+        if policy_failed:
             raise AwarenessError("unauthorized") from None
 
         if not isinstance(decision, AuthorizationDecision):
@@ -803,12 +810,18 @@ class EphemeralAwarenessRegistry:
             or not decision.can_read
             or decision.role == "none"
         ):
-            raise AwarenessError("unauthorized")
+            raise AwarenessError(
+                "unauthorized",
+                document_denied=decision.session_active is True,
+            )
 
         with self._lock:
             min_version = self._effective_min_access_version_locked(actor)
         if decision.access_version < min_version:
-            raise AwarenessError("unauthorized")
+            raise AwarenessError(
+                "unauthorized",
+                document_denied=decision.session_active is True,
+            )
 
         return decision
 
@@ -933,13 +946,22 @@ class EphemeralAwarenessRegistry:
             raise AwarenessError("capacity")
 
     def _purge_user_on_doc_locked(
-        self, doc_key: DocumentKey, user_id: str
+        self,
+        doc_key: DocumentKey,
+        user_id: str,
+        *,
+        session_id: str | None = None,
     ) -> tuple[list[tuple[str, str]], list[str]]:
         removed_entries: list[tuple[str, str]] = []
         removed_conns: list[str] = []
         room = self._entries.get(doc_key)
         if room is not None:
-            for conn_id in [cid for cid, e in room.items() if e.actor.user_id == user_id]:
+            for conn_id in [
+                cid
+                for cid, e in room.items()
+                if e.actor.user_id == user_id
+                and (session_id is None or e.actor.session_id == session_id)
+            ]:
                 popped = room.pop(conn_id, None)
                 if popped is not None:
                     removed_entries.append((conn_id, popped.handle))
@@ -948,7 +970,12 @@ class EphemeralAwarenessRegistry:
                 self._entries.pop(doc_key, None)
         subs = self._subscribers.get(doc_key)
         if subs is not None:
-            for conn_id in [cid for cid, a in subs.items() if a.user_id == user_id]:
+            for conn_id in [
+                cid
+                for cid, a in subs.items()
+                if a.user_id == user_id
+                and (session_id is None or a.session_id == session_id)
+            ]:
                 subs.pop(conn_id, None)
                 removed_conns.append(conn_id)
             if not subs:
@@ -993,10 +1020,14 @@ class EphemeralAwarenessRegistry:
                 connection_id=entry.actor.connection_id,
                 action="publish",
             )
+            decision: AuthorizationDecision | None = None
+            policy_failed = False
             try:
                 decision = self._authorizer(request)
             except Exception:
                 # Policy backend failure during exposure fails closed for the read.
+                policy_failed = True
+            if policy_failed:
                 raise AwarenessError("unauthorized") from None
 
             valid_struct = (
@@ -1021,11 +1052,20 @@ class EphemeralAwarenessRegistry:
                 and self._authorize_publish_decision(decision)
             )
             if not still_authorized:
+                # Inactive/revoked session evicts that session only (matching on_logout);
+                # confirmed document-level denial evicts every tab of the user.
+                document_denied = (
+                    valid_struct
+                    and decision is not None
+                    and decision.session_active is True
+                )
                 with self._lock:
                     room = self._entries.get(doc_key)
                     if room is not None and entry.actor.connection_id in room:
                         removed_entries, _removed_conns = self._purge_user_on_doc_locked(
-                            doc_key, entry.actor.user_id
+                            doc_key,
+                            entry.actor.user_id,
+                            session_id=None if document_denied else entry.actor.session_id,
                         )
                         evicted.extend(removed_entries)
             else:
@@ -1061,13 +1101,17 @@ class EphemeralAwarenessRegistry:
                 continue
             try:
                 decision = self._evaluate_authorizer(recipient, "read")
-            except AwarenessError:
-                for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+            except AwarenessError as err:
+                removed = self._evict_subscriber(
+                    doc_key, recipient, document_denied=err.document_denied
+                )
+                for cid in (recipient.connection_id, *removed):
                     if cid not in evicted:
                         evicted.append(cid)
                 continue
             if not self._authorize_read_decision(decision):
-                for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                removed = self._evict_subscriber(doc_key, recipient, document_denied=True)
+                for cid in (recipient.connection_id, *removed):
                     if cid not in evicted:
                         evicted.append(cid)
                 continue
@@ -1085,10 +1129,18 @@ class EphemeralAwarenessRegistry:
             evicted_connections=tuple(evicted),
         )
 
-    def _evict_subscriber(self, doc_key: DocumentKey, recipient: AwarenessActor) -> list[str]:
+    def _evict_subscriber(
+        self,
+        doc_key: DocumentKey,
+        recipient: AwarenessActor,
+        *,
+        document_denied: bool,
+    ) -> list[str]:
         with self._lock:
             _removed_entries, removed_conns = self._purge_user_on_doc_locked(
-                doc_key, recipient.user_id
+                doc_key,
+                recipient.user_id,
+                session_id=None if document_denied else recipient.session_id,
             )
             return removed_conns
 
@@ -1458,23 +1510,27 @@ class EphemeralAwarenessRegistry:
                 continue
             try:
                 decision = self._evaluate_authorizer(recipient, "read")
-            except AwarenessError:
-                for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+            except AwarenessError as err:
+                removed = self._evict_subscriber(
+                    doc_key, recipient, document_denied=err.document_denied
+                )
+                for cid in (recipient.connection_id, *removed):
                     if cid not in evicted:
                         evicted.append(cid)
                 continue
             if not self._authorize_read_decision(decision):
-                for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                removed = self._evict_subscriber(doc_key, recipient, document_denied=True)
+                for cid in (recipient.connection_id, *removed):
                     if cid not in evicted:
                         evicted.append(cid)
                 continue
             max_access_version = max(max_access_version, decision.access_version)
             authorized_recipients.append(recipient)
 
+        self._reverify_doc_entries(doc_key, observed_access_version=max_access_version)
+
         if not authorized_recipients:
             return FanoutResult(deliveries=(), evicted_connections=tuple(evicted))
-
-        self._reverify_doc_entries(doc_key, observed_access_version=max_access_version)
 
         # Re-check recipients if any revocation occurred mid-fanout.
         with self._lock:
@@ -1484,13 +1540,17 @@ class EphemeralAwarenessRegistry:
             for recipient in authorized_recipients:
                 try:
                     decision = self._evaluate_authorizer(recipient, "read")
-                except AwarenessError:
-                    for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                except AwarenessError as err:
+                    removed = self._evict_subscriber(
+                        doc_key, recipient, document_denied=err.document_denied
+                    )
+                    for cid in (recipient.connection_id, *removed):
                         if cid not in evicted:
                             evicted.append(cid)
                     continue
                 if not self._authorize_read_decision(decision):
-                    for cid in (recipient.connection_id, *self._evict_subscriber(doc_key, recipient)):
+                    removed = self._evict_subscriber(doc_key, recipient, document_denied=True)
+                    for cid in (recipient.connection_id, *removed):
                         if cid not in evicted:
                             evicted.append(cid)
                     continue

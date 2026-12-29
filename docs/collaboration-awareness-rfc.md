@@ -126,7 +126,7 @@ Strict field allowlist and validation rules:
 | `client` | Strict `int` (not `bool`), `0 <= client <= (1 << 53) - 1` | `invalid_message` |
 | `clock` | Strict `int` (not `bool`), `0 <= clock <= 0x7FFFFFFF` | `invalid_message` |
 | `assoc` | Strict `int` (not `bool`), strictly `-1` or `0` | `invalid_message` |
-| `display_name` | Optional on `active` only; trimmed non-empty UTF-8 string, `<= 64` chars and `<= 128` UTF-8 bytes, no `@`, no C0/C1 controls/newlines, no zero-width or bidi format characters | `invalid_message` |
+| `display_name` | Optional on `active` only; original untrimmed input rejected for C0/C1 controls, tabs, CR/LF, and Unicode U+2028/U+2029 before trimming normal ASCII spaces; trimmed non-empty UTF-8 string, `<= 64` chars and `<= 128` UTF-8 bytes, no `@`, no zero-width or bidi format characters | `invalid_message` |
 | Extra keys | Any unlisted key (e.g., `user_id`, `email`, `handle`, `color`, `role`, `meta`) | `invalid_message` |
 
 Clients can **never** supply or influence their own handle, color, role, user ID,
@@ -218,11 +218,16 @@ comparisons:
    (such as `KeyboardInterrupt`, `SystemExit`, `GeneratorExit`) are never caught
    and propagate intact.
 4. **Live participant re-verification & revocation generation fence**:
-   `read_snapshot` and `fanout_snapshot` re-verify active participants against
-   live edit authorization (immediately purging revoked or downgraded
-   participants across all their tabs on that document) and re-check the
-   caller/recipients if a concurrent revocation incremented the registry's
-   revocation generation mid-flight.
+   `read_snapshot`, `fanout_snapshot`, `publish`, and `subscribe` re-verify
+   active participants against live edit authorization. Confirmed document-level
+   denial/downgrade immediately purges all tabs for that user on the document;
+   an inactive/revoked session is evicted at session scope (matching `on_logout`)
+   without dropping a valid sibling session's presence or subscription. The
+   caller/recipients are re-checked if a concurrent revocation incremented the
+   registry's revocation generation mid-flight. Ordinary policy callback errors
+   are raised outside the `except` block so both `__cause__` and `__context__`
+   are `None`, while `BaseException` (such as `KeyboardInterrupt`/`SystemExit`)
+   propagates intact.
 5. **Monotonic `access_version` floor**: `on_access_version_bump(new_version)`
    raises monotonic version floors so stale cached authorization decisions with
    `access_version < floor` fail closed as `unauthorized`.

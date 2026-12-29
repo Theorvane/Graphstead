@@ -303,6 +303,15 @@ class WireSchemaValidationTests(unittest.TestCase):
             "Ali\ufeffce",
             "bad\x7fname",
             "bad\ud800name",
+            "\tAlice",
+            "\nAlice",
+            "Alice\r",
+            "Alice\n",
+            "Alice\t",
+            "Alice\u2028",
+            "Alice\u2029",
+            "\u2028Alice",
+            "\u2029Alice",
             123,
             None,
         ):
@@ -663,6 +672,16 @@ class OpaqueIdentityAndConsentTests(unittest.TestCase):
         editor = make_actor(user_id="user-editor", session_id="sess-e", connection_id="conn-e")
         self.policy.grant(TENANT_A, WS_1, NOTE_1, editor.user_id, editor.session_id, role="editor")
 
+        line_break_bad_names = (
+            "\tAlice",
+            "\nAlice",
+            "Alice\r",
+            "Alice\n",
+            "Alice\u2028",
+            "Alice\u2029",
+            "\u2028Alice",
+            "\u2029Alice",
+        )
         for bad_name in (
             "alice@example.invalid",
             "bad\nlabel",
@@ -674,14 +693,35 @@ class OpaqueIdentityAndConsentTests(unittest.TestCase):
             "x" * (MAX_DISPLAY_NAME_CHARS + 1),
             "é" * 65,
             "😀" * 40,
+            *line_break_bad_names,
         ):
-            with self.subTest(bad_name=bad_name[:10]):
+            with self.subTest(bad_name=repr(bad_name)):
                 with self.assertRaises(AwarenessError) as ctx:
                     self.registry.opt_in(editor, display_name=bad_name)
                 self.assertEqual(ctx.exception.code, "invalid_message")
                 with self.assertRaises(AwarenessError) as ctx:
                     self.registry.publish(editor, valid_frame(), display_name=bad_name)
                 self.assertEqual(ctx.exception.code, "invalid_message")
+                with self.assertRaises(AwarenessError):
+                    make_actor(display_name=bad_name)
+                with self.assertRaises(AwarenessError):
+                    AwarenessPreference(
+                        tenant_id=TENANT_A,
+                        user_id="user-pref",
+                        display_name=bad_name,
+                    )
+
+        # Explicitly verify profile and frame validators reject Unicode line breaks,
+        # leading tabs, and trailing CR/LF before ASCII-space trimming.
+        for unsafe in ("\tAlice", "Alice\r", "Alice\n", "Alice\u2028", "Alice\u2029"):
+            profile_frame = valid_frame()
+            profile_frame["display_name"] = unsafe
+            with self.assertRaises(AwarenessError):
+                validate_awareness_frame(profile_frame, expected_epoch=EPOCH_1)
+            with self.assertRaises(AwarenessError):
+                make_actor(display_name=unsafe)
+            with self.assertRaises(AwarenessError):
+                self.registry.opt_in(editor, display_name=unsafe)
 
         with self.assertRaises(AwarenessError):
             make_actor(display_name="alice@example.invalid")
@@ -717,10 +757,10 @@ class OpaqueIdentityAndConsentTests(unittest.TestCase):
             self.assertNotIn(private, wire)
 
     def test_editor_downgraded_to_viewer_loses_read_publish_and_purges_across_tabs(self):
-        alice_t1 = make_actor(note_id=NOTE_1, user_id="user-alice", session_id="sess-a", connection_id="conn-a1", display_name="Alice")
-        alice_t2 = make_actor(note_id=NOTE_1, user_id="user-alice", session_id="sess-a", connection_id="conn-a2")
+        alice_t1 = make_actor(note_id=NOTE_1, user_id="user-alice", session_id="sess-a1", connection_id="conn-a1", display_name="Alice")
+        alice_t2 = make_actor(note_id=NOTE_1, user_id="user-alice", session_id="sess-a2", connection_id="conn-a2")
         bob = make_actor(note_id=NOTE_1, user_id="user-bob", session_id="sess-b", connection_id="conn-b")
-        for actor in (alice_t1, bob):
+        for actor in (alice_t1, alice_t2, bob):
             self.policy.grant(TENANT_A, WS_1, NOTE_1, actor.user_id, actor.session_id, role="editor")
 
         pub1 = self.registry.publish(alice_t1, valid_frame(clock=1))
@@ -790,9 +830,12 @@ class LiveAuthorizationBarrierTests(unittest.TestCase):
 
     def test_callback_exception_is_detached_sanitized_and_preserves_base_exception(self):
         actor = make_actor()
+        secret_uuid = "00000000-0000-4000-8000-000000000101"
 
         def failing_policy(_req: AuthorizationRequest) -> AuthorizationDecision:
-            raise RuntimeError("psycopg secret_note_title=Payroll user=alice@corp.invalid")
+            raise RuntimeError(
+                f"psycopg secret_note_title=Payroll note={secret_uuid} user=alice@corp.invalid"
+            )
 
         reg = EphemeralAwarenessRegistry(failing_policy, config=AwarenessConfig(enabled=True), clock=self.clock)
         for op in (
@@ -805,23 +848,31 @@ class LiveAuthorizationBarrierTests(unittest.TestCase):
                 op()
             self.assertEqual(ctx.exception.code, "unauthorized")
             self.assertIsNone(ctx.exception.__cause__)
+            self.assertIsNone(ctx.exception.__context__)
             self.assertTrue(ctx.exception.__suppress_context__)
-            self.assertNotIn("Payroll", str(ctx.exception))
-            self.assertNotIn("alice@corp.invalid", repr(ctx.exception))
+            self.assertEqual(ctx.exception.args, ("unauthorized",))
+            rendered = f"{str(ctx.exception)} {repr(ctx.exception)} {ctx.exception.args!r}"
+            self.assertNotIn("Payroll", rendered)
+            self.assertNotIn("alice@corp.invalid", rendered)
+            self.assertNotIn(secret_uuid, rendered)
 
-        # BaseException (KeyboardInterrupt) MUST propagate intact!
-        def interrupt_policy(_req: AuthorizationRequest) -> AuthorizationDecision:
-            raise KeyboardInterrupt("stop-signal")
-
-        reg_int = EphemeralAwarenessRegistry(interrupt_policy, config=AwarenessConfig(enabled=True), clock=self.clock)
-        for op in (
-            lambda: reg_int.opt_in(actor, consent_granted=True),
-            lambda: reg_int.subscribe(actor),
-            lambda: reg_int.publish(actor, valid_frame()),
-            lambda: reg_int.read_snapshot(actor),
+        # BaseException (KeyboardInterrupt and SystemExit) MUST propagate intact!
+        for base_exc, message in (
+            (KeyboardInterrupt, "stop-signal"),
+            (SystemExit, "exit-signal"),
         ):
-            with self.assertRaises(KeyboardInterrupt):
-                op()
+            def interrupt_policy(_req: AuthorizationRequest, exc=base_exc, msg=message) -> AuthorizationDecision:
+                raise exc(msg)
+
+            reg_int = EphemeralAwarenessRegistry(interrupt_policy, config=AwarenessConfig(enabled=True), clock=self.clock)
+            for op in (
+                lambda: reg_int.opt_in(actor, consent_granted=True),
+                lambda: reg_int.subscribe(actor),
+                lambda: reg_int.publish(actor, valid_frame()),
+                lambda: reg_int.read_snapshot(actor),
+            ):
+                with self.assertRaises(base_exc):
+                    op()
 
         # Fanout also propagates KeyboardInterrupt without swallowing.
         reg_fanout = EphemeralAwarenessRegistry(self.policy, config=AwarenessConfig(enabled=True), clock=self.clock)
@@ -830,6 +881,66 @@ class LiveAuthorizationBarrierTests(unittest.TestCase):
         self.policy.hook = lambda _req: (_ for _ in ()).throw(KeyboardInterrupt("fanout-interrupt"))
         with self.assertRaises(KeyboardInterrupt):
             reg_fanout.fanout_snapshot(actor.document_key)
+
+    def test_participant_reverification_policy_errors_are_fully_detached(self):
+        secret_uuid = "00000000-0000-4000-8000-000000000202"
+        registry = EphemeralAwarenessRegistry(
+            self.policy,
+            config=AwarenessConfig(enabled=True),
+            clock=self.clock,
+        )
+        alice = make_actor(note_id=NOTE_1, user_id="u-alice", session_id="s-a", connection_id="c-a")
+        bob = make_actor(note_id=NOTE_1, user_id="u-bob", session_id="s-b", connection_id="c-b")
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, alice.user_id, alice.session_id, role="editor")
+        self.policy.grant(TENANT_A, WS_1, NOTE_1, bob.user_id, bob.session_id, role="editor")
+        registry.publish(alice, valid_frame(clock=1))
+        registry.subscribe(bob)
+
+        secret = (
+            f"psycopg secret_note_title=Payroll note={secret_uuid} "
+            "user=alice@corp.invalid"
+        )
+
+        def failing_participant_policy(req: AuthorizationRequest):
+            if req.user_id == alice.user_id and req.action == "publish":
+                raise RuntimeError(secret)
+            return None
+
+        self.policy.hook = failing_participant_policy
+        for op in (
+            lambda: registry.read_snapshot(bob),
+            lambda: registry.fanout_snapshot(alice.document_key),
+            lambda: registry.publish(bob, valid_frame(clock=2)),
+            lambda: registry.subscribe(bob),
+        ):
+            with self.assertRaises(AwarenessError) as ctx:
+                op()
+            self.assertEqual(ctx.exception.code, "unauthorized")
+            self.assertIsNone(ctx.exception.__cause__)
+            self.assertIsNone(ctx.exception.__context__)
+            self.assertTrue(ctx.exception.__suppress_context__)
+            self.assertEqual(ctx.exception.args, ("unauthorized",))
+            rendered = f"{str(ctx.exception)} {repr(ctx.exception)} {ctx.exception.args!r}"
+            self.assertNotIn("Payroll", rendered)
+            self.assertNotIn("alice@corp.invalid", rendered)
+            self.assertNotIn(secret_uuid, rendered)
+
+        for base_exc, message in (
+            (KeyboardInterrupt, "participant-stop"),
+            (SystemExit, "participant-exit"),
+        ):
+            def interrupt_participant_policy(req: AuthorizationRequest, exc=base_exc, msg=message):
+                if req.user_id == alice.user_id and req.action == "publish":
+                    raise exc(msg)
+                return None
+
+            self.policy.hook = interrupt_participant_policy
+            for op in (
+                lambda: registry.read_snapshot(bob),
+                lambda: registry.fanout_snapshot(alice.document_key),
+            ):
+                with self.assertRaises(base_exc):
+                    op()
 
     def test_malformed_authorization_decision_fails_closed(self):
         actor = make_actor()
@@ -899,6 +1010,83 @@ class LiveAuthorizationBarrierTests(unittest.TestCase):
         with self.assertRaises(AwarenessError) as ctx:
             reg.read_snapshot(bob)
         self.assertEqual(ctx.exception.code, "unauthorized")
+
+
+class SessionScopedRevocationTests(unittest.TestCase):
+    def test_revoking_one_session_preserves_sibling_session_presence_and_fanout(self):
+        clock = FakeClock()
+        policy = PolicyFixture()
+        registry = EphemeralAwarenessRegistry(
+            policy,
+            config=AwarenessConfig(enabled=True),
+            clock=clock,
+        )
+        a_s1 = make_actor(
+            note_id=NOTE_1,
+            user_id="u-alice",
+            session_id="sess-alice-1",
+            connection_id="alice-s1",
+            display_name="Alice",
+        )
+        a_s2 = make_actor(
+            note_id=NOTE_1,
+            user_id="u-alice",
+            session_id="sess-alice-2",
+            connection_id="alice-s2",
+            display_name="Alice",
+        )
+        editor_c = make_actor(
+            note_id=NOTE_1,
+            user_id="u-carol",
+            session_id="sess-carol",
+            connection_id="carol-s1",
+            display_name="Carol",
+        )
+        for actor in (a_s1, a_s2, editor_c):
+            policy.grant(TENANT_A, WS_1, NOTE_1, actor.user_id, actor.session_id, role="editor")
+
+        pub_s1 = registry.publish(a_s1, valid_frame(clock=1))
+        pub_s2 = registry.publish(a_s2, valid_frame(clock=2))
+        registry.subscribe(a_s1)
+        registry.subscribe(a_s2)
+        self.assertEqual(registry.active_count(), 2)
+
+        # Revoke only session 1; session 2 remains a valid editor session.
+        policy.revoke_session(a_s1.user_id, a_s1.session_id)
+        revoked_fanout = registry.fanout_snapshot(
+            a_s1.document_key, recipients=(a_s1, a_s2)
+        )
+        self.assertEqual(
+            [d.connection_id for d in revoked_fanout.deliveries],
+            [a_s2.connection_id],
+        )
+        self.assertIn(a_s1.connection_id, revoked_fanout.evicted_connections)
+        self.assertNotIn(a_s2.connection_id, revoked_fanout.evicted_connections)
+        self.assertEqual(
+            [p["handle"] for p in revoked_fanout.deliveries[0].payload["participants"]],
+            [pub_s2.handle],
+        )
+
+        snap = registry.read_snapshot(editor_c)
+        self.assertEqual(
+            [p["handle"] for p in snap["participants"]], [pub_s2.handle]
+        )
+        self.assertEqual(registry.active_count(), 1)
+        self.assertNotIn(pub_s1.handle, json.dumps(snap))
+
+        # Session 2 keeps receiving updates; revoked session 1 receives nothing.
+        pub_c = registry.publish(editor_c, valid_frame(clock=3))
+        delivered = [d.connection_id for d in pub_c.fanout.deliveries]
+        self.assertEqual(delivered, [a_s2.connection_id])
+        self.assertNotIn(a_s1.connection_id, pub_c.fanout.evicted_connections)
+
+        # Session 1 can no longer publish/read; session 2 still can.
+        with self.assertRaises(AwarenessError) as ctx:
+            registry.publish(a_s1, valid_frame(clock=4))
+        self.assertEqual(ctx.exception.code, "unauthorized")
+        resumed = registry.publish(a_s2, valid_frame(clock=5))
+        self.assertEqual(resumed.handle, pub_s2.handle)
+        self.assertEqual(len(registry.read_snapshot(editor_c)["participants"]), 2)
 
 
 class QuotasAndRateLimitsTests(unittest.TestCase):
@@ -1407,6 +1595,7 @@ class EditorVisibilityAndReclamationTests(unittest.TestCase):
             "_note_min_access_version",
             "_user_min_access_version",
         )
+        rate_maps = ("_conn_rates", "_user_rates", "_doc_rates", "_tenant_rates")
         registry = EphemeralAwarenessRegistry(
             self.policy,
             config=AwarenessConfig(enabled=True, ttl_seconds=30.0),
@@ -1417,14 +1606,57 @@ class EditorVisibilityAndReclamationTests(unittest.TestCase):
         self.policy.grant(TENANT_A, WS_1, NOTE_1, alice.user_id, alice.session_id, role="editor")
         self.policy.grant(TENANT_A, WS_1, NOTE_1, bob.user_id, bob.session_id, role="editor")
 
-        registry.publish(alice, valid_frame(clock=1))
+        pref_key = (TENANT_A, alice.user_id)
+        floor_key = (None, WS_1)
+
+        # Preconditions before expiry: preferences, a live subscription, rates,
+        # entries, sequence, and a scoped version floor are all populated.
+        registry.opt_in(alice, display_name="Alice")
+        registry.on_access_version_bump(1, workspace_id=WS_1)
+        registry.subscribe(bob)
+        pub_exp = registry.publish(alice, valid_frame(clock=1))
+        self.assertEqual(registry._consents[pref_key].display_name, "Alice")
+        self.assertEqual(registry._workspace_min_access_version, {floor_key: 1})
+        self.assertIn(alice.document_key, registry._entries)
+        self.assertIn(bob.connection_id, registry._subscribers[alice.document_key])
+        self.assertIn(alice.document_key, registry._doc_seq)
+        self.assertEqual(
+            registry._entries[alice.document_key][alice.connection_id].handle,
+            pub_exp.handle,
+        )
+        for attr in rate_maps:
+            self.assertTrue(getattr(registry, attr), f"Expected populated {attr} before expiry")
+
+        # TTL expiry clears entries and stale rate buckets, but preferences, live
+        # subscriptions, and version floors must remain.
         self.clock.advance(31.0)
         registry.purge_expired()
-        for attr in state_maps:
+        self.assertEqual(registry._entries, {})
+        for attr in rate_maps:
             self.assertEqual(getattr(registry, attr), {}, f"Expected empty {attr} after expiry")
+        self.assertEqual(registry._consents[pref_key].display_name, "Alice")
+        self.assertIn(bob.connection_id, registry._subscribers[alice.document_key])
+        self.assertIn(alice.document_key, registry._doc_seq)
+        self.assertEqual(registry._workspace_min_access_version, {floor_key: 1})
 
+        # Removing the last live subscriber then reclaims _subscribers and _doc_seq;
+        # preferences and version floors still remain.
+        registry.unsubscribe(bob.connection_id)
+        self.assertEqual(registry._subscribers, {})
+        self.assertEqual(registry._doc_seq, {})
+        self.assertEqual(registry._consents[pref_key].display_name, "Alice")
+        self.assertEqual(registry._workspace_min_access_version, {floor_key: 1})
+
+        # Preconditions before revoke: entries, live subscription, sequence, and
+        # rate buckets are populated again.
         pub_revoked = registry.publish(alice, valid_frame(clock=2))
         registry.subscribe(bob)
+        self.assertIn(alice.document_key, registry._entries)
+        self.assertIn(bob.connection_id, registry._subscribers[alice.document_key])
+        self.assertIn(alice.document_key, registry._doc_seq)
+        for attr in rate_maps:
+            self.assertTrue(getattr(registry, attr), f"Expected populated {attr} before revoke")
+
         revoked = registry.on_access_revoked(note_id=NOTE_1)
         self.assertEqual(
             revoked.purged_connections, (alice.connection_id, bob.connection_id)
@@ -1432,13 +1664,22 @@ class EditorVisibilityAndReclamationTests(unittest.TestCase):
         self.assertEqual(
             revoked.purged_handles[alice.document_key], (pub_revoked.handle,)
         )
-        for attr in state_maps:
+        self.assertEqual(registry._entries, {})
+        self.assertEqual(registry._subscribers, {})
+        self.assertEqual(registry._doc_seq, {})
+        for attr in rate_maps:
             self.assertEqual(getattr(registry, attr), {}, f"Expected empty {attr} after revoke")
+        self.assertEqual(registry._consents[pref_key].display_name, "Alice")
+        self.assertEqual(registry._workspace_min_access_version, {floor_key: 1})
 
-        registry.opt_in(alice, display_name="Alice")
+        # Purge all repopulates then clears every one of the twelve state maps,
+        # including preferences and version floors.
         registry.publish(alice, valid_frame(clock=3))
-        registry.on_access_version_bump(1, note_id=NOTE_1)
         registry.subscribe(bob)
+        self.assertIn(alice.document_key, registry._entries)
+        self.assertIn(bob.connection_id, registry._subscribers[alice.document_key])
+        self.assertEqual(registry._consents[pref_key].display_name, "Alice")
+        self.assertEqual(registry._workspace_min_access_version, {floor_key: 1})
         registry.purge_all()
         for attr in state_maps:
             self.assertEqual(getattr(registry, attr), {}, f"Expected empty {attr} after purge_all")
