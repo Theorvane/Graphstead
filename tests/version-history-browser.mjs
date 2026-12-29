@@ -31,6 +31,18 @@ try {
 			});
 			return { promise, resolve };
 		};
+		const waitForEvent = (promise, label) => {
+			let timer;
+			return Promise.race([
+				promise,
+				new Promise((_, reject) => {
+					timer = setTimeout(
+						() => reject(new Error(`Timed out after 5000ms waiting for ${label}`)),
+						5000,
+					);
+				}),
+			]).finally(() => clearTimeout(timer));
+		};
 		const rowFor = (rev) => ({
 			rev,
 			title: `Version ${rev}`,
@@ -276,7 +288,7 @@ try {
 				});
 				window.__checkDetailState = check;
 			});
-			await initialStarted.promise;
+			await waitForEvent(initialStarted.promise, `${width} initial v2 detail request to start`);
 			assert.ok(detailRequests.includes(2), `${width} initial v2 detail did not start`);
 			assert.equal(await loc(".version-item.active b").innerText(), "v2");
 			await loc(".version-item").last().click();
@@ -290,7 +302,7 @@ try {
 				);
 			});
 			initialGate.resolve();
-			await initialFinished.promise;
+			await waitForEvent(initialFinished.promise, `${width} initial v2 detail request to finish`);
 			await settle();
 			assert.ok(
 				requestFailed.includes("/api/notes/n/versions/2"),
@@ -353,7 +365,7 @@ try {
 				await loc(".version-list").waitFor();
 			}
 			await loc(".version-item").first().click();
-			await staleErrorStarted.promise;
+			await waitForEvent(staleErrorStarted.promise, `${width} stale v3 error request to start`);
 			if (width === 390) {
 				await loc(".version-back-btn").click();
 				await loc(".version-list").waitFor();
@@ -369,7 +381,7 @@ try {
 				);
 			});
 			staleErrorGate.resolve();
-			await staleErrorFinished.promise;
+			await waitForEvent(staleErrorFinished.promise, `${width} stale v3 error request to finish`);
 			await settle();
 			assert.ok(
 				requestFailed.includes("/api/notes/n/versions/3"),
@@ -396,7 +408,7 @@ try {
 				await loc(".version-list").waitFor();
 			}
 			await loc(".version-item").nth(1).click();
-			await staleValidStarted.promise;
+			await waitForEvent(staleValidStarted.promise, `${width} stale v2 request to start`);
 			if (width === 390) {
 				await loc(".version-back-btn").click();
 				await loc(".version-list").waitFor();
@@ -415,7 +427,7 @@ try {
 				);
 			});
 			staleValidGate.resolve();
-			await staleValidFinished.promise;
+			await waitForEvent(staleValidFinished.promise, `${width} stale v2 request to finish`);
 			await settle();
 			assert.equal(
 				requestFailed.filter((path) => path.endsWith("/api/notes/n/versions/2"))
@@ -524,7 +536,7 @@ try {
 				},
 			);
 			await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-			await refreshStarted.promise;
+			await waitForEvent(refreshStarted.promise, `${width} focus refresh request to start`);
 			assert.equal(
 				await loc(".version-item").count(),
 				50,
@@ -544,15 +556,15 @@ try {
 				`${width} focus refresh was aborted by Load more`,
 			);
 			refreshGate.resolve();
-			await refreshFinished.promise;
+			await waitForEvent(refreshFinished.promise, `${width} focus refresh request to finish`);
 			await page.waitForFunction(
 				() => document.querySelector(".version-item b")?.textContent === "v52",
 			);
-			await moreStarted.promise;
+			await waitForEvent(moreStarted.promise, `${width} pagination request to start`);
 			assert.match(listRequests.at(-1), /before_rev=3/);
 			assert.equal(await loc(".version-item").first().locator("b").innerText(), "v52");
 			moreGate.resolve();
-			await moreFinished.promise;
+			await waitForEvent(moreFinished.promise, `${width} pagination request to finish`);
 			await page.waitForFunction(
 				() => document.querySelectorAll(".version-item").length === 52,
 			);
