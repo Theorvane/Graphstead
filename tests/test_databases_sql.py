@@ -210,6 +210,28 @@ class DatabaseTemplateLocaleTests(DatabaseSQLFixture):
             self.assertTrue(all(
                 r['values'].get('done') is not None for r in page['rows']))
 
+    def test_explicit_old_tasks_schema_seeds_without_tags(self):
+        for lang, catalog in (("ko", databases_api.STARTER_TEMPLATES), ("en", databases_api.STARTER_TEMPLATES_EN)):
+            old_props = [p for p in catalog['tasks']['properties'] if p['id'] != 'tags']
+            db = self.routes['create_database']({
+                'name': f'Old tasks {lang}', 'template': 'tasks', 'lang': lang,
+                'properties': old_props, 'seed_samples': True,
+            }, self.owner)
+            self.assertEqual(db['row_count'], 3)
+            self.assertNotIn('tags', {p['id'] for p in db['properties']})
+            page = self.get_page(db['id'])
+            self.assertEqual(len(page['rows']), 3)
+            for row in page['rows']:
+                self.assertNotIn('tags', row['values'])
+            new_db = self.routes['create_database']({
+                'name': f'New tasks {lang}', 'template': 'tasks', 'lang': lang,
+                'properties': catalog['tasks']['properties'], 'seed_samples': True,
+            }, self.owner)
+            new_page = self.get_page(new_db['id'])
+            self.assertTrue(any(row['values'].get('tags') for row in new_page['rows']))
+            with self.assertRaises(ValueError):
+                databases_api.validate_row_values({'tags': ['RAG']}, old_props)
+
 
 class DatabasePOLifecycleTests(DatabaseSQLFixture):
     def test_p0_1_open_page_upload_outside_lock_cleanup_and_ambiguous_commit(self):

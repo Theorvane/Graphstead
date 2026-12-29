@@ -457,6 +457,27 @@ def _validate_row_patch(values, properties: list[dict]) -> dict:
     return changes
 
 
+def _seed_sample_values(sample_values, properties: list[dict]):
+    if not isinstance(sample_values, dict) or 'tags' not in sample_values:
+        return sample_values
+    prop_map = {p['id']: p for p in properties if isinstance(p, dict) and isinstance(p.get('id'), str)}
+    tags_prop = prop_map.get('tags')
+    raw_tags = sample_values.get('tags')
+    compatible = (
+        tags_prop is not None
+        and tags_prop.get('type') == 'multi_select'
+        and isinstance(raw_tags, list)
+    )
+    if compatible:
+        options = _option_set(tags_prop)
+        compatible = all(
+            isinstance(value, str) and (not options or value in options) for value in raw_tags
+        )
+    if compatible:
+        return sample_values
+    return {key: value for key, value in sample_values.items() if key != 'tags'}
+
+
 def _visible_values(values, properties: list[dict]) -> dict:
     if not isinstance(values, dict):
         return {}
@@ -1787,7 +1808,8 @@ def register_databases_api(app, current, write_guard):
             sample_rows = tpl.get('sample_rows', []) if seed else []
             for idx, sample in enumerate(sample_rows):
                 rid = str(uuid.uuid4())
-                vals = validate_row_values(sample.get('values', {}), properties)
+                sample_values = _seed_sample_values(sample.get('values', {}), properties)
+                vals = validate_row_values(sample_values, properties)
                 c.execute(
                     """INSERT INTO database_rows(id,database_id,workspace_id,title,icon,cover,values,position)
                        VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s)""",

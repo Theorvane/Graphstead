@@ -364,12 +364,14 @@ function CellEditor({
   const rawValue = row.values[prop.id];
   const serverText = rawDisplay(prop, rawValue);
   const serverChecked = Boolean(rawValue);
+  const serverUnset = prop.type === "checkbox" && (rawValue === undefined || rawValue === null);
   const serverMulti = Array.isArray(rawValue) ? rawValue.map(String) : [];
   const serverMultiKey = serverMulti.join("\u0000");
   const multiOptions = prop.options || [];
   const multiToggle = prop.type === "multi_select" && multiOptions.length > 0;
   const [draft, setDraft] = useState(serverText);
   const [checked, setChecked] = useState(serverChecked);
+  const [unset, setUnset] = useState(serverUnset);
   const [selected, setSelected] = useState<string[]>(serverMulti);
   const [dirty, setDirty] = useState(false);
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
@@ -377,6 +379,7 @@ function CellEditor({
   const inFlight = useRef<Promise<boolean> | null>(null);
   const inFlightValueRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const queuedRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
+  const ackRevRef = useRef(row.rev);
   const latestDraftRef = useRef<unknown>(
     prop.type === "checkbox"
       ? serverChecked
@@ -412,6 +415,7 @@ function CellEditor({
     queuedRef.current = { has: false, raw: undefined };
     draftOriginRef.current = null;
     conflictedRef.current = false;
+    ackRevRef.current = row.rev;
     latestDraftRef.current =
       prop.type === "checkbox"
         ? serverChecked
@@ -420,6 +424,7 @@ function CellEditor({
           : serverText;
     setDraft(serverText);
     setChecked(serverChecked);
+    setUnset(serverUnset);
     setSelected(serverMulti);
     setDirty(false);
     setStatus("idle");
@@ -427,6 +432,8 @@ function CellEditor({
   }, [resetToken]);
   useEffect(() => {
     if (dirty) return;
+    if (row.rev < ackRevRef.current) return;
+    ackRevRef.current = row.rev;
     latestDraftRef.current =
       prop.type === "checkbox"
         ? serverChecked
@@ -435,8 +442,9 @@ function CellEditor({
           : serverText;
     setDraft(serverText);
     setChecked(serverChecked);
+    setUnset(serverUnset);
     setSelected(serverMulti);
-  }, [serverText, serverChecked, serverMultiKey, dirty]);
+  }, [serverText, serverChecked, serverUnset, serverMultiKey, row.rev, dirty]);
 
   async function commitRaw(
     raw: unknown,
@@ -454,6 +462,9 @@ function CellEditor({
     inFlightValueRef.current = { has: true, raw };
     const result = await onCommit(row, prop, serialized.value, preconditions);
     if (result.ok) {
+      if (typeof result.rowRev === "number") {
+        ackRevRef.current = Math.max(ackRevRef.current, result.rowRev);
+      }
       if (!queuedRef.current.has && Object.is(latestDraftRef.current, raw)) {
         draftOriginRef.current = null;
         setDirty(false);
@@ -527,6 +538,7 @@ function CellEditor({
     conflictedRef.current = false;
     setDraft(serverText);
     setChecked(serverChecked);
+    setUnset(serverUnset);
     setSelected(serverMulti);
     setDirty(false);
     setStatus("idle");
@@ -539,6 +551,11 @@ function CellEditor({
       <input
         type="checkbox"
         aria-label={prop.name}
+        aria-checked={unset ? "mixed" : checked}
+        data-unset={unset ? "true" : "false"}
+        ref={(el) => {
+          if (el) el.indeterminate = unset;
+        }}
         checked={checked}
         disabled={!canEdit}
         onChange={(e) => {
@@ -546,6 +563,7 @@ function CellEditor({
           const next = e.target.checked;
           latestDraftRef.current = next;
           setChecked(next);
+          setUnset(false);
           setDirty(true);
           setStatus("idle");
           void commitValue(next);
@@ -3710,40 +3728,81 @@ export function DatabaseView({
 
   function renderRowCardProps(row: DatabaseRow, labelled = false) {
     const entries = visibleProps.filter((p) => {
+      if (labelled && p.type === "checkbox") return true;
       const value = row.values[p.id];
       if (value === undefined || value === null || value === "") return false;
       if (Array.isArray(value) && value.length === 0) return false;
       return true;
     });
     const shown = labelled ? entries : entries.slice(0, 4);
-    return shown.map((p) => (
-      <span key={p.id} className="db-card-prop" data-prop={p.id}>
-        {labelled && <span className="db-field-caption">{p.name}: </span>}
-        {labelled && p.type === "checkbox" && canEdit ? (
-          <span
-            className="db-card-prop-control"
-            onClick={(e) => e.stopPropagation()}
-            onPointerDown={(e) => e.stopPropagation()}
-            onDragStart={(e) => e.stopPropagation()}
-          >
-            <CellEditor
-              row={row}
-              prop={p}
-              canEdit={canEdit}
-              hasConflict={conflict !== null}
-              resetToken={resetToken}
-              getOriginRev={walkRowAckChain}
-              getOriginDbRev={() => database.rev}
-              onCommit={updateCell}
-              onQueueDelta={updateEditorQueueCount}
-              onRowAckSubscribe={subscribeRowAck}
-            />
+    return shown.map((p) => {
+      const isGroupingCheckbox =
+        labelled && boardGroupProp?.type === "checkbox" && p.id === boardGroupProp.id;
+      if (labelled && p.type === "checkbox" && canEdit) {
+        if (isGroupingCheckbox) {
+          const raw = row.values[p.id];
+          const isUnset = raw === undefined || raw === null;
+          const isChecked = raw === true;
+          const busy = conflict !== null || boardMoveBusyIds.has(row.id);
+          return (
+            <span key={p.id} className="db-card-prop" data-prop={p.id}>
+              <span className="db-field-caption">{p.name}: </span>
+              <span
+                className="db-card-prop-control"
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onDragStart={(e) => e.stopPropagation()}
+              >
+                <input
+                  type="checkbox"
+                  aria-label={p.name}
+                  aria-checked={isUnset ? "mixed" : isChecked}
+                  data-unset={isUnset ? "true" : "false"}
+                  ref={(el) => {
+                    if (el) el.indeterminate = isUnset;
+                  }}
+                  checked={isChecked}
+                  disabled={busy}
+                  onChange={(e) => {
+                    void moveBoardRow(row, e.target.checked);
+                  }}
+                />
+              </span>
+            </span>
+          );
+        }
+        return (
+          <span key={p.id} className="db-card-prop" data-prop={p.id}>
+            <span className="db-field-caption">{p.name}: </span>
+            <span
+              className="db-card-prop-control"
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onDragStart={(e) => e.stopPropagation()}
+            >
+              <CellEditor
+                row={row}
+                prop={p}
+                canEdit={canEdit}
+                hasConflict={conflict !== null}
+                resetToken={resetToken}
+                getOriginRev={walkRowAckChain}
+                getOriginDbRev={() => database.rev}
+                onCommit={updateCell}
+                onQueueDelta={updateEditorQueueCount}
+                onRowAckSubscribe={subscribeRowAck}
+              />
+            </span>
           </span>
-        ) : (
+        );
+      }
+      return (
+        <span key={p.id} className="db-card-prop" data-prop={p.id}>
+          {labelled && <span className="db-field-caption">{p.name}: </span>}
           <PropValueDisplay prop={p} value={row.values[p.id]} />
-        )}
-      </span>
-    ));
+        </span>
+      );
+    });
   }
 
   return (

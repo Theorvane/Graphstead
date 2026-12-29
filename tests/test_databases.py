@@ -4,6 +4,7 @@ import unittest
 from app.databases_api import (
     STARTER_TEMPLATES,
     STARTER_TEMPLATES_EN,
+    _seed_sample_values,
     reject_nul,
     validate_properties,
     validate_row_values,
@@ -67,6 +68,41 @@ class DatabaseValidationTests(unittest.TestCase):
                 if "tags" in row["values"]:
                     self.assertEqual(vals["tags"], row["values"]["tags"])
                     self.assertLessEqual(len(vals["tags"]), 20)
+
+    def test_tasks_seed_tags_require_compatible_multi_select(self):
+        for lang, catalog in (("ko", STARTER_TEMPLATES), ("en", STARTER_TEMPLATES_EN)):
+            tpl = catalog["tasks"]
+            old_props = validate_properties(
+                [prop for prop in tpl["properties"] if prop["id"] != "tags"]
+            )
+            self.assertNotIn("tags", {prop["id"] for prop in old_props})
+            for sample in tpl["sample_rows"]:
+                seeded = _seed_sample_values(sample["values"], old_props)
+                self.assertNotIn("tags", seeded)
+                vals = validate_row_values(seeded, old_props)
+                self.assertNotIn("tags", vals)
+            with self.assertRaisesRegex(ValueError, "Unknown property id: tags"):
+                validate_row_values({"tags": ["RAG"]}, old_props)
+            new_props = validate_properties(tpl["properties"])
+            for sample in tpl["sample_rows"]:
+                seeded = _seed_sample_values(sample["values"], new_props)
+                self.assertIn("tags", seeded)
+                self.assertEqual(
+                    validate_row_values(seeded, new_props)["tags"], sample["values"]["tags"]
+                )
+            narrow_props = validate_properties(
+                [
+                    {**prop, "options": [{"value": "Only", "color": "gray"}]}
+                    if prop["id"] == "tags"
+                    else prop
+                    for prop in tpl["properties"]
+                ]
+            )
+            self.assertNotIn(
+                "tags", _seed_sample_values(tpl["sample_rows"][0]["values"], narrow_props)
+            )
+            with self.assertRaises(ValueError):
+                validate_row_values({"unknown_property": "x"}, new_props)
 
     def test_multi_select_lossless_bounds_and_option_validation(self):
         props = validate_properties(
