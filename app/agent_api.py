@@ -621,6 +621,45 @@ async def _read_error_body(res, limit=_MAX_ERROR_BODY):
     return bytes(data)
 
 
+_NEGATED_OR_NESTED_RE = re.compile(
+    r'(?i)(?:\b(?:not\s+(?:unsupported|disabled|unavailable)|'
+    r'(?:isn|aren|wasn|weren)[\'\u2019]t\s+(?:unsupported|disabled|unavailable)|'
+    r'in\s+function\s+definition|additionalproperties)\b)'
+)
+
+
+def _error_records(body_bytes):
+    try:
+        raw = body_bytes.decode('utf-8', errors='ignore')
+    except Exception:
+        raw = ''
+    try:
+        data = json.loads(raw[:8192]) if raw else None
+    except Exception:
+        data = None
+    records = []
+
+    def visit(obj, depth=0):
+        if depth > 3 or len(records) >= 12:
+            return
+        if isinstance(obj, dict):
+            obj_codes = [v[:120] for k in ('code', 'type') if isinstance((v := obj.get(k)), str)]
+            obj_params = [v[:120] for k in ('param', 'parameter', 'field') if isinstance((v := obj.get(k)), str)]
+            obj_msgs = [v[:480] for k in ('message', 'detail') if isinstance((v := obj.get(k)), str)]
+            if isinstance(obj.get('error'), str):
+                obj_msgs.append(obj['error'][:480])
+            if obj_codes or obj_params or obj_msgs:
+                records.append((obj_codes, obj_params, obj_msgs))
+            if isinstance(obj.get('error'), (dict, list)):
+                visit(obj['error'], depth + 1)
+        elif isinstance(obj, list):
+            for item in obj[:4]:
+                visit(item, depth + 1)
+
+    visit(data)
+    return records
+
+
 def _error_fields(body_bytes):
     try:
         raw = body_bytes.decode('utf-8', errors='ignore')
@@ -720,23 +759,16 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
     }
     clean_params = [p.strip().lower() for p in params if p.strip()]
     unrelated_param = bool(clean_params) and not any(p in tool_or_model_params for p in clean_params)
-    has_top_level_tool_param = any(
-        p in ('tools', 'tool_choice', 'functions', 'function_call') for p in clean_params
+    has_same_obj_tool_param_code = any(
+        any(c.strip().lower() in tool_param_codes for c in obj_codes)
+        and any(p.strip().lower() in ('tools', 'tool_choice', 'functions', 'function_call') for p in obj_params)
+        and not any(_NEGATED_OR_NESTED_RE.search(m) for m in obj_msgs)
+        for obj_codes, obj_params, obj_msgs in _error_records(body_bytes)
     )
-    has_tool_param_code = any(c.strip().lower() in tool_param_codes for c in codes)
-    negated_or_nested_msg = any(
-        re.search(
-            r'(?i)(?:\b(?:not\s+unsupported|not\s+disabled|not\s+unavailable|'
-            r'isn[\'\u2019]t\s+(?:unsupported|disabled|unavailable)|'
-            r'aren[\'\u2019]t\s+(?:unsupported|disabled|unavailable)|'
-            r'in\s+function\s+definition|additionalproperties)\b)',
-            m,
-        )
-        for m in messages
-    )
+    negated_or_nested_msg = any(_NEGATED_OR_NESTED_RE.search(m) for m in messages)
     if status in (400, 404, 422) and tool_request and not unrelated_param and (
         any(_TOOL_UNSUPPORTED_RE.search(m) for m in messages)
-        or (has_top_level_tool_param and has_tool_param_code and not negated_or_nested_msg)
+        or (has_same_obj_tool_param_code and not negated_or_nested_msg)
     ):
         return 'tools_unsupported'
     if _MODEL_MISSING_RE.search(blob):

@@ -1678,6 +1678,46 @@ class AgentTools(unittest.TestCase):
                         'message': "Unknown field 'additionalProperties' in function definition.",
                     }
                 }),
+                ('split_error_store_first', {
+                    'error': [
+                        {'code': 'unsupported_parameter', 'param': 'store'},
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                    ]
+                }),
+                ('split_error_tools_first', {
+                    'error': [
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                        {'code': 'unsupported_parameter', 'param': 'messages[0].role'},
+                    ]
+                }),
+                ('generic_code_werent_disabled', {
+                    'error': {
+                        'code': 'unsupported_parameter',
+                        'param': 'tools',
+                        'message': "Tools weren't disabled.",
+                    }
+                }),
+                ('generic_code_wasnt_unavailable_curly', {
+                    'error': {
+                        'code': 'unsupported_parameter',
+                        'param': 'tool_choice',
+                        'message': 'Tools wasn\u2019t unavailable.',
+                    }
+                }),
+                ('generic_code_werent_unsupported_curly', {
+                    'error': {
+                        'code': 'unsupported_parameter',
+                        'param': 'tools',
+                        'message': 'Tools weren\u2019t unsupported.',
+                    }
+                }),
+                ('generic_code_wasnt_disabled', {
+                    'error': {
+                        'code': 'unsupported_parameter',
+                        'param': 'tools',
+                        'message': "Tool choice wasn't disabled.",
+                    }
+                }),
             )
             for err_label, err_obj in unrelated_errors:
                 with self.subTest(route_unrelated=err_label, kind=kind):
@@ -1698,6 +1738,10 @@ class AgentTools(unittest.TestCase):
                 ('definitive_400_period', unsupported_period),
                 ('structured_tools_unsupported', structured_unsupported),
                 ('unsupported_parameter_tools', json.dumps({'error': {'code': 'unsupported_parameter', 'param': 'tools'}}).encode()),
+                ('split_error_same_obj_tools', json.dumps({'error': [
+                    {'code': 'unsupported_parameter', 'param': 'tools'},
+                    {'code': 'invalid_value', 'param': 'store'},
+                ]}).encode()),
                 ('tools_arent_supported', json.dumps({'error': {'message': "Tools aren't supported."}}).encode()),
                 ('tool_calling_not_supported', json.dumps({'error': {'message': 'Tool calling is not supported.'}}).encode()),
                 ('tool_calling_disabled', json.dumps({'error': {'message': 'Tool calling is disabled.'}}).encode()),
