@@ -1635,6 +1635,16 @@ class AgentTools(unittest.TestCase):
                         'message': "Unsupported role 'system'. Supported roles: user, assistant, tool.",
                     }
                 }),
+                ('store_comma_no_param', {
+                    'error': {
+                        'message': 'Unsupported parameter: store, but this model supports tools.',
+                    }
+                }),
+                ('role_parens_no_param', {
+                    'error': {
+                        'message': "Unsupported role 'system' (supported roles: user, assistant, tool).",
+                    }
+                }),
             )
             for err_label, err_obj in unrelated_errors:
                 with self.subTest(route_unrelated=err_label, kind=kind):

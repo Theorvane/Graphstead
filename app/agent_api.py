@@ -580,14 +580,25 @@ _NESTED_TOOL_PARAM_RE = re.compile(
     r'|(?:unsupported|unknown|unrecognized|invalid|missing|extra inputs are not permitted)'
     r'.{0,40}(?:parameter|value|argument)?\s*[:=]?\s*(?:tools?|functions?)\s*(?:\[[0-9]+\]|\.)[a-z0-9_.\[\]-]+)'
 )
+_TOOL_KW = (
+    r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|function[ _-]?calling|functions?)'
+    r'(?![A-Za-z0-9_-])(?!\s*(?:\[|\.[A-Za-z0-9_]))'
+)
 _TOOL_UNSUPPORTED_RE = re.compile(
     r'(?i)(?:'
-    r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|function_calling|function calling|functions?)(?![A-Za-z0-9_-])(?!\s*(?:\[|\.[A-Za-z0-9_]))[^.;\n]{0,80}'
-    r'\b(?:not supported|is not supported|are not supported|unsupported|is not allowed|are not allowed|does not support|not available|unknown parameter|unrecognized request argument|extra inputs are not permitted)\b'
-    r'|\b(?:not supported|is not supported|are not supported|unsupported|does not support|unknown parameter|unrecognized request argument|extra inputs are not permitted)\b[^.;\n]{0,80}'
-    r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|function_calling|function calling|functions?)(?![A-Za-z0-9_-])(?!\s*(?:\[|\.[A-Za-z0-9_]))'
-    r'|\b(?:tool|function)[ _-]?calling\b[^.;\n]{0,40}\b(?:not supported|unsupported|disabled)\b'
-    r')'
+    + _TOOL_KW
+    + r'[\'"`]?(?:\s+(?:parameter|argument|field|option))?'
+    r'(?:\s+(?:is|are|was|were|isn\'t|aren\'t))?\s+'
+    r'(?:not\s+supported|unsupported|not\s+allowed|not\s+available|unavailable|disabled)\b'
+    r'|\b(?:does\s+not\s+support|doesn\'t\s+support|do\s+not\s+support|don\'t\s+support|'
+    r'unsupported\s+(?:parameter|argument|field|feature|option)|'
+    r'unknown\s+(?:parameter|argument|field|option)|'
+    r'unrecognized\s+(?:request\s+)?(?:argument|parameter|field|option)|'
+    r'extra\s+inputs?\s+are\s+not\s+permitted)'
+    r'\s*[:=]?\s*(?:the\s+)?[\'"`]?' + _TOOL_KW
+    + r'|\bunsupported\s+' + _TOOL_KW
+    + r'|\bno\s+support\s+for\s+' + _TOOL_KW
+    + r')'
 )
 
 
