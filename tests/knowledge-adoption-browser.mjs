@@ -31,62 +31,97 @@ const bundle = await build({
   stdin: {
     resolveDir: fileURLToPath(new URL("../frontend/", import.meta.url)),
     loader: "tsx",
-    contents: `
-import React,{useState} from "react";
+    contents: `import React,{useState} from "react";
 import {createRoot} from "react-dom/client";
 import {I18nextProvider} from "react-i18next";
 import {i18n} from "./presentation/i18n";
 import {KnowledgeAdoptionSection} from "./presentation/knowledge-section";
-import {KnowledgeAdoptionPreview} from "./presentation/knowledge-adoption-preview";
 
 const digest=${JSON.stringify(digest)};
-const preview={
-  proposal:{
-    workspace_id:"workspace-fixture",
-    derived_artifact_id:"artifact-fixture",
-    derived_artifact_version:2,
-    derived_payload_sha256:"1".repeat(64),
-    generator_version:"derived-v1",
-    rule_version:"rules-v1",
-    schema_version:"schema-v1",
-    canonical_target_note_id:"target-fixture",
-    expected_target_revision:4,
-    expected_revision:4,
-    expected_target_body_sha256:"2".repeat(64),
-    expected_manual_annotations_rev:7,
-    mode:"append",
-    proposed_body_sha256:"3".repeat(64),
-    unified_diff:"--- canonical/target-fixture@r4\\n+++ proposed/target-fixture@after-r4\\n@@ -1,3 +1,4 @@\\n # Canonical\\n-Canonical removed line\\n+Derived proposal line\\n+Second derived line\\n Canonical tail",
-    diff_sha256:"4".repeat(64),
-    preserves_bom:true,
-    line_ending:"crlf",
-    ends_with_newline:true,
-    source_preconditions:[{note_id:"source-alpha",revision:2,body_sha256:"5".repeat(64)}],
-    required_access_version:9,
-    manual_annotations_untouched:true,
-    requires_human_confirmation:true,
-    automatic_write_allowed:false,
-    sharing_policy_gate_pending:true,
-    execution_status:"preview_only_disabled",
-    proposal_digest:"b".repeat(64),
-    confirmation_digest:digest
-  },
+const baseProposal={
+  workspace_id:"workspace-fixture",
+  derived_artifact_id:"artifact-fixture",
+  derived_artifact_version:2,
+  derived_payload_sha256:"1".repeat(64),
+  generator_version:"derived-v1",
+  rule_version:"rules-v1",
+  schema_version:"schema-v1",
+  canonical_target_note_id:"target-fixture",
+  expected_target_revision:4,
+  expected_revision:4,
+  expected_target_body_sha256:"2".repeat(64),
+  expected_manual_annotations_rev:7,
+  mode:"append",
+  proposed_body_sha256:"3".repeat(64),
+  unified_diff:"--- canonical/target-fixture@r4\\n+++ proposed/target-fixture@after-r4\\n@@ -1,3 +1,4 @@\\n # Canonical\\n-Canonical removed line\\n+Derived proposal line\\n+Second derived line\\n Canonical tail",
+  diff_sha256:"4".repeat(64),
+  preserves_bom:true,
+  line_ending:"crlf",
+  ends_with_newline:true,
+  source_preconditions:[{note_id:"source-alpha",revision:2,body_sha256:"5".repeat(64)}],
+  required_access_version:9,
+  manual_annotations_untouched:true,
+  requires_human_confirmation:true,
+  automatic_write_allowed:false,
+  sharing_policy_gate_pending:true,
+  execution_status:"preview_only_disabled",
+  proposal_digest:"b".repeat(64),
+  confirmation_digest:digest
+};
+const basePreview={
+  proposal:baseProposal,
   accessible_sources:[
-    {note_id:"source-alpha",title:"Accessible Source Alpha",revision:2},
+    {note_id:"source-alpha",title:"Accessible Source Alpha",revision:2,accessible:true},
     {note_id:"source-hidden",title:"RESTRICTED SECRET TITLE",revision:3,accessible:false},
-    {note_id:"source-restricted",title:"RESTRICTED FLAG TITLE",revision:1,restricted:true}
+    {note_id:"source-restricted",title:"RESTRICTED FLAG TITLE",revision:1,restricted:true},
+    {note_id:"source-restricted-accessible",title:"RESTRICTED ACCESSIBLE TITLE",revision:1,restricted:true,accessible:true}
   ],
   canonical_markdown:"# Canonical\\nCanonical tail",
   proposed_markdown:"# Canonical\\nDerived proposal line\\nSecond derived line\\nCanonical tail",
   target_title:"Canonical Target Page",
   manual_annotations:{rev:7,tags:["manual-tag"],categories:["manual-category"],related:["manual-link"],suppressions:{}}
 };
+function withProposal(overrides,previewOverrides){
+  return {...basePreview,...(previewOverrides||{}),proposal:{...baseProposal,...overrides}};
+}
+function withoutProposalKey(key){
+  const proposal={...baseProposal};
+  delete proposal[key];
+  return {...basePreview,proposal};
+}
+function markdownRulePreview(){
+  const copy={...basePreview,proposal:{...baseProposal,unified_diff:"--- canonical/target-fixture@r4\\n+++ proposed/target-fixture@after-r4\\n@@ -1,2 +1,2 @@\\n----\\n++++\\n Canonical tail"}};
+  delete copy.canonical_markdown;
+  delete copy.proposed_markdown;
+  return copy;
+}
+const previews={
+  base:basePreview,
+  v3:withProposal({derived_artifact_version:3,expected_revision:5,confirmation_digest:"c".repeat(64),unified_diff:"--- canonical/target-fixture@r5\\n+++ proposed/target-fixture@after-r5\\n@@ -1,2 +1,3 @@\\n # Canonical\\n-v2 line\\n+v3 line\\n Canonical tail"},{canonical_markdown:"# Canonical\\nv2 line\\nCanonical tail",proposed_markdown:"# Canonical\\nv3 line\\nCanonical tail",target_title:"Canonical Target Page v3"}),
+  noteA:withProposal({derived_artifact_id:"artifact-a",canonical_target_note_id:"target-a",confirmation_digest:"d".repeat(64)},{target_title:"Note A Target"}),
+  noteB:withProposal({derived_artifact_id:"artifact-b",canonical_target_note_id:"target-b",confirmation_digest:"e".repeat(64)},{target_title:"Note B Target"}),
+  missingDigest:withoutProposalKey("confirmation_digest"),
+  missingRevision:withoutProposalKey("expected_revision"),
+  missingBoth:(()=>{const proposal={...baseProposal};delete proposal.confirmation_digest;delete proposal.expected_revision;return {...basePreview,proposal};})(),
+  markdownRule:markdownRulePreview()
+};
 const calls=[];
+const deferred=[];
 let nextError=null;
+let holdCount=0;
 const api=async(path,options)=>{
   const method=options?.method||"GET";
   calls.push({path,method,body:options?.body});
   if(path==="/knowledge/adoptions/confirm"){
+    if(holdCount>0){
+      holdCount--;
+      return new Promise((resolve,reject)=>{
+        deferred.push({
+          resolve:(value={execution_status:"preview_only_disabled",proposal_digest:digest})=>resolve(value),
+          reject:(status,detail)=>reject(Object.assign(new Error(detail||"failure"),{status}))
+        });
+      });
+    }
     if(nextError){
       const failure=nextError;
       nextError=null;
@@ -96,17 +131,31 @@ const api=async(path,options)=>{
   }
   throw new Error("Unexpected fixture request "+method+" "+path);
 };
-window.adoptionFixture={calls,setNextError:(failure)=>{nextError=failure},setMode:()=>{},setStale:()=>{},setCurrentRevision:()=>{}};
+window.adoptionFixture={
+  calls,
+  deferred,
+  notifyCount:0,
+  setNextError:(failure)=>{nextError=failure},
+  holdNextConfirm:()=>{holdCount+=1},
+  resolveDeferred:(index,value)=>{deferred[index].resolve(value)},
+  rejectDeferred:(index,status,detail)=>{deferred[index].reject(status,detail)},
+  setMode:()=>{},
+  setPreviewKey:()=>{},
+  setStale:()=>{},
+  setCurrentRevision:()=>{}
+};
 function Bridge(){
   const [mode,setMode]=useState("ready");
+  const [previewKey,setPreviewKey]=useState("base");
   const [stale,setStale]=useState(false);
   const [currentRevision,setCurrentRevision]=useState(undefined);
   window.adoptionFixture.setMode=(next)=>setMode(next);
+  window.adoptionFixture.setPreviewKey=(next)=>setPreviewKey(next);
   window.adoptionFixture.setStale=(next)=>setStale(Boolean(next));
   window.adoptionFixture.setCurrentRevision=(next)=>setCurrentRevision(next);
   if(mode==="none")return <KnowledgeAdoptionSection api={api} preview={null}/>;
   if(mode==="disabled")return <KnowledgeAdoptionSection api={api} preview={null} unavailable/>;
-  return <KnowledgeAdoptionSection api={api} preview={preview} stale={stale} currentRevision={currentRevision} onNotify={(message)=>{window.adoptionFixture.notified=message}}/>;
+  return <KnowledgeAdoptionSection api={api} preview={previews[previewKey]||previews.base} stale={stale} currentRevision={currentRevision} onNotify={()=>{window.adoptionFixture.notifyCount+=1;}}/>;
 }
 document.documentElement.dataset.theme=localStorage.getItem("wiki-theme")||"light";
 createRoot(document.getElementById("root")).render(<I18nextProvider i18n={i18n}><Bridge/></I18nextProvider>);
@@ -197,7 +246,12 @@ function sweepText() {
     )
       continue;
     const field = element.matches("input:not([type=checkbox],[type=file]),textarea");
-    if (!field && ![..."childNodes"].some((node) => node.nodeType === 3 && node.textContent.trim()))
+    if (
+      !field &&
+      !Array.from(element.childNodes).some(
+        (node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim(),
+      )
+    )
       continue;
     if (getComputedStyle(element).color === "rgba(0, 0, 0, 0)") continue;
     let background = [0, 0, 0, 0];
@@ -213,7 +267,7 @@ function sweepText() {
     });
   }
   rows.sort((a, b) => a.ratio - b.ratio);
-  return rows[0] || { ratio: 21, text: "" };
+  return { count: rows.length, lowest: rows[0] || { ratio: 0, text: "" } };
 }
 
 const browser = await chromium.launch({ channel: "chrome", headless: true });
@@ -243,10 +297,97 @@ try {
         try {
           await page.goto(origin + "/");
           const preview = page.locator(".knowledge-section .adoption-preview");
-          await preview.waitFor();
           const tag = `${width} ${height} ${theme} ${lang}`;
+          const twoFrames = () =>
+            page.evaluate(
+              () =>
+                new Promise((resolve) =>
+                  requestAnimationFrame(() => requestAnimationFrame(resolve)),
+                ),
+            );
+          const calls = () => page.evaluate(() => window.adoptionFixture.calls.length);
+          const deferredLength = () =>
+            page.evaluate(() => window.adoptionFixture.deferred.length);
+          async function waitReady() {
+            await preview.waitFor();
+            await page.waitForFunction(() => {
+              const root = document.querySelector(".knowledge-section .adoption-preview");
+              return Boolean(root) && root.getAttribute("data-adoption-state") !== "pending";
+            });
+          }
+          async function checkOverflow(label) {
+            assert.equal(
+              await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+              true,
+              `${tag} ${label} document horizontal overflow`,
+            );
+            assert.equal(
+              await preview.evaluate((element) => element.scrollWidth <= element.clientWidth + 1),
+              true,
+              `${tag} ${label} preview horizontal overflow`,
+            );
+          }
+          async function setPreview(key, options = {}) {
+            await page.evaluate(() => window.adoptionFixture.setMode("none"));
+            await page.locator(".adoption-preview").waitFor({ state: "hidden" });
+            await page.evaluate((next) => window.adoptionFixture.setPreviewKey(next), key);
+            await page.evaluate(
+              (value) => window.adoptionFixture.setStale(value),
+              Boolean(options.stale),
+            );
+            await page.evaluate(
+              (value) => window.adoptionFixture.setCurrentRevision(value),
+              options.currentRevision,
+            );
+            if (options.error) {
+              await page.evaluate(
+                (failure) => window.adoptionFixture.setNextError(failure),
+                options.error,
+              );
+            }
+            await page.evaluate(() => window.adoptionFixture.setMode("ready"));
+            await waitReady();
+          }
+          async function waitEnabledSubmit() {
+            await page.waitForFunction(() => {
+              const button = document.querySelector(".adoption-submit");
+              return Boolean(button) && !button.disabled;
+            });
+            await page.evaluate(() =>
+              Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => {}))),
+            );
+          }
+          async function confirmOnce() {
+            const before = await calls();
+            await preview.locator(".adoption-check input").check();
+            await waitEnabledSubmit();
+            await preview.locator(".adoption-submit").click();
+            await page.waitForFunction(
+              (expected) => window.adoptionFixture.calls.length === expected,
+              before + 1,
+            );
+          }
+          async function holdAndConfirm() {
+            const before = await calls();
+            const deferredStart = await deferredLength();
+            await page.evaluate(() => window.adoptionFixture.holdNextConfirm());
+            await preview.locator(".adoption-check input").check();
+            await waitEnabledSubmit();
+            await preview.locator(".adoption-submit").click();
+            await page.waitForFunction(
+              ({ expectedCalls, expectedDeferred }) =>
+                window.adoptionFixture.calls.length === expectedCalls &&
+                window.adoptionFixture.deferred.length === expectedDeferred &&
+                document
+                  .querySelector(".knowledge-section .adoption-preview")
+                  ?.getAttribute("data-adoption-pending") === "true",
+              { expectedCalls: before + 1, expectedDeferred: deferredStart + 1 },
+            );
+            return { before, deferredStart };
+          }
+          await waitReady();
           assert.deepEqual(await page.evaluate(() => window.adoptionFixture.calls), []);
-          await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
+          await twoFrames();
           assert.deepEqual(
             await page.evaluate(() => window.adoptionFixture.calls),
             [],
@@ -256,7 +397,7 @@ try {
           const text = await preview.innerText();
           assert.ok(text.includes(labels[lang].heading), text);
           assert.ok(text.includes(labels[lang].confirm), text);
-          // Source-inherited permission notice names only accessible sources.
+          // Source-inherited permission notice names only accessible, unrestricted sources.
           assert.equal(
             await preview.locator('[data-adoption-permissions="source-inherited"]').count(),
             1,
@@ -266,8 +407,27 @@ try {
             await preview.locator(".adoption-source-list li").innerText(),
             "Accessible Source Alpha",
           );
-          assert.equal(text.includes("RESTRICTED SECRET TITLE"), false, text);
-          assert.equal(text.includes("RESTRICTED FLAG TITLE"), false, text);
+          for (const hidden of [
+            "RESTRICTED SECRET TITLE",
+            "RESTRICTED FLAG TITLE",
+            "RESTRICTED ACCESSIBLE TITLE",
+            "source-hidden",
+            "source-restricted",
+            "source-restricted-accessible",
+          ]) {
+            assert.equal(text.includes(hidden), false, hidden);
+            assert.equal(
+              (await preview.locator(".adoption-permissions").innerHTML()).includes(hidden),
+              false,
+              hidden,
+            );
+          }
+          assert.equal(
+            await preview.locator('[data-source-id="source-restricted-accessible"]').count(),
+            0,
+          );
+          const permissionsText = await preview.locator(".adoption-permissions").innerText();
+          assert.equal(/[0-9]/.test(permissionsText), false, permissionsText);
           // Canonical Markdown and derived proposal stay in separate columns.
           const canonical = preview.locator('[data-adoption-column="canonical"]');
           const derived = preview.locator('[data-adoption-column="derived"]');
@@ -287,6 +447,48 @@ try {
             (await preview.locator(".adoption-line.is-add").first().innerText()).includes("+"),
           );
           assert.ok((await preview.locator(".adoption-line.is-remove").count()) >= 1);
+
+          // Missing authoritative confirmation pair disables submit and sends zero POSTs.
+          for (const missingKey of ["missingDigest", "missingRevision", "missingBoth"]) {
+            await setPreview(missingKey, { currentRevision: 4 });
+            const beforeMissing = await calls();
+            assert.equal(
+              await preview.locator(".adoption-submit").isDisabled(),
+              true,
+              missingKey,
+            );
+            assert.equal(
+              await preview.locator(".adoption-check input").isDisabled(),
+              true,
+              missingKey,
+            );
+            assert.equal(await preview.locator(".adoption-error").count(), 1, missingKey);
+            await preview.locator("form").evaluate((form) => form.requestSubmit());
+            await twoFrames();
+            assert.equal(await calls(), beforeMissing, missingKey);
+          }
+
+          // Markdown horizontal rules and plus lines inside a hunk stay in both columns.
+          await setPreview("markdownRule", { currentRevision: 4 });
+          assert.equal(
+            await preview.locator('[data-adoption-column="canonical"] pre').innerText(),
+            "---",
+          );
+          assert.equal(
+            await preview.locator('[data-adoption-column="derived"] pre').innerText(),
+            "+++",
+          );
+          assert.equal(
+            await preview.locator(".adoption-line.is-remove code").first().innerText(),
+            "---",
+          );
+          assert.equal(
+            await preview.locator(".adoption-line.is-add code").first().innerText(),
+            "+++",
+          );
+
+          await setPreview("base", { currentRevision: 4 });
+          await checkOverflow("ready populated preview");
           // Explicit checkbox + button gating; nothing auto-applies on open.
           const checkbox = preview.locator(".adoption-check input");
           const submit = preview.locator(".adoption-submit");
@@ -294,15 +496,21 @@ try {
           assert.equal(await checkbox.isDisabled(), false);
           assert.equal(await submit.isDisabled(), true);
           await checkbox.check();
+          await waitEnabledSubmit();
           assert.equal(await submit.isDisabled(), false);
           assert.deepEqual(await page.evaluate(() => window.adoptionFixture.calls), []);
-          const lowest = await page.evaluate(sweepText);
-          assert.ok(lowest.ratio >= 4.5, `${tag} AA ${JSON.stringify(lowest)}`);
+          const aa = await page.evaluate(sweepText);
+          assert.ok(aa.count >= 10, `${tag} AA sample count ${aa.count}`);
+          assert.ok(aa.lowest.ratio >= 4.5, `${tag} AA ${JSON.stringify(aa)}`);
           await submit.click();
           await page.waitForFunction(() => window.adoptionFixture.calls.length === 1);
           await preview.locator(".adoption-success").waitFor();
-          const calls = await page.evaluate(() => window.adoptionFixture.calls);
-          assert.deepEqual(calls, [
+          await page.waitForFunction(() => {
+            const button = document.querySelector(".adoption-submit");
+            return Boolean(button) && button.disabled;
+          });
+          const baseCalls = await page.evaluate(() => window.adoptionFixture.calls);
+          assert.deepEqual(baseCalls, [
             {
               path: "/knowledge/adoptions/confirm",
               method: "POST",
@@ -321,53 +529,55 @@ try {
           ]);
           assert.equal(await checkbox.isChecked(), false);
           assert.equal(await submit.isDisabled(), true);
-          await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
-          assert.equal(await page.evaluate(() => window.adoptionFixture.calls.length), 1);
-
-          async function remount(extra = {}) {
-            await page.evaluate(() => window.adoptionFixture.setMode("none"));
-            await page.locator(".adoption-preview").waitFor({ state: "hidden" });
-            if (extra.stale !== undefined)
-              await page.evaluate((value) => window.adoptionFixture.setStale(value), extra.stale);
-            if (extra.currentRevision !== undefined)
-              await page.evaluate(
-                (value) => window.adoptionFixture.setCurrentRevision(value),
-                extra.currentRevision,
-              );
-            if (extra.error)
-              await page.evaluate((failure) => window.adoptionFixture.setNextError(failure), extra.error);
-            await page.evaluate(() => window.adoptionFixture.setMode("ready"));
-            await preview.waitFor();
-          }
-          async function confirmOnce() {
-            await preview.locator(".adoption-check input").check();
-            await preview.locator(".adoption-submit").click();
-          }
+          await twoFrames();
+          assert.equal(await calls(), 1);
 
           // Initial stale due to target revision mismatch disables confirmation.
-          await remount({ stale: false, currentRevision: 5 });
+          await setPreview("base", { currentRevision: 5 });
           assert.equal(await preview.getAttribute("data-adoption-stale"), "true");
-          assert.ok((await preview.locator(".adoption-banner.is-stale").innerText()).includes(labels[lang].stale));
+          assert.ok(
+            (await preview.locator(".adoption-banner.is-stale").innerText()).includes(
+              labels[lang].stale,
+            ),
+          );
           assert.equal(await preview.locator(".adoption-check input").isDisabled(), true);
           assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
 
           // 409 precondition stale disables after response and shows conflict/stale copy.
-          await remount({ currentRevision: 4, error: { status: 409, detail: "precondition_stale" } });
+          await setPreview("base", {
+            currentRevision: 4,
+            error: { status: 409, detail: "precondition_stale" },
+          });
           await confirmOnce();
           await preview.locator(".adoption-error").waitFor();
+          await page.waitForFunction(
+            () => document.querySelector(".adoption-preview")?.getAttribute("data-adoption-stale") === "true",
+          );
           assert.equal(await preview.getAttribute("data-adoption-stale"), "true");
-          assert.ok((await preview.locator(".adoption-banner.is-stale").innerText()).includes(labels[lang].stale));
           assert.ok(
-            (await preview.locator(".adoption-error").innerText()).includes(labels[lang].staleError),
+            (await preview.locator(".adoption-banner.is-stale").innerText()).includes(
+              labels[lang].stale,
+            ),
+          );
+          assert.ok(
+            (await preview.locator(".adoption-error").innerText()).includes(
+              labels[lang].staleError,
+            ),
           );
           assert.equal(await preview.locator(".adoption-check input").isDisabled(), true);
           assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
 
           // 403 forbidden disables further confirmation with explicit permission copy.
-          const before403 = await page.evaluate(() => window.adoptionFixture.calls.length);
-          await remount({ error: { status: 403, detail: "write_denied" } });
+          const before403 = await calls();
+          await setPreview("base", {
+            currentRevision: 4,
+            error: { status: 403, detail: "write_denied" },
+          });
           await confirmOnce();
           await preview.locator(".adoption-error").waitFor();
+          await page.waitForFunction(
+            () => document.querySelector(".adoption-preview")?.getAttribute("data-adoption-state") === "forbidden",
+          );
           assert.equal(await preview.getAttribute("data-adoption-state"), "forbidden");
           assert.equal(
             await preview.locator(".adoption-error").innerText(),
@@ -375,21 +585,147 @@ try {
           );
           assert.equal(await preview.locator(".adoption-check input").isDisabled(), true);
           assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
-          assert.equal(await page.evaluate(() => window.adoptionFixture.calls.length), before403 + 1);
+          assert.equal(await calls(), before403 + 1);
 
           // 404 unavailable renders the default-off disabled state with no follow-up spam.
-          await remount({ error: { status: 404, detail: "Adoption unavailable" } });
+          await setPreview("base", {
+            currentRevision: 4,
+            error: { status: 404, detail: "Adoption unavailable" },
+          });
           await confirmOnce();
           await preview.locator(".adoption-banner.is-off").waitFor();
           assert.equal(await preview.getAttribute("data-adoption-state"), "disabled");
           assert.equal(await preview.getAttribute("data-adoption-unavailable"), "true");
           assert.ok((await preview.innerText()).includes(labels[lang].missing404));
           assert.equal(await preview.locator(".adoption-submit").count(), 0);
-          const after404 = await page.evaluate(() => window.adoptionFixture.calls.length);
-          await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)));
-          assert.equal(await page.evaluate(() => window.adoptionFixture.calls.length), after404);
+          const after404 = await calls();
+          await twoFrames();
+          assert.equal(await calls(), after404);
 
-          // Default-OFF deployment: explicit disabled state, still zero network requests.
+          // Late v2 completion cannot unlock or overwrite a pending v3 request.
+          await setPreview("base", { currentRevision: 4 });
+          const v2Hold = await holdAndConfirm();
+          const digestV3 = "c".repeat(64);
+          await page.evaluate(() => {
+            window.adoptionFixture.setCurrentRevision(5);
+            window.adoptionFixture.setPreviewKey("v3");
+          });
+          await page.waitForFunction(
+            (expected) =>
+              document.querySelector("[data-adoption-digest]")?.getAttribute("data-adoption-digest") ===
+              expected,
+            digestV3,
+          );
+          await page.waitForFunction(
+            () =>
+              document
+                .querySelector(".knowledge-section .adoption-preview")
+                ?.getAttribute("data-adoption-pending") === "false",
+          );
+          const v3Hold = await holdAndConfirm();
+          await page.evaluate(
+            (index) => window.adoptionFixture.rejectDeferred(index, 500, "synthetic_500"),
+            v2Hold.deferredStart,
+          );
+          await twoFrames();
+          assert.equal(await preview.getAttribute("data-adoption-pending"), "true");
+          assert.equal(await preview.getAttribute("data-adoption-state"), "pending");
+          assert.equal(await preview.getAttribute("data-adoption-stale"), "false");
+          assert.equal(await preview.locator(".adoption-error").count(), 0);
+          assert.equal(
+            await preview.locator("[data-adoption-digest]").getAttribute("data-adoption-digest"),
+            digestV3,
+          );
+          assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
+          assert.equal(await calls(), v3Hold.before + 1);
+          await page.evaluate(
+            (index) => window.adoptionFixture.resolveDeferred(index),
+            v3Hold.deferredStart,
+          );
+          await page.waitForFunction(
+            (expected) =>
+              window.adoptionFixture.calls.length === expected &&
+              document
+                .querySelector(".knowledge-section .adoption-preview")
+                ?.getAttribute("data-adoption-pending") === "false",
+            v3Hold.before + 1,
+          );
+          await preview.locator(".adoption-success").waitFor();
+          assert.equal(
+            await preview.locator("[data-adoption-digest]").getAttribute("data-adoption-digest"),
+            digestV3,
+          );
+          assert.equal(await calls(), v3Hold.before + 1);
+          assert.equal(await preview.locator(".adoption-check input").isChecked(), false);
+          assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
+
+          // Late note A success/403/409/404 must not alter note B status or errors.
+          for (const outcome of [
+            { name: "success" },
+            { name: "403", status: 403, detail: "write_denied" },
+            { name: "409", status: 409, detail: "precondition_stale" },
+            { name: "404", status: 404, detail: "Adoption unavailable" },
+          ]) {
+            await setPreview("noteA", { currentRevision: 4 });
+            const notifyBefore = await page.evaluate(() => window.adoptionFixture.notifyCount);
+            const hold = await holdAndConfirm();
+            await page.evaluate(() => window.adoptionFixture.setPreviewKey("noteB"));
+            const digestB = "e".repeat(64);
+            await page.waitForFunction(
+              (expected) =>
+                document
+                  .querySelector("[data-adoption-digest]")
+                  ?.getAttribute("data-adoption-digest") === expected,
+              digestB,
+            );
+            await page.waitForFunction(
+              () =>
+                document
+                  .querySelector(".knowledge-section .adoption-preview")
+                  ?.getAttribute("data-adoption-pending") === "false",
+            );
+            if (outcome.name === "success") {
+              await page.evaluate(
+                (index) => window.adoptionFixture.resolveDeferred(index),
+                hold.deferredStart,
+              );
+            } else {
+              await page.evaluate(
+                ({ index, status, detail }) =>
+                  window.adoptionFixture.rejectDeferred(index, status, detail),
+                { index: hold.deferredStart, status: outcome.status, detail: outcome.detail },
+              );
+            }
+            await twoFrames();
+            assert.equal(
+              await preview.getAttribute("data-adoption-state"),
+              "ready",
+              `${tag} noteB ${outcome.name}`,
+            );
+            assert.equal(await preview.getAttribute("data-adoption-pending"), "false");
+            assert.equal(await preview.getAttribute("data-adoption-stale"), "false");
+            assert.equal(await preview.getAttribute("data-adoption-unavailable"), "false");
+            assert.equal(await preview.locator(".adoption-success").count(), 0);
+            assert.equal(await preview.locator(".adoption-error").count(), 0);
+            assert.equal(await preview.locator(".adoption-banner.is-stale").count(), 0);
+            assert.equal(await preview.locator(".adoption-banner.is-off").count(), 0);
+            assert.equal(await preview.locator(".adoption-check input").isChecked(), false);
+            assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
+            assert.equal(
+              await preview.locator("[data-adoption-digest]").getAttribute("data-adoption-digest"),
+              digestB,
+            );
+            assert.equal(await calls(), hold.before + 1);
+            assert.equal(
+              await page.evaluate(() => window.adoptionFixture.notifyCount),
+              notifyBefore,
+            );
+          }
+
+          // Populated ready-state overflow is checked before switching to disabled.
+          await setPreview("base", { currentRevision: 4 });
+          await checkOverflow("ready populated preview before disabled");
+          const beforeDisabled = await calls();
           await page.evaluate(() => window.adoptionFixture.setMode("none"));
           await page.locator(".adoption-preview").waitFor({ state: "hidden" });
           assert.equal(await page.locator(".adoption-preview").count(), 0);
@@ -397,18 +733,8 @@ try {
           await preview.waitFor();
           assert.equal(await preview.getAttribute("data-adoption-state"), "disabled");
           assert.ok((await preview.innerText()).includes(labels[lang].disabled));
-          assert.equal(await page.evaluate(() => window.adoptionFixture.calls.length), after404);
+          assert.equal(await calls(), beforeDisabled);
 
-          assert.equal(
-            await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-            true,
-          );
-          assert.equal(
-            await preview.evaluate(
-              (element) => element.scrollWidth <= element.clientWidth + 1,
-            ),
-            true,
-          );
           assert.deepEqual(errors, []);
           console.log("PASS", width, height, theme, lang);
         } catch (error) {

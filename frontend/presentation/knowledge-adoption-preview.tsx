@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from "react";
+import React, { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
   AdoptionConfirmRequest,
@@ -34,17 +34,21 @@ export interface KnowledgeAdoptionPreviewProps {
 function parseDiffRows(diff: string): DiffRow[] {
   if (!diff) return [];
   const rows: DiffRow[] = [];
+  let inHunk = false;
   for (const line of diff.split(/\r?\n/)) {
-    if (line.startsWith("---") || line.startsWith("+++")) {
+    if (!inHunk && (line.startsWith("--- ") || line.startsWith("+++ "))) {
       rows.push({ kind: "meta", text: line });
     } else if (line.startsWith("@@")) {
+      inHunk = true;
       rows.push({ kind: "meta", text: line });
     } else if (line.startsWith("-")) {
       rows.push({ kind: "remove", text: line.slice(1) });
     } else if (line.startsWith("+")) {
       rows.push({ kind: "add", text: line.slice(1) });
+    } else if (line.startsWith(" ")) {
+      rows.push({ kind: "context", text: line.slice(1) });
     } else {
-      rows.push({ kind: "context", text: line.startsWith(" ") ? line.slice(1) : line });
+      rows.push({ kind: inHunk ? "context" : "meta", text: line });
     }
   }
   return rows;
@@ -53,8 +57,7 @@ function parseDiffRows(diff: string): DiffRow[] {
 function visibleSources(preview: AdoptionPreviewResponse | null): AdoptionPreviewSource[] {
   if (!preview?.accessible_sources) return [];
   return preview.accessible_sources.filter((source) => {
-    if (source.accessible === false) return false;
-    if (source.restricted === true && source.accessible !== true) return false;
+    if (source.restricted === true || source.accessible !== true) return false;
     return typeof source.title === "string" && source.title.trim().length > 0;
   });
 }
@@ -70,11 +73,12 @@ function errorCode(err: unknown): string {
 }
 
 function digestFor(proposal: AdoptionPreviewProposal | null): string {
-  return (proposal?.confirmation_digest ?? proposal?.proposal_digest ?? "").trim();
+  const value = proposal?.confirmation_digest;
+  return typeof value === "string" ? value.trim() : "";
 }
 
 function expectedRevisionFor(proposal: AdoptionPreviewProposal | null): number | null {
-  const value = proposal?.expected_revision ?? proposal?.expected_target_revision;
+  const value = proposal?.expected_revision;
   return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
 }
 
@@ -110,6 +114,8 @@ export function KnowledgeAdoptionPreview({
   const [serverUnavailable, setServerUnavailable] = useState(false);
   const [forbidden, setForbidden] = useState(false);
   const [staleError, setStaleError] = useState(false);
+  const requestSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
   const proposal = preview?.proposal ?? null;
   const confirmationDigest = digestFor(proposal);
@@ -123,6 +129,19 @@ export function KnowledgeAdoptionPreview({
         expectedRevision ?? "",
       ].join(":")
     : "";
+  const activeIdentityRef = useRef(proposalIdentity);
+  if (activeIdentityRef.current !== proposalIdentity) {
+    activeIdentityRef.current = proposalIdentity;
+    requestSeqRef.current += 1;
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     setConfirmed(false);
@@ -204,6 +223,12 @@ export function KnowledgeAdoptionPreview({
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!proposal || !canConfirm || expectedRevision === null) return;
+    const requestSeq = ++requestSeqRef.current;
+    const requestIdentity = proposalIdentity;
+    const requestIsActive = () =>
+      mountedRef.current &&
+      requestSeqRef.current === requestSeq &&
+      activeIdentityRef.current === requestIdentity;
     setBusy(true);
     setSuccess(false);
     setErrorMessage("");
@@ -228,11 +253,13 @@ export function KnowledgeAdoptionPreview({
       } else if (onConfirm) {
         result = (await onConfirm(request)) ?? {};
       }
+      if (!requestIsActive()) return;
       setConfirmed(false);
       setSuccess(true);
       onNotify?.(t("adoption.confirmedStatus"));
       onConfirmed?.(result, request);
     } catch (err) {
+      if (!requestIsActive()) return;
       const status = errorStatus(err);
       const code = errorCode(err);
       if (status === 404 || code === "adoption_unavailable") {
@@ -256,7 +283,7 @@ export function KnowledgeAdoptionPreview({
         setErrorMessage(t("adoption.confirmFailed"));
       }
     } finally {
-      setBusy(false);
+      if (requestIsActive()) setBusy(false);
     }
   }
 

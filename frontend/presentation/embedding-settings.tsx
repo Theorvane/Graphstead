@@ -84,21 +84,22 @@ export function EmbeddingSettingsSection({
           return;
         }
         setFailed(true);
-        setResult(errorText(err));
+        setResult(errorText(err, "load"));
       });
     return () => {
       active = false;
     };
   }, [api, isOwner]);
 
-  function errorText(err: unknown): string {
+  function errorText(err: unknown, context: "load" | "save" = "save"): string {
     const status = apiStatus(err);
     const msg = err instanceof Error ? err.message : "";
     if (status === 403) return t("embedding.ownerOnly");
     if (msg === "llm_credential_unreadable") return t("embedding.credentialUnreadable");
-    if (msg === "llm_encryption_key_unavailable" || status === 503) {
+    if (msg === "llm_encryption_key_unavailable") {
       return t("embedding.encryptionKeyUnavailable");
     }
+    if (context === "load") return t("embedding.loadFailed");
     const known: Record<string, string> = {
       embedding_external_disabled: t("embedding.externalDisabledError"),
       embedding_api_key_required: t("embedding.keyRequiredError"),
@@ -109,6 +110,7 @@ export function EmbeddingSettingsSection({
       embedding_provider_invalid: t("embedding.providerInvalid"),
       embedding_model_invalid: t("embedding.modelInvalid"),
       embedding_configuration_invalid: t("embedding.invalidConfiguration"),
+      embedding_settings_unreadable: t("embedding.saveFailed"),
     };
     return (
       known[msg] ||
