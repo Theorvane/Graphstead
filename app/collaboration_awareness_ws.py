@@ -22,14 +22,30 @@ Close/error contract (all reasons are detached and fixed codes only):
   "code":...}`` frame followed by close code ``1008``.
 - Live permission downgrade or revocation: sanitized error then close ``1008``.
 
-Every live database/authorization read runs synchronously in a worker thread
-(never on the asyncio event loop) and never acquires ``POLICY_LOCK``. No
+Live database/authorization reads never acquire ``POLICY_LOCK`` and run
+synchronously in worker threads (never on the asyncio event loop). No
 persistent database write occurs on the WebSocket path; only the existing
 read-only preference lookup is consulted, and live state stays in memory.
+
+Send-boundary reconciliation with the RFC per-frame policy:
+The RFC requires a live policy check before every exposure and the option of a
+shared per-frame policy barrier. This default-OFF runtime keeps database/auth
+I/O off the event loop and outside ``POLICY_LOCK``: every registry operation
+runs in a worker thread, and immediately before a snapshot/event is written to
+a socket (after serializing on the per-document order gate and the recipient
+send lock) the final send boundary re-reads deployment, publisher eligibility,
+recipient editor eligibility, opt-out, session/revocation state, and document
+epoch in a worker thread. If policy changed while the frame waited behind an
+earlier send, the frame is dropped rather than written. Per-document ordering
+is serialized so a snapshot is always written before later deltas, and
+publisher/fanout sequences cannot overtake each other. Settings opt-out/purge
+results are reconciled across leader/sibling sockets and peers are refreshed
+from the committed purge result rather than waiting for TTL expiry.
 """
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 import hashlib
 import secrets
@@ -48,7 +64,7 @@ from .collaboration_awareness import (
     AuthorizationDecision,
     AuthorizationRequest,
     EphemeralAwarenessRegistry,
-    validate_awareness_frame,
+    PurgeResult,
 )
 from .collaboration_store import db
 from .domain.access import Principal
@@ -264,6 +280,147 @@ class LiveAwarenessGate:
             )
 
 
+class _ObservedConsents(dict):
+    """Notify when the settings API directly clears an existing opt-out."""
+
+    def __init__(self, on_re_enabled: Callable[[str], None]) -> None:
+        super().__init__()
+        self._on_re_enabled = on_re_enabled
+
+    def __setitem__(self, key, value) -> None:
+        previous = self.get(key)
+        super().__setitem__(key, value)
+        if (
+            previous is not None
+            and getattr(previous, "opt_out", False)
+            and not getattr(value, "opt_out", False)
+        ):
+            try:
+                self._on_re_enabled(key[1])
+            except Exception:
+                pass
+
+
+class ObservableAwarenessRegistry(EphemeralAwarenessRegistry):
+    """Ephemeral registry that publishes committed purge/re-enable outcomes."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._purge_listeners: list[Callable[[PurgeResult], None]] = []
+        self._re_enabled_listeners: list[Callable[[str], None]] = []
+        self._consents = _ObservedConsents(self._emit_re_enabled)
+
+    def add_purge_listener(self, listener: Callable[[PurgeResult], None]) -> None:
+        self._purge_listeners.append(listener)
+
+    def add_re_enabled_listener(self, listener: Callable[[str], None]) -> None:
+        self._re_enabled_listeners.append(listener)
+
+    def _emit_purge(self, result: PurgeResult) -> None:
+        for listener in tuple(self._purge_listeners):
+            try:
+                listener(result)
+            except Exception:
+                pass
+
+    def _emit_re_enabled(self, user_id: str) -> None:
+        for listener in tuple(self._re_enabled_listeners):
+            try:
+                listener(user_id)
+            except Exception:
+                pass
+
+    def opt_out(self, actor: AwarenessActor) -> PurgeResult:
+        result = super().opt_out(actor)
+        self._emit_purge(result)
+        return result
+
+    def on_logout(
+        self,
+        user_id: str,
+        session_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> PurgeResult:
+        result = super().on_logout(user_id, session_id, tenant_id=tenant_id)
+        self._emit_purge(result)
+        return result
+
+    def on_password_change(
+        self,
+        user_id: str,
+        *,
+        tenant_id: str | None = None,
+    ) -> PurgeResult:
+        result = super().on_password_change(user_id, tenant_id=tenant_id)
+        self._emit_purge(result)
+        return result
+
+    def on_access_revoked(
+        self,
+        *,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+        note_id: str | None = None,
+        epoch: str | None = None,
+        user_id: str | None = None,
+    ) -> PurgeResult:
+        result = super().on_access_revoked(
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            note_id=note_id,
+            epoch=epoch,
+            user_id=user_id,
+        )
+        self._emit_purge(result)
+        return result
+
+    def on_epoch_changed(
+        self,
+        tenant_id: str,
+        workspace_id: str,
+        note_id: str,
+        *,
+        old_epoch: str | None = None,
+    ) -> PurgeResult:
+        result = super().on_epoch_changed(
+            tenant_id, workspace_id, note_id, old_epoch=old_epoch
+        )
+        self._emit_purge(result)
+        return result
+
+    def on_access_version_bump(
+        self,
+        new_version: int,
+        *,
+        tenant_id: str | None = None,
+        workspace_id: str | None = None,
+        note_id: str | None = None,
+        user_id: str | None = None,
+        reauthorize: bool = False,
+    ) -> PurgeResult:
+        result = super().on_access_version_bump(
+            new_version,
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            note_id=note_id,
+            user_id=user_id,
+            reauthorize=reauthorize,
+        )
+        self._emit_purge(result)
+        return result
+
+    def purge_expired(self) -> PurgeResult:
+        result = super().purge_expired()
+        self._emit_purge(result)
+        return result
+
+    def purge_all(self) -> PurgeResult:
+        result = super().purge_all()
+        self._emit_purge(result)
+        return result
+
+
 async def _blocking(function, *args):
     task = asyncio.create_task(asyncio.to_thread(function, *args))
     try:
@@ -278,17 +435,35 @@ async def _blocking(function, *args):
 
 
 @dataclass
+class _DocGate:
+    lock: asyncio.Lock
+    refs: int = 0
+
+
+@dataclass
 class _Connection:
     connection_id: str
     actor: AwarenessActor
     identity: ConnectionIdentity
     socket: WebSocket
     send_lock: asyncio.Lock
+    registry_lock: asyncio.Lock
     wake: asyncio.Event
     subscribed: bool = False
     opt_out: bool = False
     closing: bool = False
     closed: bool = False
+    last_seq: int = -1
+
+
+def _close_for_status(status: str) -> tuple[int, str | None] | None:
+    if status == "disabled":
+        return CLOSE_AWARENESS_DISABLED, None
+    if status == "epoch_changed":
+        return CLOSE_POLICY_VIOLATION, "epoch_changed"
+    if status in ("denied", "forbidden_viewer"):
+        return CLOSE_POLICY_VIOLATION, "unauthorized"
+    return None
 
 
 class AwarenessWebSocketRuntime:
@@ -309,9 +484,76 @@ class AwarenessWebSocketRuntime:
         self.revalidate_seconds = revalidate_seconds
         self.send_timeout = send_timeout
         self.connections: dict[str, _Connection] = {}
+        self._doc_gates: dict = {}
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._tasks: set[asyncio.Task] = set()
+        self._registry_notifies = callable(
+            getattr(registry, "add_purge_listener", None)
+        )
+        if self._registry_notifies:
+            registry.add_purge_listener(self.schedule_purge)
+            add_re_enabled = getattr(registry, "add_re_enabled_listener", None)
+            if callable(add_re_enabled):
+                add_re_enabled(self.schedule_re_enabled)
+
+    def _bind_loop(self) -> None:
+        loop = asyncio.get_running_loop()
+        if self._loop is None:
+            self._loop = loop
+
+    def _schedule_factory(self, factory: Callable[[], object]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+
+        def create() -> None:
+            if loop.is_closed():
+                return
+            task = loop.create_task(factory())
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
+
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            create()
+        else:
+            try:
+                loop.call_soon_threadsafe(create)
+            except RuntimeError:
+                pass
+
+    def schedule_purge(self, result: PurgeResult) -> None:
+        if not isinstance(result, PurgeResult):
+            return
+        if not result.purged_handles and not result.purged_connections:
+            return
+        self._schedule_factory(lambda: self.reconcile_purge(result))
+
+    def schedule_re_enabled(self, user_id: str) -> None:
+        if type(user_id) is not str or not user_id:
+            return
+        self._schedule_factory(lambda: self.reconcile_user(user_id))
 
     def is_enabled(self) -> bool:
         return _enabled_flag(self.deployment)
+
+    @asynccontextmanager
+    async def _doc_section(self, doc_key):
+        gate = self._doc_gates.get(doc_key)
+        if gate is None:
+            gate = _DocGate(asyncio.Lock())
+            self._doc_gates[doc_key] = gate
+        gate.refs += 1
+        try:
+            async with gate.lock:
+                yield gate
+        finally:
+            gate.refs -= 1
+            if gate.refs == 0 and self._doc_gates.get(doc_key) is gate:
+                self._doc_gates.pop(doc_key, None)
 
     async def resolve(
         self,
@@ -327,12 +569,7 @@ class AwarenessWebSocketRuntime:
             return None
         return identity if isinstance(identity, ConnectionIdentity) else None
 
-    async def _send(self, record: _Connection, payload: dict) -> bool:
-        if record.closing or record.closed:
-            return False
-        return await self._send_raw(record, payload)
-
-    async def _send_raw(self, record: _Connection, payload: dict) -> bool:
+    async def _send_control(self, record: _Connection, payload: dict) -> bool:
         try:
             async with asyncio.timeout(self.send_timeout):
                 async with record.send_lock:
@@ -343,7 +580,19 @@ class AwarenessWebSocketRuntime:
 
     async def send_error(self, record: _Connection, code: str) -> None:
         safe_code = code if code in VALID_ERROR_CODES else "unauthorized"
-        await self._send(record, {"type": "error", "code": safe_code})
+        await self._send_control(record, {"type": "error", "code": safe_code})
+
+    async def _cleanup_record(self, record: _Connection) -> None:
+        try:
+            async with record.registry_lock:
+                try:
+                    await _blocking(self.registry.on_disconnect, record.connection_id)
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+        except asyncio.CancelledError:
+            raise
 
     async def terminate(
         self,
@@ -357,40 +606,36 @@ class AwarenessWebSocketRuntime:
             return
         record.closing = True
         record.subscribed = False
+        try:
+            await self._cleanup_record(record)
+        except asyncio.CancelledError:
+            task = asyncio.create_task(self._cleanup_record(record))
+            self._tasks.add(task)
+            task.add_done_callback(self._tasks.discard)
         if error_code is not None:
             safe_code = error_code if error_code in VALID_ERROR_CODES else "unauthorized"
-            try:
-                await self._send_raw(record, {"type": "error", "code": safe_code})
-            except asyncio.CancelledError:
-                pass
+            await self._send_control(record, {"type": "error", "code": safe_code})
         if close_code is not None:
             try:
                 async with asyncio.timeout(self.send_timeout):
                     async with record.send_lock:
                         await record.socket.close(code=close_code)
-            except asyncio.CancelledError:
-                pass
             except Exception:
                 pass
         record.closed = True
-        try:
-            await _blocking(self.registry.on_disconnect, connection_id)
-        except asyncio.CancelledError:
-            # The worker cleanup task finishes before `_blocking` re-raises.
-            pass
-        except Exception:
-            pass
         record.wake.set()
 
     def _opt_in_if_needed(self, actor: AwarenessActor) -> None:
         if self.registry.get_preference(actor).opt_out:
             self.registry.opt_in(actor, consent_granted=True)
 
-    async def _opt_out_purge(self, actor: AwarenessActor) -> None:
+    async def _registry_opt_out(self, actor: AwarenessActor) -> None:
         try:
-            await _blocking(self.registry.opt_out, actor)
+            result = await _blocking(self.registry.opt_out, actor)
         except Exception:
-            pass
+            return
+        if not self._registry_notifies:
+            self.schedule_purge(result)
 
     async def _opt_in_reconcile(self, actor: AwarenessActor) -> str:
         try:
@@ -405,18 +650,114 @@ class AwarenessWebSocketRuntime:
         except Exception:
             return "denied"
 
-    async def revalidate(
+    async def _final_boundary_ok(self, record, publisher, doc_key) -> bool:
+        try:
+            ok = await _blocking(
+                self._validate_boundary_sync, record, publisher, doc_key
+            )
+        except Exception:
+            return False
+        return ok is True
+
+    def _validate_boundary_sync(self, record, publisher, doc_key) -> bool:
+        if not self.is_enabled():
+            return False
+        if record.closing or record.closed:
+            return False
+        if record.actor.document_key != doc_key:
+            return False
+        records = (record,)
+        if publisher is not None:
+            if publisher.closing or publisher.closed:
+                return False
+            if publisher.actor.document_key != doc_key:
+                return False
+            records = (record,) if publisher is record else (publisher, record)
+        for candidate in records:
+            identity = self.gate.check_connection(candidate.identity)
+            if not isinstance(identity, ConnectionIdentity) or identity.opt_out:
+                return False
+            if (
+                identity.user_id != candidate.actor.user_id
+                or identity.workspace_id != candidate.actor.workspace_id
+                or identity.note_id != candidate.actor.note_id
+                or identity.epoch != candidate.actor.epoch
+                or identity.session_id != candidate.actor.session_id
+            ):
+                return False
+        return True
+
+    def _record_active(self, record: _Connection) -> bool:
+        return (
+            not record.closing
+            and not record.closed
+            and self.connections.get(record.connection_id) is record
+        )
+
+    def _frame_still_fresh(
+        self,
+        record: _Connection,
+        publisher: _Connection | None,
+        doc_key,
+        seq,
+        require_subscribed: bool,
+    ) -> bool:
+        if (
+            not self.is_enabled()
+            or not self._record_active(record)
+            or record.actor.document_key != doc_key
+            or (require_subscribed and not record.subscribed)
+            or (type(seq) is int and seq < record.last_seq)
+        ):
+            return False
+        if publisher is not None and (
+            not self._record_active(publisher)
+            or publisher.actor.document_key != doc_key
+        ):
+            return False
+        return True
+
+    async def _send_frame(
+        self,
+        record: _Connection,
+        payload: dict,
+        *,
+        publisher: _Connection | None,
+        doc_key,
+        require_subscribed: bool = True,
+    ) -> str:
+        seq = payload.get("seq")
+        if not self._frame_still_fresh(
+            record, publisher, doc_key, seq, require_subscribed
+        ):
+            return "stale"
+        try:
+            async with asyncio.timeout(self.send_timeout):
+                async with record.send_lock:
+                    if not self._frame_still_fresh(
+                        record, publisher, doc_key, seq, require_subscribed
+                    ):
+                        return "stale"
+                    if not await self._final_boundary_ok(record, publisher, doc_key):
+                        return "stale"
+                    if not self._frame_still_fresh(
+                        record, publisher, doc_key, seq, require_subscribed
+                    ):
+                        return "stale"
+                    await record.socket.send_json(payload)
+                    if type(seq) is int:
+                        record.last_seq = seq
+                    return "ok"
+        except Exception:
+            return "failed"
+
+    async def _revalidate_locked(
         self,
         record: _Connection,
         *,
         send_snapshot: bool = True,
     ) -> str:
-        """Re-check live gate and subscribe if needed.
-
-        Returns one of ``ok``, ``opted_out``, ``disabled``, ``denied``,
-        ``forbidden_viewer``, or ``epoch_changed``.
-        """
-        if record.closed:
+        if not self._record_active(record):
             return "denied"
         if not self.is_enabled():
             return "disabled"
@@ -424,6 +765,8 @@ class AwarenessWebSocketRuntime:
             identity = await _blocking(self.gate.check_connection, record.identity)
         except Exception:
             identity = None
+        if not self._record_active(record):
+            return "denied"
         if not isinstance(identity, ConnectionIdentity):
             return "denied"
         if identity.epoch != record.actor.epoch:
@@ -431,10 +774,19 @@ class AwarenessWebSocketRuntime:
         record.identity = identity
         actor = record.actor
         if identity.opt_out:
+            was_subscribed = record.subscribed
             record.subscribed = False
-            if not record.opt_out:
-                record.opt_out = True
-                await self._opt_out_purge(actor)
+            was_opted_out = record.opt_out
+            record.opt_out = True
+            if was_subscribed:
+                try:
+                    await _blocking(self.registry.on_disconnect, record.connection_id)
+                except Exception:
+                    pass
+            if not was_opted_out:
+                pref = self.registry.get_preference(actor)
+                if not pref.opt_out:
+                    await self._registry_opt_out(actor)
             return "opted_out"
         if record.opt_out:
             record.opt_out = False
@@ -448,6 +800,8 @@ class AwarenessWebSocketRuntime:
                 if status != "ok":
                     return status
         if not record.subscribed:
+            if not self._record_active(record):
+                return "denied"
             try:
                 await _blocking(self.registry.subscribe, actor)
                 snapshot = await _blocking(self.registry.read_snapshot, actor)
@@ -463,24 +817,59 @@ class AwarenessWebSocketRuntime:
                 return "denied"
             except Exception:
                 return "denied"
-            record.subscribed = True
-            if send_snapshot and not await self._send(record, snapshot):
+            if not self._record_active(record):
+                record.subscribed = False
                 return "denied"
+            record.subscribed = True
+            if send_snapshot:
+                sent = await self._send_frame(
+                    record,
+                    snapshot,
+                    publisher=None,
+                    doc_key=actor.document_key,
+                    require_subscribed=True,
+                )
+                if sent != "ok":
+                    return "denied"
         return "ok"
 
-    async def deliver(self, fanout) -> None:
+    async def revalidate(
+        self,
+        record: _Connection,
+        *,
+        send_snapshot: bool = True,
+    ) -> str:
+        if not self._record_active(record):
+            return "denied"
+        if not self.is_enabled():
+            return "disabled"
+        doc_key = record.actor.document_key
+        async with self._doc_section(doc_key):
+            async with record.registry_lock:
+                return await self._revalidate_locked(
+                    record, send_snapshot=send_snapshot
+                )
+
+    async def _deliver_locked(self, fanout, *, publisher, doc_key) -> None:
         for delivery in fanout.deliveries:
             record = self.connections.get(delivery.connection_id)
-            if record is None or record.closing or record.closed or record.opt_out:
+            if record is None or not record.subscribed:
                 continue
-            if not await self._send(record, delivery.payload):
+            status = await self._send_frame(
+                record,
+                delivery.payload,
+                publisher=publisher,
+                doc_key=doc_key,
+                require_subscribed=True,
+            )
+            if status == "failed":
                 await self.terminate(record.connection_id, close_code=CLOSE_INTERNAL_ERROR)
         for connection_id in fanout.evicted_connections:
             await self._handle_evicted(connection_id)
 
     async def _handle_evicted(self, connection_id: str) -> None:
         record = self.connections.get(connection_id)
-        if record is None or record.closing or record.closed:
+        if record is None or not self._record_active(record):
             return
         record.subscribed = False
         if not self.is_enabled():
@@ -490,13 +879,6 @@ class AwarenessWebSocketRuntime:
             identity = await _blocking(self.gate.check_connection, record.identity)
         except Exception:
             identity = None
-        if identity is None:
-            await self.terminate(
-                connection_id,
-                close_code=CLOSE_POLICY_VIOLATION,
-                error_code="unauthorized",
-            )
-            return
         if not isinstance(identity, ConnectionIdentity):
             await self.terminate(
                 connection_id,
@@ -515,45 +897,138 @@ class AwarenessWebSocketRuntime:
         if identity.opt_out:
             if not record.opt_out:
                 record.opt_out = True
-                await self._opt_out_purge(record.actor)
+                if not self.registry.get_preference(record.actor).opt_out:
+                    await self._registry_opt_out(record.actor)
             return
         if record.opt_out:
             return
-        # Still an authorized editor (for example after a transient registry
-        # eviction): keep the socket open; the next frame/refresh resubscribes.
 
-    async def handle_frame(self, record: _Connection, raw_text: str) -> str:
-        """Validate and publish one inbound frame; return a lifecycle action."""
-        try:
-            validate_awareness_frame(
-                raw_text,
-                expected_epoch=record.actor.epoch,
-                max_bytes=self.registry.config.max_frame_bytes,
-            )
-            result = await _blocking(self.registry.publish, record.actor, raw_text)
-        except AwarenessError as err:
-            if err.code == "awareness_disabled":
-                return "disabled"
-            if err.code == "consent_required":
-                record.opt_out = True
+    async def _refresh_document(self, doc_key) -> None:
+        if not self.is_enabled():
+            return
+        async with self._doc_section(doc_key):
+            try:
+                fanout = await _blocking(self.registry.fanout_snapshot, doc_key)
+            except Exception:
+                return
+            await self._deliver_locked(fanout, publisher=None, doc_key=doc_key)
+
+    async def reconcile_purge(self, result: PurgeResult) -> None:
+        if not isinstance(result, PurgeResult):
+            return
+        affected: list[_Connection] = []
+        for connection_id in result.purged_connections:
+            record = self.connections.get(connection_id)
+            if record is not None:
                 record.subscribed = False
-                await self._opt_out_purge(record.actor)
-                await self.send_error(record, err.code)
-                return "opted_out_error"
-            await self.terminate(
-                record.connection_id,
-                close_code=CLOSE_POLICY_VIOLATION,
-                error_code=err.code,
-            )
-            return "terminated"
-        except Exception:
-            await self.terminate(
-                record.connection_id,
-                close_code=CLOSE_INTERNAL_ERROR,
-            )
-            return "terminated"
-        await self.deliver(result.fanout)
-        return "ok"
+                affected.append(record)
+        for doc_key in result.purged_handles:
+            await self._refresh_document(doc_key)
+        for record in affected:
+            if self.connections.get(record.connection_id) is not record:
+                continue
+            status = await self.revalidate(record, send_snapshot=True)
+            close = _close_for_status(status)
+            if close is not None:
+                await self.terminate(
+                    record.connection_id,
+                    close_code=close[0],
+                    error_code=close[1],
+                )
+
+    async def reconcile_user(self, user_id: str) -> None:
+        records = [
+            record
+            for record in tuple(self.connections.values())
+            if record.actor.user_id == user_id
+        ]
+        for record in records:
+            if self.connections.get(record.connection_id) is not record:
+                continue
+            status = await self.revalidate(record, send_snapshot=True)
+            close = _close_for_status(status)
+            if close is not None:
+                await self.terminate(
+                    record.connection_id,
+                    close_code=close[0],
+                    error_code=close[1],
+                )
+
+    async def handle_frame(
+        self,
+        record: _Connection,
+        raw_text: str,
+    ) -> tuple[str, str | None]:
+        """Validate and publish one inbound frame (single authoritative decode)."""
+        doc_key = record.actor.document_key
+        result = None
+        async with self._doc_section(doc_key):
+            async with record.registry_lock:
+                if not self._record_active(record):
+                    return "terminated", None
+                status = await self._revalidate_locked(record, send_snapshot=True)
+                if status == "ok":
+                    try:
+                        result = await _blocking(self.registry.publish, record.actor, raw_text)
+                    except AwarenessError as err:
+                        if err.code == "awareness_disabled":
+                            return "disabled", None
+                        if err.code == "consent_required":
+                            record.opt_out = True
+                            record.subscribed = False
+                            return "consent_required", None
+                        return "close", err.code
+                    except Exception:
+                        return "internal", None
+                elif status == "opted_out":
+                    return "consent_required", None
+                else:
+                    close = _close_for_status(status)
+                    if close is None:
+                        return "close", "unauthorized"
+                    return ("disabled" if close[0] == CLOSE_AWARENESS_DISABLED else "close"), close[1]
+            if result is not None:
+                if not self._record_active(record):
+                    return "terminated", None
+                await self._deliver_locked(result.fanout, publisher=record, doc_key=doc_key)
+        return "ok", None
+
+
+def _gated_authorizer(gate, deployment: Callable[[], bool]):
+    def authorize(request: AuthorizationRequest) -> AuthorizationDecision:
+        if not _enabled_flag(deployment):
+            return AuthorizationDecision(allowed=False, session_active=True)
+        return gate.authorize(request)
+
+    return authorize
+
+
+def create_awareness_runtime(
+    *,
+    registry: EphemeralAwarenessRegistry | None = None,
+    gate=None,
+    deployment_enabled_callback: Callable[[], bool] | None = None,
+    revalidate_seconds: float = REVALIDATE_INTERVAL_SECONDS,
+    send_timeout: float = SEND_TIMEOUT_SECONDS,
+) -> AwarenessWebSocketRuntime:
+    deployment = (
+        deployment_enabled_callback
+        if deployment_enabled_callback is not None
+        else deployment_enabled
+    )
+    gate = gate if gate is not None else LiveAwarenessGate()
+    if registry is None:
+        registry = ObservableAwarenessRegistry(
+            _gated_authorizer(gate, deployment),
+            config=AwarenessConfig(enabled=_enabled_flag(deployment)),
+        )
+    return AwarenessWebSocketRuntime(
+        registry,
+        gate,
+        deployment,
+        revalidate_seconds=revalidate_seconds,
+        send_timeout=send_timeout,
+    )
 
 
 async def _receive_text(socket: WebSocket, max_bytes: int) -> str:
@@ -574,15 +1049,6 @@ async def _receive_text(socket: WebSocket, max_bytes: int) -> str:
     return raw
 
 
-def _gated_authorizer(gate, deployment: Callable[[], bool]):
-    def authorize(request: AuthorizationRequest) -> AuthorizationDecision:
-        if not _enabled_flag(deployment):
-            return AuthorizationDecision(allowed=False, session_active=True)
-        return gate.authorize(request)
-
-    return authorize
-
-
 def register_awareness_ws(
     app,
     origin: str,
@@ -592,29 +1058,20 @@ def register_awareness_ws(
     deployment_enabled_callback: Callable[[], bool] | None = None,
     revalidate_seconds: float = REVALIDATE_INTERVAL_SECONDS,
     send_timeout: float = SEND_TIMEOUT_SECONDS,
+    runtime: AwarenessWebSocketRuntime | None = None,
 ):
     """Mount the default-OFF awareness WebSocket endpoint on ``app``."""
     if type(origin) is not str or "://" not in origin:
         raise ValueError("origin must be an absolute URL")
     host = origin.split("://", 1)[1]
-    deployment = (
-        deployment_enabled_callback
-        if deployment_enabled_callback is not None
-        else deployment_enabled
-    )
-    gate = gate if gate is not None else LiveAwarenessGate()
-    if registry is None:
-        registry = EphemeralAwarenessRegistry(
-            _gated_authorizer(gate, deployment),
-            config=AwarenessConfig(enabled=_enabled_flag(deployment)),
+    if runtime is None:
+        runtime = create_awareness_runtime(
+            registry=registry,
+            gate=gate,
+            deployment_enabled_callback=deployment_enabled_callback,
+            revalidate_seconds=revalidate_seconds,
+            send_timeout=send_timeout,
         )
-    runtime = AwarenessWebSocketRuntime(
-        registry,
-        gate,
-        deployment,
-        revalidate_seconds=revalidate_seconds,
-        send_timeout=send_timeout,
-    )
     app.state.awareness_ws = runtime
 
     async def _close_unaccepted(socket: WebSocket, code: int) -> None:
@@ -624,6 +1081,7 @@ def register_awareness_ws(
             pass
 
     async def _serve(socket: WebSocket, note_id: str) -> None:
+        runtime._bind_loop()
         if not runtime.is_enabled():
             await _close_unaccepted(socket, CLOSE_AWARENESS_DISABLED)
             return
@@ -675,6 +1133,7 @@ def register_awareness_ws(
             identity=identity,
             socket=socket,
             send_lock=asyncio.Lock(),
+            registry_lock=asyncio.Lock(),
             wake=asyncio.Event(),
         )
         runtime.connections[connection_id] = record
@@ -682,14 +1141,10 @@ def register_awareness_ws(
         wake_task = asyncio.create_task(record.wake.wait())
         try:
             status = await runtime.revalidate(record)
-            if status == "disabled":
-                await runtime.terminate(connection_id, close_code=CLOSE_AWARENESS_DISABLED)
-                return
-            if status in ("denied", "forbidden_viewer", "epoch_changed"):
+            close = _close_for_status(status)
+            if close is not None:
                 await runtime.terminate(
-                    connection_id,
-                    close_code=CLOSE_POLICY_VIOLATION,
-                    error_code="epoch_changed" if status == "epoch_changed" else "unauthorized",
+                    connection_id, close_code=close[0], error_code=close[1]
                 )
                 return
             while True:
@@ -706,23 +1161,12 @@ def register_awareness_ws(
                     return
                 if not done:
                     status = await runtime.revalidate(record)
-                    if status == "disabled":
-                        await runtime.terminate(
-                            connection_id, close_code=CLOSE_AWARENESS_DISABLED
-                        )
-                        return
-                    if status in ("denied", "forbidden_viewer"):
+                    close = _close_for_status(status)
+                    if close is not None:
                         await runtime.terminate(
                             connection_id,
-                            close_code=CLOSE_POLICY_VIOLATION,
-                            error_code="unauthorized",
-                        )
-                        return
-                    if status == "epoch_changed":
-                        await runtime.terminate(
-                            connection_id,
-                            close_code=CLOSE_POLICY_VIOLATION,
-                            error_code="epoch_changed",
+                            close_code=close[0],
+                            error_code=close[1],
                         )
                         return
                     continue
@@ -746,38 +1190,30 @@ def register_awareness_ws(
                     )
                     return
                 raw_text = task.result()
-                status = await runtime.revalidate(record)
-                if status == "disabled":
+                action, code = await runtime.handle_frame(record, raw_text)
+                if action == "disabled":
                     await runtime.terminate(
                         connection_id, close_code=CLOSE_AWARENESS_DISABLED
                     )
                     return
-                if status in ("denied", "forbidden_viewer"):
-                    await runtime.terminate(
-                        connection_id,
-                        close_code=CLOSE_POLICY_VIOLATION,
-                        error_code="unauthorized",
-                    )
-                    return
-                if status == "epoch_changed":
-                    await runtime.terminate(
-                        connection_id,
-                        close_code=CLOSE_POLICY_VIOLATION,
-                        error_code="epoch_changed",
-                    )
-                    return
-                if status == "opted_out":
+                if action == "consent_required":
                     await runtime.send_error(record, "consent_required")
                     continue
-                action = await runtime.handle_frame(record, raw_text)
-                if action in ("disabled",):
+                if action == "close":
                     await runtime.terminate(
-                        connection_id, close_code=CLOSE_AWARENESS_DISABLED
+                        connection_id,
+                        close_code=CLOSE_POLICY_VIOLATION,
+                        error_code=code,
+                    )
+                    return
+                if action == "internal":
+                    await runtime.terminate(
+                        connection_id, close_code=CLOSE_INTERNAL_ERROR
                     )
                     return
                 if action == "terminated":
                     return
-                if record.closed or connection_id not in runtime.connections:
+                if not runtime._record_active(record):
                     return
         except asyncio.CancelledError:
             pass

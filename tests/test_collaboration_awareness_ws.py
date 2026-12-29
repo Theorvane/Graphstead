@@ -7,18 +7,23 @@ and zero deployment enablement.
 from __future__ import annotations
 
 import ast
+import asyncio
+import contextlib
 import json
 import pathlib
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
+from app import awareness_api
 from app import collaboration_awareness_ws as awareness_ws
 from app.collaboration_awareness import (
     AWARENESS_PROTOCOL,
@@ -34,6 +39,7 @@ from app.collaboration_awareness_ws import (
     CLOSE_INTERNAL_ERROR,
     CLOSE_POLICY_VIOLATION,
     ConnectionIdentity,
+    create_awareness_runtime,
     register_awareness_ws,
 )
 
@@ -86,6 +92,8 @@ class FakeGate:
         self.resolve_calls = 0
         self.check_calls = 0
         self.authorize_calls = 0
+        self.check_users: list[str] = []
+        self.check_hook = None
 
     def add_session(
         self,
@@ -155,6 +163,11 @@ class FakeGate:
     ) -> ConnectionIdentity | None:
         with self.lock:
             self.check_calls += 1
+            self.check_users.append(identity.user_id)
+            hook = self.check_hook
+        if hook is not None:
+            hook(identity)
+        with self.lock:
             if (identity.user_id, identity.session_id) not in self.active_sessions:
                 return None
             if (
@@ -304,6 +317,15 @@ class AwarenessWebSocketTests(unittest.TestCase):
         self.assertEqual(message["type"], "awareness_event")
         self.assertEqual(message["action"], action)
         return message
+
+    def expect_event_allowing_snapshot(self, socket, *, action: str = "upsert") -> dict:
+        while True:
+            message = socket.receive_json()
+            if message["type"] == "awareness_snapshot":
+                continue
+            self.assertEqual(message["type"], "awareness_event")
+            self.assertEqual(message["action"], action)
+            return message
 
     def expect_error_and_close(self, socket, code: str) -> None:
         message = socket.receive_json()
@@ -517,7 +539,7 @@ class AwarenessWebSocketTests(unittest.TestCase):
                     bob_ws.send_text(
                         json.dumps(valid_frame(epoch=EPOCH_1, clock=4, display_name="Bob"))
                     )
-                    bob_event = self.expect_event(bob_ws)
+                    bob_event = self.expect_event_allowing_snapshot(bob_ws)
                     self.assertEqual(bob_event["participant"]["display_name"], "Bob")
 
                     # Alice's next frame receives consent_required, not Bob's
@@ -541,7 +563,7 @@ class AwarenessWebSocketTests(unittest.TestCase):
                     )
                     event = self.expect_event(alice_two)
                     self.assertEqual(event["participant"]["display_name"], "AliceTwo")
-                    bob_receive = self.expect_event(bob_ws)
+                    bob_receive = self.expect_event_allowing_snapshot(bob_ws)
                     self.assertEqual(bob_receive["participant"]["display_name"], "AliceTwo")
 
                     # Original sibling connection was preserved and can rejoin too.
@@ -736,6 +758,7 @@ class AwarenessWebSocketTests(unittest.TestCase):
         self.assertNotIn("pg_advisory_xact_lock_shared", source)
         self.assertNotIn("mutation(", source)
         self.assertNotIn("AwarenessPreference", source)
+        self.assertNotIn("validate_awareness_frame", source)
         self.assertNotIn("pickle", source)
         self.assertFalse(awareness_ws.deployment_enabled())
         self.assertEqual(awareness_ws.CLOSE_AWARENESS_DISABLED, 4403)
@@ -797,6 +820,432 @@ class AwarenessWebSocketTests(unittest.TestCase):
             self.assertNotIn("INSERT ", sql.upper())
             self.assertNotIn("UPDATE ", sql.upper())
             self.assertNotIn("DELETE ", sql.upper())
+
+
+class MockSocket:
+    """Deterministic in-process WebSocket ASGI peer for concurrency tests."""
+
+    def __init__(self, cookie: str) -> None:
+        self.headers = {"origin": ORIGIN, "host": HOST}
+        self.cookies = {"__Host-wiki": cookie}
+        self.scope = {"subprotocols": [AWARENESS_PROTOCOL]}
+        self.query_params: dict = {}
+        self.incoming: asyncio.Queue = asyncio.Queue()
+        self.outgoing: asyncio.Queue = asyncio.Queue()
+        self.accepted = False
+        self.accepted_subprotocol = None
+        self.closed_code = None
+        self.block_snapshot = False
+        self.snapshot_started: asyncio.Event | None = None
+        self.snapshot_release: asyncio.Event | None = None
+
+    async def accept(self, subprotocol: str | None = None) -> None:
+        self.accepted = True
+        self.accepted_subprotocol = subprotocol
+
+    async def receive(self) -> dict:
+        return await self.incoming.get()
+
+    async def send_json(self, payload: dict) -> None:
+        if self.block_snapshot and payload.get("type") == "awareness_snapshot":
+            self.block_snapshot = False
+            if self.snapshot_started is not None:
+                self.snapshot_started.set()
+            if self.snapshot_release is not None:
+                await self.snapshot_release.wait()
+        await self.outgoing.put(payload)
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None:
+        self.closed_code = code
+        await self.outgoing.put({"type": "_close", "code": code})
+
+    def send_text(self, text: str) -> None:
+        self.incoming.put_nowait({"type": "websocket.receive", "text": text})
+
+    def disconnect(self) -> None:
+        self.incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+
+    async def recv_json(self, timeout: float = 1.0) -> dict:
+        message = await asyncio.wait_for(self.outgoing.get(), timeout=timeout)
+        if message.get("type") == "_close":
+            raise WebSocketDisconnect(code=message["code"])
+        return message
+
+
+class _SingleRow:
+    def __init__(self, row=None) -> None:
+        self.row = row
+
+    def fetchone(self):
+        return self.row
+
+
+class _StoreConn:
+    def __init__(self, store: dict) -> None:
+        self.store = store
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def execute(self, sql: str, args=None):
+        if "INSERT INTO user_awareness_preferences" in sql:
+            self.store["opt_out"] = args[1]
+            return _SingleRow()
+        if "SELECT opt_out" in sql:
+            return _SingleRow({"opt_out": self.store["opt_out"]})
+        return _SingleRow()
+
+
+class AwarenessWebSocketConcurrencyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        self.gate = FakeGate()
+        self.gate.add_session("alice-1", "user-alice", "sess-alice-1")
+        self.gate.add_session("alice-2", "user-alice", "sess-alice-1b")
+        self.gate.add_session("bob-1", "user-bob", "sess-bob-1")
+        self.gate.add_session("bob-2", "user-bob", "sess-bob-2")
+        self.gate.grant("user-alice", NOTE_1, "editor")
+        self.gate.grant("user-alice", NOTE_2, "editor")
+        self.gate.grant("user-bob", NOTE_1, "editor")
+        self.gate.grant("user-bob", NOTE_2, "editor")
+        self.state = {"enabled": True}
+        self.app = FastAPI()
+        self.runtime = create_awareness_runtime(
+            gate=self.gate,
+            deployment_enabled_callback=lambda: self.state["enabled"],
+            revalidate_seconds=30.0,
+            send_timeout=2.0,
+        )
+        self.registry = self.runtime.registry
+        register_awareness_ws(self.app, ORIGIN, runtime=self.runtime)
+        self.endpoint = next(
+            route.endpoint
+            for route in self.app.routes
+            if getattr(route, "path", None) == "/api/notes/{note_id}/awareness/ws"
+        )
+        self.sockets: list[MockSocket] = []
+        self.server_tasks: list[asyncio.Task] = []
+
+    async def asyncTearDown(self) -> None:
+        for socket in self.sockets:
+            if socket.closed_code is None:
+                socket.disconnect()
+        for task in self.server_tasks:
+            if not task.done():
+                try:
+                    await asyncio.wait_for(task, timeout=1.0)
+                except Exception:
+                    task.cancel()
+        if self.server_tasks:
+            await asyncio.gather(*self.server_tasks, return_exceptions=True)
+        for task in list(self.runtime._tasks):
+            if not task.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+                except Exception:
+                    pass
+
+    async def wait_until(self, predicate, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            await asyncio.sleep(0.005)
+        self.fail("condition was not satisfied before timeout")
+
+    async def connect(
+        self,
+        cookie: str,
+        note_id: str = NOTE_1,
+        *,
+        socket: MockSocket | None = None,
+    ):
+        socket = socket if socket is not None else MockSocket(cookie)
+        task = asyncio.create_task(self.endpoint(socket, note_id))
+        self.sockets.append(socket)
+        self.server_tasks.append(task)
+        return socket, task
+
+    async def connect_and_snapshot(self, cookie: str, note_id: str = NOTE_1):
+        socket, task = await self.connect(cookie, note_id)
+        snapshot = await socket.recv_json(timeout=1.0)
+        self.assertEqual(snapshot["type"], "awareness_snapshot")
+        return socket, task, snapshot
+
+    def assert_registry_clean(self, *, allow_consents: bool = False) -> None:
+        self.assertEqual(self.registry._entries, {})
+        self.assertEqual(self.registry._subscribers, {})
+        self.assertEqual(self.registry._doc_seq, {})
+        self.assertEqual(self.registry._conn_rates, {})
+        self.assertEqual(self.registry._user_rates, {})
+        self.assertEqual(self.registry._doc_rates, {})
+        self.assertEqual(self.registry._tenant_rates, {})
+        if not allow_consents:
+            self.assertEqual(self.registry._consents, {})
+
+    def register_settings(self, user_id: str):
+        scope = SimpleNamespace(principal=SimpleNamespace(user_id=user_id))
+        awareness_api.register_awareness_api(
+            self.app,
+            lambda: {"scope": scope},
+            lambda: {"scope": scope},
+            registry=self.registry,
+        )
+        store = {"opt_out": False}
+
+        @contextlib.contextmanager
+        def fake_mutation(_scope, _admin=False):
+            try:
+                yield _StoreConn(store)
+            finally:
+                self.gate.set_opt_out(user_id, bool(store["opt_out"]))
+
+        return store, fake_mutation
+
+    async def test_settings_put_reconciles_siblings_two_docs_and_quick_reenable(self):
+        store, fake_mutation = self.register_settings("user-alice")
+        alice1, _, _ = await self.connect_and_snapshot("alice-1", NOTE_1)
+        alice2, _, _ = await self.connect_and_snapshot("alice-2", NOTE_2)
+        bob1, _, _ = await self.connect_and_snapshot("bob-1", NOTE_1)
+        bob2, _, _ = await self.connect_and_snapshot("bob-2", NOTE_2)
+
+        alice1.send_text(
+            json.dumps(valid_frame(epoch=EPOCH_1, clock=1, display_name="Alice"))
+        )
+        self.assertEqual((await alice1.recv_json())["type"], "awareness_event")
+        self.assertEqual((await bob1.recv_json())["type"], "awareness_event")
+        alice2.send_text(
+            json.dumps(valid_frame(epoch=EPOCH_2, clock=2, display_name="AliceDoc2"))
+        )
+        self.assertEqual((await alice2.recv_json())["type"], "awareness_event")
+        self.assertEqual((await bob2.recv_json())["type"], "awareness_event")
+        self.assertEqual(self.registry.active_count(), 2)
+
+        transport = httpx.ASGITransport(app=self.app)
+        async with httpx.AsyncClient(transport=transport, base_url=ORIGIN) as client:
+            with (
+                patch.object(awareness_api, "mutation", fake_mutation),
+                patch.object(awareness_api, "db", lambda: _StoreConn(store)),
+            ):
+                opted_out = await client.put(
+                    "/api/settings/awareness", json={"opt_out": True}
+                )
+                self.assertEqual(opted_out.status_code, 200)
+                self.assertTrue(opted_out.json()["opt_out"])
+
+                # Committed opt-out purges all tabs/documents and refreshes
+                # subscribed peers immediately from the purge result.
+                removal_1 = await bob1.recv_json(timeout=1.0)
+                removal_2 = await bob2.recv_json(timeout=1.0)
+                self.assertEqual(removal_1["type"], "awareness_snapshot")
+                self.assertEqual(removal_1["participants"], [])
+                self.assertEqual(removal_2["type"], "awareness_snapshot")
+                self.assertEqual(removal_2["participants"], [])
+                await self.wait_until(
+                    lambda: self.registry.active_count() == 0
+                    and all(
+                        record.opt_out
+                        for record in self.runtime.connections.values()
+                        if record.actor.user_id == "user-alice"
+                    )
+                )
+                self.assertTrue(alice1.outgoing.empty())
+                self.assertTrue(alice2.outgoing.empty())
+
+                # Rapid OFF -> ON before the next poll must resubscribe both
+                # idle sibling sockets and preserve their independent docs.
+                back_on = await client.put(
+                    "/api/settings/awareness", json={"opt_out": False}
+                )
+                self.assertEqual(back_on.status_code, 200)
+                self.assertFalse(back_on.json()["opt_out"])
+                resub_1 = await alice1.recv_json(timeout=1.0)
+                resub_2 = await alice2.recv_json(timeout=1.0)
+                self.assertEqual(resub_1["type"], "awareness_snapshot")
+                self.assertEqual(resub_2["type"], "awareness_snapshot")
+                await self.wait_until(
+                    lambda: all(
+                        any(
+                            actor.user_id == "user-alice"
+                            and actor.connection_id == record.connection_id
+                            for subs in self.registry._subscribers.values()
+                            for actor in subs.values()
+                        )
+                        for record in self.runtime.connections.values()
+                        if record.actor.user_id == "user-alice"
+                    )
+                )
+
+                bob1.send_text(
+                    json.dumps(valid_frame(epoch=EPOCH_1, clock=3, display_name="Bob1"))
+                )
+                event1 = await alice1.recv_json(timeout=1.0)
+                self.assertEqual(event1["type"], "awareness_event")
+                self.assertEqual(event1["participant"]["display_name"], "Bob1")
+                await bob1.recv_json(timeout=1.0)
+
+                bob2.send_text(
+                    json.dumps(valid_frame(epoch=EPOCH_2, clock=4, display_name="Bob2"))
+                )
+                event2 = await alice2.recv_json(timeout=1.0)
+                self.assertEqual(event2["type"], "awareness_event")
+                self.assertEqual(event2["participant"]["display_name"], "Bob2")
+                await bob2.recv_json(timeout=1.0)
+
+    async def test_final_send_boundary_drops_stale_queued_upsert_after_opt_out(self):
+        store, fake_mutation = self.register_settings("user-alice")
+        alice, _, _ = await self.connect_and_snapshot("alice-1", NOTE_1)
+        bob, _, _ = await self.connect_and_snapshot("bob-1", NOTE_1)
+        bob_record = next(
+            record
+            for record in self.runtime.connections.values()
+            if record.actor.user_id == "user-bob"
+        )
+        lock_held = asyncio.Event()
+        release_lock = asyncio.Event()
+
+        async def hold_send_lock():
+            async with bob_record.send_lock:
+                lock_held.set()
+                await release_lock.wait()
+
+        holder = asyncio.create_task(hold_send_lock())
+        transport = httpx.ASGITransport(app=self.app)
+        try:
+            await asyncio.wait_for(lock_held.wait(), timeout=1.0)
+            alice.send_text(
+                json.dumps(valid_frame(epoch=EPOCH_1, clock=1, display_name="Stale"))
+            )
+            own = await alice.recv_json(timeout=1.0)
+            self.assertEqual(own["participant"]["display_name"], "Stale")
+            await asyncio.sleep(0.02)
+
+            # A committed settings opt-out occurs while the upsert is waiting
+            # behind the recipient send lock; the final boundary must re-check
+            # the publisher's live opt-out before writing.
+            async with httpx.AsyncClient(
+                transport=transport, base_url=ORIGIN
+            ) as client:
+                with (
+                    patch.object(awareness_api, "mutation", fake_mutation),
+                    patch.object(awareness_api, "db", lambda: _StoreConn(store)),
+                ):
+                    opted_out = await client.put(
+                        "/api/settings/awareness", json={"opt_out": True}
+                    )
+            self.assertEqual(opted_out.status_code, 200)
+            self.assertTrue(opted_out.json()["opt_out"])
+            release_lock.set()
+            await asyncio.wait_for(holder, timeout=1.0)
+
+            # The only frame Bob may receive here is the sanitized removal
+            # snapshot refresh, never the stale queued upsert.
+            removal = await bob.recv_json(timeout=1.0)
+            self.assertEqual(removal["type"], "awareness_snapshot")
+            self.assertEqual(removal["participants"], [])
+            self.assertNotIn("Stale", json.dumps(removal))
+
+            # Re-enable via settings and publish fresh.
+            async with httpx.AsyncClient(
+                transport=transport, base_url=ORIGIN
+            ) as client:
+                with (
+                    patch.object(awareness_api, "mutation", fake_mutation),
+                    patch.object(awareness_api, "db", lambda: _StoreConn(store)),
+                ):
+                    back_on = await client.put(
+                        "/api/settings/awareness", json={"opt_out": False}
+                    )
+            self.assertEqual(back_on.status_code, 200)
+            self.assertFalse(back_on.json()["opt_out"])
+            resub = await alice.recv_json(timeout=1.0)
+            self.assertEqual(resub["type"], "awareness_snapshot")
+            bob.send_text(
+                json.dumps(valid_frame(epoch=EPOCH_1, clock=2, display_name="Fresh"))
+            )
+            fresh = await bob.recv_json(timeout=1.0)
+            self.assertEqual(fresh["type"], "awareness_event")
+            self.assertEqual(fresh["participant"]["display_name"], "Fresh")
+            self.assertNotIn("Stale", json.dumps(fresh))
+        finally:
+            release_lock.set()
+            if not holder.done():
+                holder.cancel()
+                await asyncio.gather(holder, return_exceptions=True)
+
+    async def test_delayed_refresh_concurrent_with_terminate_leaves_no_orphans(self):
+        alice, server_task, _ = await self.connect_and_snapshot("alice-1", NOTE_1)
+        record = next(iter(self.runtime.connections.values()))
+        await asyncio.to_thread(self.registry.unsubscribe, record.connection_id)
+        record.subscribed = False
+        self.assertEqual(self.registry._subscribers, {})
+        entered = threading.Event()
+        release = threading.Event()
+
+        def delayed_check(identity):
+            if identity.user_id == "user-alice" and not entered.is_set():
+                entered.set()
+                release.wait(3)
+
+        self.gate.check_hook = delayed_check
+        alice.send_text(json.dumps(valid_frame(epoch=EPOCH_1, clock=1)))
+        await self.wait_until(entered.is_set)
+        self.assertTrue(record.registry_lock.locked())
+        terminator = asyncio.create_task(
+            self.runtime.terminate(record.connection_id, close_code=CLOSE_POLICY_VIOLATION)
+        )
+        await self.wait_until(
+            lambda: record.closing and record.connection_id not in self.runtime.connections
+        )
+        self.assertFalse(terminator.done())
+        release.set()
+        await asyncio.wait_for(terminator, timeout=1.0)
+        await asyncio.wait_for(server_task, timeout=1.0)
+        self.assertEqual(self.runtime.connections, {})
+        self.assertEqual(self.runtime._doc_gates, {})
+        self.assertEqual(self.runtime._tasks, set())
+        self.assert_registry_clean()
+
+    async def test_concurrent_join_snapshot_first_and_in_sequence_deltas(self):
+        alice, _, snap = await self.connect_and_snapshot("alice-1", NOTE_1)
+        self.assertEqual(snap["seq"], 0)
+        bob_socket = MockSocket("bob-1")
+        bob_socket.block_snapshot = True
+        bob_socket.snapshot_started = asyncio.Event()
+        bob_socket.snapshot_release = asyncio.Event()
+        bob_task = asyncio.create_task(self.endpoint(bob_socket, NOTE_1))
+        self.sockets.append(bob_socket)
+        self.server_tasks.append(bob_task)
+        await asyncio.wait_for(bob_socket.snapshot_started.wait(), timeout=1.0)
+
+        alice.send_text(
+            json.dumps(valid_frame(epoch=EPOCH_1, clock=1, display_name="First"))
+        )
+        alice.send_text(
+            json.dumps(valid_frame(epoch=EPOCH_1, clock=2, display_name="Second"))
+        )
+        doc_gate = next(iter(self.runtime._doc_gates.values()))
+        await self.wait_until(lambda: doc_gate.refs >= 2)
+        bob_socket.snapshot_release.set()
+
+        bob_frames = [
+            await bob_socket.recv_json(timeout=1.0) for _ in range(3)
+        ]
+        self.assertEqual(
+            [frame["type"] for frame in bob_frames],
+            ["awareness_snapshot", "awareness_event", "awareness_event"],
+        )
+        self.assertEqual([frame["seq"] for frame in bob_frames], [0, 1, 2])
+        self.assertEqual(
+            [frame["participant"]["display_name"] for frame in bob_frames[1:]],
+            ["First", "Second"],
+        )
+        alice_frames = [
+            await alice.recv_json(timeout=1.0) for _ in range(2)
+        ]
+        self.assertEqual([frame["seq"] for frame in alice_frames], [1, 2])
 
 
 if __name__ == "__main__":
