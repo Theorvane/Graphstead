@@ -383,6 +383,7 @@ function CellEditor({
   const [dirty, setDirty] = useState(false);
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
   const [error, setError] = useState<string | null>(null);
+  const [capNoticeDismissed, setCapNoticeDismissed] = useState(false);
   const inFlight = useRef<Promise<boolean> | null>(null);
   const inFlightValueRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const queuedRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
@@ -436,6 +437,7 @@ function CellEditor({
     setDirty(false);
     setStatus("idle");
     setError(null);
+    setCapNoticeDismissed(false);
   }, [resetToken]);
   // Synchronize before an unlocked sibling can receive its next input.
   React.useLayoutEffect(() => {
@@ -626,33 +628,49 @@ function CellEditor({
     );
   } else if (multiToggle) {
     control = (
-      <span className="db-pill-row db-multi-options" role="group" aria-label={prop.name}>
-        {multiOptions.map((opt) => {
-          const isSelected = selected.includes(opt.value);
-          const atCap = !isSelected && selected.length >= MAX_MULTI_SELECT;
-          return (
-            <label key={opt.value} className="db-check-inline">
-              <input
-                type="checkbox"
-                checked={isSelected}
-                disabled={disabled || atCap}
-                onChange={(e) => {
-                  const next = e.target.checked
-                    ? [...selected, opt.value]
-                    : selected.filter((v) => v !== opt.value);
-                  captureOrigin();
-                  latestDraftRef.current = next;
-                  setSelected(next);
-                  setDirty(true);
-                  setStatus("idle");
-                  void commitValue(next);
-                }}
-              />
-              <span>{opt.value}</span>
-            </label>
-          );
-        })}
-      </span>
+      <>
+        <span className="db-pill-row db-multi-options" role="group" aria-label={prop.name}>
+          {multiOptions.map((opt) => {
+            const isSelected = selected.includes(opt.value);
+            const atCap = !isSelected && selected.length >= MAX_MULTI_SELECT;
+            return (
+              <label key={opt.value} className="db-check-inline">
+                <input
+                  type="checkbox"
+                  checked={isSelected}
+                  disabled={disabled || atCap}
+                  onChange={(e) => {
+                    const next = e.target.checked
+                      ? [...selected, opt.value]
+                      : selected.filter((v) => v !== opt.value);
+                    if (next.length < MAX_MULTI_SELECT) setCapNoticeDismissed(false);
+                    captureOrigin();
+                    latestDraftRef.current = next;
+                    setSelected(next);
+                    setDirty(true);
+                    setStatus("idle");
+                    void commitValue(next);
+                  }}
+                />
+                <span>{opt.value}</span>
+              </label>
+            );
+          })}
+        </span>
+        {selected.length >= MAX_MULTI_SELECT && !capNoticeDismissed && (
+          <span className="db-multi-cap" role="status" aria-live="polite">
+            <span>{t("database.multiSelectCap", { max: MAX_MULTI_SELECT })}</span>
+            <button
+              type="button"
+              className="db-multi-cap-dismiss"
+              aria-label={t("common.close")}
+              onClick={() => setCapNoticeDismissed(true)}
+            >
+              <Icon name="x" />
+            </button>
+          </span>
+        )}
+      </>
     );
   } else {
     control = (
@@ -1008,7 +1026,6 @@ function BoardQuickAdd({
   return (
     <form
       className="db-board-add-form"
-      style={{ display: "flex", flexDirection: "column", gap: 4 }}
       onSubmit={(e) => {
         e.preventDefault();
         void submit();
@@ -1017,8 +1034,8 @@ function BoardQuickAdd({
       <input
         type="text"
         className="field db-board-add-input"
-        aria-label={`${t("database.newRow")} ${label}`}
-        placeholder={`+ ${t("database.newRow")}`}
+        aria-label={`${t("database.newTask")} ${label}`}
+        placeholder={`+ ${t("database.newTask")}`}
         value={draft}
         disabled={disabled || busy}
         onChange={(e) => setDraft(e.target.value)}
@@ -1034,9 +1051,10 @@ function BoardQuickAdd({
       <button
         type="submit"
         className="btn line db-board-add"
+        aria-label={`${t("database.newTask")} ${label}`}
         disabled={disabled || busy || !draft.trim()}
       >
-        + {t("database.newRow")}
+        + {t("database.newTask")}
       </button>
       {error && (
         <span className="db-inline-error" role="alert">
@@ -3994,7 +4012,7 @@ export function DatabaseView({
                   <Icon name="more" />
                 </Menu.Trigger>
                 <Menu.Portal>
-                  <Menu.Content className="pop" align="end" sideOffset={4}>
+                  <Menu.Content className="pop db-header-menu" align="end" sideOffset={4}>
                     <Menu.Item className="it" onSelect={() => setPropManagerOpen(true)}>
                       {t("database.manageProperties")}
                     </Menu.Item>
@@ -4150,7 +4168,7 @@ export function DatabaseView({
                   {t("database.viewActions")} ▾
                 </Menu.Trigger>
                 <Menu.Portal>
-                  <Menu.Content className="pop" align="end" sideOffset={4}>
+                  <Menu.Content className="pop db-view-menu" align="end" sideOffset={4}>
                     <Menu.Item className="it" onSelect={openNewViewDialog}>
                       {t("database.saveAsNewView")}
                     </Menu.Item>
@@ -4897,7 +4915,7 @@ export function DatabaseView({
                               {canEdit && (
                                 <select
                                   className="field db-card-move"
-                                  aria-label="Move to column"
+                                  aria-label={t("database.moveToColumn")}
                                   value={currentLane}
                                   disabled={
                                     conflict !== null ||

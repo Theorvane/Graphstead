@@ -1284,6 +1284,7 @@ export const ko = {
     sortUpdated: "최근 수정순",
     addProperty: "속성 추가",
     newRow: "새로 만들기",
+    newTask: "새 작업",
     untitledRow: "새 항목",
     colTitle: "이름",
     openPage: "열기",
@@ -1418,6 +1419,9 @@ export const ko = {
     checked: "체크됨",
     unchecked: "체크 안 됨",
     boardGroupLabel: "보드 그룹 속성",
+    moveToColumn: "열로 이동",
+    multiSelectCap:
+      "태그는 최대 {{max}}개까지 선택할 수 있습니다. 하나를 해제하면 더 추가할 수 있습니다.",
     shownOfTotal: "{{total}}개 중 {{shown}}개",
     previousMonth: "이전 달",
     nextMonth: "다음 달",
@@ -1471,7 +1475,7 @@ export const ko = {
       orange: "주황",
     },
     cellErrors: {
-      invalid_list: "쉼표로 구분한 목록을 입력하세요.",
+      invalid_list: "태그를 쉼표로 구분해 최대 20개까지 입력하세요.",
       invalid_option: "올바르지 않은 선택지 값입니다.",
       unknown_option: "설정된 선택지를 선택하세요.",
       invalid_checkbox: "체크박스는 true 또는 false가 필요합니다.",

@@ -1439,7 +1439,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       ]);
       if (epoch !== contextEpoch.current) return false;
       manualNavDone.current = true;
-      clearHistoryUrl();
+      clearHistoryUrl(n.id);
       setHistoryTarget(null);
       setNote(n);
       setSessionTabs((prev) => openSessionTab(prev, n.id));
@@ -1909,18 +1909,25 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     workspaceRole,
     visibleNotes,
   ]);
-  function clearHistoryUrl() {
+  function clearHistoryUrl(noteId?: string) {
     const params = new URLSearchParams(location.search);
-    if (params.has("history") || params.has("version")) {
+    const hadHistory = params.has("history") || params.has("version");
+    const wsId = workspaceIdRef.current;
+    const nextNote =
+      noteId &&
+      (params.get("note") !== noteId || (wsId !== null && params.get("workspace") !== wsId));
+    if (!hadHistory && !nextNote) return;
+    if (hadHistory) {
       params.delete("history");
       params.delete("version");
-      const qs = params.toString();
-      window.history.replaceState(
-        null,
-        "",
-        location.pathname + (qs ? "?" + qs : "") + location.hash,
-      );
     }
+    if (noteId) {
+      params.delete("title");
+      if (wsId) params.set("workspace", wsId);
+      params.set("note", noteId);
+    }
+    const qs = params.toString();
+    window.history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
   }
   function closeVersionHistory() {
     pendingHistory.current = null;
@@ -5723,7 +5730,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   onReload={(id, page) => openDatabase(id, page, true)}
                   onDeleteDatabase={removeDatabase}
                   onOpenRowPage={async (nid) => {
+                    const epoch = contextEpoch.current;
+                    const wsId = workspaceIdRef.current;
+                    const dbId = currentDb.current;
                     await refresh();
+                    if (
+                      !dbId ||
+                      epoch !== contextEpoch.current ||
+                      wsId !== workspaceIdRef.current ||
+                      currentDb.current !== dbId
+                    )
+                      return;
                     await openNote(nid);
                   }}
                   onNotify={notify}

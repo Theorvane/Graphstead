@@ -1108,6 +1108,178 @@ async function withPage(browser, options, fn) {
 
 const browser = await chromium.launch({ channel: "chrome", headless: true });
 
+async function assertTouchTargets(page, selectors, label) {
+  const items = await page.evaluate((selectors) => {
+    const nodes = [
+      ...new Set(selectors.flatMap((selector) => [...document.querySelectorAll(selector)])),
+    ];
+    return nodes
+      .filter((el) => el.offsetWidth > 0 && el.offsetHeight > 0 && el.getClientRects().length)
+      .map((el) => {
+        const rect = el.getBoundingClientRect();
+        return {
+          tag: el.tagName,
+          cls: String(el.className || ""),
+          name: el.getAttribute("aria-label") || el.getAttribute("placeholder") || "",
+          width: rect.width,
+          height: rect.height,
+        };
+      });
+  }, selectors);
+  assert.ok(items.length > 0, `${label}: expected visible targets for ${selectors.join(", ")}`);
+  for (const item of items) {
+    assert.ok(
+      item.width >= 44 && item.height >= 44,
+      `${label}: ${item.tag}.${item.cls} ${item.name} ${Math.round(item.width)}x${Math.round(item.height)} < 44px`,
+    );
+  }
+  return items;
+}
+
+async function assertContrast(page, targets, label) {
+  const results = await page.evaluate((targets) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const colorCache = new Map();
+    const parse = (value) => {
+      const text = value || "";
+      if (colorCache.has(text)) return colorCache.get(text);
+      if (!text || text === "transparent") {
+        const transparent = { r: 0, g: 0, b: 0, a: 0 };
+        colorCache.set(text, transparent);
+        return transparent;
+      }
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = "#010203";
+      ctx.fillStyle = text;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+      const color = { r, g, b, a: a / 255 };
+      colorCache.set(text, color);
+      return color;
+    };
+    const background = (el) => {
+      for (let node = el; node; node = node.parentElement) {
+        const color = parse(getComputedStyle(node).backgroundColor);
+        if (color && color.a > 0) return color;
+      }
+      return { r: 255, g: 255, b: 255, a: 1 };
+    };
+    const luminance = (color) => {
+      const channel = (value) => {
+        const scaled = value / 255;
+        return scaled <= 0.04045 ? scaled / 12.92 : ((scaled + 0.055) / 1.055) ** 2.4;
+      };
+      return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b);
+    };
+    const ratio = (a, b) => {
+      const x = luminance(a);
+      const y = luminance(b);
+      return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+    };
+    return targets.map(({ selector, property, minimum }) => {
+      const el = document.querySelector(selector);
+      if (!el || !el.getClientRects().length) return { selector, property, minimum, missing: true };
+      const styles = getComputedStyle(el);
+      const raw =
+        property === "border"
+          ? styles.borderTopColor
+          : property === "accent"
+            ? styles.accentColor
+            : styles.color;
+      const foreground = parse(raw);
+      const bg = background(el);
+      if (!foreground) {
+        return {
+          selector,
+          property,
+          minimum,
+          missing: true,
+          raw,
+          background: getComputedStyle(el.parentElement || el).backgroundColor,
+        };
+      }
+      return {
+        selector,
+        property,
+        minimum,
+        ratio: Math.round(ratio(foreground, bg) * 100) / 100,
+        foreground: raw,
+        background: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})`,
+      };
+    });
+  }, targets);
+  for (const item of results) {
+    assert.equal(
+      item.missing,
+      undefined,
+      `${label}: contrast target missing ${item.selector} (${item.property}) raw=${item.raw} bg=${item.background}`,
+    );
+    assert.ok(
+      item.ratio >= item.minimum,
+      `${label}: ${item.selector} ${item.property} contrast ${item.ratio}:1 < ${item.minimum}:1 (${item.foreground} on ${item.background})`,
+    );
+  }
+  return results;
+}
+
+async function assertMobileBounds(page) {
+  const bounds = await page.evaluate(() => {
+    const box = (selector) => {
+      const el = document.querySelector(selector);
+      if (!el) return null;
+      const rect = el.getBoundingClientRect();
+      return {
+        left: rect.left,
+        right: rect.right,
+        width: rect.width,
+        clientWidth: el.clientWidth,
+        scrollWidth: el.scrollWidth,
+        overflowX: getComputedStyle(el).overflowX,
+      };
+    };
+    return {
+      innerWidth,
+      documentScrollWidth: document.documentElement.scrollWidth,
+      header: box(".db-header"),
+      toolbar: box(".db-view-toolbar"),
+      tabs: box(".db-view-tabs"),
+      actions: box(".db-view-actions"),
+      board: box(".db-board"),
+    };
+  });
+  assert.ok(
+    bounds.documentScrollWidth <= bounds.innerWidth,
+    `mobile page overflow ${bounds.documentScrollWidth} > ${bounds.innerWidth}`,
+  );
+  for (const key of ["header", "toolbar", "actions"]) {
+    const box = bounds[key];
+    assert.ok(box, `mobile ${key} exists`);
+    assert.ok(
+      box.left >= -0.5 && box.right <= bounds.innerWidth + 0.5,
+      `mobile ${key} bounds ${box.left}..${box.right} within ${bounds.innerWidth}`,
+    );
+  }
+  assert.ok(bounds.tabs, "mobile view tabs exist");
+  assert.equal(bounds.tabs.overflowX, "auto", "mobile view tabs keep horizontal scrolling");
+  assert.ok(
+    bounds.tabs.scrollWidth > bounds.tabs.clientWidth,
+    `mobile view tabs scroll ${bounds.tabs.scrollWidth} > ${bounds.tabs.clientWidth}`,
+  );
+  assert.ok(bounds.board, "mobile board exists");
+  assert.equal(bounds.board.overflowX, "auto", "mobile board keeps horizontal scrolling");
+  assert.ok(
+    bounds.board.scrollWidth > bounds.board.clientWidth,
+    `mobile board scrolls ${bounds.board.scrollWidth} > ${bounds.board.clientWidth}`,
+  );
+  assert.ok(
+    bounds.board.left >= -0.5 && bounds.board.right <= bounds.innerWidth + 0.5,
+    `mobile board bounds ${bounds.board.left}..${bounds.board.right} within ${bounds.innerWidth}`,
+  );
+}
+
 try {
   // 1. Matrix smoke: 1440/390 × ko/en × light/dark.
   for (const width of [1440, 390]) {
@@ -3842,6 +4014,766 @@ try {
         { values: { tags: ["RAG", "Wiki"] }, expected_rev: 3, expected_db_rev: 1 },
       ]);
     });
+  });
+
+  // 27. Combined Phase 1 Kanban/database + PR #104 unified inline editor matrix.
+  for (const width of [1440, 390]) {
+    for (const theme of ["light", "dark"]) {
+      for (const lang of ["ko", "en"]) {
+        await scenario(`combined kanban editor matrix ${width} ${theme} ${lang}`, async () => {
+          const ko = lang === "ko";
+          const newTask = ko ? "새 작업" : "New task";
+          const moveColumn = ko ? "열로 이동" : "Move to column";
+          const longTag = "A very long tag label that must wrap within card";
+          const freeTags = ko ? "자유 태그" : "Free tags";
+          const openLinked = ko ? "연결된 문서 열기" : "Open linked page";
+          const viewActions = ko ? "보기 작업" : "View actions";
+          const cancel = ko ? "취소" : "Cancel";
+          await withPage(
+            browser,
+            { width, lang, theme, fixtureOptions: { koProps: ko } },
+            async ({ page, fixture, helpers }) => {
+              const { l, openDatabaseByName } = helpers;
+              const requests = [];
+              const baseServe = fixture.serve;
+              fixture.serve = async (route) => {
+                const req = route.request();
+                requests.push({ method: req.method(), path: new URL(req.url()).pathname });
+                return baseServe(route);
+              };
+              await page
+                .locator("#blocks .rich-segment [contenteditable='true']")
+                .first()
+                .waitFor();
+              assert.equal(
+                await page.locator("#blocks.notion-canvas").count(),
+                1,
+                "unified canvas default",
+              );
+              assert.equal(
+                await page.locator(".m3-editor-modes, #blocks [role=radio]").count(),
+                0,
+                "no Edit/Split/Preview mode bar",
+              );
+              assert.equal(await page.locator(".m3-source-split, .m3-preview").count(), 0);
+
+              const tagsProp = fixture.db("db1").properties.find((p) => p.id === "tags");
+              tagsProp.options = [
+                { value: "RAG", color: "blue" },
+                { value: "Wiki", color: "purple" },
+                { value: longTag, color: "green" },
+                ...Array.from({ length: 18 }, (_, i) => ({ value: `Tag ${i}`, color: "gray" })),
+              ];
+              fixture.row("db1", "r1").values.tags = ["RAG", longTag];
+              fixture.row("db1", "r4").values.tags = [
+                "RAG",
+                "Wiki",
+                longTag,
+                ...Array.from({ length: 17 }, (_, i) => `Tag ${i}`),
+              ];
+              fixture.db("db1").properties.push({
+                id: "free_tags",
+                name: freeTags,
+                type: "multi_select",
+              });
+
+              await openDatabaseByName("Roadmap");
+              await l(".db-table tbody tr").first().waitFor();
+
+              const underline = await page.evaluate(() => {
+                const tabs = [...document.querySelectorAll('.db-view-tabs [role="tab"]')];
+                const active = tabs.find((tab) => tab.getAttribute("aria-selected") === "true");
+                const inactive = tabs.find((tab) => tab !== active);
+                const probe = document.createElement("span");
+                probe.style.color = "var(--out)";
+                document.body.appendChild(probe);
+                const out = getComputedStyle(probe).color;
+                probe.remove();
+                const styles = getComputedStyle(active);
+                return {
+                  width: styles.borderBottomWidth,
+                  style: styles.borderBottomStyle,
+                  color: styles.borderBottomColor,
+                  out,
+                  inactive: inactive ? getComputedStyle(inactive).borderBottomColor : "",
+                };
+              });
+              assert.equal(underline.width, "2px", "active tab keeps 2px underline");
+              assert.equal(underline.style, "solid");
+              assert.equal(underline.color, underline.out, "active tab underline uses --out");
+              assert.notEqual(underline.color, underline.inactive);
+
+              const capRow = page.locator('tr[data-row-id="r4"]');
+              await capRow.locator(".db-multi-options").waitFor();
+              const checkboxFor = async (scope, text) => {
+                const labels = scope.locator(".db-multi-options label");
+                const count = await labels.count();
+                for (let i = 0; i < count; i++) {
+                  const label = labels.nth(i);
+                  if ((await label.textContent())?.trim() === text) return label.locator("input");
+                }
+                throw new Error(`missing multi-select option ${text}`);
+              };
+              assert.equal(await (await checkboxFor(capRow, "Tag 17")).isDisabled(), true);
+              const capStatus = capRow.locator(".db-multi-cap");
+              await capStatus.waitFor();
+              assert.equal(await capStatus.getAttribute("role"), "status");
+              assert.equal(await capStatus.getAttribute("aria-live"), "polite");
+              const capText = (await capStatus.textContent()) ?? "";
+              assert.ok(capText.includes("20"), `cap status mentions 20: ${capText}`);
+              assert.ok(ko ? capText.includes("태그") : capText.includes("tags"), capText);
+              await assertContrast(
+                page,
+                [
+                  {
+                    selector: ".db-multi-options .db-check-inline",
+                    property: "color",
+                    minimum: 4.5,
+                  },
+                  {
+                    selector: ".db-multi-options .db-check-inline",
+                    property: "border",
+                    minimum: 3,
+                  },
+                  {
+                    selector: ".db-multi-options input[type=checkbox]",
+                    property: "accent",
+                    minimum: 3,
+                  },
+                  { selector: ".db-multi-cap", property: "color", minimum: 4.5 },
+                  { selector: ".db-multi-cap", property: "border", minimum: 3 },
+                ],
+                `${width} ${theme} ${lang} table contrast`,
+              );
+              await capStatus.locator(".db-multi-cap-dismiss").click();
+              await capRow.locator(".db-multi-cap").waitFor({ state: "hidden" });
+              const r4Puts = () =>
+                fixture.mutations.filter(
+                  (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r4",
+                );
+              const r4PutBaseline = r4Puts().length;
+              const waitMutation = async (countFn, expected, message) => {
+                const deadline = Date.now() + 5000;
+                while (Date.now() < deadline) {
+                  if (countFn().length >= expected) return;
+                  await page.waitForTimeout(20);
+                }
+                throw new Error(message);
+              };
+              await (await checkboxFor(capRow, "RAG")).uncheck();
+              await waitMutation(r4Puts, r4PutBaseline + 1, "uncheck RAG PUT");
+              await (await checkboxFor(capRow, "RAG")).check();
+              await waitMutation(r4Puts, r4PutBaseline + 2, "recheck RAG PUT");
+              await capRow.locator(".db-multi-cap").waitFor();
+              assert.equal(await (await checkboxFor(capRow, "Tag 17")).isDisabled(), true);
+
+              const freeRow = page.locator('tr[data-row-id="r2"]');
+              const freeInput = freeRow.locator(`.db-cell-input[aria-label="${freeTags}"]`);
+              await freeInput.fill(Array.from({ length: 21 }, (_, i) => `t${i}`).join(", "));
+              await freeInput.press("Enter");
+              const freeError = freeRow.locator('[data-prop="free_tags"] .db-cell-error');
+              await freeError.waitFor();
+              const freeErrorText = (await freeError.textContent()) ?? "";
+              assert.ok(
+                freeErrorText.includes("20"),
+                `freeform hint mentions 20: ${freeErrorText}`,
+              );
+              assert.ok(
+                ko
+                  ? freeErrorText.includes("쉼표")
+                  : freeErrorText.includes("comma") || freeErrorText.includes("separated"),
+                freeErrorText,
+              );
+              await freeInput.press("Escape");
+              await freeError.waitFor({ state: "hidden" });
+
+              if (width === 390) {
+                await assertTouchTargets(
+                  page,
+                  [
+                    ".db-view-tab",
+                    ".db-row-menu-btn",
+                    ".db-row-open-btn",
+                    ".db-table input[type=checkbox]",
+                    ".db-multi-options input[type=checkbox]",
+                    ".db-shell select",
+                    ".db-cell-input",
+                  ],
+                  `${lang} ${theme} table mobile targets`,
+                );
+              }
+
+              await page
+                .locator(".db-view-tabs")
+                .getByRole("tab", { name: VIEW_NAMES[lang].board })
+                .click();
+              await l(".db-board").waitFor();
+              await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+              assert.equal(await page.locator(".db-card-move").count(), 6);
+              assert.equal(
+                await page.locator(".db-card-move").first().getAttribute("aria-label"),
+                moveColumn,
+              );
+              const todoColumn = page.locator('.db-board-col[data-column="Todo"]');
+              const todoInput = todoColumn.locator(".db-board-add-input");
+              assert.equal(await todoInput.getAttribute("placeholder"), `+ ${newTask}`);
+              assert.equal(await todoInput.getAttribute("aria-label"), `${newTask} Todo`);
+              assert.equal(
+                await todoColumn.locator(".db-board-add").getAttribute("aria-label"),
+                `${newTask} Todo`,
+              );
+              assert.equal(
+                (await todoColumn.locator(".db-board-add").textContent())?.trim(),
+                `+ ${newTask}`,
+              );
+
+              await todoInput.fill("회의 준비");
+              const posts = () =>
+                fixture.mutations.filter(
+                  (m) => m.method === "POST" && m.path === "/api/databases/db1/rows",
+                );
+              const postsBefore = posts().length;
+              await todoInput.evaluate((el) =>
+                el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })),
+              );
+              await todoInput.dispatchEvent("keydown", {
+                key: "Enter",
+                keyCode: 229,
+                which: 229,
+                isComposing: true,
+                bubbles: true,
+              });
+              await page.waitForTimeout(80);
+              assert.equal(posts().length, postsBefore, "IME Enter never POSTs");
+              assert.equal(await todoInput.inputValue(), "회의 준비");
+              await todoInput.evaluate((el) =>
+                el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })),
+              );
+              await todoInput.press("Enter");
+              await waitMutation(posts, postsBefore + 1, "quick-add IME POST");
+              assert.equal(posts().at(-1).body.title, "회의 준비");
+              assert.deepEqual(posts().at(-1).body.values, { status: "Todo" });
+              await page.waitForFunction(
+                () =>
+                  document.querySelectorAll('.db-board-col[data-column="Todo"] .db-card').length ===
+                  2,
+              );
+              assert.equal(await todoInput.inputValue(), "");
+
+              const r3Select = page.locator('.db-card[data-row-id="r3"] .db-card-move');
+              await page.waitForFunction(() => {
+                const select = document.querySelector('.db-card[data-row-id="r3"] .db-card-move');
+                return Boolean(select && !select.disabled);
+              });
+              const r3Puts = () =>
+                fixture.mutations.filter(
+                  (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r3",
+                );
+              const r3Before = r3Puts().length;
+              await r3Select.selectOption("Doing");
+              await waitMutation(r3Puts, r3Before + 1, "column move PUT");
+              assert.deepEqual(r3Puts().at(-1).body.values, { status: "Doing" });
+              await page.waitForFunction(() =>
+                Boolean(
+                  document.querySelector(
+                    '.db-board-col[data-column="Doing"] .db-card[data-row-id="r3"]',
+                  ),
+                ),
+              );
+
+              const wrap = await page.evaluate((longTag) => {
+                const card = document.querySelector('.db-card[data-row-id="r1"]');
+                const pill = [...(card?.querySelectorAll(".db-pill") ?? [])].find(
+                  (node) => node.textContent.trim() === longTag,
+                );
+                if (!card || !pill) return null;
+                const cardRect = card.getBoundingClientRect();
+                const pillRect = pill.getBoundingClientRect();
+                return {
+                  whiteSpace: getComputedStyle(pill).whiteSpace,
+                  cardRight: cardRect.right,
+                  pillRight: pillRect.right,
+                  pillScrollWidth: pill.scrollWidth,
+                  pillClientWidth: pill.clientWidth,
+                  cardScrollWidth: card.scrollWidth,
+                  cardClientWidth: card.clientWidth,
+                };
+              }, longTag);
+              assert.ok(wrap, "long pill rendered in card");
+              assert.equal(wrap.whiteSpace, "normal", "long pills wrap instead of nowrap");
+              assert.ok(wrap.pillRight <= wrap.cardRight + 1, "long pill stays inside card");
+              assert.ok(wrap.pillScrollWidth <= wrap.pillClientWidth + 1, "pill text wraps");
+              assert.ok(
+                wrap.cardScrollWidth <= wrap.cardClientWidth + 1,
+                "card has no horizontal overflow",
+              );
+
+              await assertContrast(
+                page,
+                [
+                  { selector: ".db-card-move", property: "color", minimum: 4.5 },
+                  { selector: ".db-card-move", property: "border", minimum: 3 },
+                  { selector: ".db-board-add-input", property: "color", minimum: 4.5 },
+                  { selector: ".db-board-add-input", property: "border", minimum: 3 },
+                  { selector: ".db-board-add-form .db-board-add", property: "color", minimum: 4.5 },
+                  { selector: ".db-board-add-form .db-board-add", property: "border", minimum: 3 },
+                  { selector: ".db-card .db-card-details-btn", property: "color", minimum: 4.5 },
+                  { selector: ".db-card .db-card-details-btn", property: "border", minimum: 3 },
+                  { selector: ".db-card-prop-control", property: "color", minimum: 4.5 },
+                  {
+                    selector: ".db-card-prop-control input[type=checkbox]",
+                    property: "accent",
+                    minimum: 3,
+                  },
+                  { selector: ".db-card .db-pill", property: "color", minimum: 4.5 },
+                ],
+                `${width} ${theme} ${lang} board contrast`,
+              );
+
+              if (width === 390) {
+                await assertMobileBounds(page);
+                await assertTouchTargets(
+                  page,
+                  [
+                    ".db-toolbar-actions .btn",
+                    ".db-view-actions .btn",
+                    ".db-view-tab",
+                    ".db-row-menu-btn",
+                    ".db-card-details-btn",
+                    ".db-card-move",
+                    ".db-board-add-input",
+                    ".db-board-add",
+                    ".db-card-prop-control input[type=checkbox]",
+                  ],
+                  `${lang} ${theme} board mobile targets`,
+                );
+                await page.locator(`.db-view-actions button[aria-label="${viewActions}"]`).click();
+                await l(".db-view-menu").waitFor();
+                await assertTouchTargets(page, [".db-view-menu .it"], `${lang} view menu targets`);
+                await l(".db-view-menu .it").first().click();
+                await l(".db-view-dlg").waitFor();
+                await assertTouchTargets(
+                  page,
+                  [".db-view-dlg input", ".db-view-dlg select", ".db-view-dlg .btn"],
+                  `${lang} view dialog targets`,
+                );
+                await l(".db-view-dlg .btn.line").click();
+                await l(".db-view-dlg").waitFor({ state: "hidden" });
+                await l(".db-header-actions .btn.icon").click();
+                await l(".db-header-menu").waitFor();
+                await assertTouchTargets(
+                  page,
+                  [".db-header-menu .it"],
+                  `${lang} header menu targets`,
+                );
+                await page.keyboard.press("Escape");
+                await l(".db-header-menu").waitFor({ state: "hidden" });
+                await l('.db-card[data-row-id="r2"] .db-row-menu-btn').click();
+                await l(".db-row-menu").waitFor();
+                await assertTouchTargets(page, [".db-row-menu .it"], `${lang} row menu targets`);
+                await l(".db-row-menu .it.del").click();
+                await l(".db-confirm-dlg").waitFor();
+                await assertTouchTargets(
+                  page,
+                  [".db-confirm-dlg .btn"],
+                  `${lang} confirm dialog targets`,
+                );
+                await l(".db-confirm-dlg .btn.line").click();
+                await l(".db-confirm-dlg").waitFor({ state: "hidden" });
+                await l(".db-manage-props-btn").click();
+                await l(".db-prop-manager").waitFor();
+                await assertTouchTargets(
+                  page,
+                  [".db-prop-manager button", ".db-prop-manager input", ".db-prop-manager select"],
+                  `${lang} property manager targets`,
+                );
+                await page.keyboard.press("Escape");
+                await l(".db-prop-manager").waitFor({ state: "hidden" });
+              }
+
+              await l('.db-card[data-row-id="r1"] .db-card-details-btn').click();
+              await l(".db-inspector").waitFor();
+              if (width === 390) {
+                await assertTouchTargets(
+                  page,
+                  [
+                    ".db-inspector button",
+                    ".db-inspector input",
+                    ".db-inspector select",
+                    ".db-inspector .db-cell-input",
+                    ".db-inspector .cover-swatch",
+                  ],
+                  `${lang} ${theme} inspector targets`,
+                );
+              }
+              const renamed = `Renamed ${lang} ${width} ${theme}`;
+              await l(".db-inspector .db-inspector-title-input").fill(renamed);
+              const requestMark = requests.length;
+              await l(".db-inspector")
+                .getByRole("button", { name: openLinked, exact: true })
+                .click();
+              await page.waitForFunction(
+                () => document.querySelector("#note-title")?.value === "Kickoff page",
+              );
+              await page
+                .locator("#blocks .rich-segment [contenteditable='true']")
+                .first()
+                .waitFor();
+              const r1Puts = () =>
+                fixture.mutations.filter(
+                  (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+                );
+              assert.ok(
+                r1Puts().some((m) => m.body.title === renamed),
+                "inspector flush PUT",
+              );
+              assert.equal(fixture.row("db1", "r1").title, renamed);
+              const recentRequests = requests.slice(requestMark);
+              const putIndex = recentRequests.findLastIndex(
+                (r) => r.method === "PUT" && r.path === "/api/databases/db1/rows/r1",
+              );
+              const noteIndex = recentRequests.findIndex(
+                (r, i) => i > putIndex && r.method === "GET" && r.path === "/api/notes/n-linked",
+              );
+              assert.ok(putIndex >= 0 && noteIndex > putIndex, "flush PUT precedes note GET");
+              assert.equal(new URL(page.url()).searchParams.get("workspace"), "w");
+              assert.equal(new URL(page.url()).searchParams.get("note"), "n-linked");
+              assert.equal(await page.locator(".m3-editor-modes, #blocks [role=radio]").count(), 0);
+              assert.equal(await page.locator(".m3-source-split, .m3-preview").count(), 0);
+              assert.ok(
+                await page
+                  .locator("#blocks .rich-segment [contenteditable='true']")
+                  .first()
+                  .isEditable(),
+              );
+              await page.reload();
+              await page.waitForFunction(
+                () => document.querySelector("#note-title")?.value === "Kickoff page",
+              );
+              await page
+                .locator("#blocks .rich-segment [contenteditable='true']")
+                .first()
+                .waitFor();
+              assert.equal(new URL(page.url()).searchParams.get("note"), "n-linked");
+              assert.equal(new URL(page.url()).searchParams.get("workspace"), "w");
+              assert.equal(await page.locator(".m3-editor-modes, #blocks [role=radio]").count(), 0);
+            },
+          );
+        });
+      }
+    }
+  }
+
+  // 28. Combined read-only viewer matrix: zero writes and no editable surfaces.
+  for (const width of [1440, 390]) {
+    for (const theme of ["light", "dark"]) {
+      for (const lang of ["ko", "en"]) {
+        await scenario(`combined viewer matrix ${width} ${theme} ${lang}`, async () => {
+          const ko = lang === "ko";
+          await withPage(
+            browser,
+            { width, lang, theme, role: "viewer", fixtureOptions: { koProps: ko } },
+            async ({ page, fixture, helpers }) => {
+              const { l, openDatabaseByName } = helpers;
+              await openDatabaseByName("Roadmap");
+              await l(".db-table tbody tr").first().waitFor();
+              const before = fixture.mutations.length;
+              await page
+                .locator(".db-view-tabs")
+                .getByRole("tab", { name: VIEW_NAMES[lang].board })
+                .click();
+              await l(".db-board").waitFor();
+              await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+              assert.equal(await page.locator(".db-card-move").count(), 0);
+              assert.equal(await page.locator(".db-board-add-input").count(), 0);
+              assert.equal(
+                await page.locator(".db-card-prop-control input[type=checkbox]").count(),
+                0,
+              );
+              await l('.db-card[data-row-id="r1"] .db-card-details-btn').click();
+              await l(".db-inspector").waitFor();
+              assert.equal(
+                await l(".db-inspector").locator("input, select, textarea").count(),
+                0,
+                "viewer inspector read-only",
+              );
+              assert.equal(await l(".db-inspector .db-create-page-btn").count(), 0);
+              await l(".db-inspector-head button").click();
+              await l(".db-inspector").waitFor({ state: "hidden" });
+              await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+              await page.waitForFunction(
+                () => document.querySelector("#note-title")?.value === "Kickoff page",
+              );
+              await l("#blocks").waitFor();
+              assert.equal(await l("#note-title").evaluate((el) => el.readOnly), true);
+              assert.equal(
+                await page
+                  .locator('#blocks [contenteditable="true"], #blocks textarea, #m3-source')
+                  .count(),
+                0,
+              );
+              assert.equal(await page.locator(".m3-editor-modes").count(), 0);
+              assert.equal(new URL(page.url()).searchParams.get("note"), "n-linked");
+              assert.equal(fixture.mutations.length, before, "viewer interactions write nothing");
+              assert.equal(fixture.noteWrites.length, 0, "viewer note writes zero");
+              if (width === 390) {
+                assert.equal(
+                  await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+                  true,
+                );
+              }
+            },
+          );
+        });
+      }
+    }
+  }
+
+  // 29. Delayed linked-row refresh race matrix: stale note/workspace must not reopen.
+  for (const width of [1440, 390]) {
+    for (const theme of ["light", "dark"]) {
+      for (const lang of ["ko", "en"]) {
+        await scenario(`combined linked nav race ${width} ${theme} ${lang}`, async () => {
+          const ko = lang === "ko";
+          await withPage(
+            browser,
+            { width, lang, theme, fixtureOptions: { koProps: ko } },
+            async ({ page, fixture, helpers }) => {
+              const { l, openDatabaseByName } = helpers;
+              const requests = [];
+              const baseServe = fixture.serve;
+              let pendingHold = null;
+              fixture.serve = async (route) => {
+                const req = route.request();
+                const path = new URL(req.url()).pathname;
+                requests.push({ method: req.method(), path });
+                if (req.method() === "GET" && path === "/api/workspaces") {
+                  return route.fulfill({
+                    json: [
+                      { id: "w", role: "owner", name: "Alpha" },
+                      { id: "w2", role: "owner", name: "Beta" },
+                    ],
+                  });
+                }
+                if (req.method() === "GET" && path === "/api/notes" && pendingHold) {
+                  const hold = pendingHold;
+                  pendingHold = null;
+                  hold.started();
+                  await hold.gate;
+                }
+                return baseServe(route);
+              };
+              const holdNextNotes = () => {
+                let started;
+                let release;
+                const startedPromise = new Promise((resolve) => {
+                  started = resolve;
+                });
+                const gate = new Promise((resolve) => {
+                  release = resolve;
+                });
+                pendingHold = { started, gate };
+                return { started: startedPromise, release };
+              };
+              const openBoard = async () => {
+                await openDatabaseByName("Roadmap");
+                await l(".db-table tbody tr").first().waitFor();
+                await page
+                  .locator(".db-view-tabs")
+                  .getByRole("tab", { name: VIEW_NAMES[lang].board })
+                  .click();
+                await l(".db-board").waitFor();
+                await page.waitForFunction(
+                  () => document.querySelectorAll(".db-card").length === 6,
+                );
+              };
+
+              await openBoard();
+              const firstHold = holdNextNotes();
+              const linkedTitle = l('.db-card[data-row-id="r1"] a.db-card-title');
+              await linkedTitle.click();
+              await firstHold.started;
+              if (width === 390) await helpers.openSidebar();
+              const noteResponse = page.waitForResponse(
+                (res) => new URL(res.url()).pathname === "/api/notes/a",
+              );
+              await l(
+                '#side .doc[data-note-id="a"] .page-name:visible, .drawer .doc[data-note-id="a"] .page-name:visible',
+              ).click();
+              await noteResponse;
+              await page.waitForFunction(
+                () => document.querySelector("#note-title")?.value === "Page a",
+              );
+              firstHold.release();
+              await page.waitForTimeout(160);
+              assert.equal(
+                await l("#note-title").inputValue(),
+                "Page a",
+                "stale card cannot reopen",
+              );
+              assert.equal(
+                requests.some((r) => r.method === "GET" && r.path === "/api/notes/n-linked"),
+                false,
+                "aborted note GET was never sent",
+              );
+              assert.equal(new URL(page.url()).searchParams.get("note"), "a");
+
+              await openBoard();
+              const workspaceHold = holdNextNotes();
+              const linkedBefore = requests.filter(
+                (r) => r.method === "GET" && r.path === "/api/notes/n-linked",
+              ).length;
+              await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+              await workspaceHold.started;
+              if (width === 390) await helpers.openSidebar();
+              await page.locator(".account:visible").first().click();
+              await l(".account-menu").waitFor();
+              await page.locator(".account-menu .ws-item").filter({ hasText: "Beta" }).click();
+              await page.waitForFunction(
+                () =>
+                  localStorage.getItem("graphstead-workspace") === "w2" &&
+                  [...document.querySelectorAll(".ws-trigger-name, .account-trigger-ws")].some(
+                    (el) => el.textContent === "Beta",
+                  ),
+              );
+              workspaceHold.release();
+              await page.waitForTimeout(160);
+              assert.equal(
+                requests.filter((r) => r.method === "GET" && r.path === "/api/notes/n-linked")
+                  .length,
+                linkedBefore,
+                "workspace switch wins and stale card does not navigate",
+              );
+              assert.notEqual(
+                await page.evaluate(() => document.querySelector("#note-title")?.value),
+                "Kickoff page",
+              );
+            },
+          );
+        });
+      }
+    }
+  }
+
+  // 30. Linked click modifiers, dirty cancellation and explicit editor preferences.
+  await scenario("linked click guards cancellation and explicit preferences", async () => {
+    await withPage(
+      browser,
+      { width: 1440, lang: "en", theme: "light" },
+      async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        const requests = [];
+        const baseServe = fixture.serve;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          requests.push({ method: req.method(), path: new URL(req.url()).pathname });
+          return baseServe(route);
+        };
+        await page.locator('[aria-label="Page menu"]').first().click();
+        await l(".page-actions-dialog").waitFor();
+        await page
+          .locator(".page-actions-styles .style-toggle-row", { hasText: "Markdown source" })
+          .locator("button")
+          .click();
+        await page.keyboard.press("Escape");
+        await l(".page-actions-dialog").waitFor({ state: "hidden" });
+        await l("#m3-source").waitFor();
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+        await l(".db-board").waitFor();
+        await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+        const link = l('.db-card[data-row-id="r1"] a.db-card-title');
+        const modified = await link.evaluate((el) => {
+          const event = new MouseEvent("click", {
+            bubbles: true,
+            cancelable: true,
+            metaKey: true,
+            button: 0,
+          });
+          const dispatchResult = el.dispatchEvent(event);
+          return { dispatchResult, defaultPrevented: event.defaultPrevented };
+        });
+        assert.equal(modified.defaultPrevented, false, "modified click stays native");
+        await page.waitForTimeout(120);
+        assert.equal(await page.locator(".db-board").isVisible(), true);
+        assert.equal(
+          requests.some((r) => r.method === "GET" && r.path === "/api/notes/n-linked"),
+          false,
+        );
+        await link.click();
+        await page.waitForFunction(
+          () => document.querySelector("#note-title")?.value === "Kickoff page",
+        );
+        await l("#m3-source").waitFor();
+        assert.equal(await l("#m3-source").inputValue(), "## Roadmap\n\nLinked page body.");
+        assert.equal(await l("#m3-source").evaluate((el) => el.readOnly), false);
+        assert.equal(new URL(page.url()).searchParams.get("note"), "n-linked");
+      },
+    );
+
+    await withPage(
+      browser,
+      { width: 1440, lang: "en", theme: "light" },
+      async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        const requests = [];
+        const baseServe = fixture.serve;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          requests.push({ method: req.method(), path: new URL(req.url()).pathname });
+          return baseServe(route);
+        };
+        await l("#note-title").fill("Dirty draft");
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+        await l(".db-board").waitFor();
+        await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+        page.once("dialog", (dialog) => dialog.dismiss());
+        await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+        await page.waitForTimeout(250);
+        assert.equal(
+          await page.locator(".db-board").isVisible(),
+          true,
+          "cancelled navigation stays in database",
+        );
+        assert.equal(
+          requests.some((r) => r.method === "GET" && r.path === "/api/notes/n-linked"),
+          false,
+          "cancelled navigation never fetches target note",
+        );
+      },
+    );
+
+    await withPage(
+      browser,
+      { width: 1440, lang: "en", theme: "light" },
+      async ({ page, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await page.evaluate(() =>
+          localStorage.setItem("graphstead-editor-surface-v1", "legacy-rows"),
+        );
+        await page.reload();
+        await l("#blocks .blk").first().waitFor();
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+        await l(".db-board").waitFor();
+        await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+        await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+        await page.waitForFunction(
+          () => document.querySelector("#note-title")?.value === "Kickoff page",
+        );
+        await l("#blocks .blk").first().waitFor();
+        assert.equal(
+          await page.locator(".notion-canvas").count(),
+          0,
+          "explicit legacy preference preserved",
+        );
+        assert.equal(new URL(page.url()).searchParams.get("note"), "n-linked");
+      },
+    );
   });
 
   if (process.env.SCREENSHOT_PREFIX) {
