@@ -20,12 +20,80 @@ class DatabaseValidationTests(unittest.TestCase):
     def test_starter_templates_validate_cleanly(self):
         for catalog in (STARTER_TEMPLATES, STARTER_TEMPLATES_EN):
             for key, tpl in catalog.items():
+                if key == "blank":
+                    self.assertEqual(tpl["properties"], [])
+                    self.assertEqual(tpl["sample_rows"], [])
+                    self.assertEqual(validate_properties(tpl["properties"]), [])
+                    continue
                 props = validate_properties(tpl["properties"])
                 self.assertGreaterEqual(len(props), 2, msg=f"template {key} should have properties")
                 for row in tpl["sample_rows"]:
                     vals = validate_row_values(row["values"], props)
                     self.assertIsInstance(vals, dict)
                     self.assertNotEqual(row.get("cover"), "gradient-aurora")
+
+    def test_template_defaults_and_strict_create_flags(self):
+        app = FastAPI()
+        scope = Mock()
+        scope.principal = SimpleNamespace(workspace_id="workspace", user_id="user")
+        databases_api.register_databases_api(app, current=lambda: None, write_guard=lambda: None)
+        routes = {route.name: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+        create = routes["create_database"]
+        create_row = routes["create_row"]
+        duplicate_row = routes["duplicate_row"]
+
+        def run_create(body):
+            with (
+                patch.object(databases_api, "mutation") as mutation,
+                patch.object(databases_api, "_format_db", side_effect=lambda rec, count, lang: {"row_count": count}),
+                patch.object(databases_api.store, "upload_note_object") as upload,
+            ):
+                connection = mutation.return_value.__enter__.return_value
+                result = create({"name": "Seeded", "seed_samples": False, **body}, {"scope": scope})
+                return result, connection.execute.call_args_list, upload
+
+        result, calls, upload = run_create({})
+        self.assertEqual(result["row_count"], 0)
+        insert = next(call.args[1] for call in calls if "INSERT INTO workspace_databases" in call.args[0])
+        props = json.loads(insert[5])
+        self.assertEqual([p["id"] for p in props], ["status", "priority", "due", "tags", "owner", "done"])
+        self.assertEqual(insert[6], "board")
+        self.assertFalse(upload.called)
+        for bad in ("unknown", "", None, 7, ["tasks"]):
+            with self.subTest(template=bad), patch.object(databases_api, "mutation") as mutation:
+                with self.assertRaisesRegex(ValueError, "Unknown template|Invalid|template"):
+                    create({"name": "Bad", "template": bad, "seed_samples": False}, {"scope": scope})
+                self.assertFalse(mutation.called)
+        for bad in ("yes", 1, 0, None):
+            with self.subTest(create_pages=bad):
+                with self.assertRaisesRegex(ValueError, "create_pages"):
+                    create({"name": "Bad", "create_pages": bad, "seed_samples": False}, {"scope": scope})
+        for bad in ("yes", 1, 0, None):
+            with self.subTest(create_page=bad):
+                with self.assertRaisesRegex(ValueError, "create_page"):
+                    create_row(
+                        "00000000-0000-4000-8000-000000000001",
+                        {"title": "Row", "expected_db_rev": 1, "create_page": bad},
+                        {"scope": scope},
+                    )
+                with self.assertRaisesRegex(ValueError, "create_page"):
+                    duplicate_row(
+                        "00000000-0000-4000-8000-000000000001",
+                        "00000000-0000-4000-8000-000000000002",
+                        {"expected_rev": 1, "expected_db_rev": 1, "create_page": bad},
+                        {"scope": scope},
+                    )
+        # Raw title validation happens before placeholder fallback and before any DB access.
+        # Explicit null/boolean/non-string titles must not fall back to the placeholder.
+        for bad_title in ("x" * 181, "", "   ", ".hidden", "bad/title", None, True, 5, {"x": 1}):
+            with self.subTest(bad_title=bad_title), patch.object(databases_api, "db") as db:
+                with self.assertRaises(ValueError):
+                    create_row(
+                        "00000000-0000-4000-8000-000000000001",
+                        {"title": bad_title, "expected_db_rev": 1, "create_page": True},
+                        {"scope": scope},
+                    )
+                self.assertFalse(db.called)
 
     def test_validate_properties_rejects_duplicates_bad_types_and_bounds(self):
         with self.assertRaises(ValueError):
