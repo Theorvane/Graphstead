@@ -347,6 +347,33 @@ def _load_authoritative(
     expected_revision = parsed['expected_revision']
     mode = parsed['mode']
 
+    # Live authorization precedes artifact/head/dependency/freshness 409s so a
+    # revoked source or target writer always receives the sanitized 403.
+    writable = set(scope.ids(c, 'write'))
+    if target_id not in writable:
+        _denied('Live write permission on target note is required')
+    target = c.execute(
+        '''SELECT id,workspace_id,title,body,rev,deleted FROM notes
+           WHERE id=%s AND workspace_id=%s AND NOT deleted''',
+        (target_id, wid),
+    ).fetchone()
+    if not target:
+        _denied('Live write permission on target note is required')
+
+    source_index = c.execute(
+        '''SELECT note_id FROM artifact_sources
+           WHERE workspace_id=%s AND artifact_id=%s AND version=%s
+           ORDER BY note_id''',
+        (wid, aid, artifact_version),
+    ).fetchall()
+    if not source_index or len(source_index) > MAX_SOURCES:
+        _stale('Derived artifact sources are unavailable; renewed preview required')
+    source_ids = {str(source['note_id']) for source in source_index}
+    if len(source_ids) != len(source_index):
+        _stale('Derived artifact sources are unavailable; renewed preview required')
+    readable = set(scope.ids(c, 'read'))
+    if not source_ids <= readable:
+        _denied('Live access to every supporting source is required')
     head = c.execute(
         'SELECT version,status FROM artifact_heads WHERE workspace_id=%s AND artifact_id=%s',
         (wid, aid),
@@ -369,6 +396,8 @@ def _load_authoritative(
     ).fetchall()
     if not source_rows or len(source_rows) > MAX_SOURCES:
         _stale('Derived artifact sources are unavailable; renewed preview required')
+    if {str(source['note_id']) for source in source_rows} != source_ids:
+        _stale('Derived artifact sources are unavailable; renewed preview required')
     for dep in c.execute(
         '''SELECT dependency_id,dependency_version FROM artifact_dependencies
            WHERE workspace_id=%s AND artifact_id=%s AND version=%s''',
@@ -381,15 +410,6 @@ def _load_authoritative(
         if (not dep_head or dep_head['status'] != 'current'
                 or int(dep_head['version']) != int(dep['dependency_version'])):
             _stale('Artifact dependency changed; renewed preview required')
-
-    # Authorization precedes source existence/revision/hash checks to prevent
-    # hidden-source metadata oracles. Never include hidden IDs or titles.
-    source_ids = {str(source['note_id']) for source in source_rows}
-    if len(source_ids) != len(source_rows):
-        _stale('Derived artifact sources are unavailable; renewed preview required')
-    readable = set(scope.ids(c, 'read'))
-    if not source_ids <= readable:
-        _denied('Live access to every supporting source is required')
 
     source_notes = {
         str(note['id']): note
@@ -436,16 +456,6 @@ def _load_authoritative(
             )
         )
 
-    writable = set(scope.ids(c, 'write'))
-    if target_id not in writable:
-        _denied('Live write permission on target note is required')
-    target = c.execute(
-        '''SELECT id,workspace_id,title,body,rev,deleted FROM notes
-           WHERE id=%s AND workspace_id=%s AND NOT deleted''',
-        (target_id, wid),
-    ).fetchone()
-    if not target:
-        _denied('Live write permission on target note is required')
     if int(target['rev']) != expected_revision:
         _stale('Target canonical revision changed; renewed preview required')
 
@@ -628,6 +638,44 @@ def _verify_confirmation(snapshot: _Authoritative, parsed: dict) -> None:
                 status_code=409,
             )
         )
+
+
+def attach_final_access_check(scope, body) -> None:
+    """Register PolicyBoundary final live reauthorization for adoption calls."""
+    if scope.state is None or not isinstance(body, dict):
+        return
+    try:
+        aid = _canonical_uuid(body.get('derived_artifact_id'), 'derived_artifact_id')
+        artifact_version = _positive_int(
+            body.get('derived_artifact_version'), 'derived_artifact_version',
+        )
+        target = _canonical_uuid(
+            body.get('canonical_target_note_id'), 'canonical_target_note_id',
+        )
+    except DerivedArtifactError:
+        return
+
+    def check(c):
+        member = c.execute(
+            'SELECT role FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+            (scope.principal.workspace_id, scope.principal.user_id),
+        ).fetchone()
+        if not member or member['role'] not in ('owner', 'editor'):
+            raise HTTPException(403, 'Workspace editor or owner role is required')
+        if target not in set(scope.ids(c, 'write')):
+            raise HTTPException(403, 'Live write permission on target note is required')
+        rows = c.execute(
+            '''SELECT note_id FROM artifact_sources
+               WHERE workspace_id=%s AND artifact_id=%s AND version=%s''',
+            (scope.principal.workspace_id, aid, artifact_version),
+        ).fetchall()
+        source_ids = {str(row['note_id']) for row in rows}
+        if not source_ids or len(source_ids) != len(rows):
+            raise HTTPException(403, 'Live access to every supporting source is required')
+        if not source_ids <= set(scope.ids(c, 'read')):
+            raise HTTPException(403, 'Live access to every supporting source is required')
+
+    scope.state['agent_check'] = check
 
 
 def preview(body: dict, scope) -> dict:

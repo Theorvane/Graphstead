@@ -32,7 +32,6 @@ class AudienceReview:
     digest: str
     declassification_required: bool
     summary: dict
-    leaf_note_ids: tuple[str, ...]
 
 
 def _stale(detail: str) -> None:
@@ -194,10 +193,6 @@ def _path_entries(notes: dict, grants: dict, note_id: str) -> tuple[list[dict], 
     return entries, True
 
 
-def _channel_order(channel: dict) -> str:
-    return canonical_json_sha256(channel)
-
-
 def _scope_label(channel: dict) -> dict:
     if channel['kind'] == 'share_link':
         return {
@@ -211,6 +206,7 @@ def _scope_label(channel: dict) -> dict:
         'kind': 'mcp_delegation',
         'scope_type': channel['scope_type'],
         'role': channel['role'],
+        'scopes': channel['scopes'],
         'expires': channel['expires'],
     }
 
@@ -352,25 +348,32 @@ def review_adoption_audience(
             })
 
     token_rows = c.execute(
-        '''SELECT id,issuer_id,note_ids,scopes,scope_type,expires
-           FROM mcp_tokens
-           WHERE workspace_id=%s AND NOT revoked AND expires>now()
-           ORDER BY id''',
-        (wid,),
+        '''SELECT t.id,t.workspace_id,t.issuer_id,t.note_ids,t.scopes,t.scope_type,t.expires
+           FROM mcp_tokens t
+           JOIN app_users u ON u.id=t.issuer_id AND NOT u.disabled
+           JOIN workspace_members m
+             ON m.workspace_id=t.workspace_id AND m.user_id=t.issuer_id
+           WHERE NOT t.revoked AND t.expires>now()
+             AND (t.workspace_id=%s OR (t.scope_type='notes' AND t.note_ids && %s::uuid[]))
+           ORDER BY t.id''',
+        (wid, list(focus_ids)),
     ).fetchall()
-    delegations: list[dict] = []
+    token_defs: list[dict] = []
     for row in token_rows:
         token_id = _canonical_id(row['id'])
+        token_workspace_id = _canonical_id(row['workspace_id'])
         issuer_id = _canonical_id(row['issuer_id'])
         scope_type = row['scope_type']
         scopes = row['scopes']
         if (
             scope_type not in ('notes', 'workspace')
             or not isinstance(scopes, list)
-            or any(type(item) is not str or item not in _MCP_SCOPES for item in scopes)
+            or any(type(item) is not str for item in scopes)
         ):
             _stale('Audience coverage could not be verified; renewed preview required')
-        if 'read' not in scopes:
+        unknown_scopes = sorted({item for item in scopes if item not in _MCP_SCOPES})
+        known_scopes = sorted({item for item in scopes if item in _MCP_SCOPES})
+        if not unknown_scopes and not known_scopes:
             continue
         allowlist: tuple[str, ...] | None = None
         if scope_type == 'notes':
@@ -378,11 +381,13 @@ def review_adoption_audience(
             if not isinstance(raw_ids, list):
                 _stale('Audience coverage could not be verified; renewed preview required')
             allowlist = tuple(sorted(_canonical_id(item) for item in raw_ids))
-        delegations.append({
+        token_defs.append({
             'token_id': token_id,
+            'workspace_id': token_workspace_id,
             'issuer_id': issuer_id,
             'scope_type': scope_type,
-            'scopes': sorted(scopes),
+            'scopes': known_scopes,
+            'unknown_scopes': unknown_scopes,
             'note_allowlist': allowlist,
             'expires': _iso(row['expires']),
         })
@@ -411,14 +416,15 @@ def review_adoption_audience(
             workspace_read = False
             workspace_write = False
             workspace_role = None
-            if member_role and valid_path:
+            if member_role:
                 if member_role == 'owner':
-                    workspace_read = permits('owner', uid, user_groups, [], 'read')
-                    workspace_write = permits('owner', uid, user_groups, [], 'write')
-                elif permits(member_role, uid, user_groups, ancestors, 'read'):
+                    if permits('owner', uid, user_groups, [], 'read'):
+                        workspace_read = True
+                        workspace_write = permits('owner', uid, user_groups, [], 'write')
+                        workspace_role = 'owner'
+                elif valid_path and permits(member_role, uid, user_groups, ancestors, 'read'):
                     workspace_read = True
                     workspace_write = permits(member_role, uid, user_groups, ancestors, 'write')
-                if workspace_read:
                     workspace_role = member_role
             share_read = share_role in ('viewer', 'editor')
             share_write = share_role == 'editor'
@@ -442,29 +448,45 @@ def review_adoption_audience(
         reader_sets[nid] = readers
         writer_sets[nid] = writers
 
-    for delegation in delegations:
-        issuer_id = delegation['issuer_id']
+    for token in token_defs:
+        issuer_id = token['issuer_id']
+        covered_ids: list[str] = []
         for nid in focus_ids:
-            if issuer_id not in reader_sets[nid]:
-                continue
-            if (
-                delegation['scope_type'] == 'notes'
-                and nid not in delegation['note_allowlist']
-            ):
-                continue
+            if token['scope_type'] == 'workspace':
+                covered = (
+                    token['workspace_id'] == wid
+                    and issuer_id in reader_sets[nid]
+                )
+            else:
+                allowlist = token['note_allowlist'] or ()
+                if token['workspace_id'] == wid:
+                    issuer_reads = issuer_id in reader_sets[nid]
+                else:
+                    issuer_reads = (nid, issuer_id) in shares
+                covered = nid in allowlist and issuer_reads
+            if covered:
+                covered_ids.append(nid)
+        if token['unknown_scopes']:
+            if covered_ids:
+                _stale('Audience coverage could not be verified; renewed preview required')
+            continue
+        if not covered_ids:
+            continue
+        for nid in covered_ids:
             channels[nid].append({
                 'kind': 'mcp_delegation',
-                'token_id': delegation['token_id'],
+                'token_id': token['token_id'],
+                'token_workspace_id': token['workspace_id'],
                 'issuer_id': issuer_id,
-                'scope_type': delegation['scope_type'],
+                'scope_type': token['scope_type'],
                 'role': 'viewer',
-                'scopes': list(delegation['scopes']),
+                'scopes': list(token['scopes']),
                 'note_allowlist': (
-                    list(delegation['note_allowlist'])
-                    if delegation['note_allowlist'] is not None
+                    list(token['note_allowlist'])
+                    if token['note_allowlist'] is not None
                     else None
                 ),
-                'expires': delegation['expires'],
+                'expires': token['expires'],
             })
 
     common_readers = set.intersection(*(reader_sets[nid] for nid in leaf_ids))
@@ -476,7 +498,7 @@ def review_adoption_audience(
 
     channel_hashes: dict[str, list[tuple[str, dict]]] = {}
     for nid in focus_ids:
-        ordered = sorted(channels[nid], key=_channel_order)
+        ordered = sorted(channels[nid], key=canonical_json_sha256)
         channel_hashes[nid] = [
             (canonical_json_sha256(channel), channel) for channel in ordered
         ]
@@ -525,7 +547,7 @@ def review_adoption_audience(
         'added_editors': len(added_editors),
         'added_link_scopes': [
             _scope_label(channel)
-            for channel in sorted(added_channels, key=_channel_order)
+            for channel in sorted(added_channels, key=canonical_json_sha256)
         ],
         'public_read': any(
             channel['kind'] == 'share_link'
@@ -538,5 +560,4 @@ def review_adoption_audience(
         digest=canonical_json_sha256(snapshot),
         declassification_required=declassification_required,
         summary=summary,
-        leaf_note_ids=leaf_ids,
     )

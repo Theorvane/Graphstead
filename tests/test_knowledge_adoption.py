@@ -202,6 +202,7 @@ class _AdoptionFixture(fixture._KnowledgeDatabaseFixture):
         scope_type='notes',
         expires_hours=1,
         revoked=False,
+        workspace_id=DEFAULT,
     ):
         tid = str(uuid.uuid4())
         raw = secrets.token_urlsafe(24)
@@ -216,7 +217,7 @@ class _AdoptionFixture(fixture._KnowledgeDatabaseFixture):
                      %s,%s,%s,%s)''',
                 (
                     tid, token_hash, [str(n) for n in (note_ids or [])], list(scopes),
-                    expires_hours, revoked, DEFAULT, issuer_id, scope_type,
+                    expires_hours, revoked, workspace_id, issuer_id, scope_type,
                 ),
             )
         return {'id': tid, 'token_hash': token_hash, 'token': raw}
@@ -1882,6 +1883,7 @@ class KnowledgeAdoptionHttp(_AdoptionFixture):
                     with self.flags(knowledge, derived):
                         with (
                             patch.object(module, 'db', side_effect=AssertionError('auth db touched')),
+                            patch.object(access, 'db', side_effect=AssertionError('access db touched')),
                             patch.object(adoption, 'db', side_effect=AssertionError('adoption db touched')),
                         ):
                             for path in (
@@ -1896,6 +1898,20 @@ class KnowledgeAdoptionHttp(_AdoptionFixture):
                                 self.assertEqual(response.status_code, 404)
                                 self.assertEqual(response.json(), {'detail': 'Adoption unavailable'})
                                 self.assertEqual(response.headers['cache-control'], 'no-store')
+                                self.assertEqual(response.headers['x-content-type-options'], 'nosniff')
+                                self.assertEqual(response.headers['referrer-policy'], 'no-referrer')
+                                self.assertEqual(
+                                    response.headers['strict-transport-security'],
+                                    'max-age=31536000',
+                                )
+                                self.assertIn(
+                                    "default-src 'self'",
+                                    response.headers['content-security-policy'],
+                                )
+                                self.assertIn(
+                                    'microphone=()',
+                                    response.headers['permissions-policy'],
+                                )
                 with self.flags('1', '1'):
                     invalid = await client.post(
                         '/api/knowledge/adoptions/preview',
@@ -1973,6 +1989,377 @@ class KnowledgeAdoptionHttp(_AdoptionFixture):
             self.assertEqual(c.execute('SELECT rev FROM notes WHERE id=%s', (target,)).fetchone()['rev'], 2)
         self.assertNotEqual(self.snapshot(), before)
         self.assertNotEqual(self.objects, objects_before)
+
+
+
+class KnowledgeAdoptionReviewRound1(_AdoptionFixture):
+    def test_content_bearing_search_and_backlinks_mcp_tokens_are_channels(self):
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        search_token = self.add_mcp_token(
+            OWNER, note_ids=[target], scopes=('search',), scope_type='notes', expires_hours=2,
+        )
+        links_token = self.add_mcp_token(
+            OWNER, note_ids=[target], scopes=('links',), scope_type='notes', expires_hours=2,
+        )
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff']['added_readers'], 0)
+            self.assertEqual(proposal['audience_diff']['added_editors'], 0)
+            labels = proposal['audience_diff']['added_link_scopes']
+            self.assertEqual(len(labels), 2)
+            self.assertTrue(all(label['kind'] == 'mcp_delegation' for label in labels))
+            self.assertEqual(
+                {tuple(label['scopes']) for label in labels},
+                {('search',), ('links',)},
+            )
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            adoption.confirm(dict(body, declassification_confirmed=True), self.scope)
+        with self.db() as c:
+            snapshot = c.execute(
+                'SELECT audience_snapshot FROM knowledge_adoption_confirmations'
+            ).fetchone()['audience_snapshot']
+            target_tokens = [
+                channel for channel in snapshot['target']['channels']
+                if channel['kind'] == 'mcp_delegation'
+            ]
+            self.assertEqual(
+                {tuple(channel['scopes']) for channel in target_tokens},
+                {('search',), ('links',)},
+            )
+            self.assertEqual(
+                {channel['token_id'] for channel in target_tokens},
+                {search_token['id'], links_token['id']},
+            )
+            self.assertEqual(snapshot['sources'][0]['channels'], [])
+            self.assertEqual(len(snapshot['added_channels']), 2)
+
+    def test_unknown_mcp_scope_on_covering_token_fails_closed(self):
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        self.add_mcp_token(
+            OWNER, note_ids=[target], scopes=('future_content',),
+            scope_type='notes', expires_hours=2,
+        )
+        with self.enabled():
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.preview(self.preview_body(artifact['id'], target, 1), self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertEqual(caught.exception.code, 'precondition_stale')
+            self.assert_detached(caught.exception)
+
+    def test_cross_workspace_note_allowlist_token_boundary(self):
+        issuer = self.add_user(role=None, username='cross-workspace-issuer@example.invalid')
+        other_workspace = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                'INSERT INTO workspaces(id,name) VALUES(%s,%s)',
+                (other_workspace, 'Other workspace'),
+            )
+            c.execute(
+                "INSERT INTO workspace_members VALUES(%s,%s,'owner')",
+                (other_workspace, issuer),
+            )
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        self.share_note(self.nid, issuer, 'viewer')
+        self.share_note(target, issuer, 'viewer')
+        common_token = self.add_mcp_token(
+            issuer, note_ids=[self.nid, target], scopes=('search',),
+            scope_type='notes', expires_hours=2, workspace_id=other_workspace,
+        )
+        target_token = self.add_mcp_token(
+            issuer, note_ids=[target], scopes=('links',),
+            scope_type='notes', expires_hours=2, workspace_id=other_workspace,
+        )
+        workspace_token = self.add_mcp_token(
+            issuer, scopes=('read',), scope_type='workspace',
+            expires_hours=2, workspace_id=other_workspace,
+        )
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            diff = proposal['audience_diff']
+            self.assertEqual(diff['source_common_readers'], 2)
+            self.assertEqual(diff['target_readers'], 2)
+            self.assertEqual(diff['added_readers'], 0)
+            self.assertEqual(diff['added_editors'], 0)
+            self.assertEqual(len(diff['added_link_scopes']), 1)
+            self.assertEqual(diff['added_link_scopes'][0]['kind'], 'mcp_delegation')
+            self.assertEqual(diff['added_link_scopes'][0]['scopes'], ['links'])
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            adoption.confirm(dict(body, declassification_confirmed=True), self.scope)
+        with self.db() as c:
+            snapshot = c.execute(
+                'SELECT audience_snapshot FROM knowledge_adoption_confirmations'
+            ).fetchone()['audience_snapshot']
+            source_channels = snapshot['sources'][0]['channels']
+            target_channels = snapshot['target']['channels']
+            source_ids = {
+                channel['token_id'] for channel in source_channels
+                if channel['kind'] == 'mcp_delegation'
+            }
+            target_ids = {
+                channel['token_id'] for channel in target_channels
+                if channel['kind'] == 'mcp_delegation'
+            }
+            self.assertEqual(source_ids, {common_token['id']})
+            self.assertEqual(target_ids, {common_token['id'], target_token['id']})
+            self.assertNotIn(workspace_token['id'], target_ids)
+            added_ids = {
+                channel['token_id'] for channel in snapshot['added_channels']
+                if channel['kind'] == 'mcp_delegation'
+            }
+            self.assertEqual(added_ids, {target_token['id']})
+            token_workspaces = {
+                channel['token_workspace_id'] for channel in target_channels
+                if channel['kind'] == 'mcp_delegation'
+            }
+            self.assertEqual(token_workspaces, {other_workspace})
+
+    def test_owner_reach_preserved_with_deleted_ancestor(self):
+        editor_id = self.add_user(
+            role='editor', username='deleted-ancestor-editor@example.invalid',
+        )
+        parent = store.save('Deleted Ancestor', '# Deleted parent', scope=self.scope)
+        target = store.save(
+            'Child Under Deleted Ancestor', '# Child', scope=self.scope, parent_id=parent,
+        )
+        with self.db() as c:
+            c.execute('UPDATE notes SET deleted=true WHERE id=%s', (parent,))
+        artifact = self.publish_artifact()
+        editor = AccessScope(Principal(editor_id, DEFAULT))
+        self.assertIn(target, self.scope.ids())
+        self.assertNotIn(target, editor.ids())
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertFalse(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff'], {
+                'source_common_readers': 2,
+                'target_readers': 1,
+                'added_readers': 0,
+                'added_editors': 0,
+                'added_link_scopes': [],
+                'public_read': False,
+            })
+            result = adoption.confirm(
+                self.confirm_body(
+                    artifact['id'], target, proposal['confirmation_digest'], 1,
+                    audience_diff_digest=proposal['audience_diff_digest'],
+                    declassification_confirmed=False,
+                ),
+                self.scope,
+            )
+            self.assertEqual(result['revision'], 2)
+        with self.db() as c:
+            snapshot = c.execute(
+                'SELECT audience_snapshot FROM knowledge_adoption_confirmations'
+            ).fetchone()['audience_snapshot']
+            self.assertEqual(
+                [reader['user_id'] for reader in snapshot['target']['readers']],
+                [OWNER],
+            )
+
+    def test_service_source_permission_loss_precedes_head_drift(self):
+        editor_id = self.add_user(
+            role='editor', username='precedence-source-editor@example.invalid',
+        )
+        editor = AccessScope(Principal(editor_id, DEFAULT))
+        self.restrict_note(self.nid)
+        self.grant_note(self.nid, 'user', editor_id)
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1, scope=editor)
+            self.assertFalse(proposal['declassification_required'])
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.db() as c:
+                c.execute(
+                    "DELETE FROM note_grants WHERE note_id=%s AND subject_kind='user' "
+                    'AND subject_id=%s',
+                    (self.nid, editor_id),
+                )
+            artifacts.publish(
+                {
+                    'request_id': str(uuid.uuid4()),
+                    'artifact_id': artifact['id'],
+                    'expected_version': 1,
+                    'kind': 'summary',
+                    'sources': [self.provenance()],
+                    'dependencies': [],
+                },
+                self.scope,
+            )
+            before = self.snapshot()
+            objects_before = dict(self.objects)
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, editor)
+            self.assertEqual(caught.exception.status_code, 403)
+            self.assertEqual(caught.exception.code, 'write_denied')
+            self.assertEqual(
+                caught.exception.detail,
+                'Live access to every supporting source is required',
+            )
+            self.assert_detached(caught.exception)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.objects, objects_before)
+
+    def test_service_target_write_loss_precedes_source_freshness_drift(self):
+        editor_id = self.add_user(
+            role='editor', username='precedence-target-editor@example.invalid',
+        )
+        editor = AccessScope(Principal(editor_id, DEFAULT))
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1, scope=editor)
+            self.assertFalse(proposal['declassification_required'])
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.db() as c:
+                c.execute('UPDATE notes SET restricted=true WHERE id=%s', (target,))
+                c.execute(
+                    "UPDATE notes SET body=body||' drift', rev=rev+1 WHERE id=%s",
+                    (self.nid,),
+                )
+            before = self.snapshot()
+            objects_before = dict(self.objects)
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, editor)
+            self.assertEqual(caught.exception.status_code, 403)
+            self.assertEqual(caught.exception.code, 'write_denied')
+            self.assertEqual(
+                caught.exception.detail,
+                'Live write permission on target note is required',
+            )
+            self.assert_detached(caught.exception)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.objects, objects_before)
+
+    def _http_mid_staging_permission_loss(self, kind):
+        module = self.http_fixture()
+        editor_id = self.add_user(
+            role='editor', username=f'http-{kind}-editor@example.invalid',
+        )
+        headers = self.create_session(user_id=editor_id)
+        target = self.create_target()
+        source_ids = None
+        forbidden = []
+        if kind == 'source':
+            source_title = 'HTTP Restricted Source Title'
+            source_marker = 'HTTP-RESTRICTED-SOURCE-MARKER-8822'
+            source_note = store.save(
+                source_title, '# Secret\n' + source_marker + '\n', scope=self.scope,
+            )
+            self.restrict_note(source_note)
+            self.grant_note(source_note, 'user', editor_id)
+            source_ids = [source_note]
+            forbidden = [source_title, source_marker, source_note]
+        artifact = self.publish_artifact(source_ids or [self.nid])
+        editor = AccessScope(Principal(editor_id, DEFAULT))
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1, scope=editor)
+            self.assertFalse(proposal['declassification_required'])
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            baseline_snapshot = self.snapshot()
+            baseline_objects = dict(self.objects)
+            uploaded = threading.Event()
+            release = threading.Event()
+            original_upload = adoption.upload_note_object
+
+            def racing_upload(*args, **kwargs):
+                value = original_upload(*args, **kwargs)
+                uploaded.set()
+                if not release.wait(10):
+                    raise AssertionError('mid-staging permission loss timed out')
+                return value
+
+            def mutate():
+                try:
+                    if not uploaded.wait(10):
+                        return
+                    with self.db() as c:
+                        if kind == 'source':
+                            c.execute(
+                                "DELETE FROM note_grants WHERE note_id=%s "
+                                "AND subject_kind='user' AND subject_id=%s",
+                                (source_ids[0], editor_id),
+                            )
+                        else:
+                            c.execute(
+                                'UPDATE notes SET restricted=true WHERE id=%s',
+                                (target,),
+                            )
+                finally:
+                    release.set()
+
+            async def send_confirm():
+                transport = httpx.ASGITransport(app=module.app)
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url='https://fixture.invalid',
+                    headers=headers,
+                ) as client:
+                    return await client.post(
+                        '/api/knowledge/adoptions/confirm', json=body,
+                    )
+
+            mutator = threading.Thread(target=mutate)
+            mutator.start()
+            with patch.object(
+                adoption, 'upload_note_object', side_effect=racing_upload,
+            ):
+                response = asyncio.run(send_confirm())
+            mutator.join(15)
+            self.assertFalse(mutator.is_alive())
+            self.assertEqual(response.status_code, 403)
+            payload = response.json()
+            self.assertEqual(
+                payload.get('detail'),
+                (
+                    'Live access to every supporting source is required'
+                    if kind == 'source'
+                    else 'Live write permission on target note is required'
+                ),
+            )
+            self.assertNotIn('Access changed; retry request', response.text)
+            self.assertEqual(response.headers['cache-control'], 'no-store')
+            for marker in forbidden:
+                self.assertNotIn(marker, response.text)
+            self.assertEqual(self.snapshot(), baseline_snapshot)
+            self.assertEqual(self.objects, baseline_objects)
+
+    def test_http_mid_staging_source_revocation_returns_sanitized_403(self):
+        self._http_mid_staging_permission_loss('source')
+
+    def test_http_mid_staging_target_write_loss_returns_sanitized_403(self):
+        self._http_mid_staging_permission_loss('target')
 
 
 if __name__ == '__main__':
