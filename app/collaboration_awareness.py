@@ -169,7 +169,7 @@ def _validate_display_name(value: Any) -> str:
         if 0x202A <= codepoint <= 0x202E or 0x2066 <= codepoint <= 0x2069:
             raise AwarenessError("invalid_message")
     cleaned = value.strip(" ")
-    if not cleaned or len(cleaned) > MAX_DISPLAY_NAME_CHARS:
+    if not cleaned or cleaned.isspace() or len(cleaned) > MAX_DISPLAY_NAME_CHARS:
         raise AwarenessError("invalid_message")
     if "@" in cleaned:
         raise AwarenessError("invalid_message")
