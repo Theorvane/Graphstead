@@ -2400,10 +2400,13 @@ try {
         await page.locator(".db-conflict-banner").waitFor();
         const createBtn = page.locator(".db-inspector .db-create-page-btn");
         assert.equal(await createBtn.isDisabled(), true, `${field}: Create wiki page disabled while conflicted`);
+        const retryBtn = page.locator(".db-inspector .db-cell-retry").first();
+        assert.equal(await retryBtn.isDisabled(), true, `${field}: Retry disabled while conflicted`);
+        await input.press("Enter");
         await page.waitForTimeout(250);
         const puts = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r2"));
         const opens = fixture.mutations.filter((m) => m.path.endsWith("/rows/r2/open-page"));
-        assert.equal(puts.length, 1, `${field}: zero extra PUT while conflicted`);
+        assert.equal(puts.length, 1, `${field}: zero extra PUT on Enter/Retry while conflicted`);
         assert.equal(opens.length, 0, `${field}: zero open-page POST while conflicted`);
         const curVal = field === "title" ? target.title : target.values.note;
         assert.equal(curVal, "Concurrent", `${field}: Concurrent preserved`);

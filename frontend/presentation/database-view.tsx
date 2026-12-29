@@ -539,7 +539,7 @@ function CellEditor({
               return;
             }
             e.preventDefault();
-            void commitDraft();
+            if (!hasConflict && !conflictedRef.current) void commitDraft();
           } else if (e.key === "Escape") {
             clearToServer();
           }
@@ -562,7 +562,12 @@ function CellEditor({
       {status === "rejected" && (
         <span className="db-cell-error" role="alert">
           {error}{" "}
-          <button type="button" className="db-cell-retry" onClick={() => void commitDraft()}>
+          <button
+            type="button"
+            className="db-cell-retry"
+            disabled={hasConflict || conflictedRef.current}
+            onClick={() => void commitDraft()}
+          >
             {t("database.retry")}
           </button>
         </span>
@@ -668,8 +673,8 @@ function TitleEditor({
     setError(result.message || t("errors.requestFailed"));
     return result;
   }
-  function commit(fromFlush = false): Promise<boolean> {
-    if (fromFlush && (hasConflict || conflictedRef.current)) return Promise.resolve(false);
+  function commit(): Promise<boolean> {
+    if (hasConflict || conflictedRef.current) return Promise.resolve(false);
     if (inFlight.current) {
       const trimmed = latestDraftRef.current.trim();
       if (inFlightTitleRef.current !== null && trimmed === inFlightTitleRef.current) {
@@ -706,7 +711,7 @@ function TitleEditor({
     inFlight.current = pending;
     return pending;
   }
-  useCommitRegistration(registry, commitKey ?? "", () => commit(true));
+  useCommitRegistration(registry, commitKey ?? "", () => commit());
 
   return (
     <div className="db-title-editor" data-save-state={status}>
@@ -737,7 +742,7 @@ function TitleEditor({
               return;
             }
             e.preventDefault();
-            void commit();
+            if (!hasConflict && !conflictedRef.current) void commit();
           } else if (e.key === "Escape") {
             conflictedRef.current = false;
             setDraft(row.title);
@@ -761,7 +766,12 @@ function TitleEditor({
       {status === "rejected" && (
         <span className="db-cell-error" role="alert">
           {error}{" "}
-          <button type="button" className="db-cell-retry" onClick={() => void commit()}>
+          <button
+            type="button"
+            className="db-cell-retry"
+            disabled={hasConflict || conflictedRef.current}
+            onClick={() => void commit()}
+          >
             {t("database.retry")}
           </button>
         </span>
