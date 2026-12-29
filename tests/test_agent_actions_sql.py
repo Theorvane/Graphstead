@@ -475,6 +475,7 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
             dbrow = c.execute("SELECT * FROM workspace_databases WHERE workspace_id=%s AND name='Projects'", (DEFAULT,)).fetchone()
         db_id = str(dbrow['id'])
         self.assertEqual(self.count('database_rows', 'database_id=%s', (db_id,)), 0)
+        self.assertEqual((int(dbrow['rev']), int(dbrow['content_rev'])), (1, 1))
         # add property
         with self.db() as c:
             stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
@@ -487,8 +488,9 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
         res = self.approve(sid, ref, detail['review_token'])
         self.assertEqual(res.status_code, 200, res.text)
         with self.db() as c:
-            d = c.execute('SELECT properties FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            d = c.execute('SELECT properties, rev, content_rev FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
             self.assertEqual(len(d['properties']), 8)
+            self.assertEqual((int(d['rev']), int(d['content_rev'])), (2, 1))
             stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
         # create row with values preserving false and zero
         ref = self.propose(sid, 'create_database_row', dict(
@@ -509,9 +511,12 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
         with self.db() as c:
             r = c.execute('SELECT * FROM database_rows WHERE database_id=%s', (db_id,)).fetchone()
             row_id = str(r['id'])
+            self.assertEqual(int(r['rev']), 1)
             self.assertEqual(r['values']['count'], 0)
             self.assertIs(r['values']['flag'], False)
             self.assertEqual(int(r['position']), 0)
+            dbrow = c.execute('SELECT rev, content_rev FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            self.assertEqual(int(dbrow['content_rev']), 2)
             stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
             row_stamp = agent_actions._row_stamp(r)
         # update row clears url, keeps false/zero
@@ -526,10 +531,13 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
         self.assertEqual(res.status_code, 200, res.text)
         with self.db() as c:
             r = c.execute('SELECT * FROM database_rows WHERE id=%s', (row_id,)).fetchone()
+            self.assertEqual(int(r['rev']), 2)
             self.assertNotIn('url', r['values'])
             self.assertEqual(r['values']['count'], 0)
             self.assertIs(r['values']['flag'], False)
             self.assertEqual(r['values']['tags'], [])
+            dbrow = c.execute('SELECT rev, content_rev FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            self.assertEqual((int(dbrow['rev']), int(dbrow['content_rev'])), (2, 3))
             stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
             row_stamp = agent_actions._row_stamp(r)
         # delete row leaves linked page and other rows
@@ -538,6 +546,7 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
             r = c.execute('SELECT * FROM database_rows WHERE id=%s', (row_id,)).fetchone()
             c.execute("UPDATE database_rows SET note_id=%s, updated=now() WHERE id=%s", (linked, row_id))
             r = c.execute('SELECT * FROM database_rows WHERE id=%s', (row_id,)).fetchone()
+            before_delete = c.execute('SELECT content_rev, updated FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
             row_stamp = agent_actions._row_stamp(r)
             stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
         ref = self.propose(sid, 'delete_database_row', dict(
@@ -550,6 +559,9 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
         self.assertEqual(self.count('database_rows', 'id=%s', (row_id,)), 0)
         with self.db() as c:
             self.assertIsNotNone(c.execute('SELECT id FROM notes WHERE id=%s AND NOT deleted', (linked,)).fetchone())
+            after_delete = c.execute('SELECT content_rev, updated FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            self.assertEqual(int(after_delete['content_rev']), int(before_delete['content_rev']) + 1)
+            self.assertGreaterEqual(after_delete['updated'], before_delete['updated'])
         # stale schema/row denials direct
         with self.db() as c:
             scope = AccessScope(Principal(self.owner_id, DEFAULT))
