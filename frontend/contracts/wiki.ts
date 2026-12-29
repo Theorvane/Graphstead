@@ -722,6 +722,75 @@ export interface AwarenessSettings {
 export interface AwarenessSettingsUpdate {
   opt_out: boolean;
 }
+export interface AdoptionPreviewSource {
+  note_id: string;
+  title: string;
+  revision: number;
+  /** Only accessible inherited sources may be rendered; hidden entries are ignored. */
+  accessible?: boolean;
+  restricted?: boolean;
+}
+export interface AdoptionPreviewSourcePrecondition {
+  note_id: string;
+  revision: number;
+  body_sha256: string;
+}
+export type AdoptionPreviewMode = "append" | "replace_body";
+export interface AdoptionPreviewProposal {
+  workspace_id: string;
+  derived_artifact_id: string;
+  derived_artifact_version: number;
+  derived_payload_sha256: string;
+  generator_version: string;
+  rule_version: string;
+  schema_version: string;
+  canonical_target_note_id: string;
+  expected_target_revision?: number;
+  expected_revision?: number;
+  expected_target_body_sha256: string;
+  expected_manual_annotations_rev: number;
+  mode: AdoptionPreviewMode;
+  proposed_body_sha256: string;
+  unified_diff: string;
+  diff_sha256: string;
+  preserves_bom: boolean;
+  line_ending: string;
+  ends_with_newline: boolean;
+  source_preconditions: AdoptionPreviewSourcePrecondition[];
+  required_access_version: number;
+  manual_annotations_untouched: boolean;
+  requires_human_confirmation: boolean;
+  automatic_write_allowed: boolean;
+  sharing_policy_gate_pending: boolean;
+  execution_status: string;
+  proposal_digest?: string;
+  confirmation_digest?: string;
+}
+export interface AdoptionPreviewResponse {
+  proposal: AdoptionPreviewProposal;
+  accessible_sources?: AdoptionPreviewSource[];
+  canonical_markdown?: string;
+  proposed_markdown?: string;
+  target_title?: string;
+  manual_annotations?: ManualAnnotations;
+}
+export interface AdoptionConfirmRequest {
+  derived_artifact_id: string;
+  derived_artifact_version: number;
+  canonical_target_note_id: string;
+  expected_revision: number;
+  confirmation_digest: string;
+  mode: AdoptionPreviewMode;
+  human_confirmed: true;
+  auto_apply: false;
+  modify_manual_annotations: false;
+}
+export interface AdoptionConfirmResult {
+  status?: string;
+  execution_status?: string;
+  proposal_digest?: string;
+  confirmation_digest?: string;
+}
 export interface IssuedMcpToken {
   id: string;
   token: string;
