@@ -52,7 +52,7 @@ const notes = saved && Array.isArray(saved.notes) ? saved.notes : initial;
 const pending = [];
 window.fixture = {
   notes, pending, calls: [], savedEdits: 0, writePuts: 0,
-  holdPermissions: false, pendingPermissions: [],
+  holdPermissions: false, pendingPermissions: [], permissionOverride: null,
   role: params.get("role") || "owner",
   authenticated: params.get("auth") !== "0",
   write: params.get("write") !== "0",
@@ -60,6 +60,7 @@ window.fixture = {
   permStatus: 0,
   setWrite(value) { this.write = Boolean(value); window.dispatchEvent(new Event("focus")); },
   setPermStatus(value) { this.permStatus = value; window.dispatchEvent(new Event("focus")); },
+  setPermissionOverride(value) { this.permissionOverride = value; window.dispatchEvent(new Event("focus")); },
   persist() { try { sessionStorage.setItem(STORAGE, JSON.stringify({ notes })); } catch {} },
   body(id) { return notes.find(n => n.id === id)?.body; }
 };
@@ -114,6 +115,7 @@ const api = (path, options) => {
   if (path.endsWith("/permissions")) {
     const id = path.split("/")[2];
     if (window.fixture.permStatus) return Promise.reject(Object.assign(new Error("Denied"), { status: window.fixture.permStatus }));
+    if (window.fixture.permissionOverride) return Promise.resolve(window.fixture.permissionOverride);
     if (window.fixture.holdPermissions) {
       return new Promise((resolve, reject) => {
         const entry = {
@@ -281,11 +283,20 @@ try {
     await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await page.waitForTimeout(180);
   }
+  async function waitLegacyEditorReady() {
+    await page.waitForFunction(() => {
+      const active = document.activeElement;
+      return (
+        active instanceof HTMLElement &&
+        active.matches('#blocks .blk.edit [contenteditable="true"]') &&
+        active.classList.contains("ProseMirror") &&
+        Boolean(active.closest(".block-editor-session"))
+      );
+    });
+  }
   async function openLegacyEditor(index = 0) {
     await page.locator("#blocks .blk").nth(index).locator("[data-block-body]").click();
-    await page.waitForSelector('#blocks .blk.edit [contenteditable="true"]');
-    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-    await page.waitForTimeout(120);
+    await waitLegacyEditorReady();
   }
   async function openMenu() {
     await page.locator('[aria-label="Page menu"]').first().click();
@@ -729,6 +740,97 @@ try {
       (await page.evaluate(() => window.fixture.writePuts)) === 0,
   );
 
+  await openFresh("blank");
+  await editor().click();
+  await page.keyboard.type("prefix");
+  await cdp.send("Input.imeSetComposition", { text: "하", selectionStart: 1, selectionEnd: 1 });
+  await page.evaluate(() => window.fixture.setWrite(false));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === true &&
+      document.querySelector("#blocks")?.textContent.includes("prefix") &&
+      !document.querySelector("#blocks")?.textContent.includes("하"),
+  );
+  check(
+    "IME composition write downgrade preserves committed prefix without unfinished Hangul",
+    (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0 &&
+      !(await page.locator("#blocks").textContent()).includes("하"),
+  );
+  await page.evaluate(() => window.fixture.setWrite(true));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === false &&
+      document.querySelector('#blocks [contenteditable="true"]')?.textContent === "prefix",
+  );
+  check(
+    "IME composition write recovery keeps prefix editable and dirty without writes",
+    (await raw()) === "prefix" &&
+      (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0 &&
+      (await page.locator('#blocks [contenteditable="true"]').textContent()) === "prefix",
+  );
+
+  await openFresh("blank");
+  await editor().click();
+  await page.keyboard.type("prefix");
+  await cdp.send("Input.imeSetComposition", { text: "하", selectionStart: 1, selectionEnd: 1 });
+  await page.evaluate(() => window.fixture.setPermStatus(500));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === true &&
+      document.querySelector("#blocks")?.textContent.includes("prefix") &&
+      !document.querySelector("#blocks")?.textContent.includes("하"),
+  );
+  check(
+    "IME composition transient 500 preserves committed prefix without unfinished Hangul",
+    (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0 &&
+      !(await page.locator("#blocks").textContent()).includes("하"),
+  );
+  await page.evaluate(() => window.fixture.setPermStatus(0));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === false &&
+      document.querySelector('#blocks [contenteditable="true"]')?.textContent === "prefix",
+  );
+  check(
+    "IME composition 500 recovery keeps prefix editable and dirty without writes",
+    (await raw()) === "prefix" &&
+      (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0 &&
+      (await page.locator('#blocks [contenteditable="true"]').textContent()) === "prefix",
+  );
+
+  await openFresh("blank");
+  await editor().click();
+  await page.keyboard.type("recent");
+  await page.evaluate(() => window.fixture.setPermissionOverride({ read: true, admin: false }));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === true &&
+      document.querySelectorAll('#blocks [contenteditable="true"]').length === 0 &&
+      document.querySelector("#blocks")?.textContent.includes("recent"),
+  );
+  check(
+    "invalid permission payload preserves committed typing in recoverable read-only mode",
+    (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0,
+  );
+  await page.evaluate(() => window.fixture.setPermissionOverride(null));
+  await page.waitForFunction(
+    () =>
+      document.querySelector("#note-title")?.readOnly === false &&
+      document.querySelector('#blocks [contenteditable="true"]')?.textContent === "recent",
+  );
+  check(
+    "valid recovery after invalid permission payload keeps recent editable and dirty without writes",
+    (await raw()) === "recent" &&
+      (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true" &&
+      (await page.evaluate(() => window.fixture.writePuts)) === 0 &&
+      (await page.locator('#blocks [contenteditable="true"]').textContent()) === "recent",
+  );
+
   // 12c. Superseded permission responses cannot undo a newer write-disabled refresh.
   await openFresh("alpha");
   await page.evaluate(() => {
@@ -798,9 +900,7 @@ try {
   await openLegacy("rowinsert");
   check("legacy row editor renders row blocks without mode tabs", await page.locator("#blocks .blk").count() === 1 && await page.locator(".m3-editor-modes").count() === 0);
   await page.locator(".addblk").click();
-  await page.waitForSelector('#blocks .blk.edit [contenteditable="true"]');
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  await page.waitForTimeout(120);
+  await waitLegacyEditorReady();
   await page.locator('#blocks .blk.edit [contenteditable="true"]').click();
   await page.keyboard.type("Added");
   await page.waitForFunction(() => window.wikiFlushBlock?.() === "First paragraph.\n\nAdded");
@@ -811,9 +911,7 @@ try {
   await openLegacy("rowpending");
   const blankRect = await page.locator("#blocks").boundingBox();
   await page.mouse.click(blankRect.x + blankRect.width - 12, blankRect.y + blankRect.height - 12);
-  await page.waitForSelector('#blocks .blk.edit [contenteditable="true"]');
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  await page.waitForTimeout(120);
+  await waitLegacyEditorReady();
   await page.locator('#blocks .blk.edit [contenteditable="true"]').click();
   await page.keyboard.type("Added");
   await page.waitForFunction(() => window.wikiFlushBlock?.() === "First paragraph.\n\nAdded");
@@ -828,10 +926,8 @@ try {
   const losslessSource = "\ufeffFirst Cafe\u0301.\r\n\r\nSecond.\r\n\r\n[[Third|별]]\r\n";
   await openLegacy("rowseamlossless");
   await page.getByRole("button", { name: "Add block below", exact: true }).first().click();
-  await page.waitForSelector('#blocks .blk.edit [contenteditable="true"]');
+  await waitLegacyEditorReady();
   check("legacy row gutter insertion is pending until input", (await raw()) === losslessSource);
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  await page.waitForTimeout(120);
   await page.locator('#blocks .blk.edit [contenteditable="true"]').click();
   await page.keyboard.type("Inserted");
   await page.waitForFunction(() => window.wikiFlushBlock?.().includes("Inserted"));

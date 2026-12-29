@@ -373,6 +373,7 @@ function RichSegmentEditor({
     };
 
     const onCompositionStart = () => {
+      sync(true);
       composingRef.current = true;
       root.current?.closest(".rich-segment")?.classList.add("is-composing");
     };

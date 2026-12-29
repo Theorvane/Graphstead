@@ -697,6 +697,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         if (!current()) return;
         const valid = validatePermissions(rawPerm, noteId);
         if (!valid || !valid.read) {
+          if (!valid && canEditNoteRef.current) window.wikiFlushBlock?.();
           setNoteAccess({ key, state: "error", perms: null });
           return;
         }
