@@ -1,14 +1,17 @@
+import type { AwarenessConnectionStatus } from "./awareness";
 import type { OfflineScope } from "./collaboration";
 
 export type OutboxScope = OfflineScope;
 
 export type CollaborationRole = "owner" | "editor" | "viewer";
 
-/** Explicit default-OFF feature flags. Awareness (#46) is strictly excluded. */
+/** Explicit default-OFF feature flags. Awareness (#46) remains ephemeral-only
+ * and never enters durable outbox persistence.
+ */
 export interface CollaborationFeatureFlags {
   readonly offlineOutboxEnabled: boolean;
   readonly multiTabLeaseEnabled: boolean;
-  readonly awarenessEnabled: false;
+  readonly awarenessEnabled: boolean;
 }
 
 export type FeatureGuardDenialCode =
@@ -28,11 +31,14 @@ export interface FeatureAccessContext {
   readonly consented: boolean;
 }
 
+export type AwarenessPublishContext = Pick<FeatureAccessContext, "role"> &
+  Partial<Pick<FeatureAccessContext, "writable">>;
+
 export interface CollaborationFeatureGuard {
   readonly flags: Readonly<CollaborationFeatureFlags>;
   canUseOfflineOutbox(context: FeatureAccessContext): FeatureGuardDecision;
   canEnqueueWrite(context: FeatureAccessContext): FeatureGuardDecision;
-  canPublishAwareness(context: Pick<FeatureAccessContext, "role">): FeatureGuardDecision;
+  canPublishAwareness(context: AwarenessPublishContext): FeatureGuardDecision;
   canUseMultiTabLease(): FeatureGuardDecision;
   assertWriteAllowed(context: FeatureAccessContext): void;
   assertAwarenessBlocked(context?: Pick<FeatureAccessContext, "role">): never;
@@ -129,7 +135,7 @@ export interface SyncStateSnapshot {
   readonly rejectedOperations: readonly RejectedOperationRecord[];
   readonly lastFailureCode: SyncFailureCode | null;
   readonly lastFailureReason: string | null;
-  readonly awareness: "disabled";
+  readonly awareness: AwarenessConnectionStatus;
   readonly halted: boolean;
 }
 
@@ -180,7 +186,8 @@ export type SyncStateEvent =
       readonly rejectedOperations?: readonly RejectedOperationRecord[];
     }
   | { readonly type: "permission_lost"; readonly reason: string }
-  | { readonly type: "storage_failed"; readonly reason: string };
+  | { readonly type: "storage_failed"; readonly reason: string }
+  | { readonly type: "awareness_status"; readonly status: AwarenessConnectionStatus };
 
 /** Persistent outbox storage port. Implementations MUST enforce authorization,
  * consent, strict scope isolation and bounded capacity before reading or writing.
