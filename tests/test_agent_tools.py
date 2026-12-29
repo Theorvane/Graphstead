@@ -1747,6 +1747,24 @@ class AgentTools(unittest.TestCase):
                         {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
                     ]
                 }),
+                ('role_colon_only_message', {
+                    'error': {'message': "Invalid role: 'tool' is not allowed as the first message."}
+                }),
+                ('role_equals_only_message', {
+                    'error': {'message': "role='tool' is not allowed as the first message."}
+                }),
+                ('role_colon_mixed_with_too_many_tools', {
+                    'error': [
+                        {'message': "Invalid role: 'tool' is not allowed as the first message."},
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                    ]
+                }),
+                ('role_equals_mixed_with_too_many_tools', {
+                    'error': [
+                        {'message': "role='tool' is not allowed as the first message."},
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                    ]
+                }),
                 ('unrecognized_json_key', {
                     'debug': 'Tools are not supported.'
                 }),
@@ -1799,6 +1817,9 @@ class AgentTools(unittest.TestCase):
             for err_label, err_bytes in (
                 ('definitive_400', unsupported),
                 ('definitive_400_period', unsupported_period),
+                ('definitive_400_with_user_role_sentence', json.dumps({
+                    'error': {'message': 'This model does not support tools. Use the user role instead.'}
+                }).encode()),
                 ('structured_tools_unsupported', structured_unsupported),
                 ('unsupported_parameter_tools', json.dumps({'error': {'code': 'unsupported_parameter', 'param': 'tools'}}).encode()),
                 ('split_error_same_obj_tools', json.dumps({'error': [
@@ -1847,10 +1868,26 @@ class AgentTools(unittest.TestCase):
         self.assertLessEqual(sum(len(c) + len(p) + len(m) for c, p, m in recs), 24)
         self.assertEqual(api._error_records(b'plain text failure'), [([], [], ['plain text failure'])])
         self.assertEqual(api._error_records(json.dumps({'debug': 'Tools are not supported.'}).encode()), [])
-        # Role-only plain text stays 1 POST too.
-        role_plain = b"The role 'tool' is not allowed as the first message."
-        self.assertEqual(
-            api._classify_http_error(400, role_plain, tool_payload, responses=True), 'request')
+        # Role-only plain text (space, colon, equals) stays 1 POST too.
+        for role_plain in (
+            b"The role 'tool' is not allowed as the first message.",
+            b"Invalid role: 'tool' is not allowed as the first message.",
+            b"role='tool' is not allowed as the first message.",
+        ):
+            self.assertEqual(
+                api._classify_http_error(400, role_plain, tool_payload, responses=True), 'request')
+        # 8,191 / 8,192 / 8,193-byte debug-only JSON containers never fall back to plain text.
+        prefix = '{"debug":"Tools are not supported.","padding":"'
+        suffix = '"}'
+        for total_len in (8191, 8192, 8193):
+            pad = 'x' * (total_len - len(prefix) - len(suffix))
+            blob_bytes = (prefix + pad + suffix).encode()
+            self.assertEqual(len(blob_bytes), total_len)
+            self.assertEqual(api._error_records(blob_bytes), [])
+            self.assertEqual(
+                api._classify_http_error(400, blob_bytes[:8192], tool_payload, responses=True), 'request')
+            self.assertEqual(
+                api._classify_http_error(400, blob_bytes[:8192], tool_payload, responses=False), 'request')
         # Explicit missing-model evidence beats free-text tool wording on both transports.
         ambiguous_cases = [
             ('model_not_found_with_tools_text', 'gpt-6.2-sol', 'one',

@@ -629,7 +629,7 @@ _NEGATED_OR_NESTED_RE = re.compile(
 
 
 _ROLE_RESTRICTION_RE = re.compile(
-    r'(?i)(?:\brole\s+[\'"`\u2018\u2019]?(?:tool|system|assistant|user|developer|function)[\'"`\u2018\u2019]?'
+    r'(?i)(?:\brole(?:\s*[:=]\s*|\s+)[\'"`\u2018\u2019]?(?:tool|system|assistant|user|developer|function)[\'"`\u2018\u2019]?'
     r'|\b(?:tool|system|assistant|user|developer|function)\s+role\b)'
 )
 
@@ -681,7 +681,7 @@ def _error_records(body_bytes):
                 visit(item, depth + 1)
 
     visit(data)
-    if not records and not isinstance(data, (dict, list)):
+    if not records and not isinstance(data, (dict, list)) and not raw.lstrip().startswith(('{', '[')):
         records.append(([], [], [raw[:480]]))
     return records
 
@@ -753,8 +753,9 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         if obj_negated_or_nested:
             continue
         if obj_allows_tool_match and any(
-            not _ROLE_RESTRICTION_RE.search(m) and _TOOL_UNSUPPORTED_RE.search(m)
+            not _ROLE_RESTRICTION_RE.search(clause) and _TOOL_UNSUPPORTED_RE.search(clause)
             for m in obj_msgs
+            for clause in re.split(r'[.;\n]+', m)
         ):
             record_rejects_tools = True
             break
