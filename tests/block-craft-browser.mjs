@@ -174,7 +174,7 @@ try {
         click(width === 390 ? '.drawer .account-strip button:first-child' : '#side .account-strip button:first-child');
         if (width === 390) key("Escape");
       }
-      act("hover", "--selector", baseline ? '.blk[data-t="p"]' : '#blocks .rich-segment .milkdown .editor');
+      act("hover", "--selector", baseline ? '.blk[data-t="p"]' : '#blocks .rich-segment .milkdown h1');
       if (!baseline) act("wait","--fn","!document.querySelector('#blocks')?.dataset.readonly && !!document.querySelector('#blocks .rich-segment [contenteditable=\"true\"]')");
       check(`${width} ${theme} document stays within viewport`, read('document.documentElement.scrollWidth <= innerWidth'));
       const capture = act("screenshot");
@@ -195,7 +195,7 @@ try {
         } else {
           measure('#blocks .rich-segment .milkdown .editor');
         }
-        click(baseline ? '.blk[data-t="p"] [data-block-body]' : '#blocks .rich-segment .milkdown .editor'); wait('[contenteditable="true"]');
+        click(baseline ? '.blk[data-t="p"] [data-block-body]' : '#blocks .rich-segment .milkdown h1'); wait('[contenteditable="true"]');
         key("Meta+A"); type("/");
         act("wait", "--selector", '.block-command-option');
         check(`${width} ${theme} slash has descriptive grouped options`, read('document.querySelectorAll(".block-command-heading").length===3 && [...document.querySelectorAll(".block-command-option")].every(n=>n.querySelector("svg")&&n.querySelector("small")?.textContent.length>8)'));
