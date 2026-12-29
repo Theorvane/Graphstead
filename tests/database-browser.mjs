@@ -1,0 +1,2976 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { join, basename } from "node:path";
+import { existsSync } from "node:fs";
+import { navigationFixture } from "./navigation-fixture.mjs";
+
+const { chromium } = createRequire(import.meta.url)("playwright-core");
+const distDir = process.argv[2] || "frontend/dist";
+const OPTION_COLORS = ["gray", "blue", "green", "yellow", "red", "purple", "pink", "orange"];
+const VIEW_NAMES = {
+  ko: { table: "표", board: "보드", gallery: "갤러리", list: "목록", calendar: "캘린더" },
+  en: { table: "Table", board: "Board", gallery: "Gallery", list: "List", calendar: "Calendar" },
+};
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+function isRealDate(value) {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(value);
+  if (!match) return false;
+  const y = Number(match[1]);
+  const m = Number(match[2]);
+  const d = Number(match[3]);
+  if (y < 1 || m < 1 || m > 12) return false;
+  const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+  const days = m === 2 ? (leap ? 29 : 28) : m === 4 || m === 6 || m === 9 || m === 11 ? 30 : 31;
+  return d >= 1 && d <= days;
+}
+
+function createFixture(options = {}) {
+  const role = options.role || "owner";
+  const mutations = [];
+  const queries = [];
+  const noteWrites = [];
+  const nav = navigationFixture();
+  const notes = new Map();
+  const linkCounter = { n: 1 };
+  notes.set("a", {
+    id: "a",
+    workspace_id: "w",
+    title: "Page a",
+    body: "# Fixture a\n\nOriginal note body.",
+    rev: 3,
+    indexed: 3,
+    updated: "2026-01-01T00:00:00Z",
+  });
+  notes.set("n-linked", {
+    id: "n-linked",
+    workspace_id: "w",
+    title: "Kickoff page",
+    body: "## Roadmap\n\nLinked page body.",
+    rev: 2,
+    indexed: 2,
+    updated: "2026-01-01T00:00:00Z",
+  });
+
+  const templates = {
+    en: {
+      tasks: {
+        icon: "i:check",
+        default_view: "board",
+        properties: [
+          { id: "status", name: "Status", type: "select", options: [{ value: "Todo", color: "gray" }, { value: "Doing", color: "blue" }, { value: "Done", color: "green" }] },
+          { id: "due", name: "Due", type: "date" },
+        ],
+        samples: [
+          { title: "Sample task", icon: "i:check", values: { status: "Todo" } },
+          { title: "Second sample", icon: "i:check", values: { status: "Done" } },
+        ],
+      },
+      wiki_hub: {
+        icon: "i:book",
+        default_view: "gallery",
+        properties: [
+          { id: "category", name: "Category", type: "select", options: [{ value: "Concept", color: "purple" }, { value: "Guide", color: "blue" }] },
+          { id: "tags", name: "Tags", type: "multi_select", options: [{ value: "RAG", color: "blue" }, { value: "Wiki", color: "purple" }] },
+        ],
+        samples: [{ title: "Sample hub", icon: "i:spark", cover: "gradient-ocean", values: { category: "Guide", tags: ["RAG"] } }],
+      },
+      blank: {
+        icon: "i:table",
+        default_view: "table",
+        properties: [
+          { id: "status", name: "Status", type: "select", options: [{ value: "Todo", color: "gray" }, { value: "Done", color: "green" }] },
+        ],
+        samples: [],
+      },
+    },
+    ko: {
+      tasks: {
+        icon: "i:check",
+        default_view: "board",
+        properties: [
+          { id: "status", name: "상태", type: "select", options: [{ value: "할 일", color: "gray" }, { value: "진행 중", color: "blue" }, { value: "완료", color: "green" }] },
+          { id: "due", name: "마감일", type: "date" },
+        ],
+        samples: [{ title: "예시 작업", icon: "i:check", values: { status: "할 일" } }],
+      },
+      wiki_hub: {
+        icon: "i:book",
+        default_view: "gallery",
+        properties: [
+          { id: "category", name: "분류", type: "select", options: [{ value: "개념", color: "purple" }, { value: "가이드", color: "blue" }] },
+        ],
+        samples: [{ title: "예시 허브", icon: "i:spark", cover: "gradient-ocean", values: { category: "가이드" } }],
+      },
+      blank: {
+        icon: "i:table",
+        default_view: "table",
+        properties: [{ id: "status", name: "상태", type: "select", options: [{ value: "할 일", color: "gray" }] }],
+        samples: [],
+      },
+    },
+  };
+
+  function makeDb(spec) {
+    return {
+      id: spec.id,
+      name: spec.name,
+      icon: spec.icon || "i:table",
+      description: spec.description || "",
+      properties: clone(spec.properties || []),
+      default_view: spec.default_view || "table",
+      views: clone(spec.views || []),
+      default_view_id: spec.default_view_id ?? null,
+      rev: spec.rev ?? 1,
+      content_rev: spec.content_rev ?? 1,
+      created: "2026-01-01T00:00:00Z",
+      updated: "2026-01-01T00:00:00Z",
+      rows: [],
+    };
+  }
+  function addRow(db, spec, index) {
+    db.rows.push({
+      id: spec.id,
+      database_id: db.id,
+      note_id: spec.note_id ?? null,
+      restricted: Boolean(spec.restricted),
+      title: spec.title,
+      icon: spec.icon || "",
+      cover: spec.cover || "",
+      values: clone(spec.values || {}),
+      position: index,
+      rev: spec.rev ?? 1,
+      created: spec.created || "2026-01-01T00:00:00Z",
+      updated: spec.updated || "2026-01-01T00:00:00Z",
+    });
+  }
+
+  const dbs = new Map();
+  const db1Props = [
+    { id: "status", name: "Status", type: "select", options: [{ value: "Todo", color: "gray" }, { value: "Doing", color: "blue" }, { value: "Done", color: "green" }] },
+    { id: "due", name: "Due", type: "date" },
+    { id: "points", name: "Points", type: "number" },
+    { id: "done", name: "Done", type: "checkbox" },
+    { id: "tags", name: "Tags", type: "multi_select", options: [{ value: "RAG", color: "blue" }, { value: "Wiki", color: "purple" }] },
+    { id: "link", name: "Link", type: "url" },
+    { id: "note", name: "Note", type: "text" },
+  ];
+  if (options.koProps) {
+    const names = { status: "상태", due: "마감일", points: "점수", done: "완료", tags: "태그", link: "링크", note: "메모" };
+    for (const p of db1Props) p.name = names[p.id] || p.name;
+  }
+  const db1 = makeDb({ id: "db1", name: "Roadmap", icon: "i:table", description: "Offline fixture roadmap", properties: db1Props, default_view: "table" });
+  const db1Rows = [
+    { id: "r1", title: "Kickoff", icon: "i:spark", due: "2024-02-29", status: "Todo", tags: ["RAG"], points: 3, done: false, link: "https://example.invalid/kickoff", note: "Alpha", note_id: "n-linked" },
+    { id: "r2", title: "Review", status: "Doing", due: "2024-03-05", tags: ["Wiki"], points: 5, done: true, note: "Beta" },
+    { id: "r3", title: "Undated row", note: "Gamma", points: 0, done: false },
+    { id: "r4", title: "Legacy status row", status: "Legacy option", due: "2024-02-29", note: "Delta" },
+    { id: "r5", title: "Restricted link row", note: "Hidden", note_id: "note-restricted", restricted: true },
+    { id: "r6", title: "Leap extra", status: "Done", due: "2024-02-29", note: "Epsilon" },
+  ];
+  for (const spec of db1Rows) {
+    const values = {};
+    for (const p of db1Props) if (spec[p.id] !== undefined) values[p.id] = spec[p.id];
+    addRow(db1, { ...spec, values }, db1.rows.length);
+  }
+  dbs.set("db1", db1);
+
+  const db2Props = [
+    { id: "status", name: "Status", type: "select", options: [{ value: "Todo", color: "gray" }, { value: "Done", color: "green" }] },
+    { id: "note", name: "Note", type: "text" },
+  ];
+  const db2 = makeDb({ id: "db2", name: "Big table", icon: "i:table", properties: db2Props, default_view: "table" });
+  for (let i = 1; i <= 520; i++) {
+    addRow(
+      db2,
+      {
+        id: `b${i}`,
+        title: i === 501 ? "Needle row 501" : `Row ${i}`,
+        values: { status: i % 3 === 0 ? "Done" : "Todo", note: i === 501 ? "Search target needle" : `note ${i}` },
+      },
+      db2.rows.length,
+    );
+  }
+  dbs.set("db2", db2);
+
+  if (options.manyDbs) {
+    for (let i = 1; i <= 105; i++) {
+      const id = `many${i}`;
+      const db = makeDb({ id, name: `Many DB ${String(i).padStart(3, "0")}`, icon: "i:table", properties: [{ id: "note", name: "Note", type: "text" }], default_view: "table" });
+      dbs.set(id, db);
+    }
+  }
+
+  const controls = { failNextRowPut: null, failNextCreate: null };
+
+  function formatViews(db, lang) {
+    if (db.views.length > 0) {
+      const defaultId =
+        db.default_view_id && db.views.some((v) => v.id === db.default_view_id)
+          ? db.default_view_id
+          : (db.views.find((v) => v.kind === db.default_view)?.id ?? db.views[0].id);
+      return { views: clone(db.views), defaultId };
+    }
+    const views = ["table", "board", "gallery", "list"].map((kind) => ({
+      id: `legacy-${kind}`,
+      name: VIEW_NAMES[lang][kind],
+      kind,
+      visible_properties: db.properties.map((p) => p.id),
+      widths: {},
+      filters: [],
+      sorts: [],
+      group_by: null,
+      date_property_id: null,
+    }));
+    const defaultId = `legacy-${db.default_view}`;
+    return { views, defaultId };
+  }
+  function formatDb(db, lang) {
+    const { views, defaultId } = formatViews(db, lang);
+    const chosen = views.find((v) => v.id === defaultId);
+    return {
+      id: db.id,
+      workspace_id: "w",
+      name: db.name,
+      icon: db.icon,
+      description: db.description,
+      properties: clone(db.properties),
+      default_view: db.default_view,
+      default_view_id: defaultId,
+      default_view_kind: chosen?.kind || "table",
+      views: clone(views),
+      rev: db.rev,
+      content_rev: db.content_rev,
+      row_count: db.rows.length,
+      created: db.created,
+      updated: db.updated,
+    };
+  }
+  function formatRow(row, db) {
+    const values = {};
+    for (const p of db.properties) if (row.values[p.id] !== undefined) values[p.id] = clone(row.values[p.id]);
+    return {
+      id: row.id,
+      database_id: db.id,
+      note_id: row.restricted ? null : row.note_id,
+      title: row.title,
+      icon: row.icon,
+      cover: row.cover,
+      values,
+      position: row.position,
+      rev: row.rev,
+      created: row.created,
+      updated: row.updated,
+    };
+  }
+  function validateCell(prop, value) {
+    if (prop.type === "checkbox") {
+      if (typeof value !== "boolean") throw new Error("Checkbox requires a real boolean");
+      return value;
+    }
+    if (prop.type === "number") {
+      if (typeof value === "boolean" || typeof value !== "number" || !Number.isFinite(value)) throw new Error("Number requires a numeric value");
+      return value;
+    }
+    if (prop.type === "multi_select") {
+      if (!Array.isArray(value) || value.length > 20) throw new Error("Invalid multi_select value");
+      const seen = new Set();
+      const opts = new Set((prop.options || []).map((o) => o.value));
+      for (const item of value) {
+        if (typeof item !== "string" || !item || item !== item.trim() || item.length > 60 || seen.has(item)) throw new Error("Invalid multi_select item");
+        if (opts.size && !opts.has(item)) throw new Error("Unknown select option");
+        seen.add(item);
+      }
+      return value;
+    }
+    if (typeof value !== "string") throw new Error("Value requires a string");
+    if (!value || value !== value.trim() || value.length > 300) throw new Error("Invalid value");
+    if (prop.type === "date") {
+      if (!isRealDate(value)) throw new Error("Invalid date");
+      return value;
+    }
+    if (prop.type === "url") {
+      if (!/^https?:\/\//i.test(value) || /\s/.test(value)) throw new Error("Invalid url");
+      const parsed = new URL(value);
+      if (!parsed.hostname || parsed.username || parsed.password) throw new Error("Invalid url");
+      return value;
+    }
+    if (prop.type === "select") {
+      if (value.length > 60) throw new Error("Invalid select value");
+      const opts = new Set((prop.options || []).map((o) => o.value));
+      if (opts.size && !opts.has(value)) throw new Error("Unknown select option");
+      return value;
+    }
+    return value;
+  }
+  function validateCellPatch(db, values) {
+    if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error("Row values must be an object");
+    const changes = {};
+    for (const [key, value] of Object.entries(values)) {
+      const prop = db.properties.find((p) => p.id === key);
+      if (!prop) throw new Error(`Unknown property id: ${key}`);
+      changes[key] = value === null ? null : validateCell(prop, value);
+    }
+    return changes;
+  }
+  function rowTitle(raw, current) {
+    if (raw === undefined || raw === null || raw === "") return current ?? "Untitled";
+    if (typeof raw !== "string") throw new Error("Invalid row title");
+    const trimmed = raw.trim();
+    if (trimmed.length < 1 || trimmed.length > 200) throw new Error("Row title requires 1–200 characters");
+    return trimmed;
+  }
+  function rowSearchText(db, row) {
+    const parts = [row.title];
+    for (const prop of db.properties) {
+      const value = row.values[prop.id];
+      if (value === undefined || value === null) continue;
+      if (Array.isArray(value)) parts.push(...value.map(String));
+      else parts.push(String(value));
+    }
+    return parts.join(" ").toLowerCase();
+  }
+  function fieldValue(db, row, ref) {
+    if (ref.kind === "builtin") {
+      if (ref.name === "title") return row.title;
+      if (ref.name === "position") return row.position;
+      if (ref.name === "created") return row.created.slice(0, 10);
+      if (ref.name === "updated") return row.updated.slice(0, 10);
+      return undefined;
+    }
+    return row.values[ref.id];
+  }
+  function fieldTypeFor(db, ref) {
+    if (ref.kind === "builtin") return ref.name;
+    return db.properties.find((p) => p.id === ref.id)?.type || "text";
+  }
+  function clauseMatches(db, row, clause) {
+    const value = fieldValue(db, row, clause.field);
+    const type = fieldTypeFor(db, clause.field);
+    const text = value === undefined || value === null ? "" : Array.isArray(value) ? value.join(", ") : String(value);
+    const cmp = () => {
+      if (type === "number" || type === "position") return Number(value);
+      return text;
+    };
+    switch (clause.op) {
+      case "is_empty":
+        return value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0);
+      case "is_not_empty":
+        return !(value === undefined || value === null || value === "" || (Array.isArray(value) && value.length === 0));
+      case "contains":
+        return text.toLowerCase().includes(String(clause.value).toLowerCase());
+      case "equals":
+        return typeof value === "boolean" ? value === clause.value : cmp() === (type === "number" || type === "position" ? Number(clause.value) : String(clause.value));
+      case "not_equals":
+        return typeof value === "boolean" ? value !== clause.value : cmp() !== (type === "number" || type === "position" ? Number(clause.value) : String(clause.value));
+      case "gt":
+        return cmp() > (type === "number" || type === "position" ? Number(clause.value) : String(clause.value));
+      case "gte":
+        return cmp() >= (type === "number" || type === "position" ? Number(clause.value) : String(clause.value));
+      case "lt":
+        return cmp() < (type === "number" || type === "position" ? Number(clause.value) : String(clause.value));
+      case "lte":
+        return cmp() <= (type === "number" || type === "position" ? Number(clause.value) : String(clause.value));
+      case "between": {
+        const pair = Array.isArray(clause.value) ? clause.value : [clause.value, clause.value];
+        const v = cmp();
+        const compare = (a) => (type === "number" || type === "position" ? v >= Number(a) : v >= String(a));
+        const compare2 = (a) => (type === "number" || type === "position" ? v <= Number(a) : v <= String(a));
+        return compare(pair[0]) && compare2(pair[1]);
+      }
+      case "in":
+        return Array.isArray(clause.value) && clause.value.includes(String(value));
+      case "any":
+        return Array.isArray(clause.value) && Array.isArray(value) && clause.value.some((v) => value.includes(v));
+      case "all":
+        return Array.isArray(clause.value) && Array.isArray(value) && clause.value.every((v) => value.includes(v));
+      default:
+        return true;
+    }
+  }
+  function groupKeyFor(db, row, groupBy) {
+    const prop = db.properties.find((p) => p.id === groupBy);
+    if (!prop) return null;
+    const value = row.values[groupBy];
+    if (prop.type === "checkbox") return typeof value === "boolean" ? value : null;
+    return typeof value === "string" ? value : null;
+  }
+  function runQuery(db, body, lang) {
+    let rows = db.rows.slice();
+    const q = typeof body.q === "string" ? body.q.trim().toLowerCase() : "";
+    if (q) rows = rows.filter((row) => rowSearchText(db, row).includes(q));
+    const filterObj = body.filters;
+    const clauses = Array.isArray(filterObj) ? filterObj : filterObj?.clauses || [];
+    const match = filterObj?.match || body.filter_match || "and";
+    if (clauses.length > 0) {
+      rows = rows.filter((row) =>
+        match === "or" ? clauses.some((clause) => clauseMatches(db, row, clause)) : clauses.every((clause) => clauseMatches(db, row, clause)),
+      );
+    }
+    if (body.undated_only && body.date_property_id) {
+      const dp = body.date_property_id;
+      rows = rows.filter((row) => {
+        const val = row.values[dp];
+        return !(typeof val === "string" && /^\d{4}-\d{2}-\d{2}$/.test(val));
+      });
+    } else if ((body.date_from || body.date_to) && body.date_property_id) {
+      const dp = body.date_property_id;
+      rows = rows.filter((row) => {
+        const val = row.values[dp];
+        if (typeof val !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(val)) return false;
+        if (body.date_from && val < body.date_from) return false;
+        if (body.date_to && val > body.date_to) return false;
+        return true;
+      });
+    }
+    let group_totals = [];
+    if (body.group_by) {
+      const map = new Map();
+      for (const row of rows) {
+        const key = groupKeyFor(db, row, body.group_by);
+        const token = key === null ? "null" : typeof key === "boolean" ? `b:${key}` : `s:${key}`;
+        const entry = map.get(token) || { key, count: 0 };
+        entry.count += 1;
+        map.set(token, entry);
+      }
+      group_totals = [...map.values()].sort((a, b) => {
+        const ka = a.key === null ? "\uffff" : String(a.key);
+        const kb = b.key === null ? "\uffff" : String(b.key);
+        return ka < kb ? -1 : ka > kb ? 1 : 0;
+      });
+    }
+    if (Object.prototype.hasOwnProperty.call(body, "group_key") && body.group_by) {
+      rows = rows.filter((row) => {
+        const key = groupKeyFor(db, row, body.group_by);
+        return key === body.group_key;
+      });
+    }
+    const sorts = Array.isArray(body.sorts) ? body.sorts : [];
+    rows.sort((a, b) => {
+      for (const sort of sorts) {
+        const va = fieldValue(db, a, sort.field);
+        const vb = fieldValue(db, b, sort.field);
+        const aNull = va === undefined || va === null;
+        const bNull = vb === undefined || vb === null;
+        if (aNull && bNull) continue;
+        if (aNull) return 1;
+        if (bNull) return -1;
+        if (va === vb) continue;
+        const cmp = va < vb ? -1 : 1;
+        return sort.direction === "desc" ? -cmp : cmp;
+      }
+      return a.position - b.position || a.id.localeCompare(b.id);
+    });
+    const page = Number(body.page || 1);
+    const limit = Number(body.limit || 50);
+    const offset = (page - 1) * limit;
+    const pageRows = rows.slice(offset, offset + limit);
+    return {
+      database: formatDb(db, lang),
+      rows: pageRows.map((row) => formatRow(row, db)),
+      page,
+      page_size: limit,
+      limit,
+      row_count: db.rows.length,
+      matched_count: rows.length,
+      has_more: offset + pageRows.length < rows.length,
+      group_totals,
+      rev: db.rev,
+      content_rev: db.content_rev,
+    };
+  }
+
+  function validateViews(views, props, lang) {
+    if (!Array.isArray(views) || views.length > 20) throw new Error("Views must be a list of at most 20 views");
+    const propIds = new Set(props.map((p) => p.id));
+    const ids = new Set();
+    return views.map((raw) => {
+      if (!raw || typeof raw !== "object") throw new Error("Invalid view");
+      if (typeof raw.id !== "string" || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(raw.id) || raw.id.startsWith("legacy-") || ids.has(raw.id)) throw new Error("Invalid or duplicate view id");
+      ids.add(raw.id);
+      if (!["table", "board", "gallery", "list", "calendar"].includes(raw.kind)) throw new Error("Invalid view kind");
+      const name = String(raw.name ?? VIEW_NAMES[lang][raw.kind]).trim();
+      if (!name || name.length > 60) throw new Error("Invalid view name");
+      const visible = Array.isArray(raw.visible_properties) ? raw.visible_properties.filter((id) => propIds.has(id)) : [];
+      const widths = {};
+      for (const [pid, width] of Object.entries(raw.widths || {})) {
+        if (!Number.isInteger(width) || width < (pid === "title" ? 180 : 96) || width > 640) throw new Error("Invalid width");
+        if (pid === "title" || propIds.has(pid)) widths[pid] = width;
+      }
+      if (raw.kind === "calendar" && !raw.date_property_id) throw new Error("Calendar view requires a date property");
+      return {
+        id: raw.id,
+        name,
+        kind: raw.kind,
+        visible_properties: visible,
+        widths,
+        filters: clone(raw.filters || []),
+        filter_match: raw.filter_match === "or" ? "or" : "and",
+        sorts: clone(raw.sorts || []),
+        group_by: raw.group_by || null,
+        date_property_id: raw.date_property_id || null,
+      };
+    });
+  }
+  function validateProperties(props) {
+    if (!Array.isArray(props) || props.length > 30) throw new Error("Properties must be a list of at most 30 fields");
+    const ids = new Set();
+    return props.map((raw) => {
+      if (!raw || typeof raw !== "object") throw new Error("Invalid property schema");
+      if (typeof raw.id !== "string" || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(raw.id) || ids.has(raw.id)) throw new Error(`Invalid or duplicate property id: ${raw.id}`);
+      ids.add(raw.id);
+      const name = String(raw.name || "").trim();
+      if (!name || name.length > 60) throw new Error("Property name requires 1–60 characters");
+      if (!["text", "select", "multi_select", "number", "date", "checkbox", "url"].includes(raw.type)) throw new Error(`Unsupported property type: ${raw.type}`);
+      const entry = { id: raw.id, name, type: raw.type };
+      if (raw.type === "select" || raw.type === "multi_select") {
+        const opts = Array.isArray(raw.options) ? raw.options : [];
+        if (opts.length > 40) throw new Error("Select options must be bounded");
+        const seen = new Set();
+        entry.options = opts.map((o) => {
+          if (!o || typeof o.value !== "string" || !o.value || o.value !== o.value.trim() || o.value.length > 60 || seen.has(o.value)) throw new Error("Invalid or duplicate select option");
+          if (!OPTION_COLORS.includes(o.color)) throw new Error("Invalid option color");
+          seen.add(o.value);
+          return { value: o.value, color: o.color };
+        });
+      }
+      return entry;
+    });
+  }
+
+  function fail(route, status, detail) {
+    return route.fulfill({ status, json: { detail } });
+  }
+  function summaryNote(note) {
+    return {
+      id: note.id,
+      workspace_id: note.workspace_id,
+      title: note.title,
+      rev: note.rev,
+      indexed: note.indexed,
+      updated: note.updated,
+      icon: note.icon,
+      cover: note.cover,
+    };
+  }
+
+  async function serve(route) {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const method = req.method();
+    let body = {};
+    if (method !== "GET" && method !== "HEAD") {
+      try {
+        body = req.postDataJSON() || {};
+      } catch {
+        body = {};
+      }
+    }
+    if (path === "/") return route.fulfill({ path: "app/static/index.html" });
+    if (path.startsWith("/static/")) {
+      const file = join(distDir, basename(path));
+      return route.fulfill({ path: existsSync(file) ? file : join("app", path) });
+    }
+    if (path === "/api/workspace/me/navigation") return nav.serve(route);
+    if (path.startsWith("/api/agent/sessions")) return route.fulfill({ json: [] });
+    if (path === "/api/preview-blocks") return route.fulfill({ json: { html: ["<p>Body</p>"] } });
+    if (method === "GET" && path === "/api/session") {
+      return route.fulfill({ json: { csrf: "fixture", workspace_id: "w", role, user: { id: "u", display_name: "User", is_admin: false } } });
+    }
+    if (method === "GET" && path === "/api/workspaces") return route.fulfill({ json: [{ id: "w", role, name: "Alpha" }] });
+    if (method === "GET" && path === "/api/shared-notes") return route.fulfill({ json: [] });
+    if (method === "GET" && path === "/api/plugins/installed") return route.fulfill({ json: [] });
+    if (method === "GET" && path === "/api/status") return route.fulfill({ json: { jobs: [], indexed: notes.size, total: notes.size, embedding: "fixture", revision: "r1" } });
+    if (method === "GET" && path === "/api/organization/settings") return route.fulfill({ json: { enabled: false, rev: 1 } });
+    if (method === "GET" && path === "/api/setup/status") return route.fulfill({ json: { enabled: false } });
+    if (method === "GET" && path === "/api/agent/settings") return route.fulfill({ json: { enabled: false, provider_id: null, config_id: null, base_url: "", model: "", reasoning_effort: null, has_api_key: false, providers: [] } });
+    if (method === "GET" && path === "/api/agent/models") return route.fulfill({ json: { config_id: null, groups: [] } });
+    if (method === "GET" && path === "/api/agent/desktop-status") return route.fulfill({ json: { running: true, connected: false, pending: false } });
+
+    // Notes
+    if (path === "/api/notes" && method === "GET") return route.fulfill({ json: [...notes.values()].map(summaryNote) });
+    const noteMatch = /^\/api\/notes\/([^/]+)(?:\/(annotations|permissions|versions))?$/.exec(path);
+    if (noteMatch) {
+      const noteId = decodeURIComponent(noteMatch[1]);
+      const sub = noteMatch[2];
+      const note = notes.get(noteId);
+      if (sub === "annotations") return route.fulfill({ json: { manual: { tags: [], categories: [], related: [] }, related: [], derived: null } });
+      if (sub === "permissions") {
+        return route.fulfill({ json: { id: noteId, read: true, write: role !== "viewer", admin: role === "owner", restricted: false, parent_id: null, grants: [] } });
+      }
+      if (sub === "versions") return route.fulfill({ json: { id: noteId, current_rev: note?.rev || 1, items: [], next_before_rev: null, collaborative: false } });
+      if (!note) return fail(route, 404, "Note not found");
+      if (method === "GET") return route.fulfill({ json: note });
+      if (method === "PUT") {
+        noteWrites.push({ id: noteId, body });
+        if (body.title !== undefined) note.title = body.title;
+        if (body.body !== undefined) note.body = body.body;
+        note.rev += 1;
+        return route.fulfill({ json: note });
+      }
+      if (method === "DELETE") return route.fulfill({ json: { ok: true } });
+    }
+    if (path === "/api/notes" && method === "POST") {
+      const id = `note-${linkCounter.n++}`;
+      const note = { id, workspace_id: "w", title: body.title || "Untitled", body: body.body || "", rev: 1, indexed: 0, updated: new Date().toISOString() };
+      notes.set(id, note);
+      return route.fulfill({ json: note });
+    }
+    if (path === "/api/graph") return route.fulfill({ json: { nodes: [], edges: [] } });
+
+    // Databases
+    if (path === "/api/databases" && method === "GET") {
+      const lang = url.searchParams.get("lang") === "en" ? "en" : "ko";
+      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 100)));
+      const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
+      const all = [...dbs.values()].map((db) => formatDb(db, lang));
+      const page = all.slice(offset, offset + limit);
+      const hasMore = offset + page.length < all.length;
+      const headers = { "X-Databases-Has-More": hasMore ? "true" : "false" };
+      if (hasMore) headers["X-Databases-Next-Offset"] = String(offset + limit);
+      return route.fulfill({ status: 200, headers, contentType: "application/json", body: JSON.stringify(page) });
+    }
+    if (path === "/api/databases" && method === "POST") {
+      if (role === "viewer") return fail(route, 403, "Forbidden");
+      if (controls.failNextCreate) {
+        const failure = controls.failNextCreate;
+        controls.failNextCreate = null;
+        return fail(route, failure.status, failure.detail);
+      }
+      mutations.push({ method, path, body });
+      const lang = body.lang === "en" ? "en" : "ko";
+      const tpl = templates[lang][body.template || "tasks"] || templates[lang].blank;
+      const id = `created-${dbs.size + 1}-${Date.now()}`;
+      const db = makeDb({
+        id,
+        name: String(body.name || "").trim() || "Untitled",
+        icon: body.icon || tpl.icon,
+        description: body.description || "",
+        properties: body.properties || tpl.properties,
+        default_view: body.default_view || tpl.default_view,
+      });
+      if (body.views) {
+        db.views = validateViews(body.views, db.properties, lang);
+        db.default_view_id = body.default_view_id || db.views[0]?.id || null;
+      }
+      if (body.seed_samples !== false) {
+        for (const sample of tpl.samples) addRow(db, sample, db.rows.length);
+      }
+      dbs.set(id, db);
+      return route.fulfill({ json: formatDb(db, lang) });
+    }
+    const dbMatch = /^\/api\/databases\/([^/]+)(?:\/(.*))?$/.exec(path);
+    if (dbMatch) {
+      const dbId = decodeURIComponent(dbMatch[1]);
+      const rest = dbMatch[2] || "";
+      const lang = (url.searchParams.get("lang") || body.lang) === "en" ? "en" : url.searchParams.get("lang") === "ko" || body.lang === "ko" ? "ko" : (options.lang || "ko");
+      const db = dbs.get(dbId);
+      if (!db) return fail(route, 404, "Database not found");
+      if (!rest && method === "GET") {
+        const page = Math.max(1, Number(url.searchParams.get("page") || 1));
+        const rows = db.rows
+          .slice()
+          .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+        const pageRows = rows.slice((page - 1) * 500, page * 500);
+        return route.fulfill({
+          json: {
+            database: formatDb(db, lang),
+            rows: pageRows.map((row) => formatRow(row, db)),
+            page,
+          },
+        });
+      }
+      if (!rest && method === "PUT") {
+        if (role === "viewer") return fail(route, 403, "Forbidden");
+        mutations.push({ method, path, body });
+        if (body.expected_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
+        if (body.expected_content_rev !== undefined && body.expected_content_rev !== db.content_rev) return fail(route, 409, "Database content changed; reload before editing.");
+        if (body.expected_properties !== undefined && JSON.stringify(body.expected_properties) !== JSON.stringify(db.properties)) return fail(route, 409, "Properties changed. Reload before editing.");
+        const next = { ...db };
+        let contentChanged = false;
+        if (body.properties !== undefined) {
+          let nextProps;
+          try {
+            nextProps = validateProperties(body.properties);
+          } catch (error) {
+            return fail(route, 400, error.message);
+          }
+          const oldProps = db.properties;
+          const oldMap = new Map(oldProps.map((p) => [p.id, p]));
+          const newMap = new Map(nextProps.map((p) => [p.id, p]));
+          // Reject type changes when rows hold values.
+          for (const [pid, oldProp] of oldMap) {
+            const newProp = newMap.get(pid);
+            if (newProp && newProp.type !== oldProp.type && db.rows.some((row) => row.values[pid] !== undefined)) {
+              return fail(route, 409, "type_change_requires_remap");
+            }
+          }
+          const remaps = body.option_remaps || {};
+          const removedIds = oldProps.filter((p) => !newMap.has(p.id)).map((p) => p.id);
+          const mappings = {};
+          for (const [pid, mapping] of Object.entries(remaps)) {
+            const newProp = newMap.get(pid);
+            if (!newProp || (newProp.type !== "select" && newProp.type !== "multi_select")) return fail(route, 400, "Invalid option remap");
+            mappings[pid] = {};
+            const targets = new Set((newProp.options || []).map((o) => o.value));
+            for (const [oldVal, newVal] of Object.entries(mapping)) {
+              if (newVal !== null && (typeof newVal !== "string" || (targets.size && !targets.has(newVal)))) return fail(route, 400, "Invalid option remap target");
+              mappings[pid][oldVal] = newVal;
+            }
+          }
+          // Removed option values need mapping if rows use them.
+          for (const [pid, oldProp] of oldMap) {
+            const newProp = newMap.get(pid);
+            if (!newProp || (oldProp.type !== "select" && oldProp.type !== "multi_select")) continue;
+            const oldVals = new Set((oldProp.options || []).map((o) => o.value));
+            const newVals = new Set((newProp.options || []).map((o) => o.value));
+            const removedVals = [...oldVals].filter((v) => !newVals.has(v));
+            const mapping = mappings[pid] || {};
+            const unmapped = removedVals.filter((v) => !(v in mapping));
+            for (const val of unmapped) {
+              const used = db.rows.some((row) => {
+                const current = row.values[pid];
+                return oldProp.type === "select" ? current === val : Array.isArray(current) && current.includes(val);
+              });
+              if (used) return fail(route, 409, "option_remap_required");
+            }
+          }
+          const affectedRows = [];
+          for (const row of db.rows) {
+            const before = clone(row.values);
+            for (const pid of removedIds) delete row.values[pid];
+            for (const [pid, mapping] of Object.entries(mappings)) {
+              const newProp = newMap.get(pid);
+              if (!newProp || row.values[pid] === undefined) continue;
+              if (newProp.type === "select") {
+                if (typeof row.values[pid] === "string" && row.values[pid] in mapping) {
+                  const target = mapping[row.values[pid]];
+                  if (target === null) delete row.values[pid];
+                  else row.values[pid] = target;
+                }
+              } else if (Array.isArray(row.values[pid])) {
+                const out = [];
+                for (const item of row.values[pid]) {
+                  let mapped = item;
+                  if (typeof item === "string" && item in mapping) {
+                    mapped = mapping[item];
+                    if (mapped === null) continue;
+                  }
+                  if (!out.includes(mapped)) out.push(mapped);
+                }
+                row.values[pid] = out;
+              }
+            }
+            if (JSON.stringify(before) !== JSON.stringify(row.values)) affectedRows.push(row);
+          }
+          if (affectedRows.length > 500) return fail(route, 409, "schema_rewrite_too_large");
+          if (affectedRows.length > 0 && body.expected_content_rev === undefined) return fail(route, 400, "expected_content_rev is required for schema rewrites");
+          if (affectedRows.length > 0) {
+            for (const row of affectedRows) row.rev += 1;
+            contentChanged = true;
+          }
+          next.properties = nextProps;
+          // Rewrite stored views' visible/width/filter property references.
+          if (next.views.length) {
+            next.views = next.views.map((view) => ({
+              ...view,
+              visible_properties: view.visible_properties.filter((pid) => newMap.has(pid)),
+              widths: Object.fromEntries(Object.entries(view.widths || {}).filter(([pid]) => pid === "title" || newMap.has(pid))),
+              group_by: view.group_by && newMap.has(view.group_by) ? view.group_by : null,
+              date_property_id: view.date_property_id && newMap.has(view.date_property_id) ? view.date_property_id : null,
+            }));
+          }
+        } else if (body.option_remaps !== undefined) {
+          return fail(route, 400, "option_remaps requires properties");
+        }
+        if (body.views !== undefined) {
+          try {
+            next.views = validateViews(body.views, next.properties, lang);
+          } catch (error) {
+            return fail(route, 400, error.message);
+          }
+          if (next.views.length === 0) next.default_view_id = null;
+          else if (body.default_view_id !== undefined) {
+            if (!next.views.some((v) => v.id === body.default_view_id)) return fail(route, 400, "Invalid default_view_id");
+            next.default_view_id = body.default_view_id;
+          } else {
+            next.default_view_id =
+              next.views.find((v) => v.id === next.default_view_id)?.id ||
+              next.views.find((v) => v.kind === (body.default_view || next.default_view))?.id ||
+              next.views[0].id;
+          }
+        } else if (body.default_view_id !== undefined) {
+          if (next.views.length === 0) return fail(route, 409, "Database changed; reload before editing.");
+          if (!next.views.some((v) => v.id === body.default_view_id)) return fail(route, 400, "Invalid default_view_id");
+          next.default_view_id = body.default_view_id;
+        } else if (next.views.length > 0) {
+          if (!next.views.some((v) => v.id === next.default_view_id)) {
+            next.default_view_id = next.views.find((v) => v.kind === next.default_view)?.id || next.views[0].id;
+          }
+        }
+        if (body.default_view !== undefined) {
+          if (!["table", "board", "gallery", "list"].includes(body.default_view)) return fail(route, 400, "Invalid default_view");
+          next.default_view = body.default_view;
+          if (body.views === undefined && body.default_view_id === undefined && next.views.length > 0) {
+            next.default_view_id = next.views.find((v) => v.kind === body.default_view)?.id || next.default_view_id;
+          }
+        }
+        if (next.views.length > 0) {
+          const chosen = next.views.find((v) => v.id === next.default_view_id);
+          if (chosen) next.default_view = ["table", "board", "gallery", "list"].includes(chosen.kind) ? chosen.kind : "table";
+        }
+        if (body.name !== undefined) next.name = String(body.name).trim();
+        if (body.icon !== undefined) next.icon = body.icon || "";
+        if (body.description !== undefined) next.description = body.description || "";
+        next.rev = db.rev + 1;
+        if (contentChanged) next.content_rev = db.content_rev + 1;
+        next.updated = new Date().toISOString();
+        dbs.set(dbId, next);
+        return route.fulfill({ json: formatDb(next, lang) });
+      }
+      if (!rest && method === "DELETE") {
+        if (role === "viewer") return fail(route, 403, "Forbidden");
+        mutations.push({ method, path, body });
+        if (body.expected_rev !== db.rev || body.expected_content_rev !== db.content_rev) {
+          return fail(route, 409, "Database changed; reload before editing.");
+        }
+        dbs.delete(dbId);
+        return route.fulfill({ json: { ok: true } });
+      }
+      if (rest === "query" && method === "POST") {
+        queries.push({ dbId, body });
+        try {
+          return route.fulfill({ json: runQuery(db, body, lang) });
+        } catch (error) {
+          return fail(route, 400, error.message);
+        }
+      }
+      if (rest === "rows" && method === "POST") {
+        if (role === "viewer") return fail(route, 403, "Forbidden");
+        mutations.push({ method, path, body });
+        if (body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
+        let values;
+        let title;
+        try {
+          values = validateCellPatch(db, body.values || {});
+          title = rowTitle(body.title, undefined);
+        } catch (error) {
+          return fail(route, 400, error.message);
+        }
+        const row = {
+          id: `row-${Date.now()}-${db.rows.length}`,
+          database_id: db.id,
+          note_id: null,
+          restricted: false,
+          title,
+          icon: body.icon || "",
+          cover: body.cover || "",
+          values,
+          position: db.rows.reduce((max, item) => Math.max(max, item.position), -1) + 1,
+          rev: 1,
+          created: new Date().toISOString(),
+          updated: new Date().toISOString(),
+        };
+        db.rows.push(row);
+        db.content_rev += 1;
+        return route.fulfill({ json: formatRow(row, db) });
+      }
+      const rowMatch = /^rows\/([^/]+)(?:\/(duplicate|open-page))?$/.exec(rest);
+      if (rowMatch) {
+        const rowId = decodeURIComponent(rowMatch[1]);
+        const action = rowMatch[2];
+        const row = db.rows.find((item) => item.id === rowId);
+        if (!row) return fail(route, 404, "Row not found");
+        if (!action && method === "PUT") {
+          if (role === "viewer") return fail(route, 403, "Forbidden");
+          mutations.push({ method, path, body });
+          if (controls.failNextRowPut) {
+            const failure = controls.failNextRowPut;
+            controls.failNextRowPut = null;
+            return fail(route, failure.status, failure.detail);
+          }
+          if (body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
+          const isMove = Object.prototype.hasOwnProperty.call(body, "before_row_id");
+          if (isMove && body.expected_content_rev !== db.content_rev) return fail(route, 409, "Database content changed; reload before editing.");
+          if (isMove && body.expected_content_rev === undefined) return fail(route, 400, "expected_content_rev is required for moves");
+          if (row.rev !== body.expected_rev) return fail(route, 409, "Row changed; reload before editing.");
+          let nextTitle = row.title;
+          let changes = {};
+          try {
+            if (body.title !== undefined) nextTitle = rowTitle(body.title, row.title);
+            if (body.values !== undefined) changes = validateCellPatch(db, body.values);
+          } catch (error) {
+            return fail(route, 400, error.message);
+          }
+          row.title = nextTitle;
+          if (body.icon !== undefined) row.icon = body.icon || "";
+          if (body.cover !== undefined) row.cover = body.cover || "";
+          for (const [key, value] of Object.entries(changes)) {
+            if (value === null) delete row.values[key];
+            else row.values[key] = value;
+          }
+          if (isMove) {
+            const before = body.before_row_id;
+            if (before === rowId) return fail(route, 400, "before_row_id cannot be the row itself");
+            if (before !== null && !db.rows.some((item) => item.id === before)) return fail(route, 404, "Row not found");
+            const ordered = db.rows.slice().sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
+            const ids = ordered.map((item) => item.id).filter((id) => id !== rowId);
+            if (before === null) ids.push(rowId);
+            else ids.splice(ids.indexOf(before), 0, rowId);
+            ordered.forEach((item) => {
+              const nextPos = ids.indexOf(item.id);
+              if (item.id !== rowId && item.position !== nextPos) {
+                item.position = nextPos;
+                item.rev += 1;
+              }
+            });
+            row.position = ids.indexOf(rowId);
+          }
+          row.rev += 1;
+          row.updated = new Date().toISOString();
+          db.content_rev += 1;
+          return route.fulfill({ json: formatRow(row, db) });
+        }
+        if (!action && method === "DELETE") {
+          if (role === "viewer") return fail(route, 403, "Forbidden");
+          mutations.push({ method, path, body });
+          if (body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
+          if (row.rev !== body.expected_rev) return fail(route, 409, "Row changed; reload before editing.");
+          db.rows = db.rows.filter((item) => item.id !== rowId);
+          db.content_rev += 1;
+          return route.fulfill({ json: { ok: true } });
+        }
+        if (action === "duplicate" && method === "POST") {
+          if (role === "viewer") return fail(route, 403, "Forbidden");
+          mutations.push({ method, path, body });
+          if (body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
+          if (row.rev !== body.expected_rev) return fail(route, 409, "Row changed; reload before editing.");
+          const copyRow = {
+            ...clone(row),
+            id: `dup-${Date.now()}-${db.rows.length}`,
+            note_id: null,
+            restricted: false,
+            position: db.rows.reduce((max, item) => Math.max(max, item.position), -1) + 1,
+            rev: 1,
+            created: new Date().toISOString(),
+            updated: new Date().toISOString(),
+          };
+          db.rows.push(copyRow);
+          db.content_rev += 1;
+          return route.fulfill({ json: formatRow(copyRow, db) });
+        }
+        if (action === "open-page" && method === "POST") {
+          mutations.push({ method, path, body });
+          if (role === "viewer") return fail(route, 403, "Forbidden");
+          if (body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
+          if (row.rev !== body.expected_rev) return fail(route, 409, "Row changed; reload before editing.");
+          if (row.note_id) {
+            if (row.restricted || !notes.has(row.note_id)) return fail(route, 409, "linked_page_unavailable");
+            return route.fulfill({ json: { note_id: row.note_id } });
+          }
+          const title = row.title.trim();
+          if (!title || title.length > 180 || title.startsWith(".") || /[\/\\\0]|\[\[|\]\]/.test(title)) return fail(route, 400, "Use a title of 1–180 characters without paths or brackets");
+          const noteId = `n-new-${linkCounter.n++}`;
+          notes.set(noteId, {
+            id: noteId,
+            workspace_id: "w",
+            title,
+            body: `## ${db.name}\n\nCreated from row.`,
+            rev: 1,
+            indexed: 0,
+            updated: new Date().toISOString(),
+            icon: row.icon,
+            cover: row.cover,
+          });
+          row.note_id = noteId;
+          row.rev += 1;
+          db.content_rev += 1;
+          return route.fulfill({ json: { note_id: noteId } });
+        }
+      }
+    }
+    // Fallback for misc endpoints.
+    if (method === "GET") return route.fulfill({ json: [] });
+    return route.fulfill({ json: { ok: true } });
+  }
+
+  return {
+    role,
+    mutations,
+    queries,
+    noteWrites,
+    nav,
+    dbs,
+    notes,
+    controls,
+    serve,
+    db: (id) => dbs.get(id),
+    row: (dbId, rowId) => dbs.get(dbId).rows.find((r) => r.id === rowId),
+  };
+}
+
+function makePageHelpers(page, fixture) {
+  const l = (selector) => page.locator(selector).first();
+  async function openSidebar() {
+    const toggle = page.locator("[data-sidebar-toggle=true]:visible").first();
+    if (await toggle.isVisible().catch(() => false)) await toggle.click();
+  }
+  async function openDatabaseByName(name) {
+    await openSidebar();
+    await page.locator(`#side .pinned-page:visible, .drawer .pinned-page:visible`).filter({ hasText: name }).first().click();
+    await page.locator(".db-shell").waitFor();
+    await page.waitForFunction(() => document.querySelector(".db-query-counts")?.textContent?.trim().length > 0);
+  }
+  async function openCreateDb(lang) {
+    await openSidebar();
+    const label = lang === "ko" ? "새 데이터베이스" : "New database";
+    await page.locator(`#side button[aria-label="${label}"]:visible, .drawer button[aria-label="${label}"]:visible`).first().click();
+    await page.locator(".db-create-panel").waitFor();
+  }
+  async function waitQuery(predicate, timeout = 3000) {
+    const start = Date.now();
+    while (Date.now() - start < timeout) {
+      if (fixture.queries.some(predicate)) return;
+      await page.waitForTimeout(30);
+    }
+    throw new Error("Expected query was not sent");
+  }
+  async function selectOption(selectLocator, labelOrValue) {
+    const value = await selectLocator.evaluate((el, wanted) => {
+      const opt = [...el.options].find((o) => o.value === wanted || o.textContent.trim() === wanted || o.textContent.includes(wanted));
+      return opt ? opt.value : "";
+    }, labelOrValue);
+    assert.ok(value, `option ${labelOrValue} exists`);
+    await selectLocator.selectOption(value);
+  }
+  return { l, openSidebar, openDatabaseByName, openCreateDb, waitQuery, selectOption };
+}
+
+const results = [];
+async function scenario(name, fn) {
+  if (process.env.ONLY && !name.includes(process.env.ONLY)) return;
+  try {
+    await fn();
+    results.push({ name, ok: true });
+    console.log("PASS", name);
+  } catch (error) {
+    results.push({ name, ok: false, error: error.message });
+    console.error("FAIL", name, "\n ", error.stack?.split("\n").slice(0, 5).join("\n  "));
+  }
+}
+
+async function withPage(browser, options, fn) {
+  const { width = 1440, lang = "en", theme = "light", role = "owner", fixtureOptions = {} } = options;
+  const fixture = createFixture({ role, lang, ...fixtureOptions });
+  const context = await browser.newContext({
+    locale: lang === "ko" ? "ko-KR" : "en-US",
+    viewport: { width, height: width === 390 ? 844 : 900 },
+    colorScheme: theme,
+    hasTouch: width === 390,
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(7000);
+  const pageErrors = [];
+  const consoleErrors = [];
+  page.on("pageerror", (error) => pageErrors.push(error.message));
+  page.on("console", (message) => {
+    if (
+      message.type() === "error" &&
+      !/Failed to load resource: the server responded with a status of (409|503)/.test(message.text())
+    ) {
+      consoleErrors.push(message.text());
+    }
+  });
+  await page.addInitScript(
+    ({ lang, theme }) => {
+      localStorage.setItem("graphstead-lang", lang);
+      localStorage.setItem("wiki-theme", theme);
+    },
+    { lang, theme },
+  );
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (url.hostname !== "example.invalid") return route.abort();
+    return fixture.serve(route);
+  });
+  try {
+    await page.goto("https://example.invalid/?workspace=w&note=a");
+    await page.locator("#note-title").waitFor();
+    const helpers = makePageHelpers(page, fixture);
+    await fn({ page, fixture, helpers, pageErrors, consoleErrors, width, lang, theme });
+    assert.deepEqual(pageErrors, [], "page errors");
+    assert.deepEqual(consoleErrors, [], "console errors");
+  } finally {
+    await context.close();
+  }
+}
+
+const browser = await chromium.launch({ channel: "chrome", headless: true });
+
+try {
+  // 1. Matrix smoke: 1440/390 × ko/en × light/dark.
+  for (const width of [1440, 390]) {
+    for (const lang of ["ko", "en"]) {
+      for (const theme of ["light", "dark"]) {
+        await scenario(`matrix ${width} ${lang} ${theme}`, async () => {
+          await withPage(browser, { width, lang, theme, fixtureOptions: { koProps: lang === "ko" } }, async ({ page, fixture, helpers }) => {
+            const { l, openDatabaseByName } = helpers;
+            await openDatabaseByName("Roadmap");
+            await l(".db-table tbody tr").waitFor();
+            assert.ok((await page.locator(".db-table tbody tr").count()) > 0);
+            assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "no horizontal overflow");
+            const query = fixture.queries.at(-1);
+            assert.equal(query.body.lang, lang);
+            assert.equal(query.body.filters, undefined);
+            // Switch tabs locally and assert zero DB mutations.
+            const tabs = page.locator('.db-view-tabs [role="tab"]');
+            const count = await tabs.count();
+            assert.ok(count >= 4, "legacy virtual views available");
+            const before = fixture.mutations.length;
+            await tabs.nth(1).click();
+            await page.waitForTimeout(120);
+            assert.equal(fixture.mutations.length, before, "switching view writes nothing");
+            // Open inspector by clicking a card; should not mutate.
+            await l(".db-card").click();
+            await l(".db-inspector").waitFor();
+            assert.equal(fixture.mutations.length, before, "opening inspector writes nothing");
+            await l(".db-inspector button[aria-label]").first().click();
+            await page.waitForTimeout(80);
+            if (width === 390) {
+              const targets = await page.evaluate(() =>
+                [...document.querySelectorAll(".db-toolbar-actions .btn, .db-view-tab, .db-row-menu-btn, .db-row-open-btn")]
+                  .filter((el) => el.offsetWidth > 0 && el.offsetHeight > 0)
+                  .map((el) => ({ cls: el.className, h: el.getBoundingClientRect().height, w: el.getBoundingClientRect().width })),
+              );
+              assert.ok(targets.length > 0);
+              for (const target of targets) {
+                assert.ok(target.h >= 44 && target.w >= 44, `touch target >=44px: ${target.cls} ${target.w}x${target.h}`);
+              }
+              assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "390 no page overflow");
+              await page.locator(".db-view-tabs").getByRole("tab", { name: /Table|표/ }).click();
+              await l(".db-table-wrap").waitFor();
+              const controlGroups = [
+                { sel: ".db-col-resize", label: "resize handle" },
+                { sel: ".db-table input[type=checkbox]", label: "checkbox" },
+                { sel: ".db-table select", label: "select" },
+                { sel: ".db-cell-input", label: "text input" },
+              ];
+              for (const group of controlGroups) {
+                const items = await page.evaluate((selector) =>
+                  [...document.querySelectorAll(selector)]
+                    .filter((el) => el.offsetWidth > 0 && el.offsetHeight > 0)
+                    .map((el) => ({
+                      tag: el.tagName,
+                      cls: el.className,
+                      h: el.getBoundingClientRect().height,
+                      w: el.getBoundingClientRect().width,
+                    })),
+                  group.sel,
+                );
+                assert.ok(items.length > 0, `expected visible ${group.label} (${group.sel})`);
+                for (const target of items) {
+                  assert.ok(
+                    target.h >= 44 && target.w >= 44,
+                    `mobile ${group.label} target >=44px: ${target.tag}.${target.cls} ${target.w}x${target.h}`,
+                  );
+                }
+              }
+              assert.ok(
+                await page.evaluate(() => {
+                  const wrap = document.querySelector(".db-table-wrap");
+                  return Boolean(wrap && wrap.scrollWidth > wrap.clientWidth && getComputedStyle(wrap).overflowX === "auto");
+                }),
+                "wide table scrolls inside its container",
+              );
+              assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "390 no page overflow after table");
+            }
+          });
+        });
+      }
+    }
+  }
+
+  // 2. Viewer read-only: hidden New DB, zero mutations on view switch / row click, no create page.
+  await scenario("viewer read-only", async () => {
+    await withPage(browser, { role: "viewer", width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await helpers.openSidebar();
+      assert.equal(await page.locator('#side button[aria-label="New database"]').count(), 0, "sidebar plus hidden for viewer");
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").waitFor();
+      const before = fixture.mutations.length;
+      const tabs = page.locator('.db-view-tabs [role="tab"]');
+      await tabs.nth(1).click();
+      await page.waitForTimeout(150);
+      await tabs.nth(2).click();
+      await page.waitForTimeout(150);
+      await l(".db-gallery-card").first().click();
+      await l(".db-inspector").waitFor();
+      assert.equal(fixture.mutations.length, before, "viewer interactions never write");
+      assert.equal(await l(".db-inspector").locator("input,select,textarea").count(), 0, "inspector is read-only");
+      assert.equal(await l(".db-inspector .db-create-page-btn").count(), 0, "viewer cannot create wiki page");
+      assert.ok(await l(".db-readonly-badge").isVisible());
+      assert.ok(await l(".db-readonly-notice").isVisible());
+      // Command palette omits new database.
+      await l("body").click({ position: { x: 5, y: 5 } });
+      await page.keyboard.press("Meta+p");
+      await l(".palette-dlg").waitFor();
+      await l(".palette-dlg input").fill("new database");
+      assert.equal(await l(".palette-dlg").getByText("New database", { exact: true }).count(), 0);
+      await page.keyboard.press("Escape");
+    });
+  });
+
+  // 3. Create database: real radios, description, seed toggle, lang payload.
+  for (const lang of ["en", "ko"]) {
+    await scenario(`create database ${lang}`, async () => {
+      await withPage(browser, { width: 1440, lang, theme: lang === "en" ? "light" : "dark" }, async ({ page, fixture, helpers }) => {
+        const { l } = helpers;
+        await helpers.openCreateDb(lang);
+        assert.equal(await page.locator(".db-create-panel input[type=radio]").count(), 3, "three native radio inputs");
+        await l(".db-create-panel input[aria-label]").first().fill("Team Hub");
+        const descInput = page.locator(".db-create-panel .agent-field-label input").nth(1);
+        await descInput.fill("Created offline");
+        await l('.db-create-panel input[type=radio][value="wiki_hub"]').check();
+        assert.equal(await l('.db-create-panel input[type=radio][value="wiki_hub"]').isChecked(), true);
+        await l(".db-create-panel input[type=checkbox]").uncheck();
+        await l(".db-create-panel button[type=submit]").click();
+        await page.waitForFunction(() => [...document.querySelectorAll(".db-title-input")].some((el) => el.value === "Team Hub"));
+        const req = fixture.mutations.find((m) => m.method === "POST" && m.path === "/api/databases");
+        assert.ok(req, "POST /api/databases sent");
+        assert.equal(req.body.lang, lang);
+        assert.equal(req.body.template, "wiki_hub");
+        assert.equal(req.body.seed_samples, false);
+        assert.equal(req.body.description, "Created offline");
+        const created = [...fixture.dbs.values()].find((db) => db.name === "Team Hub");
+        assert.ok(created, "created db stored");
+        assert.equal(created.rows.length, 0, "seed toggle disabled samples");
+        await l(".db-state-empty").waitFor();
+      });
+    });
+  }
+
+  // 4. Delete DB confirmation with revision body and 409 error handling.
+  await scenario("delete database confirmation and 409 handling", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Big table");
+      await l(".db-table tbody tr").first().waitFor();
+      const db = fixture.db("db2");
+      // Force a stale confirmation first.
+      db.rev += 7;
+      await l(".db-header-actions .btn.icon").click();
+      await l(".pop").getByText("Delete database").click();
+      await l(".db-confirm-dlg").waitFor();
+      await l(".db-confirm-dlg [data-confirm-action]").click();
+      await l(".db-confirm-dlg .db-inline-error").waitFor();
+      assert.ok((await l(".db-confirm-dlg .db-inline-error").textContent()).length > 0);
+      assert.ok(fixture.dbs.has("db2"), "failed delete keeps database");
+      await l(".db-confirm-dlg").getByText("Cancel", { exact: true }).click();
+      await l(".db-confirm-dlg").waitFor({ state: "hidden" });
+      // Reload fresh, then delete successfully.
+      await page.reload();
+      await l("#note-title").waitFor();
+      await openDatabaseByName("Big table");
+      await l(".db-table tbody tr").first().waitFor();
+      const fresh = fixture.db("db2");
+      const before = { rev: fresh.rev, content_rev: fresh.content_rev };
+      await l(".db-header-actions .btn.icon").click();
+      await l(".pop").getByText("Delete database").click();
+      await l(".db-confirm-dlg").waitFor();
+      await l(".db-confirm-dlg [data-confirm-action]").click();
+      await page.waitForFunction(() => !document.querySelector(".db-shell"));
+      const del = fixture.mutations.filter((m) => m.path === "/api/databases/db2" && m.method === "DELETE").at(-1);
+      assert.deepEqual(del.body, { expected_rev: before.rev, expected_content_rev: before.content_rev });
+      assert.equal(fixture.dbs.has("db2"), false);
+      await page.locator(".pinned-page").filter({ hasText: "Big table" }).waitFor({ state: "detached" });
+    });
+  });
+
+  // 5. Table controlled edit, failed PUT retains draft + retry, 409 conflict banner + reload/discard.
+  await scenario("table controlled edits failure retry and conflict", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const row = fixture.row("db1", "r1");
+      const origServe = fixture.serve;
+      let detailDoneSeq = 0;
+      let statusPutDone = false;
+      let statusPutDetailSeq = 0;
+      let lastQueryAfterDetailSeq = 0;
+      let phase = "init";
+      let conflictDetailDone = false;
+      let conflictQueryDone = false;
+      let reloadDetailDone = false;
+      let reloadQueryDone = false;
+      const waitCond = async (pred, label) => {
+        const deadline = Date.now() + 5000;
+        while (Date.now() < deadline) {
+          if (pred()) return;
+          await page.waitForTimeout(20);
+        }
+        assert.ok(pred(), label);
+      };
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const method = req.method();
+        const isDetailGet = url.pathname === "/api/databases/db1" && method === "GET";
+        const isQueryPost = url.pathname === "/api/databases/db1/query" && method === "POST";
+        const isRowPut = url.pathname === "/api/databases/db1/rows/r1" && method === "PUT";
+        let isStatusDonePut = false;
+        if (isRowPut) {
+          try {
+            const parsed = req.postDataJSON();
+            isStatusDonePut = parsed?.values?.status === "Done";
+          } catch {}
+        }
+        const reqPhase = phase;
+        const queryStartedAfterDetail = isQueryPost ? detailDoneSeq : 0;
+        const queryStartedAfterConflictDetail = isQueryPost && conflictDetailDone;
+        const queryStartedAfterReloadDetail = isQueryPost && reloadDetailDone;
+        const res = await origServe(route);
+        if (isStatusDonePut) {
+          statusPutDone = true;
+          statusPutDetailSeq = detailDoneSeq;
+        }
+        if (isDetailGet) {
+          detailDoneSeq += 1;
+          if (reqPhase === "conflict") conflictDetailDone = true;
+          if (reqPhase === "reload") reloadDetailDone = true;
+        }
+        if (isQueryPost) {
+          if (queryStartedAfterDetail > 0) {
+            lastQueryAfterDetailSeq = Math.max(lastQueryAfterDetailSeq, queryStartedAfterDetail);
+          }
+          if (reqPhase === "conflict" && queryStartedAfterConflictDetail) conflictQueryDone = true;
+          if (reqPhase === "reload" && queryStartedAfterReloadDetail) reloadQueryDone = true;
+        }
+        return res;
+      };
+      const noteInput = page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+      await noteInput.fill("Draft kept after failure");
+      // Failed PUT retains draft with inline error and retry.
+      fixture.controls.failNextRowPut = { status: 503, detail: "Temporary write failure" };
+      await noteInput.blur();
+      await page.locator('tr[data-row-id="r1"] .db-cell-error').waitFor();
+      assert.equal(await noteInput.inputValue(), "Draft kept after failure");
+      assert.ok((await page.locator('tr[data-row-id="r1"] .db-cell-error').textContent()).includes("Temporary write failure"));
+      assert.equal(await page.locator('tr[data-row-id="r1"] [data-save-state="rejected"]').count(), 1);
+      assert.equal(row.values.note, "Alpha", "failed write did not change server");
+      await page.locator('tr[data-row-id="r1"] .db-cell-retry').click();
+      await page.waitForFunction(() => document.querySelector('tr[data-row-id="r1"] [data-save-state="saved"]'));
+      await page.waitForTimeout(350);
+      assert.equal(row.values.note, "Draft kept after failure");
+      const putBody = fixture.mutations.filter((m) => m.path.endsWith("/rows/r1") && m.method === "PUT").at(-1).body;
+      assert.equal(putBody.expected_rev, 1);
+      assert.equal(putBody.expected_db_rev, 1);
+      assert.equal(row.rev, 2);
+      assert.deepEqual(putBody.values, { note: "Draft kept after failure" });
+
+      // Controlled checkbox and select serialization.
+      const doneBox = page.locator('tr[data-row-id="r1"] input[type=checkbox]');
+      await doneBox.check();
+      await page.waitForFunction(
+        () =>
+          document.querySelector('tr[data-row-id="r1"] input[type=checkbox]')?.checked === true,
+      );
+      const statusSelect = page.locator('tr[data-row-id="r1"] select[aria-label="Status"]');
+      await statusSelect.selectOption("Done");
+      await page.waitForFunction(
+        () =>
+          document.querySelector('tr[data-row-id="r1"] select[aria-label="Status"]')?.value ===
+          "Done",
+      );
+      // Wait for the specific status PUT, its detail GET, and the follow-up query response to finish.
+      await waitCond(() => statusPutDone, "status Done PUT should complete");
+      await waitCond(() => detailDoneSeq > statusPutDetailSeq, "status detail GET should complete");
+      const expectedStatusDetailSeq = detailDoneSeq;
+      await waitCond(
+        () => lastQueryAfterDetailSeq >= expectedStatusDetailSeq,
+        "status follow-up query should complete",
+      );
+      const selectBody = fixture.mutations.filter((m) => m.path.endsWith("/rows/r1") && m.method === "PUT").at(-1).body;
+      assert.deepEqual(selectBody.values, { status: "Done" });
+      assert.equal(selectBody.expected_rev, 3, "serialized second PUT uses rev returned by first PUT");
+
+      // 409 conflict: mutate server row rev behind UI, keep draft, show banner, Reload resets.
+      fixture.row("db1", "r1").rev += 5;
+      fixture.row("db1", "r1").values.note = "Server fresh value";
+      fixture.db("db1").content_rev += 1;
+      phase = "conflict";
+      await noteInput.fill("Conflicting draft");
+      await noteInput.blur();
+      await l(".db-conflict-banner").waitFor();
+      // Wait for automatic 409 conflict refresh (detail GET + follow-up query) to complete before clicking Reload.
+      await waitCond(() => conflictDetailDone, "automatic 409 detail GET should complete");
+      await waitCond(() => conflictQueryDone, "automatic 409 follow-up query should complete");
+      assert.equal(await noteInput.inputValue(), "Conflicting draft", "409 keeps unsaved draft visible");
+      assert.ok(await l(".db-conflict-banner").getByText("Reload", { exact: true }).isVisible());
+      assert.ok(await l(".db-conflict-banner").getByText("Discard draft", { exact: true }).isVisible());
+      phase = "reload";
+      await l(".db-conflict-banner").getByText("Reload", { exact: true }).click();
+      await l(".db-conflict-banner").waitFor({ state: "hidden" });
+      await waitCond(() => reloadDetailDone, "Reload button detail GET should complete");
+      await waitCond(() => reloadQueryDone, "Reload button follow-up query should complete");
+      await page.waitForFunction(() => document.querySelector('tr[data-row-id="r1"] input[aria-label="Note"]')?.value === "Server fresh value");
+      assert.equal(fixture.row("db1", "r1").values.note, "Server fresh value", "409 never silently overwrote server");
+
+      // Discard draft path on another conflict.
+      phase = "discard";
+      fixture.row("db1", "r1").rev += 3;
+      fixture.row("db1", "r1").values.note = "Fresh two";
+      fixture.db("db1").content_rev += 1;
+      const noteInput2 = page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+      await noteInput2.fill("Second conflict draft");
+      await noteInput2.blur();
+      await l(".db-conflict-banner").waitFor();
+      await page.waitForTimeout(350);
+      assert.equal(await noteInput2.inputValue(), "Second conflict draft");
+      await l(".db-conflict-banner").getByText("Discard draft", { exact: true }).click();
+      await l(".db-conflict-banner").waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.querySelector('tr[data-row-id="r1"] input[aria-label="Note"]')?.value === "Fresh two");
+    });
+  });
+
+  // 6. Board unknown/empty buckets, group-by checkbox, move via menu, duplicate, delete confirm.
+  await scenario("board unknown bucket move duplicate delete", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      const cards = page.locator(".db-card");
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+      assert.equal(await cards.count(), 6, "no card disappears into unknown/empty");
+      const unknownCol = page.locator('.db-board-col[data-column="unknown"]');
+      assert.ok(await unknownCol.isVisible());
+      assert.ok((await unknownCol.textContent()).includes("Legacy status row"));
+      const emptyCol = page.locator('.db-board-col[data-column="empty"]');
+      assert.equal(await emptyCol.locator(".db-card").count(), 2);
+      // Counts from group_totals.
+      assert.ok((await page.locator('.db-board-col[data-column="Done"]').textContent()).includes("1"));
+      // Group by checkbox property via Group panel.
+      await page.getByRole("button", { name: "Group by" }).first().click();
+      const groupSelect = l(".db-group-builder select");
+      await groupSelect.selectOption("done");
+      await page.waitForFunction(() => document.querySelectorAll('.db-board-col[data-column="true"] .db-card').length === 1);
+      assert.ok(await page.locator('.db-board-col[data-column="true"]').isVisible());
+      assert.ok(await page.locator('.db-board-col[data-column="false"]').isVisible());
+      assert.ok(await page.locator('.db-board-col[data-column="empty"]').isVisible());
+      // Back to status grouping.
+      await groupSelect.selectOption("status");
+      await page.waitForFunction(() => document.querySelectorAll('.db-board-col[data-column="Todo"] .db-card').length === 1);
+      // Row menu: close group panel, open menu on Todo card, duplicate row.
+      await page.getByRole("button", { name: "Group by" }).first().click();
+      const todoCard = page.locator('.db-board-col[data-column="Todo"] .db-card');
+      await todoCard.locator(".db-row-menu-btn").click();
+      await page.locator(".db-row-menu").getByText("Duplicate row", { exact: true }).click();
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 7);
+      const dupReq = fixture.mutations.find((m) => m.path.endsWith("/rows/r1/duplicate"));
+      assert.ok(dupReq);
+      assert.equal(dupReq.body.expected_rev, 1);
+      assert.equal(dupReq.body.expected_db_rev, fixture.db("db1").rev);
+      // Manual reorder via menu down on Kickoff row.
+      const orderBefore = fixture
+        .db("db1")
+        .rows.slice()
+        .sort((a, b) => a.position - b.position)
+        .map((r) => r.id);
+      const kIdx = orderBefore.indexOf("r1");
+      const expectedBefore = orderBefore[kIdx + 2] ?? null;
+      const kickoffCard = page.locator('.db-card[data-row-id="r1"]');
+      await kickoffCard.locator(".db-row-menu-btn").click();
+      await page.locator(".db-row-menu").getByText("Move row down", { exact: true }).click();
+      await page.waitForTimeout(250);
+      const moveReq = fixture.mutations.filter((m) => m.path.endsWith("/rows/r1") && m.method === "PUT").at(-1);
+      assert.ok(moveReq.body.before_row_id !== undefined, "move uses before_row_id");
+      assert.equal(moveReq.body.before_row_id, expectedBefore);
+      assert.ok(Number.isInteger(moveReq.body.expected_content_rev));
+      assert.ok(Number.isInteger(moveReq.body.expected_rev));
+      assert.ok(Number.isInteger(moveReq.body.expected_db_rev));
+      // Delete row with explicit confirmation noting linked page survives.
+      const reviewCard = page.locator('.db-card[data-row-id="r2"]');
+      await reviewCard.locator(".db-row-menu-btn").click();
+      await page.locator(".db-row-menu").getByText("Delete row", { exact: true }).click();
+      await l(".db-confirm-dlg").waitFor();
+      assert.ok((await l(".db-confirm-dlg").textContent()).includes("linked wiki page"));
+      await l(".db-confirm-dlg [data-confirm-action]").click();
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+      const delReq = fixture.mutations.find((m) => m.path.endsWith("/rows/r2") && m.method === "DELETE");
+      assert.ok(delReq);
+      assert.ok(Number.isInteger(delReq.body.expected_rev));
+      assert.ok(Number.isInteger(delReq.body.expected_db_rev));
+    });
+  });
+
+  // 7. Gallery/List inspector, read-only fields, pending title flush before create, 409 linked_page_unavailable.
+  await scenario("gallery list inspector create page freshness", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Gallery" }).click();
+      await l(".db-gallery-card").first().waitFor();
+      const before = fixture.mutations.length;
+      // Clicking a card opens inspector without auto-POSTing.
+      await page.locator('.db-gallery-card[data-row-id="r1"]').click();
+      await l(".db-inspector").waitFor();
+      assert.equal(fixture.mutations.length, before, "card click performs no write");
+      assert.equal(await l(".db-inspector .db-link-status").getAttribute("data-link-status"), "available");
+      assert.equal(await l(".db-inspector .db-create-page-btn").count(), 0, "linked row shows open, not create");
+      await l(".db-inspector").getByText("Open linked page").click();
+      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Kickoff page");
+      assert.equal(fixture.mutations.length, before, "opening linked page is read-only");
+      await helpers.openDatabaseByName("Roadmap");
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "List" }).click();
+      await l(".db-list-row").first().waitFor();
+      // Restricted link row: redacted note_id shows none; create attempts warn 409.
+      await page.locator('.db-list-row[data-row-id="r5"]').click();
+      await l(".db-inspector").waitFor();
+      assert.equal(await l(".db-inspector .db-link-status").getAttribute("data-link-status"), "none");
+      const titleInput = l(".db-inspector .db-inspector-title-input");
+      await titleInput.fill(".bad/title");
+      assert.ok(await l(".db-inspector .db-title-warning").isVisible());
+      assert.equal(await l(".db-inspector .db-create-page-btn").isDisabled(), true);
+      await titleInput.fill("Restricted link row");
+      await l(".db-inspector .db-create-page-btn").click();
+      await l(".db-inspector .db-link-warning").waitFor();
+      assert.ok((await l(".db-inspector .db-link-warning").textContent()).includes("not overwritten"));
+      assert.equal(await l(".db-inspector .db-link-status").getAttribute("data-link-status"), "unavailable");
+      await l(".db-inspector button[aria-label='Close row details']").click();
+      // Row r2: edit title and click create without blurring; pending edit must commit first.
+      const beforeCreate = fixture.mutations.length;
+      await page.locator('.db-list-row[data-row-id="r2"]').click();
+      await l(".db-inspector").waitFor();
+      const title2 = l(".db-inspector .db-inspector-title-input");
+      await title2.fill("Renamed before page");
+      await l(".db-inspector .db-create-page-btn").click();
+      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Renamed before page");
+      const afterCreate = fixture.mutations.slice(beforeCreate);
+      const putIndex = afterCreate.findIndex((m) => m.method === "PUT" && m.path.endsWith("/rows/r2"));
+      const openIndex = afterCreate.findIndex((m) => m.method === "POST" && m.path.endsWith("/rows/r2/open-page"));
+      assert.ok(putIndex >= 0, "pending title edit committed");
+      assert.ok(openIndex > putIndex, "create page waited for pending edit");
+      const putRow = fixture.row("db1", "r2");
+      assert.equal(putRow.title, "Renamed before page");
+      assert.ok(putRow.note_id, "row linked to created page");
+      assert.equal(afterCreate[openIndex].body.expected_rev, 2, "open-page used fresh row rev after edit");
+      assert.deepEqual(fixture.mutations.filter((m) => m.path.endsWith("/open-page")).length >= 1, true);
+    });
+  });
+
+  // 8. Whole-DB search row 501, filter/multi-sort builder, OR toggle, hidden-row notice/reset.
+  await scenario("whole-db query search filters multisort hidden notice", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Big table");
+      await l(".db-table tbody tr").first().waitFor();
+      const search = l(".db-filter-input");
+      await search.fill("needle");
+      await helpers.waitQuery((q) => q.dbId === "db2" && q.body.q === "needle");
+      await page.waitForFunction(
+        () => document.querySelector('tr[data-row-id="b501"] input[aria-label="Name"], tr[data-row-id="b501"] .db-title-editor input')?.value === "Needle row 501",
+      );
+      const lastQ = fixture.queries.at(-1);
+      assert.equal(lastQ.body.q, "needle");
+      assert.equal(lastQ.body.limit, 50);
+      assert.ok((await l(".db-query-counts").textContent()).includes("1"));
+      assert.ok((await l(".db-query-counts").textContent()).includes("520"));
+
+      // Filter builder: title contains Row 5.
+      await page.getByRole("button", { name: /^Filters/ }).click();
+      await l(".db-filters-builder").getByRole("button", { name: /Add filter/ }).click();
+      const filterRow = l(".db-filter-row");
+      await helpers.selectOption(filterRow.locator('select[aria-label="Filter field"]'), "Title");
+      await helpers.selectOption(filterRow.locator('select[aria-label="Filter operator"]'), "Contains");
+      await filterRow.locator('input[aria-label="Filter value"]').fill("Needle");
+      await helpers.waitQuery((q) => q.dbId === "db2" && q.body.filters?.clauses?.length === 1);
+      const filteredQ = fixture.queries.at(-1);
+      assert.deepEqual(filteredQ.body.filters, {
+        match: "and",
+        clauses: [{ field: { kind: "builtin", name: "title" }, op: "contains", value: "Needle" }],
+      });
+      assert.ok((await l(".db-query-counts").textContent()).includes("1"));
+
+      // OR toggle and second clause on property.
+      await l(".db-match-toggle").getByRole("button", { name: /Match any/ }).click();
+      await l(".db-filters-builder").getByRole("button", { name: /Add filter/ }).click();
+      const secondRow = page.locator(".db-filter-row").nth(1);
+      await helpers.selectOption(secondRow.locator('select[aria-label="Filter field"]'), "Note");
+      await helpers.selectOption(secondRow.locator('select[aria-label="Filter operator"]'), "Contains");
+      await secondRow.locator('input[aria-label="Filter value"]').fill("Search target");
+      await helpers.waitQuery((q) => q.dbId === "db2" && q.body.filters?.match === "or" && q.body.filters?.clauses?.length === 2);
+      const orQ = fixture.queries.at(-1);
+      assert.equal(orQ.body.filter_match, "or");
+      assert.deepEqual(orQ.body.filters.clauses[1].field, { kind: "property", id: "note" });
+
+      // Multi-sort up to 3 with builtin/property refs.
+      await page.getByRole("button", { name: /^Sorts/ }).click();
+      await l(".db-sorts-builder").getByRole("button", { name: /Add sort/ }).click();
+      await l(".db-sorts-builder").getByRole("button", { name: /Add sort/ }).click();
+      assert.equal(await page.locator(".db-sort-row").count(), 2, "max 3 sorts includes default");
+      await helpers.waitQuery((q) => q.dbId === "db2" && q.body.sorts?.length === 2);
+      const sortRows = page.locator(".db-sort-row");
+      await helpers.selectOption(sortRows.nth(1).locator('select[aria-label="Sort field"]'), "Note");
+      await helpers.selectOption(sortRows.nth(1).locator('select[aria-label="Sort direction"]'), "Descending");
+      await helpers.selectOption(sortRows.nth(0).locator('select[aria-label="Sort field"]'), "Title");
+      await helpers.selectOption(sortRows.nth(0).locator('select[aria-label="Sort direction"]'), "Ascending");
+      await helpers.waitQuery((q) => q.dbId === "db2" && q.body.sorts?.length === 2 && q.body.sorts[0].field.name === "title");
+      const sortedQ = fixture.queries.at(-1);
+      assert.deepEqual(sortedQ.body.sorts, [
+        { field: { kind: "builtin", name: "title" }, direction: "asc" },
+        { field: { kind: "property", id: "note" }, direction: "desc" },
+      ]);
+      assert.equal(await l(".db-sorts-builder").getByRole("button", { name: /Add sort/ }).isDisabled(), false);
+      await l(".db-sorts-builder").getByRole("button", { name: /Add sort/ }).click();
+      assert.equal(await page.locator(".db-sort-row").count(), 3);
+      assert.equal(await l(".db-sorts-builder").getByRole("button", { name: /Add sort/ }).isDisabled(), true);
+      // Remove filters/sorts for reset scenario; search still active.
+      await l(".db-sorts-builder").getByRole("button", { name: "Remove sort" }).first().click();
+      await page.getByRole("button", { name: /^Filters/ }).click();
+      // Create a new row while search "needle" is active -> hidden notice.
+      await page.locator(".db-toolbar-actions .btn.pri").click();
+      await page.waitForFunction(() => document.querySelectorAll(".db-table tbody tr").length === 1);
+      await l(".db-hidden-row-notice").waitFor();
+      assert.ok((await l(".db-hidden-row-notice").textContent()).includes("hidden"));
+      await l(".db-hidden-row-notice").getByRole("button", { name: "Reset filters" }).click();
+      await l(".db-hidden-row-notice").waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.querySelector(".db-filter-input")?.value === "");
+      await helpers.waitQuery((q) => q.dbId === "db2" && q.body.q === undefined && q.body.filters === undefined);
+      // Zero-match state and reset.
+      await search.fill("zzz-no-such-row");
+      await helpers.waitQuery((q) => q.dbId === "db2" && q.body.q === "zzz-no-such-row");
+      await l(".db-state-nomatch").waitFor();
+      await l(".db-state-nomatch").getByRole("button", { name: "Reset filters" }).click();
+      await l(".db-state-nomatch").waitFor({ state: "hidden" });
+    });
+  });
+
+  // 9. Saved named views: local switch zero writes, Save materializes non-legacy ids, rename/duplicate/default/delete.
+  await scenario("saved named views explicit writes and defaults", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      assert.ok((await page.locator('.db-view-tabs [role="tab"]').allTextContents()).every((name) => ["Table", "Board", "Gallery", "List"].some((k) => name.includes(k))));
+      const beforeSwitch = fixture.mutations.length;
+      await page.locator(".db-view-tabs").getByRole("tab", { name: /Board/ }).click();
+      await page.waitForTimeout(150);
+      await page.locator(".db-view-tabs").getByRole("tab", { name: /Gallery/ }).click();
+      await page.waitForTimeout(150);
+      assert.equal(fixture.mutations.length, beforeSwitch, "tab switches are local only");
+      assert.equal(await page.locator(".db-view-tabs").getByRole("tab", { name: /Gallery/ }).getAttribute("aria-selected"), "true");
+      assert.equal(await page.locator('.db-tabs-content[role="tabpanel"]').count(), 1);
+      // Save view materializes legacy IDs.
+      await page.locator(".db-view-actions").getByRole("button", { name: "Save view" }).click();
+      await page.waitForFunction(() => document.querySelectorAll(".db-view-tabs [role=tab]").length === 4);
+      const saveReq = fixture.mutations.find((m) => m.path === "/api/databases/db1" && m.method === "PUT");
+      assert.ok(saveReq, "explicit save PUT sent");
+      assert.ok(Array.isArray(saveReq.body.views) && saveReq.body.views.length === 4);
+      for (const view of saveReq.body.views) {
+        assert.match(view.id, /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/);
+        assert.equal(view.id.startsWith("legacy-"), false, "no legacy ids persisted");
+      }
+      assert.ok(saveReq.body.views.some((v) => v.id === saveReq.body.default_view_id));
+      assert.equal(saveReq.body.default_view, "table");
+      assert.ok(Number.isInteger(saveReq.body.expected_rev));
+      assert.ok(Number.isInteger(saveReq.body.expected_content_rev));
+      const stored = fixture.db("db1").views;
+      assert.equal(stored.length, 4);
+      assert.ok(stored.every((v) => !v.id.startsWith("legacy-")));
+      const idsAfterSave = await page.locator('.db-view-tabs [role="tab"]').evaluateAll((els) => els.map((el) => el.getAttribute("data-state") || el.getAttribute("aria-selected")));
+      assert.ok(idsAfterSave.includes("active"));
+      // Save as new calendar view.
+      await l(".db-view-actions").getByRole("button", { name: /View actions/ }).click();
+      await page.locator(".pop").getByText("Save as new view", { exact: true }).click();
+      await l(".db-view-dlg").waitFor();
+      assert.equal(await l(".db-view-dlg").getByRole("combobox").first().inputValue(), "gallery");
+      await l(".db-view-dlg input").fill("Calendar");
+      await helpers.selectOption(l(".db-view-dlg select").first(), "calendar");
+      await helpers.selectOption(l(".db-view-dlg").locator("select").nth(1), "due");
+      await l(".db-view-dlg").getByRole("button", { name: "Save" }).click();
+      await l(".db-view-dlg").waitFor({ state: "hidden" });
+      await page.waitForFunction(() => [...document.querySelectorAll('.db-view-tabs [role="tab"]')].some((el) => el.textContent.includes("Calendar")));
+      const calendarReq = fixture.mutations.filter((m) => m.path === "/api/databases/db1" && m.method === "PUT").at(-1);
+      const calView = calendarReq.body.views.find((v) => v.name === "Calendar");
+      assert.ok(calView);
+      assert.equal(calView.kind, "calendar");
+      assert.equal(calView.date_property_id, "due");
+      assert.equal(calView.id.startsWith("legacy-"), false);
+      assert.equal(await page.locator(".db-view-tabs").getByRole("tab", { name: /Calendar/ }).getAttribute("aria-selected"), "true");
+      // Rename view.
+      await l(".db-view-actions").getByRole("button", { name: /View actions/ }).click();
+      await page.locator(".pop").getByText("Rename view", { exact: true }).click();
+      await l(".db-view-dlg input").fill("Leap calendar");
+      await l(".db-view-dlg").getByRole("button", { name: "Save" }).click();
+      await l(".db-view-dlg").waitFor({ state: "hidden" });
+      await page.waitForFunction(() => [...document.querySelectorAll('.db-view-tabs [role="tab"]')].some((el) => el.textContent.includes("Leap calendar")));
+      // Duplicate view.
+      const countBeforeDup = await page.locator('.db-view-tabs [role="tab"]').count();
+      await l(".db-view-actions").getByRole("button", { name: /View actions/ }).click();
+      await page.locator(".pop").getByText("Duplicate view", { exact: true }).click();
+      await page.waitForFunction((count) => document.querySelectorAll('.db-view-tabs [role="tab"]').length === count + 1, countBeforeDup);
+      // Set as default.
+      await l(".db-view-actions").getByRole("button", { name: /View actions/ }).click();
+      await page.locator(".pop").getByText("Set as default", { exact: true }).click();
+      await page.waitForFunction(() => {
+        const tab = document.querySelector('.db-view-tabs [role="tab"][aria-selected="true"]');
+        return Boolean(tab?.querySelector(".db-default-dot"));
+      });
+      const defaultReq = fixture.mutations.filter((m) => m.path === "/api/databases/db1" && m.method === "PUT").at(-1);
+      const defaultView = fixture.db("db1").views.find((v) => v.id === fixture.db("db1").default_view_id);
+      assert.equal(defaultView.kind, "calendar");
+      assert.equal(defaultReq.body.default_view, "table", "calendar default stores table fallback column");
+      // Delete duplicated active view.
+      const activeName = await page.locator('[role="tab"][aria-selected="true"]').textContent();
+      const countBeforeDelete = await page.locator('.db-view-tabs [role="tab"]').count();
+      await l(".db-view-actions").getByRole("button", { name: /View actions/ }).click();
+      await page.locator(".pop").getByText("Delete view", { exact: true }).click();
+      await l(".db-confirm-dlg").waitFor();
+      await l(".db-confirm-dlg [data-confirm-action]").click();
+      await page.waitForFunction((count) => document.querySelectorAll('.db-view-tabs [role="tab"]').length === count - 1, countBeforeDelete);
+      const remainingTabs = await page.locator('.db-view-tabs [role="tab"]').allTextContents();
+      assert.equal(remainingTabs.some((text) => text.includes(activeName.replace("★", "").trim())), false, "deleted duplicate removed");
+      assert.equal(remainingTabs.some((text) => text.includes("Leap calendar") && !text.includes("copy")), true, "original calendar view remains");
+    });
+  });
+
+  // 10. Column visibility, pointer + keyboard resize, save widths, >500 rewrite error.
+  await scenario("columns resize keyboard pointer and property manager errors", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      // Toggle column visibility.
+      await page.getByRole("button", { name: "Columns" }).click();
+      await l(".db-columns-builder").getByLabel("Status").uncheck();
+      await page.waitForFunction(() => !document.querySelector('.db-table th[data-prop="status"]'));
+      await l(".db-columns-builder").getByLabel("Status").check();
+      await page.waitForFunction(() => document.querySelector('.db-table th[data-prop="status"]'));
+      await page.getByRole("button", { name: "Columns" }).click();
+      // Keyboard resize title separator.
+      const sep = page.locator('.db-col-resize[aria-label="Resize Name column"]');
+      const widthBefore = Number(await sep.getAttribute("aria-valuenow"));
+      await sep.focus();
+      await page.keyboard.press("ArrowRight");
+      await page.waitForFunction((w) => Number(document.querySelector('.db-col-resize[aria-label="Resize Name column"]')?.getAttribute("aria-valuenow")) === w + 16, widthBefore);
+      await page.keyboard.press("ArrowLeft");
+      await page.keyboard.press("ArrowLeft");
+      await page.waitForFunction((w) => Number(document.querySelector('.db-col-resize[aria-label="Resize Name column"]')?.getAttribute("aria-valuenow")) === w - 16, widthBefore);
+      // Double click resets to default 260.
+      await sep.dblclick();
+      await page.waitForFunction(() => Number(document.querySelector('.db-col-resize[aria-label="Resize Name column"]')?.getAttribute("aria-valuenow")) === 260);
+      // Pointer drag resize status column.
+      const statusSep = page.locator('.db-col-resize[aria-label="Resize Status column"]');
+      const box = await statusSep.boundingBox();
+      assert.ok(box);
+      const sBefore = Number(await statusSep.getAttribute("aria-valuenow"));
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width / 2 + 60, box.y + box.height / 2, { steps: 6 });
+      await page.mouse.up();
+      await page.waitForFunction((w) => Number(document.querySelector('.db-col-resize[aria-label="Resize Status column"]')?.getAttribute("aria-valuenow")) > w, sBefore);
+      const sAfter = Number(await statusSep.getAttribute("aria-valuenow"));
+      assert.ok(sAfter >= sBefore + 40 && sAfter <= 640, `resize clamped within 96..640 (${sAfter})`);
+      // Nothing persisted until explicit Save view.
+      assert.equal(fixture.db("db1").views.length, 0, "no resize write before save");
+      await page.locator(".db-view-actions").getByRole("button", { name: "Save view" }).click();
+      await page.waitForFunction(() => document.querySelectorAll(".db-view-tabs [role=tab]").length === 4);
+      const savedView = fixture.db("db1").views[0];
+      assert.equal(savedView.widths.status, sAfter);
+      assert.equal(savedView.widths.title, 260);
+
+      // Property manager: type immutable text, add property, option remap rename.
+      await l(".db-manage-props-btn").first().click();
+      await l(".db-prop-manager").waitFor();
+      assert.ok((await l(".db-prop-manager").textContent()).includes("cannot be changed"));
+      assert.equal(await page.locator('.db-prop-row select[aria-label="Property type"]').first().isDisabled(), true);
+      await l(".db-add-prop-form input").fill("Owner");
+      await l(".db-add-prop-form").getByRole("button", { name: "Add property" }).click();
+      await page.waitForFunction(() => document.querySelectorAll(".db-prop-row").length === 8);
+      const addPropReq = fixture.mutations.filter((m) => m.path === "/api/databases/db1" && m.method === "PUT").at(-1);
+      assert.ok(addPropReq.body.properties.some((p) => p.name === "Owner" && p.type === "text"));
+      assert.ok(Array.isArray(addPropReq.body.expected_properties));
+      assert.ok(Number.isInteger(addPropReq.body.expected_content_rev));
+      // Rename option Todo -> Backlog with remap.
+      const statusPropRow = page.locator('.db-prop-row[data-prop-id="status"]');
+      const optionRow = statusPropRow.locator(".db-option-row").filter({ has: page.locator('input[value="Todo"], input') }).first();
+      const optionInput = optionRow.locator("input").first();
+      await optionInput.fill("Backlog");
+      await optionRow.getByRole("button", { name: "Apply" }).click();
+      await page.waitForFunction(() => document.querySelector('.db-prop-row[data-prop-id="status"] .db-option-row input')?.value === "Backlog");
+      await page.waitForTimeout(150);
+      const remapReq = fixture.mutations.filter((m) => m.path === "/api/databases/db1" && m.method === "PUT").at(-1);
+      assert.deepEqual(remapReq.body.option_remaps, { status: { Todo: "Backlog" } });
+      assert.equal(fixture.row("db1", "r1").values.status, "Backlog");
+      assert.equal(fixture.row("db1", "r1").rev > 1, true, "row rewritten with rev bump");
+      // Rename option via manager and close.
+      await l(".db-prop-manager").getByRole("button", { name: "Close" }).click();
+      await l(".db-prop-manager").waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.querySelector('tr[data-row-id="r1"] select[aria-label="Status"]')?.value === "Backlog");
+
+      // >500 row rewrite error on Big table.
+      await openDatabaseByName("Big table");
+      await l(".db-table tbody tr").first().waitFor();
+      await l(".db-manage-props-btn").first().click();
+      await l(".db-prop-manager").waitFor();
+      const notePropRow = page.locator('.db-prop-row[data-prop-id="note"]');
+      await notePropRow.getByRole("button", { name: "Delete property" }).click();
+      await notePropRow.locator(".db-inline-confirm").getByRole("button", { name: "Delete property" }).click();
+      await l(".db-prop-manager .db-prop-error").waitFor();
+      assert.ok((await l(".db-prop-manager .db-prop-error").textContent()).includes("500"));
+      const bigPut = fixture.mutations.filter((m) => m.path === "/api/databases/db2" && m.method === "PUT").at(-1);
+      assert.ok(Number.isInteger(bigPut.body.expected_content_rev));
+      assert.ok(fixture.db("db2").properties.some((p) => p.id === "note"), "server still has property");
+    });
+  });
+
+  // 11. Calendar leap day, overflow, undated list, day-prefilled create, date picker move, drag maybe.
+  await scenario("calendar leap day undated create prefilled move", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      // Create calendar view through UI.
+      await l(".db-view-actions").getByRole("button", { name: /View actions/ }).click();
+      await page.locator(".pop").getByText("Save as new view", { exact: true }).click();
+      await l(".db-view-dlg input").fill("Due calendar");
+      await helpers.selectOption(l(".db-view-dlg select").first(), "calendar");
+      await helpers.selectOption(l(".db-view-dlg").locator("select").nth(1), "due");
+      await l(".db-view-dlg").getByRole("button", { name: "Save" }).click();
+      await l(".db-view-dlg").waitFor({ state: "hidden" });
+      await l(".db-calendar").waitFor();
+      const month = () => l(".db-cal-month-label").textContent();
+      let guard = 0;
+      while ((await month()) !== "2024-02" && guard < 60) {
+        const beforeMonth = await month();
+        await l(".db-cal-toolbar").getByRole("button", { name: "Previous month" }).click();
+        await page.waitForFunction((prev) => document.querySelector(".db-cal-month-label")?.textContent !== prev, beforeMonth);
+        guard += 1;
+      }
+      assert.equal(await month(), "2024-02");
+      // Leap day cell has rows and +1 overflow indicator.
+      const leapCell = page.locator('.db-cal-cell[data-date="2024-02-29"]');
+      await leapCell.waitFor();
+      await leapCell.locator(".db-cal-chip").first().waitFor();
+      assert.equal(await leapCell.locator(".db-cal-chip").count(), 2);
+      assert.equal(await leapCell.locator(".db-cal-more").textContent(), "+1");
+      await leapCell.locator(".db-cal-more").click();
+      await page.waitForFunction(() => document.querySelectorAll('.db-cal-cell[data-date="2024-02-29"] .db-cal-chip').length === 3);
+      // Undated list contains undated rows.
+      const undated = l(".db-cal-undated");
+      assert.ok((await undated.textContent()).includes("Undated row"));
+      assert.ok((await undated.textContent()).includes("Restricted link row"));
+      // Create row prefilled with leap day.
+      await leapCell.locator(".db-cal-add").click();
+      await page.waitForFunction(() => document.querySelectorAll('.db-cal-cell[data-date="2024-02-29"] .db-cal-chip').length === 4);
+      const createReq = fixture.mutations.filter((m) => m.path === "/api/databases/db1/rows" && m.method === "POST").at(-1);
+      assert.deepEqual(createReq.body.values, { due: "2024-02-29" });
+      assert.ok(Number.isInteger(createReq.body.expected_db_rev));
+      // Date picker move from undated row via inspector.
+      await undated.locator('.db-cal-undated-chip').filter({ hasText: "Undated row" }).click();
+      await l(".db-inspector").waitFor();
+      const dueInput = l('.db-inspector input[aria-label="Due"]');
+      await dueInput.fill("2024-02-29");
+      await dueInput.press("Enter");
+      await page.waitForFunction(() => document.querySelectorAll('.db-cal-cell[data-date="2024-02-29"] .db-cal-chip').length === 5);
+      assert.ok(!(await l(".db-cal-undated").textContent()).includes("Undated row"));
+      const moveReq = fixture.mutations.filter((m) => m.path.endsWith("/rows/r3") && m.method === "PUT").at(-1);
+      assert.deepEqual(moveReq.body.values, { due: "2024-02-29" });
+      assert.equal(moveReq.body.expected_rev, 1);
+      assert.ok(Number.isInteger(moveReq.body.expected_db_rev));
+      // Close the inspector sheet, then Today returns to the current month.
+      await l(".db-inspector button[aria-label='Close row details']").click();
+      await l(".db-inspector").waitFor({ state: "hidden" });
+      await l(".db-cal-toolbar").getByRole("button", { name: "Today" }).click();
+      const now = new Date();
+      const currentMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+      await page.waitForFunction((m) => document.querySelector(".db-cal-month-label")?.textContent === m, currentMonth);
+    });
+  });
+
+  // 12. IME composition guards and scoped mod+S note protection.
+  await scenario("ime composition guards and mod+s leaves notes untouched", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const cell = page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+      // compositionstart + Enter must not submit.
+      await cell.focus();
+      await cell.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+      await cell.fill("한글 조합 중");
+      const writesBefore = fixture.mutations.length;
+      await cell.press("Enter");
+      await page.waitForTimeout(150);
+      assert.equal(fixture.mutations.length, writesBefore, "Enter during composition is ignored");
+      // keyCode 229 Enter guard.
+      await cell.dispatchEvent("keydown", { key: "Enter", keyCode: 229, which: 229, isComposing: true, bubbles: true });
+      await page.waitForTimeout(100);
+      assert.equal(fixture.mutations.length, writesBefore, "keyCode 229 Enter is ignored");
+      // Blur during composition is postponed until composition ends.
+      await cell.fill("조합 후 제목");
+      await cell.evaluate((el) => el.blur());
+      await page.waitForTimeout(150);
+      assert.equal(fixture.mutations.length, writesBefore, "blur is postponed until composition ends");
+      await cell.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+      await page.waitForFunction(() => document.querySelector('tr[data-row-id="r1"] input[aria-label="Note"]')?.value === "조합 후 제목");
+      await page.waitForTimeout(250);
+      assert.ok(fixture.mutations.length > writesBefore, "deferred blur commit runs after compositionend");
+
+      // Create-panel IME guard.
+      await page.keyboard.press("Escape");
+      const closeInspector = page.locator(".db-inspector button[aria-label='Close row details']");
+      if (await closeInspector.isVisible().catch(() => false)) await closeInspector.click();
+      await helpers.openCreateDb("en");
+      const nameInput = l(".db-create-panel input[aria-label]").first();
+      await nameInput.fill("IME DB");
+      await nameInput.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+      const createsBefore = fixture.mutations.filter((m) => m.path === "/api/databases" && m.method === "POST").length;
+      await nameInput.press("Enter");
+      await page.waitForTimeout(120);
+      assert.equal(fixture.mutations.filter((m) => m.path === "/api/databases" && m.method === "POST").length, createsBefore, "create does not submit during composition");
+      await nameInput.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+      await nameInput.press("Enter");
+      await page.waitForFunction(() => document.querySelector(".db-title-input")?.value === "IME DB");
+
+      // mod+S inside database view must not save note a.
+      const noteBefore = clone(fixture.notes.get("a"));
+      const noteWritesBefore = fixture.noteWrites.length;
+      const focusCell = page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+      if (await focusCell.isVisible().catch(() => false)) await focusCell.focus();
+      else await l(".db-title-input").focus();
+      await page.keyboard.press("Meta+s");
+      await page.waitForTimeout(250);
+      assert.equal(fixture.noteWrites.length, noteWritesBefore, "mod+S did not invoke note save");
+      assert.deepEqual(fixture.notes.get("a"), noteBefore, "note bytes/revision untouched");
+    });
+  });
+
+  // 13. Paginated database list Load more (>100) + error banner retry.
+  await scenario("paginated database list load more and error banner", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light", fixtureOptions: { manyDbs: true } }, async ({ page, fixture, helpers }) => {
+      const { l } = helpers;
+      await helpers.openSidebar();
+      const dbItems = page.locator("#side .nav-compact-list .pinned-page").filter({ hasText: /Roadmap|Big table|Many DB/ });
+      await dbItems.first().waitFor();
+      const itemsBefore = await dbItems.count();
+      assert.equal(itemsBefore, 100, "first page capped at 100");
+      const more = page.locator(".db-sidebar-load-more");
+      await more.waitFor();
+      await more.click();
+      await page.waitForFunction(() => document.querySelectorAll("#side .nav-compact-list .pinned-page").length >= 107);
+      assert.equal(await more.count(), 0, "load more hides when exhausted");
+    });
+    // Error banner: fresh fixture with failing DB list then retry.
+    const fixture = createFixture({ role: "owner", lang: "en" });
+    let failList = true;
+    const originalServe = fixture.serve;
+    fixture.serve = async (route) => {
+      const url = new URL(route.request().url());
+      if (failList && url.pathname === "/api/databases" && route.request().method() === "GET") {
+        failList = false;
+        return route.fulfill({ status: 503, json: { detail: "Database list unavailable" } });
+      }
+      return originalServe(route);
+    };
+    const context = await browser.newContext({ locale: "en-US", viewport: { width: 1440, height: 900 }, colorScheme: "light" });
+    const page = await context.newPage();
+    page.setDefaultTimeout(7000);
+    await page.addInitScript(() => {
+      localStorage.setItem("graphstead-lang", "en");
+      localStorage.setItem("wiki-theme", "light");
+    });
+    await page.route("**/*", (route) => {
+      const url = new URL(route.request().url());
+      if (url.hostname !== "example.invalid") return route.abort();
+      return fixture.serve(route);
+    });
+    try {
+      await page.goto("https://example.invalid/?workspace=w&note=a");
+      await page.locator("#note-title").waitFor();
+      const helpers = makePageHelpers(page, fixture);
+      await helpers.openSidebar();
+      await page.locator(".db-sidebar-error").waitFor();
+      assert.ok((await page.locator(".db-sidebar-error").textContent()).includes("Database list unavailable"));
+      await page.locator(".db-sidebar-error").getByRole("button", { name: "Retry" }).click();
+      await page.locator(".db-sidebar-error").waitFor({ state: "hidden" });
+      await page.waitForFunction(
+        () =>
+          Array.from(document.querySelectorAll("#side .nav-compact-list .pinned-page")).filter((el) =>
+            /Roadmap|Big table/.test(el.textContent || ""),
+          ).length === 2,
+      );
+    } finally {
+      await context.close();
+    }
+  });
+
+  // 14. Paired queued title revert test: keep focus vs blur during held 2nd PUT preserves concurrent rename.
+  await scenario("queued row-title revert coalesces blur and preserves concurrent rename", async () => {
+    for (const shouldBlur of [false, true]) {
+      const fixture = createFixture({ role: "owner", lang: "en" });
+      const originalServe = fixture.serve;
+      const holds = [];
+      let putCount = 0;
+      fixture.serve = async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+          putCount += 1;
+          const idx = putCount;
+          if (idx <= 2) {
+            await new Promise((resolve) => {
+              holds.push(resolve);
+            });
+          }
+          const response = await originalServe(route);
+          if (idx === 2) {
+            // Simulate concurrent editor rename between 2nd write and detail refresh.
+            const target = fixture.row("db1", "r1");
+            target.title = "Concurrent";
+            target.rev = 4;
+            fixture.db("db1").content_rev += 1;
+          }
+          return response;
+        }
+        return originalServe(route);
+      };
+      const context = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const page = await context.newPage();
+      page.setDefaultTimeout(7000);
+      await page.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return fixture.serve(route);
+      });
+      try {
+        await page.goto("https://example.invalid/?workspace=w&note=a");
+        await page.locator("#note-title").waitFor();
+        const helpers = makePageHelpers(page, fixture);
+        await helpers.openDatabaseByName("Roadmap");
+        await page.locator(".db-table tbody tr").first().waitFor();
+        const input = page.locator('tr[data-row-id="r1"] input.db-cell-input.title');
+        const waitHolds = async (n) => {
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            if (holds.length >= n) return;
+            await page.waitForTimeout(20);
+          }
+          throw new Error(`timed out waiting for hold ${n} (got ${holds.length})`);
+        };
+        await input.fill("First");
+        await input.press("Enter");
+        await waitHolds(1);
+        await input.fill("Kickoff");
+        await input.press("Enter");
+        holds[0]();
+        await waitHolds(2);
+        if (shouldBlur) await input.blur();
+        await page.waitForTimeout(120);
+        holds[1]();
+        await page.waitForTimeout(450);
+        const puts = fixture.mutations.filter(
+          (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+        );
+        assert.equal(puts.length, 2, `shouldBlur=${shouldBlur} must send exactly 2 PUTs`);
+        assert.deepEqual(
+          puts.map((m) => [m.body.title, m.body.expected_rev]),
+          [
+            ["First", 1],
+            ["Kickoff", 2],
+          ],
+        );
+        assert.equal(
+          fixture.row("db1", "r1").title,
+          "Concurrent",
+          `shouldBlur=${shouldBlur} must preserve Concurrent`,
+        );
+      } finally {
+        while (holds.length) holds.shift()();
+        await context.close();
+      }
+    }
+  });
+
+  // 15. Concurrent change before 1st detail refresh conflicts queued 2nd edit; First->Second->First sends 1 PUT.
+  await scenario("queued same-input edit conflicts on early concurrent write and coalesces active return", async () => {
+    for (const field of ["title", "note"]) {
+      // Part A: concurrent write between PUT 1 and its detail GET refresh.
+      const fixture = createFixture({ role: "owner", lang: "en" });
+      const originalServe = fixture.serve;
+      const holds = [];
+      let putCount = 0;
+      fixture.serve = async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+          putCount += 1;
+          if (putCount === 1) {
+            await new Promise((resolve) => {
+              holds.push(resolve);
+            });
+            const res = await originalServe(route);
+            const target = fixture.row("db1", "r1");
+            if (field === "title") target.title = "Concurrent";
+            else target.values.note = "Concurrent";
+            target.rev = 3;
+            fixture.db("db1").content_rev += 1;
+            return res;
+          }
+        }
+        return originalServe(route);
+      };
+      const context = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const page = await context.newPage();
+      page.setDefaultTimeout(7000);
+      await page.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return fixture.serve(route);
+      });
+      try {
+        await page.goto("https://example.invalid/?workspace=w&note=a");
+        await page.locator("#note-title").waitFor();
+        const helpers = makePageHelpers(page, fixture);
+        await helpers.openDatabaseByName("Roadmap");
+        await page.locator(".db-table tbody tr").first().waitFor();
+        const input =
+          field === "title"
+            ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+            : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+        await input.fill("First");
+        await input.press("Enter");
+        const deadline = Date.now() + 5000;
+        while (holds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
+        assert.equal(holds.length, 1);
+        await input.fill("Second");
+        await input.press("Enter");
+        holds[0]();
+        await page.locator(".db-conflict-banner").waitFor();
+        await page.waitForTimeout(300);
+        const puts = fixture.mutations.filter(
+          (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+        );
+        assert.equal(puts.length, 2, `${field}: expected 2 PUTs`);
+        assert.equal(puts[0].body.expected_rev, 1);
+        assert.equal(puts[1].body.expected_rev, 2, `${field}: queued 2nd PUT must use ack rev 2`);
+        assert.equal(await input.inputValue(), "Second", `${field}: draft retained after 409`);
+        const currentVal =
+          field === "title" ? fixture.row("db1", "r1").title : fixture.row("db1", "r1").values.note;
+        assert.equal(currentVal, "Concurrent", `${field}: Concurrent preserved`);
+      } finally {
+        while (holds.length) holds.shift()();
+        await context.close();
+      }
+
+      // Part B: First -> Second -> First during held PUT 1 sends exactly 1 PUT.
+      const f2 = createFixture({ role: "owner", lang: "en" });
+      const orig2 = f2.serve;
+      const holds2 = [];
+      let pc2 = 0;
+      f2.serve = async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+          pc2 += 1;
+          if (pc2 === 1) {
+            await new Promise((resolve) => {
+              holds2.push(resolve);
+            });
+          }
+        }
+        return orig2(route);
+      };
+      const ctx2 = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const p2 = await ctx2.newPage();
+      p2.setDefaultTimeout(7000);
+      await p2.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await p2.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return f2.serve(route);
+      });
+      try {
+        await p2.goto("https://example.invalid/?workspace=w&note=a");
+        await p2.locator("#note-title").waitFor();
+        const h2 = makePageHelpers(p2, f2);
+        await h2.openDatabaseByName("Roadmap");
+        await p2.locator(".db-table tbody tr").first().waitFor();
+        const inp2 =
+          field === "title"
+            ? p2.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+            : p2.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+        await inp2.fill("First");
+        await inp2.press("Enter");
+        const deadline = Date.now() + 5000;
+        while (holds2.length < 1 && Date.now() < deadline) await p2.waitForTimeout(20);
+        assert.equal(holds2.length, 1);
+        await inp2.fill("Second");
+        await inp2.press("Enter");
+        await inp2.fill("First");
+        await inp2.press("Enter");
+        holds2[0]();
+        await p2.waitForTimeout(450);
+        const puts2 = f2.mutations.filter(
+          (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+        );
+        assert.equal(puts2.length, 1, `${field}: First->Second->First must send exactly 1 PUT`);
+      } finally {
+        while (holds2.length) holds2.shift()();
+        await ctx2.close();
+      }
+    }
+  });
+
+  // 16. Post-409 focused blur/Reload/Discard never send a 3rd PUT; intervening checkbox 200/503 advances rev safely.
+  await scenario("focused post-409 actions preserve Concurrent and interleaved checkbox advances local ack rev", async () => {
+    for (const field of ["title", "note"]) {
+      for (const action of ["blur", "reload", "discard"]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        const holds = [];
+        let pc = 0;
+        fixture.serve = async (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+            pc += 1;
+            if (pc === 1) {
+              await new Promise((resolve) => {
+                holds.push(resolve);
+              });
+              const res = await orig(route);
+              const target = fixture.row("db1", "r1");
+              if (field === "title") target.title = "Concurrent";
+              else target.values.note = "Concurrent";
+              target.rev = 3;
+              fixture.db("db1").content_rev += 1;
+              return res;
+            }
+          }
+          return orig(route);
+        };
+        const ctx = await browser.newContext({
+          locale: "en-US",
+          viewport: { width: 1440, height: 900 },
+          colorScheme: "light",
+        });
+        const page = await ctx.newPage();
+        page.setDefaultTimeout(7000);
+        await page.addInitScript(() => {
+          localStorage.setItem("graphstead-lang", "en");
+          localStorage.setItem("wiki-theme", "light");
+        });
+        await page.route("**/*", (route) => {
+          const url = new URL(route.request().url());
+          if (url.hostname !== "example.invalid") return route.abort();
+          return fixture.serve(route);
+        });
+        try {
+          await page.goto("https://example.invalid/?workspace=w&note=a");
+          await page.locator("#note-title").waitFor();
+          const helpers = makePageHelpers(page, fixture);
+          await helpers.openDatabaseByName("Roadmap");
+          await page.locator(".db-table tbody tr").first().waitFor();
+          const input =
+            field === "title"
+              ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+              : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+          await input.fill("First");
+          await input.press("Enter");
+          const deadline = Date.now() + 5000;
+          while (holds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
+          await input.fill("Second");
+          await input.press("Enter");
+          holds[0]();
+          await page.locator(".db-conflict-banner").waitFor();
+          // Also type one extra character while focused after the 409; blur/Reload/Discard must still send zero extra PUTs.
+          await input.type("!");
+          if (action === "blur") await input.blur();
+          else if (action === "reload")
+            await page.locator(".db-conflict-banner").getByText("Reload", { exact: true }).click();
+          else
+            await page
+              .locator(".db-conflict-banner")
+              .getByText("Discard draft", { exact: true })
+              .click();
+          await page.waitForTimeout(350);
+          const puts = fixture.mutations.filter(
+            (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+          );
+          assert.equal(puts.length, 2, `${field}/${action}: must not send a 3rd PUT`);
+          const curVal =
+            field === "title" ? fixture.row("db1", "r1").title : fixture.row("db1", "r1").values.note;
+          assert.equal(curVal, "Concurrent", `${field}/${action}: Concurrent preserved`);
+          assert.equal(fixture.row("db1", "r1").rev, 3, `${field}/${action}: rev remains 3`);
+          if (action !== "blur") {
+            assert.equal(
+              await input.inputValue(),
+              "Concurrent",
+              `${field}/${action}: rejected draft cleared`,
+            );
+          }
+        } finally {
+          while (holds.length) holds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // Interleaved checkbox (200 ok vs 503 failure).
+      for (const failCheckbox of [false, true]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        const holds = [];
+        let pc = 0;
+        fixture.serve = async (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+            pc += 1;
+            const body = route.request().postDataJSON();
+            if (pc === 1) {
+              await new Promise((resolve) => {
+                holds.push(resolve);
+              });
+            } else if (failCheckbox && body?.values && Object.prototype.hasOwnProperty.call(body.values, "done")) {
+              return route.fulfill({ status: 503, json: { detail: "checkbox failed" } });
+            }
+          }
+          return orig(route);
+        };
+        const ctx = await browser.newContext({
+          locale: "en-US",
+          viewport: { width: 1440, height: 900 },
+          colorScheme: "light",
+        });
+        const page = await ctx.newPage();
+        page.setDefaultTimeout(7000);
+        await page.addInitScript(() => {
+          localStorage.setItem("graphstead-lang", "en");
+          localStorage.setItem("wiki-theme", "light");
+        });
+        await page.route("**/*", (route) => {
+          const url = new URL(route.request().url());
+          if (url.hostname !== "example.invalid") return route.abort();
+          return fixture.serve(route);
+        });
+        try {
+          await page.goto("https://example.invalid/?workspace=w&note=a");
+          await page.locator("#note-title").waitFor();
+          const helpers = makePageHelpers(page, fixture);
+          await helpers.openDatabaseByName("Roadmap");
+          await page.locator(".db-table tbody tr").first().waitFor();
+          const input =
+            field === "title"
+              ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+              : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+          await input.fill("First");
+          await input.press("Enter");
+          const deadline = Date.now() + 5000;
+          while (holds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
+          await input.fill("Second");
+          await input.press("Enter");
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          holds[0]();
+          await page.waitForTimeout(550);
+          const curVal =
+            field === "title" ? fixture.row("db1", "r1").title : fixture.row("db1", "r1").values.note;
+          assert.equal(curVal, "Second", `${field}/failCb=${failCheckbox}: Second committed`);
+          assert.equal(
+            fixture.row("db1", "r1").values.done,
+            !failCheckbox,
+            `${field}/failCb=${failCheckbox}: checkbox outcome preserved`,
+          );
+          assert.equal(await page.locator(".db-conflict-banner").count(), 0, `${field}/failCb=${failCheckbox}: no false conflict`);
+        } finally {
+          while (holds.length) holds.shift()();
+          await ctx.close();
+        }
+      }
+    }
+  });
+
+  // 17. Conflicted inspector draft blocks Create wiki page (no extra PUT or open-page POST).
+  await scenario("conflicted inspector draft blocks Create wiki page", async () => {
+    for (const field of ["title", "note"]) {
+      const fixture = createFixture({ role: "owner", lang: "en" });
+      const ctx = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const page = await ctx.newPage();
+      page.setDefaultTimeout(7000);
+      await page.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return fixture.serve(route);
+      });
+      try {
+        await page.goto("https://example.invalid/?workspace=w&note=a");
+        await page.locator("#note-title").waitFor();
+        const helpers = makePageHelpers(page, fixture);
+        await helpers.openDatabaseByName("Roadmap");
+        await page.locator(".db-view-tabs").getByRole("tab", { name: "Gallery" }).click();
+        await page.locator('.db-gallery-card[data-row-id="r2"]').click();
+        await page.locator(".db-inspector").waitFor();
+        const target = fixture.row("db1", "r2");
+        if (field === "title") target.title = "Concurrent";
+        else target.values.note = "Concurrent";
+        target.rev = 2;
+        fixture.db("db1").content_rev += 1;
+        const input =
+          field === "title"
+            ? page.locator(".db-inspector .db-inspector-title-input")
+            : page.locator('.db-inspector input[aria-label="Note"]');
+        await input.fill("Local draft");
+        await input.press("Enter");
+        await page.locator(".db-conflict-banner").waitFor();
+        const createBtn = page.locator(".db-inspector .db-create-page-btn");
+        assert.equal(await createBtn.isDisabled(), true, `${field}: Create wiki page disabled while conflicted`);
+        const retryBtn = page.locator(".db-inspector .db-cell-retry").first();
+        assert.equal(await retryBtn.isDisabled(), true, `${field}: Retry disabled while conflicted`);
+        await input.press("Enter");
+        await page.waitForTimeout(250);
+        const puts = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r2"));
+        const opens = fixture.mutations.filter((m) => m.path.endsWith("/rows/r2/open-page"));
+        assert.equal(puts.length, 1, `${field}: zero extra PUT on Enter/Retry while conflicted`);
+        assert.equal(opens.length, 0, `${field}: zero open-page POST while conflicted`);
+        const curVal = field === "title" ? target.title : target.values.note;
+        assert.equal(curVal, "Concurrent", `${field}: Concurrent preserved`);
+      } finally {
+        await ctx.close();
+      }
+    }
+  });
+
+  // 18. Draft origin rev pinned across held query (both Enter-after-external-rev3 and Enter-before-query).
+  await scenario("draft origin rev pinned across held query in both orderings", async () => {
+    for (const field of ["title", "note"]) {
+      for (const order of ["afterQuery", "beforeQuery"]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdNextQuery = false;
+        const queryHolds = [];
+        fixture.serve = async (route) => {
+          const url = new URL(route.request().url());
+          if (
+            holdNextQuery &&
+            url.pathname === "/api/databases/db1/query" &&
+            route.request().method() === "POST"
+          ) {
+            holdNextQuery = false;
+            await new Promise((resolve) => {
+              queryHolds.push(resolve);
+            });
+          }
+          const res = await orig(route);
+          if (
+            url.pathname === "/api/databases/db1/rows/r1" &&
+            route.request().method() === "PUT" &&
+            fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 1
+          ) {
+            // Hold the follow-up query triggered by the checkbox PUT.
+            holdNextQuery = true;
+          }
+          return res;
+        };
+        const ctx = await browser.newContext({
+          locale: "en-US",
+          viewport: { width: 1440, height: 900 },
+          colorScheme: "light",
+        });
+        const page = await ctx.newPage();
+        page.setDefaultTimeout(7000);
+        await page.addInitScript(() => {
+          localStorage.setItem("graphstead-lang", "en");
+          localStorage.setItem("wiki-theme", "light");
+        });
+        await page.route("**/*", (route) => {
+          const url = new URL(route.request().url());
+          if (url.hostname !== "example.invalid") return route.abort();
+          return fixture.serve(route);
+        });
+        try {
+          await page.goto("https://example.invalid/?workspace=w&note=a");
+          await page.locator("#note-title").waitFor();
+          const helpers = makePageHelpers(page, fixture);
+          await helpers.openDatabaseByName("Roadmap");
+          await page.locator(".db-table tbody tr").first().waitFor();
+          // Check Done to bump r1 from rev 1 -> 2, and hold the subsequent query.
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          const deadline = Date.now() + 5000;
+          while (queryHolds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
+          assert.equal(queryHolds.length, 1, `${field}/${order}: expected held query`);
+          assert.equal(fixture.row("db1", "r1").rev, 2);
+          const input =
+            field === "title"
+              ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+              : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+          await input.fill("My draft");
+          if (order === "afterQuery") {
+            const target = fixture.row("db1", "r1");
+            if (field === "title") target.title = "Concurrent";
+            else target.values.note = "Concurrent";
+            target.rev = 3;
+            fixture.db("db1").content_rev += 1;
+            queryHolds.shift()();
+            await page.waitForTimeout(250);
+            await input.press("Enter");
+            await page.locator(".db-conflict-banner").waitFor();
+            const lastPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+            assert.equal(lastPut.body.expected_rev, 2, `${field}/afterQuery: must use pinned rev 2`);
+            assert.equal(await input.inputValue(), "My draft", `${field}/afterQuery: draft retained`);
+            const curVal = field === "title" ? target.title : target.values.note;
+            assert.equal(curVal, "Concurrent", `${field}/afterQuery: Concurrent preserved at rev 3`);
+            assert.equal(target.rev, 3);
+          } else {
+            await input.press("Enter");
+            await page.waitForTimeout(200);
+            queryHolds.shift()();
+            await page.waitForTimeout(300);
+            const lastPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+            assert.equal(lastPut.body.expected_rev, 2, `${field}/beforeQuery: must use ack rev 2`);
+            assert.equal(await page.locator(".db-conflict-banner").count(), 0, `${field}/beforeQuery: no false conflict`);
+            const curVal = field === "title" ? fixture.row("db1", "r1").title : fixture.row("db1", "r1").values.note;
+            assert.equal(curVal, "My draft", `${field}/beforeQuery: saved cleanly`);
+          }
+        } finally {
+          while (queryHolds.length) queryHolds.shift()();
+          await ctx.close();
+        }
+      }
+    }
+  });
+
+  // 19. Round 10 regressions: unseen detail rev while query held, positive expected_db_rev,
+  //     newer typing advancing through local ack, and unchanged-title origin clearing.
+  await scenario("round 10 draft origin, schema rev, and dirty ack advancement", async () => {
+    const openTestPage = async (fixture) => {
+      const ctx = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const page = await ctx.newPage();
+      page.setDefaultTimeout(7000);
+      await page.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return fixture.serve(route);
+      });
+      await page.goto("https://example.invalid/?workspace=w&note=a");
+      await page.locator("#note-title").waitFor();
+      const helpers = makePageHelpers(page, fixture);
+      await helpers.openDatabaseByName("Roadmap");
+      await page.locator(".db-table tbody tr").first().waitFor();
+      return { ctx, page };
+    };
+    const inputFor = (page, field) =>
+      field === "title"
+        ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+        : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+    const waitUntil = async (page, pred, msg) => {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        if (pred()) return;
+        await page.waitForTimeout(20);
+      }
+      assert.ok(pred(), msg);
+    };
+
+    for (const field of ["title", "note"]) {
+      // 19A (P1): detail GET returns external Concurrent at rev 3 while follow-up query is held.
+      // Input still displays Kickoff/Alpha so typing must capture ack rev 2 and conflict with 3.
+      for (const injectExternal of [true, false]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let injected = false;
+        let holdNextQuery = false;
+        const queryHolds = [];
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (holdNextQuery && url.pathname === "/api/databases/db1/query" && req.method() === "POST") {
+            holdNextQuery = false;
+            await new Promise((resolve) => queryHolds.push(resolve));
+          }
+          if (
+            !injected &&
+            url.pathname === "/api/databases/db1" &&
+            req.method() === "GET" &&
+            fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 1
+          ) {
+            injected = true;
+            holdNextQuery = true;
+            if (injectExternal) {
+              const target = fixture.row("db1", "r1");
+              if (field === "title") target.title = "Concurrent";
+              else target.values.note = "Concurrent";
+              target.rev = 3;
+              fixture.db("db1").content_rev += 1;
+            }
+          }
+          return orig(route);
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await waitUntil(page, () => queryHolds.length === 1, `${field}/${injectExternal}: held query`);
+          const input = inputFor(page, field);
+          const expectedShown = field === "title" ? "Kickoff" : "Alpha";
+          assert.equal(await input.inputValue(), expectedShown, `${field}: old value still displayed`);
+          await input.fill("My draft");
+          queryHolds.shift()();
+          await page.waitForTimeout(250);
+          await input.press("Enter");
+          if (injectExternal) {
+            await page.locator(".db-conflict-banner").waitFor();
+            const lastPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+            assert.equal(lastPut.body.expected_rev, 2, `${field}/19A: must use ack rev 2, not unseen detail rev 3`);
+            assert.equal(lastPut.body.expected_db_rev, 1, `${field}/19A: must use positive expected_db_rev`);
+            assert.equal(await input.inputValue(), "My draft");
+            const target = fixture.row("db1", "r1");
+            assert.equal(field === "title" ? target.title : target.values.note, "Concurrent");
+            assert.equal(target.rev, 3);
+          } else {
+            await waitUntil(
+              page,
+              () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+              `${field}/19A-control: second PUT`,
+            );
+            const lastPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+            assert.equal(lastPut.body.expected_rev, 2, `${field}/19A-control: must use ack rev 2`);
+            assert.equal(lastPut.body.expected_db_rev, 1);
+            assert.equal(await page.locator(".db-conflict-banner").count(), 0);
+            const target = fixture.row("db1", "r1");
+            assert.equal(field === "title" ? target.title : target.values.note, "My draft");
+          }
+        } finally {
+          while (queryHolds.length) queryHolds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // 19B (P2.1): queued text edit behind held Done PUT sends real positive expected_db_rev (never -1).
+      for (const doneOk of [true, false]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdDone = true;
+        const doneHolds = [];
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (holdDone && url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
+            holdDone = false;
+            await new Promise((resolve) => doneHolds.push(resolve));
+            if (!doneOk) {
+              return route.fulfill({
+                status: 503,
+                contentType: "application/json",
+                body: JSON.stringify({ detail: "Temporary failure" }),
+              });
+            }
+          }
+          return orig(route);
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await waitUntil(page, () => doneHolds.length === 1, `${field}/19B-${doneOk}: held Done PUT`);
+          const input = inputFor(page, field);
+          await input.fill("Queued behind done");
+          await input.press("Enter");
+          await page.waitForTimeout(80);
+          doneHolds.shift()();
+          await waitUntil(
+            page,
+            () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length >= (doneOk ? 2 : 1),
+            `${field}/19B-${doneOk}: queued text PUT sent`,
+          );
+          const textPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+          assert.equal(textPut.body.expected_rev, doneOk ? 2 : 1, `${field}/19B-${doneOk}: expected_rev`);
+          assert.equal(textPut.body.expected_db_rev, 1, `${field}/19B-${doneOk}: positive expected_db_rev`);
+          assert.equal(await page.locator(".db-conflict-banner").count(), 0, `${field}/19B-${doneOk}: no conflict`);
+          const target = fixture.row("db1", "r1");
+          assert.equal(field === "title" ? target.title : target.values.note, "Queued behind done");
+        } finally {
+          while (doneHolds.length) doneHolds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // 19B-after-refresh (Round 11 P2): focused sibling draft typed while Done PUT is pending
+      // keeps the confirmed 1 -> 2 local ack when Done and its refresh finish before Enter,
+      // and still conflicts at expected_rev 2 if an external edit advances the row to rev 3.
+      for (const injectExternal of [false, true]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdDone = true;
+        const doneHolds = [];
+        let detailDone = 0;
+        let queryDoneAfterDetail = 0;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const isDetail = url.pathname === "/api/databases/db1" && req.method() === "GET";
+          const isQuery = url.pathname === "/api/databases/db1/query" && req.method() === "POST";
+          const qStartDetail = isQuery ? detailDone : 0;
+          if (holdDone && url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
+            holdDone = false;
+            await new Promise((resolve) => doneHolds.push(resolve));
+          }
+          const res = await orig(route);
+          if (isDetail) detailDone += 1;
+          if (isQuery && qStartDetail > 0) queryDoneAfterDetail = Math.max(queryDoneAfterDetail, qStartDetail);
+          return res;
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await waitUntil(page, () => doneHolds.length === 1, `${field}/19B-after-${injectExternal}: held Done PUT`);
+          const input = inputFor(page, field);
+          await input.fill("Second");
+          const prevDetail = detailDone;
+          doneHolds.shift()();
+          await waitUntil(page, () => detailDone > prevDetail, `${field}/19B-after-${injectExternal}: Done detail refreshed`);
+          const targetDetail = detailDone;
+          await waitUntil(page, () => queryDoneAfterDetail >= targetDetail, `${field}/19B-after-${injectExternal}: Done query refreshed`);
+          assert.equal(fixture.row("db1", "r1").rev, 2);
+          if (injectExternal) {
+            const target = fixture.row("db1", "r1");
+            if (field === "title") target.title = "Concurrent";
+            else target.values.note = "Concurrent";
+            target.rev = 3;
+            fixture.db("db1").content_rev += 1;
+          }
+          await input.press("Enter");
+          await waitUntil(
+            page,
+            () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+            `${field}/19B-after-${injectExternal}: text PUT sent`,
+          );
+          const textPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+          assert.equal(textPut.body.expected_rev, 2, `${field}/19B-after-${injectExternal}: expected_rev 2`);
+          assert.equal(textPut.body.expected_db_rev, 1, `${field}/19B-after-${injectExternal}: expected_db_rev 1`);
+          const target = fixture.row("db1", "r1");
+          if (injectExternal) {
+            await page.locator(".db-conflict-banner").waitFor();
+            assert.equal(await input.inputValue(), "Second");
+            assert.equal(field === "title" ? target.title : target.values.note, "Concurrent");
+            assert.equal(target.rev, 3);
+          } else {
+            assert.equal(await page.locator(".db-conflict-banner").count(), 0);
+            assert.equal(field === "title" ? target.title : target.values.note, "Second");
+            assert.equal(target.rev, 3);
+          }
+        } finally {
+          while (doneHolds.length) doneHolds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // 19B-schema (P2.1): draft started at schema 1 with no prior promise at Enter still sends expected_db_rev 1
+      // after a detail refresh advances database.rev to 2.
+      {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdDetail = false;
+        let bumpedSchema = false;
+        const detailHolds = [];
+        let detailDone = 0;
+        let queryDoneAfterDetail = 0;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const isDetail = url.pathname === "/api/databases/db1" && req.method() === "GET";
+          const isQuery = url.pathname === "/api/databases/db1/query" && req.method() === "POST";
+          const qStartDetail = isQuery ? detailDone : 0;
+          if (holdDetail && isDetail) {
+            holdDetail = false;
+            await new Promise((resolve) => detailHolds.push(resolve));
+            if (!bumpedSchema) {
+              bumpedSchema = true;
+              fixture.db("db1").rev = 2;
+            }
+          }
+          const res = await orig(route);
+          if (
+            url.pathname === "/api/databases/db1/rows/r1" &&
+            req.method() === "PUT" &&
+            fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 1
+          ) {
+            holdDetail = true;
+          }
+          if (isDetail) detailDone += 1;
+          if (isQuery && qStartDetail > 0) queryDoneAfterDetail = Math.max(queryDoneAfterDetail, qStartDetail);
+          return res;
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          await waitUntil(page, () => detailHolds.length === 1, `${field}/19B-schema: held detail GET`);
+          const input = inputFor(page, field);
+          await input.fill("Schema 1 draft");
+          const prevDetailDone = detailDone;
+          detailHolds.shift()();
+          await waitUntil(page, () => detailDone > prevDetailDone, `${field}/19B-schema: detail refreshed`);
+          const targetDetail = detailDone;
+          await waitUntil(page, () => queryDoneAfterDetail >= targetDetail, `${field}/19B-schema: query refreshed`);
+          await input.press("Enter");
+          await waitUntil(
+            page,
+            () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+            `${field}/19B-schema: text PUT sent`,
+          );
+          const textPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+          assert.equal(textPut.body.expected_rev, 2, `${field}/19B-schema: ack rev 2`);
+          assert.equal(textPut.body.expected_db_rev, 1, `${field}/19B-schema: captured schema rev 1`);
+        } finally {
+          while (detailHolds.length) detailHolds.shift()();
+          await ctx.close();
+        }
+      }
+
+      // 19C (P2.2): hold First at rev 1, type Second keeping focus, release First (200 -> rev 2), press Enter.
+      {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdFirst = true;
+        const firstHolds = [];
+        let detailDone = 0;
+        let queryDoneAfterDetail = 0;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          const isDetail = url.pathname === "/api/databases/db1" && req.method() === "GET";
+          const isQuery = url.pathname === "/api/databases/db1/query" && req.method() === "POST";
+          const qStartDetail = isQuery ? detailDone : 0;
+          if (holdFirst && url.pathname === "/api/databases/db1/rows/r1" && req.method() === "PUT") {
+            holdFirst = false;
+            await new Promise((resolve) => firstHolds.push(resolve));
+          }
+          const res = await orig(route);
+          if (isDetail) detailDone += 1;
+          if (isQuery && qStartDetail > 0) queryDoneAfterDetail = Math.max(queryDoneAfterDetail, qStartDetail);
+          return res;
+        };
+        const { ctx, page } = await openTestPage(fixture);
+        try {
+          const input = inputFor(page, field);
+          await input.fill("First");
+          await input.press("Enter");
+          await waitUntil(page, () => firstHolds.length === 1, `${field}/19C: First PUT held`);
+          await input.fill("Second");
+          const prevDetail = detailDone;
+          firstHolds.shift()();
+          await waitUntil(page, () => detailDone > prevDetail, `${field}/19C: First detail refreshed`);
+          const targetDetail = detailDone;
+          await waitUntil(page, () => queryDoneAfterDetail >= targetDetail, `${field}/19C: First query refreshed`);
+          await input.press("Enter");
+          await waitUntil(
+            page,
+            () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+            `${field}/19C: Second PUT sent`,
+          );
+          const secondPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+          assert.equal(secondPut.body.expected_rev, 2, `${field}/19C: Second must use ack rev 2`);
+          assert.equal(secondPut.body.expected_db_rev, 1);
+          assert.equal(await page.locator(".db-conflict-banner").count(), 0, `${field}/19C: no false 409`);
+          const target = fixture.row("db1", "r1");
+          assert.equal(field === "title" ? target.title : target.values.note, "Second");
+        } finally {
+          while (firstHolds.length) firstHolds.shift()();
+          await ctx.close();
+        }
+      }
+    }
+
+    // 19C-restore (P2.2): restoring original title clears origin so editing after Done uses rev 2.
+    {
+      const fixture = createFixture({ role: "owner", lang: "en" });
+      const orig = fixture.serve;
+      let detailDone = 0;
+      let queryDoneAfterDetail = 0;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const isDetail = url.pathname === "/api/databases/db1" && req.method() === "GET";
+        const isQuery = url.pathname === "/api/databases/db1/query" && req.method() === "POST";
+        const qStartDetail = isQuery ? detailDone : 0;
+        const res = await orig(route);
+        if (isDetail) detailDone += 1;
+        if (isQuery && qStartDetail > 0) queryDoneAfterDetail = Math.max(queryDoneAfterDetail, qStartDetail);
+        return res;
+      };
+      const { ctx, page } = await openTestPage(fixture);
+      try {
+        const titleInput = inputFor(page, "title");
+        await titleInput.fill("Temp");
+        await titleInput.fill("Kickoff");
+        await titleInput.press("Enter");
+        const prevDetail = detailDone;
+        await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+        await waitUntil(page, () => detailDone > prevDetail, "19C-restore: Done detail refreshed");
+        const targetDetail = detailDone;
+        await waitUntil(page, () => queryDoneAfterDetail >= targetDetail, "19C-restore: Done query refreshed");
+        await titleInput.fill("After restore");
+        await titleInput.press("Enter");
+        await waitUntil(
+          page,
+          () => fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 2,
+          "19C-restore: title PUT sent",
+        );
+        const titlePut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+        assert.equal(titlePut.body.expected_rev, 2, "19C-restore: must use rev 2 after unchanged-title return");
+        assert.equal(titlePut.body.expected_db_rev, 1);
+        assert.equal(await page.locator(".db-conflict-banner").count(), 0);
+        assert.equal(fixture.row("db1", "r1").title, "After restore");
+      } finally {
+        await ctx.close();
+      }
+    }
+  });
+} finally {
+  await browser.close();
+}
+
+const failed = results.filter((r) => !r.ok);
+console.log(JSON.stringify({ total: results.length, passed: results.length - failed.length, failed: failed.length }, null, 2));
+if (failed.length) {
+  for (const item of failed) console.error("FAILED:", item.name, item.error);
+  process.exitCode = 1;
+}

@@ -410,3 +410,14 @@ CREATE INDEX IF NOT EXISTS agent_action_expiry_idx
   WHERE status='pending';
 INSERT INTO schema_migrations(version) VALUES(32) ON CONFLICT DO NOTHING;
 """)
+    if 33 not in done:
+        c.execute("""
+ALTER TABLE workspace_databases
+  ADD COLUMN IF NOT EXISTS rev bigint NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS content_rev bigint NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS views jsonb NOT NULL DEFAULT '[]'::jsonb,
+  ADD COLUMN IF NOT EXISTS default_view_id text;
+ALTER TABLE database_rows
+  ADD COLUMN IF NOT EXISTS rev bigint NOT NULL DEFAULT 1;
+INSERT INTO schema_migrations(version) VALUES (33) ON CONFLICT DO NOTHING;
+""")

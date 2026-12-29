@@ -80,16 +80,29 @@ def links(note_id:str,ctx:Context)->CallToolResult:
 @mcp.tool(annotations=annotations)
 def list_databases(ctx:Context)->CallToolResult:
     """List structured Notion-style databases in the token's workspace (workspace-scoped tokens only)."""
+    from . import databases_api
     s=scope(ctx,'read')
     with db() as c:
         tok=c.execute('SELECT scope_type FROM mcp_tokens WHERE id=%s',(s.principal.token_id,)).fetchone()
         if not tok or tok['scope_type']!='workspace':
             return envelope([],workspace_id=s.principal.workspace_id)
-        rows=c.execute('''SELECT d.id,d.name,d.icon,d.description,d.default_view,d.properties,
-          (SELECT count(*) FROM database_rows r WHERE r.database_id=d.id) AS row_count
+        rows=c.execute('''SELECT d.id,d.name,d.icon,d.description,d.default_view,d.default_view_id,
+          d.properties,d.views,d.rev,d.content_rev,
+          (SELECT count(*) FROM database_rows r WHERE r.database_id=d.id AND r.workspace_id=d.workspace_id) AS row_count
           FROM workspace_databases d WHERE d.workspace_id=%s ORDER BY d.updated DESC LIMIT 100''',
           (s.principal.workspace_id,)).fetchall()
-    return envelope(rows,workspace_id=s.principal.workspace_id)
+        data=[]
+        for row in rows:
+            _views, default_view_id = databases_api._effective_views(row)
+            data.append({
+                'id': row['id'], 'name': row['name'], 'icon': row['icon'],
+                'description': row['description'], 'default_view': row['default_view'],
+                'default_view_id': default_view_id,
+                'default_view_kind': databases_api.effective_default_kind(row),
+                'properties': row['properties'], 'row_count': int(row['row_count']),
+                'rev': int(row['rev']), 'content_rev': int(row['content_rev']),
+            })
+    return envelope(data,workspace_id=s.principal.workspace_id)
 
 class BearerGuard:
     def __init__(self,app):self.app=app
