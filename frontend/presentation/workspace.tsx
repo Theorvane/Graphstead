@@ -914,6 +914,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         localStorage.setItem("graphstead-workspace", active.id);
       } catch {}
       await refresh();
+      clearHistoryUrl(undefined, true);
       return;
     }
     setNotes(notes);
@@ -971,6 +972,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setFilterOpen(false);
     clearContext();
     await refresh();
+    clearHistoryUrl(undefined, true);
     return true;
   }
   async function createNewWorkspace(wsName: string) {
@@ -990,6 +992,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setFilterOpen(false);
     clearContext();
     await refresh();
+    clearHistoryUrl(undefined, true);
     notify(t("share.workspaceCreated"));
   }
   async function moveNote(noteId: string, parentId: string | null) {
@@ -1909,22 +1912,28 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     workspaceRole,
     visibleNotes,
   ]);
-  function clearHistoryUrl(noteId?: string) {
+  function clearHistoryUrl(noteId?: string, clearWorkspaceLink = false) {
     const params = new URLSearchParams(location.search);
     const hadHistory = params.has("history") || params.has("version");
     const wsId = workspaceIdRef.current;
     const nextNote =
       noteId &&
       (params.get("note") !== noteId || (wsId !== null && params.get("workspace") !== wsId));
-    if (!hadHistory && !nextNote) return;
-    if (hadHistory) {
-      params.delete("history");
-      params.delete("version");
-    }
-    if (noteId) {
-      params.delete("title");
-      if (wsId) params.set("workspace", wsId);
-      params.set("note", noteId);
+    const workspaceLinkKeys = ["workspace", "note", "title", "anchor", "rev", "history", "version"];
+    const hadWorkspaceLink = clearWorkspaceLink && workspaceLinkKeys.some((key) => params.has(key));
+    if (!hadHistory && !nextNote && !hadWorkspaceLink) return;
+    if (clearWorkspaceLink) {
+      for (const key of workspaceLinkKeys) params.delete(key);
+    } else {
+      if (hadHistory) {
+        params.delete("history");
+        params.delete("version");
+      }
+      if (noteId) {
+        params.delete("title");
+        if (wsId) params.set("workspace", wsId);
+        params.set("note", noteId);
+      }
     }
     const qs = params.toString();
     window.history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
@@ -5729,16 +5738,31 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   initialQuery={dbEntryView.q ?? ""}
                   onReload={(id, page) => openDatabase(id, page, true)}
                   onDeleteDatabase={removeDatabase}
-                  onOpenRowPage={async (nid) => {
-                    const epoch = contextEpoch.current;
-                    const wsId = workspaceIdRef.current;
-                    const dbId = currentDb.current;
+                  captureRowPageOrigin={() => ({
+                    databaseId: currentDb.current,
+                    workspaceId: workspaceIdRef.current,
+                    epoch: contextEpoch.current,
+                  })}
+                  isRowPageOriginCurrent={(origin) =>
+                    Boolean(origin.databaseId) &&
+                    origin.databaseId === currentDb.current &&
+                    origin.workspaceId === workspaceIdRef.current &&
+                    origin.epoch === contextEpoch.current
+                  }
+                  onOpenRowPage={async (nid, origin) => {
+                    if (
+                      !origin.databaseId ||
+                      origin.databaseId !== currentDb.current ||
+                      origin.workspaceId !== workspaceIdRef.current ||
+                      origin.epoch !== contextEpoch.current
+                    )
+                      return;
                     await refresh();
                     if (
-                      !dbId ||
-                      epoch !== contextEpoch.current ||
-                      wsId !== workspaceIdRef.current ||
-                      currentDb.current !== dbId
+                      !origin.databaseId ||
+                      origin.databaseId !== currentDb.current ||
+                      origin.workspaceId !== workspaceIdRef.current ||
+                      origin.epoch !== contextEpoch.current
                     )
                       return;
                     await openNote(nid);

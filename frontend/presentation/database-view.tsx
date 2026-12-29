@@ -1872,6 +1872,12 @@ function ColumnResizer({
 
 const BOARD_DRAG_TYPE = "application/x-graphstead-database-row";
 
+export type RowPageOrigin = {
+  databaseId: string | null;
+  workspaceId: string | null;
+  epoch: number;
+};
+
 type ConfirmRequest =
   | { kind: "deleteDatabase" }
   | { kind: "deleteRow"; rowId: string }
@@ -1903,6 +1909,8 @@ export function DatabaseView({
   onReload,
   onDeleteDatabase,
   onOpenRowPage,
+  captureRowPageOrigin,
+  isRowPageOriginCurrent,
   onNotify,
 }: {
   api: WikiClient;
@@ -1914,7 +1922,9 @@ export function DatabaseView({
   initialQuery?: string;
   onReload: (dbId: string, page?: number) => Promise<DatabaseDetail | null | void>;
   onDeleteDatabase: (dbId: string, expected: { rev: number; content_rev: number }) => Promise<void>;
-  onOpenRowPage: (noteId: string) => Promise<void>;
+  onOpenRowPage: (noteId: string, origin: RowPageOrigin) => Promise<void>;
+  captureRowPageOrigin: () => RowPageOrigin;
+  isRowPageOriginCurrent: (origin: RowPageOrigin) => boolean;
   onNotify: (msg: string) => void;
 }) {
   const { t } = useTranslation();
@@ -1954,6 +1964,7 @@ export function DatabaseView({
 
   const [saveState, setSaveState] = useState<SaveState>({ state: "idle" });
   const [conflict, setConflict] = useState<{ message: string } | null>(null);
+  const conflictRef = useRef<{ message: string } | null>(null);
   const [resetToken, setResetToken] = useState(0);
   const [acknowledgedCells, setAcknowledgedCells] = useState<Map<string, AcknowledgedCell>>(
     () => new Map(),
@@ -2220,7 +2231,9 @@ export function DatabaseView({
 
   function handleConflict(error: unknown) {
     const message = dbErrorText(error);
-    setConflict({ message });
+    const next = { message };
+    conflictRef.current = next;
+    setConflict(next);
     setSaveState({ state: "rejected", message });
     void refreshAfterConflict();
   }
@@ -3067,13 +3080,44 @@ export function DatabaseView({
       setLinkWarning(t("database.linkedPageUnavailable"));
       return;
     }
+    const origin = captureRowPageOrigin();
     setOpenPageBusy(true);
     setCreatePageError(null);
     try {
       const flushed = await flushPendingForRow(row.id);
-      if (flushed) await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
       if (!flushed) {
+        if (conflictRef.current !== null || conflict !== null) {
+          setCreatePageError(t("database.conflictDescription"));
+          return;
+        }
         setCreatePageError(t("database.pendingEditsBlocked"));
+        return;
+      }
+      const settled = await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
+      let failedMessage: string | null = null;
+      for (const result of settled) {
+        if (result.status === "rejected") {
+          failedMessage = dbErrorText(result.reason);
+        } else {
+          const value = result.value;
+          if (
+            value &&
+            typeof value === "object" &&
+            "ok" in value &&
+            (value as { ok?: unknown }).ok === false
+          ) {
+            failedMessage = (value as { message?: string }).message || t("errors.requestFailed");
+          }
+        }
+      }
+      if (conflictRef.current !== null || conflict !== null) {
+        setCreatePageError(t("database.conflictDescription"));
+        return;
+      }
+      if (failedMessage) {
+        setCreatePageError(failedMessage);
         return;
       }
       const latest = resolveRow(row.id) ?? row;
@@ -3083,8 +3127,9 @@ export function DatabaseView({
         setLinkWarning(t("database.linkedPageUnavailable"));
         return;
       }
-      await onOpenRowPage(noteId);
+      await onOpenRowPage(noteId, origin);
     } catch (error) {
+      if (!isRowPageOriginCurrent(origin)) return;
       const message = dbErrorText(error);
       setCreatePageError(message);
       setSaveState({ state: "rejected", message });
@@ -3104,14 +3149,45 @@ export function DatabaseView({
       setCreatePageError(titleErrorMessage);
       return;
     }
+    const origin = captureRowPageOrigin();
     setCreatePageBusy(true);
     setCreatePageError(null);
     setLinkWarning(null);
     try {
       const flushed = await flushPendingForRow(row.id);
-      if (flushed) await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
       if (!flushed) {
+        if (conflictRef.current !== null || conflict !== null) {
+          setCreatePageError(t("database.conflictDescription"));
+          return;
+        }
         setCreatePageError(t("database.pendingEditsBlocked"));
+        return;
+      }
+      const settled = await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
+      let failedMessage: string | null = null;
+      for (const result of settled) {
+        if (result.status === "rejected") {
+          failedMessage = dbErrorText(result.reason);
+        } else {
+          const value = result.value;
+          if (
+            value &&
+            typeof value === "object" &&
+            "ok" in value &&
+            (value as { ok?: unknown }).ok === false
+          ) {
+            failedMessage = (value as { message?: string }).message || t("errors.requestFailed");
+          }
+        }
+      }
+      if (conflictRef.current !== null || conflict !== null) {
+        setCreatePageError(t("database.conflictDescription"));
+        return;
+      }
+      if (failedMessage) {
+        setCreatePageError(failedMessage);
         return;
       }
       const latest = resolveRow(row.id) ?? row;
@@ -3130,14 +3206,17 @@ export function DatabaseView({
           },
         },
       );
+      if (!isRowPageOriginCurrent(origin)) return;
       setLinkStatus((prev) => ({ ...prev, [row.id]: "available" }));
       try {
         const fresh = await onReload(database.id, detail.page);
         if (fresh) applyFresh(fresh);
       } catch {}
+      if (!isRowPageOriginCurrent(origin)) return;
       setSaveState({ state: "saved", message: t("common.saved") });
-      await onOpenRowPage(res.note_id);
+      await onOpenRowPage(res.note_id, origin);
     } catch (error) {
+      if (!isRowPageOriginCurrent(origin)) return;
       const raw = rawError(error);
       if (errorStatus(error) === 409 && raw === "linked_page_unavailable") {
         setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
@@ -4092,6 +4171,7 @@ export function DatabaseView({
                 type="button"
                 className="btn pri"
                 onClick={() => {
+                  conflictRef.current = null;
                   setConflict(null);
                   rowAckChainRef.current.clear();
                   viewsBaseRevRef.current = null;
@@ -4122,6 +4202,7 @@ export function DatabaseView({
                 type="button"
                 className="btn line"
                 onClick={() => {
+                  conflictRef.current = null;
                   setConflict(null);
                   rowAckChainRef.current.clear();
                   viewsBaseRevRef.current = null;

@@ -1061,13 +1061,21 @@ async function scenario(name, fn) {
 }
 
 async function withPage(browser, options, fn) {
-  const { width = 1440, lang = "en", theme = "light", role = "owner", fixtureOptions = {} } = options;
+  const {
+    width = 1440,
+    height = width === 390 ? 844 : 900,
+    hasTouch = width === 390,
+    lang = "en",
+    theme = "light",
+    role = "owner",
+    fixtureOptions = {},
+  } = options;
   const fixture = createFixture({ role, lang, ...fixtureOptions });
   const context = await browser.newContext({
     locale: lang === "ko" ? "ko-KR" : "en-US",
-    viewport: { width, height: width === 390 ? 844 : 900 },
+    viewport: { width, height },
     colorScheme: theme,
-    hasTouch: width === 390,
+    hasTouch,
   });
   const page = await context.newPage();
   page.setDefaultTimeout(7000);
@@ -4338,6 +4346,11 @@ try {
                     ".db-toolbar-actions .btn",
                     ".db-view-actions .btn",
                     ".db-view-tab",
+                    ".db-title-input",
+                    ".db-header-actions .btn.icon",
+                    ".db-search-wrap .db-filter-input",
+                    ".db-card-title",
+                    ".db-board-group .field",
                     ".db-row-menu-btn",
                     ".db-card-details-btn",
                     ".db-card-move",
@@ -4775,6 +4788,402 @@ try {
       },
     );
   });
+
+  // 31. P2: origin captured before pending writes; stale linked navigation cannot replace another database/note.
+  for (const width of [1440, 390]) {
+    for (const lang of ["en", "ko"]) {
+      const theme = lang === "ko" ? "dark" : "light";
+      await scenario(`linked navigation origin and conflict guards ${width} ${lang}`, async () => {
+        await withPage(browser, { width, lang, theme }, async ({ page, fixture, helpers }) => {
+          const { l, openDatabaseByName } = helpers;
+          const requests = [];
+          const baseServe = fixture.serve;
+          let pendingPut = null;
+          fixture.serve = async (route) => {
+            const req = route.request();
+            const path = new URL(req.url()).pathname;
+            const method = req.method();
+            requests.push({ method, path });
+            if (method === "PUT" && pendingPut && path === pendingPut.path) {
+              const hold = pendingPut;
+              pendingPut = null;
+              hold.started();
+              await hold.gate;
+            }
+            return baseServe(route);
+          };
+          const holdPut = (path) => {
+            let started;
+            let release;
+            const startedPromise = new Promise((resolve) => {
+              started = resolve;
+            });
+            const gate = new Promise((resolve) => {
+              release = resolve;
+            });
+            pendingPut = { path, started, gate };
+            return { started: startedPromise, release };
+          };
+          const doneBox = (rowId) =>
+            page.locator(`.db-card[data-row-id="${rowId}"] input[type=checkbox][aria-label="Done"]`);
+          const openRoadmapBoard = async () => {
+            await openDatabaseByName("Roadmap");
+            await l(".db-view-tabs").waitFor();
+            await page
+              .locator(".db-view-tabs")
+              .getByRole("tab", { name: VIEW_NAMES[lang].board })
+              .click();
+            await l(".db-board").waitFor();
+            await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+          };
+
+          // 1. Held checkbox PUT + linked title click + switch to Big table.
+          await openRoadmapBoard();
+          const bigHold = holdPut("/api/databases/db1/rows/r1");
+          const bigMark = requests.length;
+          await doneBox("r1").click();
+          await bigHold.started;
+          await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+          await page.waitForTimeout(60);
+          await openDatabaseByName("Big table");
+          await l(".db-table tbody tr").first().waitFor();
+          await page.waitForFunction(
+            () => document.querySelector(".db-title-input")?.value === "Big table",
+          );
+          bigHold.release();
+          await page.waitForTimeout(220);
+          assert.equal(await l(".db-title-input").inputValue(), "Big table");
+          assert.equal(await page.locator(".db-table").isVisible(), true);
+          assert.equal(await page.locator(".db-board").count(), 0);
+          assert.equal(
+            requests
+              .slice(bigMark)
+              .some((r) => r.method === "GET" && r.path === "/api/notes/n-linked"),
+            false,
+            "stale linked GET after switching database",
+          );
+
+          // 2. Held checkbox PUT + linked title click + Page a -> Roadmap re-entry.
+          await openRoadmapBoard();
+          const epochHold = holdPut("/api/databases/db1/rows/r1");
+          const epochMark = requests.length;
+          await doneBox("r1").click();
+          await epochHold.started;
+          await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+          await page.waitForTimeout(60);
+          if (width === 390) await helpers.openSidebar();
+          const pageAResponse = page.waitForResponse(
+            (res) => new URL(res.url()).pathname === "/api/notes/a",
+          );
+          await l(
+            '#side .doc[data-note-id="a"] .page-name:visible, .drawer .doc[data-note-id="a"] .page-name:visible',
+          ).click();
+          await pageAResponse;
+          await page.waitForFunction(
+            () => document.querySelector("#note-title")?.value === "Page a",
+          );
+          await openRoadmapBoard();
+          epochHold.release();
+          await page.waitForTimeout(220);
+          assert.equal(await l(".db-title-input").inputValue(), "Roadmap");
+          assert.equal(await page.locator(".db-board").isVisible(), true);
+          assert.equal(
+            requests
+              .slice(epochMark)
+              .some((r) => r.method === "GET" && r.path === "/api/notes/n-linked"),
+            false,
+            "stale linked GET after note round trip",
+          );
+
+          // 3. Held checkbox PUT + create-linked-page callback + switch to Big table.
+          await openRoadmapBoard();
+          const createHold = holdPut("/api/databases/db1/rows/r2");
+          const createMark = requests.length;
+          const openPagesBefore = fixture.mutations.filter((m) =>
+            m.path.endsWith("/open-page"),
+          ).length;
+          await doneBox("r2").click();
+          await createHold.started;
+          await l('.db-card[data-row-id="r2"] .db-card-details-btn').click();
+          await l(".db-inspector").waitFor();
+          await l(".db-inspector .db-create-page-btn").click();
+          await page.waitForTimeout(80);
+          await page.keyboard.press("Escape");
+          await l(".db-inspector").waitFor({ state: "hidden" });
+          await openDatabaseByName("Big table");
+          await l(".db-table tbody tr").first().waitFor();
+          await page.waitForFunction(
+            () => document.querySelector(".db-title-input")?.value === "Big table",
+          );
+          createHold.release();
+          await page.waitForTimeout(250);
+          assert.equal(await l(".db-title-input").inputValue(), "Big table");
+          assert.equal(
+            fixture.mutations.filter((m) => m.path.endsWith("/open-page")).length,
+            openPagesBefore,
+            "stale create-linked-page POST is not sent",
+          );
+          assert.equal(
+            requests
+              .slice(createMark)
+              .some((r) => r.method === "POST" && r.path.endsWith("/open-page")),
+            false,
+          );
+          assert.equal(
+            requests
+              .slice(createMark)
+              .some((r) => r.method === "GET" && r.path.startsWith("/api/notes/")),
+            false,
+            "stale create-linked-page does not fetch a note",
+          );
+
+          // 4. Held checkbox PUT becomes 409; conflict stays visible and no linked GET/URL change.
+          await openRoadmapBoard();
+          const conflictHold = holdPut("/api/databases/db1/rows/r1");
+          const conflictMark = requests.length;
+          const urlBefore = page.url();
+          await doneBox("r1").click();
+          await conflictHold.started;
+          await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+          await page.waitForTimeout(60);
+          fixture.row("db1", "r1").rev += 1;
+          fixture.db("db1").content_rev += 1;
+          conflictHold.release();
+          await l(".db-conflict-banner").waitFor();
+          await page.waitForTimeout(220);
+          assert.equal(await l(".db-conflict-banner").isVisible(), true);
+          assert.equal(page.url(), urlBefore);
+          assert.equal(await page.locator(".db-board").isVisible(), true);
+          assert.equal(
+            requests
+              .slice(conflictMark)
+              .some((r) => r.method === "GET" && r.path === "/api/notes/n-linked"),
+            false,
+            "conflicted wait never fetches linked note",
+          );
+        });
+      });
+    }
+  }
+
+  // 32. P2: workspace switch clears stale deep-link parameters without losing unrelated query.
+  for (const width of [1440, 390]) {
+    for (const lang of ["en", "ko"]) {
+      const theme = lang === "ko" ? "dark" : "light";
+      await scenario(`workspace switch clears stale deep link ${width} ${lang}`, async () => {
+        await withPage(browser, { width, lang, theme }, async ({ page, fixture, helpers }) => {
+          const { l, openDatabaseByName } = helpers;
+          const baseServe = fixture.serve;
+          fixture.serve = async (route) => {
+            const req = route.request();
+            const url = new URL(req.url());
+            if (req.method() === "GET" && url.pathname === "/api/workspaces") {
+              return route.fulfill({
+                json: [
+                  { id: "w", role: "owner", name: "Alpha" },
+                  { id: "w2", role: "owner", name: "Beta" },
+                ],
+              });
+            }
+            if (req.method() === "GET" && url.pathname === "/api/session") {
+              return route.fulfill({
+                json: {
+                  csrf: "fixture",
+                  workspace_id: req.headers()["x-workspace-id"] || "w",
+                  role: "owner",
+                  user: { id: "u", display_name: "User", is_admin: false },
+                },
+              });
+            }
+            return baseServe(route);
+          };
+          await page.goto("https://example.invalid/?workspace=w&note=a&keep=1");
+          await page.waitForFunction(
+            () => document.querySelector("#note-title")?.value === "Page a",
+          );
+          await openDatabaseByName("Roadmap");
+          await l(".db-table tbody tr").first().waitFor();
+          await page
+            .locator(".db-view-tabs")
+            .getByRole("tab", { name: VIEW_NAMES[lang].board })
+            .click();
+          await l(".db-board").waitFor();
+          await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+          await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+          await page.waitForFunction(
+            () => document.querySelector("#note-title")?.value === "Kickoff page",
+          );
+          let params = new URL(page.url()).searchParams;
+          assert.equal(params.get("workspace"), "w");
+          assert.equal(params.get("note"), "n-linked");
+          assert.equal(params.get("keep"), "1");
+          if (width === 390) await helpers.openSidebar();
+          await page.locator(".account:visible").first().click();
+          await l(".account-menu").waitFor();
+          await page.locator(".account-menu .ws-item").filter({ hasText: "Beta" }).click();
+          await page.waitForFunction(
+            () =>
+              localStorage.getItem("graphstead-workspace") === "w2" &&
+              [...document.querySelectorAll(".ws-trigger-name, .account-trigger-ws")].some(
+                (el) => el.textContent === "Beta",
+              ) &&
+              !new URLSearchParams(location.search).has("note"),
+          );
+          params = new URL(page.url()).searchParams;
+          assert.equal(params.has("note"), false, "stale note removed on workspace switch");
+          assert.equal(params.has("workspace"), false, "stale workspace removed");
+          assert.equal(params.get("keep"), "1", "unrelated query parameter preserved");
+          await page.reload();
+          await page.waitForFunction(
+            () =>
+              [...document.querySelectorAll(".ws-trigger-name, .account-trigger-ws")].some(
+                (el) => el.textContent === "Beta",
+              ),
+          );
+          await page.waitForTimeout(150);
+          assert.equal(await page.evaluate(() => localStorage.getItem("graphstead-workspace")), "w2");
+          assert.notEqual(
+            await page.evaluate(() => document.querySelector("#note-title")?.value ?? ""),
+            "Kickoff page",
+          );
+          params = new URL(page.url()).searchParams;
+          assert.equal(params.has("note"), false);
+          assert.equal(params.has("workspace"), false);
+          assert.equal(params.get("keep"), "1");
+        });
+      });
+    }
+  }
+
+  // 33. P2: mobile tab labels keep intrinsic width, do not overlap, and last tab is reachable.
+  for (const lang of ["en", "ko"]) {
+    for (const theme of ["light", "dark"]) {
+      await scenario(`mobile tab label containment ${lang} ${theme}`, async () => {
+        await withPage(browser, { width: 390, lang, theme }, async ({ page, helpers }) => {
+          const { l, openDatabaseByName } = helpers;
+          await openDatabaseByName("Roadmap");
+          await l(".db-table tbody tr").first().waitFor();
+          const tabs = page.locator('.db-view-tabs [role="tab"]');
+          const info = await page.evaluate(() => {
+            const list = document.querySelector(".db-view-tabs");
+            const nodes = [...document.querySelectorAll('.db-view-tabs [role="tab"]')];
+            return {
+              overflowX: getComputedStyle(list).overflowX,
+              listScrollWidth: list.scrollWidth,
+              listClientWidth: list.clientWidth,
+              rects: nodes.map((node) => {
+                const rect = node.getBoundingClientRect();
+                return {
+                  text: node.textContent.trim(),
+                  left: rect.left,
+                  right: rect.right,
+                  width: rect.width,
+                  scrollWidth: node.scrollWidth,
+                  clientWidth: node.clientWidth,
+                };
+              }),
+            };
+          });
+          assert.ok(info.rects.length >= 4);
+          for (const rect of info.rects) {
+            assert.ok(rect.width > 0, `tab ${rect.text} width`);
+            assert.ok(
+              rect.scrollWidth <= rect.clientWidth + 1,
+              `tab ${rect.text} contained ${rect.scrollWidth} <= ${rect.clientWidth}`,
+            );
+          }
+          const sorted = info.rects.slice().sort((a, b) => a.left - b.left);
+          for (let i = 1; i < sorted.length; i++) {
+            assert.ok(
+              sorted[i - 1].right <= sorted[i].left + 0.5,
+              `tab overlap ${sorted[i - 1].text} ${sorted[i - 1].right} > ${sorted[i].text} ${sorted[i].left}`,
+            );
+          }
+          assert.equal(info.overflowX, "auto");
+          assert.ok(info.listScrollWidth > info.listClientWidth);
+          const last = tabs.last();
+          await last.scrollIntoViewIfNeeded();
+          const reachable = await page.evaluate(() => {
+            const list = document.querySelector(".db-view-tabs");
+            const nodes = [...document.querySelectorAll('.db-view-tabs [role="tab"]')];
+            const lastNode = nodes.at(-1);
+            const listRect = list.getBoundingClientRect();
+            const lastRect = lastNode.getBoundingClientRect();
+            return {
+              listLeft: listRect.left,
+              listRight: listRect.right,
+              left: lastRect.left,
+              right: lastRect.right,
+            };
+          });
+          assert.ok(
+            reachable.left >= reachable.listLeft - 1 &&
+              reachable.right <= reachable.listRight + 1,
+            `last tab reachable ${JSON.stringify(reachable)}`,
+          );
+          await last.click();
+          await page.waitForFunction(
+            (name) => {
+              const active = document.querySelector(
+                '.db-view-tabs [role="tab"][aria-selected="true"]',
+              );
+              return Boolean(active && active.textContent.includes(name));
+            },
+            VIEW_NAMES[lang].list,
+          );
+          await l(".db-list").waitFor();
+        });
+      });
+    }
+  }
+
+  // 34. P2: 820px coarse-pointer touch controls.
+  for (const lang of ["en", "ko"]) {
+    for (const theme of ["light", "dark"]) {
+      await scenario(`coarse pointer touch controls 820 ${lang} ${theme}`, async () => {
+        await withPage(
+          browser,
+          { width: 820, height: 900, hasTouch: true, lang, theme },
+          async ({ page, helpers }) => {
+            const { l, openDatabaseByName } = helpers;
+            assert.equal(
+              await page.evaluate(() => matchMedia("(pointer: coarse)").matches),
+              true,
+              "coarse pointer media matches",
+            );
+            await openDatabaseByName("Roadmap");
+            await l(".db-table tbody tr").first().waitFor();
+            await assertTouchTargets(
+              page,
+              [
+                ".db-title-input",
+                ".db-header-actions .btn.icon",
+                ".db-search-wrap .db-filter-input",
+              ],
+              `${lang} ${theme} 820 table controls`,
+            );
+            await page
+              .locator(".db-view-tabs")
+              .getByRole("tab", { name: VIEW_NAMES[lang].board })
+              .click();
+            await l(".db-board").waitFor();
+            await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+            await assertTouchTargets(
+              page,
+              [
+                ".db-title-input",
+                ".db-header-actions .btn.icon",
+                ".db-search-wrap .db-filter-input",
+                ".db-card-title",
+                ".db-board-group .field",
+              ],
+              `${lang} ${theme} 820 board controls`,
+            );
+          },
+        );
+      });
+    }
+  }
 
   if (process.env.SCREENSHOT_PREFIX) {
     await scenario("kanban screenshots", async () => {
