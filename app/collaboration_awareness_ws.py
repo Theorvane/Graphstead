@@ -583,16 +583,18 @@ class AwarenessWebSocketRuntime:
         await self._send_control(record, {"type": "error", "code": safe_code})
 
     async def _cleanup_record(self, record: _Connection) -> None:
-        try:
-            async with record.registry_lock:
-                try:
-                    await _blocking(self.registry.on_disconnect, record.connection_id)
-                except asyncio.CancelledError:
-                    pass
-                except Exception:
-                    pass
-        except asyncio.CancelledError:
-            raise
+        while True:
+            try:
+                async with record.registry_lock:
+                    try:
+                        await _blocking(self.registry.on_disconnect, record.connection_id)
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        pass
+                    return
+            except asyncio.CancelledError:
+                continue
 
     async def terminate(
         self,
@@ -606,12 +608,7 @@ class AwarenessWebSocketRuntime:
             return
         record.closing = True
         record.subscribed = False
-        try:
-            await self._cleanup_record(record)
-        except asyncio.CancelledError:
-            task = asyncio.create_task(self._cleanup_record(record))
-            self._tasks.add(task)
-            task.add_done_callback(self._tasks.discard)
+        await self._cleanup_record(record)
         if error_code is not None:
             safe_code = error_code if error_code in VALID_ERROR_CODES else "unauthorized"
             await self._send_control(record, {"type": "error", "code": safe_code})

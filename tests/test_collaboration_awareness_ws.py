@@ -334,6 +334,18 @@ class AwarenessWebSocketTests(unittest.TestCase):
             socket.receive_json()
         self.assertEqual(ctx.exception.code, CLOSE_POLICY_VIOLATION)
 
+    def registry_maps_clean(self, *, allow_consents: bool = False) -> bool:
+        return (
+            self.registry._entries == {}
+            and self.registry._subscribers == {}
+            and self.registry._doc_seq == {}
+            and self.registry._conn_rates == {}
+            and self.registry._user_rates == {}
+            and self.registry._doc_rates == {}
+            and self.registry._tenant_rates == {}
+            and (allow_consents or self.registry._consents == {})
+        )
+
     def assert_registry_clean(self, *, allow_consents: bool = False) -> None:
         self.assertEqual(self.registry._entries, {})
         self.assertEqual(self.registry._subscribers, {})
@@ -607,7 +619,10 @@ class AwarenessWebSocketTests(unittest.TestCase):
                     self.expect_snapshot(socket)
                     socket.send_text(raw)
                     self.expect_error_and_close(socket, expected_codes[name])
-                self.wait_until(lambda: self.runtime.connections == {})
+                self.wait_until(
+                    lambda: self.runtime.connections == {}
+                    and self.registry_maps_clean()
+                )
                 self.assert_registry_clean()
 
     def test_disconnect_cleanup_preserves_sibling_and_zero_map_leaks(self):
@@ -643,7 +658,9 @@ class AwarenessWebSocketTests(unittest.TestCase):
             event = self.expect_event(alice_two)
             self.assertEqual(event["participant"]["display_name"], "AliceTwo")
 
-        self.wait_until(lambda: self.runtime.connections == {})
+        self.wait_until(
+            lambda: self.runtime.connections == {} and self.registry_maps_clean()
+        )
         self.assert_registry_clean()
 
     def test_live_downgrade_stops_delivery_and_evicts_entry(self):
@@ -739,7 +756,9 @@ class AwarenessWebSocketTests(unittest.TestCase):
             with self.assertRaises(WebSocketDisconnect) as ctx:
                 alice_ws.receive_json()
             self.assertEqual(ctx.exception.code, CLOSE_AWARENESS_DISABLED)
-        self.wait_until(lambda: self.runtime.connections == {})
+        self.wait_until(
+            lambda: self.runtime.connections == {} and self.registry_maps_clean()
+        )
         self.assert_registry_clean()
 
     def test_module_never_acquires_policy_lock_and_default_gate_is_read_only(self):
