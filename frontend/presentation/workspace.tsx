@@ -467,6 +467,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [authBusy, setAuthBusy] = useState(false),
     [loginError, setLoginError] = useState(""),
     [notes, setNotes] = useState<NoteSummary[]>([]),
+    [notesRefreshBusy, setNotesRefreshBusy] = useState(false),
+    [notesRefreshError, setNotesRefreshError] = useState<string | null>(null),
     [saving, setSaving] = useState(false),
     [view, setView] = useState("doc"),
     [graph, setGraph] = useState<Graph>({ nodes: [], edges: [] }),
@@ -594,6 +596,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     workspaceIdRef = useRef(workspaceId),
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
+    notesRefreshSeq = useRef(0),
     source = useRef<HTMLTextAreaElement>(null),
     canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
@@ -797,6 +800,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setClosedPages(new Set());
     contextEpoch.current++;
     clearEpoch.current++;
+    notesRefreshSeq.current++;
+    setNotesRefreshBusy(false);
+    setNotesRefreshError(null);
     setClearEpochNum((n) => n + 1);
     pendingToc.current = null;
     setMode("block");
@@ -872,6 +878,45 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       if (epoch === clearEpoch.current) setDatabasesLoadingMore(false);
     }
   }
+  function acceptNotes(list: NoteSummary[]) {
+    notesRefreshSeq.current++;
+    setNotes(list);
+    setNotesRefreshBusy(false);
+    setNotesRefreshError(null);
+  }
+  async function refreshNotes() {
+    const seq = ++notesRefreshSeq.current;
+    const wsId = workspaceIdRef.current;
+    const epoch = clearEpoch.current;
+    setNotesRefreshBusy(true);
+    try {
+      const list = await api<NoteSummary[]>("/notes");
+      if (
+        seq !== notesRefreshSeq.current ||
+        wsId !== workspaceIdRef.current ||
+        epoch !== clearEpoch.current
+      )
+        return;
+      setNotes(list);
+      setNotesRefreshError(null);
+    } catch (error) {
+      if (
+        seq === notesRefreshSeq.current &&
+        wsId === workspaceIdRef.current &&
+        epoch === clearEpoch.current
+      ) {
+        setNotesRefreshError(formatError(error));
+      }
+    } finally {
+      if (
+        seq === notesRefreshSeq.current &&
+        wsId === workspaceIdRef.current &&
+        epoch === clearEpoch.current
+      ) {
+        setNotesRefreshBusy(false);
+      }
+    }
+  }
   async function refresh() {
     // Navigation must not discard the shared list; only a cleared context may.
     const epoch = clearEpoch.current;
@@ -907,6 +952,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setCreateDbOpen(false);
       contextEpoch.current++;
       clearEpoch.current++;
+      notesRefreshSeq.current++;
+      setNotesRefreshBusy(false);
+      setNotesRefreshError(null);
       setClearEpochNum((n) => n + 1);
       setView((current) => (current === "database" ? "doc" : current));
       setSessionTabs(emptySessionTabs());
@@ -917,7 +965,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       clearHistoryUrl(undefined, true);
       return;
     }
-    setNotes(notes);
+    acceptNotes(notes);
     setStatus(status);
     setPolicy(policy);
     setJev(jev);
@@ -1368,7 +1416,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           : null;
         if (epoch !== contextEpoch.current) return;
         setStatus(status);
-        setNotes(notes);
+        acceptNotes(notes);
         if (detail) {
           setGraph(detail[1]);
           setBacklinks(detail[2]);
@@ -3034,13 +3082,29 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     description?: string;
     seed_samples?: boolean;
   }) {
+    const wsId = workspaceIdRef.current;
+    const epoch = clearEpoch.current;
     const created = await api<DatabaseSummary>("/databases", {
       method: "POST",
-      body: { ...payload, lang: lang === "en" ? "en" : "ko" },
+      body: { ...payload, create_pages: true, lang: lang === "en" ? "en" : "ko" },
     });
-    await refresh();
-    await openDatabase(created.id);
+    if (wsId !== workspaceIdRef.current || epoch !== clearEpoch.current) return;
+    setDatabases((list) => [created, ...list.filter((item) => item.id !== created.id)]);
+    setCreateDbOpen(false);
     notify(t("database.createdToast"));
+    void openDatabase(created.id).catch((err) => {
+      if (wsId === workspaceIdRef.current && epoch === clearEpoch.current) {
+        notify(t("database.openFailed", { message: formatError(err) }), {
+          label: t("database.retry"),
+          run: () => {
+            if (wsId === workspaceIdRef.current && epoch === clearEpoch.current) {
+              void openDatabase(created.id).catch((e) => notify(formatError(e)));
+            }
+          },
+        });
+      }
+    });
+    void refreshNotes();
   }
 
   async function removeDatabase(dbId: string, expected: { rev: number; content_rev: number }) {
@@ -3866,7 +3930,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </section>
               ) : null,
               pages: !isHidden("pages") ? (
-                <section key="pages" className="nav-group pages-group">
+                <section
+                  key="pages"
+                  className="nav-group pages-group"
+                  aria-busy={notesRefreshBusy || undefined}
+                >
                   <div className="nav-section workspace-section">
                     <span>{t("sidebar.pagesHeading")}</span>
                     <span className="nav-count">{notes.length}</span>
@@ -3895,6 +3963,26 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       />
                     )}
                   </div>
+
+                  {notesRefreshError && (
+                    <div
+                      className="db-sidebar-error"
+                      role="alert"
+                      data-notes-refresh-state={notesRefreshBusy ? "busy" : "error"}
+                    >
+                      <span>
+                        {t("sidebar.notesRefreshFailed")}: {notesRefreshError}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn line"
+                        disabled={notesRefreshBusy}
+                        onClick={() => void refreshNotes()}
+                      >
+                        {notesRefreshBusy ? t("database.loading") : t("database.retry")}
+                      </button>
+                    </div>
+                  )}
 
                   {(filterOpen || filter) && (
                     <div className="filter">
@@ -5753,6 +5841,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   initialQuery={dbEntryView.q ?? ""}
                   onReload={(id, page) => openDatabase(id, page, true)}
                   onDeleteDatabase={removeDatabase}
+                  onRefreshNotes={refreshNotes}
                   captureRowPageOrigin={(hasConflict) => ({
                     databaseId: currentDb.current,
                     workspaceId: workspaceIdRef.current,

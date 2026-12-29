@@ -78,9 +78,7 @@ function createFixture(options = {}) {
       blank: {
         icon: "i:table",
         default_view: "table",
-        properties: [
-          { id: "status", name: "Status", type: "select", options: [{ value: "Todo", color: "gray" }, { value: "Done", color: "green" }] },
-        ],
+        properties: [],
         samples: [],
       },
     },
@@ -105,7 +103,7 @@ function createFixture(options = {}) {
       blank: {
         icon: "i:table",
         default_view: "table",
-        properties: [{ id: "status", name: "상태", type: "select", options: [{ value: "할 일", color: "gray" }] }],
+        properties: [],
         samples: [],
       },
     },
@@ -202,6 +200,12 @@ function createFixture(options = {}) {
   }
 
   const controls = { failNextRowPut: null, failNextCreate: null };
+  const workspaceList = options.extraWorkspace
+    ? [
+        { id: "w", role, name: "Alpha" },
+        { id: "w2", role, name: "Beta" },
+      ]
+    : [{ id: "w", role, name: "Alpha" }];
 
   function formatViews(db, lang) {
     if (db.views.length > 0) {
@@ -319,6 +323,51 @@ function createFixture(options = {}) {
     const trimmed = raw.trim();
     if (trimmed.length < 1 || trimmed.length > 200) throw new Error("Row title requires 1–200 characters");
     return trimmed;
+  }
+  function linkedTitle(raw) {
+    if (raw === undefined || raw === null) return "Untitled";
+    if (typeof raw !== "string") throw new Error("Invalid row title");
+    const title = raw.normalize("NFC").trim();
+    if (
+      !title ||
+      [...title].length > 180 ||
+      title.startsWith(".") ||
+      /[\/\\\0]|\[\[|\]\]/.test(title) ||
+      [...title].some((ch) => ch.codePointAt(0) < 32)
+    )
+      throw new Error("Use a title of 1–180 characters without paths or brackets");
+    return title;
+  }
+  function summaryBody(db, values) {
+    const lines = [];
+    for (const prop of db.properties) {
+      if (!(prop.id in values)) continue;
+      const raw = values[prop.id];
+      const rendered = Array.isArray(raw)
+        ? raw.join(", ")
+        : typeof raw === "boolean"
+          ? raw
+            ? "true"
+            : "false"
+          : String(raw);
+      lines.push(`- **${prop.name}**: ${rendered}`);
+    }
+    return `## ${db.name}\n${lines.join("\n")}\n\n`;
+  }
+  function createLinkedPage(db, row, title) {
+    const noteId = `n-db-${linkCounter.n++}`;
+    notes.set(noteId, {
+      id: noteId,
+      workspace_id: "w",
+      title,
+      body: summaryBody(db, row.values || {}),
+      rev: 1,
+      indexed: 0,
+      updated: new Date().toISOString(),
+      icon: row.icon || "",
+      cover: row.cover || "",
+    });
+    return noteId;
   }
   function rowSearchText(db, row) {
     const parts = [row.title];
@@ -578,7 +627,7 @@ function createFixture(options = {}) {
     if (method === "GET" && path === "/api/session") {
       return route.fulfill({ json: { csrf: "fixture", workspace_id: "w", role, user: { id: "u", display_name: "User", is_admin: false } } });
     }
-    if (method === "GET" && path === "/api/workspaces") return route.fulfill({ json: [{ id: "w", role, name: "Alpha" }] });
+    if (method === "GET" && path === "/api/workspaces") return route.fulfill({ json: workspaceList });
     if (method === "GET" && path === "/api/shared-notes") return route.fulfill({ json: [] });
     if (method === "GET" && path === "/api/plugins/installed") return route.fulfill({ json: [] });
     if (method === "GET" && path === "/api/status") return route.fulfill({ json: { jobs: [], indexed: notes.size, total: notes.size, embedding: "fixture", revision: "r1" } });
@@ -639,8 +688,17 @@ function createFixture(options = {}) {
         return fail(route, failure.status, failure.detail);
       }
       mutations.push({ method, path, body });
+      if (body.create_pages !== undefined && typeof body.create_pages !== "boolean") {
+        return fail(route, 400, "create_pages must be a boolean");
+      }
+      if (
+        body.template !== undefined &&
+        (typeof body.template !== "string" || !templates[body.lang === "en" ? "en" : "ko"][body.template])
+      ) {
+        return fail(route, 400, "Unknown template");
+      }
       const lang = body.lang === "en" ? "en" : "ko";
-      const tpl = templates[lang][body.template || "tasks"] || templates[lang].blank;
+      const tpl = templates[lang][body.template || "tasks"];
       const id = `created-${dbs.size + 1}-${Date.now()}`;
       const db = makeDb({
         id,
@@ -655,7 +713,10 @@ function createFixture(options = {}) {
         db.default_view_id = body.default_view_id || db.views[0]?.id || null;
       }
       if (body.seed_samples !== false) {
-        for (const sample of tpl.samples) addRow(db, sample, db.rows.length);
+        for (const sample of tpl.samples) {
+          const noteId = body.create_pages === true ? createLinkedPage(db, sample, sample.title) : null;
+          addRow(db, { ...sample, note_id: noteId }, db.rows.length);
+        }
       }
       dbs.set(id, db);
       return route.fulfill({ json: formatDb(db, lang) });
@@ -848,13 +909,16 @@ function createFixture(options = {}) {
       }
       if (rest === "rows" && method === "POST") {
         if (role === "viewer") return fail(route, 403, "Forbidden");
+        if (body.create_page !== undefined && typeof body.create_page !== "boolean") {
+          return fail(route, 400, "create_page must be a boolean");
+        }
         mutations.push({ method, path, body });
         if (body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
         let values;
         let title;
         try {
           values = validateCellPatch(db, body.values || {});
-          title = rowTitle(body.title, undefined);
+          title = body.create_page === true ? linkedTitle(body.title) : rowTitle(body.title, undefined);
         } catch (error) {
           return fail(route, 400, error.message);
         }
@@ -872,6 +936,7 @@ function createFixture(options = {}) {
           created: new Date().toISOString(),
           updated: new Date().toISOString(),
         };
+        if (body.create_page === true) row.note_id = createLinkedPage(db, row, title);
         db.rows.push(row);
         db.content_rev += 1;
         return route.fulfill({ json: formatRow(row, db) });
@@ -943,11 +1008,23 @@ function createFixture(options = {}) {
         }
         if (action === "duplicate" && method === "POST") {
           if (role === "viewer") return fail(route, 403, "Forbidden");
+          if (body.create_page !== undefined && typeof body.create_page !== "boolean") {
+            return fail(route, 400, "create_page must be a boolean");
+          }
           mutations.push({ method, path, body });
           if (body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
           if (row.rev !== body.expected_rev) return fail(route, 409, "Row changed; reload before editing.");
+          let title = row.title;
+          if (body.create_page === true) {
+            try {
+              title = linkedTitle(row.title);
+            } catch (error) {
+              return fail(route, 400, error.message);
+            }
+          }
           const copyRow = {
             ...clone(row),
+            title,
             id: `dup-${Date.now()}-${db.rows.length}`,
             note_id: null,
             restricted: false,
@@ -956,6 +1033,7 @@ function createFixture(options = {}) {
             created: new Date().toISOString(),
             updated: new Date().toISOString(),
           };
+          if (body.create_page === true) copyRow.note_id = createLinkedPage(db, copyRow, title);
           db.rows.push(copyRow);
           db.content_rev += 1;
           return route.fulfill({ json: formatRow(copyRow, db) });
@@ -1425,6 +1503,7 @@ try {
         assert.equal(req.body.lang, lang);
         assert.equal(req.body.template, "wiki_hub");
         assert.equal(req.body.seed_samples, false);
+        assert.equal(req.body.create_pages, true);
         assert.equal(req.body.description, "Created offline");
         const created = [...fixture.dbs.values()].find((db) => db.name === "Team Hub");
         assert.ok(created, "created db stored");
@@ -1433,6 +1512,394 @@ try {
       });
     });
   }
+
+  // 3b. Committed database POST guard and GET-only recovery.
+  await scenario("create database committed post guard and get-only recovery", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l } = helpers;
+      const origServe = fixture.serve;
+      let postCount = 0;
+      let notesGets = 0;
+      let failedNotes = 0;
+      let failNextNotes = false;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "POST" && url.pathname === "/api/databases") {
+          postCount += 1;
+          failNextNotes = true;
+        }
+        if (req.method() === "GET" && url.pathname === "/api/notes") {
+          notesGets += 1;
+          if (failNextNotes && failedNotes === 0) {
+            failedNotes += 1;
+            failNextNotes = false;
+            return route.fulfill({ status: 503, json: { detail: "Pages refresh unavailable" } });
+          }
+        }
+        return origServe(route);
+      };
+      await helpers.openCreateDb("en");
+      await l(".db-create-panel input[aria-label]").first().fill("Committed DB");
+      await l(".db-create-panel button[type=submit]").click();
+      await l(".db-create-panel").waitFor({ state: "hidden" });
+      await l(".pages-group .db-sidebar-error").waitFor();
+      assert.equal(postCount, 1, "single POST");
+      assert.ok((await l(".pages-group .db-sidebar-error").textContent()).includes("Could not refresh pages"));
+      assert.equal(
+        await page.locator("#side .nav-compact-list .pinned-page").filter({ hasText: "Committed DB" }).count(),
+        1,
+        "committed database summary upserted before follow-up GETs",
+      );
+      const created = [...fixture.dbs.values()].find((db) => db.name === "Committed DB");
+      assert.ok(created, "created database persisted in fixture");
+      assert.equal(created.rows.length, 2, "tasks samples seeded");
+      assert.ok(created.rows.every((row) => row.note_id && fixture.notes.has(row.note_id)), "sample rows linked to pages");
+      await page.waitForFunction(() => document.querySelector(".db-title-input")?.value === "Committed DB");
+      const postsBefore = fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases").length;
+      const retry = l(".pages-group .db-sidebar-error button");
+      assert.equal(await retry.isDisabled(), false, "current failure enables retry");
+      const notesBefore = notesGets;
+      const notesRetry = page.waitForResponse(
+        (res) => new URL(res.url()).pathname === "/api/notes" && res.request().method() === "GET",
+      );
+      await retry.click();
+      await notesRetry;
+      await l(".pages-group .db-sidebar-error").waitFor({ state: "hidden" });
+      assert.equal(notesGets, notesBefore + 1, "retry sends one GET /api/notes");
+      assert.equal(
+        fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases").length,
+        postsBefore,
+        "retry never repeats POST /api/databases",
+      );
+      await page.locator("#side .pages-group .doc").filter({ hasText: "Sample task" }).waitFor();
+      // Detail GET failure also recovers with GET-only retry and no duplicate POST.
+      let failNextDetail = false;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "POST" && url.pathname === "/api/databases") failNextDetail = true;
+        if (
+          req.method() === "GET" &&
+          failNextDetail &&
+          url.pathname.startsWith("/api/databases/") &&
+          !url.pathname.endsWith("/query")
+        ) {
+          failNextDetail = false;
+          return route.fulfill({ status: 503, json: { detail: "Detail unavailable" } });
+        }
+        return origServe(route);
+      };
+      const postsBeforeSecond = fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases").length;
+      await helpers.openCreateDb("en");
+      await l(".db-create-panel input[aria-label]").first().fill("Detail Recovery DB");
+      await l(".db-create-panel button[type=submit]").click();
+      await l(".db-create-panel").waitFor({ state: "hidden" });
+      await page.waitForFunction(() => document.querySelector("#toast")?.textContent?.includes("could not be opened"));
+      await l("#toast button.btn").click();
+      await page.waitForFunction(() => document.querySelector(".db-title-input")?.value === "Detail Recovery DB");
+      assert.equal(
+        fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases").length,
+        postsBeforeSecond + 1,
+        "detail recovery never repeats the committed POST",
+      );
+    });
+  });
+
+  // 3c. Notes refresh token races: stale finally, stale success, and current recovery.
+  await scenario("notes refresh stale finally and error recovery", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const origServe = fixture.serve;
+      const noteGates = [];
+      function holdNextNotes() {
+        const gate = {};
+        gate.started = new Promise((resolve) => {
+          gate.markStarted = resolve;
+        });
+        gate.released = new Promise((resolve) => {
+          gate.release = resolve;
+        });
+        noteGates.push(gate);
+        return gate;
+      }
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "GET" && url.pathname === "/api/notes" && noteGates.length > 0) {
+          const gate = noteGates.shift();
+          gate.markStarted();
+          const mode = await gate.released;
+          if (mode === "fail") {
+            return route.fulfill({ status: 503, json: { detail: "Notes unavailable" } });
+          }
+        }
+        return origServe(route);
+      };
+      const gate1 = holdNextNotes();
+      const gate2 = holdNextNotes();
+      const addButton = l(".db-toolbar-actions .btn.pri");
+      await addButton.click();
+      await gate1.started;
+      await addButton.click();
+      await gate2.started;
+      await page.waitForFunction(() => document.querySelector(".pages-group")?.getAttribute("aria-busy") === "true");
+      gate2.release("fail");
+      await l(".pages-group .db-sidebar-error").waitFor();
+      assert.ok((await l(".pages-group .db-sidebar-error").textContent()).includes("Notes unavailable"));
+      await page.waitForFunction(() => !document.querySelector('.pages-group[aria-busy="true"]'));
+      assert.equal(await l(".pages-group .db-sidebar-error button").isDisabled(), false);
+      gate1.release("success");
+      await page.waitForTimeout(200);
+      assert.equal(await l(".pages-group .db-sidebar-error").count(), 1, "stale success keeps current error");
+      assert.equal(await l(".pages-group .db-sidebar-error button").isDisabled(), false, "stale finally ignores busy reset");
+      const mutationsBeforeRetry = fixture.mutations.length;
+      const retryNotes = page.waitForResponse(
+        (res) => new URL(res.url()).pathname === "/api/notes" && res.request().method() === "GET",
+      );
+      await l(".pages-group .db-sidebar-error button").click();
+      await retryNotes;
+      await l(".pages-group .db-sidebar-error").waitFor({ state: "hidden" });
+      assert.equal(await l(".pages-group").getAttribute("aria-busy"), null);
+      assert.equal(fixture.mutations.length, mutationsBeforeRetry, "notes retry performs GET only");
+    });
+  });
+
+  // 3d. Notes refresh workspace reset and competing focus write races.
+  await scenario("notes refresh workspace reset and competing focus write", async () => {
+    await withPage(
+      browser,
+      { width: 1440, lang: "en", theme: "light", fixtureOptions: { extraWorkspace: true } },
+      async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        const origServe = fixture.serve;
+        const noteGates = [];
+        function holdNextNotes() {
+          const gate = {};
+          gate.started = new Promise((resolve) => {
+            gate.markStarted = resolve;
+          });
+          gate.released = new Promise((resolve) => {
+            gate.release = resolve;
+          });
+          noteGates.push(gate);
+          return gate;
+        }
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (req.method() === "GET" && url.pathname === "/api/notes" && noteGates.length > 0) {
+            const gate = noteGates.shift();
+            gate.markStarted();
+            const mode = await gate.released;
+            if (mode === "fail") {
+              return route.fulfill({ status: 503, json: { detail: "Notes unavailable" } });
+            }
+          }
+          return origServe(route);
+        };
+        const gate1 = holdNextNotes();
+        await l(".db-toolbar-actions .btn.pri").click();
+        await gate1.started;
+        await page.locator(".account:visible").first().click();
+        await l(".account-menu").waitFor();
+        await page.locator(".account-menu .ws-item").filter({ hasText: "Beta" }).click();
+        await page.waitForFunction(() => localStorage.getItem("graphstead-workspace") === "w2");
+        gate1.release("fail");
+        await page.waitForTimeout(200);
+        assert.equal(await l(".pages-group .db-sidebar-error").count(), 0, "stale workspace error ignored");
+        assert.equal(await l(".pages-group").getAttribute("aria-busy"), null, "reset clears busy");
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        const gate2 = holdNextNotes();
+        await l(".db-toolbar-actions .btn.pri").click();
+        await gate2.started;
+        const focusNotes = page.waitForResponse(
+          (res) => new URL(res.url()).pathname === "/api/notes" && res.request().method() === "GET",
+        );
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await focusNotes;
+        await page.waitForFunction(() => !document.querySelector('.pages-group[aria-busy="true"]'));
+        gate2.release("fail");
+        await page.waitForTimeout(200);
+        assert.equal(await l(".pages-group .db-sidebar-error").count(), 0, "stale failure after competing write ignored");
+        assert.equal(await l(".pages-group").getAttribute("aria-busy"), null);
+      },
+    );
+  });
+
+  // 3e. Starter views, default-first tabs, and distinct table/gallery empty states.
+  for (const lang of ["en", "ko"]) {
+    for (const width of [1440, 390]) {
+      await scenario(`starter views and empty states ${lang} ${width}`, async () => {
+        await withPage(browser, { width, lang, theme: "light" }, async ({ page, helpers }) => {
+          const { l } = helpers;
+          const copy =
+            lang === "en"
+              ? {
+                  table: "Table",
+                  galleryEmpty: "No cards in this gallery",
+                  tableEmpty: "No rows in this table",
+                  tasks: "Tasks DB",
+                  wiki: "Wiki DB",
+                  blank: "Blank DB",
+                  expectedTasksCards: 2,
+                }
+              : {
+                  table: "표",
+                  galleryEmpty: "이 갤러리에 아직 카드가 없습니다",
+                  tableEmpty: "이 표에 아직 행이 없습니다",
+                  tasks: "작업 DB",
+                  wiki: "위키 DB",
+                  blank: "빈 DB",
+                  expectedTasksCards: 1,
+                };
+          async function closeDrawer() {
+            if (width !== 390) return;
+            const drawer = page.locator(".drawer");
+            if (await drawer.isVisible().catch(() => false)) {
+              await page.keyboard.press("Escape");
+              await drawer.waitFor({ state: "hidden" });
+            }
+          }
+          async function createDb(name, template, seed) {
+            await helpers.openCreateDb(lang);
+            await l(".db-create-panel input[aria-label]").first().fill(name);
+            await l(`.db-create-panel input[type=radio][value="${template}"]`).check();
+            const seedInput = l(".db-create-panel input[type=checkbox]");
+            if (seed) await seedInput.check();
+            else await seedInput.uncheck();
+            const requestPromise = page.waitForRequest(
+              (req) => req.method() === "POST" && new URL(req.url()).pathname === "/api/databases",
+            );
+            await l(".db-create-panel button[type=submit]").click();
+            const request = await requestPromise;
+            assert.equal(request.postDataJSON().template, template);
+            assert.equal(request.postDataJSON().create_pages, true);
+            await l(".db-create-panel").waitFor({ state: "hidden" });
+            await page.waitForFunction(
+              (expected) => document.querySelector(".db-title-input")?.value === expected,
+              name,
+            );
+            await closeDrawer();
+          }
+          await createDb(copy.blank, "blank", true);
+          await l(".db-state-empty").waitFor();
+          assert.equal(
+            await l(".db-view-tabs [role=tab]").first().getAttribute("data-view-kind"),
+            "table",
+          );
+          assert.equal(await l(".db-view-tabs [role=tab]").first().getAttribute("aria-selected"), "true");
+          assert.ok((await l(".db-state-empty").textContent()).includes(copy.tableEmpty));
+          await l(".db-state-empty .btn.pri").click();
+          await l(".db-table tbody tr").first().waitFor();
+          assert.equal(await page.locator(".db-table th[data-prop]").count(), 0, "blank table shows title-only column");
+          await createDb(copy.wiki, "wiki_hub", false);
+          await l(".db-state-empty").waitFor();
+          assert.equal(
+            await l(".db-view-tabs [role=tab]").first().getAttribute("data-view-kind"),
+            "gallery",
+          );
+          assert.equal(await l(".db-view-tabs [role=tab]").first().getAttribute("aria-selected"), "true");
+          const galleryEmptyText = await l(".db-state-empty").textContent();
+          assert.ok(galleryEmptyText.includes(copy.galleryEmpty));
+          assert.equal(galleryEmptyText.includes(copy.tableEmpty), false);
+          await l(".db-view-tabs").getByRole("tab", { name: copy.table }).click();
+          await l(".db-state-empty").waitFor();
+          const tableEmptyText = await l(".db-state-empty").textContent();
+          assert.ok(tableEmptyText.includes(copy.tableEmpty));
+          assert.notEqual(tableEmptyText, galleryEmptyText, "gallery and table empty states are distinct");
+          await createDb(copy.tasks, "tasks", true);
+          await l(".db-board").waitFor();
+          assert.equal(
+            await l(".db-view-tabs [role=tab]").first().getAttribute("data-view-kind"),
+            "board",
+          );
+          assert.equal(await l(".db-view-tabs [role=tab]").first().getAttribute("aria-selected"), "true");
+          await page.waitForFunction(
+            (count) => document.querySelectorAll(".db-card").length === count,
+            copy.expectedTasksCards,
+          );
+          assert.equal(
+            await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+            true,
+            "no horizontal overflow",
+          );
+        });
+      });
+    }
+  }
+
+  // 3f. Title boundary validation on add and legacy duplicate preflight.
+  await scenario("title boundary duplicate and add preflight", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      fixture.row("db1", "r2").title = "a".repeat(180);
+      fixture.row("db1", "r3").title = "b".repeat(190);
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const rowsBefore = fixture.db("db1").rows.length;
+      const dupBefore = fixture.mutations.filter((m) => m.path.endsWith("/duplicate")).length;
+      await page.locator('tr[data-row-id="r3"] .db-row-menu-btn').click();
+      await page.locator(".db-row-menu").getByText("Duplicate row", { exact: true }).click();
+      await l(".db-save-state.rejected").waitFor();
+      assert.ok((await l(".db-save-state.rejected").textContent()).includes("180 characters or fewer"));
+      assert.equal(
+        fixture.mutations.filter((m) => m.path.endsWith("/duplicate")).length,
+        dupBefore,
+        "legacy duplicate sends zero POST",
+      );
+      assert.equal(fixture.db("db1").rows.length, rowsBefore);
+      const dupNotes = page.waitForResponse(
+        (res) => new URL(res.url()).pathname === "/api/notes" && res.request().method() === "GET",
+      );
+      await page.locator('tr[data-row-id="r2"] .db-row-menu-btn').click();
+      await page.locator(".db-row-menu").getByText("Duplicate row", { exact: true }).click();
+      await page.waitForFunction(
+        (count) => document.querySelectorAll(".db-table tbody tr").length === count + 1,
+        rowsBefore,
+      );
+      await dupNotes;
+      const dupReq = fixture.mutations.filter((m) => m.path.endsWith("/rows/r2/duplicate")).at(-1);
+      assert.ok(dupReq);
+      assert.equal(dupReq.body.create_page, true);
+      const dupRow = fixture.db("db1").rows.find((item) => item.title === "a".repeat(180) && item.id !== "r2");
+      assert.ok(dupRow?.note_id, "180-character duplicate linked to page");
+      assert.equal(fixture.notes.get(dupRow.note_id)?.title, "a".repeat(180));
+      await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      await l(".db-board").waitFor();
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 7);
+      const addCountBefore = fixture.mutations.filter(
+        (m) => m.method === "POST" && /\/rows$/.test(m.path),
+      ).length;
+      const quick = l('.db-board-col[data-column="Todo"] .db-board-add-input');
+      await quick.fill("z".repeat(181));
+      await quick.press("Enter");
+      await l(".db-board-add-form .db-inline-error").waitFor();
+      assert.ok((await l(".db-board-add-form .db-inline-error").textContent()).includes("180 characters or fewer"));
+      assert.equal(
+        fixture.mutations.filter((m) => m.method === "POST" && /\/rows$/.test(m.path)).length,
+        addCountBefore,
+        "181-character add sends zero POST",
+      );
+      const addNotes = page.waitForResponse(
+        (res) => new URL(res.url()).pathname === "/api/notes" && res.request().method() === "GET",
+      );
+      await quick.fill("z".repeat(180));
+      await quick.press("Enter");
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 8);
+      await addNotes;
+      const addReq = fixture.mutations.filter((m) => m.method === "POST" && /\/rows$/.test(m.path)).at(-1);
+      assert.equal(addReq.body.title.length, 180);
+      assert.equal(addReq.body.create_page, true);
+      const addedRow = fixture.db("db1").rows.find((item) => item.title === "z".repeat(180));
+      assert.ok(addedRow?.note_id, "180-character added row linked to page");
+    });
+  });
 
   // 4. Delete DB confirmation with revision body and 409 error handling.
   await scenario("delete database confirmation and 409 handling", async () => {
@@ -1651,12 +2118,22 @@ try {
       await page.getByRole("button", { name: "Group by" }).first().click();
       const todoCard = page.locator('.db-board-col[data-column="Todo"] .db-card');
       await todoCard.locator(".db-row-menu-btn").click();
+      const dupNotesRefresh = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/notes" && res.request().method() === "GET",
+      );
       await page.locator(".db-row-menu").getByText("Duplicate row", { exact: true }).click();
       await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 7);
+      await dupNotesRefresh;
       const dupReq = fixture.mutations.find((m) => m.path.endsWith("/rows/r1/duplicate"));
       assert.ok(dupReq);
       assert.equal(dupReq.body.expected_rev, 1);
       assert.equal(dupReq.body.expected_db_rev, fixture.db("db1").rev);
+      assert.equal(dupReq.body.create_page, true);
+      const dupRow = fixture.db("db1").rows.find((item) => item.id.startsWith("dup-"));
+      assert.ok(dupRow);
+      assert.ok(dupRow.note_id, "duplicated row linked to page");
+      assert.equal(fixture.notes.get(dupRow.note_id)?.title, "Kickoff");
       // Manual reorder via menu down on Kickoff row.
       const orderBefore = fixture
         .db("db1")

@@ -1911,6 +1911,7 @@ export function DatabaseView({
   onReload,
   onDeleteDatabase,
   onOpenRowPage,
+  onRefreshNotes,
   captureRowPageOrigin,
   isRowPageOriginCurrent,
   onNotify,
@@ -1925,6 +1926,7 @@ export function DatabaseView({
   onReload: (dbId: string, page?: number) => Promise<DatabaseDetail | null | void>;
   onDeleteDatabase: (dbId: string, expected: { rev: number; content_rev: number }) => Promise<void>;
   onOpenRowPage: (noteId: string, origin: RowPageOrigin) => Promise<void>;
+  onRefreshNotes: () => Promise<void>;
   captureRowPageOrigin: (hasConflict: () => boolean) => RowPageOrigin;
   isRowPageOriginCurrent: (origin: RowPageOrigin) => boolean;
   onNotify: (msg: string) => void;
@@ -1945,6 +1947,13 @@ export function DatabaseView({
     database.views[0]?.id ||
     "";
   const [activeViewId, setActiveViewId] = useState(initialActive);
+  const tabViews = useMemo(() => {
+    const defaultId = database.default_view_id;
+    if (!defaultId) return views;
+    const index = views.findIndex((v) => v.id === defaultId);
+    if (index <= 0) return views;
+    return [views[index], ...views.slice(0, index), ...views.slice(index + 1)];
+  }, [views, database.default_view_id]);
   const activeView = views.find((v) => v.id === activeViewId) ?? views[0] ?? null;
   const activeKind: DatabaseViewKind = activeView?.kind ?? database.default_view_kind ?? "table";
   const filterMatch: "and" | "or" = activeView?.filter_match === "or" ? "or" : "and";
@@ -2226,6 +2235,17 @@ export function DatabaseView({
   function isConflict(error: unknown): boolean {
     return errorStatus(error) === 409 && !NON_CONFLICT_409.has(rawError(error));
   }
+  function titleErrorFor(raw: string): string | null {
+    const check = titleValidation(raw);
+    if (check.ok) return null;
+    return check.reason === "empty"
+      ? t("database.titleInvalidEmpty")
+      : check.reason === "length"
+        ? t("database.titleInvalidLength")
+        : check.reason === "path"
+          ? t("database.titleInvalidPath")
+          : t("database.titleInvalidControl");
+  }
 
   async function refreshAfterConflict() {
     try {
@@ -2454,35 +2474,57 @@ export function DatabaseView({
     title?: string,
   ): Promise<MutationResult> {
     if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
+    const rawTitle = title ?? t("database.untitledRow");
+    const check = titleValidation(rawTitle);
+    if (!check.ok) {
+      const message = titleErrorFor(rawTitle) ?? t("database.titleInvalidEmpty");
+      setSaveState({ state: "rejected", message });
+      return { ok: false, status: 400, message };
+    }
     let newRow: DatabaseRow | null = null;
     const result = await runMutation(async () => {
       newRow = await api<DatabaseRow>(`/databases/${database.id}/rows`, {
         method: "POST",
         body: {
-          title: title ?? t("database.untitledRow"),
+          title: check.title,
           values: initialValues,
           expected_db_rev: latestRef.current.rev,
+          create_page: true,
         },
       });
       if (newRow?.id) latestRef.current.rows.set(newRow.id, newRow);
     });
-    if (result.ok && newRow)
+    if (result.ok && newRow) {
       setCreatedRow({ id: (newRow as DatabaseRow).id, title: (newRow as DatabaseRow).title });
+      if ((newRow as DatabaseRow).note_id) await onRefreshNotes().catch(() => {});
+    }
     return result;
   }
 
   async function duplicateRow(row: DatabaseRow) {
     if (!canEdit) return;
-    await runMutation(async () => {
-      const created = await api<DatabaseRow>(`/databases/${database.id}/rows/${row.id}/duplicate`, {
+    const latest = resolveRow(row.id) ?? row;
+    const check = titleValidation(latest.title);
+    if (!check.ok) {
+      const message = titleErrorFor(latest.title) ?? t("database.titleInvalidEmpty");
+      setSaveState({ state: "rejected", message });
+      return;
+    }
+    let createdRow: DatabaseRow | null = null;
+    const result = await runMutation(async () => {
+      createdRow = await api<DatabaseRow>(`/databases/${database.id}/rows/${row.id}/duplicate`, {
         method: "POST",
         body: {
-          expected_rev: resolveRow(row.id)?.rev ?? row.rev,
+          expected_rev: latest.rev,
           expected_db_rev: latestRef.current.rev,
+          create_page: true,
         },
       });
-      if (created?.id) latestRef.current.rows.set(created.id, created);
+      if (createdRow?.id) latestRef.current.rows.set(createdRow.id, createdRow);
     });
+    if (result.ok && createdRow && (createdRow as DatabaseRow).note_id) {
+      await onRefreshNotes().catch(() => {});
+    }
   }
 
   async function deleteRow(rowId: string) {
@@ -3047,15 +3089,7 @@ export function DatabaseView({
   }, [inspectorRow?.id]);
 
   const titleCheck = titleValidation(inspectorTitle);
-  const titleErrorMessage = !titleCheck.ok
-    ? titleCheck.reason === "empty"
-      ? t("database.titleInvalidEmpty")
-      : titleCheck.reason === "length"
-        ? t("database.titleInvalidLength")
-        : titleCheck.reason === "path"
-          ? t("database.titleInvalidPath")
-          : t("database.titleInvalidControl")
-    : null;
+  const titleErrorMessage = titleErrorFor(inspectorTitle);
 
   const getLinkStatus = (row: DatabaseRow): "available" | "unavailable" | "none" => {
     const explicit = linkStatus[row.id];
@@ -3661,6 +3695,18 @@ export function DatabaseView({
     rowCount === 0 &&
     !hasCriteria &&
     !hasBoardLanes;
+  const emptyTitle =
+    activeKind === "table"
+      ? t("database.emptyTable")
+      : activeKind === "gallery"
+        ? t("database.emptyGallery")
+        : t("database.emptyRows");
+  const emptyHint =
+    activeKind === "table"
+      ? t("database.emptyTableHint")
+      : activeKind === "gallery"
+        ? t("database.emptyGalleryHint")
+        : t("database.emptyRowsHint");
   const showNoMatch =
     queryState === "ready" && matchedCount === 0 && (rowCount > 0 || hasCriteria) && !hasBoardLanes;
   const showLoading = queryState === "loading" && !queryResult;
@@ -4236,7 +4282,7 @@ export function DatabaseView({
         )}
         <div className="db-toolbar db-view-toolbar">
           <Tabs.List className="db-view-tabs" aria-label={t("database.viewsLabel")}>
-            {views.map((view) => (
+            {tabViews.map((view) => (
               <Tabs.Trigger
                 key={view.id}
                 value={view.id}
@@ -4678,8 +4724,8 @@ export function DatabaseView({
           )}
           {showEmpty && (
             <div className="db-state db-state-empty">
-              <b>{t("database.emptyRows")}</b>
-              <span>{t("database.emptyRowsHint")}</span>
+              <b>{emptyTitle}</b>
+              <span>{emptyHint}</span>
               {canEdit ? (
                 <button type="button" className="btn pri" onClick={() => void addRow({})}>
                   + {t("database.newRow")}
