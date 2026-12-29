@@ -597,6 +597,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
     notesRefreshSeq = useRef(0),
+    dbListSeq = useRef(0),
     source = useRef<HTMLTextAreaElement>(null),
     canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
@@ -859,10 +860,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const wsId = workspaceIdRef.current;
     if (!wsId || databasesNextOffset === null || databasesLoadingMore) return;
     const epoch = clearEpoch.current;
+    const seq = ++dbListSeq.current;
     setDatabasesLoadingMore(true);
     try {
       const page = await fetchDatabasePage(wsId, databasesNextOffset, currentLanguage());
-      if (epoch !== clearEpoch.current || wsId !== workspaceIdRef.current) return;
+      if (
+        seq !== dbListSeq.current ||
+        epoch !== clearEpoch.current ||
+        wsId !== workspaceIdRef.current
+      )
+        return;
       setDatabases((list) => {
         const seen = new Set(list.map((item) => item.id));
         return [...list, ...page.items.filter((item) => !seen.has(item.id))];
@@ -871,7 +878,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setDatabasesHasMore(page.hasMore);
       setDatabasesNextOffset(page.hasMore ? page.nextOffset : null);
     } catch (err) {
-      if (epoch === clearEpoch.current && wsId === workspaceIdRef.current) {
+      if (
+        seq === dbListSeq.current &&
+        epoch === clearEpoch.current &&
+        wsId === workspaceIdRef.current
+      ) {
         setDatabasesError(formatError(err));
       }
     } finally {
@@ -885,13 +896,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       epoch === clearEpoch.current
     );
   }
-  function applyNotesRead(seq: number, wsId: string | null, epoch: number, list: NoteSummary[]) {
-    if (!notesRefreshCurrent(seq, wsId, epoch)) return false;
-    setNotes(list);
-    setNotesRefreshBusy(false);
-    setNotesRefreshError(null);
-    return true;
-  }
   function isWorkspaceOriginCurrent(origin: { workspaceId: string; clearEpoch: number }) {
     return (
       origin.workspaceId === workspaceIdRef.current && origin.clearEpoch === clearEpoch.current
@@ -899,40 +903,42 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }
   async function refreshNotes(origin?: { workspaceId: string; clearEpoch: number }) {
     if (origin && !isWorkspaceOriginCurrent(origin)) return;
+    setNotesRefreshBusy(true);
+    await settleNotesRead(api("/notes")).catch(() => {});
+  }
+  async function settleNotesRead(read: Promise<NoteSummary[]>) {
     const seq = ++notesRefreshSeq.current;
     const wsId = workspaceIdRef.current;
     const epoch = clearEpoch.current;
-    setNotesRefreshBusy(true);
     try {
-      const list = await api<NoteSummary[]>("/notes");
-      applyNotesRead(seq, wsId, epoch, list);
+      const list = await read;
+      if (notesRefreshCurrent(seq, wsId, epoch)) {
+        setNotes(list);
+        setNotesRefreshError(null);
+      }
     } catch (error) {
-      if (notesRefreshCurrent(seq, wsId, epoch)) {
-        setNotesRefreshError(formatError(error));
-      }
+      if (notesRefreshCurrent(seq, wsId, epoch)) setNotesRefreshError(formatError(error));
+      throw error;
     } finally {
-      if (notesRefreshCurrent(seq, wsId, epoch)) {
-        setNotesRefreshBusy(false);
-      }
+      if (notesRefreshCurrent(seq, wsId, epoch)) setNotesRefreshBusy(false);
     }
   }
   async function refresh() {
     // Navigation must not discard the shared list; only a cleared context may.
     const epoch = clearEpoch.current;
     const requestedWsId = workspaceIdRef.current;
-    const notesSeq = ++notesRefreshSeq.current;
+    const dbSeq = ++dbListSeq.current;
+    const coreRead = service.refresh();
     const [core, wsList, sharedList, pluginList, dbResult] = await Promise.all([
-      service.refresh(),
+      coreRead,
       api("/workspaces").catch(() => [] as WorkspaceSummary[]),
       api("/shared-notes").catch(() => [] as SharedNoteSummary[]),
       api<InstalledPlugin[]>("/plugins/installed").catch(() => [] as InstalledPlugin[]),
       fetchDatabasePage(requestedWsId ?? "", 0, currentLanguage())
         .then((page) => ({ ok: true as const, page }))
         .catch((error: unknown) => ({ ok: false as const, error: formatError(error) })),
-    ]).catch((error) => {
-      if (notesRefreshCurrent(notesSeq, requestedWsId, epoch)) setNotesRefreshBusy(false);
-      throw error;
-    });
+      settleNotesRead(coreRead.then(({ notes }) => notes)),
+    ]);
     const { notes, status, policy, jev } = core;
     if (epoch !== clearEpoch.current) return;
     const active = wsList.find((w) => w.id === requestedWsId) ?? wsList[0];
@@ -968,23 +974,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       clearHistoryUrl(undefined, true);
       return;
     }
-    applyNotesRead(notesSeq, requestedWsId, epoch, notes);
     setStatus(status);
     setPolicy(policy);
     setJev(jev);
     setWorkspaces(wsList);
     setSharedNotes(sharedList);
     setInstalledPlugins(pluginList);
-    if (dbResult.ok) {
-      setDatabases(dbResult.page.items);
-      setDatabasesError(null);
-      setDatabasesHasMore(dbResult.page.hasMore);
-      setDatabasesNextOffset(dbResult.page.hasMore ? dbResult.page.nextOffset : null);
-    } else {
-      setDatabases([]);
-      setDatabasesError(dbResult.error);
-      setDatabasesHasMore(false);
-      setDatabasesNextOffset(null);
+    if (dbSeq === dbListSeq.current) {
+      const page = dbResult.ok ? dbResult.page : null;
+      setDatabases(page?.items ?? []);
+      setDatabasesError(dbResult.ok ? null : dbResult.error);
+      setDatabasesHasMore(page?.hasMore ?? false);
+      setDatabasesNextOffset(page?.hasMore ? page.nextOffset : null);
     }
     if (active) {
       if (workspaceIdRef.current !== active.id) {
@@ -1406,12 +1407,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const validate = async () => {
       if (document.hidden) return;
       const epoch = contextEpoch.current;
-      const notesSeq = ++notesRefreshSeq.current;
-      const wsId = workspaceIdRef.current;
-      const notesEpoch = clearEpoch.current;
       const id = state.current.note?.id;
       try {
-        const [status, notes] = await Promise.all([api("/status"), api("/notes")]);
+        const [status] = await Promise.all([api("/status"), settleNotesRead(api("/notes"))]);
+        if (epoch !== contextEpoch.current) return;
         const detail = id
           ? await Promise.all([
               api<Note>("/notes/" + id),
@@ -1422,14 +1421,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           : null;
         if (epoch !== contextEpoch.current) return;
         setStatus(status);
-        applyNotesRead(notesSeq, wsId, notesEpoch, notes);
         if (detail) {
           setGraph(detail[1]);
           setBacklinks(detail[2]);
           setAnnotations(detail[3]);
         }
       } catch (error) {
-        if (notesRefreshCurrent(notesSeq, wsId, notesEpoch)) setNotesRefreshBusy(false);
         if (epoch === contextEpoch.current && accessFailure(error)) clearContext();
       }
     };
@@ -3096,6 +3093,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       body: { ...payload, create_pages: true, lang: lang === "en" ? "en" : "ko" },
     });
     if (wsId !== workspaceIdRef.current || epoch !== clearEpoch.current) return;
+    dbListSeq.current++;
     setDatabases((list) => [created, ...list.filter((item) => item.id !== created.id)]);
     setCreateDbOpen(false);
     notify(t("database.createdToast"));

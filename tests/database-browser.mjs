@@ -1524,6 +1524,18 @@ try {
   await scenario("create database committed post guard and get-only recovery", async () => {
     await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
       const { l } = helpers;
+      await helpers.openDatabaseByName("Roadmap");
+      await l(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+      const oldNotes = Promise.withResolvers();
+      const notesStarted = page.waitForRequest("**/api/notes");
+      await page.route("**/api/notes", async (route) => {
+        await oldNotes.promise;
+        return route.fallback();
+      }, { times: 1 });
+      const dbList = page.waitForResponse("**/api/databases?*");
+      await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+      const oldRequest = await notesStarted;
+      await (await dbList).finished();
       const origServe = fixture.serve;
       let postCount = 0;
       let notesGets = 0;
@@ -1580,6 +1592,15 @@ try {
         "retry never repeats POST /api/databases",
       );
       await page.locator("#side .pages-group .doc").filter({ hasText: "Sample task" }).waitFor();
+      oldNotes.resolve();
+      await (await oldRequest.response()).finished();
+      await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+      assert.equal(
+        await page.locator("#side .nav-compact-list .pinned-page").filter({ hasText: "Committed DB" }).count(),
+        1,
+        "an older general refresh cannot remove the committed summary",
+      );
+      assert.equal(postCount, 1);
       // Detail GET failure also recovers with GET-only retry and no duplicate POST.
       let failNextDetail = false;
       fixture.serve = async (route) => {
@@ -1738,6 +1759,72 @@ try {
       },
     );
   });
+
+  for (const race of ["retry navigation", "notes 503", "detail 503"]) {
+    await scenario(`competing focus refresh during ${race}`, async () => {
+      await withPage(browser, {}, async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        const notes = "**/api/notes";
+        const retry = l(".pages-group .db-sidebar-error button");
+        const linked = page.locator("#side .pages-group .doc").filter({ hasText: "Untitled item" });
+        const unavailable = (route) => route.fulfill({ status: 503, json: { detail: "Unavailable" } });
+        const add = l(".db-toolbar-actions .btn.pri");
+        if (race === "retry navigation") {
+          await page.route(notes, unavailable, { times: 1 });
+          await add.click();
+          await retry.waitFor();
+        }
+        const held = Promise.withResolvers();
+        const focus = Promise.withResolvers();
+        const serve = fixture.serve;
+        let reads = 0;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const path = new URL(req.url()).pathname;
+          if (req.method() === "GET" && path === "/api/notes") {
+            const current = ++reads;
+            if (current === 1) await held.promise;
+            if (current === 2) {
+              await focus.promise;
+              if (race === "notes 503") return unavailable(route);
+            }
+          }
+          if (race === "detail 503" && path === "/api/notes/a") return unavailable(route);
+          return serve(route);
+        };
+        const started = page.waitForRequest(notes);
+        await (race === "retry navigation" ? retry : add).click();
+        const older = await started;
+        const mutations = fixture.mutations.length;
+        const focused = page.waitForRequest(notes);
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        const newer = await focused;
+        if (race === "retry navigation") {
+          await openDatabaseByName("Big table");
+          await page.waitForFunction(() => document.querySelector(".db-title-input")?.value === "Big table");
+          assert.equal(await retry.isDisabled(), true);
+        }
+        const detail = race === "detail 503" ? page.waitForResponse("**/api/notes/a") : null;
+        focus.resolve();
+        assert.equal((await newer.response()).status(), race === "notes 503" ? 503 : 200);
+        if (detail) assert.equal((await detail).status(), 503);
+        held.resolve();
+        await (await older.response()).finished();
+        if (race === "notes 503") {
+          await retry.waitFor();
+          assert.equal(await retry.isEnabled(), true);
+          const recovery = page.waitForResponse(notes);
+          await retry.click();
+          assert.equal((await recovery).request().method(), "GET");
+        }
+        await linked.waitFor();
+        assert.notEqual(await l(".pages-group").getAttribute("aria-busy"), "true");
+        assert.equal(await retry.count(), 0);
+        assert.equal(fixture.mutations.length, mutations, "recovery never repeats the mutation");
+      });
+    });
+  }
 
   // 3e. Starter views, default-first tabs, and distinct table/gallery empty states.
   for (const lang of ["en", "ko"]) {
