@@ -1,4 +1,4 @@
-import base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, time, uuid, zipfile
+import asyncio, base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, time, uuid, zipfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 from argon2 import PasswordHasher
@@ -25,6 +25,8 @@ from . import embedding_api
 from . import voice_api
 from . import awareness_api
 from . import knowledge_service
+from . import knowledge_adoption
+from .knowledge_artifacts import AdoptionPolicyError, DerivedArtifactError
 from . import generation_service
 from . import artifact_service
 from .access import AccessScope,PolicyBoundary,workspace,version
@@ -89,6 +91,13 @@ def write_guard(request:Request,session=Depends(current)):
         raise HTTPException(403,'CSRF validation failed')
     return session
 
+def _security_headers(style_nonce, microphone='()'):
+    return {
+        'Content-Security-Policy':f"default-src 'self'; script-src 'self'; style-src 'self' 'nonce-{style_nonce}'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
+        'Cache-Control':'no-store','Strict-Transport-Security':'max-age=31536000',
+        'Permissions-Policy':f'camera=(),microphone={microphone},geolocation=()'}
+
 @app.middleware('http')
 async def security(request,call_next):
     # Reject unknown hosts even when the app is reached on an internal network.
@@ -97,11 +106,7 @@ async def security(request,call_next):
     request.state.style_nonce=secrets.token_urlsafe(24)
     response=await call_next(request)
     microphone='(self)' if request.method=='GET' and request.url.path=='/' else '()'
-    response.headers.update({
-        'Content-Security-Policy':f"default-src 'self'; script-src 'self'; style-src 'self' 'nonce-{request.state.style_nonce}'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
-        'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
-        'Cache-Control':'no-store','Strict-Transport-Security':'max-age=31536000',
-        'Permissions-Policy':f'camera=(),microphone={microphone},geolocation=()'})
+    response.headers.update(_security_headers(request.state.style_nonce,microphone))
     return response
 
 def credential_route(request):
@@ -459,13 +464,131 @@ def artifact_publish(body:dict,row=Depends(write_guard)):
     derived_gate()
     return artifact_service.publish(body,row['scope'])
 
+_ADOPTION_MAX_BODY_BYTES = 65536
+
+def _adoption_gate():
+    if os.getenv('KNOWLEDGE_ADOPTION_ENABLED') != '1' or os.getenv('DERIVED_ARTIFACTS_ENABLED') != '1':
+        raise HTTPException(404, 'Adoption unavailable')
+
+def _adoption_fail(code, detail, status):
+    error = AdoptionPolicyError(code, detail, status_code=status)
+    try:
+        raise error from None
+    except AdoptionPolicyError:
+        error.__context__ = None
+        error.__cause__ = None
+        error.__suppress_context__ = True
+        raise
+
+def _reject_json_constant(_value):
+    raise ValueError('non-finite JSON constant')
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key')
+        result[key] = value
+    return result
+
+async def _read_adoption_json(request: Request) -> dict:
+    if request.headers.get('content-encoding'):
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(raw) + len(chunk) > _ADOPTION_MAX_BODY_BYTES:
+            _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+        raw.extend(chunk)
+    if not raw:
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    try:
+        decoded = raw.decode('utf-8')
+        body = json.loads(
+            decoded,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_unique_json_object,
+        )
+    except (UnicodeDecodeError, ValueError, TypeError):
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    if type(body) is not dict:
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    return body
+
+def _adoption_error_response(error: DerivedArtifactError) -> JSONResponse:
+    return JSONResponse(
+        {'code': error.code, 'detail': error.detail},
+        status_code=error.status_code,
+        headers={'Cache-Control': 'no-store'},
+    )
+
+_ADOPTION_PATHS = frozenset({
+    '/api/knowledge/adoptions/preview',
+    '/api/knowledge/adoptions/confirm',
+})
+
+class AdoptionDisabledBoundary:
+    """Short-circuit disabled adoption POSTs before PolicyBoundary touches DB."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope['type'] == 'http'
+            and scope.get('method') == 'POST'
+            and scope.get('path') in _ADOPTION_PATHS
+            and (
+                os.getenv('KNOWLEDGE_ADOPTION_ENABLED') != '1'
+                or os.getenv('DERIVED_ARTIFACTS_ENABLED') != '1'
+            )
+        ):
+            headers = {
+                key.decode('latin-1').lower(): value.decode('latin-1')
+                for key, value in scope.get('headers', [])
+            }
+            nonce = secrets.token_urlsafe(24)
+            if headers.get('host') != ORIGIN.split('://', 1)[1]:
+                response = Response(
+                    'Unknown host',
+                    status_code=400,
+                    headers=_security_headers(nonce),
+                )
+            else:
+                response = JSONResponse(
+                    {'detail': 'Adoption unavailable'},
+                    status_code=404,
+                    headers=_security_headers(nonce),
+                )
+            return await response(scope, receive, send)
+        return await self.app(scope, receive, send)
+
 @app.post('/api/knowledge/adoptions/preview')
-def artifact_preview(row=Depends(write_guard)):
-    raise HTTPException(404,'Adoption unavailable')
+async def artifact_preview(
+    request: Request,
+    _gate=Depends(_adoption_gate),
+    row=Depends(write_guard),
+):
+    try:
+        body = await _read_adoption_json(request)
+        knowledge_adoption.attach_final_access_check(row['scope'], body)
+        return await asyncio.to_thread(knowledge_adoption.preview, body, row['scope'])
+    except DerivedArtifactError as error:
+        return _adoption_error_response(error)
 
 @app.post('/api/knowledge/adoptions/confirm')
-def artifact_confirm(row=Depends(write_guard)):
-    raise HTTPException(404,'Adoption unavailable')
+async def artifact_confirm(
+    request: Request,
+    _gate=Depends(_adoption_gate),
+    row=Depends(write_guard),
+):
+    try:
+        body = await _read_adoption_json(request)
+        knowledge_adoption.attach_final_access_check(row['scope'], body)
+        return await asyncio.to_thread(knowledge_adoption.confirm, body, row['scope'])
+    except DerivedArtifactError as error:
+        return _adoption_error_response(error)
 
 @app.get('/api/export')
 def export(row=Depends(current)):
@@ -581,6 +704,8 @@ def chat_health():
 # Add last so the exposure lock surrounds security middleware's body iterator
 # and the actual outer ASGI send, not an internal middleware memory channel.
 app.add_middleware(PolicyBoundary)
+# Disabled default-OFF adoption POSTs must not reach PolicyBoundary DB reads.
+app.add_middleware(AdoptionDisabledBoundary)
 
 from .collaboration_transport import install as install_collaboration
 install_collaboration(app,ORIGIN,current,write_guard)
