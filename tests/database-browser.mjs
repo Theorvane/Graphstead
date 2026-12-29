@@ -1324,13 +1324,14 @@ try {
           document.querySelector('tr[data-row-id="r1"] input[type=checkbox]')?.checked === true,
       );
       const statusSelect = page.locator('tr[data-row-id="r1"] select[aria-label="Status"]');
+      const selectQueryBaseline = fixture.queries.length;
       await statusSelect.selectOption("Done");
       await page.waitForFunction(
         () =>
           document.querySelector('tr[data-row-id="r1"] select[aria-label="Status"]')?.value ===
           "Done",
       );
-      // Wait for the serialized queue to flush both checkbox and select PUTs.
+      // Wait for the serialized queue to flush both checkbox and select PUTs AND the select refresh query.
       const waitPut = async (pred) => {
         const deadline = Date.now() + 5000;
         while (Date.now() < deadline) {
@@ -1342,6 +1343,8 @@ try {
       await waitPut(
         () => fixture.row("db1", "r1").values.done === true && fixture.row("db1", "r1").values.status === "Done",
       );
+      await waitPut(() => fixture.queries.length > selectQueryBaseline);
+      await page.waitForTimeout(100);
       const selectBody = fixture.mutations.filter((m) => m.path.endsWith("/rows/r1") && m.method === "PUT").at(-1).body;
       assert.deepEqual(selectBody.values, { status: "Done" });
       assert.equal(selectBody.expected_rev, 3, "serialized second PUT uses rev returned by first PUT");
@@ -2412,6 +2415,105 @@ try {
         assert.equal(curVal, "Concurrent", `${field}: Concurrent preserved`);
       } finally {
         await ctx.close();
+      }
+    }
+  });
+
+  // 18. Draft origin rev pinned across held query (both Enter-after-external-rev3 and Enter-before-query).
+  await scenario("draft origin rev pinned across held query in both orderings", async () => {
+    for (const field of ["title", "note"]) {
+      for (const order of ["afterQuery", "beforeQuery"]) {
+        const fixture = createFixture({ role: "owner", lang: "en" });
+        const orig = fixture.serve;
+        let holdNextQuery = false;
+        const queryHolds = [];
+        fixture.serve = async (route) => {
+          const url = new URL(route.request().url());
+          if (
+            holdNextQuery &&
+            url.pathname === "/api/databases/db1/query" &&
+            route.request().method() === "POST"
+          ) {
+            holdNextQuery = false;
+            await new Promise((resolve) => {
+              queryHolds.push(resolve);
+            });
+          }
+          const res = await orig(route);
+          if (
+            url.pathname === "/api/databases/db1/rows/r1" &&
+            route.request().method() === "PUT" &&
+            fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length === 1
+          ) {
+            // Hold the follow-up query triggered by the checkbox PUT.
+            holdNextQuery = true;
+          }
+          return res;
+        };
+        const ctx = await browser.newContext({
+          locale: "en-US",
+          viewport: { width: 1440, height: 900 },
+          colorScheme: "light",
+        });
+        const page = await ctx.newPage();
+        page.setDefaultTimeout(7000);
+        await page.addInitScript(() => {
+          localStorage.setItem("graphstead-lang", "en");
+          localStorage.setItem("wiki-theme", "light");
+        });
+        await page.route("**/*", (route) => {
+          const url = new URL(route.request().url());
+          if (url.hostname !== "example.invalid") return route.abort();
+          return fixture.serve(route);
+        });
+        try {
+          await page.goto("https://example.invalid/?workspace=w&note=a");
+          await page.locator("#note-title").waitFor();
+          const helpers = makePageHelpers(page, fixture);
+          await helpers.openDatabaseByName("Roadmap");
+          await page.locator(".db-table tbody tr").first().waitFor();
+          // Check Done to bump r1 from rev 1 -> 2, and hold the subsequent query.
+          await page.locator('tr[data-row-id="r1"] input[type=checkbox]').check();
+          const deadline = Date.now() + 5000;
+          while (queryHolds.length < 1 && Date.now() < deadline) await page.waitForTimeout(20);
+          assert.equal(queryHolds.length, 1, `${field}/${order}: expected held query`);
+          assert.equal(fixture.row("db1", "r1").rev, 2);
+          const input =
+            field === "title"
+              ? page.locator('tr[data-row-id="r1"] input.db-cell-input.title')
+              : page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+          await input.fill("My draft");
+          if (order === "afterQuery") {
+            const target = fixture.row("db1", "r1");
+            if (field === "title") target.title = "Concurrent";
+            else target.values.note = "Concurrent";
+            target.rev = 3;
+            fixture.db("db1").content_rev += 1;
+            queryHolds.shift()();
+            await page.waitForTimeout(250);
+            await input.press("Enter");
+            await page.locator(".db-conflict-banner").waitFor();
+            const lastPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+            assert.equal(lastPut.body.expected_rev, 2, `${field}/afterQuery: must use pinned rev 2`);
+            assert.equal(await input.inputValue(), "My draft", `${field}/afterQuery: draft retained`);
+            const curVal = field === "title" ? target.title : target.values.note;
+            assert.equal(curVal, "Concurrent", `${field}/afterQuery: Concurrent preserved at rev 3`);
+            assert.equal(target.rev, 3);
+          } else {
+            await input.press("Enter");
+            await page.waitForTimeout(200);
+            queryHolds.shift()();
+            await page.waitForTimeout(300);
+            const lastPut = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).at(-1);
+            assert.equal(lastPut.body.expected_rev, 2, `${field}/beforeQuery: must use ack rev 2`);
+            assert.equal(await page.locator(".db-conflict-banner").count(), 0, `${field}/beforeQuery: no false conflict`);
+            const curVal = field === "title" ? fixture.row("db1", "r1").title : fixture.row("db1", "r1").values.note;
+            assert.equal(curVal, "My draft", `${field}/beforeQuery: saved cleanly`);
+          }
+        } finally {
+          while (queryHolds.length) queryHolds.shift()();
+          await ctx.close();
+        }
       }
     }
   });

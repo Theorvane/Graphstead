@@ -330,6 +330,7 @@ function CellEditor({
   canEdit,
   hasConflict = false,
   resetToken,
+  getOriginRev,
   onCommit,
   onQueueDelta,
   registry,
@@ -340,6 +341,7 @@ function CellEditor({
   canEdit: boolean;
   hasConflict?: boolean;
   resetToken: number;
+  getOriginRev?: (rowId: string) => number | undefined;
   onCommit: (
     row: DatabaseRow,
     prop: DatabaseProperty,
@@ -362,11 +364,19 @@ function CellEditor({
   const inFlightValueRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const queuedRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const latestDraftRef = useRef<unknown>(prop.type === "checkbox" ? serverChecked : serverText);
+  const draftOriginRevRef = useRef<number | null>(null);
   const conflictedRef = useRef(false);
   const ime = useIme();
 
+  function captureOriginRev() {
+    if (draftOriginRevRef.current === null) {
+      draftOriginRevRef.current = getOriginRev?.(row.id) ?? row.rev;
+    }
+  }
+
   useEffect(() => {
     queuedRef.current = { has: false, raw: undefined };
+    draftOriginRevRef.current = null;
     conflictedRef.current = false;
     latestDraftRef.current = prop.type === "checkbox" ? serverChecked : serverText;
     setDraft(serverText);
@@ -399,6 +409,7 @@ function CellEditor({
     const result = await onCommit(row, prop, serialized.value, preconditions);
     if (result.ok) {
       if (!queuedRef.current.has && Object.is(latestDraftRef.current, raw)) {
+        draftOriginRevRef.current = null;
         setDirty(false);
         setStatus("saved");
       }
@@ -425,7 +436,10 @@ function CellEditor({
     onQueueDelta?.(row.id, 1);
     const pending = (async (): Promise<boolean> => {
       let nextRaw = raw;
-      let nextPre: RowPreconditions | undefined;
+      let nextPre: RowPreconditions | undefined =
+        draftOriginRevRef.current !== null
+          ? { expectedRev: draftOriginRevRef.current, expectedDbRev: -1 }
+          : undefined;
       while (true) {
         const result = await commitRaw(nextRaw, nextPre);
         if (!result.ok) return false;
@@ -434,6 +448,7 @@ function CellEditor({
         queuedRef.current = { has: false, raw: undefined };
         if (typeof result.rowRev === "number" && typeof result.dbRev === "number") {
           nextPre = { expectedRev: result.rowRev, expectedDbRev: result.dbRev };
+          draftOriginRevRef.current = result.rowRev;
         }
       }
     })().finally(() => {
@@ -454,6 +469,7 @@ function CellEditor({
   useCommitRegistration(registry, commitKey ?? "", commitDraft);
 
   function clearToServer() {
+    draftOriginRevRef.current = null;
     conflictedRef.current = false;
     setDraft(serverText);
     setChecked(serverChecked);
@@ -520,6 +536,7 @@ function CellEditor({
           prop.type === "url" ? "https://…" : prop.type === "multi_select" ? "a, b" : "—"
         }
         onChange={(e) => {
+          captureOriginRev();
           latestDraftRef.current = e.target.value;
           setDraft(e.target.value);
           setDirty(true);
@@ -581,6 +598,7 @@ function TitleEditor({
   canEdit,
   hasConflict = false,
   resetToken,
+  getOriginRev,
   onCommit,
   onQueueDelta,
   registry,
@@ -592,6 +610,7 @@ function TitleEditor({
   canEdit: boolean;
   hasConflict?: boolean;
   resetToken: number;
+  getOriginRev?: (rowId: string) => number | undefined;
   onCommit: (
     row: DatabaseRow,
     title: string,
@@ -612,11 +631,19 @@ function TitleEditor({
   const inFlightTitleRef = useRef<string | null>(null);
   const queuedDraftRef = useRef<string | null>(null);
   const latestDraftRef = useRef<string>(row.title);
+  const draftOriginRevRef = useRef<number | null>(null);
   const conflictedRef = useRef(false);
   const ime = useIme();
 
+  function captureOriginRev() {
+    if (draftOriginRevRef.current === null) {
+      draftOriginRevRef.current = getOriginRev?.(row.id) ?? row.rev;
+    }
+  }
+
   useEffect(() => {
     queuedDraftRef.current = null;
+    draftOriginRevRef.current = null;
     conflictedRef.current = false;
     latestDraftRef.current = row.title;
     setDraft(row.title);
@@ -662,6 +689,7 @@ function TitleEditor({
     const result = await onCommit(row, title, preconditions);
     if (result.ok) {
       if (queuedDraftRef.current === null && latestDraftRef.current.trim() === title) {
+        draftOriginRevRef.current = null;
         setDirty(false);
         setStatus("saved");
       }
@@ -690,7 +718,10 @@ function TitleEditor({
     const pending = (async (): Promise<boolean> => {
       let nextTitle = latestDraftRef.current;
       let force = false;
-      let nextPre: RowPreconditions | undefined;
+      let nextPre: RowPreconditions | undefined =
+        draftOriginRevRef.current !== null
+          ? { expectedRev: draftOriginRevRef.current, expectedDbRev: -1 }
+          : undefined;
       while (true) {
         const result = await performCommit(nextTitle, force, nextPre);
         if (!result.ok) return false;
@@ -701,6 +732,7 @@ function TitleEditor({
         force = true;
         if (typeof result.rowRev === "number" && typeof result.dbRev === "number") {
           nextPre = { expectedRev: result.rowRev, expectedDbRev: result.dbRev };
+          draftOriginRevRef.current = result.rowRev;
         }
       }
     })().finally(() => {
@@ -721,6 +753,7 @@ function TitleEditor({
         value={draft}
         disabled={!canEdit}
         onChange={(e) => {
+          captureOriginRev();
           latestDraftRef.current = e.target.value;
           setDraft(e.target.value);
           onDraftChange?.(e.target.value);
@@ -744,6 +777,7 @@ function TitleEditor({
             e.preventDefault();
             if (!hasConflict && !conflictedRef.current) void commit();
           } else if (e.key === "Escape") {
+            draftOriginRevRef.current = null;
             conflictedRef.current = false;
             setDraft(row.title);
             onDraftChange?.(row.title);
@@ -1705,8 +1739,14 @@ export function DatabaseView({
   const pendingCommits = useRef<Map<string, () => Promise<boolean>>>(new Map());
   const inflightRef = useRef<Set<Promise<unknown>>>(new Set());
 
+  function mergeRowSnapshot(row: DatabaseRow) {
+    const existing = latestRef.current.rows.get(row.id);
+    if (!existing || row.rev >= existing.rev) {
+      latestRef.current.rows.set(row.id, row);
+    }
+  }
   if (queryResult) {
-    for (const row of queryResult.rows) latestRef.current.rows.set(row.id, row);
+    for (const row of queryResult.rows) mergeRowSnapshot(row);
   }
   // Never advance database rev/content_rev from query responses; only loaded
   // snapshot refreshes (applyFresh) represent the views currently in state.
@@ -1893,7 +1933,7 @@ export function DatabaseView({
         }
       }
       const expectedDbRev =
-        preconditions !== undefined
+        preconditions !== undefined && preconditions.expectedDbRev > 0
           ? preconditions.expectedDbRev
           : prior !== null
             ? originDbRev
@@ -2294,7 +2334,7 @@ export function DatabaseView({
         if (!applyResponse()) return;
         setQueryResult(res);
         setQueryState("ready");
-        for (const row of res.rows) latestRef.current.rows.set(row.id, row);
+        for (const row of res.rows) mergeRowSnapshot(row);
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
@@ -4091,6 +4131,7 @@ export function DatabaseView({
                               canEdit={canEdit}
                               hasConflict={conflict !== null}
                               resetToken={resetToken}
+                              getOriginRev={(id) => resolveRow(id)?.rev}
                               onCommit={updateTitle}
                               onQueueDelta={updateEditorQueueCount}
                             />
@@ -4108,6 +4149,7 @@ export function DatabaseView({
                               canEdit={canEdit}
                               hasConflict={conflict !== null}
                               resetToken={resetToken}
+                              getOriginRev={(id) => resolveRow(id)?.rev}
                               onCommit={updateCell}
                               onQueueDelta={updateEditorQueueCount}
                             />
@@ -4577,6 +4619,7 @@ export function DatabaseView({
                         canEdit={canEdit}
                         hasConflict={conflict !== null}
                         resetToken={resetToken}
+                        getOriginRev={(id) => resolveRow(id)?.rev}
                         onCommit={updateTitle}
                         onQueueDelta={updateEditorQueueCount}
                         registry={pendingCommits}
@@ -4598,6 +4641,7 @@ export function DatabaseView({
                           canEdit={canEdit}
                           hasConflict={conflict !== null}
                           resetToken={resetToken}
+                          getOriginRev={(id) => resolveRow(id)?.rev}
                           onCommit={updateCell}
                           onQueueDelta={updateEditorQueueCount}
                           registry={pendingCommits}
