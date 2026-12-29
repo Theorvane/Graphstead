@@ -14,7 +14,7 @@ import json
 
 from fastapi import Depends, HTTPException, Request
 
-from .collaboration_awareness import AwarenessActor
+from .collaboration_awareness import AwarenessActor, AwarenessPreference
 from .infra.storage import db
 from .workspace_api import mutation
 
@@ -40,8 +40,7 @@ def register_awareness_api(app, current, write_guard, *, registry=None):
             'scope': SCOPE,
         }
 
-    @app.put('/api/settings/awareness')
-    async def update_awareness_settings(request: Request, row=Depends(write_guard)):
+    async def read_awareness_update(request: Request):
         raw = await request.body()
         try:
             body = json.loads(raw.decode('utf-8'))
@@ -53,6 +52,13 @@ def register_awareness_api(app, current, write_guard, *, registry=None):
             or type(body['opt_out']) is not bool
         ):
             raise HTTPException(400, 'Invalid awareness settings request')
+        return body
+
+    @app.put('/api/settings/awareness')
+    def update_awareness_settings(
+        row=Depends(write_guard),
+        body: dict = Depends(read_awareness_update),
+    ):
         opt_out = body['opt_out']
         scope = row['scope']
         # POLICY_LOCK stays strictly SQL-only: registry reconciliation runs after
@@ -79,11 +85,20 @@ def register_awareness_api(app, current, write_guard, *, registry=None):
             if opt_out:
                 registry.opt_out(actor)
             else:
-                # Clear any cached opt-out preference so the default-ON state
-                # applies again; later publishes remain gated by live document
+                # Clear an existing opt-out record while preserving its chosen
+                # display name; already-enabled or absent preferences are left
+                # untouched. Later publishes remain gated by live document
                 # authorization and the deployment flag inside the registry.
                 with registry._lock:
-                    registry._consents.pop(actor.preference_key, None)
+                    existing = registry._consents.get(actor.preference_key)
+                    if existing is not None and existing.opt_out:
+                        registry._consents[actor.preference_key] = AwarenessPreference(
+                            tenant_id=existing.tenant_id,
+                            user_id=existing.user_id,
+                            opted_in=True,
+                            opt_out=False,
+                            display_name=existing.display_name,
+                        )
         return {
             'opt_out': opt_out,
             'deployment_enabled': DEPLOYMENT_ENABLED,

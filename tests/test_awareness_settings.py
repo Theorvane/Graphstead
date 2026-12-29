@@ -6,12 +6,16 @@ zero deployment enablement, and zero external network.
 """
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
+import threading
+import time
 import unittest
 import uuid
 from unittest.mock import MagicMock, patch
 
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -405,6 +409,68 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
                     0,
                 )
 
+    def test_put_does_not_block_event_loop_while_waiting_on_policy_lock(self):
+        app = FastAPI()
+        awareness_api.register_awareness_api(
+            app,
+            lambda: {"scope": self.alice},
+            lambda: {"scope": self.alice},
+        )
+        lock_acquired = threading.Event()
+        release_lock = threading.Event()
+
+        def hold_lock():
+            with self.db() as c:
+                c.execute("SELECT pg_advisory_xact_lock(%s)", (POLICY_LOCK,))
+                lock_acquired.set()
+                release_lock.wait(1.5)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        self.assertTrue(lock_acquired.wait(5))
+
+        async def scenario():
+            lag = []
+            started = time.monotonic()
+
+            async def ticker():
+                await asyncio.sleep(0.05)
+                lag.append(time.monotonic() - started)
+
+            ticker_task = asyncio.create_task(ticker())
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="https://example.invalid"
+            ) as client:
+                put_task = asyncio.create_task(
+                    client.put("/api/settings/awareness", json={"opt_out": True})
+                )
+                deadline = time.monotonic() + 0.6
+                while not lag and time.monotonic() < deadline:
+                    await asyncio.sleep(0.01)
+                self.assertTrue(lag, "event loop stalled while PUT waited on POLICY_LOCK")
+                self.assertLess(lag[0], 0.35)
+                self.assertFalse(put_task.done())
+                release_lock.set()
+                response = await put_task
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["opt_out"], True)
+            await ticker_task
+
+        try:
+            asyncio.run(scenario())
+        finally:
+            release_lock.set()
+            holder.join(5)
+        self.assertFalse(holder.is_alive())
+        with self.db() as c:
+            self.assertTrue(
+                c.execute(
+                    "SELECT opt_out FROM user_awareness_preferences WHERE user_id=%s",
+                    (self.alice_id,),
+                ).fetchone()["opt_out"]
+            )
+
     def test_opt_out_true_immediately_purges_registry_across_tabs(self):
         workspace_id = DEFAULT
         note_one = self.nid
@@ -488,6 +554,7 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
         bob_note_one = actor(
             self.bob_id, note_one, epoch_one, "bob-session", "bob-tab-1", "Bob"
         )
+        registry.opt_in(alice_tab_one_note_one, display_name="Editor Alias")
         registry.publish(alice_tab_one_note_one, frame(epoch_one, 1))
         registry.publish(alice_tab_two_note_one, frame(epoch_one, 2))
         registry.publish(alice_tab_one_note_two, frame(epoch_two, 3))
@@ -546,10 +613,28 @@ class AwarenessSettingsSQL(fixture._KnowledgeDatabaseFixture):
             {"opt_out": False, "deployment_enabled": False, "scope": "editors_only"},
         )
         purge_mock.assert_not_called()
-        self.assertFalse(registry.get_preference(alice_tab_one_note_one).opt_out)
+        preference = registry.get_preference(alice_tab_one_note_one)
+        self.assertFalse(preference.opt_out)
+        self.assertEqual(preference.display_name, "Editor Alias")
+        registry.subscribe(bob_note_one)
         republished = registry.publish(alice_tab_one_note_one, frame(epoch_one, 5))
         self.assertEqual(republished.action, "upsert")
+        self.assertEqual(republished.participant.display_name, "Editor Alias")
+        self.assertEqual(
+            republished.fanout.deliveries[0].payload["participant"]["display_name"],
+            "Editor Alias",
+        )
         self.assertEqual(registry.active_count(), 2)
+        snapshot = registry.read_snapshot(bob_note_one)
+        self.assertIn(
+            "Editor Alias",
+            [participant.get("display_name") for participant in snapshot["participants"]],
+        )
+        redundant = client.put("/api/settings/awareness", json={"opt_out": False})
+        self.assertEqual(redundant.status_code, 200)
+        redundant_pref = registry.get_preference(alice_tab_one_note_one)
+        self.assertFalse(redundant_pref.opt_out)
+        self.assertEqual(redundant_pref.display_name, "Editor Alias")
 
         viewer = actor(
             "viewer-user", note_one, epoch_one, "viewer-session", "viewer-tab", "Viewer"
