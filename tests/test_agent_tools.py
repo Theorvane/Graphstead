@@ -1783,6 +1783,24 @@ class AgentTools(unittest.TestCase):
                         {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
                     ]
                 }),
+                ('does_not_support_tool_role', {
+                    'error': {'message': 'This model does not support the tool role.'}
+                }),
+                ('does_not_support_function_role', {
+                    'error': {'message': 'This model does not support the function role.'}
+                }),
+                ('does_not_support_tool_role_mixed', {
+                    'error': [
+                        {'message': 'This model does not support the tool role.'},
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                    ]
+                }),
+                ('does_not_support_function_role_mixed_reversed', {
+                    'error': [
+                        {'code': 'invalid_value', 'param': 'tools', 'message': 'Too many tools.'},
+                        {'message': 'This model does not support the function role.'},
+                    ]
+                }),
                 ('unrecognized_json_key', {
                     'debug': 'Tools are not supported.'
                 }),
@@ -1863,6 +1881,12 @@ class AgentTools(unittest.TestCase):
                 ('wrapped_unsupported_param_crlf', json.dumps({
                     'error': {'message': 'Unsupported parameter:\r\ntool_choice'}
                 }).encode()),
+                ('tool_role_then_tools_not_supported', json.dumps({
+                    'error': {'message': 'This model does not support the tool role. Tools are not supported.'}
+                }).encode()),
+                ('function_role_then_tools_not_supported', json.dumps({
+                    'error': {'message': 'This model does not support the function role. Tools are not supported.'}
+                }).encode()),
                 ('tool_choice_top_level', json.dumps({
                     'error': {'message': 'Unsupported parameter: tool_choice'}
                 }).encode()),
@@ -1925,6 +1949,8 @@ class AgentTools(unittest.TestCase):
             b"Invalid role:\n 'tool' is not allowed as the first message.",
             b'Unsupported parameter: tool_choice.type',
             b"Unknown parameter: 'tool_choice.name'.",
+            b'This model does not support the tool role.',
+            b'This model does not support the function role.',
         ):
             self.assertEqual(
                 api._classify_http_error(400, role_plain, tool_payload, responses=True), 'request')
