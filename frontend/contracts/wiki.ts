@@ -685,6 +685,35 @@ export interface McpToken {
   expires: string;
   revoked: boolean;
 }
+export type EmbeddingBackend = "minilm" | "external_api";
+export interface EmbeddingSettings {
+  backend: EmbeddingBackend;
+  external_enabled: boolean;
+  provider: string;
+  base_url: string;
+  base_url_present: boolean;
+  base_url_host: string;
+  model: string;
+  dimension: number;
+  api_key_present: boolean;
+  api_key_version: number | null;
+  allow_loopback: boolean;
+  active_generation_compatible: boolean;
+  requires_generation_cutover: boolean;
+  compatibility_reason: "compatible" | "no_active_generation" | "generation_switch_required";
+  live_http_enabled: boolean;
+}
+export interface EmbeddingSettingsUpdate {
+  backend: EmbeddingBackend;
+  external_enabled: boolean;
+  provider: string;
+  base_url: string;
+  model: string;
+  dimension: number;
+  api_key?: string;
+  clear_api_key?: boolean;
+  allow_loopback: boolean;
+}
 export interface IssuedMcpToken {
   id: string;
   token: string;
@@ -703,6 +732,14 @@ export interface WikiClient {
   (path: "/status", options?: ClientOptions): Promise<Status>;
   (path: "/organization/settings", options?: ClientOptions): Promise<Policy>;
   (path: "/jev/settings", options?: ClientOptions): Promise<JevPolicy>;
+  (
+    path: "/settings/embedding",
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<EmbeddingSettings>;
+  (
+    path: "/settings/embedding",
+    options: ClientOptions & { method: "PUT"; body: EmbeddingSettingsUpdate },
+  ): Promise<EmbeddingSettings>;
   (
     path: "/session" | "/login" | "/signup" | "/setup/bootstrap" | "/setup/owner",
     options?: ClientOptions,

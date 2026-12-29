@@ -45,6 +45,8 @@ export function SettingsSearch({
         return fx("settings.tabPeople");
       case "agent":
         return fx("settings.tabAgent");
+      case "embedding":
+        return fx("settings.tabEmbedding");
       case "organization":
         return fx("settings.tabOrganization");
       case "mcp":
@@ -179,6 +181,12 @@ export function SettingsSearch({
           "추론",
         ],
       },
+      "embedding.config": entry(
+        "embedding.config",
+        "embedding",
+        koT("embedding.heading"),
+        enT("embedding.heading"),
+      ),
       "organization.local": entry(
         "organization.local",
         "organization",

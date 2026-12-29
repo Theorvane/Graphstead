@@ -421,3 +421,41 @@ ALTER TABLE database_rows
   ADD COLUMN IF NOT EXISTS rev bigint NOT NULL DEFAULT 1;
 INSERT INTO schema_migrations(version) VALUES (33) ON CONFLICT DO NOTHING;
 """)
+    if 34 not in done:
+        c.execute("""
+SELECT pg_advisory_xact_lock(1737001);
+CREATE TABLE IF NOT EXISTS embedding_settings(
+  workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+  backend text NOT NULL DEFAULT 'minilm' CHECK(backend IN ('minilm','external_api')),
+  external_enabled boolean NOT NULL DEFAULT false,
+  provider text NOT NULL DEFAULT 'minilm' CHECK(length(provider) BETWEEN 1 AND 64),
+  base_url text NOT NULL DEFAULT '' CHECK(length(base_url) <= 2048),
+  model text NOT NULL DEFAULT 'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2' CHECK(length(model) BETWEEN 1 AND 128),
+  dimension int NOT NULL DEFAULT 384 CHECK(dimension BETWEEN 1 AND 16384),
+  api_key_ciphertext text NOT NULL DEFAULT '' CHECK(api_key_ciphertext='' OR api_key_ciphertext LIKE 'enc:v1:%'),
+  api_key_version int CHECK(api_key_version IS NULL OR api_key_version >= 1),
+  api_key_key_id text NOT NULL DEFAULT '' CHECK(api_key_key_id='' OR api_key_key_id ~ '^sha256:[0-9a-f]{16}$'),
+  api_key_present boolean NOT NULL DEFAULT false,
+  allow_loopback boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES app_users(id) ON DELETE SET NULL,
+  CHECK ((backend='minilm' AND external_enabled=false AND provider='minilm'
+          AND base_url='' AND model='sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2'
+          AND dimension=384 AND api_key_ciphertext='' AND api_key_version IS NULL
+          AND api_key_key_id='' AND api_key_present=false AND allow_loopback=false)
+      OR (backend='external_api' AND external_enabled=true AND provider<>'minilm'
+          AND base_url<>'' AND api_key_ciphertext<>'' AND api_key_version IS NOT NULL
+          AND api_key_key_id<>'' AND api_key_present=true))
+);
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed' AND tgrelid='embedding_settings'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed BEFORE INSERT OR UPDATE OR DELETE ON embedding_settings
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+END $$;
+INSERT INTO schema_migrations(version) VALUES (34) ON CONFLICT DO NOTHING;
+""")
