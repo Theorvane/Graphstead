@@ -216,6 +216,26 @@ def _record_external_failure(note_id=None, wanted=None, claim=None, previous_err
                       (note_id, note_id))
 
 
+def _source_acl(c, note_id):
+    # Compare the source's own access rules across the unlocked network call.
+    # Unrelated note saves also increment the global access version.
+    return c.execute("""
+        WITH RECURSIVE lineage AS (
+          SELECT id,parent_id,restricted,deleted FROM notes WHERE id=%s
+          UNION
+          SELECT n.id,n.parent_id,n.restricted,n.deleted
+          FROM notes n JOIN lineage child ON child.parent_id=n.id
+        )
+        SELECT n.*,g.subject_kind,g.subject_id,
+          ARRAY(SELECT m.user_id FROM group_members m WHERE g.subject_kind='group'
+                AND m.group_id=g.subject_id ORDER BY m.user_id) AS members,
+          ARRAY(SELECT s.user_id::text || ':' || s.role FROM note_shares s
+                WHERE s.note_id=n.id ORDER BY s.user_id) AS shares
+        FROM lineage n LEFT JOIN note_grants g ON g.note_id=n.id
+        ORDER BY n.id,g.subject_kind,g.subject_id
+    """, (note_id,)).fetchall()
+
+
 def _external_preflight(holder=None):
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
@@ -286,6 +306,8 @@ def _external_preflight(holder=None):
             'model': model, 'profile': profile,
             'state': state, 'pending': pending,
             'sources': (provider.source_ref(note),),
+            'acl': _source_acl(c, note['id']) if not note['deleted'] else None,
+            'consent': provider.latest_consent(c, note['workspace_id'], note['id']) if not note['deleted'] else None,
             'deleted': bool(note['deleted']),
         }
 
@@ -297,34 +319,43 @@ def _external_commit(data, fetched):
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
         c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
-        job = c.execute('SELECT * FROM jobs WHERE note_id=%s FOR UPDATE', (note_id,)).fetchone()
-        note = c.execute('SELECT * FROM notes WHERE id=%s', (note_id,)).fetchone()
+        job = c.execute(
+            'SELECT *,next_try>clock_timestamp() AS live FROM jobs WHERE note_id=%s FOR UPDATE',
+            (note_id,),
+        ).fetchone()
+        note = c.execute('SELECT * FROM notes WHERE id=%s FOR SHARE', (note_id,)).fetchone()
         if not job or not note:
             return True
         if job['cancelled'] or job['attempts'] >= MAX_ATTEMPTS:
             return True
         if job['error'] != claim:
             return True
-        if (job['wanted'] != data['wanted'] or note['rev'] != data['revision']
-                or version(c) != data['policy_epoch']):
+        # The global epoch also advances on unrelated saves. Bind the result
+        # to the original work and stamp it with the current locked epoch.
+        snapshot = identity(note, version(c))
+        if (not job['live'] or job['wanted'] != data['wanted'] or note['rev'] != data['revision']
+                or snapshot['workspace_id'] != data['workspace_id']
+                or note['deleted'] != data['deleted']
+                or snapshot['content_sha256'] != data['sources'][0].content_sha256
+                or (note['deleted'] and snapshot['policy_epoch'] != data['policy_epoch'])):
             raise RuntimeError('stale_projection')
-        snapshot = identity(note, data['policy_epoch'])
         try:
             with c.transaction():
                 staging = generations.building(c, note['workspace_id'])
-                current = generations.active(c, note['workspace_id'])
+                target = staging or generations.active(c, note['workspace_id'])
                 model = data['model']
-                if not note['deleted']:
-                    if staging is not None:
-                        if staging['model_version'] != model:
-                            raise RuntimeError('generation_transition_required')
-                    elif current is None or current['model_version'] != model:
-                        raise RuntimeError('generation_transition_required')
-                if staging is None and current is None:
+                if (not target or str(target['id']) != data['generation_id']
+                        or str(target['workspace_id']) != data['workspace_id']
+                        or target['status'] != data['generation_status']
+                        or (not note['deleted'] and target['model_version'] != model)):
                     raise RuntimeError('generation_transition_required')
                 if not note['deleted']:
-                    provider.recheck_authorized(c, data['state'], [provider.source_ref(note)])
-                c.execute("SELECT set_config('graphstead.index_writer',%s,true)", (str(staging['id'] if staging else current['id']),))
+                    if _source_acl(c, note_id) != data['acl']:
+                        raise RuntimeError('stale_projection')
+                    expires = provider.recheck_authorized(
+                        c, data['state'], data['sources'], expected_consents={note_id: data['consent']},
+                    )
+                c.execute("SELECT set_config('graphstead.index_writer',%s,true)", (data['generation_id'],))
                 if note['deleted']:
                     if staging:
                         with generations.stage_connection(c, staging['id']):
@@ -347,8 +378,6 @@ def _external_commit(data, fetched):
                         if not updated:
                             raise RuntimeError('stale_projection')
                         write_state(c, snapshot, 'none', embedded, reused)
-                    c.execute('DELETE FROM jobs WHERE note_id=%s AND wanted=%s AND error=%s',
-                              (note['id'], snapshot['revision'], claim))
                 else:
                     if staging:
                         with generations.stage_connection(c, staging['id']):
@@ -378,8 +407,16 @@ def _external_commit(data, fetched):
                         if not updated:
                             raise RuntimeError('stale_projection')
                         write_state(c, snapshot, model, embedded, reused)
-                    c.execute('DELETE FROM jobs WHERE note_id=%s AND wanted=%s AND error=%s',
-                              (note['id'], snapshot['revision'], claim))
+                # Locks protect row identity, but time can advance during reconciliation.
+                if not note['deleted'] and time.time() >= expires:
+                    raise RuntimeError('expired_consent')
+                completed = c.execute(
+                    '''DELETE FROM jobs WHERE note_id=%s AND wanted=%s AND error=%s
+                       AND next_try>clock_timestamp() AND NOT cancelled RETURNING note_id''',
+                    (note_id, snapshot['revision'], claim),
+                ).fetchone()
+                if not completed:
+                    raise RuntimeError('expired_claim')
         except Exception:
             attempt = job['attempts'] + 1
             updated = c.execute(

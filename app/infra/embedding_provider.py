@@ -357,39 +357,30 @@ def approval_for_binding(
 
 
 def latest_consent(c, workspace_id, note_id, *, lock: bool = False):
-    suffix = ' FOR SHARE' if lock else ''
-    return c.execute(
-        '''SELECT * FROM embedding_consents
-           WHERE workspace_id=%s AND note_id=%s
-           ORDER BY consent_version DESC LIMIT 1''' + suffix,
-        (str(workspace_id), str(note_id)),
-    ).fetchone()
+    return _latest_consents(c, workspace_id, [str(note_id)], lock=lock).get(str(note_id))
 
 
 def _latest_consents(c, workspace_id, note_ids: Sequence[str], *, lock: bool = False):
     if not note_ids:
         return {}
-    if lock:
-        rows = c.execute(
-            '''SELECT * FROM embedding_consents
-               WHERE workspace_id=%s AND note_id=ANY(%s::uuid[])
-               ORDER BY note_id, consent_version DESC FOR SHARE''',
-            (str(workspace_id), list(note_ids)),
-        ).fetchall()
-        latest = {}
-        for row in rows:
-            key = str(_value(row, 'note_id'))
-            if key not in latest:
-                latest[key] = row
-        return latest
+    # Check authority on the latest record. Filtering out former owners in
+    # WHERE could incorrectly revive an older grant after a revocation.
+    suffix = ' FOR SHARE' if lock else ''
     rows = c.execute(
-        '''SELECT DISTINCT ON (note_id) *
-           FROM embedding_consents
-           WHERE workspace_id=%s AND note_id=ANY(%s::uuid[])
-           ORDER BY note_id, consent_version DESC''',
-        (str(workspace_id), list(note_ids)),
+        f"""SELECT ec.*, EXISTS (
+              SELECT 1 FROM workspace_members m JOIN app_users u ON u.id=m.user_id
+              WHERE m.workspace_id=ec.workspace_id AND m.user_id=ec.granted_by
+                AND m.role='owner' AND NOT u.disabled
+            ) AS grantor_authorized
+            FROM unnest(%s::uuid[]) AS requested(id)
+            CROSS JOIN LATERAL (
+              SELECT * FROM embedding_consents
+              WHERE workspace_id=%s AND note_id=requested.id
+              ORDER BY consent_version DESC LIMIT 1{suffix}
+            ) ec""",
+        (list(note_ids), str(workspace_id)),
     ).fetchall()
-    return {str(_value(row, 'note_id')): row for row in rows}
+    return {str(row['note_id']): row for row in rows}
 
 
 def source_ref(note) -> SourceRef:
@@ -445,6 +436,8 @@ def _validate_latest_consents(
             raise_security_error('consent')
         if int(_value(row, 'config_version') or 0) != state.config_version:
             raise_security_error('consent')
+        if not _value(row, 'grantor_authorized'):
+            raise_security_error('revoked')
         if _value(row, 'revoked_at') is not None or _value(row, 'explicit_confirmation') != 'ALLOW_SOURCE_EGRESS':
             raise_security_error('revoked')
         consent = _consent_from_row(row)
@@ -864,6 +857,8 @@ def _state_identity(state: WorkspaceEmbeddingState) -> tuple:
         state.config.model,
         state.config.dimension,
         state.config.allow_loopback,
+        state.config.encrypted_api_key,
+        _value(state.approval_row, 'expires_at'),
         state.requests_per_minute,
         state.bytes_per_day,
     )
@@ -1320,19 +1315,24 @@ def recheck_authorized(
     state: WorkspaceEmbeddingState,
     sources: Sequence[SourceRef],
     *,
+    expected_consents: Mapping[str, Any] | None = None,
     now: float | None = None,
-) -> None:
-    """Revalidate live policy rows in the caller's locked transaction."""
+) -> float:
+    """Revalidate live policy under POLICY_LOCK and return the earliest expiry."""
     if not external_http_enabled():
         raise_security_error('slot_disabled')
-    current_now = time.time() if now is None else now
     refs = _validate_sources(sources)
     current = load_workspace_state(c, state.workspace_id, lock=True)
     if _state_identity(current) != _state_identity(state):
         raise_security_error('consent')
-    endpoint_url = canonical_external_endpoint(current.config)
-    validate_approval_for_state(current, endpoint_url=endpoint_url, now=current_now)
     rows = _latest_consents(
         c, current.workspace_id, [item.source_id for item in refs], lock=True,
     )
-    _validate_latest_consents(current, rows, refs, now=current_now)
+    if expected_consents is not None and rows != expected_consents:
+        raise_security_error('consent')
+    current_now = time.time() if now is None else now
+    approval = validate_approval_for_state(
+        current, endpoint_url=canonical_external_endpoint(current.config), now=current_now,
+    )
+    consents = _validate_latest_consents(current, rows, refs, now=current_now)
+    return min(approval.expires_at, *(item.expires_at for item in consents))

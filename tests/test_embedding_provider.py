@@ -1302,10 +1302,8 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
     def test_final_dispatch_blocks_expired_lease_during_dns(self):
         self._assert_final_work_denied_zero_paid(lambda _original, _gid: self.due())
 
-    def test_organization_retry_and_reindex_preserve_inflight_claim_and_status(self):
-        with patch.dict(os.environ, {'ORIGIN': 'https://example.invalid'}):
-            from app import main
-        self._prepare_staged_external()
+    @contextlib.contextmanager
+    def _held_worker_response(self):
         entered = threading.Event()
         release = threading.Event()
 
@@ -1315,18 +1313,33 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
             return self.server.default_handler(request)
 
         self.server.handler = hold_response
-        bridge = self.tls.socket_factory()
-        with self.enable_flag(), patch.object(main, 'db', self.db), \
-                patch.object(workspace_api, 'db', self.db), \
-                patch.object(organization, 'db', self.db), patch.object(organization, 'graph'), \
-                patch.object(worker, 'reconcile', organization.reconcile), \
-                patch.object(provider, '_default_socket_factory', bridge), \
+        with self.enable_flag(), patch.object(provider, '_default_socket_factory', self.tls.socket_factory()), \
                 patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()), \
                 patch.object(provider, '_default_resolver', self.resolver):
-            thread = threading.Thread(target=worker.tick)
+            results = []
+            thread = threading.Thread(target=lambda: results.append(worker.tick()))
             thread.start()
             try:
                 self.assertTrue(entered.wait(3))
+                yield
+            finally:
+                release.set()
+                thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results, [True])
+        self.assertEqual(len(self.server.requests), 1)
+        with self.db() as c:
+            events = c.execute("SELECT outcome,bytes FROM embedding_egress_events WHERE bytes>0").fetchall()
+            self.assertEqual([event['outcome'] for event in events], ['allow'])
+
+    def test_organization_retry_and_reindex_preserve_inflight_claim_and_status(self):
+        with patch.dict(os.environ, {'ORIGIN': 'https://example.invalid'}):
+            from app import main
+        self._prepare_staged_external()
+        with patch.object(main, 'db', self.db), patch.object(workspace_api, 'db', self.db), \
+                patch.object(organization, 'db', self.db), patch.object(organization, 'graph'), \
+                patch.object(worker, 'reconcile', organization.reconcile):
+            with self._held_worker_response():
                 row = {'scope': self.scope}
                 status = main.status(row)['jobs'][0]
                 self.assertIsNone(status['error'])
@@ -1335,17 +1348,102 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
                 settings = organization.set_settings(True, organization.settings()['rev'])
                 self.assertEqual(main.status(row)['jobs'][0], status)
                 self.assertFalse(worker.tick())
-            finally:
-                release.set()
-                thread.join(5)
-            self.assertFalse(thread.is_alive())
             self.assertEqual(main.status(row)['jobs'], [])
-        self.assertEqual(len(self.server.requests), 1)
-
         with self.db() as c:
-            self.assertEqual(c.execute("SELECT count(*) AS n FROM embedding_egress_events WHERE outcome='allow'").fetchone()['n'], 1)
             self.assertEqual(c.execute('SELECT policy_rev FROM derived_annotations WHERE note_id=%s',
                                        (self.nid,)).fetchone()['policy_rev'], settings['rev'])
+
+    def test_peer_save_during_response_commits_once_at_live_epoch(self):
+        _, gid, model = self._prepare_staged_external()
+        with patch.object(organization, 'db', self.db):
+            organization.set_settings(True, organization.settings()['rev'])
+        self.due()
+        with self.db() as c:
+            before = worker.version(c)
+        with self._held_worker_response():
+            peer = store.save('Peer', 'unrelated synthetic content', scope=self.scope)
+            with self.db() as c:
+                after = worker.version(c)
+                self.assertGreater(after, before)
+        with self.db() as c:
+            jobs = c.execute('SELECT note_id FROM jobs').fetchall()
+            self.assertEqual([str(job['note_id']) for job in jobs], [peer])
+            with index_generations.stage_connection(c, gid):
+                state = c.execute('SELECT revision,model_version,policy_epoch,embedded FROM knowledge_state WHERE note_id=%s',
+                                  (self.nid,)).fetchone()
+                self.assertEqual((state['revision'], state['model_version'], state['policy_epoch']), (1, model, after))
+                self.assertGreater(state['embedded'], 0)
+        # The unconsented peer backs off. No second dispatch for the original note.
+        self.due()
+        with self.enable_flag(), patch.object(provider, '_default_resolver', self.resolver), \
+                patch.object(provider, '_default_socket_factory', self.tls.socket_factory()), \
+                patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()):
+            self.assertTrue(worker.tick())
+            self.assertFalse(worker.tick())
+        self.assertEqual(len(self.server.requests), 1)
+        with self.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) AS n FROM embedding_egress_events WHERE outcome='allow'").fetchone()['n'], 1)
+
+    def _assert_response_rejected(self, mutation, *, edited=False):
+        _, gid, _ = self._prepare_staged_external()
+        with self._held_worker_response():
+            with self.db() as c:
+                mutation(c)
+        with self.db() as c:
+            job = c.execute('SELECT wanted,attempts,error FROM jobs WHERE note_id=%s', (self.nid,)).fetchone()
+            if edited:
+                self.assertEqual(job, {'wanted': 2, 'attempts': 0, 'error': None})
+            else:
+                self.assertEqual(job, {'wanted': 1, 'attempts': 1, 'error': 'projection_failed'})
+            with index_generations.stage_connection(c, gid):
+                self.assertIsNone(c.execute('SELECT 1 FROM knowledge_state WHERE note_id=%s', (self.nid,)).fetchone())
+                self.assertIsNone(c.execute('SELECT 1 FROM retrieval_chunks WHERE note_id=%s', (self.nid,)).fetchone())
+
+    def test_response_rejected_after_note_edit(self):
+        self._assert_response_rejected(
+            lambda c: store.save('Synthetic', 'changed', self.nid, 1, connection=c, scope=self.scope), edited=True,
+        )
+
+    def test_response_rejected_after_consent_revocation(self):
+        def revoke(c):
+            c.execute('''INSERT INTO embedding_consents(
+                           workspace_id,note_id,revision,content_sha256,approval_id,model,policy_version,
+                           config_version,consent_version,granted_by,explicit_confirmation,expires_at,revoked_at)
+                         SELECT workspace_id,note_id,revision,content_sha256,approval_id,model,policy_version,
+                           config_version,consent_version+1,granted_by,'REVOKE_SOURCE_EGRESS',now(),now()
+                         FROM embedding_consents WHERE note_id=%s''', (self.nid,))
+        self._assert_response_rejected(revoke)
+
+    def test_response_rejected_after_unversioned_content_change(self):
+        self._assert_response_rejected(lambda c: c.execute("UPDATE notes SET body='changed' WHERE id=%s", (self.nid,)))
+
+    def test_response_rejected_after_consent_expiry(self):
+        self._assert_response_rejected(lambda c: c.execute('UPDATE embedding_consents SET expires_at=now()'))
+
+    def test_response_rejected_after_grantor_downgrade(self):
+        self._assert_response_rejected(lambda c: c.execute("UPDATE workspace_members SET role='editor'"))
+        self.due()
+        bridge = self.tls.socket_factory()
+        with self.enable_flag(), patch.object(provider, '_default_socket_factory', bridge), \
+                patch.object(provider, '_default_resolver', self.resolver):
+            self.assertTrue(worker.tick())
+        self.assertEqual(bridge.sockets, [])
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_response_rejected_after_approval_revocation(self):
+        self._assert_response_rejected(lambda c: c.execute('UPDATE embedding_approvals SET revoked_at=clock_timestamp()'))
+
+    def test_response_rejected_after_source_restriction_change(self):
+        self._assert_response_rejected(lambda c: c.execute('UPDATE notes SET restricted=true WHERE id=%s', (self.nid,)))
+
+    def test_response_rejected_after_claim_expiry(self):
+        self._assert_response_rejected(lambda c: c.execute("UPDATE jobs SET next_try=clock_timestamp()-interval '1 second'"))
+
+    def test_response_rejected_after_config_change(self):
+        self._assert_response_rejected(lambda c: c.execute('UPDATE embedding_settings SET config_version=config_version+1'))
+
+    def test_response_rejected_after_generation_change(self):
+        self._assert_response_rejected(lambda c: c.execute("UPDATE index_generations SET model_version='changed' WHERE status='building'"))
 
     def test_final_dispatch_blocks_note_edit_during_dns(self):
         def mutate(_original, _gid):

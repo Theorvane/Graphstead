@@ -327,6 +327,7 @@ def _consent_response(c, scope, note, row) -> dict:
     if row is not None:
         active = (
             row['explicit_confirmation'] == 'ALLOW_SOURCE_EGRESS'
+            and row['grantor_authorized']
             and row['revoked_at'] is None
             and provider.timestamp_epoch(row['expires_at']) > now
             and state.external is True
