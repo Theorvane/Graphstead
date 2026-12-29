@@ -1353,6 +1353,62 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
             self.assertEqual(c.execute('SELECT policy_rev FROM derived_annotations WHERE note_id=%s',
                                        (self.nid,)).fetchone()['policy_rev'], settings['rev'])
 
+    def _save_owner_settings(self, **changes):
+        app = FastAPI()
+        embedding_api.register_embedding_api(app, lambda: None, lambda: None)
+        update = next(route.endpoint for route in app.routes if route.name == 'update_embedding_settings')
+        with patch.object(workspace_api, 'db', self.db):
+            return update({
+                'backend': EXTERNAL_BACKEND, 'external_enabled': True,
+                'provider': 'iamrouter', 'base_url': self.base_url,
+                'model': self.model, 'dimension': 384, **changes,
+            }, {'scope': self.scope})
+
+    def test_retained_key_save_during_response_commits_once(self):
+        _, gid, _ = self._prepare_staged_external()
+        # Cross the envelope's whole-second timestamp boundary without sleeping.
+        with self.db() as c:
+            before = c.execute("""UPDATE embedding_settings SET updated_at=clock_timestamp()-interval '2 seconds'
+                                  WHERE workspace_id=%s RETURNING *""", (DEFAULT,)).fetchone()
+        with self._held_worker_response():
+            self._save_owner_settings()
+            with self.db() as c:
+                after = c.execute('SELECT * FROM embedding_settings WHERE workspace_id=%s', (DEFAULT,)).fetchone()
+            self.assertEqual({key for key in before if before[key] != after[key]}, {'updated_at'})
+            self.assertGreater(after['updated_at'].replace(microsecond=0), before['updated_at'].replace(microsecond=0))
+
+        # Force any failed attempt past backoff and exercise the queue again.
+        self.due()
+        with self.enable_flag(), patch.object(provider, '_default_resolver', self.resolver), \
+                patch.object(provider, '_default_socket_factory', self.tls.socket_factory()), \
+                patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()):
+            for _ in range(3):
+                self.assertFalse(worker.tick())
+        self.assertEqual(len(self.server.requests), 1)
+        with self.db() as c:
+            self.assertIsNone(c.execute('SELECT 1 FROM jobs WHERE note_id=%s', (self.nid,)).fetchone())
+            self.assertEqual(c.execute("SELECT count(*) AS n FROM embedding_egress_events WHERE outcome='allow'").fetchone()['n'], 1)
+            with index_generations.stage_connection(c, gid):
+                state = c.execute('SELECT embedded FROM knowledge_state WHERE note_id=%s', (self.nid,)).fetchone()
+                self.assertGreater(state['embedded'], 0)
+
+    def test_response_rejected_after_owner_replaces_key_with_same_value(self):
+        def replace(c):
+            before = c.execute('SELECT * FROM embedding_settings WHERE workspace_id=%s', (DEFAULT,)).fetchone()
+            self._save_owner_settings(api_key='synthetic-secret-key')
+            after = c.execute('SELECT * FROM embedding_settings WHERE workspace_id=%s', (DEFAULT,)).fetchone()
+            self.assertEqual(before['config_version'], after['config_version'])
+            self.assertTrue(before['api_key_ciphertext'] != after['api_key_ciphertext'])
+            self.assertEqual(after['api_key_version'], before['api_key_version'] + 1)
+        self._assert_response_rejected(replace)
+
+    def test_response_rejected_after_ciphertext_only_change(self):
+        def replace(c):
+            envelope = encrypt_secret(bytearray(b'synthetic-secret-key'), version=1)
+            c.execute('UPDATE embedding_settings SET api_key_ciphertext=%s WHERE workspace_id=%s',
+                      (envelope.ciphertext, DEFAULT))
+        self._assert_response_rejected(replace)
+
     def test_peer_save_during_response_commits_once_at_live_epoch(self):
         _, gid, model = self._prepare_staged_external()
         with patch.object(organization, 'db', self.db):

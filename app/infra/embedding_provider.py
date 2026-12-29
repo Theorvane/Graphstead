@@ -843,6 +843,8 @@ def _verify_live_work(
 
 
 def _state_identity(state: WorkspaceEmbeddingState) -> tuple:
+    # A retained-key PUT refreshes updated_at without replacing the credential.
+    key = state.config.encrypted_api_key
     return (
         state.workspace_id,
         state.external,
@@ -857,7 +859,7 @@ def _state_identity(state: WorkspaceEmbeddingState) -> tuple:
         state.config.model,
         state.config.dimension,
         state.config.allow_loopback,
-        state.config.encrypted_api_key,
+        (key.ciphertext, key.key_id, key.version) if key is not None else None,
         _value(state.approval_row, 'expires_at'),
         state.requests_per_minute,
         state.bytes_per_day,
