@@ -9,11 +9,11 @@ function unlessForbidden<T>(fallback: T) {
 }
 
 /** Platform-independent use cases. The injected client owns transport/auth. */
-export function createWorkspaceService(client: WikiClient): WorkspaceService {
+export function createWorkspaceService(client: WikiClient) {
   return {
-    async refresh() {
+    async refresh(notesRead = client("/notes")) {
       const [notes, status, policy, jev] = await Promise.all([
-        client("/notes"),
+        notesRead,
         client("/status"),
         client("/organization/settings").catch(unlessForbidden({ enabled: false, rev: 1 })),
         client("/jev/settings").catch(unlessForbidden(null)),
@@ -31,5 +31,5 @@ export function createWorkspaceService(client: WikiClient): WorkspaceService {
       });
       return client<Note>("/notes/" + result.id);
     },
-  };
+  } satisfies WorkspaceService;
 }
