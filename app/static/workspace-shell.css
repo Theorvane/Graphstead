@@ -810,6 +810,26 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
   .embedding-grid { grid-template-columns: minmax(0, 1fr); }
   .embedding-key-row .field { flex-basis: 100%; }
 }
+.awareness-settings { display: flex; flex-direction: column; gap: 12px; padding: 14px 0 8px; margin-top: 4px; border-top: 1px solid var(--line); min-width: 0; max-width: 720px; width: 100%; }
+.awareness-intro h3 { margin: 0; font-size: 15px; font-weight: 600; color: var(--ink); outline: none; }
+.awareness-intro p { margin: 4px 0 0; font-size: 13px; line-height: 1.55; color: var(--ink-2); }
+.awareness-loading { margin: 0; padding: 8px 0; font-size: 13px; line-height: 1.55; color: var(--ink-2); }
+.awareness-banner { display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-control); background: var(--ground); min-width: 0; }
+.awareness-banner.is-off { border-color: color-mix(in srgb, var(--warn) 45%, var(--line)); background: var(--warn-soft); }
+.awareness-banner.is-live { border-color: color-mix(in srgb, var(--in) 40%, var(--line)); background: var(--in-soft); }
+.awareness-banner-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.awareness-banner b { font-size: 13px; font-weight: 600; color: var(--ink); }
+.awareness-banner p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--ink); overflow-wrap: anywhere; }
+.awareness-badge { display: inline-flex; align-items: center; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--ink); font-size: 11.5px; font-weight: 600; }
+.awareness-form { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
+.awareness-toggle-row { margin: 0 !important; padding: 14px 0 !important; border-block: 1px solid var(--line) !important; }
+.awareness-toggle-row b { overflow-wrap: anywhere; }
+.awareness-toggle-row p { margin: 3px 0 0; font-size: 12.5px; line-height: 1.5; color: var(--ink-2); }
+.awareness-note { margin: 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-control); background: var(--surface); font-size: 12.5px; line-height: 1.55; color: var(--ink); overflow-wrap: anywhere; }
+.awareness-error { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--danger); overflow-wrap: anywhere; }
+.awareness-success { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--in); overflow-wrap: anywhere; }
+.awareness-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.awareness-footnote { margin: 0; font-size: 11.5px; line-height: 1.45; color: var(--ink-2); overflow-wrap: anywhere; }
 .pop.account-menu { min-width: 0; width: min(300px, calc(100vw - 16px)); max-height: min(75dvh, var(--radix-dropdown-menu-content-available-height)); overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 6px; border: 1px solid var(--line); border-radius: var(--tv-ui-radius-lg); background: var(--raised); box-shadow: var(--shadow); }
 .pop.account-menu .account-menu-head { display: flex; align-items: center; gap: 9px; padding: 8px 8px 6px; color: var(--ink); }
 .pop.account-menu .account-menu-head .settings-avatar { height: 28px; width: 28px; font-size: 12px; }

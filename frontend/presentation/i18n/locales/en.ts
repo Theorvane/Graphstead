@@ -629,6 +629,29 @@ export const en: TranslationResources = {
     saveFailed: "Could not save embedding settings.",
     noLiveCallNote: "Configuration only: no external embedding request is sent from this page.",
   },
+  awareness: {
+    heading: "Awareness",
+    description:
+      "Control whether editors on the same page can see your name and cursor. This setting applies to your account.",
+    loading: "Loading awareness settings…",
+    loadFailed: "Could not load awareness settings.",
+    statusHeading: "Live cursor sync",
+    statusOff: "Off for this deployment",
+    statusLive: "On",
+    deploymentOff:
+      "Live cursor sync is currently off for this deployment. Your preference is saved for when it is enabled.",
+    deploymentOn: "Live cursor sync is enabled for authorized editors on the same page.",
+    toggle: "Show my name and cursor to editors on the same page",
+    toggleDescription:
+      "On by default when live cursor sync is available. Only editors on the same page can see your name and cursor.",
+    visibilityNote:
+      "Visible only to users with edit permission on the same page. Viewers never see or broadcast presence. Turning this off hides your presence immediately across open tabs.",
+    save: "Save awareness settings",
+    saving: "Saving…",
+    saved: "Awareness settings saved.",
+    saveFailed: "Could not save awareness settings.",
+    footnote: "Saved to your account.",
+  },
   dialogs: {
     discardBeforeNavigate: "Discard unsaved edits and navigate away?",
     discardBeforeNew: "Discard unsaved edits?",

@@ -714,6 +714,14 @@ export interface EmbeddingSettingsUpdate {
   clear_api_key?: boolean;
   allow_loopback: boolean;
 }
+export interface AwarenessSettings {
+  opt_out: boolean;
+  deployment_enabled: boolean;
+  scope: "editors_only";
+}
+export interface AwarenessSettingsUpdate {
+  opt_out: boolean;
+}
 export interface IssuedMcpToken {
   id: string;
   token: string;
@@ -740,6 +748,14 @@ export interface WikiClient {
     path: "/settings/embedding",
     options: ClientOptions & { method: "PUT"; body: EmbeddingSettingsUpdate },
   ): Promise<EmbeddingSettings>;
+  (
+    path: "/settings/awareness",
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<AwarenessSettings>;
+  (
+    path: "/settings/awareness",
+    options: ClientOptions & { method: "PUT"; body: AwarenessSettingsUpdate },
+  ): Promise<AwarenessSettings>;
   (
     path: "/session" | "/login" | "/signup" | "/setup/bootstrap" | "/setup/owner",
     options?: ClientOptions,

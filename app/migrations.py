@@ -459,3 +459,12 @@ BEGIN
 END $$;
 INSERT INTO schema_migrations(version) VALUES (34) ON CONFLICT DO NOTHING;
 """)
+    if 35 not in done:
+        c.execute("""
+CREATE TABLE IF NOT EXISTS user_awareness_preferences(
+  user_id uuid PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+  opt_out boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO schema_migrations(version) VALUES (35) ON CONFLICT DO NOTHING;
+""")
