@@ -1846,6 +1846,23 @@ class AgentTools(unittest.TestCase):
                 }).encode()),
                 ('definitive_400_newline_role_after_plain', b'This model does not support tools\nUse the user role instead.'),
                 ('definitive_400_newline_role_before_plain', b'Use the user role instead\nThis model does not support tools'),
+                ('definitive_400_use_user_role_before_tools', b'Use the user role\nThis model does not support tools.'),
+                ('definitive_400_use_user_role_before_tools_crlf', json.dumps({
+                    'error': {'message': 'Use the user role\r\nThis model does not support tools.'}
+                }).encode()),
+                ('definitive_400_use_user_role_before_subject', b'Use the user role\nTools are not supported.'),
+                ('wrapped_does_not_support_lf', b'This model does not support\ntools.'),
+                ('wrapped_does_not_support_crlf', json.dumps({
+                    'error': {'message': 'This model does not support\r\ntools.'}
+                }).encode()),
+                ('wrapped_tools_are_not_lf', b'Tools are not\nsupported.'),
+                ('wrapped_tools_are_not_crlf', json.dumps({
+                    'error': {'message': 'Tools are not\r\nsupported.'}
+                }).encode()),
+                ('wrapped_unsupported_param_lf', b'Unsupported parameter:\ntool_choice'),
+                ('wrapped_unsupported_param_crlf', json.dumps({
+                    'error': {'message': 'Unsupported parameter:\r\ntool_choice'}
+                }).encode()),
                 ('tool_choice_top_level', json.dumps({
                     'error': {'message': 'Unsupported parameter: tool_choice'}
                 }).encode()),

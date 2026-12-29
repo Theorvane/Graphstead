@@ -628,20 +628,14 @@ _NEGATED_OR_NESTED_RE = re.compile(
 )
 
 
-_ROLE_RESTRICTION_RE = re.compile(
-    r'(?i)(?:\brole(?:\s*[:=]\s*|\s+)[\'"`\u2018\u2019]?(?:tool|system|assistant|user|developer|function)[\'"`\u2018\u2019]?'
-    r'|\b(?:tool|system|assistant|user|developer|function)\s+role\b)'
-)
 _BRACKET_LOG_PREFIX_RE = re.compile(r'^\s*\[[A-Za-z0-9_.-]{1,32}\]\s+[A-Za-z]')
 _JSON_CONTAINER_PREFIX_RE = re.compile(
     r'^\s*(?:\{|\[(?:\s*(?:$|\{|\[|"|\]|(?:true|false|null)\b|-?[0-9])))'
 )
-
-
-def _split_error_clauses(text):
-    """Split on sentence/line boundaries while keeping wrapped role labels intact."""
-    folded = re.sub(r'(?i)(\brole\s*[:=]?)[ \t]*\r?\n[ \t]*', r'\1 ', text)
-    return re.split(r'(?:\.(?=\s|$)|;|\r?\n)+', folded)
+_ROLE_LABEL_BEFORE_RE = re.compile(
+    r'(?i)(?P<prev>[A-Za-z_]+)?[ \t]*\brole(?:\s*[:=]\s*|\s+)[\'"`\u2018\u2019]?$'
+)
+_MESSAGE_ROLE_NAMES = frozenset({'user', 'assistant', 'system', 'developer', 'tool', 'function'})
 
 
 def _error_records(body_bytes):
@@ -763,13 +757,26 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         obj_negated_or_nested = any(_NEGATED_OR_NESTED_RE.search(m) for m in obj_msgs)
         if obj_negated_or_nested:
             continue
-        if obj_allows_tool_match and any(
-            not _ROLE_RESTRICTION_RE.search(clause) and _TOOL_UNSUPPORTED_RE.search(clause)
-            for m in obj_msgs
-            for clause in _split_error_clauses(m)
-        ):
-            record_rejects_tools = True
-            break
+        if obj_allows_tool_match:
+            for m in obj_msgs:
+                for sentence in re.split(r'(?:\.(?=\s|$)|;|\r?\n[ \t]*\r?\n)+', m):
+                    for match in _TOOL_UNSUPPORTED_RE.finditer(sentence):
+                        span = match.group(0)
+                        starts_with_role_kw = bool(re.match(
+                            r'(?i)^(?:tool|function)[\'"`\u2018\u2019]?(?:\s|$)', span,
+                        ))
+                        if starts_with_role_kw:
+                            role_match = _ROLE_LABEL_BEFORE_RE.search(sentence[:match.start()])
+                            if role_match and (role_match.group('prev') or '').lower() not in _MESSAGE_ROLE_NAMES:
+                                continue
+                        record_rejects_tools = True
+                        break
+                    if record_rejects_tools:
+                        break
+                if record_rejects_tools:
+                    break
+            if record_rejects_tools:
+                break
         if obj_top_level_tool_param and obj_has_tool_param_code and not negated_or_nested_msg:
             record_rejects_tools = True
             break
