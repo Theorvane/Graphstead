@@ -1,0 +1,10 @@
+# Explicit manual opt-in only. Never auto-install and never commit real values.
+# Substitute ${GRAPHSTEAD_MCP_URL} and ${GRAPHSTEAD_MCP_TOKEN} locally, or keep
+# the token in the GRAPHSTEAD_MCP_TOKEN environment variable.
+# Least-privilege read-only allowlist; Graphstead MCP exposes no write tools.
+[mcp_servers.graphstead]
+url = "${GRAPHSTEAD_MCP_URL}"
+bearer_token_env_var = "GRAPHSTEAD_MCP_TOKEN"
+enabled_tools = ["list_notes", "search", "read", "backlinks", "links"]
+startup_timeout_sec = 10
+tool_timeout_sec = 30
