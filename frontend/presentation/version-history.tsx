@@ -122,6 +122,8 @@ export function VersionHistoryPanel({
   const detailSeq = useRef(0);
   const listAbort = useRef<AbortController | null>(null);
   const detailAbort = useRef<AbortController | null>(null);
+  const headLoadingRef = useRef(false);
+  const pendingMoreRef = useRef(false);
   const submittingRef = useRef(false);
 
   const formatError = useCallback(
@@ -152,7 +154,10 @@ export function VersionHistoryPanel({
       const ctrl = new AbortController();
       listAbort.current = ctrl;
       if (beforeRev !== undefined) setLoadingMore(true);
-      else setListLoading(true);
+      else {
+        headLoadingRef.current = true;
+        setListLoading(true);
+      }
       setListError("");
       try {
         const params = new URLSearchParams({ limit: "50" });
@@ -172,9 +177,14 @@ export function VersionHistoryPanel({
           setStale(true);
         }
         setItems((prev) => {
-          if (beforeRev === undefined) return page.items;
-          const seen = new Set(prev.map((row) => row.rev));
-          return [...prev, ...page.items.filter((row) => !seen.has(row.rev))];
+          const seen = new Set(beforeRev === undefined ? [] : prev.map((row) => row.rev));
+          const rows: VersionRow[] = [];
+          for (const row of page.items) {
+            if (seen.has(row.rev)) continue;
+            seen.add(row.rev);
+            rows.push(row);
+          }
+          return beforeRev === undefined ? rows : [...prev, ...rows];
         });
         if (beforeRev === undefined) {
           const wanted = snapshot.initialVersion;
@@ -202,6 +212,7 @@ export function VersionHistoryPanel({
         setListError(formatError(err));
       } finally {
         if (seq === listSeq.current) {
+          if (beforeRev === undefined) headLoadingRef.current = false;
           setListLoading(false);
           setLoadingMore(false);
         }
@@ -209,6 +220,13 @@ export function VersionHistoryPanel({
     },
     [api, formatError, snapshot.initialVersion, snapshot.noteId, snapshot.rev, t],
   );
+
+  useEffect(() => {
+    if (!pendingMoreRef.current || listLoading || loadingMore) return;
+    pendingMoreRef.current = false;
+    if (listError || nextBefore === null) return;
+    void loadList(nextBefore);
+  }, [listError, listLoading, loadingMore, nextBefore, loadList]);
 
   const loadDetail = useCallback(
     async (rev: number) => {
@@ -512,7 +530,14 @@ export function VersionHistoryPanel({
                   type="button"
                   className="btn line version-more"
                   disabled={loadingMore}
-                  onClick={() => void loadList(nextBefore)}
+                  onClick={() => {
+                    if (loadingMore) return;
+                    if (listLoading || headLoadingRef.current) {
+                      pendingMoreRef.current = true;
+                      return;
+                    }
+                    void loadList(nextBefore);
+                  }}
                 >
                   {loadingMore ? t("history.loading") : t("history.loadMore")}
                 </button>
