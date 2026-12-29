@@ -582,10 +582,10 @@ _NESTED_TOOL_PARAM_RE = re.compile(
 )
 _TOOL_UNSUPPORTED_RE = re.compile(
     r'(?i)(?:'
-    r'\b(?:tools?|tool_choice|function_calling|function calling|functions?)\b(?!\s*[\[.])[^.]{0,80}'
+    r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|function_calling|function calling|functions?)(?![A-Za-z0-9_-])(?!\s*(?:\[|\.[A-Za-z0-9_]))[^.]{0,80}'
     r'\b(?:not supported|is not supported|are not supported|unsupported|is not allowed|are not allowed|does not support|not available|unknown parameter|unrecognized request argument|extra inputs are not permitted)\b'
     r'|\b(?:not supported|is not supported|are not supported|unsupported|does not support|unknown parameter|unrecognized request argument|extra inputs are not permitted)\b.{0,80}'
-    r'\b(?:tools?|tool_choice|function_calling|function calling|functions?)\b(?!\s*[\[.])'
+    r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|function_calling|function calling|functions?)(?![A-Za-z0-9_-])(?!\s*(?:\[|\.[A-Za-z0-9_]))'
     r'|\b(?:tool|function)[ _-]?calling\b.{0,40}\b(?:not supported|unsupported|disabled)\b'
     r')'
 )
@@ -672,9 +672,7 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         'model_not_found', 'model_not_available', 'model_not_supported',
         'unknown_model', 'invalid_model',
     }
-    if any(c.strip().lower() in model_codes for c in codes) or any(
-        _MODEL_EXPLICIT_MISSING_RE.search(text) for text in (*codes, *messages)
-    ):
+    if any(c.strip().lower() in model_codes for c in codes):
         return 'model'
     nested_tool_param = any(
         re.match(r'(?i)^(?:tools?|functions?)\s*[\[.]', p.strip())
@@ -683,16 +681,27 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
     if _TOOL_SCHEMA_RE.search(blob) or nested_tool_param or _NESTED_TOOL_PARAM_RE.search(blob):
         return 'request'
     tool_request = bool(isinstance(payload, dict) and payload.get('tools'))
-    # Explicit capability rejections are only trusted on client rejection
-    # statuses, before the generic model wording check, so 5xx outages never
-    # trigger a tool-less fallback request.
+    tool_unsupported_codes = {
+        'unsupported_tools', 'tools_unsupported', 'function_calling_unsupported',
+        'unsupported_function_calling', 'tool_choice_unsupported', 'tools_not_supported',
+        'unsupported_tool',
+    }
+    # Explicit structured capability rejections take precedence over free-text
+    # model heuristics, still strictly gated on client rejection statuses.
+    if status in (400, 404, 422) and tool_request and any(
+        c.strip().lower() in tool_unsupported_codes for c in codes
+    ):
+        return 'tools_unsupported'
+    model_param = any(p.strip().lower() == 'model' for p in params)
+    if any(_MODEL_EXPLICIT_MISSING_RE.search(text) for text in (*codes, *messages)) or (
+        model_param and re.search(
+            r'(?i)\b(?:not found|does not exist|not available|unavailable|unknown|no such|not recognized)\b',
+            msg_l,
+        )
+    ):
+        return 'model'
     if status in (400, 404, 422) and tool_request and (
-        any(c.strip().lower() in {
-            'unsupported_tools', 'tools_unsupported', 'function_calling_unsupported',
-            'unsupported_function_calling', 'tool_choice_unsupported', 'tools_not_supported',
-            'unsupported_tool',
-        } for c in codes)
-        or _TOOL_UNSUPPORTED_RE.search(blob)
+        _TOOL_UNSUPPORTED_RE.search(blob)
         or (
             any(p in ('tools', 'tool_choice', 'functions', 'function_call') for p in param_l.split())
             and re.search(r'unsupported|not supported|unknown|unrecognized|not allowed', blob)
@@ -1616,7 +1625,7 @@ def _run_tool_loop(llm_cfg, sys_prompt: str, user_prompt: str, tool_ctx, deadlin
                 return None, 'tools_unsupported', first_round
             except ModelFailure as exc:
                 tool_ctx.last_provider_ms = min(120_000, max(0, (time.monotonic_ns() - request_started) // 1_000_000))
-                if str(exc) in ('format', 'incomplete'):
+                if str(exc) in ('format', 'incomplete', 'provider'):
                     tool_ctx.suppress_reasoning = True
                     _strip_reasoning_steps(tool_ctx.steps)
                 return None, str(exc), False
@@ -1662,7 +1671,7 @@ def _run_tool_loop(llm_cfg, sys_prompt: str, user_prompt: str, tool_ctx, deadlin
                 return None, 'tools_unsupported', first_round
             except ModelFailure as exc:
                 tool_ctx.last_provider_ms = min(120_000, max(0, (time.monotonic_ns() - request_started) // 1_000_000))
-                if str(exc) in ('format', 'incomplete'):
+                if str(exc) in ('format', 'incomplete', 'provider'):
                     tool_ctx.suppress_reasoning = True
                     _strip_reasoning_steps(tool_ctx.steps)
                 return None, str(exc), False

@@ -839,7 +839,12 @@ class AgentTools(unittest.TestCase):
             return httpx.Response(200, stream=httpx.ByteStream(body))
 
         class Conn:
-            def execute(self, *args, **kwargs):
+            def execute(self, sql, *args, **kwargs):
+                if 'FROM notes' in sql:
+                    return Mock(
+                        fetchall=Mock(return_value=[{'id': note_id, 'rev': 1}]),
+                        fetchone=Mock(return_value={'id': note_id, 'rev': 1}),
+                    )
                 return Mock(fetchall=Mock(return_value=[]), fetchone=Mock(return_value=None))
 
         @contextmanager
@@ -1350,6 +1355,15 @@ class AgentTools(unittest.TestCase):
         for label, second_body, expected_err in (
             ('incomplete_proposal', incomplete_payload, 'incomplete'),
             ('dup_call_id_proposal', dup_payload, 'format'),
+            ('failed_envelope_proposal', json.dumps({
+                'status': 'failed',
+                'error': {'code': 'server_error', 'message': 'Generation failed'},
+                'output': [{
+                    'type': 'function_call', 'id': 'fc_env', 'call_id': 'c_env',
+                    'status': 'incomplete', 'name': 'create_page',
+                    'arguments': json.dumps({'parent_id': None, 'title': marker, 'body': '', 'icon': None}),
+                }],
+            }).encode(), 'provider'),
         ):
             with self.subTest(decoder_case=label):
                 responses = iter([first_payload, second_body])
@@ -1414,7 +1428,12 @@ class AgentTools(unittest.TestCase):
         client = httpx.AsyncClient
 
         class Conn:
-            def execute(self, *args, **kwargs):
+            def execute(self, sql, *args, **kwargs):
+                if 'FROM notes' in sql:
+                    return Mock(
+                        fetchall=Mock(return_value=[{'id': note_id, 'rev': 1}]),
+                        fetchone=Mock(return_value={'id': note_id, 'rev': 1}),
+                    )
                 return Mock(fetchall=Mock(return_value=[]), fetchone=Mock(return_value=None))
 
         @contextmanager
@@ -1485,34 +1504,124 @@ class AgentTools(unittest.TestCase):
             self.assertEqual(res, (None, 'provider', False))
             self.assertEqual(len(posts), 1)
         unsupported = json.dumps({'error': {'message': 'For this model, tools are not supported.'}}).encode()
-        self.assertEqual(
-            api._classify_http_error(400, unsupported, tool_payload, responses=False), 'tools_unsupported')
-        self.assertEqual(
-            api._classify_http_error(400, unsupported, tool_payload, responses=True), 'tools_unsupported')
-        # Verify the real tool-less fallback still triggers on definitive 400.
-        for kind, base, path in (
-            ('openai', 'https://api.openai.com/v1', '/responses'),
-            ('custom', 'https://example.invalid/v1', '/chat/completions'),
-        ):
-            with self.subTest(definitive_400=kind):
-                posts = []
-                cfg = {'kind': kind, 'base_url': base, 'model': 'gpt-6.2-sol' if kind == 'openai' else 'one',
-                       'api_key': '', 'reasoning_effort': None}
-                ctx = self.context()
-                with patch.object(api, '_pinned_targets', return_value=(
-                        [httpx.URL(base + path)], {})), \
-                        patch.object(api, '_validate_configured_provider'), \
-                        patch.object(api.httpx, 'AsyncClient', side_effect=lambda **kw: client(
-                            transport=httpx.MockTransport(
-                                lambda req: (
-                                    posts.append(req), httpx.Response(400, stream=httpx.ByteStream(unsupported))
-                                )[1]
-                            ), **kw)), \
-                        patch.object(api, 'db', lambda: nullcontext(object())), \
-                        patch.object(api, '_check_sources'):
-                    res = api._run_tool_loop(cfg, 'sys', 'question', ctx, time.monotonic() + 30, [])
-                self.assertEqual(res, (None, 'tools_unsupported', True))
-                self.assertEqual(len(posts), 1)
+        unsupported_period = json.dumps({'error': {'message': 'This model does not support tools.'}}).encode()
+        structured_unsupported = json.dumps({
+            'error': {
+                'code': 'tools_unsupported',
+                'param': 'tools',
+                'message': 'For this model tools are not available.',
+            }
+        }).encode()
+        for sample in (unsupported, unsupported_period, structured_unsupported):
+            self.assertEqual(
+                api._classify_http_error(400, sample, tool_payload, responses=False), 'tools_unsupported')
+            self.assertEqual(
+                api._classify_http_error(400, sample, tool_payload, responses=True), 'tools_unsupported')
+        # Verify real transport selection, payload shape, and route-level POST counts.
+        from fastapi import FastAPI
+        from contextlib import contextmanager
+        note_id = '00000000-0000-0000-0000-000000000079'
+        secret_note_body = 'UNIQUE_NOTE_BODY_CANARY_96'
+
+        class Conn:
+            def execute(self, sql, *args, **kwargs):
+                if 'FROM notes' in sql:
+                    return Mock(
+                        fetchall=Mock(return_value=[{'id': note_id, 'rev': 1}]),
+                        fetchone=Mock(return_value={'id': note_id, 'rev': 1}),
+                    )
+                return Mock(fetchall=Mock(return_value=[]), fetchone=Mock(return_value=None))
+
+        @contextmanager
+        def fake_db():
+            yield Conn()
+
+        app = FastAPI()
+        api.register_agent_api(app, lambda: None, lambda: None)
+        route = next(r.endpoint for r in app.routes if getattr(r, 'name', '') == 'run_agent')
+        scope = Mock()
+        scope.state = None
+        scope.principal = Mock(user_id='user-1', workspace_id='ws-1')
+
+        async def pin_same_url(url, _h):
+            return [url], {}
+
+        def run_route(cfg, status, err_bytes, fallback_ok=False):
+            captured = []
+
+            def handler(req):
+                req_json = json.loads(req.content.decode()) if req.content else {}
+                captured.append((req.url.path, req_json))
+                if len(captured) == 1:
+                    return httpx.Response(status, stream=httpx.ByteStream(err_bytes))
+                if fallback_ok:
+                    if req.url.path.endswith('/responses'):
+                        ok_body = json.dumps({
+                            'status': 'completed',
+                            'output': [{
+                                'type': 'message', 'id': 'msg_fb', 'role': 'assistant',
+                                'status': 'completed',
+                                'content': [{'type': 'output_text', 'text': 'fallback ok'}],
+                            }],
+                        }).encode()
+                    else:
+                        ok_body = json.dumps({
+                            'choices': [{'finish_reason': 'stop', 'message': {'role': 'assistant', 'content': 'fallback ok'}}],
+                        }).encode()
+                    return httpx.Response(200, stream=httpx.ByteStream(ok_body))
+                return httpx.Response(status, stream=httpx.ByteStream(err_bytes))
+
+            with patch.object(api, 'db', fake_db), \
+                    patch.object(api, '_local_ids', return_value=[note_id]), \
+                    patch.object(api, '_read_user_settings', return_value=cfg), \
+                    patch.object(api, '_require_endpoint_access'), \
+                    patch.object(api, '_select_model', return_value=cfg), \
+                    patch.object(api, '_validate_configured_provider'), \
+                    patch.object(api, '_check_sources'), \
+                    patch.object(api.read_service, 'read_note', return_value={
+                        'id': note_id, 'title': 'Title', 'body': secret_note_body, 'rev': 1}), \
+                    patch.object(api, '_pinned_targets', side_effect=pin_same_url), \
+                    patch.object(api.httpx, 'AsyncClient', side_effect=lambda **kw: client(
+                        transport=httpx.MockTransport(handler), **kw)):
+                asyncio.run(route(
+                    {'scope': 'note', 'note_id': note_id, 'prompt': 'What is in this note?',
+                     'engine': 'llm', 'lang': 'en'},
+                    {'scope': scope},
+                ))
+            return captured
+
+        route_variants = (
+            ('openai', 'https://api.openai.com/v1', 'gpt-6-tools', '/v1/responses', 'input'),
+            ('custom', 'https://example.invalid/v1', 'project-tools-v2', '/v1/chat/completions', 'messages'),
+        )
+        for kind, base, model_name, expected_path, expected_key in route_variants:
+            cfg = {'kind': kind, 'base_url': base, 'model': model_name,
+                   'api_key': '', 'reasoning_effort': None, 'config_id': None}
+            # Model ID containing "tools" with no "Model " prefix must stay 1 POST.
+            with self.subTest(route_model_id=kind):
+                model_err = json.dumps({
+                    'error': {'param': 'model', 'message': f'{model_name} is not available.'}
+                }).encode()
+                calls = run_route(cfg, 404, model_err)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0][0], expected_path)
+                self.assertIn(expected_key, calls[0][1])
+                self.assertTrue(calls[0][1].get('tools'))
+                self.assertNotIn(secret_note_body, json.dumps(calls[0][1]))
+            # Explicit tools_unsupported code makes 2 POSTs: first with tools, second tool-less.
+            for err_label, err_bytes in (
+                ('definitive_400', unsupported),
+                ('definitive_400_period', unsupported_period),
+                ('structured_tools_unsupported', structured_unsupported),
+            ):
+                with self.subTest(route_fallback=err_label, kind=kind):
+                    calls = run_route(cfg, 400, err_bytes, fallback_ok=True)
+                    self.assertEqual(len(calls), 2)
+                    self.assertEqual([c[0] for c in calls], [expected_path, expected_path])
+                    self.assertTrue(calls[0][1].get('tools'))
+                    self.assertFalse(calls[1][1].get('tools'))
+                    self.assertIn(expected_key, calls[0][1])
+                    self.assertIn(expected_key, calls[1][1])
         cross_field = json.dumps({'error': {'param': 'model', 'message': 'Invalid parameter: tools[0].strict'}}).encode()
         self.assertEqual(
             api._classify_http_error(400, cross_field, tool_payload, responses=True), 'request')
@@ -1521,36 +1630,35 @@ class AgentTools(unittest.TestCase):
             api._classify_http_error(404, missing, tool_payload, responses=True), 'model')
         # Explicit missing-model evidence beats free-text tool wording on both transports.
         ambiguous_cases = [
-            ('model_not_found_with_tools_text', 'gpt-6.2-sol',
+            ('model_not_found_with_tools_text', 'gpt-6.2-sol', 'one',
              {'error': {'param': 'model', 'message': 'Model not found. Tools are not available.'}}),
-            ('model_name_contains_tools', 'project-tools-v2',
-             {'error': {'param': 'model', 'message': 'Model project-tools-v2 is not available.'}}),
+            ('model_name_contains_tools_bare', 'gpt-6-tools', 'project-tools-v2',
+             {'error': {'param': 'model', 'message': 'project-tools-v2 is not available.'}}),
         ]
-        for label, model_name, err_obj in ambiguous_cases:
+        for label, oai_model, custom_model, err_obj in ambiguous_cases:
             raw_err = json.dumps(err_obj).encode()
-            for kind, base, path in (
-                ('openai', 'https://api.openai.com/v1', '/responses'),
-                ('custom', 'https://example.invalid/v1', '/chat/completions'),
+            for kind, base, model_name, expected_path in (
+                ('openai', 'https://api.openai.com/v1', oai_model, '/v1/responses'),
+                ('custom', 'https://example.invalid/v1', custom_model, '/v1/chat/completions'),
             ):
                 with self.subTest(ambiguous=label, kind=kind):
                     posts = []
                     cfg = {'kind': kind, 'base_url': base, 'model': model_name,
                            'api_key': '', 'reasoning_effort': None}
                     ctx = self.context()
-                    with patch.object(api, '_pinned_targets', return_value=(
-                            [httpx.URL(base + path)], {})), \
+                    with patch.object(api, '_pinned_targets', side_effect=pin_same_url), \
                             patch.object(api, '_validate_configured_provider'), \
                             patch.object(api.httpx, 'AsyncClient', side_effect=lambda **kw: client(
                                 transport=httpx.MockTransport(
                                     lambda req, b=raw_err: (
-                                        posts.append(req), httpx.Response(404, stream=httpx.ByteStream(b))
+                                        posts.append(req.url.path), httpx.Response(404, stream=httpx.ByteStream(b))
                                     )[1]
                                 ), **kw)), \
                             patch.object(api, 'db', lambda: nullcontext(object())), \
                             patch.object(api, '_check_sources'):
                         res = api._run_tool_loop(cfg, 'sys', 'question', ctx, time.monotonic() + 30, [])
                     self.assertEqual(res, (None, 'model', False))
-                    self.assertEqual(len(posts), 1)
+                    self.assertEqual(posts, [expected_path])
 
     def test_fallback_context_marks_omitted_sections_partial(self):
         nid = '00000000-0000-0000-0000-000000000009'

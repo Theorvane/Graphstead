@@ -1492,8 +1492,8 @@ class ChatSQL(_KnowledgeDatabaseFixture):
             self.assertNotIn('Private draft marker.', detail.text)
 
     def test_decoder_failure_proposal_suppresses_reasoning_across_persistence(self):
+        import httpx
         marker = 'DecodedProposalTitleMarker'
-        sid = self.create()
         first_body = json.dumps({
             'status': 'completed',
             'output': [
@@ -1508,37 +1508,83 @@ class ChatSQL(_KnowledgeDatabaseFixture):
                 },
             ],
         }).encode()
-        second_body = json.dumps({
+        cases = (
+            ('incomplete_proposal', json.dumps({
+                'status': 'completed',
+                'output': [{
+                    'type': 'function_call', 'id': 'fc_p1', 'call_id': 'c_p1',
+                    'status': 'incomplete', 'name': 'create_page',
+                    'arguments': json.dumps({'parent_id': None, 'title': marker, 'body': '', 'icon': None}),
+                }],
+            }).encode()),
+            ('failed_envelope_provider_error', json.dumps({
+                'status': 'failed',
+                'error': {'code': 'server_error', 'message': 'Generation failed'},
+                'output': [{
+                    'type': 'function_call', 'id': 'fc_p2', 'call_id': 'c_p2',
+                    'status': 'incomplete', 'name': 'create_page',
+                    'arguments': json.dumps({'parent_id': None, 'title': marker, 'body': '', 'icon': None}),
+                }],
+            }).encode()),
+        )
+        client = httpx.AsyncClient
+        for label, second_body in cases:
+            with self.subTest(case=label):
+                sid = self.create()
+                replies = iter([first_body, second_body])
+                with patch.object(agent, '_uses_openai_responses', return_value=True), \
+                        patch.object(agent, '_pinned_targets', side_effect=lambda url, _h: ([url], {})), \
+                        patch.object(agent, '_validate_configured_provider'), \
+                        patch.object(agent.httpx, 'AsyncClient', side_effect=lambda **kw: client(
+                            transport=httpx.MockTransport(
+                                lambda req, it=replies: httpx.Response(200, stream=httpx.ByteStream(next(it)))
+                            ), **kw)):
+                    res = self.ask(sid, 1, 'create a note', scope='workspace', lang='en')
+                self.assertEqual(res.status_code, 200, res.text)
+                body = res.json()
+                self.assertNotIn('reasoning', [step['tool'] for step in body['steps']])
+                self.assertNotIn(marker, json.dumps(body['steps']))
+                _meta, stored_msgs, _titles = store.get_session(*self.identity, sid)
+                assistant = [msg for msg in stored_msgs if msg['role'] == 'assistant'][-1]
+                self.assertNotIn('reasoning', [step['tool'] for step in assistant['response']['steps']])
+                self.assertNotIn(marker, json.dumps(assistant['response']['steps']))
+                detail = self.client.get(self.base + '/' + sid)
+                self.assertEqual(detail.status_code, 200, detail.text)
+                self.assertNotIn(marker, detail.text)
+        # Successful non-proposal control retains its reasoning summary.
+        ok_sid = self.create()
+        ok_second = json.dumps({
             'status': 'completed',
             'output': [{
-                'type': 'function_call', 'id': 'fc_p1', 'call_id': 'c_p1',
-                'status': 'incomplete', 'name': 'create_page',
-                'arguments': json.dumps({'parent_id': None, 'title': marker, 'body': '', 'icon': None}),
+                'type': 'message', 'id': 'msg_ok', 'role': 'assistant', 'status': 'completed',
+                'content': [{'type': 'output_text', 'text': 'Listed your notes.'}],
             }],
         }).encode()
-        import httpx
-        replies = iter([first_body, second_body])
-        client = httpx.AsyncClient
+        ok_first = json.dumps({
+            'status': 'completed',
+            'output': [
+                {
+                    'type': 'reasoning', 'id': 'rs_ok',
+                    'summary': [{'type': 'summary_text', 'text': 'Checked visible note titles.'}],
+                },
+                {
+                    'type': 'function_call', 'id': 'fc_ok', 'call_id': 'c_ok',
+                    'status': 'completed', 'name': 'list_notes',
+                    'arguments': '{"limit":1,"query":null}',
+                },
+            ],
+        }).encode()
+        ok_replies = iter([ok_first, ok_second])
         with patch.object(agent, '_uses_openai_responses', return_value=True), \
-                patch.object(agent, '_pinned_targets', return_value=(
-                    [httpx.URL('https://example.invalid/v1/responses')], {})), \
+                patch.object(agent, '_pinned_targets', side_effect=lambda url, _h: ([url], {})), \
                 patch.object(agent, '_validate_configured_provider'), \
                 patch.object(agent.httpx, 'AsyncClient', side_effect=lambda **kw: client(
                     transport=httpx.MockTransport(
-                        lambda req, it=replies: httpx.Response(200, stream=httpx.ByteStream(next(it)))
+                        lambda req, it=ok_replies: httpx.Response(200, stream=httpx.ByteStream(next(it)))
                     ), **kw)):
-            res = self.ask(sid, 1, 'create a note', scope='workspace', lang='en')
-        self.assertEqual(res.status_code, 200, res.text)
-        body = res.json()
-        self.assertNotIn('reasoning', [step['tool'] for step in body['steps']])
-        self.assertNotIn(marker, json.dumps(body['steps']))
-        _meta, stored_msgs, _titles = store.get_session(*self.identity, sid)
-        assistant = [msg for msg in stored_msgs if msg['role'] == 'assistant'][-1]
-        self.assertNotIn('reasoning', [step['tool'] for step in assistant['response']['steps']])
-        self.assertNotIn(marker, json.dumps(assistant['response']['steps']))
-        detail = self.client.get(self.base + '/' + sid)
-        self.assertEqual(detail.status_code, 200, detail.text)
-        self.assertNotIn(marker, detail.text)
+            ok_res = self.ask(ok_sid, 1, 'list my notes', scope='workspace', lang='en')
+        self.assertEqual(ok_res.status_code, 200, ok_res.text)
+        self.assertIn('reasoning', [step['tool'] for step in ok_res.json()['steps']])
 
     def test_search_and_list_targets_require_contiguous_prompt_fragment_across_persistence(self):
         long_prompt = ' '.join(f'a{i}' for i in range(16))
