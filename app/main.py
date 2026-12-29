@@ -22,6 +22,7 @@ from . import agent_api
 from . import chat_outbox
 from . import databases_api
 from . import embedding_api
+from . import voice_api
 from . import awareness_api
 from . import knowledge_service
 from . import generation_service
@@ -95,15 +96,22 @@ async def security(request,call_next):
         return Response('Unknown host',status_code=400,headers={'Cache-Control':'no-store'})
     request.state.style_nonce=secrets.token_urlsafe(24)
     response=await call_next(request)
+    microphone='(self)' if request.method=='GET' and request.url.path=='/' else '()'
     response.headers.update({
         'Content-Security-Policy':f"default-src 'self'; script-src 'self'; style-src 'self' 'nonce-{request.state.style_nonce}'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
         'Cache-Control':'no-store','Strict-Transport-Security':'max-age=31536000',
-        'Permissions-Policy':'camera=(),microphone=(),geolocation=()'})
+        'Permissions-Policy':f'camera=(),microphone={microphone},geolocation=()'})
     return response
 
 def credential_route(request):
     return request.url.path in ('/api/login','/api/signup') or request.url.path.startswith('/api/setup/')
+
+def voice_route(request):
+    return (
+        request.url.path == '/api/settings/voice'
+        or (request.url.path.startswith('/api/notes/') and request.url.path.endswith('/transcribe'))
+    )
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request,error):
@@ -115,10 +123,13 @@ async def invalid_request(request,error):
     )
     is_embedding_path = request.url.path == '/api/settings/embedding'
     is_awareness_path = request.url.path == '/api/settings/awareness'
-    if credential_route(request) or is_agent_path or is_embedding_path or is_awareness_path:
+    is_voice_path = voice_route(request)
+    if credential_route(request) or is_agent_path or is_embedding_path or is_awareness_path or is_voice_path:
         detail = (
-            'Invalid embedding settings request' if is_embedding_path else (
-                'Invalid awareness settings request' if is_awareness_path else 'Invalid authentication request'
+            'Invalid voice request' if is_voice_path else (
+                'Invalid embedding settings request' if is_embedding_path else (
+                    'Invalid awareness settings request' if is_awareness_path else 'Invalid authentication request'
+                )
             )
         )
         return JSONResponse({'detail':detail},422)
@@ -131,9 +142,11 @@ async def bad_value(r,e):
         or r.url.path.startswith('/api/agent/sessions')
     )
     safe_msg = 'Invalid authentication request' if credential_route(r) else (
-        'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
-            'Invalid awareness settings request' if r.url.path == '/api/settings/awareness' else (
-                'Invalid agent request' if is_agent_path else str(e)
+        'Invalid voice request' if voice_route(r) else (
+            'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
+                'Invalid awareness settings request' if r.url.path == '/api/settings/awareness' else (
+                    'Invalid agent request' if is_agent_path else str(e)
+                )
             )
         )
     )
@@ -552,6 +565,7 @@ from . import chat_api
 chat_api.register_chat_api(app,current,write_guard)
 databases_api.register_databases_api(app,current,write_guard)
 embedding_api.register_embedding_api(app,current,write_guard)
+voice_api.register_voice_api(app,current,write_guard)
 awareness_api.register_awareness_api(app,current,write_guard,registry=awareness_runtime.registry)
 from .trash_api import register_trash_api
 register_trash_api(app,current,write_guard)
