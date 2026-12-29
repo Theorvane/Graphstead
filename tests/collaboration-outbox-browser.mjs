@@ -1075,12 +1075,14 @@ try {
       const opEditor = "00000000-0000-4000-8000-000000000362";
       const opViewer = "00000000-0000-4000-8000-000000000363";
       const defaultGuard = c.createCollaborationFeatureGuard();
-      let awarenessConfigThrow = null;
-      try {
-        c.createCollaborationFeatureGuard({ awarenessEnabled: true });
-      } catch (error) {
-        awarenessConfigThrow = error.message;
-      }
+      const awarenessGuard = c.createCollaborationFeatureGuard({
+        offlineOutboxEnabled: true,
+        multiTabLeaseEnabled: true,
+        awarenessEnabled: true,
+      });
+      const stringAwarenessGuard = c.createCollaborationFeatureGuard({
+        awarenessEnabled: "true",
+      });
       const offCoordinator = c.makeCoordinator("e-off", {
         scope,
         replicaId: replicaOff,
@@ -1114,7 +1116,11 @@ try {
       const editorCoordinator = c.makeCoordinator("e-editor", {
         scope: scopeV,
         replicaId: replicaEditor,
-        flags: { offlineOutboxEnabled: true, multiTabLeaseEnabled: true },
+        flags: {
+          offlineOutboxEnabled: true,
+          multiTabLeaseEnabled: true,
+          awarenessEnabled: true,
+        },
       });
       await editorCoordinator.enqueue({
         operationId: opEditor,
@@ -1125,8 +1131,23 @@ try {
         replicaId: replicaEditor,
         role: "viewer",
         writable: true,
-        flags: { offlineOutboxEnabled: true, multiTabLeaseEnabled: true },
+        flags: {
+          offlineOutboxEnabled: true,
+          multiTabLeaseEnabled: true,
+          awarenessEnabled: true,
+        },
       });
+      const awarenessCoordinator = c.makeCoordinator("e-awareness-enabled", {
+        scope: scopeV,
+        replicaId: "00000000-0000-4000-8000-000000000264",
+        guard: awarenessGuard,
+      });
+      let enabledAwarenessError = null;
+      try {
+        awarenessCoordinator.publishAwareness();
+      } catch (error) {
+        enabledAwarenessError = error.message;
+      }
       const viewerRestored = await viewerCoordinator.restore();
       let viewerEnqueueError = null;
       try {
@@ -1159,9 +1180,24 @@ try {
       return {
         flags: c.DEFAULT_COLLABORATION_FLAGS,
         defaultGuardFlags: defaultGuard.flags,
-        awarenessConfigThrow,
-        canPublishOwner: defaultGuard.canPublishAwareness({ role: "owner" }),
-        canPublishViewer: defaultGuard.canPublishAwareness({ role: "viewer" }),
+        awarenessGuardFlags: awarenessGuard.flags,
+        stringAwarenessFlagEnabled: stringAwarenessGuard.flags.awarenessEnabled,
+        canPublishOwner: defaultGuard.canPublishAwareness({ role: "owner", writable: true }),
+        canPublishViewer: defaultGuard.canPublishAwareness({ role: "viewer", writable: true }),
+        canPublishEnabledOwner: awarenessGuard.canPublishAwareness({
+          role: "owner",
+          writable: true,
+        }),
+        canPublishEnabledEditor: awarenessGuard.canPublishAwareness({
+          role: "editor",
+          writable: true,
+        }),
+        canPublishEnabledViewer: awarenessGuard.canPublishAwareness({
+          role: "viewer",
+          writable: true,
+        }),
+        canPublishOmittedWritable: awarenessGuard.canPublishAwareness({ role: "owner" }),
+        enabledAwarenessError,
         offState: offCoordinator.state,
         offEnqueueError,
         offRestoreError,
@@ -1184,9 +1220,9 @@ try {
     { scope: scopeE, scopeV: scopeEV },
   );
   check("scenario e all C2 collaboration flags remain default-OFF and awareness disabled", guardChecks.flags.offlineOutboxEnabled === false && guardChecks.flags.multiTabLeaseEnabled === false && guardChecks.flags.awarenessEnabled === false && guardChecks.defaultGuardFlags.offlineOutboxEnabled === false && guardChecks.defaultGuardFlags.multiTabLeaseEnabled === false && guardChecks.defaultGuardFlags.awarenessEnabled === false && guardChecks.offState.awareness === "disabled");
-  check("scenario e awareness cannot be enabled and is blocked for owners and viewers", guardChecks.awarenessConfigThrow !== null && /Awareness \(#46\) is excluded/.test(guardChecks.awarenessConfigThrow) && guardChecks.canPublishOwner.allowed === false && guardChecks.canPublishOwner.code === "awareness_blocked" && guardChecks.canPublishViewer.allowed === false && guardChecks.canPublishViewer.code === "awareness_blocked");
+  check("scenario e awareness flag is strict boolean, default-OFF and viewer-denied while writable editors and owners are allowed", guardChecks.awarenessGuardFlags.awarenessEnabled === true && guardChecks.stringAwarenessFlagEnabled === false && guardChecks.canPublishOwner.allowed === false && guardChecks.canPublishOwner.code === "awareness_blocked" && guardChecks.canPublishViewer.allowed === false && guardChecks.canPublishViewer.code === "awareness_blocked" && guardChecks.canPublishEnabledOwner.allowed === true && guardChecks.canPublishEnabledEditor.allowed === true && guardChecks.canPublishEnabledViewer.allowed === false && guardChecks.canPublishEnabledViewer.code === "awareness_blocked" && guardChecks.canPublishOmittedWritable.allowed === false && guardChecks.canPublishOmittedWritable.code === "write_forbidden");
   check("scenario e default-OFF coordinator blocks writes, restore and flush with zero sends", /feature_disabled/.test(guardChecks.offEnqueueError || "") && /disabled by default/.test(guardChecks.offRestoreError || "") && guardChecks.offFlush.skippedReason === "feature_disabled" && guardChecks.offFlush.flushedCount === 0 && guardChecks.offSent === 0 && guardChecks.offRecord === null);
-  check("scenario e coordinator awareness publish always throws awareness_blocked", /awareness_blocked/.test(guardChecks.offAwarenessError || "") && /awareness_blocked/.test(guardChecks.viewerAwarenessError || "") && /awareness_blocked/.test(guardChecks.editorAwarenessError || ""));
+  check("scenario e coordinator awareness publish always throws awareness_blocked including with the flag enabled", /awareness_blocked/.test(guardChecks.offAwarenessError || "") && /awareness_blocked/.test(guardChecks.viewerAwarenessError || "") && /awareness_blocked/.test(guardChecks.editorAwarenessError || "") && /awareness_blocked/.test(guardChecks.enabledAwarenessError || ""));
   check("scenario e viewer cannot enqueue writes, flush pending bytes or publish presence", guardChecks.viewerRestored.writable === false && guardChecks.viewerRestored.awareness === "disabled" && /read_only_viewer/.test(guardChecks.viewerEnqueueError || "") && guardChecks.viewerFlush.skippedReason === "not_writable" && guardChecks.viewerFlush.flushedCount === 0 && guardChecks.viewerSent === 0 && guardChecks.editorStateAwareness === "disabled" && guardChecks.viewerStateAwareness === "disabled");
   check("scenario e viewer denied write leaves durable editor queue intact in real IndexedDB", guardChecks.viewerRecordEntries === 1 && guardChecks.viewerRecordStatus === "pending");
   recordScenario("e-default-off-viewer-awareness", beforeE);
