@@ -41,11 +41,42 @@ def graph():
     return GraphDatabase.driver('bolt://' + os.getenv('GRAPH_HOST', 'graph') + ':7687', auth=('neo4j', os.environ['GRAPH_PASSWORD']), connection_timeout=3, connection_acquisition_timeout=3, max_transaction_retry_time=3)
 def s3(config=None):
     return boto3.client('s3', endpoint_url=os.environ['S3_ENDPOINT'], aws_access_key_id='wiki', aws_secret_access_key=os.environ['S3_PASSWORD'], region_name='us-east-1', config=config)
-def embed(text, query=False, model_version=None, profile=None):
-    return embed_many([text], model_version=model_version, profile=profile)[0]
-def embed_many(texts, model_version=None, profile=None):
+def embed(text, query=False, model_version=None, profile=None, *, workspace_id=None, generation_id=None, sources=None, connection=None):
+    return embed_many([text], model_version=model_version, profile=profile, workspace_id=workspace_id,
+                      generation_id=generation_id, sources=sources, connection=connection, query=query)[0]
+def embed_many(texts, model_version=None, profile=None, *, workspace_id=None, generation_id=None, sources=None, connection=None, query=False):
+    if workspace_id is not None:
+        from . import embedding_provider
+        if connection is not None:
+            external, external_model = embedding_provider.workspace_model_version(connection, str(workspace_id))
+        else:
+            with db() as c:
+                external, external_model = embedding_provider.workspace_model_version(c, str(workspace_id))
+        if external:
+            if query:
+                from ..llm.security import raise_security_error
+                raise_security_error('consent')
+            if model_version is not None and model_version != external_model:
+                from ..llm.security import raise_security_error
+                raise_security_error('configuration')
+            if not sources:
+                from ..llm.security import raise_security_error
+                raise_security_error('consent')
+            return embedding_provider.embed_workspace_texts(
+                str(workspace_id), texts, sources=sources,
+                connection_factory=db, generation_id=generation_id,
+            )
     return run_embeddings(texts, os.getenv('MODEL_CACHE','/models'), expected=model_version, profile=profile)
 def vector(v):
     return '[' + ','.join(str(float(x)) for x in v) + ']'
-def embedding_version(profile=None):
+def embedding_version(profile=None, *, workspace_id=None, connection=None):
+    if workspace_id is not None:
+        from . import embedding_provider
+        if connection is not None:
+            external, external_model = embedding_provider.workspace_model_version(connection, str(workspace_id))
+        else:
+            with db() as c:
+                external, external_model = embedding_provider.workspace_model_version(c, str(workspace_id))
+        if external:
+            return external_model
     return fingerprint(os.getenv('MODEL_CACHE','/models'),profile)

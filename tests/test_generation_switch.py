@@ -89,6 +89,8 @@ class _GenerationConnection:
             return _Result({'?column?': 1})
         if normalized.startswith('SET LOCAL '):
             return _Result()
+        if normalized.startswith('SELECT * FROM embedding_settings WHERE workspace_id='):
+            return _Result(None)
         if normalized.startswith(('INSERT ', 'UPDATE ', 'DELETE ', 'DROP ', 'CREATE ', 'ALTER ')):
             self._db.mutations.append(normalized)
         if 'SELECT 1 FROM app_users WHERE id=%s AND NOT disabled' in normalized:
@@ -209,8 +211,8 @@ class GenerationSwitchUnitTests(unittest.TestCase):
         published = []
 
         def handler(conn, sql, args):
-            if sql.startswith('SELECT status,batch_size FROM index_generations'):
-                return _Result({'status': 'building', 'batch_size': 32})
+            if sql.startswith('SELECT status,batch_size,model_version FROM index_generations'):
+                return _Result({'status': 'building', 'batch_size': 32, 'model_version': None})
             if sql.startswith('SELECT * FROM index_generations WHERE id=%s'):
                 return _Result({
                     'id': self.gid, 'workspace_id': DEFAULT, 'model_version': 'fingerprint-v1',
@@ -247,8 +249,8 @@ class GenerationSwitchUnitTests(unittest.TestCase):
         state = {'status': 'building'}
 
         def handler(conn, sql, args):
-            if sql.startswith('SELECT status,batch_size FROM index_generations'):
-                return _Result({'status': 'building', 'batch_size': 32})
+            if sql.startswith('SELECT status,batch_size,model_version FROM index_generations'):
+                return _Result({'status': 'building', 'batch_size': 32, 'model_version': None})
             if sql.startswith('SELECT * FROM index_generations WHERE id=%s'):
                 return _Result({
                     'id': self.gid, 'workspace_id': DEFAULT, 'model_version': 'fingerprint-v1',

@@ -6,6 +6,8 @@ from .store import db, embedding_version
 from . import index_generations as generations
 from .workspace_migration import POLICY_LOCK
 from .infra.embedding_runtime import batch_size
+from .infra import embedding_provider as provider
+from .llm.security import SecurityError
 
 
 def authorize(scope, c):
@@ -23,6 +25,14 @@ def queue_sources(c, wid):
       ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,error=NULL,next_try=now()''', (wid,))
 
 
+def _external_model_for(c, wid):
+    try:
+        external, model = provider.workspace_model_version(c, wid)
+    except SecurityError:
+        raise HTTPException(503, 'embedding_settings_unreadable') from None
+    return model if external else None
+
+
 def status(scope):
     # Authenticate and sample the policy epoch without holding POLICY_LOCK
     # during local model fingerprint I/O.
@@ -32,8 +42,14 @@ def status(scope):
         c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
         authorize(scope, c)
         policy_version = version(c)
-    try: local_models = {str(profile):embedding_version(profile=profile) for profile in (8,16,32)}
-    except (OSError, RuntimeError): local_models = {}
+        external_model = _external_model_for(c, scope.principal.workspace_id)
+    if external_model is not None:
+        local_models = {}
+        candidate_model = external_model
+    else:
+        try: local_models = {str(profile):embedding_version(profile=profile) for profile in (8,16,32)}
+        except (OSError, RuntimeError): local_models = {}
+        candidate_model = None
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
@@ -41,6 +57,8 @@ def status(scope):
         authorize(scope, c)
         if version(c) != policy_version: raise HTTPException(409, 'Access changed; retry request')
         wid = scope.principal.workspace_id
+        if _external_model_for(c, wid) != external_model:
+            raise HTTPException(409, 'Access changed; retry request')
         current = generations.active(c, wid)
         readable = scope.ids(c)
         rows = c.execute('''SELECT g.id,g.model_version,g.batch_size,g.status,g.created,g.published,
@@ -49,6 +67,7 @@ def status(scope):
           WHERE g.workspace_id=%s GROUP BY g.id ORDER BY g.created''', (readable,wid)).fetchall()
         authorize(scope, c); scope.stamp(c)
         return {'active': current['id'] if current else None, 'generations': rows, 'local_model_versions': local_models,
+                'candidate_model_version': candidate_model,
                 'limits': {'generations': generations.MAX_GENERATIONS, 'notes': generations.MAX_NOTES, 'source_bytes': generations.MAX_BYTES}}
 
 
@@ -60,26 +79,39 @@ def control(body, scope):
     requested_profile = body.get('batch_size')
     # SQL-only preflight determines the model profile before local file I/O.
     profile = None
+    model = None
+    needs_local_model = False
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
         c.execute('SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,))
         authorize(scope, c)
         policy_version = version(c)
+        external_model = _external_model_for(c, wid)
         if action == 'build':
             try: profile = batch_size(requested_profile)
             except RuntimeError: profile = None
+            if external_model is not None:
+                model = external_model
+            else:
+                needs_local_model = True
         elif action in ('publish', 'rollback'):
             try: candidate = str(generations.UUID(str(body.get('generation_id'))))
             except ValueError: candidate = None
             if candidate is not None:
                 expected = 'building' if action == 'publish' else 'retired'
-                selected = c.execute('SELECT status,batch_size FROM index_generations WHERE id=%s AND workspace_id=%s',
+                selected = c.execute('SELECT status,batch_size,model_version FROM index_generations WHERE id=%s AND workspace_id=%s',
                                      (candidate, wid)).fetchone()
                 if selected and selected['status'] == expected:
                     profile = selected['batch_size']
+                    selected_model = selected.get('model_version') if hasattr(selected, 'get') else selected['model_version']
+                    if provider.is_external_generation_model(selected_model):
+                        model = external_model if external_model == selected_model else None
+                    else:
+                        needs_local_model = True
     # Local model asset hashing must never run under ExclusiveLock(POLICY_LOCK).
-    model = embedding_version(profile=profile) if profile is not None else None
+    if needs_local_model and profile is not None:
+        model = embedding_version(profile=profile)
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")

@@ -549,3 +549,80 @@ ALTER TABLE knowledge_adoption_confirmations
   );
 INSERT INTO schema_migrations(version) VALUES (38) ON CONFLICT DO NOTHING;
 """)
+    if 39 not in done:
+        c.execute("""
+SELECT pg_advisory_xact_lock(1737001);
+CREATE TABLE IF NOT EXISTS embedding_approvals(
+  id uuid PRIMARY KEY,
+  destination_url text NOT NULL UNIQUE
+    CHECK(destination_url LIKE 'https://%/v1/embeddings'
+          AND destination_url NOT LIKE '%?%' AND destination_url NOT LIKE '%#%'
+          AND destination_url NOT LIKE '%@%' AND destination_url NOT LIKE '% %'),
+  provider text NOT NULL CHECK(provider ~ '^[a-z0-9][a-z0-9._-]{1,63}$' AND provider<>'minilm'),
+  model text NOT NULL CHECK(model ~ '^[A-Za-z0-9_./:-]{1,128}$'),
+  tokenizer_sha256 text NOT NULL CHECK(tokenizer_sha256 ~ '^[0-9a-f]{64}$'),
+  policy_version bigint NOT NULL DEFAULT 1 CHECK(policy_version > 0),
+  approved boolean NOT NULL DEFAULT false,
+  expires_at timestamptz NOT NULL DEFAULT (now() + interval '1 day'),
+  revoked_at timestamptz,
+  requests_per_minute int NOT NULL DEFAULT 60 CHECK(requests_per_minute > 0),
+  bytes_per_day bigint NOT NULL DEFAULT 10485760 CHECK(bytes_per_day > 0),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE embedding_settings
+  ADD COLUMN IF NOT EXISTS approval_id uuid REFERENCES embedding_approvals(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS config_version bigint NOT NULL DEFAULT 1 CHECK(config_version > 0);
+CREATE TABLE IF NOT EXISTS embedding_consents(
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  note_id uuid NOT NULL,
+  revision bigint NOT NULL CHECK(revision > 0),
+  content_sha256 text NOT NULL CHECK(content_sha256 ~ '^[0-9a-f]{64}$'),
+  approval_id uuid NOT NULL REFERENCES embedding_approvals(id),
+  model text NOT NULL CHECK(model ~ '^[A-Za-z0-9_./:-]{1,128}$'),
+  policy_version bigint NOT NULL CHECK(policy_version > 0),
+  config_version bigint NOT NULL CHECK(config_version > 0),
+  consent_version bigint NOT NULL CHECK(consent_version > 0),
+  granted_by uuid NOT NULL REFERENCES app_users(id) ON DELETE RESTRICT,
+  explicit_confirmation text NOT NULL
+    CHECK(explicit_confirmation IN ('ALLOW_SOURCE_EGRESS','REVOKE_SOURCE_EGRESS')),
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY(workspace_id,note_id,consent_version),
+  FOREIGN KEY(workspace_id,note_id) REFERENCES notes(workspace_id,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS embedding_consents_note
+  ON embedding_consents(workspace_id,note_id,consent_version DESC);
+CREATE TABLE IF NOT EXISTS embedding_egress_events(
+  id uuid PRIMARY KEY,
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  approval_id uuid REFERENCES embedding_approvals(id) ON DELETE SET NULL,
+  source_ids uuid[] NOT NULL DEFAULT '{}',
+  policy_version bigint NOT NULL CHECK(policy_version > 0),
+  consent_version bigint CHECK(consent_version IS NULL OR consent_version > 0),
+  bytes bigint NOT NULL CHECK(bytes >= 0),
+  at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  outcome text NOT NULL CHECK(outcome IN ('reserved','allow','error','deny')),
+  reason text NOT NULL CHECK(reason ~ '^[a-z0-9_]{1,64}$')
+);
+CREATE INDEX IF NOT EXISTS embedding_egress_events_quota
+  ON embedding_egress_events(workspace_id,approval_id,at DESC);
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed' AND tgrelid='embedding_approvals'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed BEFORE INSERT OR UPDATE OR DELETE ON embedding_approvals
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed' AND tgrelid='embedding_consents'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed BEFORE INSERT OR UPDATE OR DELETE ON embedding_consents
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+END $$;
+INSERT INTO schema_migrations(version) VALUES (39) ON CONFLICT DO NOTHING;
+""")
