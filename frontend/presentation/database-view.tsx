@@ -85,6 +85,7 @@ type MutationResult = {
   dbRev?: number;
 };
 type SaveState = {
+  pageRowId?: string;
   state: "idle" | "saving" | "saved" | "rejected" | "refresh-failed";
   message?: string;
 };
@@ -2056,8 +2057,11 @@ export function DatabaseView({
   const [linkStatus, setLinkStatus] = useState<Record<string, { noteId: string } | "unavailable">>(
     {},
   );
-  const [linkWarning, setLinkWarning] = useState<string | null>(null);
-  const [createPageError, setCreatePageError] = useState<string | null>(null);
+  const [pageFeedback, setPageFeedback] = useState<{
+    rowId: string;
+    message: string;
+    warning?: boolean;
+  } | null>(null);
   const [createPageBusy, setCreatePageBusy] = useState(false);
   const [openPageBusy, setOpenPageBusy] = useState(false);
   const pendingCellsRef = useRef(new Set<string>());
@@ -3025,19 +3029,18 @@ export function DatabaseView({
     : null;
   const inspectorRow = liveInspectorRow ?? inspectorSnapshot;
   const effectiveInspectorRow = inspectorRow;
+  const showSaveState =
+    saveState.state !== "idle" &&
+    (!saveState.pageRowId || !inspectorRowId || saveState.pageRowId === inspectorRowId);
 
   function openInspector(row: DatabaseRow) {
     setInspectorRowId(row.id);
     setInspectorSnapshot(row);
     setInspectorTitle(row.title);
-    setLinkWarning(null);
-    setCreatePageError(null);
   }
   function closeInspector() {
     setInspectorRowId(null);
     setInspectorSnapshot(null);
-    setLinkWarning(null);
-    setCreatePageError(null);
   }
   useEffect(() => {
     if (inspectorRow) setInspectorTitle(inspectorRow.title);
@@ -3071,24 +3074,34 @@ export function DatabaseView({
     return results.every(Boolean);
   }
 
+  function reportPageFailure(row: DatabaseRow, message: string, warning = false) {
+    setPageFeedback({ rowId: row.id, message, warning });
+    setSaveState({ state: "rejected", pageRowId: row.id, message: `${row.title} — ${message}` });
+  }
+
   async function openLinkedPage(row: DatabaseRow) {
     if (openPageBusy || createPageBusy) return;
+    setPageFeedback(null);
+    if (saveState.pageRowId) setSaveState({ state: "idle" });
     if (conflict !== null) {
-      setCreatePageError(t("database.conflictDescription"));
+      setPageFeedback({ rowId: row.id, message: t("database.conflictDescription") });
       return;
     }
     if (getLinkStatus(row) === "unavailable") {
-      setLinkWarning(t("database.linkedPageUnavailable"));
+      setPageFeedback({
+        rowId: row.id,
+        message: t("database.linkedPageUnavailable"),
+        warning: true,
+      });
       return;
     }
     const origin = captureRowPageOrigin(() => conflictRef.current !== null);
     setOpenPageBusy(true);
-    setCreatePageError(null);
     try {
       const flushed = await flushPendingForRow(row.id);
       if (!isRowPageOriginCurrent(origin)) return;
       if (!flushed) {
-        setCreatePageError(t("database.pendingEditsBlocked"));
+        setPageFeedback({ rowId: row.id, message: t("database.pendingEditsBlocked") });
         return;
       }
       const settled = await Promise.allSettled([...inflightRef.current]);
@@ -3110,7 +3123,7 @@ export function DatabaseView({
         }
       }
       if (failedMessage) {
-        setCreatePageError(failedMessage);
+        setPageFeedback({ rowId: row.id, message: failedMessage });
         return;
       }
       const latest = resolveRow(row.id) ?? row;
@@ -3119,15 +3132,17 @@ export function DatabaseView({
         latest.note_id ?? row.note_id ?? (link && link !== "unavailable" ? link.noteId : null);
       if (!noteId) {
         setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
-        setLinkWarning(t("database.linkedPageUnavailable"));
+        setPageFeedback({
+          rowId: row.id,
+          message: t("database.linkedPageUnavailable"),
+          warning: true,
+        });
         return;
       }
       await onOpenRowPage(noteId, origin);
     } catch (error) {
       if (!isRowPageOriginCurrent(origin)) return;
-      const message = dbErrorText(error);
-      setCreatePageError(message);
-      setSaveState({ state: "rejected", message });
+      reportPageFailure(row, dbErrorText(error));
     } finally {
       setOpenPageBusy(false);
     }
@@ -3135,25 +3150,28 @@ export function DatabaseView({
 
   async function createLinkedPage(row: DatabaseRow) {
     if (!canEdit) return;
+    setPageFeedback(null);
+    if (saveState.pageRowId) setSaveState({ state: "idle" });
     if (conflict !== null) {
-      setCreatePageError(t("database.conflictDescription"));
+      setPageFeedback({ rowId: row.id, message: t("database.conflictDescription") });
       return;
     }
     const check = titleValidation(inspectorTitle);
     if (!check.ok) {
-      setCreatePageError(titleErrorMessage);
+      setPageFeedback({
+        rowId: row.id,
+        message: titleErrorMessage ?? t("database.titleInvalidEmpty"),
+      });
       return;
     }
     const origin = captureRowPageOrigin(() => conflictRef.current !== null);
     let pageLinked = false;
     setCreatePageBusy(true);
-    setCreatePageError(null);
-    setLinkWarning(null);
     try {
       const flushed = await flushPendingForRow(row.id);
       if (!isRowPageOriginCurrent(origin)) return;
       if (!flushed) {
-        setCreatePageError(t("database.pendingEditsBlocked"));
+        setPageFeedback({ rowId: row.id, message: t("database.pendingEditsBlocked") });
         return;
       }
       const settled = await Promise.allSettled([...inflightRef.current]);
@@ -3175,12 +3193,15 @@ export function DatabaseView({
         }
       }
       if (failedMessage) {
-        setCreatePageError(failedMessage);
+        setPageFeedback({ rowId: row.id, message: failedMessage });
         return;
       }
       const latest = resolveRow(row.id) ?? row;
       if (!titleValidation(latest.title).ok) {
-        setCreatePageError(titleErrorMessage ?? t("database.titleInvalidEmpty"));
+        setPageFeedback({
+          rowId: row.id,
+          message: titleErrorMessage ?? t("database.titleInvalidEmpty"),
+        });
         return;
       }
       setSaveState({ state: "saving", message: t("database.savingState") });
@@ -3207,22 +3228,18 @@ export function DatabaseView({
     } catch (error) {
       if (!isRowPageOriginCurrent(origin)) return;
       if (pageLinked) {
-        const message = t("database.linkedPageOpenFailed", { message: dbErrorText(error) });
-        setCreatePageError(message);
-        setSaveState({ state: "rejected", message });
+        reportPageFailure(row, t("database.linkedPageOpenFailed", { message: dbErrorText(error) }));
         return;
       }
       const raw = rawError(error);
       if (errorStatus(error) === 409 && raw === "linked_page_unavailable") {
         setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
-        setLinkWarning(t("database.linkedPageUnavailable"));
-        setSaveState({ state: "rejected", message: t("database.linkedPageUnavailable") });
+        reportPageFailure(row, t("database.linkedPageUnavailable"), true);
       } else if (isConflict(error)) {
         handleConflict(error);
-        setCreatePageError(dbErrorText(error));
+        setPageFeedback({ rowId: row.id, message: dbErrorText(error) });
       } else {
-        setCreatePageError(dbErrorText(error));
-        setSaveState({ state: "rejected", message: dbErrorText(error) });
+        reportPageFailure(row, dbErrorText(error));
       }
     } finally {
       setCreatePageBusy(false);
@@ -4108,7 +4125,7 @@ export function DatabaseView({
         </div>
         {database.description && <p className="db-description">{database.description}</p>}
         {!canEdit && <p className="db-readonly-notice">{t("database.readOnlyNotice")}</p>}
-        {(saveState.state !== "idle" || conflict) && (
+        {(showSaveState || conflict) && (
           <div className="db-status-bar">
             <div
               className={`db-save-state ${conflict ? "rejected" : saveState.state}`}
@@ -5470,14 +5487,12 @@ export function DatabaseView({
                         )}
                       </>
                     )}
-                  {linkWarning && (
-                    <div className="db-link-warning" role="alert">
-                      {linkWarning}
-                    </div>
-                  )}
-                  {createPageError && (
-                    <div className="db-inline-error" role="alert">
-                      {createPageError}
+                  {pageFeedback?.rowId === effectiveInspectorRow.id && (
+                    <div
+                      className={pageFeedback.warning ? "db-link-warning" : "db-inline-error"}
+                      role="alert"
+                    >
+                      {pageFeedback.message}
                     </div>
                   )}
                 </div>

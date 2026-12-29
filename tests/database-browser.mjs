@@ -4997,6 +4997,63 @@ try {
   }
 
   for (const action of ["open", "create"]) {
+    await scenario(`linked navigation ${action} 503 stays with its inspector row`, async () => {
+      await withPage(browser, {}, async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        const create = action === "create";
+        const rowId = create ? "r2" : "r1";
+        const target = create ? "n-new-1" : "n-linked";
+        const note = `**/api/notes/${target}`;
+        const gate = Promise.withResolvers();
+        await page.route(
+          note,
+          async (route) => {
+            await gate.promise;
+            return route.fulfill({ status: 503, json: { detail: "Temporary note failure" } });
+          },
+          { times: 1 },
+        );
+
+        const rowButton = l(`tr[data-row-id="${rowId}"] .db-row-open-btn`);
+        await rowButton.click();
+        const started = page.waitForRequest(note);
+        await l(".db-inspector")
+          .getByText(create ? "Create wiki page" : "Open linked page", { exact: true })
+          .click();
+        await started;
+        await page.keyboard.press("Escape");
+        await l(".db-inspector").waitFor({ state: "hidden" });
+        await l('tr[data-row-id="r3"] .db-row-open-btn').click();
+        const other = l('.db-inspector[data-row-id="r3"]');
+        await other.waitFor();
+        const response = page.waitForResponse(note);
+        gate.resolve();
+        assert.equal((await response).status(), 503);
+        await other.locator(".db-create-page-btn:enabled").waitFor();
+        assert.equal(await other.locator(".db-link-status").getAttribute("data-link-status"), "none");
+        assert.doesNotMatch(await other.innerText(), /Temporary note failure|Page linked/);
+        assert.equal(await other.locator(".db-inline-error").count(), 0);
+        assert.equal(await l(".db-save-state.rejected").count(), 0);
+
+        await page.keyboard.press("Escape");
+        await other.waitFor({ state: "hidden" });
+        const status = await l(".db-save-state.rejected").innerText();
+        assert.ok(status.startsWith(fixture.row("db1", rowId).title));
+        await rowButton.click();
+        const error = l(".db-inspector .db-inline-error");
+        await error.waitFor();
+        assert.match(await error.innerText(), /Temporary note failure/);
+        if (create) assert.match(await error.innerText(), /Page linked/);
+        await l(".db-inspector").getByText("Open linked page").click();
+        await page.waitForURL((u) => u.searchParams.get("note") === target);
+        assert.equal(
+          fixture.mutations.filter((m) => m.path.endsWith("/open-page")).length,
+          create ? 1 : 0,
+        );
+      });
+    });
+
     for (const failure of ["refresh conflict", "note 503"]) {
       await scenario(`linked navigation ${action} ${failure}`, async () => {
         await withPage(browser, {}, async ({ page, fixture, helpers }) => {
