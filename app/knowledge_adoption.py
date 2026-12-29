@@ -1,9 +1,10 @@
 """Server-side confirmed derived-artifact adoption with durable idempotency.
 
-Not mounted on HTTP routes; existing adoption-404 handlers remain intact.
-Default-OFF behind ``KNOWLEDGE_ADOPTION_ENABLED=1`` for isolated fixtures.
-Writes commit atomically with a server-side confirmation receipt bound to the
-actor, target note, artifact, reviewed digest, and expected target revision.
+Mounted on guarded HTTP routes in ``app/main.py``; default-OFF unless both
+``KNOWLEDGE_ADOPTION_ENABLED=1`` and ``DERIVED_ARTIFACTS_ENABLED=1``. Writes
+commit atomically with a live audience/declassification review and a durable
+confirmation receipt bound to the actor, target note, artifact, reviewed
+digests, expected target revision, and restricted source snapshot.
 """
 from __future__ import annotations
 
@@ -19,6 +20,7 @@ from psycopg import errors
 from psycopg.types.json import Jsonb
 
 from .access import version
+from .adoption_audience import review_adoption_audience
 from .chunking import sections
 from .domain.knowledge import identity
 from .knowledge_artifacts import (
@@ -42,6 +44,8 @@ from .store import (
 from .workspace_migration import POLICY_LOCK
 
 ADOPTION_ENABLED_ENV = 'KNOWLEDGE_ADOPTION_ENABLED'
+DERIVED_ARTIFACTS_ENV = 'DERIVED_ARTIFACTS_ENABLED'
+CONFIRMATION_SCHEMA = 'adoption-confirmation-v2'
 MAX_SOURCES = 64
 MAX_PAYLOAD_BYTES = 65536
 MAX_SECTIONS = 64
@@ -52,10 +56,12 @@ _CONFIRM_KEYS = frozenset({
     'canonical_target_note_id',
     'expected_revision',
     'confirmation_digest',
+    'audience_diff_digest',
     'mode',
     'human_confirmed',
     'auto_apply',
     'modify_manual_annotations',
+    'declassification_confirmed',
 })
 _PREVIEW_KEYS = frozenset({
     'derived_artifact_id',
@@ -100,7 +106,12 @@ class _Authoritative:
     preserves_bom: bool
     line_ending: str
     ends_with_newline: bool
+    proposal_digest: str
     confirmation_digest: str
+    audience_diff_digest: str
+    declassification_required: bool
+    audience_diff: dict
+    audience_snapshot: dict
 
 
 def _raise_detached(error: DerivedArtifactError) -> None:
@@ -114,7 +125,10 @@ def _raise_detached(error: DerivedArtifactError) -> None:
 
 
 def _require_enabled() -> None:
-    if os.getenv(ADOPTION_ENABLED_ENV) != '1':
+    if (
+        os.getenv(ADOPTION_ENABLED_ENV) != '1'
+        or os.getenv(DERIVED_ARTIFACTS_ENV) != '1'
+    ):
         _raise_detached(AdoptionUnavailableError())
 
 
@@ -175,16 +189,21 @@ def _parse_confirm(body: object) -> dict:
     if set(body) - _CONFIRM_KEYS:
         _invalid('Exact adoption confirmation fields required')
     missing = _CONFIRM_KEYS - set(body)
-    if missing & {'confirmation_digest', 'expected_revision'}:
-        _invalid('Explicit confirmation_digest and expected_revision are required')
+    if missing & {'confirmation_digest', 'expected_revision', 'audience_diff_digest'}:
+        _invalid('Explicit confirmation_digest, audience_diff_digest and expected_revision are required')
     if missing:
         _invalid('Exact adoption confirmation fields required')
     parsed = _parse_common(body, _CONFIRM_KEYS)
     digest = body['confirmation_digest']
     if type(digest) is not str or not digest.strip():
-        _invalid('Explicit confirmation_digest and expected_revision are required')
+        _invalid('Explicit confirmation_digest, audience_diff_digest and expected_revision are required')
     if not _SHA256_RE.fullmatch(digest):
         _invalid('Invalid confirmation_digest')
+    audience_digest = body['audience_diff_digest']
+    if type(audience_digest) is not str or not _SHA256_RE.fullmatch(audience_digest):
+        _invalid('Invalid audience_diff_digest')
+    if type(body['declassification_confirmed']) is not bool:
+        _invalid('Invalid declassification_confirmed')
     if body['human_confirmed'] is not True or type(body['human_confirmed']) is not bool:
         _raise_detached(
             AdoptionPolicyError(
@@ -212,9 +231,11 @@ def _parse_confirm(body: object) -> dict:
         )
     parsed.update({
         'confirmation_digest': digest,
+        'audience_diff_digest': audience_digest,
         'human_confirmed': True,
         'auto_apply': False,
         'modify_manual_annotations': False,
+        'declassification_confirmed': body['declassification_confirmed'],
     })
     return parsed
 
@@ -228,6 +249,18 @@ def _transaction(scope, *, write: bool):
             c.execute('SELECT pg_advisory_xact_lock' + ('' if write else '_shared') + '(%s)', (POLICY_LOCK,))
             scope.authenticate(c)
             scope.member(c)
+            member = c.execute(
+                'SELECT role FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                (scope.principal.workspace_id, scope.principal.user_id),
+            ).fetchone()
+            if not member or member['role'] not in ('owner', 'editor'):
+                _raise_detached(
+                    AdoptionPolicyError(
+                        'write_denied',
+                        'Workspace editor or owner role is required',
+                        status_code=403,
+                    )
+                )
             yield c
             scope.stamp(c)
     except (DerivedArtifactError, HTTPException):
@@ -274,6 +307,14 @@ def _replay_result(c, scope, prior, request_hash: str) -> dict:
         _denied('Adoption permission denied')
     if str(prior['target_note_id']) not in set(scope.ids(c, 'write')):
         _denied('Adoption permission denied')
+    if prior['audience_diff_digest'] is None or prior['audience_snapshot'] is None:
+        _raise_detached(
+            AdoptionPolicyError(
+                'precondition_stale',
+                'Legacy adoption receipt cannot be replayed; renewed confirmation required',
+                status_code=409,
+            )
+        )
     if prior['status'] != 'committed':
         _raise_detached(
             AdoptionServiceError('adoption_service_unavailable', 'Adoption service unavailable', status_code=503)
@@ -440,7 +481,15 @@ def _load_authoritative(
     )
     target_body_sha256 = exact_utf8_sha256(target_body)
     access_version = version(c)
-    confirmation_digest = _compute_proposal_digest(
+    review = review_adoption_audience(
+        c,
+        scope=scope,
+        workspace_id=wid,
+        artifact_id=aid,
+        artifact_version=artifact_version,
+        target_note_id=target_id,
+    )
+    proposal_digest = _compute_proposal_digest(
         workspace_id=wid,
         derived_artifact_id=aid,
         derived_artifact_version=artifact_version,
@@ -464,6 +513,14 @@ def _load_authoritative(
         automatic_write_allowed=False,
         source_preconditions=tuple(preconditions),
     )
+    confirmation_digest = canonical_json_sha256({
+        'schema_version': CONFIRMATION_SCHEMA,
+        'proposal_digest': proposal_digest,
+        'audience_diff_digest': review.digest,
+        'declassification_required': review.declassification_required,
+        'actor_user_id': scope.principal.user_id,
+        'workspace_id': wid,
+    })
     return _Authoritative(
         workspace_id=wid,
         artifact_id=aid,
@@ -486,7 +543,12 @@ def _load_authoritative(
         preserves_bom=preserves_bom,
         line_ending=line_ending,
         ends_with_newline=ends_with_newline,
+        proposal_digest=proposal_digest,
         confirmation_digest=confirmation_digest,
+        audience_diff_digest=review.digest,
+        declassification_required=review.declassification_required,
+        audience_diff=review.summary,
+        audience_snapshot=review.snapshot,
     )
 
 
@@ -523,11 +585,49 @@ def _proposal_dict(snapshot: _Authoritative) -> dict:
         'manual_annotations_untouched': True,
         'requires_human_confirmation': True,
         'automatic_write_allowed': False,
-        'sharing_policy_gate_pending': True,
+        'sharing_policy_gate_pending': False,
         'execution_status': 'confirmation_gated',
-        'proposal_digest': snapshot.confirmation_digest,
+        'proposal_digest': snapshot.proposal_digest,
         'confirmation_digest': snapshot.confirmation_digest,
+        'audience_diff_digest': snapshot.audience_diff_digest,
+        'declassification_required': snapshot.declassification_required,
+        'audience_diff': snapshot.audience_diff,
     }
+
+
+def _verify_confirmation(snapshot: _Authoritative, parsed: dict) -> None:
+    if not hmac.compare_digest(snapshot.confirmation_digest, parsed['confirmation_digest']):
+        _raise_detached(
+            AdoptionPolicyError(
+                'confirmation_digest_mismatch',
+                'Confirmation digest does not match reviewed proposal',
+                status_code=409,
+            )
+        )
+    if not hmac.compare_digest(snapshot.audience_diff_digest, parsed['audience_diff_digest']):
+        _raise_detached(
+            AdoptionPolicyError(
+                'confirmation_digest_mismatch',
+                'Reviewed audience does not match the current proposal',
+                status_code=409,
+            )
+        )
+    if snapshot.declassification_required and not parsed['declassification_confirmed']:
+        _raise_detached(
+            AdoptionPolicyError(
+                'human_confirmation_required',
+                'Explicit declassification confirmation is required',
+                status_code=409,
+            )
+        )
+    if not snapshot.declassification_required and parsed['declassification_confirmed']:
+        _raise_detached(
+            AdoptionPolicyError(
+                'confirmation_digest_mismatch',
+                'Declassification confirmation does not match the reviewed audience',
+                status_code=409,
+            )
+        )
 
 
 def preview(body: dict, scope) -> dict:
@@ -556,14 +656,7 @@ def confirm(body: dict, scope) -> dict:
             if prior is not None:
                 return _replay_result(c, scope, prior, request_hash)
             snapshot = _load_authoritative(c, scope, parsed)
-            if not hmac.compare_digest(snapshot.confirmation_digest, parsed['confirmation_digest']):
-                _raise_detached(
-                    AdoptionPolicyError(
-                        'confirmation_digest_mismatch',
-                        'Confirmation digest does not match reviewed proposal',
-                        status_code=409,
-                    )
-                )
+            _verify_confirmation(snapshot, parsed)
             try:
                 _validate_note_input(snapshot.target_title, snapshot.proposed_body)
             except ValueError:
@@ -586,14 +679,7 @@ def confirm(body: dict, scope) -> dict:
                 applied = False
             else:
                 locked = _load_authoritative(c, scope, parsed)
-                if not hmac.compare_digest(locked.confirmation_digest, parsed['confirmation_digest']):
-                    _raise_detached(
-                        AdoptionPolicyError(
-                            'confirmation_digest_mismatch',
-                            'Confirmation digest does not match reviewed proposal',
-                            status_code=409,
-                        )
-                    )
+                _verify_confirmation(locked, parsed)
                 if (locked != snapshot or locked.proposed_body_sha256 != snapshot.proposed_body_sha256):
                     _stale('Adoption preconditions changed; renewed preview required')
                 if c.execute(
@@ -624,8 +710,11 @@ def confirm(body: dict, scope) -> dict:
                 result = {
                     'status': 'committed',
                     'execution_status': 'committed',
-                    'proposal_digest': snapshot.confirmation_digest,
+                    'proposal_digest': snapshot.proposal_digest,
                     'confirmation_digest': snapshot.confirmation_digest,
+                    'audience_diff_digest': snapshot.audience_diff_digest,
+                    'declassification_required': snapshot.declassification_required,
+                    'declassification_confirmed': parsed['declassification_confirmed'],
                     'target_note_id': snapshot.target_note_id,
                     'derived_artifact_id': snapshot.artifact_id,
                     'derived_artifact_version': snapshot.artifact_version,
@@ -637,8 +726,9 @@ def confirm(body: dict, scope) -> dict:
                     '''INSERT INTO knowledge_adoption_confirmations(
                          workspace_id,user_id,target_note_id,derived_artifact_id,
                          derived_artifact_version,confirmation_digest,expected_revision,
-                         mode,request_sha256,status,result,committed_revision)
-                       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'committed',%s,%s)''',
+                         mode,request_sha256,status,result,committed_revision,
+                         declassification_confirmed,audience_diff_digest,audience_snapshot)
+                       VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,'committed',%s,%s,%s,%s,%s)''',
                     (
                         snapshot.workspace_id,
                         scope.principal.user_id,
@@ -651,6 +741,9 @@ def confirm(body: dict, scope) -> dict:
                         request_hash,
                         Jsonb(result),
                         new_revision,
+                        parsed['declassification_confirmed'],
+                        snapshot.audience_diff_digest,
+                        Jsonb(snapshot.audience_snapshot),
                     ),
                 )
                 applied = True

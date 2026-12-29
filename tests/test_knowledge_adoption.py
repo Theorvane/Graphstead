@@ -5,16 +5,29 @@ network, hosted service, or live deployment access. S3 is an in-memory fixture.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
+import hashlib
+import importlib.util
+import json
 import os
+from pathlib import Path
+import secrets
+import sys
 import threading
 import traceback
 import unittest
 import uuid
 from unittest.mock import patch
 
+import httpx
+from fastapi.staticfiles import StaticFiles
+from psycopg.errors import CheckViolation
+
+from app import access
 from app import artifact_service as artifacts
 from app import knowledge_adoption as adoption
+from app import owner_setup
 from app import store
 from app.access import AccessScope
 from app.chunking import sections
@@ -39,10 +52,14 @@ class _AdoptionFixture(fixture._KnowledgeDatabaseFixture):
         super().setUp()
         self.patches.enter_context(patch.object(artifacts, 'db', self.db))
         self.patches.enter_context(patch.object(adoption, 'db', self.db))
+        self._audience_by_confirmation = {}
 
     @contextlib.contextmanager
     def enabled(self):
-        with patch.dict(os.environ, {adoption.ADOPTION_ENABLED_ENV: '1'}):
+        with patch.dict(os.environ, {
+            adoption.ADOPTION_ENABLED_ENV: '1',
+            adoption.DERIVED_ARTIFACTS_ENV: '1',
+        }):
             yield
 
     def provenance(self, note_id=None):
@@ -83,6 +100,169 @@ class _AdoptionFixture(fixture._KnowledgeDatabaseFixture):
             c.execute("INSERT INTO workspace_members VALUES(%s,%s,'editor')", (DEFAULT, editor_id))
         return editor_id, AccessScope(Principal(editor_id, DEFAULT))
 
+    @contextlib.contextmanager
+    def flags(self, knowledge, derived):
+        env = {}
+        if knowledge is not None:
+            env[adoption.ADOPTION_ENABLED_ENV] = knowledge
+        if derived is not None:
+            env[adoption.DERIVED_ARTIFACTS_ENV] = derived
+        with patch.dict(os.environ, env, clear=False):
+            if knowledge is None:
+                os.environ.pop(adoption.ADOPTION_ENABLED_ENV, None)
+            if derived is None:
+                os.environ.pop(adoption.DERIVED_ARTIFACTS_ENV, None)
+            yield
+
+    def add_user(self, role=None, username=None, display_name=''):
+        uid = str(uuid.uuid4())
+        username = username or ('adoption-user-' + uid[:8])
+        with self.db() as c:
+            c.execute(
+                'INSERT INTO app_users(id,username,display_name) VALUES(%s,%s,%s)',
+                (uid, username, display_name),
+            )
+            if role is not None:
+                c.execute('INSERT INTO workspace_members VALUES(%s,%s,%s)', (DEFAULT, uid, role))
+        return uid
+
+    def add_group(self, user_ids, name='Adoption Group'):
+        gid = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                'INSERT INTO workspace_groups VALUES(%s,%s,%s)',
+                (gid, DEFAULT, name + '-' + gid[:8]),
+            )
+            for uid in user_ids:
+                c.execute('INSERT INTO group_members VALUES(%s,%s,%s)', (DEFAULT, gid, uid))
+        return gid
+
+    def grant_note(self, note_id, kind, subject_id):
+        with self.db() as c:
+            c.execute(
+                'INSERT INTO note_grants VALUES(%s,%s,%s) ON CONFLICT DO NOTHING',
+                (note_id, kind, subject_id),
+            )
+
+    def share_note(self, note_id, user_id, role='viewer'):
+        with self.db() as c:
+            c.execute(
+                '''INSERT INTO note_shares(note_id,user_id,role,created_by)
+                   VALUES(%s,%s,%s,%s)
+                   ON CONFLICT(note_id,user_id) DO UPDATE SET role=excluded.role''',
+                (note_id, user_id, role, OWNER),
+            )
+
+    def restrict_note(self, note_id, restricted=True):
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=%s WHERE id=%s', (restricted, note_id))
+
+    def add_share_link(
+        self,
+        *,
+        scope_type='note',
+        note_id=None,
+        access_mode='public_read',
+        role='viewer',
+        expires_days=None,
+    ):
+        lid = str(uuid.uuid4())
+        token = secrets.token_urlsafe(24)
+        with self.db() as c:
+            if expires_days is None:
+                c.execute(
+                    '''INSERT INTO share_links(
+                         id,token,scope_type,workspace_id,note_id,access_mode,role,expires,created_by)
+                       VALUES(%s,%s,%s,%s,%s,%s,%s,NULL,%s)''',
+                    (lid, token, scope_type, DEFAULT, note_id, access_mode, role, OWNER),
+                )
+            else:
+                c.execute(
+                    '''INSERT INTO share_links(
+                         id,token,scope_type,workspace_id,note_id,access_mode,role,expires,created_by)
+                       VALUES(%s,%s,%s,%s,%s,%s,%s,
+                         clock_timestamp()+make_interval(days=>%s),%s)''',
+                    (lid, token, scope_type, DEFAULT, note_id, access_mode, role, expires_days, OWNER),
+                )
+        return {'id': lid, 'token': token}
+
+    def set_link_expiry(self, link_id, days):
+        with self.db() as c:
+            c.execute(
+                'UPDATE share_links SET expires=clock_timestamp()+make_interval(days=>%s) WHERE id=%s',
+                (days, link_id),
+            )
+
+    def add_mcp_token(
+        self,
+        issuer_id,
+        *,
+        note_ids=None,
+        scopes=('read',),
+        scope_type='notes',
+        expires_hours=1,
+        revoked=False,
+    ):
+        tid = str(uuid.uuid4())
+        raw = secrets.token_urlsafe(24)
+        token_hash = hashlib.sha256(raw.encode()).hexdigest()
+        with self.db() as c:
+            c.execute(
+                '''INSERT INTO mcp_tokens(
+                     id,label,token_hash,note_ids,scopes,expires,revoked,
+                     workspace_id,issuer_id,scope_type)
+                   VALUES(%s,'fixture-token',%s,%s::uuid[],%s::text[],
+                     clock_timestamp()+make_interval(hours=>%s),
+                     %s,%s,%s,%s)''',
+                (
+                    tid, token_hash, [str(n) for n in (note_ids or [])], list(scopes),
+                    expires_hours, revoked, DEFAULT, issuer_id, scope_type,
+                ),
+            )
+        return {'id': tid, 'token_hash': token_hash, 'token': raw}
+
+    def http_fixture(self):
+        name = 'app._knowledge_adoption_http_fixture'
+        spec = importlib.util.spec_from_file_location(
+            name, Path(store.__file__).parent / 'main.py'
+        )
+        module = importlib.util.module_from_spec(spec)
+
+        class NoStaticDirectoryCheck(StaticFiles):
+            def __init__(self, *args, **kwargs):
+                kwargs['check_dir'] = False
+                super().__init__(*args, **kwargs)
+
+        with (
+            patch.dict(os.environ, {'ORIGIN': 'https://fixture.invalid'}),
+            patch.object(owner_setup, 'environment_hash', return_value=None),
+            patch('fastapi.staticfiles.StaticFiles', NoStaticDirectoryCheck),
+        ):
+            sys.modules[name] = module
+            try:
+                spec.loader.exec_module(module)
+            finally:
+                sys.modules.pop(name, None)
+        self.patches.enter_context(patch.object(module, 'db', self.db))
+        self.patches.enter_context(patch.object(access, 'db', side_effect=lambda: self.db().connection))
+        return module
+
+    def create_session(self, user_id=OWNER, origin='https://fixture.invalid'):
+        raw_cookie = 'synthetic-cookie-' + uuid.uuid4().hex
+        csrf = 'synthetic-csrf-' + uuid.uuid4().hex
+        token_hash = hashlib.sha256(raw_cookie.encode()).hexdigest()
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO sessions(token,csrf,expires,user_id) "
+                "VALUES(%s,%s,clock_timestamp()+interval '1 hour',%s)",
+                (token_hash, csrf, user_id),
+            )
+        return {
+            'Origin': origin,
+            'Cookie': '__Host-wiki=' + raw_cookie,
+            'X-CSRF': csrf,
+        }
+
     def preview_body(self, artifact_id, target_id, expected_revision=1, mode='append', version=1):
         return {
             'derived_artifact_id': artifact_id,
@@ -92,25 +272,46 @@ class _AdoptionFixture(fixture._KnowledgeDatabaseFixture):
             'mode': mode,
         }
 
-    def confirm_body(self, artifact_id, target_id, digest, expected_revision=1, mode='append', version=1):
+    def confirm_body(
+        self,
+        artifact_id,
+        target_id,
+        digest,
+        expected_revision=1,
+        mode='append',
+        version=1,
+        audience_diff_digest=None,
+        declassification_confirmed=False,
+    ):
+        if audience_diff_digest is None:
+            audience_diff_digest = self._audience_by_confirmation.get(digest, 'b' * 64)
         return {
             'derived_artifact_id': artifact_id,
             'derived_artifact_version': version,
             'canonical_target_note_id': target_id,
             'expected_revision': expected_revision,
             'confirmation_digest': digest,
+            'audience_diff_digest': audience_diff_digest,
             'mode': mode,
             'human_confirmed': True,
             'auto_apply': False,
             'modify_manual_annotations': False,
+            'declassification_confirmed': declassification_confirmed,
         }
 
-    def preview_digest(self, artifact_id, target_id, expected_revision=1, mode='append', version=1, scope=None):
+    def preview_proposal(self, artifact_id, target_id, expected_revision=1, mode='append', version=1, scope=None):
         result = adoption.preview(
             self.preview_body(artifact_id, target_id, expected_revision, mode, version),
             scope or self.scope,
         )
-        return result['proposal']['confirmation_digest']
+        proposal = result['proposal']
+        self._audience_by_confirmation[proposal['confirmation_digest']] = proposal['audience_diff_digest']
+        return proposal
+
+    def preview_digest(self, artifact_id, target_id, expected_revision=1, mode='append', version=1, scope=None):
+        return self.preview_proposal(
+            artifact_id, target_id, expected_revision, mode, version, scope,
+        )['confirmation_digest']
 
     def snapshot(self):
         with self.db() as c:
@@ -221,14 +422,28 @@ class KnowledgeAdoptionService(_AdoptionFixture):
         objects_before = dict(self.objects)
         preview_body = self.preview_body(artifact['id'], target, 1)
         confirm_body = self.confirm_body(artifact['id'], target, 'a' * 64, 1)
-        off_values = (None, '', '0', 'true', 'yes', ' 1 ')
+        off_values = (None, '', '0', 'true', 'yes', ' 1 ', '2')
+        combinations = [
+            (knowledge, derived)
+            for knowledge in off_values
+            for derived in off_values
+            if not (knowledge == '1' and derived == '1')
+        ]
+        combinations += [('1', value) for value in off_values]
+        combinations += [(value, '1') for value in off_values]
         with patch.object(adoption, 'db', side_effect=AssertionError('database touched while disabled')):
-            for value in off_values:
-                with self.subTest(value=value):
-                    env = {} if value is None else {adoption.ADOPTION_ENABLED_ENV: value}
+            for knowledge, derived in combinations:
+                with self.subTest(knowledge=knowledge, derived=derived):
+                    env = {}
+                    if knowledge is not None:
+                        env[adoption.ADOPTION_ENABLED_ENV] = knowledge
+                    if derived is not None:
+                        env[adoption.DERIVED_ARTIFACTS_ENV] = derived
                     with patch.dict(os.environ, env, clear=False):
-                        if value is None:
+                        if knowledge is None:
                             os.environ.pop(adoption.ADOPTION_ENABLED_ENV, None)
+                        if derived is None:
+                            os.environ.pop(adoption.DERIVED_ARTIFACTS_ENV, None)
                         for fn, body in ((adoption.preview, preview_body), (adoption.confirm, confirm_body)):
                             with self.assertRaises(AdoptionUnavailableError) as caught:
                                 fn(body, self.scope)
@@ -246,7 +461,7 @@ class KnowledgeAdoptionService(_AdoptionFixture):
         objects_before = dict(self.objects)
         base = self.confirm_body(artifact['id'], target, 'a' * 64, 1)
         cases = []
-        for field in ('confirmation_digest', 'expected_revision'):
+        for field in ('confirmation_digest', 'expected_revision', 'audience_diff_digest', 'declassification_confirmed'):
             missing = dict(base)
             missing.pop(field)
             cases.append(missing)
@@ -263,6 +478,13 @@ class KnowledgeAdoptionService(_AdoptionFixture):
             ('expected_revision', 0),
             ('expected_revision', True),
             ('expected_revision', '1'),
+            ('audience_diff_digest', ''),
+            ('audience_diff_digest', 'A' * 64),
+            ('audience_diff_digest', 'a' * 63),
+            ('audience_diff_digest', None),
+            ('declassification_confirmed', 'true'),
+            ('declassification_confirmed', 1),
+            ('declassification_confirmed', None),
         ):
             invalid = dict(base)
             invalid[field] = value
@@ -405,9 +627,22 @@ class KnowledgeAdoptionService(_AdoptionFixture):
         with self.enabled():
             preview = adoption.preview(self.preview_body(artifact['id'], target, 1), self.scope)
             proposal = preview['proposal']
+            self._audience_by_confirmation[proposal['confirmation_digest']] = proposal['audience_diff_digest']
             digest = proposal['confirmation_digest']
-            self.assertEqual(digest, proposal['proposal_digest'])
+            self.assertNotEqual(digest, proposal['proposal_digest'])
             self.assertEqual(len(digest), 64)
+            self.assertEqual(len(proposal['proposal_digest']), 64)
+            self.assertEqual(len(proposal['audience_diff_digest']), 64)
+            self.assertFalse(proposal['sharing_policy_gate_pending'])
+            self.assertFalse(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff'], {
+                'source_common_readers': 1,
+                'target_readers': 1,
+                'added_readers': 0,
+                'added_editors': 0,
+                'added_link_scopes': [],
+                'public_read': False,
+            })
             self.assertEqual(proposal['expected_revision'], 1)
             self.assertEqual(proposal['expected_target_revision'], 1)
             self.assertEqual(proposal['expected_manual_annotations_rev'], 7)
@@ -446,8 +681,11 @@ class KnowledgeAdoptionService(_AdoptionFixture):
             self.assertEqual(result, {
                 'status': 'committed',
                 'execution_status': 'committed',
-                'proposal_digest': digest,
+                'proposal_digest': proposal['proposal_digest'],
                 'confirmation_digest': digest,
+                'audience_diff_digest': proposal['audience_diff_digest'],
+                'declassification_required': False,
+                'declassification_confirmed': False,
                 'target_note_id': target,
                 'derived_artifact_id': artifact['id'],
                 'derived_artifact_version': 1,
@@ -493,6 +731,11 @@ class KnowledgeAdoptionService(_AdoptionFixture):
             self.assertEqual(receipt['status'], 'committed')
             self.assertEqual(receipt['committed_revision'], 2)
             self.assertEqual(receipt['result'], result)
+            self.assertEqual(receipt['declassification_confirmed'], False)
+            self.assertEqual(receipt['audience_diff_digest'], proposal['audience_diff_digest'])
+            self.assertIsInstance(receipt['audience_snapshot'], dict)
+            self.assertEqual(receipt['audience_snapshot']['schema_version'], 'adoption-audience-v1')
+            self.assertEqual(receipt['audience_snapshot']['source_note_ids'], [self.nid])
             self.assertEqual(len(receipt['request_sha256']), 64)
             self.assertIsNotNone(receipt['created_at'])
             self.assertIsNotNone(receipt['committed_at'])
@@ -540,6 +783,8 @@ class KnowledgeAdoptionService(_AdoptionFixture):
             for field, value in (
                 ('mode', 'replace_body'),
                 ('derived_artifact_version', 2),
+                ('audience_diff_digest', 'c' * 64),
+                ('declassification_confirmed', True),
             ):
                 with self.subTest(field=field):
                     conflicting = dict(body)
@@ -821,6 +1066,913 @@ class KnowledgeAdoptionService(_AdoptionFixture):
             with patch.object(adoption, 'upload_note_object', side_effect=checked_upload):
                 result = adoption.confirm(body, self.scope)
         self.assertEqual(result['revision'], 2)
+
+
+
+class KnowledgeAdoptionMigration38(_AdoptionFixture):
+    def _insert_legacy(self, c, target, artifact_id, digest='d' * 64):
+        c.execute(
+            '''INSERT INTO knowledge_adoption_confirmations(
+                 workspace_id,user_id,target_note_id,derived_artifact_id,
+                 derived_artifact_version,confirmation_digest,expected_revision,
+                 mode,request_sha256,status,result,committed_revision)
+               VALUES(%s,%s,%s,%s,1,%s,1,'append',%s,'committed',%s::jsonb,2)''',
+            (DEFAULT, OWNER, target, artifact_id, digest, 'e' * 64, '{"status":"committed"}'),
+        )
+
+    def test_migration_38_fresh_upgrade_from_37_legacy_pair_and_idempotent_repeat(self):
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        legacy_digest = 'd' * 64
+        with self.db() as c:
+            self.assertEqual(
+                c.execute(
+                    'SELECT count(*) AS n FROM schema_migrations WHERE version=38'
+                ).fetchone()['n'],
+                1,
+            )
+            columns = {
+                row['column_name']
+                for row in c.execute(
+                    '''SELECT column_name FROM information_schema.columns
+                       WHERE table_schema=%s AND table_name='knowledge_adoption_confirmations' ''',
+                    (self.schema,),
+                ).fetchall()
+            }
+            self.assertTrue({
+                'declassification_confirmed',
+                'audience_diff_digest',
+                'audience_snapshot',
+            } <= columns)
+        # Simulate a migration-37 database retaining a legacy receipt.
+        with self.db() as c:
+            c.execute('DELETE FROM schema_migrations WHERE version=38')
+            c.execute(
+                'ALTER TABLE knowledge_adoption_confirmations '
+                'DROP CONSTRAINT IF EXISTS knowledge_adoption_confirmations_audience_pair_check'
+            )
+            c.execute(
+                'ALTER TABLE knowledge_adoption_confirmations '
+                'DROP CONSTRAINT IF EXISTS knowledge_adoption_confirmations_declassification_check'
+            )
+            c.execute(
+                'ALTER TABLE knowledge_adoption_confirmations '
+                'DROP COLUMN IF EXISTS declassification_confirmed, '
+                'DROP COLUMN IF EXISTS audience_diff_digest, '
+                'DROP COLUMN IF EXISTS audience_snapshot'
+            )
+            self._insert_legacy(c, target, artifact['id'], legacy_digest)
+        with self.db() as c:
+            migrate(c)
+            migrate(c)
+        with self.db() as c:
+            self.assertEqual(
+                c.execute(
+                    'SELECT count(*) AS n FROM schema_migrations WHERE version=38'
+                ).fetchone()['n'],
+                1,
+            )
+            row = c.execute(
+                'SELECT * FROM knowledge_adoption_confirmations WHERE target_note_id=%s',
+                (target,),
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertFalse(row['declassification_confirmed'])
+            self.assertIsNone(row['audience_diff_digest'])
+            self.assertIsNone(row['audience_snapshot'])
+        # Repeat DDL while the marker is absent remains idempotent.
+        with self.db() as c:
+            c.execute('DELETE FROM schema_migrations WHERE version=38')
+        with self.db() as c:
+            migrate(c)
+            migrate(c)
+        with self.db() as c:
+            self.assertEqual(
+                c.execute(
+                    'SELECT count(*) AS n FROM schema_migrations WHERE version=38'
+                ).fetchone()['n'],
+                1,
+            )
+            row = c.execute(
+                'SELECT * FROM knowledge_adoption_confirmations WHERE target_note_id=%s',
+                (target,),
+            ).fetchone()
+            self.assertFalse(row['declassification_confirmed'])
+            self.assertIsNone(row['audience_diff_digest'])
+            self.assertIsNone(row['audience_snapshot'])
+        # Database constraints reject unpaired new receipts or mismatched bits.
+        base_columns = (
+            'workspace_id,user_id,target_note_id,derived_artifact_id,'
+            'derived_artifact_version,confirmation_digest,expected_revision,'
+            'mode,request_sha256,status,result,committed_revision,'
+            'declassification_confirmed,audience_diff_digest,audience_snapshot'
+        )
+        bad_pair = (
+            f'''INSERT INTO knowledge_adoption_confirmations({base_columns})
+                VALUES(%s,%s,%s,%s,1,%s,1,'append',%s,'committed','{{}}'::jsonb,2,
+                  false,%s,NULL)''',
+            (DEFAULT, OWNER, target, artifact['id'], '1' * 64, 'e' * 64, 'a' * 64),
+        )
+        with self.assertRaises(CheckViolation):
+            with self.db() as c:
+                c.execute(*bad_pair)
+        bad_bits_false = (
+            f'''INSERT INTO knowledge_adoption_confirmations({base_columns})
+                VALUES(%s,%s,%s,%s,1,%s,1,'append',%s,'committed','{{}}'::jsonb,2,
+                  false,%s,%s::jsonb)''',
+            (
+                DEFAULT, OWNER, target, artifact['id'], '2' * 64, 'e' * 64,
+                'b' * 64, '{"declassification_required":true}',
+            ),
+        )
+        with self.assertRaises(CheckViolation):
+            with self.db() as c:
+                c.execute(*bad_bits_false)
+        bad_bits_true = (
+            f'''INSERT INTO knowledge_adoption_confirmations({base_columns})
+                VALUES(%s,%s,%s,%s,1,%s,1,'append',%s,'committed','{{}}'::jsonb,2,
+                  true,%s,%s::jsonb)''',
+            (
+                DEFAULT, OWNER, target, artifact['id'], '3' * 64, 'e' * 64,
+                'c' * 64, '{"declassification_required":false}',
+            ),
+        )
+        with self.assertRaises(CheckViolation):
+            with self.db() as c:
+                c.execute(*bad_bits_true)
+        # Legacy NULL-pair receipts fail closed on replay and never mutate.
+        with self.enabled():
+            before = self.snapshot()
+            objects_before = dict(self.objects)
+            body = self.confirm_body(
+                artifact['id'], target, legacy_digest, 1,
+                audience_diff_digest='f' * 64,
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertEqual(caught.exception.code, 'precondition_stale')
+            self.assert_detached(caught.exception)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.objects, objects_before)
+            rows = self.snapshot()['confirmations']
+            self.assertEqual(len(rows), 1)
+            self.assertIsNone(rows[0]['audience_diff_digest'])
+            self.assertIsNone(rows[0]['audience_snapshot'])
+
+
+class KnowledgeAdoptionAudience(_AdoptionFixture):
+    def test_same_unrestricted_target_is_not_declassification(self):
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertFalse(proposal['sharing_policy_gate_pending'])
+            self.assertFalse(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff'], {
+                'source_common_readers': 1,
+                'target_readers': 1,
+                'added_readers': 0,
+                'added_editors': 0,
+                'added_link_scopes': [],
+                'public_read': False,
+            })
+            result = adoption.confirm(
+                self.confirm_body(artifact['id'], target, proposal['confirmation_digest'], 1),
+                self.scope,
+            )
+            self.assertEqual(result['revision'], 2)
+            self.assertFalse(result['declassification_required'])
+
+    def test_direct_share_broader_unchecked_409_then_checked_persists_audit(self):
+        outsider = self.add_user(
+            role=None,
+            username='outsider-direct@example.invalid',
+            display_name='Outsider Direct',
+        )
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        self.share_note(target, outsider, 'viewer')
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff'], {
+                'source_common_readers': 1,
+                'target_readers': 2,
+                'added_readers': 1,
+                'added_editors': 0,
+                'added_link_scopes': [],
+                'public_read': False,
+            })
+            before = self.snapshot()
+            objects_before = dict(self.objects)
+            denied = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(denied, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertEqual(caught.exception.code, 'human_confirmation_required')
+            self.assert_detached(caught.exception)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.objects, objects_before)
+            accepted = dict(denied, declassification_confirmed=True)
+            result = adoption.confirm(accepted, self.scope)
+            self.assertEqual(result['revision'], 2)
+            self.assertTrue(result['declassification_required'])
+            self.assertTrue(result['declassification_confirmed'])
+            self.assertEqual(result['audience_diff_digest'], proposal['audience_diff_digest'])
+        with self.db() as c:
+            rows = c.execute('SELECT * FROM knowledge_adoption_confirmations').fetchall()
+            self.assertEqual(len(rows), 1)
+            receipt = rows[0]
+            self.assertTrue(receipt['declassification_confirmed'])
+            self.assertEqual(receipt['audience_diff_digest'], proposal['audience_diff_digest'])
+            snapshot = receipt['audience_snapshot']
+            self.assertEqual(snapshot['added_reader_ids'], [outsider])
+            self.assertEqual(snapshot['added_channels'], [])
+            self.assertEqual(snapshot['source_note_ids'], [self.nid])
+            self.assertTrue(snapshot['declassification_required'])
+
+    def test_role_widening_without_new_readers_requires_confirmation(self):
+        viewer = self.add_user(role='viewer', username='role-viewer@example.invalid')
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        self.share_note(target, viewer, 'editor')
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff'], {
+                'source_common_readers': 2,
+                'target_readers': 2,
+                'added_readers': 0,
+                'added_editors': 1,
+                'added_link_scopes': [],
+                'public_read': False,
+            })
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            result = adoption.confirm(dict(body, declassification_confirmed=True), self.scope)
+            self.assertEqual(result['revision'], 2)
+            self.assertTrue(result['declassification_required'])
+
+    def test_parent_restriction_and_group_narrower_target_do_not_widen(self):
+        editor = self.add_user(role='editor', username='narrow-editor@example.invalid')
+        self.add_user(role='viewer', username='narrow-viewer@example.invalid')
+        artifact = self.publish_artifact()
+        parent = store.save('Restricted Parent', '# Parent', scope=self.scope)
+        self.restrict_note(parent)
+        group = self.add_group([editor], name='Parent access')
+        self.grant_note(parent, 'group', group)
+        target = store.save(
+            'Narrow Target', '# Narrow target', scope=self.scope, parent_id=parent,
+        )
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertFalse(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff'], {
+                'source_common_readers': 3,
+                'target_readers': 2,
+                'added_readers': 0,
+                'added_editors': 0,
+                'added_link_scopes': [],
+                'public_read': False,
+            })
+            result = adoption.confirm(
+                self.confirm_body(
+                    artifact['id'], target, proposal['confirmation_digest'], 1,
+                    audience_diff_digest=proposal['audience_diff_digest'],
+                    declassification_confirmed=False,
+                ),
+                self.scope,
+            )
+            self.assertEqual(result['revision'], 2)
+            self.assertFalse(result['declassification_required'])
+
+    def test_group_broader_target_adds_reader(self):
+        editor = self.add_user(role='editor', username='group-editor@example.invalid')
+        self.add_user(role='viewer', username='group-viewer@example.invalid')
+        group = self.add_group([editor], name='Source group')
+        self.restrict_note(self.nid)
+        self.grant_note(self.nid, 'group', group)
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff'], {
+                'source_common_readers': 2,
+                'target_readers': 3,
+                'added_readers': 1,
+                'added_editors': 0,
+                'added_link_scopes': [],
+                'public_read': False,
+            })
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            result = adoption.confirm(dict(body, declassification_confirmed=True), self.scope)
+            self.assertEqual(result['revision'], 2)
+
+    def test_workspace_public_link_common_and_restricted_source_added_channel(self):
+        self.add_share_link(
+            scope_type='workspace', access_mode='public_read', role='viewer', expires_days=30,
+        )
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertFalse(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff'], {
+                'source_common_readers': 1,
+                'target_readers': 1,
+                'added_readers': 0,
+                'added_editors': 0,
+                'added_link_scopes': [],
+                'public_read': True,
+            })
+            adoption.confirm(
+                self.confirm_body(
+                    artifact['id'], target, proposal['confirmation_digest'], 1,
+                    audience_diff_digest=proposal['audience_diff_digest'],
+                    declassification_confirmed=False,
+                ),
+                self.scope,
+            )
+
+    def test_restricted_source_workspace_public_link_exposes_target_channel_only(self):
+        self.restrict_note(self.nid)
+        self.add_share_link(
+            scope_type='workspace', access_mode='public_read', role='viewer', expires_days=30,
+        )
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff']['added_readers'], 0)
+            self.assertEqual(proposal['audience_diff']['added_editors'], 0)
+            self.assertTrue(proposal['audience_diff']['public_read'])
+            self.assertEqual(len(proposal['audience_diff']['added_link_scopes']), 1)
+            label = proposal['audience_diff']['added_link_scopes'][0]
+            self.assertEqual(label['kind'], 'share_link')
+            self.assertEqual(label['scope_type'], 'workspace')
+            self.assertEqual(label['access_mode'], 'public_read')
+            self.assertEqual(label['role'], 'viewer')
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            result = adoption.confirm(dict(body, declassification_confirmed=True), self.scope)
+            self.assertEqual(result['revision'], 2)
+
+    def test_different_bearer_links_and_expiry_boundary_are_added_channels(self):
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        source_link = self.add_share_link(
+            scope_type='note', note_id=self.nid, access_mode='public_read',
+            role='viewer', expires_days=5,
+        )
+        target_link = self.add_share_link(
+            scope_type='note', note_id=target, access_mode='public_read',
+            role='viewer', expires_days=10,
+        )
+        with self.enabled():
+            first = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(first['declassification_required'])
+            self.assertEqual(first['audience_diff']['added_readers'], 0)
+            self.assertEqual(first['audience_diff']['added_editors'], 0)
+            self.assertEqual(len(first['audience_diff']['added_link_scopes']), 1)
+            first_label = first['audience_diff']['added_link_scopes'][0]
+            self.assertEqual(first_label['scope_type'], 'note')
+            self.assertEqual(first_label['access_mode'], 'public_read')
+            self.assertIsNotNone(first_label['expires'])
+            rendered = json.dumps(first['audience_diff'], sort_keys=True)
+            self.assertNotIn(source_link['token'], rendered)
+            self.assertNotIn(target_link['token'], rendered)
+            self.assertNotIn(target_link['id'], rendered)
+            self.set_link_expiry(target_link['id'], 60)
+            second = self.preview_proposal(artifact['id'], target, 1)
+            self.assertNotEqual(first['audience_diff_digest'], second['audience_diff_digest'])
+            second_label = second['audience_diff']['added_link_scopes'][0]
+            self.assertNotEqual(first_label['expires'], second_label['expires'])
+            # Old preview cannot confirm after expiry boundary moves.
+            stale_body = self.confirm_body(
+                artifact['id'], target, first['confirmation_digest'], 1,
+                audience_diff_digest=first['audience_diff_digest'],
+                declassification_confirmed=True,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(stale_body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+
+    def test_note_invite_exposes_channel_until_redeemed(self):
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        self.add_share_link(
+            scope_type='note', note_id=target, access_mode='invite', role='editor',
+            expires_days=14,
+        )
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            self.assertFalse(proposal['audience_diff']['public_read'])
+            self.assertEqual(len(proposal['audience_diff']['added_link_scopes']), 1)
+            label = proposal['audience_diff']['added_link_scopes'][0]
+            self.assertEqual(label['kind'], 'share_link')
+            self.assertEqual(label['scope_type'], 'note')
+            self.assertEqual(label['access_mode'], 'invite')
+            self.assertEqual(label['role'], 'editor')
+            self.assertIsNotNone(label['expires'])
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            adoption.confirm(dict(body, declassification_confirmed=True), self.scope)
+            # Redemption turns the invite into a direct human share on recompute.
+            redeemed = self.add_user(role='viewer', username='redeemed-invite@example.invalid')
+            self.share_note(target, redeemed, 'editor')
+            renewed = self.preview_proposal(artifact['id'], target, 2)
+            self.assertTrue(renewed['declassification_required'])
+            self.assertEqual(renewed['audience_diff']['added_readers'], 0)
+            self.assertEqual(renewed['audience_diff']['added_editors'], 1)
+
+    def test_mcp_delegation_channel_and_issuer_bound(self):
+        viewer = self.add_user(role='viewer', username='mcp-issuer-viewer@example.invalid')
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        token = self.add_mcp_token(
+            viewer, note_ids=[target], scopes=('read',), scope_type='notes', expires_hours=2,
+        )
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff']['added_readers'], 0)
+            self.assertEqual(proposal['audience_diff']['added_editors'], 0)
+            self.assertEqual(len(proposal['audience_diff']['added_link_scopes']), 1)
+            label = proposal['audience_diff']['added_link_scopes'][0]
+            self.assertEqual(label['kind'], 'mcp_delegation')
+            self.assertEqual(label['scope_type'], 'notes')
+            self.assertEqual(label['role'], 'viewer')
+            self.assertIsNotNone(label['expires'])
+            rendered = json.dumps(proposal, sort_keys=True)
+            self.assertNotIn(token['token'], rendered)
+            self.assertNotIn(token['token_hash'], rendered)
+            self.assertNotIn(token['id'], rendered)
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            adoption.confirm(dict(body, declassification_confirmed=True), self.scope)
+
+    def test_mcp_delegation_bounded_by_live_issuer_access(self):
+        editor = self.add_user(role='editor', username='bounded-editor@example.invalid')
+        viewer = self.add_user(role='viewer', username='bounded-viewer@example.invalid')
+        self.restrict_note(self.nid)
+        self.grant_note(self.nid, 'user', editor)
+        artifact = self.publish_artifact()
+        target = store.save('Bounded Target', '# Bounded', scope=self.scope)
+        self.restrict_note(target)
+        self.grant_note(target, 'user', editor)
+        # Viewer issuer cannot read either restricted note, so its tokens cover none.
+        self.add_mcp_token(
+            viewer, note_ids=[target], scopes=('read',), scope_type='notes', expires_hours=2,
+        )
+        self.add_mcp_token(
+            viewer, scopes=('read',), scope_type='workspace', expires_hours=2,
+        )
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertFalse(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff']['added_link_scopes'], [])
+            # Editor issuer can read both restricted notes; a workspace token covers both.
+            self.add_mcp_token(
+                editor, scopes=('read',), scope_type='workspace', expires_hours=2,
+            )
+            common = self.preview_proposal(artifact['id'], target, 1)
+            self.assertFalse(common['declassification_required'])
+            self.assertEqual(common['audience_diff']['added_link_scopes'], [])
+
+    def test_mixed_indirect_transitive_sources_intersection(self):
+        editor_id = self.add_user(role='editor', username='mixed-editor@example.invalid')
+        viewer_id = self.add_user(role='viewer', username='mixed-viewer@example.invalid')
+        editor = AccessScope(Principal(editor_id, DEFAULT))
+        leaf_a = store.save('Mixed Leaf A', '# Leaf A\nA', scope=self.scope)
+        leaf_b = store.save('Mixed Leaf B', '# Leaf B\nB', scope=self.scope)
+        self.restrict_note(leaf_a)
+        self.grant_note(leaf_a, 'user', editor_id)
+        self.restrict_note(leaf_b)
+        group = self.add_group([editor_id, viewer_id], name='Mixed Group')
+        self.grant_note(leaf_b, 'group', group)
+        base = self.publish_artifact([leaf_a, leaf_b])
+        middle = artifacts.publish(
+            {
+                'request_id': str(uuid.uuid4()),
+                'artifact_id': None,
+                'expected_version': 0,
+                'kind': 'summary',
+                'sources': [],
+                'dependencies': [{'artifact_id': base['id'], 'version': 1}],
+            },
+            self.scope,
+        )
+        root = artifacts.publish(
+            {
+                'request_id': str(uuid.uuid4()),
+                'artifact_id': None,
+                'expected_version': 0,
+                'kind': 'summary',
+                'sources': [],
+                'dependencies': [{'artifact_id': middle['id'], 'version': 1}],
+            },
+            self.scope,
+        )
+        target = self.create_target()
+        with self.enabled():
+            proposal = self.preview_proposal(root['id'], target, 1, scope=editor)
+            self.assertTrue(proposal['declassification_required'])
+            self.assertEqual(proposal['audience_diff'], {
+                'source_common_readers': 2,
+                'target_readers': 3,
+                'added_readers': 1,
+                'added_editors': 0,
+                'added_link_scopes': [],
+                'public_read': False,
+            })
+            body = self.confirm_body(
+                root['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, editor)
+            self.assertEqual(caught.exception.status_code, 409)
+            result = adoption.confirm(dict(body, declassification_confirmed=True), editor)
+            self.assertEqual(result['revision'], 2)
+        with self.db() as c:
+            snapshot = c.execute(
+                'SELECT audience_snapshot FROM knowledge_adoption_confirmations'
+            ).fetchone()['audience_snapshot']
+            self.assertEqual(snapshot['source_note_ids'], sorted([leaf_a, leaf_b]))
+            self.assertEqual(snapshot['added_reader_ids'], [viewer_id])
+            self.assertEqual([entry['note_id'] for entry in snapshot['sources']],
+                             sorted([leaf_a, leaf_b]))
+
+    def test_audience_diff_and_errors_never_leak_identities_or_tokens(self):
+        outsider = self.add_user(
+            role=None,
+            username='leak-outsider@example.invalid',
+            display_name='LEAK DISPLAY MARKER',
+        )
+        editor = self.add_user(
+            role='editor', username='leak-editor@example.invalid',
+            display_name='LEAK EDITOR DISPLAY',
+        )
+        group = self.add_group([editor], name='LEAK GROUP NAME')
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        self.restrict_note(target)
+        self.grant_note(target, 'group', group)
+        self.share_note(target, outsider, 'editor')
+        link = self.add_share_link(
+            scope_type='note', note_id=target, access_mode='public_read',
+            role='viewer', expires_days=5,
+        )
+        token = self.add_mcp_token(
+            OWNER, note_ids=[target], scopes=('read',), scope_type='notes', expires_hours=2,
+        )
+        identity_markers = [
+            outsider, editor, group,
+            'leak-outsider@example.invalid', 'LEAK DISPLAY MARKER',
+            'leak-editor@example.invalid', 'LEAK EDITOR DISPLAY', 'LEAK GROUP NAME',
+            link['token'], link['id'],
+            token['token'], token['token_hash'], token['id'],
+        ]
+        secret_markers = [
+            'leak-outsider@example.invalid', 'LEAK DISPLAY MARKER',
+            'leak-editor@example.invalid', 'LEAK EDITOR DISPLAY', 'LEAK GROUP NAME',
+            link['token'], token['token'], token['token_hash'],
+        ]
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            rendered_summary = json.dumps(proposal['audience_diff'], sort_keys=True)
+            rendered_proposal = json.dumps(proposal, sort_keys=True)
+            for marker in identity_markers:
+                self.assertNotIn(marker, rendered_summary)
+                self.assertNotIn(marker, rendered_proposal)
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            rendered_error = repr(caught.exception) + '\n' + ''.join(
+                traceback.format_exception(
+                    type(caught.exception), caught.exception, caught.exception.__traceback__,
+                )
+            )
+            for marker in identity_markers:
+                self.assertNotIn(marker, rendered_error)
+            result = adoption.confirm(dict(body, declassification_confirmed=True), self.scope)
+            rendered_result = json.dumps(result, sort_keys=True)
+            for marker in identity_markers:
+                self.assertNotIn(marker, rendered_result)
+        with self.db() as c:
+            snapshot = c.execute(
+                'SELECT audience_snapshot FROM knowledge_adoption_confirmations'
+            ).fetchone()['audience_snapshot']
+            rendered_snapshot = json.dumps(snapshot, sort_keys=True)
+            for marker in secret_markers:
+                self.assertNotIn(marker, rendered_snapshot)
+
+
+class KnowledgeAdoptionSafety(_AdoptionFixture):
+    def test_post_preview_audience_widening_returns_409_zero_write(self):
+        outsider = self.add_user(role=None, username='late-share@example.invalid')
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertFalse(proposal['declassification_required'])
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            self.share_note(target, outsider, 'viewer')
+            before = self.snapshot()
+            objects_before = dict(self.objects)
+            with self.assertRaises(AdoptionPolicyError) as caught:
+                adoption.confirm(body, self.scope)
+            self.assertEqual(caught.exception.status_code, 409)
+            self.assertEqual(caught.exception.code, 'confirmation_digest_mismatch')
+            self.assert_detached(caught.exception)
+            self.assertEqual(self.snapshot(), before)
+            self.assertEqual(self.objects, objects_before)
+
+    def test_mid_upload_audience_widening_409_cleans_staged_object(self):
+        outsider = self.add_user(role=None, username='mid-share@example.invalid')
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertFalse(proposal['declassification_required'])
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=False,
+            )
+            baseline_snapshot = self.snapshot()
+            baseline_objects = dict(self.objects)
+            uploaded = threading.Event()
+            release = threading.Event()
+            lock = threading.Lock()
+            calls = {'count': 0}
+            original_upload = adoption.upload_note_object
+            results = []
+            errors = []
+
+            def racing_upload(*args, **kwargs):
+                with lock:
+                    calls['count'] += 1
+                    index = calls['count']
+                uploaded_value = original_upload(*args, **kwargs)
+                if index == 1:
+                    uploaded.set()
+                    if not release.wait(10):
+                        raise AssertionError('mid-upload wide release timed out')
+                return uploaded_value
+
+            def submit():
+                try:
+                    results.append(
+                        adoption.confirm(dict(body), AccessScope(Principal(OWNER, DEFAULT)))
+                    )
+                except BaseException as error:
+                    errors.append(error)
+
+            with patch.object(adoption, 'upload_note_object', side_effect=racing_upload):
+                thread = threading.Thread(target=submit)
+                thread.start()
+                self.assertTrue(uploaded.wait(10), 'confirmation never staged upload')
+                self.share_note(target, outsider, 'viewer')
+                release.set()
+                thread.join(15)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results, [])
+            self.assertEqual(len(errors), 1)
+            error = errors[0]
+            self.assertIsInstance(error, AdoptionPolicyError)
+            self.assertEqual(error.status_code, 409)
+            self.assertEqual(error.code, 'confirmation_digest_mismatch')
+            self.assert_detached(error)
+            self.assertEqual(self.snapshot(), baseline_snapshot)
+            self.assertEqual(self.objects, baseline_objects)
+
+    def test_mid_upload_declassification_narrowing_409_cleans_staged_object(self):
+        outsider = self.add_user(role=None, username='mid-narrow@example.invalid')
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        self.share_note(target, outsider, 'viewer')
+        with self.enabled():
+            proposal = self.preview_proposal(artifact['id'], target, 1)
+            self.assertTrue(proposal['declassification_required'])
+            body = self.confirm_body(
+                artifact['id'], target, proposal['confirmation_digest'], 1,
+                audience_diff_digest=proposal['audience_diff_digest'],
+                declassification_confirmed=True,
+            )
+            baseline_snapshot = self.snapshot()
+            baseline_objects = dict(self.objects)
+            uploaded = threading.Event()
+            release = threading.Event()
+            lock = threading.Lock()
+            calls = {'count': 0}
+            original_upload = adoption.upload_note_object
+            results = []
+            errors = []
+
+            def racing_upload(*args, **kwargs):
+                with lock:
+                    calls['count'] += 1
+                    index = calls['count']
+                uploaded_value = original_upload(*args, **kwargs)
+                if index == 1:
+                    uploaded.set()
+                    if not release.wait(10):
+                        raise AssertionError('mid-upload narrow release timed out')
+                return uploaded_value
+
+            def submit():
+                try:
+                    results.append(
+                        adoption.confirm(dict(body), AccessScope(Principal(OWNER, DEFAULT)))
+                    )
+                except BaseException as error:
+                    errors.append(error)
+
+            with patch.object(adoption, 'upload_note_object', side_effect=racing_upload):
+                thread = threading.Thread(target=submit)
+                thread.start()
+                self.assertTrue(uploaded.wait(10), 'confirmation never staged upload')
+                with self.db() as c:
+                    c.execute('DELETE FROM note_shares WHERE note_id=%s AND user_id=%s', (target, outsider))
+                release.set()
+                thread.join(15)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(results, [])
+            self.assertEqual(len(errors), 1)
+            error = errors[0]
+            self.assertIsInstance(error, AdoptionPolicyError)
+            self.assertEqual(error.status_code, 409)
+            self.assertEqual(error.code, 'confirmation_digest_mismatch')
+            self.assert_detached(error)
+            self.assertEqual(self.snapshot(), baseline_snapshot)
+            self.assertEqual(self.objects, baseline_objects)
+
+
+class KnowledgeAdoptionHttp(_AdoptionFixture):
+    def test_http_dual_flag_gate_404_before_body_or_db_and_active_routes(self):
+        module = self.http_fixture()
+        headers = self.create_session()
+        artifact = self.publish_artifact()
+        target = self.create_target()
+        outsider = self.add_user(role=None, username='http-outsider@example.invalid')
+        preview_body = self.preview_body(artifact['id'], target, 1)
+        before = self.snapshot()
+        objects_before = dict(self.objects)
+
+        async def requests():
+            transport = httpx.ASGITransport(app=module.app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url='https://fixture.invalid', headers=headers,
+            ) as client:
+                for knowledge, derived in (
+                    (None, None), ('1', None), (None, '1'), ('0', '1'),
+                    ('1', '0'), ('true', '1'), ('1', ' true'), (' 1 ', '1'),
+                    ('2', '1'), ('1', ''),
+                ):
+                    with self.flags(knowledge, derived):
+                        with (
+                            patch.object(module, 'db', side_effect=AssertionError('auth db touched')),
+                            patch.object(adoption, 'db', side_effect=AssertionError('adoption db touched')),
+                        ):
+                            for path in (
+                                '/api/knowledge/adoptions/preview',
+                                '/api/knowledge/adoptions/confirm',
+                            ):
+                                response = await client.post(
+                                    path,
+                                    content=b'{"broken json',
+                                    headers={'Content-Type': 'application/json'},
+                                )
+                                self.assertEqual(response.status_code, 404)
+                                self.assertEqual(response.json(), {'detail': 'Adoption unavailable'})
+                                self.assertEqual(response.headers['cache-control'], 'no-store')
+                with self.flags('1', '1'):
+                    invalid = await client.post(
+                        '/api/knowledge/adoptions/preview',
+                        content=b'{"broken json',
+                        headers={'Content-Type': 'application/json'},
+                    )
+                    self.assertEqual(invalid.status_code, 400)
+                    self.assertEqual(invalid.json()['code'], 'invalid_adoption_request')
+                    self.assertNotIn('broken', invalid.text)
+                    duplicate = await client.post(
+                        '/api/knowledge/adoptions/preview',
+                        content=b'{"a":1,"a":2}',
+                        headers={'Content-Type': 'application/json'},
+                    )
+                    self.assertEqual(duplicate.status_code, 400)
+                    self.assertEqual(duplicate.json()['code'], 'invalid_adoption_request')
+                    oversized = await client.post(
+                        '/api/knowledge/adoptions/preview',
+                        content=b'{"a":"' + b'x' * 70000 + b'"}',
+                        headers={'Content-Type': 'application/json'},
+                    )
+                    self.assertEqual(oversized.status_code, 400)
+                    self.assertEqual(oversized.json()['code'], 'invalid_adoption_request')
+                    previewed = await client.post(
+                        '/api/knowledge/adoptions/preview', json=preview_body,
+                    )
+                    self.assertEqual(previewed.status_code, 200)
+                    proposal = previewed.json()['proposal']
+                    self.assertFalse(proposal['sharing_policy_gate_pending'])
+                    self.assertIn('audience_diff_digest', proposal)
+                    self.assertIn('declassification_required', proposal)
+                    self.assertIn('audience_diff', proposal)
+                    self.share_note(target, outsider, 'viewer')
+                    broad_preview = await client.post(
+                        '/api/knowledge/adoptions/preview', json=preview_body,
+                    )
+                    self.assertEqual(broad_preview.status_code, 200)
+                    broad = broad_preview.json()['proposal']
+                    self.assertTrue(broad['declassification_required'])
+                    confirm_body = {
+                        **preview_body,
+                        'confirmation_digest': broad['confirmation_digest'],
+                        'audience_diff_digest': broad['audience_diff_digest'],
+                        'human_confirmed': True,
+                        'auto_apply': False,
+                        'modify_manual_annotations': False,
+                        'declassification_confirmed': False,
+                    }
+                    denied = await client.post(
+                        '/api/knowledge/adoptions/confirm', json=confirm_body,
+                    )
+                    self.assertEqual(denied.status_code, 409)
+                    self.assertEqual(denied.json()['code'], 'human_confirmation_required')
+                    confirm_body['declassification_confirmed'] = True
+                    accepted = await client.post(
+                        '/api/knowledge/adoptions/confirm', json=confirm_body,
+                    )
+                    self.assertEqual(accepted.status_code, 200)
+                    self.assertEqual(accepted.json()['revision'], 2)
+                    replay = await client.post(
+                        '/api/knowledge/adoptions/confirm', json=confirm_body,
+                    )
+                    self.assertEqual(replay.status_code, 200)
+                    self.assertEqual(replay.json(), accepted.json())
+                    forbidden = await client.post(
+                        '/api/knowledge/adoptions/preview',
+                        json=preview_body,
+                        headers={'Origin': 'https://wrong.invalid'},
+                    )
+                    self.assertEqual(forbidden.status_code, 403)
+
+        asyncio.run(requests())
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM knowledge_adoption_confirmations').fetchone()['n'], 1)
+            self.assertEqual(c.execute('SELECT rev FROM notes WHERE id=%s', (target,)).fetchone()['rev'], 2)
+        self.assertNotEqual(self.snapshot(), before)
+        self.assertNotEqual(self.objects, objects_before)
 
 
 if __name__ == '__main__':

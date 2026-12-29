@@ -1,4 +1,4 @@
-import base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, time, uuid, zipfile
+import asyncio, base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, time, uuid, zipfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 from argon2 import PasswordHasher
@@ -25,6 +25,8 @@ from . import embedding_api
 from . import voice_api
 from . import awareness_api
 from . import knowledge_service
+from . import knowledge_adoption
+from .knowledge_artifacts import AdoptionPolicyError, DerivedArtifactError
 from . import generation_service
 from . import artifact_service
 from .access import AccessScope,PolicyBoundary,workspace,version
@@ -459,13 +461,88 @@ def artifact_publish(body:dict,row=Depends(write_guard)):
     derived_gate()
     return artifact_service.publish(body,row['scope'])
 
+_ADOPTION_MAX_BODY_BYTES = 65536
+
+def _adoption_gate():
+    if os.getenv('KNOWLEDGE_ADOPTION_ENABLED') != '1' or os.getenv('DERIVED_ARTIFACTS_ENABLED') != '1':
+        raise HTTPException(404, 'Adoption unavailable')
+
+def _adoption_fail(code, detail, status):
+    error = AdoptionPolicyError(code, detail, status_code=status)
+    try:
+        raise error from None
+    except AdoptionPolicyError:
+        error.__context__ = None
+        error.__cause__ = None
+        error.__suppress_context__ = True
+        raise
+
+def _reject_json_constant(_value):
+    raise ValueError('non-finite JSON constant')
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key')
+        result[key] = value
+    return result
+
+async def _read_adoption_json(request: Request) -> dict:
+    if request.headers.get('content-encoding'):
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(raw) + len(chunk) > _ADOPTION_MAX_BODY_BYTES:
+            _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+        raw.extend(chunk)
+    if not raw:
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    try:
+        decoded = raw.decode('utf-8')
+        body = json.loads(
+            decoded,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_unique_json_object,
+        )
+    except (UnicodeDecodeError, ValueError, TypeError):
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    if type(body) is not dict:
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    return body
+
+def _adoption_error_response(error: DerivedArtifactError) -> JSONResponse:
+    return JSONResponse(
+        {'code': error.code, 'detail': error.detail},
+        status_code=error.status_code,
+        headers={'Cache-Control': 'no-store'},
+    )
+
 @app.post('/api/knowledge/adoptions/preview')
-def artifact_preview(row=Depends(write_guard)):
-    raise HTTPException(404,'Adoption unavailable')
+async def artifact_preview(
+    request: Request,
+    _gate=Depends(_adoption_gate),
+    row=Depends(write_guard),
+):
+    try:
+        body = await _read_adoption_json(request)
+        return await asyncio.to_thread(knowledge_adoption.preview, body, row['scope'])
+    except DerivedArtifactError as error:
+        return _adoption_error_response(error)
 
 @app.post('/api/knowledge/adoptions/confirm')
-def artifact_confirm(row=Depends(write_guard)):
-    raise HTTPException(404,'Adoption unavailable')
+async def artifact_confirm(
+    request: Request,
+    _gate=Depends(_adoption_gate),
+    row=Depends(write_guard),
+):
+    try:
+        body = await _read_adoption_json(request)
+        return await asyncio.to_thread(knowledge_adoption.confirm, body, row['scope'])
+    except DerivedArtifactError as error:
+        return _adoption_error_response(error)
 
 @app.get('/api/export')
 def export(row=Depends(current)):

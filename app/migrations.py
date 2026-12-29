@@ -524,3 +524,28 @@ BEGIN
 END $$;
 INSERT INTO schema_migrations(version) VALUES (37) ON CONFLICT DO NOTHING;
 """)
+    if 38 not in done:
+        c.execute("""
+SELECT pg_advisory_xact_lock(1737001);
+ALTER TABLE knowledge_adoption_confirmations
+  ADD COLUMN IF NOT EXISTS declassification_confirmed boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS audience_diff_digest text CHECK (audience_diff_digest IS NULL OR audience_diff_digest ~ '^[0-9a-f]{64}$'),
+  ADD COLUMN IF NOT EXISTS audience_snapshot jsonb;
+ALTER TABLE knowledge_adoption_confirmations
+  DROP CONSTRAINT IF EXISTS knowledge_adoption_confirmations_audience_pair_check;
+ALTER TABLE knowledge_adoption_confirmations
+  ADD CONSTRAINT knowledge_adoption_confirmations_audience_pair_check
+  CHECK ((audience_diff_digest IS NULL) = (audience_snapshot IS NULL));
+ALTER TABLE knowledge_adoption_confirmations
+  DROP CONSTRAINT IF EXISTS knowledge_adoption_confirmations_declassification_check;
+ALTER TABLE knowledge_adoption_confirmations
+  ADD CONSTRAINT knowledge_adoption_confirmations_declassification_check
+  CHECK (
+    audience_snapshot IS NULL OR (
+      audience_snapshot ? 'declassification_required'
+      AND jsonb_typeof(audience_snapshot->'declassification_required') = 'boolean'
+      AND declassification_confirmed = (audience_snapshot->>'declassification_required')::boolean
+    )
+  );
+INSERT INTO schema_migrations(version) VALUES (38) ON CONFLICT DO NOTHING;
+""")
