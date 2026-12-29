@@ -10,7 +10,7 @@ const dist = process.argv[2] || "frontend/dist";
 const browser = await chromium.launch({ channel: "chrome", headless: true });
 const failures = [];
 try {
-	for (const width of [1280, 390]) {
+	for (const width of [1440, 390]) {
 		const page = await browser.newPage({
 			viewport: { width, height: width === 390 ? 844 : 900 },
 			locale: width === 390 ? "ko-KR" : "en-US",
@@ -19,6 +19,25 @@ try {
 		page.on("pageerror", (e) => failures.push(e.message));
 		const common = "unchanged\n".repeat(14);
 		const old = "\ufeff<img src=x>\r\n" + common + "old";
+		const bodies = {
+			1: "alpha-v1-line\n" + common + "beta-v1-line\n",
+			2: old,
+			3: "gamma-v3-line\n" + common + "delta-v3-line\n",
+		};
+		const makeGate = () => {
+			let resolve;
+			const promise = new Promise((done) => {
+				resolve = done;
+			});
+			return { promise, resolve };
+		};
+		const rowFor = (rev) => ({
+			rev,
+			title: `Version ${rev}`,
+			actor_name: null,
+			created_at: null,
+			deleted: false,
+		});
 		let note = {
 			id: "n",
 			workspace_id: "w",
@@ -29,7 +48,15 @@ try {
 		};
 		let mode = "normal",
 			posts = [],
-			reads = 0;
+			reads = 0,
+			listResponses = [],
+			detailResponses = new Map(),
+			listRequests = [],
+			detailRequests = [],
+			requestFailed = [];
+		page.on("requestfailed", (req) =>
+			requestFailed.push(new URL(req.url()).pathname),
+		);
 		const navMock=navigationFixture();
 	await page.route("**/*", async (route) => {
         if(new URL(route.request().url()).pathname==="/api/workspace/me/navigation")return navMock.serve(route);
@@ -44,13 +71,7 @@ try {
 				});
 			}
 			const head = mode === "stale" ? 4 : note.rev;
-			const items = [3, 2, 1].map((rev) => ({
-				rev,
-				title: "Version " + rev,
-				actor_name: null,
-				created_at: null,
-				deleted: false,
-			}));
+			const items = [3, 2, 1].map(rowFor);
 			const row = { id: "n", current_rev: head };
 			const data = {
 				"/preview-blocks": { html: ["<p>Fixture</p>"] },
@@ -87,14 +108,49 @@ try {
 				note = { ...note, rev: 4, title: "Restored", body: old };
 				return route.fulfill({ json: { id: "n", rev: 4, restored_from: 2 } });
 			}
-			if (key.includes("/versions/"))
-				return route.fulfill({
-					json: {
-						...row,
-						...items.find((r) => r.rev === Number(key.at(-1))),
-						body: old,
-					},
-				});
+			if (key === "/notes/n/versions") {
+				listRequests.push(new URL(req.url()).search);
+				const spec = listResponses.shift();
+				if (spec) {
+					spec.started?.resolve();
+					if (spec.gate) await spec.gate.promise;
+					try {
+						if (spec.status)
+							return await route.fulfill({ status: spec.status, json: spec.json });
+						return await route.fulfill({ json: spec.json });
+					} catch (err) {
+						if (!spec.allowAbort) throw err;
+						return;
+					} finally {
+						spec.finished?.resolve();
+					}
+				}
+			}
+			if (key.includes("/versions/")) {
+				const rev = Number(key.split("/").pop());
+				detailRequests.push(rev);
+				const spec = detailResponses.get(rev)?.shift();
+				const payload = {
+					...row,
+					...items.find((r) => r.rev === rev),
+					body: bodies[rev],
+				};
+				if (spec) {
+					spec.started?.resolve();
+					if (spec.gate) await spec.gate.promise;
+					try {
+						if (spec.status)
+							return await route.fulfill({ status: spec.status, json: spec.json });
+						return await route.fulfill({ json: spec.json ?? payload });
+					} catch (err) {
+						if (!spec.allowAbort) throw err;
+						return;
+					} finally {
+						spec.finished?.resolve();
+					}
+				}
+				return route.fulfill({ json: payload });
+			}
 			return route.fulfill({ json: data[key] ?? [] });
 		});
 		const loc = (s) => page.locator(s);
@@ -110,6 +166,14 @@ try {
 		async function detail() {
 			if (width === 390) await loc(".version-item").nth(1).click();
 			await loc(".version-diff").waitFor();
+		}
+		async function settle() {
+			await page.evaluate(
+				() =>
+					new Promise((resolve) =>
+						requestAnimationFrame(() => requestAnimationFrame(resolve)),
+					),
+			);
 		}
 		try {
 			await page.goto(
@@ -150,6 +214,362 @@ try {
 				width,
 				"diff, EOL, collapse, raw, navigation and cancel passed",
 			);
+			await loc(".version-head-actions .icon").click();
+			listResponses = [];
+			detailResponses.clear();
+			listRequests = [];
+			detailRequests = [];
+			requestFailed = [];
+			// Hold the default v2 detail response until v1 has been selected.
+			const initialStarted = makeGate();
+			const initialGate = makeGate();
+			const initialFinished = makeGate();
+			detailResponses.set(2, [
+				{
+					started: initialStarted,
+					gate: initialGate,
+					finished: initialFinished,
+					allowAbort: true,
+				},
+			]);
+			await open();
+			await loc(".version-item").first().waitFor();
+			await page.evaluate(() => {
+				window.__staleDiffs = [];
+				window.__detailErrors = [];
+				window.__unhandled = [];
+				window.addEventListener("unhandledrejection", (event) =>
+					window.__unhandled.push(String(event.reason)),
+				);
+				window.addEventListener("error", (event) =>
+					window.__unhandled.push(String(event.message)),
+				);
+				const root = document.querySelector(".version-panel");
+				const check = () => {
+					const active = root
+						?.querySelector('.version-item[aria-current="true"] b')
+						?.textContent?.trim();
+					const meta = root
+						?.querySelector(".version-detail-meta h3")
+						?.textContent?.match(/v(\d+)\s*→/);
+					const diff = root?.querySelector(".version-diff");
+					if (active && meta && diff) {
+						if (diff.getBoundingClientRect().height > 0 && `v${meta[1]}` !== active)
+							window.__staleDiffs.push(`${active} vs ${meta[0]}`);
+					}
+					const error = root?.querySelector(
+						".version-detail-pane .version-state[role=alert]",
+					);
+					if (error && error.getBoundingClientRect().height > 0) {
+						const text = error.innerText;
+						const last = window.__detailErrors.at(-1);
+						if (!last || last.active !== active || last.text !== text)
+							window.__detailErrors.push({ active, text });
+					}
+				};
+				new MutationObserver(check).observe(root, {
+					childList: true,
+					subtree: true,
+					characterData: true,
+					attributes: true,
+					attributeFilter: ["class", "aria-current"],
+				});
+				window.__checkDetailState = check;
+			});
+			await initialStarted.promise;
+			assert.ok(detailRequests.includes(2), `${width} initial v2 detail did not start`);
+			assert.equal(await loc(".version-item.active b").innerText(), "v2");
+			await loc(".version-item").last().click();
+			await page.waitForFunction(() => {
+				const meta = document.querySelector(".version-detail-meta h3")?.textContent || "";
+				const diff = document.querySelector(".version-diff")?.textContent || "";
+				return (
+					meta.includes("v1 →") &&
+					diff.includes("alpha-v1-line") &&
+					diff.includes("beta-v1-line")
+				);
+			});
+			initialGate.resolve();
+			await initialFinished.promise;
+			await settle();
+			assert.ok(
+				requestFailed.includes("/api/notes/n/versions/2"),
+				`${width} held initial v2 detail was not aborted`,
+			);
+			assert.match(await loc(".version-detail-meta").innerText(), /v1/);
+			assert.match(await loc(".version-diff").innerText(), /alpha-v1-line/);
+			assert.equal(
+				await loc(".version-detail-pane .version-state[role=alert]").count(),
+				0,
+			);
+			detailResponses.set(2, [
+				{ status: 500, json: { detail: "version_storage_unavailable" } },
+			]);
+			if (width === 390) {
+				await loc(".version-back-btn").click();
+				await loc(".version-list").waitFor();
+			}
+			await loc(".version-item").nth(1).click();
+			const detailError = loc(".version-detail-pane .version-state[role=alert]");
+			await detailError.waitFor();
+			assert.match(
+				await detailError.innerText(),
+				/Storage is temporarily unavailable|저장소에 잠시 연결할 수 없습니다/,
+			);
+			assert.equal(await loc(".version-detail-pane .version-diff").count(), 0);
+			if (width === 390) {
+				await loc(".version-back-btn").click();
+				await loc(".version-list").waitFor();
+			}
+			await loc(".version-item").last().click();
+			await page.waitForFunction(() => {
+				const meta = document.querySelector(".version-detail-meta h3")?.textContent || "";
+				const diff = document.querySelector(".version-diff")?.textContent || "";
+				return (
+					meta.includes("v1 →") &&
+					diff.includes("alpha-v1-line") &&
+					diff.includes("beta-v1-line")
+				);
+			});
+			assert.equal(
+				await loc(".version-detail-pane .version-state[role=alert]").count(),
+				0,
+			);
+			const staleErrorStarted = makeGate();
+			const staleErrorGate = makeGate();
+			const staleErrorFinished = makeGate();
+			detailResponses.set(3, [
+				{
+					started: staleErrorStarted,
+					gate: staleErrorGate,
+					finished: staleErrorFinished,
+					status: 500,
+					json: { detail: "version_storage_unavailable" },
+					allowAbort: true,
+				},
+			]);
+			if (width === 390) {
+				await loc(".version-back-btn").click();
+				await loc(".version-list").waitFor();
+			}
+			await loc(".version-item").first().click();
+			await staleErrorStarted.promise;
+			if (width === 390) {
+				await loc(".version-back-btn").click();
+				await loc(".version-list").waitFor();
+			}
+			await loc(".version-item").last().click();
+			await page.waitForFunction(() => {
+				const meta = document.querySelector(".version-detail-meta h3")?.textContent || "";
+				const diff = document.querySelector(".version-diff")?.textContent || "";
+				return (
+					meta.includes("v1 →") &&
+					diff.includes("alpha-v1-line") &&
+					diff.includes("beta-v1-line")
+				);
+			});
+			staleErrorGate.resolve();
+			await staleErrorFinished.promise;
+			await settle();
+			assert.ok(
+				requestFailed.includes("/api/notes/n/versions/3"),
+				`${width} stale v3 error request was not aborted`,
+			);
+			assert.match(await loc(".version-detail-meta").innerText(), /v1/);
+			assert.equal(
+				await loc(".version-detail-pane .version-state[role=alert]").count(),
+				0,
+			);
+			const staleValidStarted = makeGate();
+			const staleValidGate = makeGate();
+			const staleValidFinished = makeGate();
+			detailResponses.set(2, [
+				{
+					started: staleValidStarted,
+					gate: staleValidGate,
+					finished: staleValidFinished,
+					allowAbort: true,
+				},
+			]);
+			if (width === 390) {
+				await loc(".version-back-btn").click();
+				await loc(".version-list").waitFor();
+			}
+			await loc(".version-item").nth(1).click();
+			await staleValidStarted.promise;
+			if (width === 390) {
+				await loc(".version-back-btn").click();
+				await loc(".version-list").waitFor();
+			}
+			await loc(".version-item").first().click();
+			await page.waitForFunction(() => {
+				const meta = document.querySelector(".version-detail-meta h3")?.textContent || "";
+				const diff = document.querySelector(".version-diff");
+				const text = diff?.textContent || "";
+				return (
+					meta.includes("v3 →") &&
+					text.includes("gamma-v3-line") &&
+					text.includes("delta-v3-line") &&
+					Boolean(diff) &&
+					diff.getBoundingClientRect().height > 0
+				);
+			});
+			staleValidGate.resolve();
+			await staleValidFinished.promise;
+			await settle();
+			assert.equal(
+				requestFailed.filter((path) => path.endsWith("/api/notes/n/versions/2"))
+					.length,
+				2,
+				`${width} stale v2 detail request was not aborted`,
+			);
+			assert.match(await loc(".version-detail-meta").innerText(), /v3/);
+			assert.match(await loc(".version-diff").innerText(), /gamma-v3-line/);
+			for (const rev of [1, 2, 1, 3]) {
+				if (width === 390) {
+					await loc(".version-back-btn").click();
+					await loc(".version-list").waitFor();
+				}
+				await loc(".version-item").nth(3 - rev).click();
+			}
+			await page.waitForFunction(() => {
+				const meta = document.querySelector(".version-detail-meta h3")?.textContent || "";
+				const diff = document.querySelector(".version-diff");
+				const text = diff?.textContent || "";
+				return (
+					meta.includes("v3 →") &&
+					text.includes("gamma-v3-line") &&
+					text.includes("delta-v3-line") &&
+					Boolean(diff) &&
+					diff.getBoundingClientRect().height > 0
+				);
+			});
+			await settle();
+			const observed = await page.evaluate(() => {
+				window.__checkDetailState();
+				return {
+					stale: window.__staleDiffs,
+					errors: window.__detailErrors,
+					unhandled: window.__unhandled,
+				};
+			});
+			assert.deepEqual(
+				observed.stale,
+				[],
+				`${width} stale diff rendered after selection change`,
+			);
+			assert.ok(observed.errors.length > 0, `${width} expected detail error was not observed`);
+			for (const entry of observed.errors) {
+				assert.equal(entry.active, "v2", `${width} error flashed under ${entry.active}`);
+				assert.match(
+					entry.text,
+					/Storage is temporarily unavailable|저장소에 잠시 연결할 수 없습니다/,
+					`${width} unexpected error flash`,
+				);
+			}
+			assert.deepEqual(observed.unhandled, [], `${width} unhandled page error`);
+			console.log(width, "deterministic detail race and error handling passed");
+			await loc(".version-head-actions .icon").click();
+			listResponses = [];
+			detailResponses.clear();
+			listRequests = [];
+			requestFailed = [];
+			const oldRows = Array.from({ length: 50 }, (_, index) => rowFor(51 - index));
+			const headRows = Array.from({ length: 50 }, (_, index) => rowFor(52 - index));
+			listResponses.push({
+				json: {
+					id: "n",
+					current_rev: 3,
+					items: oldRows,
+					collaborative: false,
+					next_before_rev: 2,
+				},
+			});
+			await open();
+			await loc(".version-more").waitFor();
+			assert.equal(await loc(".version-item").count(), 50);
+			assert.equal(await loc(".version-item").first().locator("b").innerText(), "v51");
+			assert.equal(await loc(".version-item").last().locator("b").innerText(), "v2");
+			// Hold the focus refresh carrying v52 while Load more is clicked.
+			const refreshStarted = makeGate();
+			const refreshGate = makeGate();
+			const refreshFinished = makeGate();
+			const moreStarted = makeGate();
+			const moreGate = makeGate();
+			const moreFinished = makeGate();
+			listResponses.push(
+				{
+					started: refreshStarted,
+					gate: refreshGate,
+					finished: refreshFinished,
+					json: {
+						id: "n",
+						current_rev: 52,
+						items: headRows,
+						collaborative: false,
+						next_before_rev: 3,
+					},
+				},
+				{
+					started: moreStarted,
+					gate: moreGate,
+					finished: moreFinished,
+					json: {
+						id: "n",
+						current_rev: 52,
+						items: [rowFor(3), rowFor(2), rowFor(2), rowFor(1)],
+						collaborative: false,
+						next_before_rev: null,
+					},
+				},
+			);
+			await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+			await refreshStarted.promise;
+			assert.equal(
+				await loc(".version-item").count(),
+				50,
+				`${width} version list detached during held focus refresh`,
+			);
+			assert.ok(
+				await loc(".version-item").first().isEnabled(),
+				`${width} revision buttons disabled during held focus refresh`,
+			);
+			await loc(".version-more").click();
+			assert.ok(
+				!listRequests.some((search) => search.includes("before_rev")),
+				`${width} pagination started before held focus refresh settled`,
+			);
+			assert.ok(
+				!requestFailed.some((path) => path.endsWith("/api/notes/n/versions")),
+				`${width} focus refresh was aborted by Load more`,
+			);
+			refreshGate.resolve();
+			await refreshFinished.promise;
+			await page.waitForFunction(
+				() => document.querySelector(".version-item b")?.textContent === "v52",
+			);
+			await moreStarted.promise;
+			assert.match(listRequests.at(-1), /before_rev=3/);
+			assert.equal(await loc(".version-item").first().locator("b").innerText(), "v52");
+			moreGate.resolve();
+			await moreFinished.promise;
+			await page.waitForFunction(
+				() => document.querySelectorAll(".version-item").length === 52,
+			);
+			const revisions = await loc(".version-item b").allInnerTexts();
+			assert.deepEqual(
+				revisions,
+				Array.from({ length: 52 }, (_, index) => `v${52 - index}`),
+				`${width} refreshed head and paginated rows not merged uniquely`,
+			);
+			assert.deepEqual(
+				await page.evaluate(() => window.__unhandled),
+				[],
+				`${width} unhandled page error after pagination`,
+			);
+			listResponses = [];
+			detailResponses.clear();
+			console.log(width, "pagination during focus refresh passed");
 			for (mode of ["stale", "collab", "normal"]) {
 				await loc(".version-head-actions .icon").click();
 				await open();
