@@ -1608,6 +1608,47 @@ class AgentTools(unittest.TestCase):
                 self.assertIn(expected_key, calls[0][1])
                 self.assertTrue(calls[0][1].get('tools'))
                 self.assertNotIn(secret_note_body, json.dumps(calls[0][1]))
+            # Unrelated structured parameter rejections (even mentioning supported tools/roles
+            # in a later sentence) must stay 1 POST without retrying with the saved note body.
+            unrelated_errors = (
+                ('store_param', {
+                    'error': {
+                        'code': 'unsupported_parameter',
+                        'param': 'store',
+                        'message': 'Unsupported parameter: store. This model supports tools.',
+                    }
+                }),
+                ('role_param', {
+                    'error': {
+                        'code': 'unsupported_value',
+                        'param': 'messages[0].role',
+                        'message': "Unsupported role 'system'. Supported roles: user, assistant, tool.",
+                    }
+                }),
+                ('store_no_param', {
+                    'error': {
+                        'message': 'Unsupported parameter: store. This model supports tools.',
+                    }
+                }),
+                ('role_no_param', {
+                    'error': {
+                        'message': "Unsupported role 'system'. Supported roles: user, assistant, tool.",
+                    }
+                }),
+            )
+            for err_label, err_obj in unrelated_errors:
+                with self.subTest(route_unrelated=err_label, kind=kind):
+                    raw_unrelated = json.dumps(err_obj).encode()
+                    self.assertEqual(
+                        api._classify_http_error(400, raw_unrelated, tool_payload, responses=(kind == 'openai')),
+                        'request',
+                    )
+                    calls = run_route(cfg, 400, raw_unrelated)
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(calls[0][0], expected_path)
+                    self.assertIn(expected_key, calls[0][1])
+                    self.assertTrue(calls[0][1].get('tools'))
+                    self.assertNotIn(secret_note_body, json.dumps(calls[0][1]))
             # Explicit tools_unsupported code makes 2 POSTs: first with tools, second tool-less.
             for err_label, err_bytes in (
                 ('definitive_400', unsupported),

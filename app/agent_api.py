@@ -582,11 +582,11 @@ _NESTED_TOOL_PARAM_RE = re.compile(
 )
 _TOOL_UNSUPPORTED_RE = re.compile(
     r'(?i)(?:'
-    r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|function_calling|function calling|functions?)(?![A-Za-z0-9_-])(?!\s*(?:\[|\.[A-Za-z0-9_]))[^.]{0,80}'
+    r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|function_calling|function calling|functions?)(?![A-Za-z0-9_-])(?!\s*(?:\[|\.[A-Za-z0-9_]))[^.;\n]{0,80}'
     r'\b(?:not supported|is not supported|are not supported|unsupported|is not allowed|are not allowed|does not support|not available|unknown parameter|unrecognized request argument|extra inputs are not permitted)\b'
-    r'|\b(?:not supported|is not supported|are not supported|unsupported|does not support|unknown parameter|unrecognized request argument|extra inputs are not permitted)\b.{0,80}'
+    r'|\b(?:not supported|is not supported|are not supported|unsupported|does not support|unknown parameter|unrecognized request argument|extra inputs are not permitted)\b[^.;\n]{0,80}'
     r'(?<![A-Za-z0-9_-])(?:tools?|tool_choice|function_calling|function calling|functions?)(?![A-Za-z0-9_-])(?!\s*(?:\[|\.[A-Za-z0-9_]))'
-    r'|\b(?:tool|function)[ _-]?calling\b.{0,40}\b(?:not supported|unsupported|disabled)\b'
+    r'|\b(?:tool|function)[ _-]?calling\b[^.;\n]{0,40}\b(?:not supported|unsupported|disabled)\b'
     r')'
 )
 
@@ -700,10 +700,13 @@ def _classify_http_error(status, body_bytes, payload, responses=False):
         )
     ):
         return 'model'
-    if status in (400, 404, 422) and tool_request and (
-        _TOOL_UNSUPPORTED_RE.search(blob)
+    tool_or_model_params = {'tools', 'tool_choice', 'functions', 'function_call', 'model'}
+    clean_params = [p.strip().lower() for p in params if p.strip()]
+    unrelated_param = bool(clean_params) and not any(p in tool_or_model_params for p in clean_params)
+    if status in (400, 404, 422) and tool_request and not unrelated_param and (
+        any(_TOOL_UNSUPPORTED_RE.search(m) for m in messages)
         or (
-            any(p in ('tools', 'tool_choice', 'functions', 'function_call') for p in param_l.split())
+            any(p in ('tools', 'tool_choice', 'functions', 'function_call') for p in clean_params)
             and re.search(r'unsupported|not supported|unknown|unrecognized|not allowed', blob)
         )
     ):
