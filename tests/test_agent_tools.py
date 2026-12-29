@@ -85,6 +85,9 @@ class AgentTools(unittest.TestCase):
         self.assertEqual(len(tools.PROPOSAL_TOOL_NAMES), 9)
         for name in tools.PROPOSAL_TOOL_NAMES:
             self.assertNotIn(name, {s['name'] for s in default_defs})
+        query_spec = tools.TOOL_BY_NAME['query_database_rows']['parameters']
+        self.assertTrue({'q', 'filters', 'sorts', 'group_by'} <= set(query_spec['required']))
+        self.assertEqual(len(tools.TOOL_DEFS), 20)
 
     def test_arguments(self):
         for raw in ['[]', '{"q":1,"q":2}', '{"x":{"a":1,"a":2}}', '{"x":NaN}', '{"x":Infinity}',

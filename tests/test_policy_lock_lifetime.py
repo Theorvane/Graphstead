@@ -832,6 +832,38 @@ class PolicyLockLifetimePostgresTests(fixture._KnowledgeDatabaseFixture):
             self.assertIsNotNone(row)
             self.assertEqual(row['object_key'], uploaded_keys[0])
 
+    def test_real_pg_open_page_upload_does_not_hold_policy_lock(self):
+        from app import databases_api
+        did, rid = str(uuid.uuid4()), str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO workspace_databases(id,workspace_id,name,default_view) VALUES(%s,%s,'Open Page DB','table')",
+                (did, DEFAULT),
+            )
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Row Page','{}'::jsonb,0)""",
+                (rid, did, DEFAULT),
+            )
+        routes = {r.name: r.endpoint for r in self.main.app.routes if hasattr(r, 'endpoint')}
+        with patch.object(databases_api, 'db', self.db):
+            result = self._assert_policy_lock_free_during_stalled_upload(
+                lambda: routes['open_or_create_row_page'](
+                    did, rid, {'expected_rev': 1, 'expected_db_rev': 1}, {'scope': self.scope}
+                )
+            )
+        self.assertIn('note_id', result)
+        with self.db() as c:
+            row = c.execute('SELECT note_id, rev FROM database_rows WHERE id=%s', (rid,)).fetchone()
+            self.assertEqual(str(row['note_id']), result['note_id'])
+            self.assertEqual(int(row['rev']), 2)
+            db_row = c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (did,)).fetchone()
+            self.assertEqual(int(db_row['content_rev']), 2)
+            note = c.execute('SELECT id FROM notes WHERE id=%s AND NOT deleted', (result['note_id'],)).fetchone()
+            self.assertIsNotNone(note)
+            job = c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (result['note_id'],)).fetchone()
+            self.assertEqual(int(job['wanted']), 1)
+
     def test_real_pg_idle_in_transaction_session_timeout_applied(self):
         timeout_ms = storage.idle_in_tx_timeout_ms()
         self.assertEqual(timeout_ms, 60000)

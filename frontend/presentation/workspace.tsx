@@ -87,6 +87,8 @@ import { validatePermissions } from "../domain/share-scope";
 import { useNavigation } from "./use-navigation";
 import { NavigationSettingsSection } from "./navigation-settings";
 import { SettingsSearch } from "./settings-search";
+import { EmbeddingSettingsSection } from "./embedding-settings";
+import { AwarenessSettingsSection } from "./awareness-settings";
 import { MAX_PINNED_NOTES, RECENT_PREVIEW_COUNT } from "../domain/navigation";
 import {
   closeOtherSessionTabs,
@@ -426,7 +428,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       serial: number;
     } | null>(null),
     [databases, setDatabases] = useState<DatabaseSummary[]>([]),
+    [databasesError, setDatabasesError] = useState<string | null>(null),
+    [databasesHasMore, setDatabasesHasMore] = useState(false),
+    [databasesNextOffset, setDatabasesNextOffset] = useState<number | null>(null),
+    [databasesLoadingMore, setDatabasesLoadingMore] = useState(false),
     [activeDatabase, setActiveDatabase] = useState<DatabaseDetail | null>(null),
+    [dbEntryView, setDbEntryView] = useState<{ viewId?: string | null; q?: string }>({}),
     [createDbOpen, setCreateDbOpen] = useState(false),
     [agentTrigger, setAgentTrigger] = useState<{
       seq: number;
@@ -737,7 +744,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setUnlinkedMentions([]);
     setSessionTabs(emptySessionTabs());
     setDatabases([]);
+    setDatabasesError(null);
+    setDatabasesHasMore(false);
+    setDatabasesNextOffset(null);
+    setDatabasesLoadingMore(false);
     setActiveDatabase(null);
+    setDbEntryView({});
+    setCreateDbOpen(false);
     setNavHistory({ stack: [], index: -1 });
     setAnnotations(null);
     setStatus(null);
@@ -748,23 +761,68 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     jump.current = null;
     history.current = emptyHistory();
   }
+  async function fetchDatabasePage(wsId: string, offset: number, language: Language) {
+    const headers: Record<string, string> = {};
+    if (wsId) headers["X-Workspace-Id"] = wsId;
+    const res = await fetch(`/api/databases?limit=100&offset=${offset}&lang=${language}`, {
+      headers,
+    });
+    if (!res.ok) {
+      let detail = "";
+      try {
+        const payload = (await res.json()) as { detail?: unknown; error?: unknown };
+        const value = payload?.detail ?? payload?.error;
+        if (typeof value === "string") detail = value;
+      } catch {}
+      throw new Error(detail || `HTTP ${res.status}`);
+    }
+    const items = (await res.json()) as DatabaseSummary[];
+    const hasMore = res.headers.get("X-Databases-Has-More") === "true";
+    const next = Number(res.headers.get("X-Databases-Next-Offset") ?? offset + items.length);
+    return { items, hasMore, nextOffset: Number.isFinite(next) ? next : offset + items.length };
+  }
+  async function loadMoreDatabases() {
+    const wsId = workspaceIdRef.current;
+    if (!wsId || databasesNextOffset === null || databasesLoadingMore) return;
+    const epoch = clearEpoch.current;
+    setDatabasesLoadingMore(true);
+    try {
+      const page = await fetchDatabasePage(wsId, databasesNextOffset, currentLanguage());
+      if (epoch !== clearEpoch.current || wsId !== workspaceIdRef.current) return;
+      setDatabases((list) => {
+        const seen = new Set(list.map((item) => item.id));
+        return [...list, ...page.items.filter((item) => !seen.has(item.id))];
+      });
+      setDatabasesError(null);
+      setDatabasesHasMore(page.hasMore);
+      setDatabasesNextOffset(page.hasMore ? page.nextOffset : null);
+    } catch (err) {
+      if (epoch === clearEpoch.current && wsId === workspaceIdRef.current) {
+        setDatabasesError(formatError(err));
+      }
+    } finally {
+      if (epoch === clearEpoch.current) setDatabasesLoadingMore(false);
+    }
+  }
   async function refresh() {
     // Navigation must not discard the shared list; only a cleared context may.
     const epoch = clearEpoch.current;
     const requestedWsId = workspaceIdRef.current;
-    const [{ notes, status, policy, jev }, wsList, sharedList, pluginList, dbList] =
-      await Promise.all([
-        service.refresh(),
-        api("/workspaces").catch(() => [] as WorkspaceSummary[]),
-        api("/shared-notes").catch(() => [] as SharedNoteSummary[]),
-        api<InstalledPlugin[]>("/plugins/installed").catch(() => [] as InstalledPlugin[]),
-        api<DatabaseSummary[]>("/databases").catch(() => [] as DatabaseSummary[]),
-      ]);
+    const [core, wsList, sharedList, pluginList, dbResult] = await Promise.all([
+      service.refresh(),
+      api("/workspaces").catch(() => [] as WorkspaceSummary[]),
+      api("/shared-notes").catch(() => [] as SharedNoteSummary[]),
+      api<InstalledPlugin[]>("/plugins/installed").catch(() => [] as InstalledPlugin[]),
+      fetchDatabasePage(requestedWsId ?? "", 0, currentLanguage())
+        .then((page) => ({ ok: true as const, page }))
+        .catch((error: unknown) => ({ ok: false as const, error: formatError(error) })),
+    ]);
+    const { notes, status, policy, jev } = core;
     if (epoch !== clearEpoch.current) return;
     const active = wsList.find((w) => w.id === requestedWsId) ?? wsList[0];
     if (active && requestedWsId !== null && active.id !== requestedWsId) {
-      // Membership fallback changed workspace: discard stale lists fetched under old ID
-      // and refetch fresh data under active.id before rendering.
+      // Membership fallback changed workspace: purge every database surface and abort
+      // in-flight database work before refetching under the new workspace.
       workspaceIdRef.current = active.id;
       setWorkspaceId(active.id);
       setWorkspaceRole(active.role);
@@ -772,6 +830,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setNotes([]);
       setSharedNotes([]);
       setDatabases([]);
+      setDatabasesError(null);
+      setDatabasesHasMore(false);
+      setDatabasesNextOffset(null);
+      setDatabasesLoadingMore(false);
+      setActiveDatabase(null);
+      setDbEntryView({});
+      setCreateDbOpen(false);
+      contextEpoch.current++;
+      clearEpoch.current++;
+      setClearEpochNum((n) => n + 1);
+      setView((current) => (current === "database" ? "doc" : current));
       setSessionTabs(emptySessionTabs());
       try {
         localStorage.setItem("graphstead-workspace", active.id);
@@ -786,7 +855,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setWorkspaces(wsList);
     setSharedNotes(sharedList);
     setInstalledPlugins(pluginList);
-    setDatabases(dbList);
+    if (dbResult.ok) {
+      setDatabases(dbResult.page.items);
+      setDatabasesError(null);
+      setDatabasesHasMore(dbResult.page.hasMore);
+      setDatabasesNextOffset(dbResult.page.hasMore ? dbResult.page.nextOffset : null);
+    } else {
+      setDatabases([]);
+      setDatabasesError(dbResult.error);
+      setDatabasesHasMore(false);
+      setDatabasesNextOffset(null);
+    }
     if (active) {
       if (workspaceIdRef.current !== active.id) {
         workspaceIdRef.current = active.id;
@@ -1718,6 +1797,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       }
       if (mod && e.key.toLowerCase() === "s") {
         e.preventDefault();
+        if (view === "database" || targetEl?.closest(".db-shell")) return;
         safe(save)();
       }
       if (
@@ -2817,39 +2897,68 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const currentDb = useRef<string | null>(null);
   currentDb.current = view === "database" ? (activeDatabase?.database.id ?? null) : null;
 
-  async function openDatabase(dbId: string, page = 1, reload = false) {
-    if (reload && currentDb.current !== dbId) return;
-    const applyResponse = beginDbRequest(dbId, reload);
+  async function openDatabase(
+    dbId: string,
+    page = 1,
+    reload = false,
+    options: { viewId?: string | null; q?: string } = {},
+  ): Promise<DatabaseDetail | null> {
+    if (reload && currentDb.current !== dbId) return null;
+    const wsId = workspaceIdRef.current;
+    const applyResponse = beginDbRequest(dbId, reload ? "reload" : "navigation", wsId ?? "");
     const epoch = contextEpoch.current;
-    const detail = await api<DatabaseDetail>(`/databases/${dbId}?page=${page}`);
-    if (epoch !== contextEpoch.current || (reload && currentDb.current !== dbId)) return;
-    if (!applyResponse()) return;
+    const detail = await api<DatabaseDetail>(
+      `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
+    );
+    if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return null;
+    if (reload && currentDb.current !== dbId) return null;
+    if (!applyResponse()) return null;
     currentDb.current = dbId;
     setActiveDatabase(detail);
     setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));
     if (!reload) {
+      setDbEntryView(options);
       setView("database");
       setDrawer(false);
     }
+    return detail;
   }
 
   async function createNewDatabase(payload: {
     name: string;
     template: "tasks" | "wiki_hub" | "blank";
+    description?: string;
+    seed_samples?: boolean;
   }) {
     const created = await api<DatabaseSummary>("/databases", {
       method: "POST",
-      body: payload,
+      body: { ...payload, lang: lang === "en" ? "en" : "ko" },
     });
     await refresh();
     await openDatabase(created.id);
     notify(t("database.createdToast"));
   }
 
-  async function removeDatabase(dbId: string) {
-    await api(`/databases/${dbId}`, { method: "DELETE" });
-    setActiveDatabase(null);
-    setView("doc");
+  async function removeDatabase(dbId: string, expected: { rev: number; content_rev: number }) {
+    const epoch = contextEpoch.current;
+    const wsId = workspaceIdRef.current;
+    try {
+      await api(`/databases/${dbId}`, {
+        method: "DELETE",
+        body: { expected_rev: expected.rev, expected_content_rev: expected.content_rev },
+      });
+    } catch (err) {
+      if (epoch === contextEpoch.current && wsId === workspaceIdRef.current) {
+        notify(formatError(err));
+      }
+      throw err;
+    }
+    if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+    if (activeDatabase?.database.id === dbId) {
+      setActiveDatabase(null);
+      setDbEntryView({});
+      setView((current) => (current === "database" ? "doc" : current));
+    }
     await refresh();
     notify(t("database.deletedToast"));
   }
@@ -2971,13 +3080,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         icon: "plus",
         run: () => create(),
       },
-      {
-        id: "core.new-database",
-        label: t("database.newDatabase"),
-        category: t("palette.catCore"),
-        icon: "table",
-        run: () => setCreateDbOpen(true),
-      },
+      ...(canEditWorkspace
+        ? [
+            {
+              id: "core.new-database",
+              label: t("database.newDatabase"),
+              category: t("palette.catCore"),
+              icon: "table",
+              run: () => setCreateDbOpen(true),
+            },
+          ]
+        : []),
       {
         id: "core.graph",
         label: t("palette.cmdOpenGraph"),
@@ -3616,8 +3729,34 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         </button>
                       </li>
                     ))}
-                    {!databases.length && (
+                    {databasesError && (
+                      <li className="db-sidebar-error" role="alert">
+                        <span>
+                          {t("database.listLoadFailed")}: {databasesError}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn line"
+                          onClick={() => void safe(() => refresh())()}
+                        >
+                          {t("database.retry")}
+                        </button>
+                      </li>
+                    )}
+                    {!databases.length && !databasesError && (
                       <li className="pin-hint">{t("database.emptySidebar")}</li>
+                    )}
+                    {databasesHasMore && (
+                      <li>
+                        <button
+                          type="button"
+                          className="db-sidebar-load-more"
+                          disabled={databasesLoadingMore}
+                          onClick={() => void loadMoreDatabases()}
+                        >
+                          {databasesLoadingMore ? t("database.loading") : t("database.loadMore")}
+                        </button>
+                      </li>
                     )}
                   </ul>
                 </section>
@@ -4979,7 +5118,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             aria-label={t("agent.railDatabases")}
             onClick={() => {
               if (databases.length > 0) void safe(() => openDatabase(databases[0].id))();
-              else setCreateDbOpen(true);
+              else if (canEditWorkspace) setCreateDbOpen(true);
             }}
           >
             <Icon name="table" />
@@ -5488,9 +5627,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 />
               ) : view === "database" && activeDatabase ? (
                 <DatabaseView
+                  key={`${workspaceId ?? ""}:${activeDatabase.database.id}`}
                   api={api}
                   detail={activeDatabase}
                   canEdit={canEditWorkspace}
+                  workspaceId={workspaceId ?? ""}
+                  lang={lang === "en" ? "en" : "ko"}
+                  initialViewId={dbEntryView.viewId ?? null}
+                  initialQuery={dbEntryView.q ?? ""}
                   onReload={(id, page) => openDatabase(id, page, true)}
                   onDeleteDatabase={removeDatabase}
                   onOpenRowPage={async (nid) => {
@@ -5817,6 +5961,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 <Icon name="spark" />
                 {t("settings.tabAgent")}
               </Tabs.Trigger>
+              {settingsCapabilities.owner && (
+                <Tabs.Trigger value="embedding">
+                  <Icon name="remote" />
+                  {t("settings.tabEmbedding")}
+                </Tabs.Trigger>
+              )}
               <Tabs.Trigger value="organization">
                 <Icon name="auto" />
                 {t("settings.tabOrganization")}
@@ -5846,6 +5996,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     members: t("settings.tabPeople"),
                     organization: t("settings.tabOrganization"),
                     agent: t("settings.tabAgent"),
+                    embedding: t("settings.tabEmbedding"),
                     mcp: t("settings.tabMcp"),
                     admin: t("settings.tabAdmin"),
                   }[settingsTab]
@@ -5906,6 +6057,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   </Button>
                 </div>
               </div>
+              <AwarenessSettingsSection api={api} onNotify={notify} />
             </Tabs.Content>
 
             <Tabs.Content value="workspace" className="settings-tab-body">
@@ -6198,6 +6350,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               />
             </Tabs.Content>
 
+            <Tabs.Content value="embedding" className="settings-tab-body">
+              <WorkspaceScopeBadge name={activeWorkspaceName} />
+              <EmbeddingSettingsSection
+                key={workspaceId ?? "none"}
+                api={api}
+                isOwner={settingsCapabilities.owner}
+                onNotify={notify}
+              />
+            </Tabs.Content>
+
             <Tabs.Content value="mcp" className="settings-tab-body">
               <WorkspaceScopeBadge name={activeWorkspaceName} />
               <McpTokensSection
@@ -6436,8 +6598,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         />
       </Modal>
       <Modal
-        open={createDbOpen}
-        onOpenChange={setCreateDbOpen}
+        open={createDbOpen && canEditWorkspace}
+        onOpenChange={(open) => setCreateDbOpen(open && canEditWorkspace)}
         title={t("database.createModalTitle")}
       >
         <CreateDatabasePanel onCreate={createNewDatabase} onClose={() => setCreateDbOpen(false)} />

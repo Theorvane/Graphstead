@@ -247,14 +247,22 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
         self.assertEqual(page['database']['row_count'],501)
         self.assertEqual([r['title'] for r in page['rows']], ['Row 501'])
         with self.assertRaises(HTTPException):
-            self.routes['open_or_create_row_page'](did,page['rows'][0]['id'],self.other)
+            self.routes['open_or_create_row_page'](did,page['rows'][0]['id'],
+                {'expected_rev':1,'expected_db_rev':1},self.other)
         with self.assertRaises(ValueError):
-            self.routes['create_row'](did,{'title':'bad\0title'},self.owner)
-        patch_data = {'properties':[{'name':'Text','type':'text','id':'text'}], 'expected_properties':[]}
+            self.routes['create_row'](did,{'title':'bad\0title','expected_db_rev':1},self.owner)
+        patch_data = {'properties':[{'name':'Text','type':'text','id':'text'}],
+                      'expected_properties':[], 'expected_rev':1}
         self.routes['update_database'](did,patch_data,self.owner)
+        stale = {'properties':[{'name':'Text','type':'text','id':'text'}],
+                 'expected_properties':[], 'expected_rev':2}
         with self.assertRaises(HTTPException) as conflict:
-            self.routes['update_database'](did,patch_data,self.owner)
+            self.routes['update_database'](did,stale,self.owner)
         self.assertEqual(conflict.exception.status_code,409)
+        stale_rev = {'name':'Renamed','expected_rev':1}
+        with self.assertRaises(HTTPException) as conflict_rev:
+            self.routes['update_database'](did,stale_rev,self.owner)
+        self.assertEqual(conflict_rev.exception.status_code,409)
 
     def test_signup_plugins_and_single_page_link(self):
         self.assertTrue(plugins_api._workspace_plugins(self.scope))

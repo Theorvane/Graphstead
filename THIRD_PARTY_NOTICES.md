@@ -1,7 +1,8 @@
 # Rights and third-party notices
 
-No project-wide license has been selected for Graphstead. This file does not grant
-a license to first-party source or choose a license on the owner's behalf.
+Graphstead is licensed under the Apache License, Version 2.0 (see `LICENSE` and
+`NOTICE`). This file does not grant a license to first-party source or choose a
+license on the owner's behalf.
 
 The active stylesheet imports the exact color tokens and styles of the MIT-licensed
 Theorvane Design System v2.4.0 (`Theorvane/design-system@88ae4753`) vendored under

@@ -541,15 +541,60 @@ export type AgentModelChoice =
 export type DatabasePropertyType =
   "text" | "select" | "multi_select" | "number" | "date" | "checkbox" | "url";
 export type DatabaseViewType = "table" | "board" | "gallery" | "list";
+export type DatabaseViewKind = DatabaseViewType | "calendar";
+export type DatabaseOptionColor =
+  "gray" | "blue" | "green" | "yellow" | "red" | "purple" | "pink" | "orange";
 export interface DatabaseSelectOption {
   value: string;
-  color: "gray" | "blue" | "green" | "yellow" | "red" | "purple" | "pink" | "orange";
+  color: DatabaseOptionColor;
 }
 export interface DatabaseProperty {
   id: string;
   name: string;
   type: DatabasePropertyType;
   options?: DatabaseSelectOption[];
+}
+export type DatabaseFieldRef =
+  | { kind: "property"; id: string }
+  | { kind: "builtin"; name: "title" | "created" | "updated" | "position" };
+export type DatabaseFilterOp =
+  | "contains"
+  | "equals"
+  | "not_equals"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "between"
+  | "in"
+  | "any"
+  | "all"
+  | "is_empty"
+  | "is_not_empty";
+export interface DatabaseFilterClause {
+  field: DatabaseFieldRef;
+  op: DatabaseFilterOp;
+  value: unknown;
+}
+export interface DatabaseFilters {
+  match: "and" | "or";
+  clauses: DatabaseFilterClause[];
+}
+export interface DatabaseSort {
+  field: DatabaseFieldRef;
+  direction: "asc" | "desc";
+}
+export interface DatabaseView {
+  id: string;
+  name: string;
+  kind: DatabaseViewKind;
+  visible_properties: string[];
+  widths: Record<string, number>;
+  filters: DatabaseFilterClause[];
+  filter_match?: "and" | "or";
+  sorts: DatabaseSort[];
+  group_by: string | null;
+  date_property_id: string | null;
 }
 export interface DatabaseSummary {
   id: string;
@@ -559,6 +604,11 @@ export interface DatabaseSummary {
   description: string;
   properties: DatabaseProperty[];
   default_view: DatabaseViewType;
+  default_view_id: string | null;
+  default_view_kind: DatabaseViewKind;
+  views: DatabaseView[];
+  rev: number;
+  content_rev: number;
   row_count?: number;
   created: string;
   updated: string;
@@ -572,6 +622,7 @@ export interface DatabaseRow {
   cover: string;
   values: Record<string, unknown>;
   position: number;
+  rev: number;
   created: string;
   updated: string;
 }
@@ -579,6 +630,41 @@ export interface DatabaseDetail {
   page: number;
   database: DatabaseSummary;
   rows: DatabaseRow[];
+}
+export interface DatabaseGroupTotal {
+  key: string | boolean | null;
+  count: number;
+}
+export interface DatabaseQueryRequest {
+  view_id?: string | null;
+  page?: number;
+  limit?: number;
+  q?: string;
+  filters?: DatabaseFilters | DatabaseFilterClause[];
+  filter_match?: "and" | "or";
+  sorts?: DatabaseSort[];
+  group_by?: string | null;
+  group_key?: string | boolean | null;
+  date_property_id?: string | null;
+  date_from?: string;
+  date_to?: string;
+  undated_only?: boolean;
+  expected_rev?: number;
+  expected_content_rev?: number;
+  lang?: "ko" | "en";
+}
+export interface DatabaseQueryResponse {
+  database: DatabaseSummary;
+  rows: DatabaseRow[];
+  page: number;
+  page_size: number;
+  limit: number;
+  row_count: number;
+  matched_count: number;
+  has_more: boolean;
+  group_totals: DatabaseGroupTotal[];
+  rev: number;
+  content_rev: number;
 }
 export interface AuthSettings {
   signup_enabled: boolean;
@@ -599,6 +685,112 @@ export interface McpToken {
   expires: string;
   revoked: boolean;
 }
+export type EmbeddingBackend = "minilm" | "external_api";
+export interface EmbeddingSettings {
+  backend: EmbeddingBackend;
+  external_enabled: boolean;
+  provider: string;
+  base_url: string;
+  base_url_present: boolean;
+  base_url_host: string;
+  model: string;
+  dimension: number;
+  api_key_present: boolean;
+  api_key_version: number | null;
+  allow_loopback: boolean;
+  active_generation_compatible: boolean;
+  requires_generation_cutover: boolean;
+  compatibility_reason: "compatible" | "no_active_generation" | "generation_switch_required";
+  live_http_enabled: boolean;
+}
+export interface EmbeddingSettingsUpdate {
+  backend: EmbeddingBackend;
+  external_enabled: boolean;
+  provider: string;
+  base_url: string;
+  model: string;
+  dimension: number;
+  api_key?: string;
+  clear_api_key?: boolean;
+  allow_loopback: boolean;
+}
+export interface AwarenessSettings {
+  opt_out: boolean;
+  deployment_enabled: boolean;
+  scope: "editors_only";
+}
+export interface AwarenessSettingsUpdate {
+  opt_out: boolean;
+}
+export interface AdoptionPreviewSource {
+  note_id: string;
+  title: string;
+  revision: number;
+  /** Only accessible inherited sources may be rendered; hidden entries are ignored. */
+  accessible?: boolean;
+  restricted?: boolean;
+}
+export interface AdoptionPreviewSourcePrecondition {
+  note_id: string;
+  revision: number;
+  body_sha256: string;
+}
+export type AdoptionPreviewMode = "append" | "replace_body";
+export interface AdoptionPreviewProposal {
+  workspace_id: string;
+  derived_artifact_id: string;
+  derived_artifact_version: number;
+  derived_payload_sha256: string;
+  generator_version: string;
+  rule_version: string;
+  schema_version: string;
+  canonical_target_note_id: string;
+  expected_target_revision?: number;
+  expected_revision?: number;
+  expected_target_body_sha256: string;
+  expected_manual_annotations_rev: number;
+  mode: AdoptionPreviewMode;
+  proposed_body_sha256: string;
+  unified_diff: string;
+  diff_sha256: string;
+  preserves_bom: boolean;
+  line_ending: string;
+  ends_with_newline: boolean;
+  source_preconditions: AdoptionPreviewSourcePrecondition[];
+  required_access_version: number;
+  manual_annotations_untouched: boolean;
+  requires_human_confirmation: boolean;
+  automatic_write_allowed: boolean;
+  sharing_policy_gate_pending: boolean;
+  execution_status: string;
+  proposal_digest?: string;
+  confirmation_digest?: string;
+}
+export interface AdoptionPreviewResponse {
+  proposal: AdoptionPreviewProposal;
+  accessible_sources?: AdoptionPreviewSource[];
+  canonical_markdown?: string;
+  proposed_markdown?: string;
+  target_title?: string;
+  manual_annotations?: ManualAnnotations;
+}
+export interface AdoptionConfirmRequest {
+  derived_artifact_id: string;
+  derived_artifact_version: number;
+  canonical_target_note_id: string;
+  expected_revision: number;
+  confirmation_digest: string;
+  mode: AdoptionPreviewMode;
+  human_confirmed: true;
+  auto_apply: false;
+  modify_manual_annotations: false;
+}
+export interface AdoptionConfirmResult {
+  status?: string;
+  execution_status?: string;
+  proposal_digest?: string;
+  confirmation_digest?: string;
+}
 export interface IssuedMcpToken {
   id: string;
   token: string;
@@ -617,6 +809,22 @@ export interface WikiClient {
   (path: "/status", options?: ClientOptions): Promise<Status>;
   (path: "/organization/settings", options?: ClientOptions): Promise<Policy>;
   (path: "/jev/settings", options?: ClientOptions): Promise<JevPolicy>;
+  (
+    path: "/settings/embedding",
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<EmbeddingSettings>;
+  (
+    path: "/settings/embedding",
+    options: ClientOptions & { method: "PUT"; body: EmbeddingSettingsUpdate },
+  ): Promise<EmbeddingSettings>;
+  (
+    path: "/settings/awareness",
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<AwarenessSettings>;
+  (
+    path: "/settings/awareness",
+    options: ClientOptions & { method: "PUT"; body: AwarenessSettingsUpdate },
+  ): Promise<AwarenessSettings>;
   (
     path: "/session" | "/login" | "/signup" | "/setup/bootstrap" | "/setup/owner",
     options?: ClientOptions,
