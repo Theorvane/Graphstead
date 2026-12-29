@@ -231,18 +231,16 @@ def _external_preflight(holder=None):
           ORDER BY j.next_try FOR UPDATE OF n, j SKIP LOCKED LIMIT 1''', (MAX_ATTEMPTS,)).fetchone()
         if not candidate:
             return None
-        if holder is not None:
-            holder['note_id'] = str(candidate['id'])
         job = c.execute('SELECT * FROM jobs WHERE note_id=%s FOR UPDATE', (candidate['id'],)).fetchone()
         if not job:
             return None
+        if holder is not None:
+            # Rollback restores this identity, including any expired lease.
+            holder.update(note_id=str(candidate['id']), wanted=job['wanted'], previous_error=job['error'])
         note = c.execute('SELECT * FROM notes WHERE id=%s', (candidate['id'],)).fetchone()
         if job['wanted'] < note['rev']:
             c.execute('UPDATE jobs SET wanted=%s,attempts=0,error=NULL WHERE note_id=%s', (note['rev'], note['id']))
             job = dict(job, wanted=note['rev'], attempts=0, error=None)
-        if holder is not None:
-            holder['wanted'] = job['wanted']
-            holder['previous_error'] = job['error']
         policy_epoch = version(c)
         snapshot = identity(note, policy_epoch)
         if job['wanted'] != snapshot['revision']:
@@ -279,8 +277,6 @@ def _external_preflight(holder=None):
         ).fetchone()
         if not claimed:
             raise RuntimeError('stale_projection')
-        if holder is not None:
-            holder['claim'] = claim
         return {
             'note_id': str(note['id']), 'workspace_id': str(note['workspace_id']),
             'revision': snapshot['revision'], 'policy_epoch': policy_epoch,
@@ -407,6 +403,8 @@ def _external_tick():
         data = _external_preflight(holder)
         if data is None:
             return False
+        # The promoted revision and replacement claim are now committed.
+        holder.update(wanted=data['wanted'], claim=data['claim'])
         fetched = {}
         if data['pending']:
             vectors = provider.embed_workspace_texts(

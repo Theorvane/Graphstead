@@ -601,8 +601,14 @@ class _DeadlineSocket:
         self.raw = raw
         self._deadline = deadline
         self._timeout = None
+        self._closed = threading.Event()
+
+    def check_open(self):
+        if self._closed.is_set():
+            raise_security_error('transport')
 
     def clamp_timeout(self):
+        self.check_open()
         remaining = self._deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError('pinned request deadline exceeded')
@@ -615,9 +621,15 @@ class _DeadlineSocket:
 
     def connect(self, address):
         expected = ipaddress.ip_address(address[0])
+        self.check_open()
         if self.raw is None:
             self.raw = _default_socket_factory(expected.version)
+            # Cancellation may have closed the wrapper during allocation.
+            if self._closed.is_set():
+                self.raw.close()
+                raise_security_error('transport')
         self.clamp_timeout()
+        self.check_open()
         self.raw.connect(address)
         if ipaddress.ip_address(self.raw.getpeername()[0]) != expected:
             raise_security_error('ssrf')
@@ -631,6 +643,7 @@ class _DeadlineSocket:
         return self.raw.recv(size)
 
     def close(self):
+        self._closed.set()
         if self.raw is not None:
             self.raw.close()
 
@@ -652,11 +665,17 @@ class _TrackingTLSContext:
 
     def wrap_socket(self, raw_socket, server_hostname=None):
         raw_socket.clamp_timeout()
-        tls_socket = self._inner.wrap_socket(raw_socket.raw, server_hostname=server_hostname)
+        raw_socket.check_open()
+        tls_socket = self._inner.wrap_socket(
+            raw_socket.raw, server_hostname=server_hostname, do_handshake_on_connect=False,
+        )
         if tls_socket is None:
             raise_security_error('transport')
         wrapped = _DeadlineSocket(tls_socket, self._deadline)
         self._holder.add(wrapped)
+        wrapped.settimeout(raw_socket._timeout)
+        wrapped.check_open()
+        tls_socket.do_handshake()
         return wrapped
 
 

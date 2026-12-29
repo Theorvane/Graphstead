@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import math
 import os
@@ -27,10 +28,10 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.fernet import Fernet
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, UploadFile
 from psycopg.errors import CheckViolation
 
-from app import embedding_api, generation_service, index_generations, knowledge_service, read_service, store, worker, workspace_api
+from app import embedding_api, generation_service, index_generations, jev, knowledge_service, organization, read_service, store, worker, workspace_api
 from app.access import AccessScope
 from app.domain.access import Principal
 from app.domain.knowledge import digest
@@ -1254,10 +1255,54 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
                 self.assertEqual(c.execute('SELECT attempts,error FROM jobs').fetchone(),
                                  {'attempts': 1, 'error': newer})
 
+    def test_expired_older_revision_backs_off_after_promotion_rolls_back(self):
+        self._prepare_staged_external()
+        expired = worker._external_preflight()
+        store.save(self.note['title'], 'revision two', self.nid, 1, scope=self.scope)
+        with self.db() as c:
+            c.execute("UPDATE jobs SET wanted=1,error=%s,next_try=clock_timestamp()-interval '1 second'",
+                      (expired['claim'],))
+        self._configure(model='changed-model')
+        self.assertEqual(self.note['rev'], 2)
+        self.assertTrue(worker.tick())
+        with self.db() as c:
+            job = c.execute("SELECT wanted,attempts,error,next_try>clock_timestamp() AS delayed FROM jobs").fetchone()
+            self.assertEqual(job, {'wanted': 1, 'attempts': 1, 'error': 'projection_failed', 'delayed': True})
+        self.assertFalse(worker.tick())
+
+    def test_bulk_writers_leave_live_claim_and_lease_intact(self):
+        with patch.dict(os.environ, {'ORIGIN': 'https://example.invalid'}):
+            from app import main
+        self._prepare_staged_external()
+        worker._external_preflight()
+
+        def lease():
+            with self.db() as c:
+                return c.execute('SELECT wanted,error,next_try FROM jobs WHERE note_id=%s', (self.nid,)).fetchone()
+
+        original = lease()
+        self.assertTrue(original['error'].startswith('claim:'))
+        with patch.object(organization, 'db', self.db), patch.object(jev, 'db', self.db), \
+                patch.object(main, 'db', self.db):
+            organization.set_settings(True, organization.settings()['rev'])
+            organization.manual_update(self.nid, {'tags': ['synthetic']}, self.scope)
+            store.reindex()
+            jev.settings({'rev': jev.status()['rev'], 'enabled': False})
+            jev.consent('local-wiki', {'rev': 1, 'enabled': False, 'confirm': 'ALLOW_SOURCE_EGRESS'})
+            store.save('Peer', 'ordinary save', scope=self.scope)
+            with self.db() as c:
+                store.save('Another peer', 'transactional save', connection=c, scope=self.scope)
+            upload = UploadFile(io.BytesIO(b'imported text'), filename='Imported.md')
+            asyncio.run(main.import_notes(upload, {'scope': self.scope}))
+            self.assertEqual(lease(), original)
+            self.due()
+            store.reindex()
+            self.assertIsNone(lease()['error'])
+
     def test_final_dispatch_blocks_expired_lease_during_dns(self):
         self._assert_final_work_denied_zero_paid(lambda _original, _gid: self.due())
 
-    def test_retry_and_reindex_preserve_inflight_claim_and_status(self):
+    def test_organization_retry_and_reindex_preserve_inflight_claim_and_status(self):
         with patch.dict(os.environ, {'ORIGIN': 'https://example.invalid'}):
             from app import main
         self._prepare_staged_external()
@@ -1273,6 +1318,8 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
         bridge = self.tls.socket_factory()
         with self.enable_flag(), patch.object(main, 'db', self.db), \
                 patch.object(workspace_api, 'db', self.db), \
+                patch.object(organization, 'db', self.db), patch.object(organization, 'graph'), \
+                patch.object(worker, 'reconcile', organization.reconcile), \
                 patch.object(provider, '_default_socket_factory', bridge), \
                 patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()), \
                 patch.object(provider, '_default_resolver', self.resolver):
@@ -1285,6 +1332,7 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
                 self.assertIsNone(status['error'])
                 knowledge_service.control(self.nid, 'retry', self.note['rev'], self.scope)
                 main.rebuild(row)
+                settings = organization.set_settings(True, organization.settings()['rev'])
                 self.assertEqual(main.status(row)['jobs'][0], status)
                 self.assertFalse(worker.tick())
             finally:
@@ -1293,6 +1341,11 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
             self.assertFalse(thread.is_alive())
             self.assertEqual(main.status(row)['jobs'], [])
         self.assertEqual(len(self.server.requests), 1)
+
+        with self.db() as c:
+            self.assertEqual(c.execute("SELECT count(*) AS n FROM embedding_egress_events WHERE outcome='allow'").fetchone()['n'], 1)
+            self.assertEqual(c.execute('SELECT policy_rev FROM derived_annotations WHERE note_id=%s',
+                                       (self.nid,)).fetchone()['policy_rev'], settings['rev'])
 
     def test_final_dispatch_blocks_note_edit_during_dns(self):
         def mutate(_original, _gid):
@@ -1540,6 +1593,62 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
             for thread in workers:
                 thread.join(2)
         self._wait_dispatch_idle()
+
+    def test_cancel_during_lazy_allocation_never_connects_or_starts_tls(self):
+        entered = threading.Event()
+        release = threading.Event()
+        bridge = self.tls.socket_factory()
+
+        def paused_factory(version):
+            entered.set()
+            release.wait(5)
+            return bridge(version)
+
+        def cancel(done, deadline):
+            self.assertTrue(entered.wait(3))
+            raise asyncio.CancelledError()
+
+        with self.enable_flag(), patch.object(provider, '_default_socket_factory', paused_factory), \
+                patch.object(provider, '_wait_for_dispatch', cancel):
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    self.call(socket_factory=None)
+            finally:
+                release.set()
+                self._wait_dispatch_idle()
+        self.assertEqual(len(bridge.sockets), 1)
+        self.assertIsNone(bridge.sockets[0].requested)
+        self.assertEqual(bridge.sockets[0].fileno(), -1)
+        self.assertEqual(self.server.connections, 0)
+        self.assertEqual(self.server.sni, [])
+        self.assertEqual(self.server.requests, [])
+
+    def test_cancel_during_tls_handoff_prevents_handshake(self):
+        entered = threading.Event()
+        release = threading.Event()
+        context = self.tls.client_factory()()
+        wrap = context.wrap_socket
+
+        def paused_wrap(*args, **kwargs):
+            tls = wrap(*args, **kwargs)
+            entered.set()
+            release.wait(5)
+            return tls
+
+        def cancel(done, deadline):
+            self.assertTrue(entered.wait(3))
+            raise asyncio.CancelledError()
+
+        with self.enable_flag(), patch.object(context, 'wrap_socket', paused_wrap), \
+                patch.object(provider, '_wait_for_dispatch', cancel):
+            try:
+                with self.assertRaises(asyncio.CancelledError):
+                    self.call(tls_context_factory=lambda: context)
+            finally:
+                release.set()
+                self._wait_dispatch_idle()
+        self.assertEqual(self.server.sni, [])
+        self.assertEqual(self.server.requests, [])
 
     def test_cancellation_during_timeout_cleanup_propagates(self):
         entered = threading.Event()
