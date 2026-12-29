@@ -1,14 +1,16 @@
 # RFC: Authorized Ephemeral Awareness Contract (Editor-Only, Default-ON Opt-Out, Default-OFF Gate)
 
 Tracking: [Awareness #46](https://github.com/Theorvane/Graphstead/issues/46)
-(parent [C2 #25](https://github.com/Theorvane/Graphstead/issues/25)).
+(parent [C2 #25](https://github.com/Theorvane/Graphstead/issues/25), closed).
 Base: `52f634ff97b01484ca1e63d6e7695cc05e9dc840` (`origin/dev`, after PR #78).
-Status: **Backend contract & pure in-memory implementation only; deployment gate
-remains default-OFF and unmounted.** Both `#46` and `#25` remain **OPEN**. C1
-WebSocket transport (`app/collaboration_transport.py`) is untouched and continues
-to reject awareness frames. Settings UI, persisted preference migration, live
-WebSocket integration, C2 browser binding, independent security review, and
-owner enablement remain separate gates.
+Status: **Backend contract and pure in-memory implementation, plus per-user
+opt-out Settings UI/API and persisted preference migration 35 (PR #87), are
+implemented; the deployment gate remains default-OFF and unmounted pending WSS
+transport integration.** C2 `#25` is **CLOSED**; `#46` remains **OPEN** for live
+transport enablement. C1 WebSocket transport (`app/collaboration_transport.py`)
+is untouched and continues to reject awareness frames. Live WebSocket
+integration, independent security review, and owner enablement remain separate
+gates.
 
 ## Ratified Owner Policy Decision (Item 1814 e24282)
 
@@ -38,8 +40,9 @@ owner enablement remain separate gates.
 
 ### Follow-up after PR #77 merges (explicitly NOT in this PR)
 
-- **Settings UI toggle** for the per-user opt-out preference.
-- **Persistent preference migration** to store the opt-out setting safely.
+- **Settings UI toggle** for the per-user opt-out preference (shipped in PR #87).
+- **Persistent preference migration** to store the opt-out setting safely
+  (migration 35 shipped in PR #87).
 - **C1/WSS integration**: transport-level awareness flag wiring, bounded send
   timeouts, per-frame shared `POLICY_LOCK` gate, and live enablement review.
 - **Live browser/desktop acceptance** for multi-tab, revocation, opt-out, and
@@ -294,9 +297,10 @@ tests.
   FastAPI, or loggers).
 - `EphemeralAwarenessRegistry` explicitly rejects `pickle` serialization
   (`__getstate__` and `__reduce__` raise `TypeError`).
-- Awareness state and the in-memory opt-out preference are never written to
-  PostgreSQL, S3, Neo4j, Redis, disk, version history, search indexes, backups,
-  or application logs. Persisted preference migration is a follow-up gate.
+- Awareness live state is never written to PostgreSQL, S3, Neo4j, Redis, disk,
+  version history, search indexes, backups, or application logs. The per-user
+  opt-out preference is persisted only in `user_awareness_preferences`
+  (migration 35, PR #87); persisting it does not enable live transport.
 
 ## 6. Verification Scope and Remaining Blockers
 
@@ -309,13 +313,11 @@ editor-to-viewer downgrade purge across tabs, default-OFF deployment failure,
 detached policy errors, and all-12-map reclamation. Unit tests are contract
 evidence only and do not substitute for live WebSocket/DB/browser acceptance.
 
-Remaining blockers before `#46` or `#25` can close or enable:
+Remaining blockers before `#46` can enable live awareness (`#25` is **CLOSED**):
 
-- **#46 follow-up after PR #77 merges**: Settings UI toggle for the per-user
-  opt-out preference, persistent preference migration, explicit WSS adapter
-  wiring (preserving C1's per-frame shared `POLICY_LOCK` gate and bounded send
-  timeouts), frontend feature-guard/SyncState integration, independent security
-  review, and multi-tab / revoke / opt-out / password-change live-stack
-  acceptance.
-- **#25**: C2 browser relative-position editor binding, real multi-browser
-  IndexedDB/WSS acceptance, and C3 operational enablement authorization.
+- **#46**: explicit WSS adapter wiring (preserving C1's per-frame shared
+  `POLICY_LOCK` gate and bounded send timeouts), frontend feature-guard/SyncState
+  integration, independent security review, and multi-tab / revoke / opt-out /
+  password-change live-stack acceptance. Per-user opt-out Settings UI/API and
+  persisted preference migration 35 shipped in PR #87; the deployment gate stays
+  default-OFF until WSS transport integration is enabled.
