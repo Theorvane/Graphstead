@@ -6,6 +6,7 @@ calls, zero external network, and no audio/transcript persistence.
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import datetime
 import io
@@ -27,6 +28,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+import httpx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from psycopg.errors import CheckViolation
@@ -222,13 +224,18 @@ class _TLSMockServer:
             self.received.set()
             parts = self._responder(self.request)
             if parts:
-                for part in parts:
+                for item in parts:
+                    if isinstance(item, tuple):
+                        part, delay = item
+                    else:
+                        part, delay = item, 0.005
+                    if delay:
+                        time.sleep(delay)
                     if part:
                         try:
                             tls.sendall(part)
                         except OSError:
                             break
-                        time.sleep(0.005)
             try:
                 tls.shutdown(socket.SHUT_RDWR)
             except OSError:
@@ -1513,6 +1520,189 @@ class VoiceAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(response.json()['detail'], 'voice_endpoint_blocked')
         tls_context.assert_not_called()
 
+    def test_settings_put_db_blocks_run_off_event_loop_while_lock_contended(self):
+        token = secrets.token_hex(16)
+        csrf = 'synthetic-async-csrf'
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO sessions(token,csrf,expires,user_id) "
+                "VALUES(%s,%s,now()+interval '1 hour',%s)",
+                (self.main.digest(token), csrf, OWNER),
+            )
+        locked = threading.Event()
+        release = threading.Event()
+        holder_errors = []
+
+        def hold_shared_lock():
+            try:
+                with self.db() as c:
+                    c.execute(
+                        'SELECT pg_advisory_xact_lock_shared(%s)', (POLICY_LOCK,)
+                    )
+                    locked.set()
+                    release.wait(5)
+            except Exception as exc:
+                holder_errors.append(exc)
+
+        holder_thread = threading.Thread(target=hold_shared_lock, daemon=True)
+        holder_thread.start()
+        self.assertTrue(locked.wait(2))
+        watchdog = threading.Timer(3.0, release.set)
+        watchdog.start()
+        try:
+            async def scenario():
+                headers = {
+                    'Origin': self.main.ORIGIN,
+                    'X-CSRF': csrf,
+                    'X-Workspace-Id': DEFAULT,
+                    'Cookie': f'__Host-wiki={token}',
+                }
+                ticks = []
+
+                async def ticker():
+                    while True:
+                        ticks.append(time.monotonic())
+                        await asyncio.sleep(0.02)
+
+                def waiting_holders():
+                    with self.db() as probe:
+                        return probe.execute(
+                            "SELECT count(*) AS n FROM pg_locks WHERE locktype='advisory' "
+                            'AND objid=%s AND NOT granted',
+                            (POLICY_LOCK,),
+                        ).fetchone()['n']
+
+                tick_task = asyncio.create_task(ticker())
+                transport = httpx.ASGITransport(app=self.app)
+                try:
+                    async with httpx.AsyncClient(
+                        transport=transport,
+                        base_url=self.main.ORIGIN,
+                    ) as client:
+                        put_task = asyncio.create_task(
+                            client.put(
+                                '/api/settings/voice',
+                                json=self.voice_body(),
+                                headers=headers,
+                            )
+                        )
+                        waiter_seen = False
+                        for _ in range(50):
+                            if put_task.done():
+                                break
+                            if await asyncio.to_thread(waiting_holders):
+                                waiter_seen = True
+                                break
+                            await asyncio.sleep(0.02)
+                        self.assertTrue(waiter_seen)
+                        self.assertFalse(put_task.done())
+                        before = len(ticks)
+                        await asyncio.sleep(0.15)
+                        during = len(ticks) - before
+                        self.assertGreaterEqual(during, 3)
+                        self.assertFalse(put_task.done())
+                        release.set()
+                        response = await asyncio.wait_for(put_task, timeout=2.0)
+                        self.assertEqual(response.status_code, 200, response.text)
+                        self.assertEqual(response.json()['model'], 'whisper-1')
+                finally:
+                    tick_task.cancel()
+                    with contextlib.suppress(BaseException):
+                        await tick_task
+
+            asyncio.run(scenario())
+        finally:
+            release.set()
+            watchdog.cancel()
+            holder_thread.join(timeout=3)
+        self.assertFalse(holder_errors)
+        self.assertEqual(self.voice_row()['model'], 'whisper-1')
+
+    def test_provider_slow_drip_overall_deadline_timeout_and_cleanup(self):
+        self.save_voice()
+        config = self.preflight().json()['config_version']
+        audio = self.audio_payload()
+        payload = json.dumps({'text': 'slow drip transcript'}).encode('utf-8')
+        pieces = [payload[index:index + 4] for index in range(0, len(payload), 4)]
+        framed = [
+            f'{len(piece):x}\r\n'.encode('ascii') + piece + b'\r\n'
+            for piece in pieces
+        ]
+        framed.append(b'0\r\n\r\n')
+        header = (
+            b'HTTP/1.1 200 OK\r\n'
+            b'Content-Type: application/json\r\n'
+            b'Transfer-Encoding: chunked\r\n\r\n'
+        )
+        response_parts = [(header, 0.0)] + [(part, 0.1) for part in framed]
+        server = _TLSMockServer(
+            self.ca_path,
+            self.cert_path,
+            self.key_path,
+            lambda _request: response_parts,
+        )
+        original_holder = voice_api._SocketHolder
+        original_scrub = voice_api.scrub_bytearray
+        created_holders = []
+        scrubbed_records = []
+
+        class TrackingHolder(original_holder):
+            def __init__(self):
+                super().__init__()
+                self.tracked_sockets = []
+                created_holders.append(self)
+
+            def add(self, sock):
+                self.tracked_sockets.append(sock)
+                return super().add(sock)
+
+        def tracked_scrub(buffer):
+            scrubbed_records.append((buffer, len(buffer)))
+            return original_scrub(buffer)
+
+        try:
+            with patch.object(voice_api, '_PROVIDER_OVERALL_TIMEOUT_SECONDS', 0.3), \
+                    patch.object(voice_api, '_SocketHolder', TrackingHolder), \
+                    patch.object(voice_api, 'scrub_bytearray', tracked_scrub), \
+                    patch.object(voice_api, 'MAX_CONCURRENT_TRANSCRIPTIONS', 1):
+                with self.pinned_transport(server):
+                    started = time.monotonic()
+                    response = self.transcribe(self.owner_client, config, audio)
+                    elapsed = time.monotonic() - started
+            self.assertEqual(response.status_code, 504, response.text)
+            self.assertEqual(response.json()['detail'], 'voice_timeout')
+            self.assertNotIn(b'slow drip transcript', response.content)
+            self.assertLess(elapsed, 0.65)
+            self.assertEqual(voice_api._ACTIVE_TRANSCRIPTIONS, 0)
+            self.assertEqual(len(created_holders), 1)
+            self.assertTrue(created_holders[0]._closed)
+            self.assertEqual(created_holders[0]._sockets, [])
+            self.assertTrue(created_holders[0].tracked_sockets)
+            for sock in created_holders[0].tracked_sockets:
+                self.assertEqual(sock.fileno(), -1)
+            self.assertTrue(scrubbed_records)
+            self.assertTrue(all(len(buffer) == 0 for buffer, _size in scrubbed_records))
+            self.assertTrue(
+                any(size == len(audio) for _buffer, size in scrubbed_records)
+            )
+        finally:
+            server.close()
+
+        fast_server = _TLSMockServer(
+            self.ca_path,
+            self.cert_path,
+            self.key_path,
+            lambda _request: _raw_response(b'{"text":"after timeout"}'),
+        )
+        try:
+            with self.pinned_transport(fast_server), \
+                    patch.object(voice_api, 'MAX_CONCURRENT_TRANSCRIPTIONS', 1):
+                followup = self.transcribe(self.owner_client, config, audio)
+            self.assertEqual(followup.status_code, 200, followup.text)
+            self.assertEqual(followup.json(), {'text': 'after timeout'})
+        finally:
+            fast_server.close()
+
     def test_provider_failures_response_validation_timeout_and_no_leaks(self):
         self.save_voice()
         config = self.preflight().json()['config_version']
@@ -1579,6 +1769,11 @@ class VoiceAPISQL(fixture._KnowledgeDatabaseFixture):
                 lambda _req: _raw_response(
                     json.dumps({'text': 'see https://speech.invalid/v1/audio/transcriptions'}).encode()
                 ),
+                'voice_response_invalid',
+            ),
+            (
+                'lone-surrogate',
+                lambda _req: _raw_response(b'{"text":"\\ud800"}'),
                 'voice_response_invalid',
             ),
         ]

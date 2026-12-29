@@ -63,6 +63,7 @@ _UPLOAD_TIMEOUT_SECONDS = 30.0
 _CONNECT_TIMEOUT_SECONDS = 5.0
 _READ_TIMEOUT_SECONDS = 30.0
 _PROVIDER_OVERALL_TIMEOUT_SECONDS = 60.0
+_PROVIDER_CLEANUP_GRACE_SECONDS = 1.0
 MAX_CONCURRENT_TRANSCRIPTIONS = 4
 _TRANSCRIPTION_PATH = '/v1/audio/transcriptions'
 _AUDIO_TYPES = {
@@ -707,6 +708,7 @@ def _provider_transcription(
     extension: str,
     audio: bytearray,
     holder: _SocketHolder,
+    deadline: float | None = None,
 ) -> str:
     multipart = None
     response_body = None
@@ -714,6 +716,8 @@ def _provider_transcription(
     raw_socket = None
     tls_socket = None
     try:
+        if deadline is None:
+            deadline = time.monotonic() + _PROVIDER_OVERALL_TIMEOUT_SECONDS
         try:
             key_text = bytes(api_key).decode('ascii')
         except UnicodeDecodeError:
@@ -726,7 +730,6 @@ def _provider_transcription(
         except ValueError:
             _fail(503, 'voice_endpoint_blocked')
         family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
-        deadline = time.monotonic() + _PROVIDER_OVERALL_TIMEOUT_SECONDS
         try:
             raw_socket = socket.socket(family, socket.SOCK_STREAM)
         except OSError:
@@ -868,10 +871,6 @@ def _provider_transcription(
         text = payload.get('text')
         if type(text) is not str:
             _fail(502, 'voice_response_invalid')
-        try:
-            text.encode('utf-8')
-        except UnicodeEncodeError:
-            _fail(502, 'voice_response_invalid')
         text = text.strip()
         try:
             text_bytes = text.encode('utf-8')
@@ -923,19 +922,27 @@ def register_voice_api(app, current, write_guard):
     @app.put('/api/settings/voice')
     async def update_voice_settings(request: Request, row=Depends(write_guard)):
         scope = row['scope']
-        with db() as c:
-            scope.authenticate(c)
-            scope.admin(c)
+
+        def owner_precheck():
+            with db() as c:
+                scope.authenticate(c)
+                scope.admin(c)
+
+        await asyncio.to_thread(owner_precheck)
         body = await _read_json_object(request)
         parsed = _validate_update_payload(body, scope.principal.workspace_id)
-        with mutation(scope) as c:
-            wid = scope.principal.workspace_id
-            existing = c.execute(
-                f'SELECT {_SELECT_FIELDS} FROM voice_settings '
-                'WHERE workspace_id=%s FOR UPDATE',
-                (wid,),
-            ).fetchone()
-            return _apply_update(c, scope, existing, parsed)
+
+        def save_settings():
+            with mutation(scope) as c:
+                wid = scope.principal.workspace_id
+                existing = c.execute(
+                    f'SELECT {_SELECT_FIELDS} FROM voice_settings '
+                    'WHERE workspace_id=%s FOR UPDATE',
+                    (wid,),
+                ).fetchone()
+                return _apply_update(c, scope, existing, parsed)
+
+        return await asyncio.to_thread(save_settings)
 
     @app.get('/api/notes/{nid}/transcribe')
     def transcribe_preflight(nid: str, row=Depends(current)):
@@ -1052,6 +1059,9 @@ def register_voice_api(app, current, write_guard):
             ):
                 _fail(409, 'voice_config_changed')
 
+            provider_deadline = (
+                time.monotonic() + _PROVIDER_OVERALL_TIMEOUT_SECONDS
+            )
             holder = _SocketHolder()
             task = asyncio.create_task(
                 asyncio.to_thread(
@@ -1066,6 +1076,7 @@ def register_voice_api(app, current, write_guard):
                     extension=extension,
                     audio=audio,
                     holder=holder,
+                    deadline=provider_deadline,
                 )
             )
 
@@ -1075,11 +1086,32 @@ def register_voice_api(app, current, write_guard):
 
             task.add_done_callback(consume_task_result)
             try:
-                text = await asyncio.shield(task)
+                remaining = provider_deadline - time.monotonic()
+                if remaining <= 0:
+                    _fail(504, 'voice_timeout')
+                try:
+                    text = await asyncio.wait_for(
+                        asyncio.shield(task),
+                        timeout=remaining,
+                    )
+                except TimeoutError:
+                    holder.close()
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(task),
+                            timeout=_PROVIDER_CLEANUP_GRACE_SECONDS,
+                        )
+                    except BaseException:
+                        if not task.done():
+                            task.cancel()
+                    _fail(504, 'voice_timeout')
             except asyncio.CancelledError:
                 holder.close()
                 try:
-                    await asyncio.wait_for(asyncio.shield(task), timeout=1.0)
+                    await asyncio.wait_for(
+                        asyncio.shield(task),
+                        timeout=_PROVIDER_CLEANUP_GRACE_SECONDS,
+                    )
                 except BaseException:
                     pass
                 raise
