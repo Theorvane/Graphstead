@@ -1954,6 +1954,100 @@ try {
       await context.close();
     }
   });
+
+  // 14. Paired queued title revert test: keep focus vs blur during held 2nd PUT preserves concurrent rename.
+  await scenario("queued row-title revert coalesces blur and preserves concurrent rename", async () => {
+    for (const shouldBlur of [false, true]) {
+      const fixture = createFixture({ role: "owner", lang: "en" });
+      const originalServe = fixture.serve;
+      const holds = [];
+      let putCount = 0;
+      fixture.serve = async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/databases/db1/rows/r1" && route.request().method() === "PUT") {
+          putCount += 1;
+          const idx = putCount;
+          if (idx <= 2) {
+            await new Promise((resolve) => {
+              holds.push(resolve);
+            });
+          }
+          const response = await originalServe(route);
+          if (idx === 2) {
+            // Simulate concurrent editor rename between 2nd write and detail refresh.
+            const target = fixture.row("db1", "r1");
+            target.title = "Concurrent";
+            target.rev = 4;
+            fixture.db("db1").content_rev += 1;
+          }
+          return response;
+        }
+        return originalServe(route);
+      };
+      const context = await browser.newContext({
+        locale: "en-US",
+        viewport: { width: 1440, height: 900 },
+        colorScheme: "light",
+      });
+      const page = await context.newPage();
+      page.setDefaultTimeout(7000);
+      await page.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return fixture.serve(route);
+      });
+      try {
+        await page.goto("https://example.invalid/?workspace=w&note=a");
+        await page.locator("#note-title").waitFor();
+        const helpers = makePageHelpers(page, fixture);
+        await helpers.openDatabaseByName("Roadmap");
+        await page.locator(".db-table tbody tr").first().waitFor();
+        const input = page.locator('tr[data-row-id="r1"] input.db-cell-input.title');
+        const waitHolds = async (n) => {
+          const deadline = Date.now() + 5000;
+          while (Date.now() < deadline) {
+            if (holds.length >= n) return;
+            await page.waitForTimeout(20);
+          }
+          throw new Error(`timed out waiting for hold ${n} (got ${holds.length})`);
+        };
+        await input.fill("First");
+        await input.press("Enter");
+        await waitHolds(1);
+        await input.fill("Kickoff");
+        await input.press("Enter");
+        holds[0]();
+        await waitHolds(2);
+        if (shouldBlur) await input.blur();
+        await page.waitForTimeout(120);
+        holds[1]();
+        await page.waitForTimeout(450);
+        const puts = fixture.mutations.filter(
+          (m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1",
+        );
+        assert.equal(puts.length, 2, `shouldBlur=${shouldBlur} must send exactly 2 PUTs`);
+        assert.deepEqual(
+          puts.map((m) => [m.body.title, m.body.expected_rev]),
+          [
+            ["First", 1],
+            ["Kickoff", 2],
+          ],
+        );
+        assert.equal(
+          fixture.row("db1", "r1").title,
+          "Concurrent",
+          `shouldBlur=${shouldBlur} must preserve Concurrent`,
+        );
+      } finally {
+        while (holds.length) holds.shift()();
+        await context.close();
+      }
+    }
+  });
 } finally {
   await browser.close();
 }

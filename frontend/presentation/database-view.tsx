@@ -74,7 +74,7 @@ const NON_CONFLICT_409 = new Set([
   "view_dependency",
 ]);
 
-type MutationResult = { ok: boolean; status?: number; message?: string };
+type MutationResult = { ok: boolean; status?: number; message?: string; rowRev?: number };
 type SaveState = {
   state: "idle" | "saving" | "saved" | "rejected" | "refresh-failed";
   message?: string;
@@ -400,15 +400,18 @@ function CellEditor({
       }
       queuedRef.current = { has: true, raw };
       setDirty(true);
-      return inFlight.current.then((ok) => {
+      return inFlight.current;
+    }
+    const pending = (async (): Promise<boolean> => {
+      let nextRaw = raw;
+      while (true) {
+        const ok = await commitRaw(nextRaw);
         if (!ok) return false;
         if (!queuedRef.current.has) return true;
-        const nextRaw = queuedRef.current.raw;
+        nextRaw = queuedRef.current.raw;
         queuedRef.current = { has: false, raw: undefined };
-        return commitValue(nextRaw);
-      });
-    }
-    const pending = commitRaw(raw).finally(() => {
+      }
+    })().finally(() => {
       inFlight.current = null;
       inFlightValueRef.current = { has: false, raw: undefined };
     });
@@ -630,15 +633,21 @@ function TitleEditor({
       }
       queuedDraftRef.current = latestDraftRef.current;
       setDirty(true);
-      return inFlight.current.then((ok) => {
-        if (!ok) return false;
-        const nextTitle = queuedDraftRef.current;
-        if (nextTitle === null) return true;
-        queuedDraftRef.current = null;
-        return performCommit(nextTitle, true);
-      });
+      return inFlight.current;
     }
-    const pending = performCommit(latestDraftRef.current).finally(() => {
+    const pending = (async (): Promise<boolean> => {
+      let nextTitle = latestDraftRef.current;
+      let force = false;
+      while (true) {
+        const ok = await performCommit(nextTitle, force);
+        if (!ok) return false;
+        const queued = queuedDraftRef.current;
+        if (queued === null) return true;
+        queuedDraftRef.current = null;
+        nextTitle = queued;
+        force = true;
+      }
+    })().finally(() => {
       inFlight.current = null;
       inFlightTitleRef.current = null;
     });
@@ -1782,8 +1791,18 @@ export function DatabaseView({
       if (!currentRow && originRev === null) {
         return { ok: false, status: 404, message: t("database.errors.rowNotFound") };
       }
-      const expectedRev = canAdvance ? (currentRow?.rev ?? originRev) : originRev;
-      const expectedDbRev = canAdvance ? latestRef.current.rev : originDbRev;
+      // Advance queued edits strictly from the acknowledged local write rev,
+      // never from a concurrently reloaded snapshot.
+      const expectedRev =
+        prior !== null
+          ? prior.ok && typeof prior.rowRev === "number"
+            ? prior.rowRev
+            : originRev
+          : canAdvance
+            ? (currentRow?.rev ?? originRev)
+            : originRev;
+      const expectedDbRev =
+        prior !== null ? originDbRev : canAdvance ? latestRef.current.rev : originDbRev;
       const body: Record<string, unknown> = {
         ...patch,
         expected_rev: expectedRev,
@@ -1793,13 +1812,18 @@ export function DatabaseView({
         body.before_row_id = move.beforeRowId;
         body.expected_content_rev = canAdvance ? latestRef.current.content_rev : originContentRev;
       }
-      return runMutation(async () => {
+      let ackRowRev: number | undefined;
+      const res = await runMutation(async () => {
         const updated = await api<DatabaseRow>(`/databases/${database.id}/rows/${rowId}`, {
           method: "PUT",
           body,
         });
-        if (updated?.id) latestRef.current.rows.set(updated.id, updated);
+        if (updated?.id) {
+          latestRef.current.rows.set(updated.id, updated);
+          ackRowRev = updated.rev;
+        }
       });
+      return { ...res, rowRev: ackRowRev };
     })();
     rowQueuesRef.current.set(rowId, run);
     void run.finally(() => {
