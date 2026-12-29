@@ -181,21 +181,8 @@ try {
       report.captures.push({ width, theme, capture });
       // The CLI returns an owned PNG path, copied by the outer evidence collector.
       if (!baseline) {
-        if (baseline) {
-          measure('.blk[data-t="p"] .block-add',"control");
-          if(width === 1440) measure('.blk[data-t="p"] .block-handle',"control");
-          else check("touch uses actual move menu instead of a drag-only grip", read('getComputedStyle(document.querySelector(\'.blk[data-t="p"] .block-handle\')).display==="none"'));
-          measure('.blk[data-t="p"] .block-action-trigger',"control");
-          act("focus","--selector",'.blk[data-t="p"] .block-add'); key("Tab");
-          measure('.blk[data-t="p"] .block-action-trigger',"focus");
-          click('.blk[data-t="p"] .block-action-trigger');
-          measure('.block-actions .it:not([data-disabled])');
-          measure('.block-actions .block-shortcut'); key("Escape");
-          click('.blk[data-t="p"] [data-block-body]'); wait('[contenteditable="true"]');
-        } else {
-          measure('#blocks .rich-segment .milkdown .editor');
-        }
-        click(baseline ? '.blk[data-t="p"] [data-block-body]' : '#blocks .rich-segment .milkdown h1'); wait('[contenteditable="true"]');
+        measure('#blocks .rich-segment .milkdown .editor');
+        click('#blocks .rich-segment .milkdown h1'); wait('[contenteditable="true"]');
         key("Meta+A"); type("/");
         act("wait", "--selector", '.block-command-option');
         check(`${width} ${theme} slash has descriptive grouped options`, read('document.querySelectorAll(".block-command-heading").length===3 && [...document.querySelectorAll(".block-command-option")].every(n=>n.querySelector("svg")&&n.querySelector("small")?.textContent.length>8)'));
@@ -224,15 +211,11 @@ try {
         key("Escape");
         // Return to the saved synthetic sample before the next matrix case.
         act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
-        if (baseline) wait('.blk[data-t="code"] [data-block-body] pre code');
-        else {
-          wait('#blocks .rich-segment [contenteditable="true"]');
-          wait('.cm-content');
-        }
+        wait('#blocks .rich-segment [contenteditable="true"]');
+        wait('.cm-content');
         act("wait","--fn","!document.querySelector('[aria-label=\"Save page\"]')?.hasAttribute('data-dirty')");
         act("eval","--expression","new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true))))");
-        if (baseline) { act("focus", "--selector", '.blk[data-t="code"]'); key("Enter"); }
-        else act("eval","--expression","document.querySelector('.milkdown-code-block')?.scrollIntoView({block:'center'})");
+        act("eval","--expression","document.querySelector('.milkdown-code-block')?.scrollIntoView({block:'center'})");
         wait('.cm-content');
         check(`${width} ${theme} code language and copy are actual controls`, read('!!document.querySelector(".milkdown-code-block .language-button") && !!document.querySelector(".milkdown-code-block .copy-button")'));
         check(`${width} ${theme} code UI is English and code data is neutral`, read('document.querySelector(".copy-button").closest("[lang]").getAttribute("lang")==="en" && document.querySelector(".cm-content").closest("[lang]").getAttribute("lang")===""'));
