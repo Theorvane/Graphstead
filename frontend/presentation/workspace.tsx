@@ -430,7 +430,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     } | null>(null),
     [databases, setDatabases] = useState<DatabaseSummary[]>([]),
     [databasesError, setDatabasesError] = useState<string | null>(null),
-    [databaseCursor, setDatabaseCursor] = useState<{ seq: number; offset: number } | null>(null),
+    [databaseCursor, setDatabaseCursor] = useState<{
+      seq: number;
+      offset: number;
+      unconfirmed: ReadonlySet<string>;
+    } | null>(null),
     [databasesLoading, setDatabasesLoading] = useState(false),
     [activeDatabase, setActiveDatabase] = useState<DatabaseDetail | null>(null),
     [dbEntryView, setDbEntryView] = useState<{ viewId?: string | null; q?: string }>({}),
@@ -866,29 +870,31 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const seq = cursor?.seq ?? ++dbListSeq.current;
     const current = () =>
       seq === dbListSeq.current && epoch === clearEpoch.current && wsId === workspaceIdRef.current;
-    // Retain only confirmed creates until a first page reconciles this workspace.
-    const pending = new Set(pendingDatabaseIds.current);
+    // Only a pass started after a create can establish its absence.
+    const pending = cursor?.unconfirmed ?? new Set(pendingDatabaseIds.current);
     const isPending = (item: DatabaseSummary) => item.workspace_id === wsId && pending.has(item.id);
     if (!cursor) dbReplacementPending.current = true;
     setDatabasesLoading(true);
     try {
       const page = await fetchDatabasePage(wsId ?? "", cursor?.offset ?? 0, currentLanguage());
       if (!current()) return;
-      if (!cursor) pendingDatabaseIds.current.clear();
+      const unconfirmed = new Set(pending);
+      for (const item of page.items) {
+        unconfirmed.delete(item.id);
+        pendingDatabaseIds.current.delete(item.id);
+      }
+      if (!page.hasMore) {
+        for (const id of unconfirmed) pendingDatabaseIds.current.delete(id);
+      }
       setDatabases((list) => {
-        if (!cursor) {
-          if (!page.hasMore || !pending.size) return page.items;
-          const returned = new Set(page.items.map((item) => item.id));
-          return [
-            ...list.filter((item) => isPending(item) && !returned.has(item.id)),
-            ...page.items,
-          ];
-        }
-        const seen = new Set(list.map((item) => item.id));
-        return [...list, ...page.items.filter((item) => !seen.has(item.id))];
+        const retained = list.filter((item) =>
+          isPending(item) ? page.hasMore && unconfirmed.has(item.id) : cursor !== null,
+        );
+        const seen = new Set(retained.map((item) => item.id));
+        return [...retained, ...page.items.filter((item) => !seen.has(item.id))];
       });
       setDatabasesError(null);
-      setDatabaseCursor(page.hasMore ? { seq, offset: page.nextOffset } : null);
+      setDatabaseCursor(page.hasMore ? { seq, offset: page.nextOffset, unconfirmed } : null);
     } catch (err) {
       if (!current()) return;
       if (!cursor) {

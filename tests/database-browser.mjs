@@ -3209,6 +3209,69 @@ try {
     });
   }
 
+  for (const outcome of ["deleted in another tab", "returned on page two", "retried after failed append"]) {
+    await scenario(`reconcile retained database ${outcome}`, async () => {
+      const deleted = outcome === "deleted in another tab";
+      await withPage(browser, { fixtureOptions: { manyDbs: true } }, async ({ page, fixture, helpers }) => {
+        const { l, openCreateDb, openDatabaseByName } = helpers;
+        const group = page.locator('#side .nav-group:has(button[aria-label="New database"])');
+        const names = group.locator(".pinned-page > span:nth-child(2)");
+        const created = names.filter({ hasText: "New project" });
+        await openCreateDb("en");
+        await l(".db-create-panel input[aria-label]").first().fill("New project");
+        await l(".db-create-panel button[type=submit]").click();
+        await page.waitForFunction(() => document.querySelector(".db-title-input")?.value === "New project");
+        assert.equal(await created.count(), 1);
+        if (deleted) {
+          const other = await page.context().newPage();
+          other.setDefaultTimeout(7000);
+          await other.route("**/*", (route) => fixture.serve(route));
+          await other.goto("https://example.invalid/?workspace=w&note=a");
+          await other.locator(".db-sidebar-load-more").click();
+          await makePageHelpers(other, fixture).openDatabaseByName("New project");
+          await other.locator(".db-header-actions .btn.icon").click();
+          await other.locator(".pop").getByText("Delete database").click();
+          const removal = other.waitForResponse((res) => res.request().method() === "DELETE");
+          await other.locator(".db-confirm-dlg [data-confirm-action]").click();
+          assert.equal((await removal).status(), 200);
+          await other.locator("#toast").filter({ hasText: "Database deleted" }).waitFor();
+          await other.close();
+        }
+        await openDatabaseByName("Roadmap");
+        await l(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+        const first = page.waitForResponse("**/api/databases?*offset=0&*");
+        await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+        const firstPage = await (await first).json();
+        assert.equal(firstPage.length, 100);
+        assert.ok(!firstPage.some((item) => item.name === "New project"));
+        await l(".db-shell").waitFor({ state: "detached" });
+        assert.equal(await created.count(), 1, "partial list cannot disprove a creation");
+        const more = group.locator(".db-sidebar-load-more");
+        if (outcome === "retried after failed append") {
+          const unavailable = (route) => route.fulfill({ status: 503, json: { detail: "Page unavailable" } });
+          await page.route("**/api/databases?*offset=100&*", unavailable, { times: 1 });
+          await more.click();
+          await group.locator(".db-sidebar-error").waitFor();
+          assert.equal(await created.count(), 1, "failed append keeps the creation");
+          await group.getByRole("button", { name: "Retry" }).click();
+          await group.locator(".db-sidebar-error").waitFor({ state: "detached" });
+          assert.equal(await created.count(), 1, "replacement still needs page two");
+        }
+        const last = page.waitForResponse("**/api/databases?*offset=100&*");
+        await more.click();
+        const response = await last;
+        assert.equal(response.headers()["x-databases-has-more"], "false");
+        const lastPage = await response.json();
+        assert.equal(lastPage.length, deleted ? 7 : 8);
+        assert.equal(lastPage.some((item) => item.name === "New project"), !deleted);
+        await more.waitFor({ state: "detached" });
+        assert.equal(await created.count(), deleted ? 0 : 1);
+        assert.deepEqual((await names.allTextContents()).sort(), [...fixture.dbs.values()].map((db) => db.name).sort());
+        assert.equal(fixture.mutations.filter((m) => m.method === "POST" && m.path === "/api/databases").length, 1);
+      });
+    });
+  }
+
   await scenario("paginated database list waits for replacement after deletion", async () => {
     await withPage(browser, { fixtureOptions: { manyDbs: true } }, async ({ page, fixture, helpers }) => {
       const { l, openDatabaseByName } = helpers;
