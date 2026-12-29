@@ -3846,22 +3846,43 @@ try {
 
   if (process.env.SCREENSHOT_PREFIX) {
     await scenario("kanban screenshots", async () => {
+      const prefix = process.env.SCREENSHOT_PREFIX;
+      const shot = async (page, width, theme, lang, step) => {
+        const size = width === 390 ? "390x844" : "1440x900";
+        await page.screenshot({
+          path: `/tmp/graphstead-db-kanban-p2-1985/${prefix}-${size}-${theme}-${lang}-${step}.png`,
+          fullPage: false,
+        });
+      };
       for (const width of [1440, 390]) {
         for (const theme of ["light", "dark"]) {
-          await withPage(browser, { width, lang: "en", theme }, async ({ page, helpers }) => {
-            const { l, openDatabaseByName } = helpers;
-            await openDatabaseByName("Roadmap");
-            await l(".db-table tbody tr").first().waitFor();
-            await page.locator(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
-            await l(".db-board").waitFor();
-            await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
-            await page.waitForTimeout(150);
-            const height = width === 390 ? 844 : 900;
-            await page.screenshot({
-              path: `/tmp/graphstead-db-kanban-1977/${process.env.SCREENSHOT_PREFIX}-${width}x${height}-${theme}.png`,
-              fullPage: false,
-            });
-          });
+          for (const lang of ["ko", "en"]) {
+            await withPage(
+              browser,
+              { width, lang, theme, fixtureOptions: { koProps: lang === "ko" } },
+              async ({ page, helpers }) => {
+                const { l, openDatabaseByName } = helpers;
+                await openDatabaseByName("Roadmap");
+                await l(".db-table tbody tr").first().waitFor();
+                await page.locator(".db-view-tabs").getByRole("tab", { name: VIEW_NAMES[lang].board }).click();
+                await l(".db-board").waitFor();
+                await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
+                await page.waitForTimeout(150);
+                await shot(page, width, theme, lang, "board");
+                await l(".db-card .db-card-details-btn").click();
+                await l(".db-inspector").waitFor();
+                await page.waitForTimeout(100);
+                await shot(page, width, theme, lang, "inspector");
+                await l(".db-inspector-head button").click();
+                await l(".db-inspector").waitFor({ state: "hidden" });
+                await l(".db-card a.db-card-title").click();
+                await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Kickoff page");
+                await l("#blocks").waitFor();
+                await page.waitForTimeout(150);
+                await shot(page, width, theme, lang, "editor");
+              },
+            );
+          }
         }
       }
     });
