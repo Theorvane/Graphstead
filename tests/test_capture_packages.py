@@ -150,6 +150,29 @@ class CapturePackagesContractTests(unittest.TestCase):
         self.assertIn('--fail-closed', skill)
         self.assertIn('idempotency', skill.lower())
 
+    def test_docs_define_unambiguous_duplicate_index_and_verification_contract(self):
+        skill = SKILL.read_text(encoding='utf-8')
+        readme = README.read_text(encoding='utf-8')
+        for text in (skill, readme):
+            lowered = ' '.join(text.lower().split())
+            self.assertIn('0600', text)
+            self.assertIn('exit `5`', lowered)
+            self.assertIn('input_error', lowered)
+            self.assertIn('no-op', lowered)
+            self.assertIn('verified update', lowered)
+            self.assertIn('fresh expected revision', lowered)
+            self.assertIn('never create a replacement note', lowered)
+        self.assertIn('exit `4`', skill.lower())
+        self.assertIn('exit `0`', skill.lower())
+        self.assertIn('"allowed": true', skill)
+        readme_checks = readme.lower()
+        self.assertIn('`404`', readme)
+        self.assertIn('`401`', readme)
+        self.assertIn('six read-only tools', readme_checks)
+        self.assertIn('`list_databases`', readme)
+        self.assertIn('five capture-relevant read-only tools', readme_checks)
+        self.assertNotIn('out-of-scope or revoked tokens fail with `401`', readme)
+
 
 class CaptureGuardTests(unittest.TestCase):
     def setUp(self):

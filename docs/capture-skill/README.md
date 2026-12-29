@@ -24,7 +24,7 @@ least-privilege MCP client templates for Claude Code, Codex, and Gemini CLI.
 - Capture writes never use MCP tokens and never bypass server authorization. Use
   only an operator-approved Graphstead editor workflow, limited to the configured
   `GRAPHSTEAD_CAPTURE_WORKSPACE` and `GRAPHSTEAD_CAPTURE_FOLDER`, with mandatory
-  local secret scanning and duplicate/upsert checks.
+  local secret scanning and duplicate no-op/verified-update checks.
 - Jev is optional and disabled by default. Capture works entirely locally with no
   Jev or external LLM.
 - See [`docs/mcp.md`](../mcp.md) for the MCP discovery, token scoping, revocation,
@@ -45,9 +45,11 @@ least-privilege MCP client templates for Claude Code, Codex, and Gemini CLI.
 
 ## Local pre-capture guard
 
-Set the capture scope from the operator's environment, build a JSON payload with
-`source_ref`, `task_ref`, `commit`, `content`, and `target.{workspace,folder}`,
-then run:
+Create the local index once before first use as a new empty private file (mode
+`0600`); preserve existing entries on every later run and append one recorded
+idempotency key per line only after a successful capture. Set the capture scope
+from the operator's environment, build a JSON payload with `source_ref`,
+`task_ref`, `commit`, `content`, and `target.{workspace,folder}`, then run:
 
 ```sh
 python scripts/capture_guard.py \
@@ -58,8 +60,15 @@ python scripts/capture_guard.py \
 
 The guard makes no network or socket calls, prints no raw payload or secret
 values, rejects scope traversal/root wildcards, and refuses any secret finding in
-fail-closed mode (exit `2`). Exit `4` means the idempotency key already exists:
-upsert the existing note instead of creating a duplicate.
+fail-closed mode (exit `2`). Exit `3` means invalid payload/scope fields, exit `4`
+means the idempotency key already exists, and exit `5` (`input_error`) means an
+input error such as a missing or unreadable `--existing-keys` index file.
+
+Only exit `0` with `"status": "ok"` and `"allowed": true` permits creating a new
+note. Exit `4` is never permission to create: handle it as either a no-op or a
+separate verified update of the exact existing in-scope marker using a fresh
+expected revision. If an indexed key cannot be located in the configured
+workspace/folder, stop and report; never create a replacement note.
 
 ## Manual install (opt-in)
 
@@ -85,13 +94,20 @@ upsert the existing note instead of creating a duplicate.
 
 ## Verify
 
-- Client MCP listing shows exactly one `graphstead` server and only allowed
-  read-only tool names from `app/mcp_surface.py`.
-- A `list_notes` or `search` call through the scoped token succeeds (or returns
-  the expected `untrusted_note_data` envelope) without exposing credentials;
-  out-of-scope or revoked tokens fail with `401`/permission denial.
-- Confirm the client cannot see any write MCP tool and that Jev remains disabled
-  unless independently opted in.
+- The server discovery contract in `app/mcp_surface.py` lists six read-only tools:
+  `list_notes`, `search`, `read`, `backlinks`, `links`, and `list_databases`. The
+  capture client templates enable only the five capture-relevant read-only tools
+  (`list_notes`, `search`, `read`, `backlinks`, `links`) and no write tool.
+- With a valid note-scoped token, `list_notes`/`search` succeed with filtered
+  in-scope results that exclude out-of-scope notes, and permitted reads return
+  the expected `untrusted_note_data` envelope without credentials. A direct read
+  of an excluded note returns HTTP `404`; that is a data-scope result, not an
+  authentication failure.
+- Separately, an invalid, expired, or revoked token (including after membership
+  removal) fails authentication with HTTP `401`; verify revocation and filtering
+  independently.
+- Confirm the client exposes only the five allowed read-only tools, cannot see
+  any write MCP tool, and that Jev remains disabled unless independently opted in.
 - Run local package tests from the repository root:
 
 ```sh
