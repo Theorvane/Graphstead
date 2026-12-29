@@ -165,6 +165,7 @@ to `main`. Readiness never authorizes deployment automatically.
 
 ## Source & licensing
 
-No project-wide license has been selected. Public source availability is not a
-grant of redistribution rights. Review [third-party notices](THIRD_PARTY_NOTICES.md)
-and obtain the necessary rights before redistribution.
+Theorvane Graphstead is licensed under the [Apache License, Version 2.0](LICENSE).
+Copyright 2026 Theorvane. See [NOTICE](NOTICE) and
+[third-party notices](THIRD_PARTY_NOTICES.md) for attribution and bundled
+third-party components.
