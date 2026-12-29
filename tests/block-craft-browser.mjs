@@ -168,7 +168,7 @@ try {
     act("viewport", "--width", String(width), "--height", width === 390 ? "844" : "900", "--scale", "1", ...(width === 390 ? ["--mobile"] : []));
     for (const theme of ["light", "dark"]) {
       act("goto", "--url", `${proxy}/?note=${demo}`); wait("#blocks");
-      if (!baseline && width === 1440) act("fill", "--selector", '#side .filter input', "--value", "Block editor field notes");
+      if (!baseline) act("wait","--fn","document.querySelector('#note-title')?.value==='Product: Block editor field notes' && !document.querySelector('#blocks')?.dataset.readonly && [...document.querySelectorAll('#blocks .rich-segment [contenteditable=\"true\"]')].length > 0");
       if (read('document.documentElement.dataset.theme') !== theme) {
         if (width === 390) click('[aria-label="Toggle sidebar"]');
         click(width === 390 ? '.drawer .account-strip button:first-child' : '#side .account-strip button:first-child');
