@@ -14,15 +14,11 @@ export function WorkspaceSwitcher({
   activeId,
   onSwitch,
   onCreate,
-  onOpenShare,
-  onImport,
 }: {
   workspaces: WorkspaceSummary[];
   activeId: string | null;
   onSwitch: (id: string) => void;
   onCreate: (name: string) => Promise<void>;
-  onOpenShare: () => void;
-  onImport: () => void;
 }) {
   const { t } = useTranslation();
   const [open, setOpen] = useState(false);
@@ -145,24 +141,6 @@ export function WorkspaceSwitcher({
               {t("sidebar.createWorkspace")}
             </Menu.Item>
           )}
-          <hr />
-          <Menu.Item className="it" onSelect={onOpenShare}>
-            <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon("lock") }} />
-            {t("share.workspaceTab")}
-          </Menu.Item>
-          <Menu.Item className="it" onSelect={onImport}>
-            <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon("import") }} />
-            {t("common.import")}
-          </Menu.Item>
-          <Menu.Item asChild className="it ws-link-item">
-            <a href={active ? `/api/export?workspace=${encodeURIComponent(active.id)}` : undefined}>
-              <span
-                aria-hidden="true"
-                dangerouslySetInnerHTML={{ __html: window.icon("export") }}
-              />
-              {t("common.export")}
-            </a>
-          </Menu.Item>
         </Menu.Content>
       </Menu.Portal>
     </Menu.Root>

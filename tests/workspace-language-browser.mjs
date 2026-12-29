@@ -35,9 +35,9 @@ try{
     lang('#note-title','',prefix+'user title is neutral');lang('.crumb-title','',prefix+'user breadcrumb is neutral');
     lang('.top',locale,prefix+'topbar locale');lang('.m3-editor-modes',locale,prefix+'mode label locale');
     check(prefix+'mode labels translated',read(`Array.from(document.querySelectorAll('.m3-editor-modes button')).map(n=>n.textContent.trim()).join('|')`)===L.modes.join('|'));
-    click('[aria-label='+JSON.stringify(L.page)+']');wait('.pop');lang('.pop',locale,prefix+'portal selected locale');
-    check(prefix+'portal outside composition root',read('!document.querySelector(".pop").closest("#app")'));
-    check(prefix+'menu labels selected locale',read(`Array.from(document.querySelectorAll('.pop [role=menuitem],.pop .lab')).every(n=>n.closest('[lang]')?.getAttribute('lang')===${JSON.stringify(locale)})`));
+    click('[aria-label='+JSON.stringify(L.page)+']');wait('.page-actions-dialog');lang('.page-actions-dialog',locale,prefix+'portal selected locale');
+    check(prefix+'portal outside composition root',read('!document.querySelector(".page-actions-dialog").closest("#app")'));
+    check(prefix+'menu labels selected locale',read(`(()=>{const nodes=Array.from(document.querySelectorAll('.page-actions-dialog [role="option"] .page-actions-item-text'));return nodes.length>0&&nodes.every(n=>n.closest('[lang]')?.getAttribute('lang')===${JSON.stringify(locale)})})()`));
     key('Escape');check(prefix+'menu Escape restores trigger',read(`document.activeElement?.getAttribute('aria-label')===${JSON.stringify(L.page)}`));
     for(const index of [1,2,3,0]){
       click(`.m3-editor-modes button:nth-child(${index+1})`);

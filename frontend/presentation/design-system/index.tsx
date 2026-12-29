@@ -37,7 +37,7 @@ export function DesignSystem({
       <Tabs.Root className="ds" lang="en" value={section} onValueChange={setSection}>
         <header className="ds-head">
           <div className="ds-intro">
-            <h1>Design system</h1>
+            <h1 tabIndex={-1}>Design system</h1>
             <p>
               The colors, type and components behind every Graphstead page. Everything here follows
               the theme you choose.

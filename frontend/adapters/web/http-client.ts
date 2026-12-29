@@ -54,6 +54,7 @@ export function createHttpClient({
     }
     if (path.startsWith("/search"))
       onSemantic?.(response.headers.get("X-Semantic-Available") !== "false");
+    if (response.status === 204 || response.status === 205) return undefined;
     return response.json();
   };
 }

@@ -1,19 +1,125 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
-import * as Switch from "@radix-ui/react-switch";
 import type {
   AgentActionType,
+  AgentDiscardPendingResponse,
+  AgentModelChoice,
+  AgentModelItem,
+  AgentModelList,
+  AgentProvider,
+  AgentProviderKind,
+  AgentRecoverResponse,
   AgentRunResponse,
   AgentSettings,
+  ChatScope,
+  DatabaseProperty,
   EditorDocument,
+  ProposalAppliedTarget,
+  ProposalDetail,
+  ProposalPreview,
+  ProposalRef,
+  ProposalStatus,
+  ReasoningEffort,
   WikiClient,
 } from "../contracts/wiki";
 import { currentLanguage } from "./i18n";
 import { errorMessage, isComposing } from "./events";
+import type { useChatSessions } from "./use-chat-sessions";
 
 function Icon({ name }: { name: string }) {
   return <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon(name) }} />;
+}
+
+const PROPOSAL_ICONS: Record<string, string> = {
+  create_page: "note",
+  update_page: "pen",
+  move_page: "folder",
+  trash_page: "trash",
+  create_database: "table",
+  add_database_property: "plus",
+  create_database_row: "plus",
+  update_database_row: "pen",
+  delete_database_row: "trash",
+};
+const PROPOSAL_WARNINGS: Record<string, string> = {
+  inherits_access: "agent.warningInheritsAccess",
+  changes_subtree_access: "agent.warningChangesSubtreeAccess",
+  revokes_page_links: "agent.warningRevokesPageLinks",
+  clears_body: "agent.warningClearsBody",
+  permanent_row_delete: "agent.permanentRowDelete",
+  linked_page_unchanged: "agent.warningLinkedPageUnchanged",
+};
+const DATABASE_VIEW_KEYS: Record<string, string> = {
+  table: "database.viewTable",
+  board: "database.viewBoard",
+  gallery: "database.viewGallery",
+  list: "database.viewList",
+};
+const DATABASE_PROP_TYPES = new Set([
+  "text",
+  "select",
+  "multi_select",
+  "number",
+  "date",
+  "checkbox",
+  "url",
+]);
+const INVISIBLE_CHARS =
+  /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]/g;
+const PROPOSAL_KINDS = new Set([
+  "create_page",
+  "update_page",
+  "move_page",
+  "trash_page",
+  "create_database",
+  "add_database_property",
+  "create_database_row",
+  "update_database_row",
+  "delete_database_row",
+]);
+function shortId(value: string): string {
+  return value.length > 12 ? value.slice(0, 8) : value;
+}
+function visibleContent(value: string): string {
+  return value.replace(INVISIBLE_CHARS, (ch) => {
+    const code = ch.codePointAt(0) ?? 0;
+    return `⟦U+${code.toString(16).toUpperCase().padStart(4, "0")}⟧`;
+  });
+}
+function lineEndingKey(value: string): string {
+  const crlf = (value.match(/\r\n/g) || []).length;
+  const loneCr = (value.match(/\r(?!\n)/g) || []).length;
+  const loneLf = (value.match(/(?<!\r)\n/g) || []).length;
+  if (!crlf && !loneCr && !loneLf) return "agent.eolNone";
+  if (crlf && !loneCr && !loneLf) return "agent.eolCrlf";
+  if (loneCr && !crlf && !loneLf) return "agent.eolCr";
+  if (loneLf && !crlf && !loneCr) return "agent.eolLf";
+  return "agent.eolMixed";
+}
+
+interface ProposalReviewState {
+  key: string;
+  sid: string;
+  turnId: string;
+  proposalId: string;
+  loading: boolean;
+  busy: "" | "approve" | "reject";
+  checking: boolean;
+  collapsed: boolean;
+  preview: ProposalPreview | null;
+  reviewToken: string;
+  expiresAt: string;
+  errorKey: string;
+}
+interface ProposalGuard {
+  key: string;
+  userId: string;
+  workspaceId: string;
+  epoch: number;
+  sid: string;
+  selSeq: number;
+  selSid: string | null;
 }
 
 interface AgentMessage {
@@ -25,9 +131,33 @@ interface AgentMessage {
   createdAt: string;
   context?: string;
   error?: string;
+  turnId?: string;
+  optimistic?: boolean;
 }
 
-type ChatScope = "note" | "workspace" | "graph" | "chat";
+async function payloadFingerprint(body: Readonly<Record<string, unknown>>): Promise<string> {
+  const flat = {
+    action: body.action,
+    draft_body: body.draft_body,
+    draft_title: body.draft_title,
+    engine: body.engine,
+    expected_config_id: body.expected_config_id,
+    expected_session_rev: body.expected_session_rev,
+    lang: body.lang,
+    model: body.model,
+    note_id: body.note_id,
+    prompt: body.prompt,
+    reasoning_effort: body.reasoning_effort,
+    scope: body.scope,
+    session_id: body.session_id,
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(flat) ?? "{}");
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
 interface Thread {
   id: number;
   messages: AgentMessage[];
@@ -42,8 +172,10 @@ export function useAgentChat() {
   const [running, setRunning] = useState(false);
   const [expandedSteps, setExpandedSteps] = useState<Set<string>>(new Set());
   const [agentCfg, setAgentCfg] = useState<AgentSettings | null>(null);
+  const [modelChoice, setModelChoice] = useState<AgentModelChoice | null>(null);
   const [recent, setRecent] = useState<Thread[]>([]);
   const lastSeqRef = useRef(0);
+  const settingsSeenRef = useRef(0);
   const pending = useRef<AbortController | null>(null);
 
   function switchChat(next?: Thread) {
@@ -65,6 +197,7 @@ export function useAgentChat() {
     setMessages([]);
     setRecent([]);
     setAgentCfg(null);
+    setModelChoice(null);
     setPrompt("");
     setScope("workspace");
     setExpandedSteps(new Set());
@@ -85,7 +218,10 @@ export function useAgentChat() {
     setRecent,
     agentCfg,
     setAgentCfg,
+    modelChoice,
+    setModelChoice,
     lastSeqRef,
+    settingsSeenRef,
     pending,
     switchChat,
     reset,
@@ -115,6 +251,7 @@ function Answer({ text }: { text: string }) {
 
 export function AgentPanel({
   chat,
+  sessions,
   full,
   onToggleFull,
   onBack,
@@ -124,6 +261,9 @@ export function AgentPanel({
   note,
   raw,
   canEdit,
+  dirty,
+  saving,
+  conflict,
   onOpenNote,
   onInsertMarkdown,
   onReplaceMarkdown,
@@ -131,10 +271,12 @@ export function AgentPanel({
   onInsertWikiLink,
   onOpenSettings,
   onNotify,
+  onActionApplied,
   settingsVersion,
   externalTrigger,
 }: {
   chat: ReturnType<typeof useAgentChat>;
+  sessions: ReturnType<typeof useChatSessions>;
   full: boolean;
   onToggleFull: () => void;
   onBack: () => void;
@@ -144,6 +286,9 @@ export function AgentPanel({
   note: EditorDocument | null;
   raw: string;
   canEdit: boolean;
+  dirty: boolean;
+  saving: boolean;
+  conflict: boolean;
   onOpenNote: (id: string, opts?: { anchor?: string | null }) => void;
   onInsertMarkdown: (md: string) => void;
   onReplaceMarkdown: (md: string) => void;
@@ -151,6 +296,7 @@ export function AgentPanel({
   onInsertWikiLink: (id: string, title: string) => void;
   onOpenSettings: () => void;
   onNotify: (msg: string) => void;
+  onActionApplied?: (preview: ProposalAppliedTarget) => void;
   settingsVersion: number;
   externalTrigger?: { seq: number; action: AgentActionType; prompt?: string } | null;
 }) {
@@ -167,30 +313,1130 @@ export function AgentPanel({
     setRunning,
     expandedSteps,
     setExpandedSteps,
-    recent,
-    setRecent,
     agentCfg,
     setAgentCfg,
+    modelChoice,
+    setModelChoice,
     lastSeqRef,
+    settingsSeenRef,
     pending,
-    switchChat,
   } = chat;
   const input = useRef<HTMLTextAreaElement>(null);
-  const title = messages[0]?.prompt || t("agent.newChat");
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
+  const title = sessions.activeSession?.title || messages[0]?.prompt || t("agent.newChat");
+  const activeSessionId = sessions.activeSession?.id ?? "";
+  const activePending = activeSessionId ? sessions.pendingDescriptorFor(activeSessionId) : null;
   const scrollRef = useRef<HTMLDivElement>(null);
-  const model = agentCfg?.enabled && agentCfg.model ? agentCfg.model : t("agent.localBadge");
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const appliedDetailSeqRef = useRef(0);
+  const pendingTurnRef = useRef<{ sid: string; id: string; fingerprint: string } | null>(null);
+  const [recoveringPending, setRecoveringPending] = useState(false);
+  const [pendingRecoveryError, setPendingRecoveryError] = useState("");
+  const stopRequestedRef = useRef<AbortController | null>(null);
+  const [review, setReview] = useState<ProposalReviewState | null>(null);
+  const reviewRef = useRef<ProposalReviewState | null>(null);
+  reviewRef.current = review;
+  const [uncertainKeys, setUncertainKeys] = useState<Set<string>>(() => new Set());
+  const uncertainKeysRef = useRef<Set<string>>(new Set());
+  uncertainKeysRef.current = uncertainKeys;
+  const [unavailableKeys, setUnavailableKeys] = useState<Set<string>>(() => new Set());
+  const uncertainPreviewsRef = useRef(new Map<string, ProposalAppliedTarget>());
+  const reviewAbortRef = useRef<AbortController | null>(null);
+  const decisionBusyRef = useRef(false);
+  const reviewSeqRef = useRef(0);
+  const toggleRefs = useRef(new Map<string, HTMLButtonElement | null>());
+  const statusRefs = useRef(new Map<string, HTMLElement | null>());
+  const chatCtx = sessions.getContext();
+  const chatSel = sessions.getSelection();
+  const navigationMismatch =
+    sessions.detailLoading || sessions.isNavigationDivergent() || chatSel.sid !== activeSessionId;
+  const sessionReady = Boolean(
+    activeSessionId &&
+      chatCtx.key &&
+      chatCtx.userId &&
+      chatCtx.workspaceId &&
+      chatCtx.active?.id === activeSessionId &&
+      !activePending &&
+      !navigationMismatch,
+  );
+
+  function clearProposalReview() {
+    reviewSeqRef.current++;
+    reviewAbortRef.current?.abort();
+    reviewAbortRef.current = null;
+    decisionBusyRef.current = false;
+    setReview(null);
+  }
+  function markProposalUncertain(key: string, target?: ProposalAppliedTarget | null) {
+    if (target) {
+      uncertainPreviewsRef.current.set(key, {
+        kind: target.kind,
+        target_id: target.target_id,
+        database: target.database ? { id: target.database.id, name: "" } : null,
+      });
+    }
+    setUncertainKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  }
+  function markProposalUnavailable(key: string) {
+    setUnavailableKeys((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
+      return next;
+    });
+  }
+  function settleProposalUncertain(key: string) {
+    uncertainPreviewsRef.current.delete(key);
+    setUncertainKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+    setUnavailableKeys((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }
+  function collapseProposalReview(key: string) {
+    const cur = reviewRef.current;
+    if (!cur || cur.key !== key) return;
+    if (cur.busy || cur.checking || decisionBusyRef.current) {
+      setReview((prev) => (prev && prev.key === key ? { ...prev, collapsed: true } : prev));
+      return;
+    }
+    clearProposalReview();
+  }
+  function captureProposalGuard(sid: string): ProposalGuard | null {
+    const ctx = sessions.getContext();
+    const sel = sessions.getSelection();
+    if (!ctx.key || !ctx.userId || !ctx.workspaceId || !ctx.active || ctx.active.id !== sid)
+      return null;
+    if (sel.sid !== sid) return null;
+    if (sessions.pendingDescriptorFor(sid)) return null;
+    return {
+      key: ctx.key,
+      userId: ctx.userId,
+      workspaceId: ctx.workspaceId,
+      epoch: ctx.epoch,
+      sid,
+      selSeq: sel.seq,
+      selSid: sel.sid,
+    };
+  }
+  function proposalGuardCurrent(guard: ProposalGuard): boolean {
+    const ctx = sessions.getContext();
+    const sel = sessions.getSelection();
+    return (
+      ctx.key === guard.key &&
+      ctx.userId === guard.userId &&
+      ctx.workspaceId === guard.workspaceId &&
+      ctx.epoch === guard.epoch &&
+      ctx.active?.id === guard.sid &&
+      sel.seq === guard.selSeq &&
+      sel.sid === guard.selSid &&
+      sel.sid === guard.sid &&
+      !sessions.isNavigationDivergent() &&
+      !sessions.pendingDescriptorFor(guard.sid)
+    );
+  }
+  function updateProposalMessage(ref: ProposalRef) {
+    setMessages((prev) =>
+      prev.map((m) => {
+        const existing = m.response?.proposal;
+        if (m.role !== "assistant" || !existing || !m.response) return m;
+        if (m.turnId !== ref.turn_id || existing.proposal_id !== ref.proposal_id) return m;
+        return { ...m, response: { ...m.response, proposal: ref } };
+      }),
+    );
+  }
+  function focusProposalStatus(key: string) {
+    requestAnimationFrame(() => statusRefs.current.get(key)?.focus());
+  }
+  function proposalErrorText(key: string): string {
+    if (key === "stale") return t("agent.stale");
+    if (key === "role") return t("agent.proposalRoleDenied");
+    if (key === "dirty") return t("agent.proposalDirtyGuard");
+    if (key === "notReady") return t("agent.proposalNotReady");
+    if (key === "collaboration") return t("agent.proposalCollaboration");
+    if (key === "invalidAncestry") return t("agent.proposalInvalidAncestry");
+    if (key === "lostResponse") return t("agent.proposalLostResponse");
+    if (key === "reloadGuidance") return t("agent.proposalReloadGuidance");
+    return t("agent.proposalUnavailable");
+  }
+  function proposalDirtyBlocked(preview: ProposalPreview): boolean {
+    if (!note?.id || note.id !== preview.target_id) return false;
+    if (!["update_page", "move_page", "trash_page"].includes(preview.kind)) return false;
+    return dirty || saving || conflict;
+  }
+  function proposalFlushBlocked(preview: ProposalPreview): boolean {
+    if (!note?.id || note.id !== preview.target_id) return false;
+    if (!["update_page", "move_page", "trash_page"].includes(preview.kind)) return false;
+    if (dirty || saving || conflict) return true;
+    let flushed = raw;
+    try {
+      flushed = window.wikiFlushBlock?.() ?? raw;
+    } catch {
+      return true;
+    }
+    return flushed !== raw;
+  }
+  function statusOfError(err: unknown): { status: number; message: string } {
+    const status =
+      err && typeof err === "object" && "status" in err
+        ? Number((err as { status?: unknown }).status) || 0
+        : 0;
+    return { status, message: err instanceof Error ? err.message : "" };
+  }
+  async function toggleProposal(proposal: ProposalRef, sid: string) {
+    const key = `${sid}:${proposal.turn_id}:${proposal.proposal_id}`;
+    if (reviewRef.current?.key === key) {
+      const cur = reviewRef.current;
+      if (cur.busy || cur.checking || decisionBusyRef.current) {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, collapsed: !prev.collapsed } : prev,
+        );
+        return;
+      }
+      if (uncertainKeys.has(key)) {
+        const guard = captureProposalGuard(sid);
+        if (!guard) {
+          clearProposalReview();
+          return;
+        }
+        await checkProposalStatus(cur, guard, reviewSeqRef.current, key, null);
+        return;
+      }
+      if (cur.collapsed) {
+        setReview((prev) => (prev && prev.key === key ? { ...prev, collapsed: false } : prev));
+        return;
+      }
+      clearProposalReview();
+      return;
+    }
+    if (decisionBusyRef.current || reviewRef.current?.busy || reviewRef.current?.checking) return;
+    if (uncertainKeys.has(key)) {
+      const guard = captureProposalGuard(sid);
+      if (!guard) return;
+      clearProposalReview();
+      const seq = ++reviewSeqRef.current;
+      const base: ProposalReviewState = {
+        key,
+        sid,
+        turnId: proposal.turn_id,
+        proposalId: proposal.proposal_id,
+        loading: false,
+        busy: "",
+        checking: false,
+        collapsed: false,
+        preview: null,
+        reviewToken: "",
+        expiresAt: proposal.expires_at,
+        errorKey: "",
+      };
+      setReview(base);
+      await checkProposalStatus(base, guard, seq, key, null);
+      return;
+    }
+    const guard = captureProposalGuard(sid);
+    if (!guard) return;
+    clearProposalReview();
+    const seq = ++reviewSeqRef.current;
+    const ctrl = new AbortController();
+    reviewAbortRef.current = ctrl;
+    const base: ProposalReviewState = {
+      key,
+      sid,
+      turnId: proposal.turn_id,
+      proposalId: proposal.proposal_id,
+      loading: true,
+      busy: "",
+      checking: false,
+      collapsed: false,
+      preview: null,
+      reviewToken: "",
+      expiresAt: proposal.expires_at,
+      errorKey: "",
+    };
+    setReview(base);
+    const url = `/agent/sessions/${encodeURIComponent(sid)}/proposals/${encodeURIComponent(proposal.proposal_id)}`;
+    try {
+      const detail = await api<ProposalDetail>(url, { signal: ctrl.signal });
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
+        return;
+      if (
+        !detail ||
+        typeof detail !== "object" ||
+        detail.proposal_id !== proposal.proposal_id ||
+        detail.turn_id !== proposal.turn_id
+      ) {
+        setReview({ ...base, loading: false, errorKey: "unavailable" });
+        return;
+      }
+      const ref: ProposalRef = {
+        proposal_id: detail.proposal_id,
+        turn_id: detail.turn_id,
+        status: detail.status,
+        expires_at: detail.expires_at,
+      };
+      if (detail.status !== "pending") {
+        updateProposalMessage(ref);
+        settleProposalUncertain(key);
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      const preview = detail.preview;
+      const token = typeof detail.review_token === "string" ? detail.review_token : "";
+      if (
+        !preview ||
+        typeof preview !== "object" ||
+        !PROPOSAL_KINDS.has(preview.kind) ||
+        !preview.workspace ||
+        typeof preview.workspace.id !== "string" ||
+        typeof preview.workspace.name !== "string" ||
+        typeof preview.target_id !== "string" ||
+        !Array.isArray(preview.warnings) ||
+        !token
+      ) {
+        setReview({ ...base, loading: false, errorKey: "unavailable" });
+        return;
+      }
+      if (
+        Number.isFinite(Date.parse(detail.expires_at)) &&
+        Date.parse(detail.expires_at) <= Date.now()
+      ) {
+        updateProposalMessage({ ...ref, status: "expired" });
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      updateProposalMessage(ref);
+      setReview({
+        ...base,
+        loading: false,
+        preview,
+        reviewToken: token,
+        expiresAt: detail.expires_at,
+      });
+    } catch (err) {
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
+        return;
+      const { status, message } = statusOfError(err);
+      if (status === 401) {
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        return;
+      }
+      if (status === 410 || message === "proposal_expired") {
+        updateProposalMessage({ ...proposal, status: "expired" });
+        settleProposalUncertain(key);
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      let errorKey = "unavailable";
+      if (status === 403) errorKey = "role";
+      else if (status === 409 && message === "proposal_stale") errorKey = "stale";
+      else if (status === 409 && message === "proposal_not_projected") errorKey = "notReady";
+      else if (status === 409 && message === "collaboration_required") errorKey = "collaboration";
+      else if (status === 409 && message === "invalid_ancestry") errorKey = "invalidAncestry";
+      setReview((prev) =>
+        prev && prev.key === key ? { ...base, loading: false, errorKey } : prev,
+      );
+    } finally {
+      if (reviewAbortRef.current === ctrl) reviewAbortRef.current = null;
+    }
+  }
+  async function checkProposalStatus(
+    statusRef: { sid: string; proposalId: string; turnId: string; expiresAt: string },
+    guard: ProposalGuard,
+    seq: number,
+    key: string,
+    target: ProposalAppliedTarget | null,
+  ) {
+    if (seq !== reviewSeqRef.current || !proposalGuardCurrent(guard)) return;
+    markProposalUncertain(key, target);
+    setReview((prev) =>
+      prev && prev.key === key
+        ? {
+            ...prev,
+            busy: "",
+            checking: true,
+            collapsed: false,
+            preview: null,
+            reviewToken: "",
+            errorKey: "",
+          }
+        : prev,
+    );
+    const ctrl = new AbortController();
+    reviewAbortRef.current?.abort();
+    reviewAbortRef.current = ctrl;
+    const url = `/agent/sessions/${encodeURIComponent(statusRef.sid)}/proposals/${encodeURIComponent(statusRef.proposalId)}`;
+    try {
+      const detail = await api<ProposalDetail>(url, { signal: ctrl.signal });
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
+        return;
+      if (
+        !detail ||
+        typeof detail !== "object" ||
+        detail.proposal_id !== statusRef.proposalId ||
+        detail.turn_id !== statusRef.turnId
+      ) {
+        setReview((prev) =>
+          prev && prev.key === key
+            ? { ...prev, checking: false, collapsed: false, errorKey: "unavailable" }
+            : prev,
+        );
+        return;
+      }
+      const ref: ProposalRef = {
+        proposal_id: detail.proposal_id,
+        turn_id: detail.turn_id,
+        status: detail.status,
+        expires_at: detail.expires_at,
+      };
+      if (detail.status !== "pending") {
+        const refreshPreview = uncertainPreviewsRef.current.get(key);
+        updateProposalMessage(ref);
+        settleProposalUncertain(key);
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        if (detail.status === "approved" && refreshPreview) {
+          onActionApplied?.(refreshPreview);
+        }
+        focusProposalStatus(key);
+        return;
+      }
+      updateProposalMessage(ref);
+      setReview((prev) =>
+        prev && prev.key === key
+          ? {
+              ...prev,
+              checking: false,
+              collapsed: false,
+              preview: null,
+              reviewToken: "",
+              expiresAt: detail.expires_at,
+              errorKey: "lostResponse",
+            }
+          : prev,
+      );
+    } catch (err) {
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard))
+        return;
+      const { status, message } = statusOfError(err);
+      if (status === 410 || message === "proposal_expired") {
+        updateProposalMessage({
+          proposal_id: statusRef.proposalId,
+          turn_id: statusRef.turnId,
+          status: "expired",
+          expires_at: statusRef.expiresAt,
+        });
+        settleProposalUncertain(key);
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      let errorKey = "reloadGuidance";
+      if (status === 404) {
+        markProposalUnavailable(key);
+        errorKey = "unavailable";
+      } else if (status === 403) errorKey = "role";
+      else if (status === 409 && message === "proposal_stale") errorKey = "stale";
+      setReview((prev) =>
+        prev && prev.key === key ? { ...prev, checking: false, collapsed: false, errorKey } : prev,
+      );
+    } finally {
+      if (reviewAbortRef.current === ctrl) reviewAbortRef.current = null;
+    }
+  }
+  async function decideProposal(decision: "approve" | "reject") {
+    const cur = reviewRef.current;
+    if (
+      !cur ||
+      cur.loading ||
+      cur.checking ||
+      cur.busy ||
+      uncertainKeys.has(cur.key) ||
+      decisionBusyRef.current
+    )
+      return;
+    if (!canEdit) {
+      setReview({ ...cur, preview: null, reviewToken: "", errorKey: "role" });
+      return;
+    }
+    if (decision === "approve") {
+      if (!cur.preview || !cur.reviewToken) return;
+      if (proposalDirtyBlocked(cur.preview) || proposalFlushBlocked(cur.preview)) {
+        setReview({ ...cur, errorKey: "dirty" });
+        return;
+      }
+    }
+    const guard = captureProposalGuard(cur.sid);
+    if (!guard) {
+      clearProposalReview();
+      return;
+    }
+    decisionBusyRef.current = true;
+    const seq = reviewSeqRef.current;
+    const statusRef = {
+      sid: cur.sid,
+      proposalId: cur.proposalId,
+      turnId: cur.turnId,
+      expiresAt: cur.expiresAt,
+    };
+    const appliedTarget: ProposalAppliedTarget | null = cur.preview
+      ? {
+          kind: cur.preview.kind,
+          target_id: cur.preview.target_id,
+          database: cur.preview.database ? { id: cur.preview.database.id, name: "" } : null,
+        }
+      : null;
+    const token = cur.reviewToken;
+    const key = cur.key;
+    reviewAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    reviewAbortRef.current = ctrl;
+    setReview((prev) =>
+      prev && prev.key === key
+        ? { ...prev, busy: decision, preview: null, reviewToken: "", errorKey: "" }
+        : prev,
+    );
+    const body =
+      decision === "approve"
+        ? { decision: "approve", turn_id: cur.turnId, review_token: token }
+        : { decision: "reject", turn_id: cur.turnId };
+    const url = `/agent/sessions/${encodeURIComponent(cur.sid)}/proposals/${encodeURIComponent(cur.proposalId)}`;
+    try {
+      const res = await api<ProposalRef>(url, { method: "POST", body, signal: ctrl.signal });
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard)) {
+        if (seq === reviewSeqRef.current) {
+          decisionBusyRef.current = false;
+          reviewAbortRef.current = null;
+        }
+        return;
+      }
+      decisionBusyRef.current = false;
+      reviewAbortRef.current = null;
+      const ref: ProposalRef | null =
+        res &&
+        typeof res === "object" &&
+        res.proposal_id === cur.proposalId &&
+        res.turn_id === cur.turnId &&
+        typeof res.status === "string"
+          ? {
+              proposal_id: res.proposal_id,
+              turn_id: res.turn_id,
+              status: res.status,
+              expires_at: res.expires_at,
+            }
+          : null;
+      if (ref) {
+        updateProposalMessage(ref);
+        if (ref.status !== "pending") settleProposalUncertain(key);
+      }
+      setReview((prev) => (prev && prev.key === key ? null : prev));
+      if (decision === "approve" && ref?.status === "approved" && appliedTarget) {
+        onActionApplied?.(appliedTarget);
+      }
+      focusProposalStatus(key);
+    } catch (err) {
+      if (seq !== reviewSeqRef.current || ctrl.signal.aborted || !proposalGuardCurrent(guard)) {
+        if (seq === reviewSeqRef.current) {
+          decisionBusyRef.current = false;
+          reviewAbortRef.current = null;
+        }
+        return;
+      }
+      const { status, message } = statusOfError(err);
+      decisionBusyRef.current = false;
+      reviewAbortRef.current = null;
+      if (status === 401) {
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        return;
+      }
+      if (status === 410 || message === "proposal_expired") {
+        updateProposalMessage({
+          proposal_id: statusRef.proposalId,
+          turn_id: statusRef.turnId,
+          status: "expired",
+          expires_at: statusRef.expiresAt,
+        });
+        settleProposalUncertain(key);
+        setReview((prev) => (prev && prev.key === key ? null : prev));
+        focusProposalStatus(key);
+        return;
+      }
+      if (status === 409 && message === "proposal_already_decided") {
+        await checkProposalStatus(statusRef, guard, seq, key, appliedTarget);
+        return;
+      }
+      if (status === 409 && message === "proposal_stale") {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "stale" } : prev,
+        );
+        return;
+      }
+      if (status === 403) {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "role" } : prev,
+        );
+        return;
+      }
+      if (status === 409 && message === "proposal_not_projected") {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "notReady" } : prev,
+        );
+        return;
+      }
+      if (status === 409 && message === "collaboration_required") {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "collaboration" } : prev,
+        );
+        return;
+      }
+      if (status === 409 && message === "invalid_ancestry") {
+        setReview((prev) =>
+          prev && prev.key === key ? { ...prev, busy: "", errorKey: "invalidAncestry" } : prev,
+        );
+        return;
+      }
+      if (status === 0 || status === 502 || status === 503 || status === 504) {
+        await checkProposalStatus(statusRef, guard, seq, key, appliedTarget);
+        return;
+      }
+      setReview((prev) =>
+        prev && prev.key === key ? { ...prev, busy: "", errorKey: "unavailable" } : prev,
+      );
+    }
+  }
+
+  useEffect(() => {
+    reviewSeqRef.current++;
+    reviewAbortRef.current?.abort();
+    reviewAbortRef.current = null;
+    decisionBusyRef.current = false;
+    setReview(null);
+  }, [
+    chatCtx.key,
+    chatCtx.userId,
+    chatCtx.workspaceId,
+    chatCtx.epoch,
+    chatCtx.active?.id,
+    chatSel.seq,
+    chatSel.sid,
+    sessions.detailLoading,
+    sessions.loadedMessages?.seq,
+    activePending?.id,
+    canEdit,
+    settingsVersion,
+    conflict,
+  ]);
+
+  useEffect(() => {
+    uncertainPreviewsRef.current.clear();
+    setUncertainKeys(new Set());
+    setUnavailableKeys(new Set());
+  }, [
+    chatCtx.key,
+    chatCtx.userId,
+    chatCtx.workspaceId,
+    chatCtx.epoch,
+    chatCtx.active?.id,
+    chatSel.sid,
+  ]);
+
+  useEffect(() => {
+    if (!review) return;
+    const expires = Date.parse(review.expiresAt);
+    if (!Number.isFinite(expires)) return;
+    const key = review.key;
+    const turnId = review.turnId;
+    const proposalId = review.proposalId;
+    const expire = () => {
+      const current = reviewRef.current;
+      if (!current || current.key !== key) return;
+      if (current.busy || current.checking || uncertainKeysRef.current.has(key)) return;
+      reviewSeqRef.current++;
+      reviewAbortRef.current?.abort();
+      reviewAbortRef.current = null;
+      decisionBusyRef.current = false;
+      setMessages((prev) =>
+        prev.map((m) => {
+          const existing = m.response?.proposal;
+          if (m.role !== "assistant" || !existing || !m.response) return m;
+          if (m.turnId !== turnId || existing.proposal_id !== proposalId) return m;
+          return {
+            ...m,
+            response: {
+              ...m.response,
+              proposal: { ...existing, status: "expired" as ProposalStatus },
+            },
+          };
+        }),
+      );
+      setReview((prev) => (prev && prev.key === key ? null : prev));
+    };
+    const delay = expires - Date.now();
+    if (delay <= 0) {
+      expire();
+      return;
+    }
+    const timer = window.setTimeout(expire, Math.min(delay, 2147483647));
+    return () => window.clearTimeout(timer);
+  }, [review, setMessages]);
+
+  useEffect(() => {
+    const loaded = sessions.loadedMessages;
+    if (!loaded || loaded.seq === appliedDetailSeqRef.current) return;
+    appliedDetailSeqRef.current = loaded.seq;
+    const seen = new Set<string>();
+    const mapped: AgentMessage[] = [];
+    for (const m of loaded.items) {
+      const dedupeKey = `${m.turn_id || m.id}:${m.role}`;
+      if (m.turn_id && seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      const timeLabel = m.created_at
+        ? new Date(m.created_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+        : "";
+      if (m.role === "user") {
+        mapped.push({
+          id: m.id,
+          turnId: m.turn_id,
+          role: "user",
+          prompt: m.unavailable ? t("agent.sessionExpired") : m.content,
+          createdAt: timeLabel,
+        });
+        continue;
+      }
+      if (m.unavailable) {
+        mapped.push({
+          id: m.id,
+          turnId: m.turn_id,
+          role: "assistant",
+          error: m.content,
+          createdAt: timeLabel,
+        });
+        continue;
+      }
+      mapped.push({
+        id: m.id,
+        turnId: m.turn_id,
+        role: "assistant",
+        createdAt: timeLabel,
+        response: {
+          mode: m.response?.mode || "local_rag",
+          source_truncated: Boolean(m.response?.source_truncated),
+          replace_allowed: false,
+          action: m.response?.action || "ask",
+          steps: m.response?.steps || [],
+          answer: m.content,
+          insertable_markdown: m.content,
+          suggested_title: "",
+          citations: m.response?.citations || [],
+          suggested_links: [],
+          tasks: [],
+          ...(m.proposal ? { proposal: m.proposal } : {}),
+        },
+      });
+    }
+    setMessages(mapped);
+    setExpandedSteps(new Set());
+  }, [sessions.loadedMessages, setMessages, setExpandedSteps, t]);
+
+  const sessionErrorText = (code: string) => {
+    if (code === "expired") return t("agent.sessionExpired");
+    if (code === "busy") return t("agent.sessionBusy");
+    if (code === "stale") return t("agent.sessionStale");
+    if (code === "limit") return t("agent.sessionLimit");
+    return code ? t("agent.sessionsUnavailable") : "";
+  };
+  const savedProviderId = agentCfg?.enabled ? (agentCfg.provider_id ?? "") : "";
+  const savedModel = agentCfg?.enabled && agentCfg.model ? agentCfg.model : "";
+  const savedEffort: ReasoningEffort | null = savedModel
+    ? (agentCfg?.reasoning_effort ?? null)
+    : null;
+  const providerReady = Boolean(agentCfg?.enabled && agentCfg.config_id && savedProviderId);
+  const [groups, setGroups] = useState<AgentModelList["groups"] | null>(null);
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [modelsError, setModelsError] = useState("");
+  const [selectionBusy, setSelectionBusy] = useState(false);
+  const [selectionError, setSelectionError] = useState("");
+  const [modelQuery, setModelQuery] = useState("");
+  const [previewEffort, setPreviewEffort] = useState<ReasoningEffort | "" | null>(null);
+  const modelsKeyRef = useRef("");
+  const modelsAbort = useRef<AbortController | null>(null);
+  const modelsInFlightRef = useRef(false);
+  const pendingModelsKeyRef = useRef<string | null>(null);
+  const settingsReloadRef = useRef(false);
+  const mismatchReloadKeyRef = useRef("");
+  const selectionAbort = useRef<AbortController | null>(null);
+  const selectionSeq = useRef(0);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const cfgRef = useRef<AgentSettings | null>(agentCfg);
+  cfgRef.current = agentCfg;
+
+  const modelKeyErrorText = (err: unknown) =>
+    err instanceof Error && err.message === "agent_encryption_key_unavailable"
+      ? t("agent.serverKeyUnavailable")
+      : err instanceof Error && err.message === "agent_credential_unreadable"
+        ? t("agent.credentialUnreadable")
+        : "";
+  const providerDisplayName = (provider: { kind?: AgentProviderKind; name: string }) =>
+    provider.kind === "codex" ? t("agent.codexProvider") : provider.name;
+  const providerLabelFor = (providerId: string) => {
+    const known = (agentCfg?.providers || []).find((p) => p.provider_id === providerId);
+    if (known) return providerDisplayName(known);
+    const group = (groups || []).find((g) => g.provider_id === providerId);
+    if (group) return group.name === "ChatGPT" ? t("agent.codexProvider") : group.name;
+    return t("agent.compatible");
+  };
+  const modelsKeyFor = (cfg: AgentSettings | null) => {
+    if (!cfg?.enabled) return "";
+    const pairs = (cfg.providers || [])
+      .map((p) => `${p.provider_id}:${p.provider_rev}`)
+      .sort()
+      .join(",");
+    return `${settingsVersion}:${cfg.config_id ?? ""}:${cfg.provider_id ?? ""}:${cfg.model ?? ""}:${pairs}`;
+  };
+  const savedProvider =
+    (agentCfg?.providers || []).find((p) => p.provider_id === savedProviderId) ?? null;
+  const activeGroup = savedProviderId
+    ? ((groups || []).find((g) => g.provider_id === savedProviderId) ?? null)
+    : null;
+  const activeItem = savedModel
+    ? (activeGroup?.items.find((it) => it.id === savedModel) ?? null)
+    : null;
+  const formatItemLabel = (group: AgentModelList["groups"][number], item: AgentModelItem) => {
+    const count = group.items.filter((it) => it.label === item.label).length;
+    return count > 1 ? `${item.label} (${item.id})` : item.label;
+  };
+  const effortLabel = (eff: ReasoningEffort) => t(`agent.effort_${eff}`);
+  const selectedProviderLabel = savedModel
+    ? savedProvider
+      ? providerDisplayName(savedProvider)
+      : providerLabelFor(savedProviderId)
+    : "";
+  const modelBaseLabel = !savedModel
+    ? t("agent.noModel")
+    : activeItem && activeGroup
+      ? formatItemLabel(activeGroup, activeItem)
+      : savedModel;
+  const comboLabel = savedModel ? `${selectedProviderLabel} · ${modelBaseLabel}` : modelBaseLabel;
+  const visibleEffortLabel =
+    savedModel && savedEffort && (!activeItem || activeItem.efforts.includes(savedEffort))
+      ? effortLabel(savedEffort)
+      : "";
+  const model = visibleEffortLabel ? `${comboLabel} ${visibleEffortLabel}` : comboLabel;
+  const modelValue =
+    savedModel && savedProviderId ? JSON.stringify([savedProviderId, savedModel]) : "";
+  const normalizedQuery = modelQuery.trim().toLowerCase();
+  const groupRows = (groups || [])
+    .map((group) => {
+      const label = providerLabelFor(group.provider_id);
+      const providerHit =
+        !normalizedQuery ||
+        label.toLowerCase().includes(normalizedQuery) ||
+        group.name.toLowerCase().includes(normalizedQuery) ||
+        group.provider_id.toLowerCase().includes(normalizedQuery);
+      const visibleItems =
+        !normalizedQuery || providerHit
+          ? group.items
+          : group.items.filter(
+              (item) =>
+                item.label.toLowerCase().includes(normalizedQuery) ||
+                item.id.toLowerCase().includes(normalizedQuery),
+            );
+      return { group, label, providerHit, items: visibleItems };
+    })
+    .filter((row) => !normalizedQuery || row.items.length > 0 || row.providerHit);
+  const totalModels = (groups || []).reduce((sum, g) => sum + g.items.length, 0);
+  const matchCount = groupRows.reduce((sum, row) => sum + row.items.length, 0);
+  const groupErrorText = (code: string) => {
+    if (code === "agent_encryption_key_unavailable") return t("agent.serverKeyUnavailable");
+    if (code === "agent_credential_unreadable") return t("agent.credentialUnreadable");
+    const reasons: Record<string, string> = {
+      bridge: t("agent.bridgeOffline"),
+      login: t("agent.codexLogin"),
+      auth: t("agent.testAuth"),
+      quota: t("agent.testQuota"),
+      unavailable: t("agent.unavailable"),
+      timeout: t("agent.testTimeout"),
+      network: t("agent.testNetwork"),
+      provider: t("agent.discoveryFailed"),
+      model: t("agent.noModels"),
+      format: t("agent.testMismatch"),
+      endpoint: t("agent.testNetwork"),
+      ineligible: t("agent.ineligible"),
+      incomplete: t("agent.incomplete"),
+      request: t("agent.testModel"),
+      effort: t("agent.effortUnavailable"),
+    };
+    return reasons[code] || t("agent.discoveryFailed");
+  };
+  const effortStops: (ReasoningEffort | null)[] =
+    activeItem && activeItem.efforts.length > 0 ? [null, ...activeItem.efforts] : [];
+  const committedEffort =
+    savedEffort && activeItem?.efforts.includes(savedEffort) ? savedEffort : null;
+  const displayedEffort: ReasoningEffort | null =
+    previewEffort === null ? committedEffort : previewEffort === "" ? null : previewEffort;
+  const activeStopIdx = Math.max(0, effortStops.indexOf(displayedEffort));
+  const displayedEffortText = displayedEffort ? effortLabel(displayedEffort) : t("agent.automatic");
+  const changesLocked = running || selectionBusy || recoveringPending || Boolean(activePending);
+
+  async function reloadSettingsOnce() {
+    if (settingsReloadRef.current) return;
+    settingsReloadRef.current = true;
+    try {
+      const fresh = await api<AgentSettings>("/agent/settings");
+      cfgRef.current = fresh;
+      setAgentCfg(fresh);
+      if (fresh.enabled) {
+        loadModelsFor(modelsKeyFor(fresh), true);
+      } else {
+        setGroups(null);
+        setModelsError("");
+      }
+    } catch {
+      setModelsError("discovery");
+    } finally {
+      settingsReloadRef.current = false;
+    }
+  }
+
+  function loadModelsFor(key: string, force = false) {
+    if (!key) return;
+    if (modelsInFlightRef.current) {
+      pendingModelsKeyRef.current = key;
+      return;
+    }
+    if (!force && modelsKeyRef.current === key) return;
+    if (modelsKeyFor(cfgRef.current) !== key) return;
+    modelsInFlightRef.current = true;
+    modelsKeyRef.current = key;
+    pendingModelsKeyRef.current = null;
+    const ctrl = new AbortController();
+    modelsAbort.current = ctrl;
+    setModelsLoading(true);
+    setModelsError("");
+    void api<AgentModelList>("/agent/models", { signal: ctrl.signal })
+      .then((next) => {
+        if (ctrl.signal.aborted) return;
+        const snap = cfgRef.current;
+        if (modelsKeyFor(snap) !== key) return;
+        const providers = snap?.providers || [];
+        const providerMap = new Map(providers.map((p) => [p.provider_id, p]));
+        const nextGroups = Array.isArray(next?.groups) ? next.groups : [];
+        const mismatch =
+          (next?.config_id ?? null) !== (snap?.config_id ?? null) ||
+          nextGroups.length !== providers.length ||
+          nextGroups.some((g) => {
+            const p = providerMap.get(g.provider_id);
+            return !p || p.provider_rev !== g.provider_rev || p.name !== g.name;
+          });
+        if (mismatch) {
+          setGroups(null);
+          modelsKeyRef.current = "";
+          if (mismatchReloadKeyRef.current !== key) {
+            mismatchReloadKeyRef.current = key;
+            void reloadSettingsOnce();
+          } else {
+            setModelsError("discovery");
+          }
+          return;
+        }
+        setGroups(nextGroups);
+      })
+      .catch((err) => {
+        if (ctrl.signal.aborted) return;
+        if (modelsKeyFor(cfgRef.current) !== key) return;
+        modelsKeyRef.current = "";
+        setGroups(null);
+        if (err instanceof Error && err.message === "agent_encryption_key_unavailable") {
+          setModelsError("agent_encryption_key_unavailable");
+        } else if (err instanceof Error && err.message === "agent_credential_unreadable") {
+          setModelsError("agent_credential_unreadable");
+        } else if (
+          err &&
+          typeof err === "object" &&
+          "status" in err &&
+          (err as { status?: number }).status === 429
+        ) {
+          setModelsError("busy");
+        } else {
+          setModelsError("discovery");
+        }
+      })
+      .finally(() => {
+        modelsInFlightRef.current = false;
+        if (modelsAbort.current === ctrl) modelsAbort.current = null;
+        setModelsLoading(false);
+        const pending = pendingModelsKeyRef.current;
+        pendingModelsKeyRef.current = null;
+        if (pending && pending !== key && pending === modelsKeyFor(cfgRef.current)) {
+          loadModelsFor(pending, true);
+        }
+      });
+  }
+
+  function loadModels(force = false) {
+    const key = modelsKeyFor(cfgRef.current);
+    if (!key) return;
+    loadModelsFor(key, force);
+  }
+
+  async function saveSelection(
+    providerId: string,
+    nextModel: string,
+    nextEffort: ReasoningEffort | null,
+  ) {
+    const cfgNow = cfgRef.current;
+    if (!cfgNow?.config_id || selectionBusy || !providerId) return;
+    const provider = (cfgNow.providers || []).find((p) => p.provider_id === providerId);
+    if (!provider) {
+      setSelectionError(t("agent.settingsChanged"));
+      void reloadSettingsOnce();
+      return;
+    }
+    if (!nextModel && (cfgNow.provider_id !== providerId || nextEffort !== null)) return;
+    const seq = ++selectionSeq.current;
+    selectionAbort.current?.abort();
+    const ctrl = new AbortController();
+    selectionAbort.current = ctrl;
+    setSelectionBusy(true);
+    setSelectionError("");
+    try {
+      const updated = await api<AgentSettings>("/agent/selection", {
+        method: "PUT",
+        signal: ctrl.signal,
+        body: {
+          expected_config_id: cfgNow.config_id,
+          provider_id: providerId,
+          expected_provider_rev: provider.provider_rev,
+          model: nextModel,
+          reasoning_effort: nextEffort,
+        },
+      });
+      if (ctrl.signal.aborted || seq !== selectionSeq.current) return;
+      cfgRef.current = updated;
+      setAgentCfg(updated);
+      setModelChoice(null);
+    } catch (err) {
+      if (ctrl.signal.aborted || seq !== selectionSeq.current) return;
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      const keyText = modelKeyErrorText(err);
+      setSelectionError(
+        keyText ||
+          (err instanceof Error && err.message === "agent_settings_changed"
+            ? t("agent.settingsChanged")
+            : t("agent.selectionFailed")),
+      );
+      if (status === 409) {
+        void api<AgentSettings>("/agent/settings")
+          .then((fresh) => {
+            if (seq !== selectionSeq.current) return;
+            cfgRef.current = fresh;
+            setAgentCfg(fresh);
+            modelsKeyRef.current = "";
+            mismatchReloadKeyRef.current = "";
+            if (fresh.enabled) loadModelsFor(modelsKeyFor(fresh), true);
+          })
+          .catch(() => {});
+      }
+    } finally {
+      if (seq === selectionSeq.current) {
+        selectionAbort.current = null;
+        setSelectionBusy(false);
+      }
+    }
+  }
+
+  function chooseModel(value: string) {
+    if (!value || selectionBusy) return;
+    let providerId = "";
+    let modelId = "";
+    try {
+      const parsed = JSON.parse(value);
+      if (Array.isArray(parsed)) {
+        providerId = String(parsed[0] || "");
+        modelId = String(parsed[1] || "");
+      }
+    } catch {
+      return;
+    }
+    if (!providerId || !modelId) return;
+    if (providerId === savedProviderId && modelId === savedModel) return;
+    setPreviewEffort(null);
+    void saveSelection(providerId, modelId, null);
+  }
+
+  function chooseEffort(value: string) {
+    if (!savedModel || !savedProviderId) return;
+    const nextEffort = (value || null) as ReasoningEffort | null;
+    setPreviewEffort(null);
+    if (nextEffort === savedEffort) return;
+    void saveSelection(savedProviderId, savedModel, nextEffort);
+  }
+
+  function commitSliderIndex(index: number) {
+    if (effortStops.length === 0) return;
+    const clamped = Math.max(0, Math.min(effortStops.length - 1, index));
+    const nextEffort = effortStops[clamped] ?? null;
+    chooseEffort(nextEffort ?? "");
+  }
 
   useEffect(() => {
     let active = true;
+    selectionAbort.current?.abort();
+    selectionAbort.current = null;
+    selectionSeq.current++;
+    setSelectionBusy(false);
+    setSelectionError("");
+    setGroups(null);
+    setModelsError("");
+    setPreviewEffort(null);
+    modelsKeyRef.current = "";
+    mismatchReloadKeyRef.current = "";
+    pendingModelsKeyRef.current = null;
+    if (!modelsInFlightRef.current) setModelsLoading(false);
+    if (settingsVersion !== settingsSeenRef.current) {
+      settingsSeenRef.current = settingsVersion;
+      setModelChoice(null);
+    }
     void api<AgentSettings>("/agent/settings")
       .then((next) => {
-        if (active) setAgentCfg(next);
+        if (!active) return;
+        cfgRef.current = next;
+        setAgentCfg(next);
+        if (next.enabled) {
+          void loadModelsFor(modelsKeyFor(next), true);
+        }
       })
       .catch(() => {});
     return () => {
       active = false;
     };
   }, [settingsVersion]);
+
+  useEffect(
+    () => () => {
+      modelsAbort.current?.abort();
+      selectionAbort.current?.abort();
+      modelsInFlightRef.current = false;
+      pendingModelsKeyRef.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -205,10 +1451,151 @@ export function AgentPanel({
     }
   }, [prompt, full]);
 
+  async function handleRecoverPending() {
+    const sid = sessions.activeSession?.id;
+    if (!sid || recoveringPending) return;
+    const pendingEntry = sessions.pendingDescriptorFor(sid);
+    if (!pendingEntry || pendingEntry.status === "legacy") return;
+    const before = sessions.getContext();
+    const selection = sessions.getSelection();
+    const stillCurrent = () => {
+      const ctx = sessions.getContext();
+      const sel = sessions.getSelection();
+      return (
+        ctx.userId === before.userId &&
+        ctx.workspaceId === before.workspaceId &&
+        ctx.epoch === before.epoch &&
+        ctx.active?.id === sid &&
+        sel.seq === selection.seq &&
+        sel.sid === sid &&
+        sessions.pendingDescriptorFor(sid)?.id === pendingEntry.id
+      );
+    };
+    setRecoveringPending(true);
+    setPendingRecoveryError("");
+    try {
+      const recovered = await api<AgentRecoverResponse>(
+        `/agent/sessions/${encodeURIComponent(sid)}/recover`,
+        {
+          method: "POST",
+          body: { turn_id: pendingEntry.id, expected_session_rev: pendingEntry.rev },
+        },
+      );
+      if (!stillCurrent()) return;
+      if (recovered?.session) sessions.commitMeta(recovered.session);
+      const reopened = await sessions.openSession(sid);
+      if (!reopened) return;
+      const recoverySelection = sessions.getSelection();
+      await new Promise<void>((resolve) => setTimeout(() => resolve(), 0));
+      const ctxNow = sessions.getContext();
+      const selNow = sessions.getSelection();
+      if (
+        ctxNow.userId !== before.userId ||
+        ctxNow.workspaceId !== before.workspaceId ||
+        ctxNow.epoch !== before.epoch ||
+        ctxNow.active?.id !== sid ||
+        selNow.seq !== recoverySelection.seq ||
+        selNow.sid !== sid ||
+        pending.current !== null
+      ) {
+        return;
+      }
+      sessions.clearPending(sid, pendingEntry.id);
+    } catch (err) {
+      if (!stillCurrent()) return;
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      const keyText = modelKeyErrorText(err);
+      if (status === 409) {
+        void sessions.openSession(sid);
+        const changed =
+          err instanceof Error &&
+          (err.message.includes("Agent settings changed") ||
+            err.message === "agent_settings_changed");
+        setPendingRecoveryError(
+          changed ? t("agent.recoveryConfigChanged") : t("agent.sessionStale"),
+        );
+      } else if (status === 404) {
+        setPendingRecoveryError(t("agent.sessionExpired"));
+      } else if (keyText) {
+        setPendingRecoveryError(keyText);
+      } else {
+        setPendingRecoveryError(t("agent.pendingRecoveryFailed"));
+      }
+    } finally {
+      setRecoveringPending(false);
+    }
+  }
+
+  async function discardPendingEntry() {
+    const sid = sessions.activeSession?.id;
+    if (!sid || recoveringPending) return;
+    const pendingEntry = sessions.pendingDescriptorFor(sid);
+    if (!pendingEntry) return;
+    const before = sessions.getContext();
+    const selection = sessions.getSelection();
+    const stillCurrent = () => {
+      const ctx = sessions.getContext();
+      const sel = sessions.getSelection();
+      return (
+        ctx.userId === before.userId &&
+        ctx.workspaceId === before.workspaceId &&
+        ctx.epoch === before.epoch &&
+        ctx.active?.id === sid &&
+        sel.seq === selection.seq &&
+        sel.sid === sid &&
+        sessions.pendingDescriptorFor(sid)?.id === pendingEntry.id
+      );
+    };
+    setRecoveringPending(true);
+    setPendingRecoveryError("");
+    try {
+      const discarded = await api<AgentDiscardPendingResponse>(
+        `/agent/sessions/${encodeURIComponent(sid)}/pending/discard?lang=${currentLanguage()}`,
+        {
+          method: "POST",
+          body: { turn_id: pendingEntry.id, expected_session_rev: pendingEntry.rev },
+        },
+      );
+      if (!stillCurrent()) return;
+      sessions.clearPending(sid, pendingEntry.id);
+      setMessages((prev) => prev.filter((m) => m.turnId !== pendingEntry.id));
+      if (discarded?.session) sessions.commitMeta(discarded.session);
+      await sessions.openSession(sid);
+    } catch (err) {
+      if (!stillCurrent()) return;
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      if (status === 409) {
+        void sessions.openSession(sid);
+        setPendingRecoveryError(t("agent.sessionStale"));
+      } else if (status === 404) {
+        setPendingRecoveryError(t("agent.sessionExpired"));
+      } else {
+        setPendingRecoveryError(t("agent.pendingDiscardFailed"));
+      }
+    } finally {
+      setRecoveringPending(false);
+    }
+  }
+
+  function stopRunningAgent() {
+    const activePending = pendingTurnRef.current;
+    if (activePending) sessions.clearPending(activePending.sid, activePending.id);
+    pendingTurnRef.current = null;
+    const controller = pending.current;
+    if (controller) {
+      stopRequestedRef.current = controller;
+      controller.abort();
+    }
+  }
+
   async function executeAgent(action?: AgentActionType, explicitPrompt?: string) {
+    const submittedPrompt = prompt;
     const text = (explicitPrompt ?? prompt).trim();
     if (running || pending.current) return;
     if (!text && !action) return;
+    if (sessions.isNavigationDivergent()) return;
 
     const actionLabelMap: Record<AgentActionType, string> = {
       summarize: t("agent.quickSummarize"),
@@ -225,67 +1612,412 @@ export function AgentPanel({
     const displayPrompt = text || (action ? actionLabelMap[action] : t("agent.quickAsk"));
 
     const selectedScope = scope;
+    if (selectionBusy) return;
+    if (selectedScope === "chat" && !savedModel) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: "err-" + Date.now(),
+          role: "assistant",
+          error: providerReady ? t("agent.chooseModelRequired") : t("agent.connectRequired"),
+          createdAt: "",
+        },
+      ]);
+      return;
+    }
     const draftBody = selectedScope === "chat" ? "" : (window.wikiFlushBlock?.() ?? raw);
     const context = [
       selectedScope,
       selectedScope === "chat" ? "" : note?.id || note?.title || "",
-      model,
+      savedModel,
+      savedEffort ?? "",
+      agentCfg?.config_id ?? "",
       settingsVersion,
     ].join("|");
-    const history = messages.slice(-8).flatMap((item, index, list) => {
-      const question = list[index - 1];
-      if (item.context !== context || !item.response || !question?.prompt) return [];
-      return [
-        { role: "user", content: question.prompt.slice(0, 1600) },
-        { role: "assistant", content: item.response.answer.slice(0, 1600) },
-      ];
-    });
     const controller = new AbortController();
     pending.current = controller;
-    const userMsg: AgentMessage = {
-      context,
-      id: `u-${Date.now()}`,
-      role: "user",
-      prompt: displayPrompt,
-      createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-    };
-    setMessages((prev) => [...prev, userMsg]);
-    if (!action || !explicitPrompt) setPrompt("");
+    stopRequestedRef.current = null;
     setRunning(true);
 
+    const requestText = text || displayPrompt;
+    const noteIdAtStart = selectedScope === "chat" ? null : (note?.id ?? null);
+    const draftTitleAtStart = selectedScope === "chat" ? "" : (note?.title ?? "");
+    const actionAtStart = action;
+    const modelAtStart = savedModel;
+    const effortAtStart = savedEffort;
+    const configAtStart = agentCfg?.config_id ?? null;
+    const langAtStart = lang;
+    const contextBefore = sessions.getContext();
+    const contextKeyAtStart = contextBefore.key;
+    const epochAtStart = contextBefore.epoch;
+
+    const makeBody = (sid: string, rev: number): Readonly<Record<string, unknown>> =>
+      Object.freeze({
+        session_id: sid,
+        expected_session_rev: rev,
+        prompt: requestText,
+        action: actionAtStart,
+        scope: selectedScope,
+        note_id: noteIdAtStart,
+        draft_title: draftTitleAtStart,
+        draft_body: draftBody,
+        lang: langAtStart,
+        ...(modelAtStart
+          ? {
+              engine: "llm",
+              expected_config_id: configAtStart,
+              model: modelAtStart,
+              reasoning_effort: effortAtStart,
+            }
+          : { engine: "local" }),
+      }) as Readonly<Record<string, unknown>>;
+
+    const cleanupUnstarted = () => {
+      if (pending.current === controller) {
+        pending.current = null;
+        setRunning(false);
+      }
+    };
+    const stillCurrent = (sid: string, rev: number) => {
+      if (pending.current !== controller || controller.signal.aborted) return false;
+      if (sessions.isNavigationDivergent()) return false;
+      const ctxNow = sessions.getContext();
+      const active = ctxNow.active;
+      return (
+        ctxNow.key === contextKeyAtStart &&
+        ctxNow.epoch === epochAtStart &&
+        active?.id === sid &&
+        active.rev === rev
+      );
+    };
+
     try {
-      const res = await api<AgentRunResponse>("/agent/run", {
-        method: "POST",
-        signal: controller.signal,
-        body: {
-          history,
-          prompt: text || displayPrompt,
-          action,
-          scope: selectedScope,
-          note_id: selectedScope === "chat" ? null : (note?.id ?? null),
-          draft_title: selectedScope === "chat" ? "" : (note?.title ?? ""),
-          draft_body: draftBody,
-          lang,
-        },
-      });
-      if (pending.current !== controller) return;
-      const assistantId = `a-${Date.now()}`;
+      let targetSession = sessions.activeSession;
+      if (!targetSession) {
+        targetSession = await sessions.createSession(selectedScope);
+        if (pending.current !== controller || controller.signal.aborted) {
+          cleanupUnstarted();
+          return;
+        }
+        if (!targetSession) {
+          pending.current = null;
+          setRunning(false);
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: "err-" + Date.now(),
+              role: "assistant",
+              error: t("agent.sessionsUnavailable"),
+              createdAt: "",
+            },
+          ]);
+          return;
+        }
+      }
+      let sidAtStart = targetSession.id;
+      let revAtStart = targetSession.rev;
+      if (!stillCurrent(sidAtStart, revAtStart)) {
+        cleanupUnstarted();
+        return;
+      }
+      let baseBody = makeBody(sidAtStart, revAtStart);
+      let fingerprint = await payloadFingerprint(baseBody);
+      if (!stillCurrent(sidAtStart, revAtStart)) {
+        cleanupUnstarted();
+        return;
+      }
+      const serverPending = sessions.serverPendingFor(sidAtStart);
+      if (serverPending && serverPending.status === "legacy") {
+        cleanupUnstarted();
+        return;
+      }
+      let existingPending = sessions.pendingFor(sidAtStart);
+      let localRetryMatched = false;
+      if (
+        existingPending &&
+        (serverPending === null ||
+          (serverPending.status === "pending_projection" &&
+            existingPending.id === serverPending.id &&
+            existingPending.rev === serverPending.rev))
+      ) {
+        const retryFingerprint =
+          existingPending.rev === revAtStart
+            ? fingerprint
+            : await payloadFingerprint(makeBody(sidAtStart, existingPending.rev));
+        if (!stillCurrent(sidAtStart, revAtStart)) {
+          cleanupUnstarted();
+          return;
+        }
+        localRetryMatched = retryFingerprint === existingPending.fingerprint;
+      }
+      const recoverServer = Boolean(serverPending && serverPending.status === "pending_projection");
+      if (recoverServer || (existingPending && existingPending.fingerprint !== fingerprint)) {
+        const recoverId = recoverServer ? serverPending!.id : existingPending!.id;
+        const recoverRev = recoverServer ? serverPending!.rev : existingPending!.rev;
+        const previousPendingId = existingPending?.id ?? null;
+        const recoveryContext = sessions.getContext();
+        let recoverySelection = sessions.getSelection();
+        const sameContext = () => {
+          const ctx = sessions.getContext();
+          const sel = sessions.getSelection();
+          return (
+            ctx.userId === recoveryContext.userId &&
+            ctx.workspaceId === recoveryContext.workspaceId &&
+            ctx.epoch === recoveryContext.epoch &&
+            ctx.active?.id === recoveryContext.active?.id &&
+            sel.seq === recoverySelection.seq &&
+            sel.sid === recoverySelection.sid &&
+            pending.current === controller &&
+            !controller.signal.aborted
+          );
+        };
+        const recoveryStillPending = () =>
+          sameContext() &&
+          (recoverServer
+            ? sessions.serverPendingFor(sidAtStart)?.id === recoverId
+            : sessions.pendingFor(sidAtStart)?.id === previousPendingId);
+        try {
+          const recovered = await api<AgentRecoverResponse>(
+            `/agent/sessions/${encodeURIComponent(sidAtStart)}/recover`,
+            {
+              method: "POST",
+              body: {
+                turn_id: recoverId,
+                expected_session_rev: recoverRev,
+              },
+            },
+          );
+          if (!recoveryStillPending()) {
+            cleanupUnstarted();
+            return;
+          }
+          if (recovered?.session) sessions.commitMeta(recovered.session);
+          const reopened = await sessions.openSession(sidAtStart);
+          if (!reopened) {
+            cleanupUnstarted();
+            return;
+          }
+          recoverySelection = sessions.getSelection();
+          await new Promise<void>((resolve) => setTimeout(() => resolve(), 0));
+          if (!sameContext()) {
+            cleanupUnstarted();
+            return;
+          }
+          const ctxNow = sessions.getContext();
+          const activeAfter = ctxNow.active;
+          if (
+            ctxNow.key !== contextKeyAtStart ||
+            ctxNow.epoch !== epochAtStart ||
+            !activeAfter ||
+            activeAfter.id !== sidAtStart
+          ) {
+            cleanupUnstarted();
+            return;
+          }
+          sessions.clearPending(sidAtStart, recoverId);
+          if (localRetryMatched) {
+            if (promptRef.current === submittedPrompt) setPrompt("");
+            cleanupUnstarted();
+            return;
+          }
+          targetSession = activeAfter;
+          revAtStart = targetSession.rev;
+          baseBody = makeBody(sidAtStart, revAtStart);
+          fingerprint = await payloadFingerprint(baseBody);
+          if (!stillCurrent(sidAtStart, revAtStart)) {
+            cleanupUnstarted();
+            return;
+          }
+          existingPending = sessions.pendingFor(sidAtStart);
+        } catch (err) {
+          if (!recoveryStillPending()) {
+            cleanupUnstarted();
+            return;
+          }
+          const status =
+            err && typeof err === "object" && "status" in err
+              ? (err as { status?: number }).status
+              : 0;
+          const activeNow = sessions.getContext().active;
+          const loaded = sessions.loadedMessages;
+          const transcriptHasTurn =
+            loaded !== null &&
+            loaded.sessionId === sidAtStart &&
+            loaded.items.some((m) => m.turn_id === recoverId || !m.turn_id);
+          const canClearLocal =
+            !recoverServer && (activeNow?.rev ?? revAtStart) === recoverRev && !transcriptHasTurn;
+          if (status === 404 && !recoverServer && canClearLocal) {
+            sessions.clearPending(sidAtStart, recoverId);
+            setMessages((prev) => prev.filter((m) => m.turnId !== recoverId));
+          } else {
+            if (status === 409 && !recoverServer) void sessions.openSession(sidAtStart);
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: "err-" + Date.now(),
+                role: "assistant",
+                error: status === 409 ? t("agent.sessionStale") : t("agent.pendingRecoveryFailed"),
+                createdAt: "",
+              },
+            ]);
+            pending.current = null;
+            setRunning(false);
+            return;
+          }
+        }
+      }
+      const reuse = Boolean(existingPending && existingPending.fingerprint === fingerprint);
+      const turnId = reuse && existingPending ? existingPending.id : crypto.randomUUID();
+      const createdAt = reuse && existingPending ? existingPending.createdAt : Date.now();
+      if (!stillCurrent(sidAtStart, revAtStart)) {
+        cleanupUnstarted();
+        return;
+      }
+      if (
+        !sessions.rememberPending(sidAtStart, {
+          id: turnId,
+          rev: revAtStart,
+          fingerprint,
+          createdAt,
+        })
+      ) {
+        cleanupUnstarted();
+        return;
+      }
+      pendingTurnRef.current = { sid: sidAtStart, id: turnId, fingerprint };
+      const userMsg: AgentMessage = {
+        context,
+        id: `u-${turnId}`,
+        turnId,
+        optimistic: true,
+        role: "user",
+        prompt: displayPrompt,
+        createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      };
       setMessages((prev) => [
-        ...prev,
-        {
-          id: assistantId,
-          context,
-          role: "assistant",
-          response: res,
-          source: res.replace_allowed && note?.id ? { id: note.id, body: draftBody } : undefined,
-          createdAt: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
-        },
+        ...prev.filter((m) => !(m.turnId === turnId && (m.optimistic || m.error))),
+        userMsg,
       ]);
+      if ((!actionAtStart || !explicitPrompt) && promptRef.current === submittedPrompt)
+        setPrompt("");
+      const wireBody = Object.freeze({ ...baseBody, turn_id: turnId });
+      try {
+        const res = await api<AgentRunResponse>("/agent/run", {
+          method: "POST",
+          signal: controller.signal,
+          body: wireBody,
+        });
+        if (pending.current !== controller) return;
+        const ctxAfter = sessions.getContext();
+        if (
+          ctxAfter.key !== contextKeyAtStart ||
+          ctxAfter.epoch !== epochAtStart ||
+          ctxAfter.active?.id !== sidAtStart
+        ) {
+          sessions.clearPending(sidAtStart, turnId);
+          pendingTurnRef.current = null;
+          return;
+        }
+        pendingTurnRef.current = null;
+        sessions.clearPending(sidAtStart, turnId);
+        if (res.session) sessions.commitMeta(res.session);
+        const canonical = res.turn_id || turnId;
+        setMessages((prev) => {
+          const hasLoadedAssistant = prev.some(
+            (m) => m.turnId === canonical && m.role === "assistant" && m.response && !m.error,
+          );
+          const cleaned = prev.filter((m) => {
+            if (m.turnId === turnId && m.optimistic) return false;
+            if (m.turnId === turnId && m.error) return false;
+            if (m.turnId === canonical && m.error) return false;
+            return true;
+          });
+          if (hasLoadedAssistant) {
+            return cleaned.map((m) =>
+              m.turnId === canonical && m.role === "assistant" && m.response && !m.error
+                ? {
+                    ...m,
+                    response:
+                      res.proposal || !m.response.proposal
+                        ? res
+                        : { ...res, proposal: m.response.proposal },
+                  }
+                : m,
+            );
+          }
+          return [
+            ...cleaned,
+            {
+              ...userMsg,
+              id: `u-${canonical}`,
+              turnId: canonical,
+              optimistic: false,
+            },
+            {
+              id: `a-${canonical}`,
+              turnId: canonical,
+              context,
+              role: "assistant",
+              response: res,
+              source:
+                res.replace_allowed && noteIdAtStart
+                  ? { id: noteIdAtStart, body: draftBody }
+                  : undefined,
+              createdAt: new Date().toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+              }),
+            },
+          ];
+        });
+      } catch (err) {
+        if (pending.current !== controller) return;
+        const status =
+          err && typeof err === "object" && "status" in err
+            ? (err as { status?: number }).status
+            : 0;
+        const rawMsg = errorMessage(err, (k) => t(k));
+        const keyText = modelKeyErrorText(err);
+        if (status === 409) {
+          void sessions.openSession(sidAtStart);
+          mismatchReloadKeyRef.current = "";
+          void api<AgentSettings>("/agent/settings")
+            .then((fresh) => {
+              if (pending.current !== controller) return;
+              cfgRef.current = fresh;
+              setAgentCfg(fresh);
+              modelsKeyRef.current = "";
+              if (fresh.enabled) loadModelsFor(modelsKeyFor(fresh), true);
+            })
+            .catch(() => {});
+        }
+        const error =
+          controller.signal.aborted || stopRequestedRef.current === controller
+            ? t("agent.interrupted")
+            : keyText
+              ? keyText
+              : rawMsg === "session_busy"
+                ? t("agent.sessionBusy")
+                : rawMsg === "session_stale"
+                  ? t("agent.sessionStale")
+                  : rawMsg === "chat_unavailable"
+                    ? t("agent.sessionsUnavailable")
+                    : rawMsg === "agent_settings_changed" ||
+                        rawMsg.includes("Agent settings changed")
+                      ? t("agent.settingsChanged")
+                      : rawMsg;
+        setMessages((prev) => [
+          ...prev.filter((m) => !(m.turnId === turnId && m.error)),
+          { id: `err-${Date.now()}-${turnId}`, turnId, role: "assistant", error, createdAt: "" },
+        ]);
+      }
     } catch (err) {
       if (pending.current !== controller) return;
-      const error = controller.signal.aborted
-        ? t("agent.interrupted")
-        : errorMessage(err, (k) => t(k));
+      const keyText = modelKeyErrorText(err);
+      const error =
+        controller.signal.aborted || stopRequestedRef.current === controller
+          ? t("agent.interrupted")
+          : keyText || errorMessage(err, (k) => t(k));
       setMessages((prev) => [
         ...prev,
         { id: "err-" + Date.now(), role: "assistant", error, createdAt: "" },
@@ -293,6 +2025,8 @@ export function AgentPanel({
     } finally {
       if (pending.current === controller) {
         pending.current = null;
+        pendingTurnRef.current = null;
+        stopRequestedRef.current = null;
         setRunning(false);
       }
     }
@@ -359,54 +2093,189 @@ export function AgentPanel({
           </>
         )}
         <span className="chat-title">{title}</span>
-        <Menu.Root>
+        <Menu.Root
+          onOpenChange={(open) => {
+            if (open) {
+              setRenamingId(null);
+              void sessions.loadList();
+            }
+          }}
+        >
           <Menu.Trigger
             className="btn icon"
-            title={t("agent.recent")}
-            aria-label={t("agent.recent")}
+            title={t("agent.sessionsTitle")}
+            aria-label={t("agent.sessionsTitle")}
           >
             <Icon name="clock" />
           </Menu.Trigger>
           <Menu.Portal>
             <Menu.Content
-              className="pop chat-history"
+              className="pop chat-sessions-pop"
               align="end"
               sideOffset={6}
               collisionPadding={10}
             >
-              <Menu.Label className="lab">{t("agent.recent")}</Menu.Label>
-              <Menu.Item className="it" disabled>
-                <Icon name="check" />
-                <span>{title}</span>
-              </Menu.Item>
-              {recent.map((thread) => (
-                <Menu.Item
-                  key={thread.id}
-                  className="it"
-                  disabled={running}
-                  onSelect={() => switchChat(thread)}
-                >
-                  <Icon name="clock" />
-                  <span>{thread.messages[0]?.prompt || thread.prompt}</span>
-                </Menu.Item>
-              ))}
-              {recent.length > 0 && (
-                <Menu.Item className="it" onSelect={() => setRecent([])}>
-                  <Icon name="trash" />
-                  {t("agent.clearRecent")}
-                </Menu.Item>
+              <div className="chat-sessions-head">
+                <span>{t("agent.sessionsTitle")}</span>
+                <div className="chat-sessions-head-actions">
+                  <button
+                    type="button"
+                    className="chat-session-icon"
+                    title={t("agent.newChat")}
+                    aria-label={t("agent.newChat")}
+                    disabled={running || sessions.mutating}
+                    onClick={() => {
+                      sessions.startNewDraft();
+                      setMessages([]);
+                      setExpandedSteps(new Set());
+                      focusInput();
+                    }}
+                  >
+                    <Icon name="plus" />
+                  </button>
+                </div>
+              </div>
+              <div className="chat-sessions-list">
+                {sessions.loading && sessions.sessions.length === 0 && (
+                  <div className="chat-sessions-empty">{t("agent.sessionsLoading")}</div>
+                )}
+                {!sessions.loading && sessions.sessions.length === 0 && (
+                  <div className="chat-sessions-empty">{t("agent.sessionsEmpty")}</div>
+                )}
+                {sessions.sessions.map((s) => {
+                  const isAct = sessions.activeSession?.id === s.id;
+                  const isRenaming = renamingId === s.id;
+                  return (
+                    <div key={s.id} className={"chat-session-row" + (isAct ? " is-active" : "")}>
+                      {isRenaming ? (
+                        <div
+                          className="chat-session-rename"
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape" || isComposing(e)) return;
+                            e.stopPropagation();
+                          }}
+                        >
+                          <input
+                            type="text"
+                            className="chat-session-rename-input"
+                            value={renameDraft}
+                            maxLength={80}
+                            placeholder={t("agent.renameSessionPlaceholder")}
+                            aria-label={t("agent.renameSession")}
+                            autoFocus
+                            onChange={(e) => setRenameDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (isComposing(e)) return;
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                void sessions.renameSession(s.id, s.rev, renameDraft).then((ok) => {
+                                  if (ok) setRenamingId(null);
+                                });
+                              } else if (e.key === "Escape") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setRenamingId(null);
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="chat-session-icon"
+                            aria-label={t("common.save")}
+                            disabled={sessions.mutating || !renameDraft.trim()}
+                            onClick={() => {
+                              void sessions.renameSession(s.id, s.rev, renameDraft).then((ok) => {
+                                if (ok) setRenamingId(null);
+                              });
+                            }}
+                          >
+                            <Icon name="ok" />
+                          </button>
+                        </div>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            className="chat-session-main"
+                            disabled={running || sessions.detailLoading}
+                            onClick={() => {
+                              void sessions.openSession(s.id);
+                            }}
+                          >
+                            <span className="chat-session-title">{s.title}</span>
+                            <span className="chat-session-meta">
+                              {new Date(s.updated_at).toLocaleDateString(lang)} ·{" "}
+                              {Math.floor(s.msg_count / 2)}
+                            </span>
+                          </button>
+                          <div className="chat-session-actions">
+                            <button
+                              type="button"
+                              className="chat-session-icon"
+                              aria-label={t("agent.renameSession")}
+                              title={t("agent.renameSession")}
+                              disabled={running || sessions.mutating}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRenamingId(s.id);
+                                setRenameDraft(s.title);
+                              }}
+                            >
+                              <Icon name="pen" />
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-session-icon del"
+                              aria-label={t("agent.deleteSession")}
+                              title={t("agent.deleteSession")}
+                              disabled={running || sessions.mutating}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (!confirm(t("agent.deleteSessionConfirm"))) return;
+                                void sessions.deleteSession(s.id).then((ok) => {
+                                  if (
+                                    ok &&
+                                    isAct &&
+                                    sessions.getContext().active === null &&
+                                    !sessions.isNavigationDivergent()
+                                  ) {
+                                    setMessages([]);
+                                    setExpandedSteps(new Set());
+                                  }
+                                });
+                              }}
+                            >
+                              <Icon name="trash" />
+                            </button>
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+              {sessions.error && (
+                <div className="chat-sessions-error" role="alert">
+                  <span>{sessionErrorText(sessions.error)}</span>
+                  <button type="button" className="btn" onClick={() => void sessions.loadList()}>
+                    {t("pageActions.retry")}
+                  </button>
+                </div>
               )}
             </Menu.Content>
           </Menu.Portal>
         </Menu.Root>
         <button
           type="button"
-          disabled={running}
+          disabled={running || sessions.mutating}
           className="btn icon"
           title={t("agent.newChat")}
           aria-label={t("agent.newChat")}
           onClick={() => {
-            switchChat();
+            sessions.startNewDraft();
+            setMessages([]);
+            setPrompt("");
+            setExpandedSteps(new Set());
             focusInput();
           }}
         >
@@ -431,6 +2300,31 @@ export function AgentPanel({
           <Icon name={full ? "panelRight" : "focus"} />
         </button>
       </div>
+      {activePending && !running && (
+        <div className="chat-pending-recovery" role="status">
+          <span>{pendingRecoveryError || t("agent.pendingRecoveryNotice")}</span>
+          <div className="chat-pending-recovery-actions">
+            {activePending.status === "pending_projection" && (
+              <button
+                type="button"
+                className="btn"
+                disabled={recoveringPending}
+                onClick={() => void handleRecoverPending()}
+              >
+                {t("agent.recoverLastTurn")}
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn"
+              disabled={recoveringPending}
+              onClick={() => void discardPendingEntry()}
+            >
+              {t("agent.discardPending")}
+            </button>
+          </div>
+        </div>
+      )}
       <div ref={scrollRef} className="agent-stream" role="log" aria-live="polite">
         {messages.length === 0 && (
           <div className="chat-intro">
@@ -467,6 +2361,128 @@ export function AgentPanel({
             );
           const res = msg.response;
           if (!res) return null;
+          const proposal = res.proposal && typeof res.proposal === "object" ? res.proposal : null;
+          const proposalTurn = Boolean(proposal);
+          const proposalValid = Boolean(
+            proposal &&
+              typeof proposal.proposal_id === "string" &&
+              proposal.proposal_id &&
+              typeof proposal.turn_id === "string" &&
+              proposal.turn_id === msg.turnId &&
+              typeof proposal.expires_at === "string" &&
+              (proposal.status === "pending" ||
+                proposal.status === "approved" ||
+                proposal.status === "rejected" ||
+                proposal.status === "expired" ||
+                proposal.status === "cancelled"),
+          );
+          const proposalKey =
+            proposalValid && proposal
+              ? `${activeSessionId}:${proposal.turn_id}:${proposal.proposal_id}`
+              : "";
+          const showProposal = Boolean(proposalValid && sessionReady && proposal && proposalKey);
+          const activeReview = showProposal && review && review.key === proposalKey ? review : null;
+          const proposalUncertain = Boolean(showProposal && uncertainKeys.has(proposalKey));
+          const proposalUnavailable = Boolean(showProposal && unavailableKeys.has(proposalKey));
+          const proposalInFlight = Boolean(
+            (activeReview && (activeReview.busy || activeReview.checking)) || proposalUncertain,
+          );
+          const proposalStatusVal: ProposalStatus = proposal
+            ? proposal.status === "pending" &&
+              !proposalInFlight &&
+              Number.isFinite(Date.parse(proposal.expires_at)) &&
+              Date.parse(proposal.expires_at) <= Date.now()
+              ? "expired"
+              : proposal.status
+            : "pending";
+          const proposalDisplayStatus = proposalUnavailable ? "unavailable" : proposalStatusVal;
+          const preview = activeReview?.preview ?? null;
+          const kind = preview?.kind ?? "";
+          const isPage = ["create_page", "update_page", "move_page", "trash_page"].includes(kind);
+          const isDatabase = ["create_database", "add_database_property"].includes(kind);
+          const isRow = [
+            "create_database_row",
+            "update_database_row",
+            "delete_database_row",
+          ].includes(kind);
+          const destructive = kind === "trash_page" || kind === "delete_database_row";
+          const operationLabel =
+            kind && PROPOSAL_KINDS.has(kind)
+              ? t(`agent.operations.${kind}`)
+              : t("agent.proposalHeading");
+          const statusLabel = proposalUnavailable
+            ? t("agent.proposalUnavailable")
+            : proposalStatusVal === "approved"
+              ? t("agent.approved")
+              : proposalStatusVal === "rejected"
+                ? t("agent.rejected")
+                : proposalStatusVal === "expired"
+                  ? t("agent.expired")
+                  : proposalStatusVal === "cancelled"
+                    ? t("agent.cancelled")
+                    : t("agent.approvalRequired");
+          const beforeSnap = preview?.before ?? null;
+          const afterSnap = preview?.after ?? null;
+          const beforeRev =
+            beforeSnap && typeof beforeSnap.rev === "number" ? beforeSnap.rev : null;
+          const afterRev = afterSnap && typeof afterSnap.rev === "number" ? afterSnap.rev : null;
+          const targetName =
+            (afterSnap && typeof afterSnap.title === "string" && afterSnap.title) ||
+            (beforeSnap && typeof beforeSnap.title === "string" && beforeSnap.title) ||
+            (afterSnap && typeof afterSnap.name === "string" && afterSnap.name) ||
+            (beforeSnap && typeof beforeSnap.name === "string" && beforeSnap.name) ||
+            preview?.database?.name ||
+            "";
+          const revisionText =
+            beforeRev !== null && afterRev !== null
+              ? beforeRev === afterRev
+                ? t("agent.proposalRevisionValue", { rev: afterRev })
+                : t("agent.proposalRevisionChange", { from: beforeRev, to: afterRev })
+              : afterRev !== null
+                ? t("agent.proposalRevisionValue", { rev: afterRev })
+                : beforeRev !== null
+                  ? t("agent.proposalRevisionValue", { rev: beforeRev })
+                  : preview && preview.expected_rev !== null
+                    ? t("agent.proposalRevisionValue", { rev: preview.expected_rev })
+                    : "";
+          const modeLabel =
+            preview?.mode === "append"
+              ? t("agent.modeAppend")
+              : preview?.mode === "replace"
+                ? t("agent.modeReplace")
+                : preview?.mode === "patch"
+                  ? t("agent.modePatch")
+                  : "";
+          const errorText = activeReview?.errorKey ? proposalErrorText(activeReview.errorKey) : "";
+          const dirtyBlocked = Boolean(preview && proposalDirtyBlocked(preview));
+          const approveDisabled = Boolean(
+            !activeReview ||
+              !activeReview.preview ||
+              !activeReview.reviewToken ||
+              activeReview.loading ||
+              activeReview.checking ||
+              proposalUncertain ||
+              activeReview.busy !== "" ||
+              dirtyBlocked ||
+              !canEdit ||
+              activeReview.errorKey === "role" ||
+              activeReview.errorKey === "stale" ||
+              proposalStatusVal !== "pending" ||
+              !preview,
+          );
+          const rejectDisabled = Boolean(
+            !activeReview ||
+              !canEdit ||
+              activeReview.loading ||
+              activeReview.checking ||
+              proposalUncertain ||
+              activeReview.busy !== "" ||
+              proposalStatusVal !== "pending" ||
+              activeReview.errorKey === "role" ||
+              !(activeReview.preview || activeReview.errorKey === "stale"),
+          );
+          const panelId = `agent-proposal-panel-${String(msg.id).replace(/[^a-zA-Z0-9_-]/g, "-")}-${String(proposal?.proposal_id ?? "proposal").replace(/[^a-zA-Z0-9_-]/g, "-")}`;
+          const titleId = `${panelId}-title`;
           const isOpen = expandedSteps.has(msg.id);
           const fallback = res.steps.find((step) => step.tool === "llm_fallback");
           const failureLabels: Record<string, string> = {
@@ -494,8 +2510,14 @@ export function AgentPanel({
                     aria-expanded={isOpen}
                     onClick={() => toggleSteps(msg.id)}
                   >
-                    <span className="agent-step-ok">
-                      <Icon name="ok" />
+                    <span
+                      className={
+                        res.steps.some((s) => s.status === "error")
+                          ? "agent-step-err"
+                          : "agent-step-ok"
+                      }
+                    >
+                      <Icon name={res.steps.some((s) => s.status === "error") ? "warn" : "ok"} />
                     </span>
                     <span>{t("agent.stepsSummary", { count: res.steps.length })}</span>
                     <span className="agent-mode-tag">
@@ -507,8 +2529,10 @@ export function AgentPanel({
                     <ul className="agent-steps-list">
                       {res.steps.map((s, idx) => (
                         <li key={idx}>
-                          <span className="agent-step-ok">
-                            <Icon name="ok" />
+                          <span
+                            className={s.status === "error" ? "agent-step-err" : "agent-step-ok"}
+                          >
+                            <Icon name={s.status === "error" ? "warn" : "ok"} />
                           </span>
                           <b>{s.label}</b>
                           <span className="share-sub">
@@ -522,6 +2546,656 @@ export function AgentPanel({
               )}
 
               <Answer text={res.answer} />
+
+              {showProposal && proposal && (
+                <section
+                  className={`agent-proposal${destructive ? " is-destructive" : ""}`}
+                  aria-labelledby={titleId}
+                  data-status={proposalDisplayStatus}
+                  data-kind={kind || undefined}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && activeReview) {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      collapseProposalReview(proposalKey);
+                      requestAnimationFrame(() => toggleRefs.current.get(proposalKey)?.focus());
+                    }
+                  }}
+                >
+                  <div className="agent-proposal-head">
+                    <span className="agent-proposal-icon">
+                      <Icon name={preview ? (PROPOSAL_ICONS[preview.kind] ?? "pen") : "pen"} />
+                    </span>
+                    <div className="agent-proposal-heading">
+                      <strong id={titleId} className="agent-proposal-title">
+                        {operationLabel}
+                      </strong>
+                      <span
+                        className="agent-proposal-status"
+                        data-status={proposalDisplayStatus}
+                        role="status"
+                        tabIndex={-1}
+                        ref={(el) => {
+                          if (el) statusRefs.current.set(proposalKey, el);
+                          else statusRefs.current.delete(proposalKey);
+                        }}
+                      >
+                        {statusLabel}
+                      </span>
+                    </div>
+                    {proposalStatusVal === "pending" && (
+                      <button
+                        type="button"
+                        className="btn line agent-proposal-toggle"
+                        aria-expanded={Boolean(activeReview && !activeReview.collapsed)}
+                        aria-controls={panelId}
+                        aria-busy={Boolean(
+                          activeReview &&
+                            (activeReview.loading || activeReview.checking || activeReview.busy),
+                        )}
+                        ref={(el) => {
+                          if (el) toggleRefs.current.set(proposalKey, el);
+                          else toggleRefs.current.delete(proposalKey);
+                        }}
+                        onClick={() => void toggleProposal(proposal, activeSessionId)}
+                      >
+                        {t("agent.reviewChanges")}
+                      </button>
+                    )}
+                  </div>
+                  {activeReview && !activeReview.collapsed && (
+                    <div
+                      id={panelId}
+                      className="agent-proposal-body"
+                      role="region"
+                      aria-label={`${operationLabel} — ${statusLabel}`}
+                      aria-busy={Boolean(
+                        activeReview.loading || activeReview.checking || activeReview.busy,
+                      )}
+                    >
+                      {activeReview.loading && (
+                        <p className="agent-proposal-notice" role="status">
+                          {t("agent.proposalLoading")}
+                        </p>
+                      )}
+                      {activeReview.checking && (
+                        <p className="agent-proposal-notice" role="status">
+                          {t("agent.proposalCheckingStatus")}
+                        </p>
+                      )}
+                      {activeReview.busy && (
+                        <p className="agent-proposal-notice" role="status">
+                          {t("agent.proposalProcessing")}
+                        </p>
+                      )}
+                      {errorText && (
+                        <p className="agent-proposal-error" role="alert">
+                          {errorText}
+                        </p>
+                      )}
+                      {dirtyBlocked && (
+                        <p className="agent-proposal-error" role="alert">
+                          {t("agent.proposalDirtyGuard")}
+                        </p>
+                      )}
+                      {preview && (
+                        <>
+                          <div className="agent-proposal-meta">
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {t("agent.proposalWorkspace")}
+                              </span>
+                              <span className="agent-proposal-value">
+                                <bdi>{preview.workspace.name}</bdi>{" "}
+                                <code
+                                  className="agent-proposal-id"
+                                  title={preview.workspace.id}
+                                  aria-label={preview.workspace.id}
+                                >
+                                  {shortId(preview.workspace.id)}
+                                </code>
+                              </span>
+                            </div>
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {t("agent.proposalTarget")}
+                              </span>
+                              <span className="agent-proposal-value">
+                                {targetName && <bdi>{targetName}</bdi>}{" "}
+                                <code
+                                  className="agent-proposal-id"
+                                  title={preview.target_id}
+                                  aria-label={preview.target_id}
+                                >
+                                  {shortId(preview.target_id)}
+                                </code>
+                              </span>
+                            </div>
+                            {preview.database && (
+                              <div className="agent-proposal-field">
+                                <span className="agent-proposal-label">
+                                  {t("agent.proposalDatabase")}
+                                </span>
+                                <span className="agent-proposal-value">
+                                  <bdi>{preview.database.name}</bdi>{" "}
+                                  <code
+                                    className="agent-proposal-id"
+                                    title={preview.database.id}
+                                    aria-label={preview.database.id}
+                                  >
+                                    {shortId(preview.database.id)}
+                                  </code>
+                                </span>
+                              </div>
+                            )}
+                            {revisionText && (
+                              <div className="agent-proposal-field">
+                                <span className="agent-proposal-label">
+                                  {t("agent.proposalRevision")}
+                                </span>
+                                <span className="agent-proposal-value">{revisionText}</span>
+                              </div>
+                            )}
+                            {modeLabel && (
+                              <div className="agent-proposal-field">
+                                <span className="agent-proposal-label">
+                                  {t("agent.proposalMode")}
+                                </span>
+                                <span className="agent-proposal-value">{modeLabel}</span>
+                              </div>
+                            )}
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {t("agent.proposalIdLabel")}
+                              </span>
+                              <code
+                                className="agent-proposal-id"
+                                title={proposal.proposal_id}
+                                aria-label={proposal.proposal_id}
+                              >
+                                {shortId(proposal.proposal_id)}
+                              </code>
+                            </div>
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {t("agent.proposalTurnLabel")}
+                              </span>
+                              <code
+                                className="agent-proposal-id"
+                                title={proposal.turn_id}
+                                aria-label={proposal.turn_id}
+                              >
+                                {shortId(proposal.turn_id)}
+                              </code>
+                            </div>
+                          </div>
+                          {preview.from_path !== null && (
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {preview.kind === "move_page"
+                                  ? t("agent.proposalFromPath")
+                                  : t("agent.proposalPath")}
+                              </span>
+                              <div className="agent-proposal-path">
+                                {preview.from_path.length === 0 ? (
+                                  <span className="agent-proposal-crumb">
+                                    {t("agent.proposalRoot")}
+                                  </span>
+                                ) : (
+                                  preview.from_path.map((seg) => (
+                                    <React.Fragment key={seg.id}>
+                                      <span className="agent-proposal-crumb">
+                                        <bdi>{seg.title}</bdi>
+                                      </span>
+                                      <code
+                                        className="agent-proposal-id"
+                                        title={seg.id}
+                                        aria-label={seg.id}
+                                      >
+                                        {shortId(seg.id)}
+                                      </code>
+                                    </React.Fragment>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          {preview.to_path !== null && (
+                            <div className="agent-proposal-field">
+                              <span className="agent-proposal-label">
+                                {preview.kind === "move_page"
+                                  ? t("agent.proposalToPath")
+                                  : t("agent.proposalPath")}
+                              </span>
+                              <div className="agent-proposal-path">
+                                {preview.to_path.length === 0 ? (
+                                  <span className="agent-proposal-crumb">
+                                    {t("agent.proposalRoot")}
+                                  </span>
+                                ) : (
+                                  preview.to_path.map((seg) => (
+                                    <React.Fragment key={seg.id}>
+                                      <span className="agent-proposal-crumb">
+                                        <bdi>{seg.title}</bdi>
+                                      </span>
+                                      <code
+                                        className="agent-proposal-id"
+                                        title={seg.id}
+                                        aria-label={seg.id}
+                                      >
+                                        {shortId(seg.id)}
+                                      </code>
+                                    </React.Fragment>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          )}
+                          <div className="agent-proposal-diff">
+                            {(
+                              [
+                                ["before", preview.before],
+                                ["after", preview.after],
+                              ] as const
+                            ).map(([side, snapshot]) => {
+                              const s = snapshot as Record<string, unknown> | null;
+                              const body = s && typeof s.body === "string" ? s.body : null;
+                              const bytes =
+                                s && typeof s.byte_count === "number" ? s.byte_count : null;
+                              const props =
+                                s && Array.isArray(s.properties)
+                                  ? (s.properties as DatabaseProperty[])
+                                  : [];
+                              const cells =
+                                s && Array.isArray(s.cells)
+                                  ? (s.cells as Record<string, unknown>[])
+                                  : [];
+                              return (
+                                <div className="agent-proposal-pane" key={side}>
+                                  <div className="agent-proposal-pane-head">
+                                    <strong>
+                                      {t(side === "before" ? "agent.before" : "agent.after")}
+                                    </strong>
+                                    {body !== null && (
+                                      <span>
+                                        {bytes !== null
+                                          ? `${t("agent.proposalBytes", { count: bytes })} · `
+                                          : ""}
+                                        {t("agent.proposalLineEndings")}:{" "}
+                                        {t(lineEndingKey(body) as never)}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="agent-proposal-pane-body">
+                                    {!s ? (
+                                      <span className="agent-proposal-empty">
+                                        {t("agent.proposalNotApplicable")}
+                                      </span>
+                                    ) : isPage ? (
+                                      <>
+                                        {typeof s.title === "string" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalTitle")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              <bdi>{s.title}</bdi>
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"icon" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalIcon")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.icon === "string" && s.icon ? (
+                                                <bdi>{s.icon}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {typeof s.rev === "number" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalRevision")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {t("agent.proposalRevisionValue", { rev: s.rev })}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"parent_id" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalParent")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.parent_id === "string" && s.parent_id ? (
+                                                <>
+                                                  <code
+                                                    className="agent-proposal-id"
+                                                    title={s.parent_id}
+                                                    aria-label={s.parent_id}
+                                                  >
+                                                    {shortId(s.parent_id)}
+                                                  </code>
+                                                </>
+                                              ) : (
+                                                t("agent.proposalRoot")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"deleted" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalDeleted")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {t(
+                                                s.deleted
+                                                  ? "agent.proposalYes"
+                                                  : "agent.proposalNo",
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {typeof s.descendant_count === "number" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalDescendants", {
+                                                count: s.descendant_count,
+                                              })}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {body !== null && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalBody")}
+                                            </span>
+                                            <pre className="agent-proposal-pre" dir="ltr">
+                                              <bdi>{visibleContent(body)}</bdi>
+                                            </pre>
+                                          </div>
+                                        )}
+                                      </>
+                                    ) : isDatabase ? (
+                                      <>
+                                        {typeof s.name === "string" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalTitle")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              <bdi>{s.name}</bdi>
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"description" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalDescription")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.description === "string" &&
+                                              s.description ? (
+                                                <bdi>{s.description}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"icon" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalIcon")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.icon === "string" && s.icon ? (
+                                                <bdi>{s.icon}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"default_view" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalDefaultView")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.default_view === "string"
+                                                ? DATABASE_VIEW_KEYS[s.default_view]
+                                                  ? t(DATABASE_VIEW_KEYS[s.default_view] as never)
+                                                  : s.default_view
+                                                : t("agent.proposalNoValue")}
+                                            </span>
+                                          </div>
+                                        )}
+                                        <div className="agent-proposal-field">
+                                          <span className="agent-proposal-label">
+                                            {t("agent.proposalProperties")}
+                                          </span>
+                                          {props.length === 0 ? (
+                                            <span className="agent-proposal-empty">
+                                              {t("agent.proposalNoValue")}
+                                            </span>
+                                          ) : (
+                                            <ul className="agent-proposal-properties">
+                                              {props.map((prop, idx) => (
+                                                <li
+                                                  key={`${String(prop.id)}-${idx}`}
+                                                  className="agent-proposal-property"
+                                                >
+                                                  <div className="agent-proposal-property-head">
+                                                    <bdi>{String(prop.name)}</bdi>
+                                                    <span className="agent-proposal-type">
+                                                      {DATABASE_PROP_TYPES.has(String(prop.type))
+                                                        ? t(`database.propTypes.${prop.type}`)
+                                                        : String(prop.type)}
+                                                    </span>
+                                                    <code
+                                                      className="agent-proposal-id"
+                                                      title={String(prop.id)}
+                                                      aria-label={String(prop.id)}
+                                                    >
+                                                      {shortId(String(prop.id))}
+                                                    </code>
+                                                  </div>
+                                                  {Array.isArray(prop.options) &&
+                                                    prop.options.length > 0 && (
+                                                      <ul className="agent-proposal-options">
+                                                        {prop.options.map((opt, oi) => (
+                                                          <li key={`${String(opt.value)}-${oi}`}>
+                                                            <bdi>{String(opt.value)}</bdi>{" "}
+                                                            <span className="agent-proposal-option-color">
+                                                              {String(opt.color)}
+                                                            </span>
+                                                          </li>
+                                                        ))}
+                                                      </ul>
+                                                    )}
+                                                </li>
+                                              ))}
+                                            </ul>
+                                          )}
+                                        </div>
+                                      </>
+                                    ) : isRow ? (
+                                      <>
+                                        {typeof s.title === "string" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalTitle")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              <bdi>{s.title}</bdi>
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"icon" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalIcon")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.icon === "string" && s.icon ? (
+                                                <bdi>{s.icon}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"cover" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalCover")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.cover === "string" && s.cover ? (
+                                                <bdi>{s.cover}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {typeof s.position === "number" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalPosition")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {s.position}
+                                            </span>
+                                          </div>
+                                        )}
+                                        <div className="agent-proposal-field">
+                                          <span className="agent-proposal-label">
+                                            {t("agent.proposalCells")}
+                                          </span>
+                                          {cells.length === 0 ? (
+                                            <span className="agent-proposal-empty">
+                                              {t("agent.proposalNoValue")}
+                                            </span>
+                                          ) : (
+                                            <ul className="agent-proposal-cells">
+                                              {cells.map((cell, idx) => {
+                                                const value = cell.value;
+                                                let display: string;
+                                                if (value === null || value === undefined) {
+                                                  display = t("agent.proposalNoValue");
+                                                } else if (typeof value === "boolean") {
+                                                  display = t(
+                                                    value
+                                                      ? "agent.proposalYes"
+                                                      : "agent.proposalNo",
+                                                  );
+                                                } else if (Array.isArray(value)) {
+                                                  display = value
+                                                    .map((item) => String(item))
+                                                    .join(", ");
+                                                } else if (typeof value === "string") {
+                                                  display = visibleContent(value);
+                                                } else if (typeof value === "object") {
+                                                  display = JSON.stringify(value);
+                                                } else {
+                                                  display = String(value);
+                                                }
+                                                return (
+                                                  <li
+                                                    key={`${String(cell.property_id ?? idx)}-${idx}`}
+                                                    className="agent-proposal-cell"
+                                                  >
+                                                    <div className="agent-proposal-cell-head">
+                                                      <bdi>{String(cell.name ?? "")}</bdi>
+                                                      <span className="agent-proposal-type">
+                                                        {DATABASE_PROP_TYPES.has(String(cell.type))
+                                                          ? t(
+                                                              `database.propTypes.${cell.type}` as never,
+                                                            )
+                                                          : String(cell.type ?? "")}
+                                                      </span>
+                                                      <code
+                                                        className="agent-proposal-id"
+                                                        title={String(cell.property_id ?? "")}
+                                                        aria-label={String(cell.property_id ?? "")}
+                                                      >
+                                                        {shortId(String(cell.property_id ?? ""))}
+                                                      </code>
+                                                    </div>
+                                                    <div className="agent-proposal-cell-value">
+                                                      <span className="agent-proposal-label">
+                                                        {t("agent.proposalValue")}
+                                                      </span>{" "}
+                                                      <bdi>{display}</bdi>
+                                                    </div>
+                                                  </li>
+                                                );
+                                              })}
+                                            </ul>
+                                          )}
+                                        </div>
+                                      </>
+                                    ) : null}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                          {preview.warnings.length > 0 && (
+                            <ul className="agent-proposal-warnings">
+                              {preview.warnings.map((warning, idx) => (
+                                <li
+                                  key={`${warning}-${idx}`}
+                                  className={`agent-proposal-warning${warning === "permanent_row_delete" ? " is-destructive" : ""}`}
+                                  role={warning === "permanent_row_delete" ? "alert" : undefined}
+                                >
+                                  <Icon name="warn" />
+                                  <span>
+                                    {PROPOSAL_WARNINGS[warning]
+                                      ? t(PROPOSAL_WARNINGS[warning] as never)
+                                      : t("agent.proposalWarningUnknown")}
+                                  </span>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </>
+                      )}
+                      {proposalStatusVal === "pending" && (
+                        <div className="agent-proposal-actions">
+                          <button
+                            type="button"
+                            className={`btn ${destructive ? "danger" : "pri"} agent-proposal-approve`}
+                            disabled={approveDisabled}
+                            aria-disabled={approveDisabled}
+                            onClick={() => void decideProposal("approve")}
+                          >
+                            <Icon name={destructive ? "trash" : "ok"} /> {t("agent.approve")}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn line agent-proposal-reject"
+                            disabled={rejectDisabled}
+                            aria-disabled={rejectDisabled}
+                            onClick={() => void decideProposal("reject")}
+                          >
+                            {t("agent.reject")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </section>
+              )}
 
               {res.citations.length > 0 && (
                 <div className="agent-cites">
@@ -576,7 +3250,7 @@ export function AgentPanel({
               )}
 
               <div className="agent-msg-actions">
-                {canEdit && res.insertable_markdown && (
+                {canEdit && !proposalTurn && res.insertable_markdown && (
                   <button
                     type="button"
                     className="btn line"
@@ -586,22 +3260,26 @@ export function AgentPanel({
                   </button>
                 )}
                 {res.source_truncated && <small>{t("agent.truncated")}</small>}
-                {canEdit && note?.id && msg.source?.id === note.id && res.insertable_markdown && (
-                  <button
-                    type="button"
-                    className="btn line"
-                    onClick={() => {
-                      if (msg.source?.body !== (window.wikiFlushBlock?.() ?? raw)) {
-                        onNotify(t("agent.changedSource"));
-                        return;
-                      }
-                      onReplaceMarkdown(res.insertable_markdown);
-                    }}
-                  >
-                    <Icon name="ok" /> {t("agent.replaceBody")}
-                  </button>
-                )}
-                {canEdit && res.insertable_markdown && (
+                {canEdit &&
+                  !proposalTurn &&
+                  note?.id &&
+                  msg.source?.id === note.id &&
+                  res.insertable_markdown && (
+                    <button
+                      type="button"
+                      className="btn line"
+                      onClick={() => {
+                        if (msg.source?.body !== (window.wikiFlushBlock?.() ?? raw)) {
+                          onNotify(t("agent.changedSource"));
+                          return;
+                        }
+                        onReplaceMarkdown(res.insertable_markdown);
+                      }}
+                    >
+                      <Icon name="ok" /> {t("agent.replaceBody")}
+                    </button>
+                  )}
+                {canEdit && !proposalTurn && res.insertable_markdown && (
                   <button
                     type="button"
                     className="btn line"
@@ -649,6 +3327,19 @@ export function AgentPanel({
             void executeAgent(undefined, prompt);
           }}
         >
+          {scope === "chat" && (
+            <div className="chat-context chat-context-off">
+              <Icon name="lock" />
+              <span>{t("agent.toolsOffBadge")}</span>
+              <button
+                type="button"
+                className="chat-switch-ws"
+                onClick={() => setScope("workspace")}
+              >
+                {t("agent.switchToWorkspace")}
+              </button>
+            </div>
+          )}
           {note && scope !== "chat" && (
             <div className="chat-context">
               <Icon name="note" />
@@ -716,19 +3407,312 @@ export function AgentPanel({
               <option value="note">{t("agent.scopeNote")}</option>
               <option value="graph">{t("agent.scopeGraph")}</option>
             </select>
-            <button
-              type="button"
-              className="agent-composer-model"
-              onClick={onOpenSettings}
-              title={t("agent.settingsTab")}
+            <Menu.Root
+              onOpenChange={(open) => {
+                if (open) {
+                  setPreviewEffort(null);
+                  mismatchReloadKeyRef.current = "";
+                  loadModels();
+                  requestAnimationFrame(() => searchInputRef.current?.focus());
+                } else {
+                  setModelQuery("");
+                  setPreviewEffort(null);
+                }
+              }}
             >
-              {model}
-            </button>
+              <Menu.Trigger
+                className="agent-composer-model"
+                disabled={changesLocked}
+                title={t("agent.modelMenu")}
+                aria-label={`${t("agent.modelMenu")}: ${model}`}
+              >
+                <span className="agent-composer-model-name">{comboLabel}</span>
+                {visibleEffortLabel && (
+                  <span className="agent-composer-model-effort">{visibleEffortLabel}</span>
+                )}
+                <Icon name="chev" />
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Content
+                  className="pop agent-model-menu"
+                  align="end"
+                  side="top"
+                  sideOffset={8}
+                  collisionPadding={10}
+                >
+                  <div
+                    className="agent-model-search"
+                    onKeyDown={(e) => {
+                      if (e.key === "Escape" || isComposing(e)) return;
+                      e.stopPropagation();
+                    }}
+                  >
+                    <Icon name="search" />
+                    <input
+                      ref={searchInputRef}
+                      type="text"
+                      className="agent-model-search-input"
+                      value={modelQuery}
+                      placeholder={t("agent.searchProvidersModels")}
+                      aria-label={t("agent.searchProvidersModels")}
+                      onChange={(e) => setModelQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (isComposing(e)) return;
+                        if (e.key === "Enter" && matchCount === 1) {
+                          const only = groupRows.find((row) => row.items.length === 1);
+                          if (only) {
+                            e.preventDefault();
+                            const item = only.items[0];
+                            chooseModel(JSON.stringify([only.group.provider_id, item.id]));
+                          }
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className={"agent-model-refresh" + (modelsLoading ? " is-spinning" : "")}
+                      title={t("agent.retryModels")}
+                      aria-label={t("agent.retryModels")}
+                      disabled={!providerReady || modelsLoading}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        loadModels(true);
+                      }}
+                    >
+                      <svg
+                        className="ic"
+                        viewBox="0 0 20 20"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="1.7"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6L17 7.8" />
+                        <path d="M17 3.8v4h-4" />
+                      </svg>
+                    </button>
+                  </div>
+                  <div className="agent-model-list">
+                    {selectionError && (
+                      <Menu.Item className="it agent-model-status" disabled>
+                        {selectionError}
+                      </Menu.Item>
+                    )}
+                    {!providerReady && (
+                      <Menu.Item className="it agent-model-status" disabled>
+                        {t("agent.noModels")}
+                      </Menu.Item>
+                    )}
+                    {providerReady && (
+                      <Menu.RadioGroup value={modelValue} onValueChange={chooseModel}>
+                        {groupRows.map(({ group, label, items: groupItems }) => (
+                          <React.Fragment key={group.provider_id}>
+                            <Menu.Label className="agent-model-group-label">{label}</Menu.Label>
+                            {groupItems.map((item) => {
+                              const rowValue = JSON.stringify([group.provider_id, item.id]);
+                              const selected =
+                                group.provider_id === savedProviderId && item.id === savedModel;
+                              return (
+                                <Menu.RadioItem
+                                  key={rowValue}
+                                  textValue={`${label} ${formatItemLabel(group, item)}`}
+                                  className={
+                                    "it agent-model-row" + (selected ? " is-selected" : "")
+                                  }
+                                  value={rowValue}
+                                  disabled={changesLocked}
+                                >
+                                  <Icon name="spark" />
+                                  <span>{formatItemLabel(group, item)}</span>
+                                  <Menu.ItemIndicator className="agent-model-check">
+                                    <Icon name="ok" />
+                                  </Menu.ItemIndicator>
+                                </Menu.RadioItem>
+                              );
+                            })}
+                            {group.error && (
+                              <Menu.Item className="it agent-model-status" disabled>
+                                {groupErrorText(group.error)}
+                              </Menu.Item>
+                            )}
+                            {group.error && (
+                              <Menu.Item
+                                className="it agent-model-retry"
+                                onSelect={(e) => {
+                                  e.preventDefault();
+                                  loadModels(true);
+                                }}
+                              >
+                                <Icon name="undo" />
+                                {t("agent.retryModels")}
+                              </Menu.Item>
+                            )}
+                          </React.Fragment>
+                        ))}
+                      </Menu.RadioGroup>
+                    )}
+                    {providerReady && modelsLoading && (
+                      <Menu.Item className="it agent-model-status" disabled>
+                        {t("agent.modelsLoading")}
+                      </Menu.Item>
+                    )}
+                    {providerReady && !modelsLoading && modelsError && (
+                      <>
+                        <Menu.Item className="it agent-model-status" disabled>
+                          {modelsError === "busy"
+                            ? t("agent.sessionBusy")
+                            : groupErrorText(modelsError)}
+                        </Menu.Item>
+                        <Menu.Item
+                          className="it"
+                          onSelect={(e) => {
+                            e.preventDefault();
+                            mismatchReloadKeyRef.current = "";
+                            loadModels(true);
+                          }}
+                        >
+                          <Icon name="undo" />
+                          {t("agent.retryModels")}
+                        </Menu.Item>
+                      </>
+                    )}
+                    {providerReady &&
+                      !modelsLoading &&
+                      !modelsError &&
+                      groups !== null &&
+                      groups.length === 0 && (
+                        <Menu.Item className="it agent-model-status" disabled>
+                          {t("agent.noModels")}
+                        </Menu.Item>
+                      )}
+                    {providerReady &&
+                      !modelsLoading &&
+                      !modelsError &&
+                      groups !== null &&
+                      groups.length > 0 &&
+                      totalModels === 0 &&
+                      !groups.some((g) => g.error) && (
+                        <Menu.Item className="it agent-model-status" disabled>
+                          {t("agent.noModels")}
+                        </Menu.Item>
+                      )}
+                    {providerReady &&
+                      !modelsLoading &&
+                      !modelsError &&
+                      groups !== null &&
+                      groups.length > 0 &&
+                      Boolean(normalizedQuery) &&
+                      matchCount === 0 &&
+                      groupRows.length === 0 && (
+                        <Menu.Item className="it agent-model-status" disabled>
+                          {t("agent.noModelMatches")}
+                        </Menu.Item>
+                      )}
+                  </div>
+                  {effortStops.length > 0 && (
+                    <div
+                      className="agent-effort-bar"
+                      onKeyDown={(e) => {
+                        if (e.key !== "Escape") e.stopPropagation();
+                      }}
+                    >
+                      <span className="agent-effort-label">{displayedEffortText}</span>
+                      <div className="agent-effort-slider-wrap">
+                        <div className="agent-effort-track" aria-hidden="true">
+                          <div
+                            className="agent-effort-fill"
+                            style={{
+                              width:
+                                effortStops.length > 1
+                                  ? `calc(9px + (100% - 18px) * ${activeStopIdx / (effortStops.length - 1)} + 9px)`
+                                  : "0%",
+                            }}
+                          />
+                          <div className="agent-effort-stops">
+                            {effortStops.map((stop, idx) => (
+                              <span
+                                key={stop ?? "auto"}
+                                className={
+                                  "agent-effort-dot" +
+                                  (idx === activeStopIdx ? " is-active" : "") +
+                                  (idx < activeStopIdx ? " is-passed" : "")
+                                }
+                                style={{
+                                  left:
+                                    effortStops.length > 1
+                                      ? `${(idx / (effortStops.length - 1)) * 100}%`
+                                      : "0%",
+                                }}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                        <input
+                          type="range"
+                          className="agent-effort-range"
+                          min={0}
+                          max={effortStops.length - 1}
+                          step={1}
+                          value={activeStopIdx}
+                          disabled={changesLocked}
+                          aria-label={t("agent.effort")}
+                          aria-valuetext={displayedEffortText}
+                          onChange={(e) => {
+                            const idx = Number(e.target.value);
+                            const nextEffort = effortStops[idx] ?? null;
+                            setPreviewEffort(nextEffort ?? "");
+                          }}
+                          onPointerUp={(e) => {
+                            commitSliderIndex(Number((e.target as HTMLInputElement).value));
+                          }}
+                          onKeyUp={(e) => {
+                            if (
+                              [
+                                "ArrowLeft",
+                                "ArrowRight",
+                                "ArrowUp",
+                                "ArrowDown",
+                                "Home",
+                                "End",
+                              ].includes(e.key)
+                            ) {
+                              commitSliderIndex(Number((e.target as HTMLInputElement).value));
+                            }
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+                  <div className="agent-model-footer">
+                    {savedModel && providerReady && (
+                      <Menu.Item
+                        className="it agent-model-footer-item"
+                        disabled={changesLocked}
+                        onSelect={(e) => {
+                          e.preventDefault();
+                          if (changesLocked) return;
+                          void saveSelection(savedProviderId, "", null);
+                        }}
+                      >
+                        <Icon name="x" />
+                        {t("agent.clearModel")}
+                      </Menu.Item>
+                    )}
+                    <Menu.Item className="it agent-model-footer-item" onSelect={onOpenSettings}>
+                      <Icon name="gear" />
+                      {t("agent.manageModels")}
+                    </Menu.Item>
+                  </div>
+                </Menu.Content>
+              </Menu.Portal>
+            </Menu.Root>
             {running ? (
               <button
                 type="button"
                 className="agent-send-btn"
-                onClick={() => pending.current?.abort()}
+                onClick={stopRunningAgent}
                 aria-label={t("agent.stop")}
                 title={t("agent.stop")}
               >
@@ -738,7 +3722,7 @@ export function AgentPanel({
               <button
                 type="submit"
                 className="agent-send-btn"
-                disabled={!prompt.trim()}
+                disabled={!prompt.trim() || selectionBusy}
                 aria-label={t("agent.sendButton")}
                 title={t("agent.sendButton")}
               >
@@ -769,106 +3753,96 @@ export function AgentPanel({
   );
 }
 
-const providers = {
-  Codex: "codex://desktop",
-  OpenAI: "https://api.openai.com/v1",
-  Ollama: "http://host.docker.internal:11434/v1",
-  "LM Studio": "http://host.docker.internal:1234/v1",
-  Gemini: "https://generativelanguage.googleapis.com/v1beta/openai",
-  Custom: "",
+const LOCAL_DEFAULTS: Record<"ollama" | "lmstudio", string> = {
+  ollama: "http://host.docker.internal:11434/v1",
+  lmstudio: "http://host.docker.internal:1234/v1",
 };
-
-type Provider = keyof typeof providers;
-type Probe = { ok: boolean; elapsed_ms?: number; error?: string };
+const BUILTIN_KINDS: AgentProviderKind[] = ["openai", "gemini", "ollama", "lmstudio", "codex"];
+type Probe = { ok: boolean; elapsed_ms?: number; model_count?: number; error?: string };
+type Connection = {
+  running: boolean;
+  connected: boolean;
+  pending: boolean;
+  error?: string;
+  model?: string;
+};
 
 export function AgentSettingsSection({
   api,
-  isOwner,
+  isMember,
   desktopOwner,
   onNotify,
   onSaved,
 }: {
   api: WikiClient;
-  isOwner: boolean;
+  isMember: boolean;
   desktopOwner: boolean;
   onNotify: (msg: string) => void;
   onSaved: () => void;
 }) {
   const { t } = useTranslation();
   const [saved, setSaved] = useState<AgentSettings | null>(null);
-  const initial: Provider = desktopOwner ? "Codex" : "OpenAI";
-  const [provider, setProvider] = useState<Provider>(initial);
-  const codex = provider === "Codex";
-  const [enabled, setEnabled] = useState(false);
-  const [baseUrl, setBaseUrl] = useState(providers[initial]);
-  const [model, setModel] = useState("");
+  const [editing, setEditing] = useState<{
+    key: string;
+    providerId: string | null;
+    kind: AgentProviderKind;
+  } | null>(null);
+  const [name, setName] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [clearKey, setClearKey] = useState(false);
   const [busy, setBusy] = useState(false);
   const [result, setResult] = useState("");
   const [failed, setFailed] = useState(false);
-  type Connection = {
-    running: boolean;
-    connected: boolean;
-    pending: boolean;
-    error?: string;
-    model?: string;
-  };
+  const submitAbort = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const opSeq = useRef(0);
+  const savedRef = useRef<AgentSettings | null>(null);
+  savedRef.current = saved;
+  const editingRef = useRef(editing);
+  editingRef.current = editing;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
   const [bridge, setBridge] = useState<Connection | null>(null);
   const [connecting, setConnecting] = useState(false);
+  const connectRequestedRef = useRef(false);
+  const rowActionRefs = useRef(new Map<string, HTMLButtonElement | null>());
 
-  async function authorize(action: "login" | "logout") {
-    if (locked) return;
-    setConnecting(true);
-    setResult("");
-    try {
-      const state = await api<Connection>("/agent/desktop-oauth", {
-        method: "POST",
-        body: { action },
-      });
-      setBridge({ ...state, running: true });
-    } catch {
-      setFailed(true);
-      setResult(t("agent.codexFailed"));
-    } finally {
-      setConnecting(false);
-    }
-  }
+  const locked = !isMember || !saved || busy || connecting;
+
+  const kindDisplayName = (kind: AgentProviderKind, fallback: string) => {
+    if (kind === "codex") return t("agent.codexProvider");
+    if (kind === "openai") return "OpenAI";
+    if (kind === "gemini") return "Gemini";
+    if (kind === "ollama") return "Ollama";
+    if (kind === "lmstudio") return "LM Studio";
+    return fallback;
+  };
+  const keyErrorText = (err: unknown) =>
+    err instanceof Error && err.message === "agent_encryption_key_unavailable"
+      ? t("agent.serverKeyUnavailable")
+      : err instanceof Error && err.message === "agent_credential_unreadable"
+        ? t("agent.credentialUnreadable")
+        : "";
 
   useEffect(() => {
-    if (!codex || !desktopOwner || !isOwner) return;
-    let active = true;
-    const refresh = () => {
-      void api<Connection>("/agent/desktop-status")
-        .then((status) => {
-          if (active) setBridge(status);
-        })
-        .catch(() => {
-          if (active) setBridge(null);
-        });
-    };
-    refresh();
-    const timer = window.setInterval(refresh, bridge?.pending ? 1500 : 10000);
+    mountedRef.current = true;
     return () => {
-      active = false;
-      window.clearInterval(timer);
+      mountedRef.current = false;
+      opSeq.current++;
+      submitAbort.current?.abort();
+      submitAbort.current = null;
+      connectRequestedRef.current = false;
     };
-  }, [codex, desktopOwner, isOwner, bridge?.pending]);
+  }, []);
 
   useEffect(() => {
     let active = true;
     void api<AgentSettings>("/agent/settings")
       .then((s) => {
         if (!active) return;
+        savedRef.current = s;
         setSaved(s);
-        setEnabled(s.enabled);
-        if (s.base_url) {
-          setProvider(
-            (Object.keys(providers) as Provider[]).find((k) => providers[k] === s.base_url) ||
-              "Custom",
-          );
-          setBaseUrl(s.base_url);
-        }
-        setModel(s.model || (desktopOwner ? "Codex (ChatGPT)" : ""));
       })
       .catch(() => {
         if (active) {
@@ -881,190 +3855,493 @@ export function AgentSettingsSection({
     };
   }, []);
 
-  const locked = !isOwner || !saved || busy || connecting;
-  const sameHost = baseUrl.trim().replace(/\/+$/, "") === saved?.base_url;
-  const hasKey = sameHost && saved?.has_api_key;
-  const incomplete =
-    (codex && (!bridge?.connected || bridge.pending)) ||
-    !model.trim() ||
-    !baseUrl.trim() ||
-    ((provider === "OpenAI" || provider === "Gemini") && !apiKey.trim() && !hasKey);
+  function abortPendingWork() {
+    opSeq.current++;
+    submitAbort.current?.abort();
+    submitAbort.current = null;
+    setBusy(false);
+  }
 
-  async function submit(kind: "test" | "save" | "remove") {
+  function clearEditorSecrets() {
+    setApiKey("");
+    setClearKey(false);
+  }
+
+  function clearDraftFields() {
+    setName("");
+    setBaseUrl("");
+    setApiKey("");
+    setClearKey(false);
+  }
+
+  function startEditor(kind: AgentProviderKind, provider: AgentProvider | null, key: string) {
     if (locked) return;
-    if (kind === "remove" && !window.confirm(t("agent.removeConfirm"))) return;
+    abortPendingWork();
+    setFailed(false);
+    setResult("");
+    clearDraftFields();
+    setEditing({
+      key,
+      providerId: provider?.provider_id ?? null,
+      kind,
+    });
+    if (kind === "custom") {
+      setName(provider?.name ?? "");
+      setBaseUrl(provider?.base_url ?? "");
+    } else if (kind === "ollama" || kind === "lmstudio") {
+      setBaseUrl(provider?.base_url ?? LOCAL_DEFAULTS[kind]);
+    }
+  }
+
+  function cancelEditor() {
+    const key = editingRef.current?.key;
+    abortPendingWork();
+    setFailed(false);
+    setResult("");
+    clearDraftFields();
+    setEditing(null);
+    if (key) {
+      requestAnimationFrame(() => rowActionRefs.current.get(key)?.focus());
+    }
+  }
+
+  function draftPayload(): Record<string, unknown> | null {
+    if (!editing) return null;
+    const cfg = savedRef.current;
+    const original = editing.providerId
+      ? ((cfg?.providers || []).find((p) => p.provider_id === editing.providerId) ?? null)
+      : null;
+    if (editing.providerId && !original) return null;
+    const kind = editing.kind;
+    const payload: Record<string, unknown> = {
+      kind,
+      expected_config_id: cfg?.config_id ?? null,
+    };
+    if (editing.providerId && original) {
+      payload.provider_id = editing.providerId;
+      payload.expected_provider_rev = original.provider_rev;
+    }
+    if (kind === "codex") return payload;
+    const trimmedKey = apiKey.trim();
+    if (kind === "openai" || kind === "gemini") {
+      if (trimmedKey) payload.api_key = trimmedKey;
+      else if (!original?.has_api_key) return null;
+      return payload;
+    }
+    if (kind === "custom") {
+      const trimmedName = name.trim();
+      if (!trimmedName) return null;
+      payload.name = trimmedName;
+    }
+    const nextUrl = baseUrl.trim().replace(/\/+$/, "");
+    if (!nextUrl) return null;
+    payload.base_url = nextUrl;
+    const sameUrl = Boolean(original && nextUrl === original.base_url.replace(/\/+$/, ""));
+    if (trimmedKey) {
+      payload.api_key = trimmedKey;
+    } else if (clearKey) {
+      payload.api_key = "";
+    } else if (original?.has_api_key) {
+      if (!sameUrl) return null;
+    } else if (original && !sameUrl) {
+      payload.api_key = "";
+    }
+    return payload;
+  }
+
+  const draft = editing ? draftPayload() : null;
+  const codexIncomplete = Boolean(
+    editing?.kind === "codex" && (!bridge?.running || !bridge.connected || bridge.pending),
+  );
+  const incomplete = !draft || codexIncomplete;
+
+  async function handleConflict() {
+    const seqAt = opSeq.current;
+    setFailed(true);
+    setResult(t("agent.settingsChanged"));
+    clearEditorSecrets();
+    try {
+      const fresh = await api<AgentSettings>("/agent/settings");
+      if (!mountedRef.current || opSeq.current !== seqAt) return;
+      savedRef.current = fresh;
+      setSaved(fresh);
+      clearDraftFields();
+      setEditing(null);
+    } catch {
+      // Keep the localized conflict notice visible so the user can retry.
+    }
+  }
+
+  async function writeDraft(payload: Record<string, unknown>, noticeText?: string) {
+    if (!mountedRef.current) return;
+    const seq = ++opSeq.current;
+    submitAbort.current?.abort();
+    const ctrl = new AbortController();
+    submitAbort.current = ctrl;
     setBusy(true);
     setFailed(false);
     setResult("");
     try {
-      const payload =
-        kind === "remove"
-          ? { enabled: false, model: "", base_url: "", api_key: "" }
-          : {
-              enabled,
-              model: model.trim(),
-              base_url: baseUrl.trim(),
-              ...(apiKey.trim() ? { api_key: apiKey.trim() } : sameHost ? {} : { api_key: "" }),
-            };
-      const changed = !sameHost || model.trim() !== saved.model || !!apiKey.trim();
-      let message = "";
-      if (kind === "test" || (kind === "save" && (changed || (enabled && !saved.enabled)))) {
-        const probe = await api<Probe>("/agent/test", { method: "POST", body: payload });
-        if (!probe.ok) {
-          setFailed(true);
-          const reasons: Record<string, string> = {
-            bridge: t("agent.bridgeOffline"),
-            login: t("agent.codexLogin"),
-            auth: t("agent.testAuth"),
-            quota: t("agent.testQuota"),
-            incomplete: t("agent.incomplete"),
-            ineligible: t("agent.ineligible"),
-            unavailable: t("agent.unavailable"),
-            model: t("agent.testModel"),
-            request: t("agent.testModel"),
-            network: t("agent.testNetwork"),
-            timeout: t("agent.testTimeout"),
-            endpoint: t("agent.testNetwork"),
-            mismatch: t("agent.testMismatch"),
-            format: t("agent.testMismatch"),
-          };
-          setResult(
-            reasons[probe.error || ""] || (codex ? t("agent.codexFailed") : t("agent.testFailed")),
-          );
-          return;
-        }
-        message = t("agent.testPassed", { ms: probe.elapsed_ms ?? 0 });
-        setResult(message);
-      }
-      if (kind === "test") return;
-      const next = await api<AgentSettings>("/agent/settings", { method: "POST", body: payload });
+      const next = await api<AgentSettings>("/agent/settings", {
+        method: "POST",
+        signal: ctrl.signal,
+        body: payload,
+      });
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      savedRef.current = next;
       setSaved(next);
-      setApiKey("");
-      setEnabled(next.enabled);
-      setModel(next.model);
-      setBaseUrl(next.base_url || providers.OpenAI);
-      if (!next.base_url) setProvider("OpenAI");
+      clearDraftFields();
+      setEditing(null);
       onSaved();
-      const notice = kind === "remove" ? t("agent.removed") : t("agent.settingsSavedToast");
-      setResult([message, notice].filter(Boolean).join(" · "));
+      const notice = noticeText ?? t("agent.settingsSavedToast");
+      setResult(notice);
       onNotify(notice);
     } catch (err) {
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      const msg = err instanceof Error ? err.message : "";
+      if (status === 409 && msg === "agent_provider_exists") {
+        setFailed(true);
+        setResult(t("agent.providerExists"));
+        clearEditorSecrets();
+        return;
+      }
+      if (status === 409) {
+        await handleConflict();
+        return;
+      }
       setFailed(true);
-      setResult(errorMessage(err, (key) => t(key)));
+      const keyText = keyErrorText(err);
+      setResult(
+        keyText ||
+          (msg && msg !== "Invalid agent request" && msg !== "Invalid model discovery payload"
+            ? msg
+            : t("agent.loadFailed")),
+      );
     } finally {
-      setBusy(false);
+      if (mountedRef.current && seq === opSeq.current) {
+        submitAbort.current = null;
+        setBusy(false);
+      }
     }
   }
 
-  return (
-    <form
-      className="settings-section agent-management"
-      onSubmit={(e) => {
-        e.preventDefault();
-        void submit("save");
-      }}
-      onChange={() => setResult("")}
-    >
-      <strong>
-        {saved?.model
-          ? saved.model + " · " + (saved.enabled ? t("agent.active") : t("agent.inactive"))
-          : t("agent.register")}
-      </strong>
-      {!isOwner && <p className="share-desc">{t("agent.ownerOnly")}</p>}
-      <label className="agent-field-label">
-        <span>{t("agent.provider")}</span>
-        <select
-          className="field"
-          value={provider}
-          disabled={locked}
-          onChange={(e) => {
-            const next = e.target.value as Provider;
-            setProvider(next);
-            setBaseUrl(providers[next]);
-            setApiKey("");
-            setModel(next === "Codex" ? "Codex (ChatGPT)" : "");
-            setEnabled(false);
-          }}
-        >
-          {(Object.keys(providers) as Provider[])
-            .filter((k) => desktopOwner || k !== "Codex")
-            .map((k) => (
-              <option key={k} value={k}>
-                {k === "Custom"
-                  ? t("agent.compatible")
-                  : k === "Codex"
-                    ? t("agent.codexProvider")
-                    : k}
-              </option>
-            ))}
-        </select>
-      </label>
-      {codex ? (
-        <div className="codex-summary">
-          <div role="status" className="bridge-state" data-online={!!bridge?.connected}>
-            {!bridge
-              ? "…"
-              : !bridge.running
-                ? t("agent.bridgeOffline")
-                : bridge.pending
-                  ? t("agent.oauthPending")
-                  : bridge.connected
-                    ? [t("agent.oauthConnected"), bridge.model].filter(Boolean).join(" · ")
-                    : t("agent.codexLogin")}
-          </div>
-          <p className="share-desc">{t("agent.codexInfo")}</p>
-          {bridge?.error && (
-            <p role="alert" className="agent-warning">
-              {bridge.error === "revoke" ? t("agent.oauthRevoke") : t("agent.codexFailed")}
-            </p>
-          )}
-          <button
-            type="button"
-            className="btn pri"
-            disabled={locked || !bridge?.running}
-            onClick={() =>
-              void authorize(bridge?.connected || bridge?.pending ? "logout" : "login")
-            }
-          >
-            {bridge?.pending
-              ? t("common.cancel")
-              : bridge?.connected
-                ? t("agent.oauthLogout")
-                : "Continue with ChatGPT"}
-          </button>
-        </div>
-      ) : (
-        <>
+  async function testDraft() {
+    const payload = draftPayload();
+    if (locked || !payload || !editing || incomplete) return;
+    const seq = ++opSeq.current;
+    submitAbort.current?.abort();
+    const ctrl = new AbortController();
+    submitAbort.current = ctrl;
+    setBusy(true);
+    setFailed(false);
+    setResult("");
+    try {
+      const probe = await api<Probe>("/agent/test", {
+        method: "POST",
+        signal: ctrl.signal,
+        body: payload,
+      });
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      if (!probe.ok) {
+        setFailed(true);
+        const reasons: Record<string, string> = {
+          bridge: t("agent.bridgeOffline"),
+          login: t("agent.codexLogin"),
+          auth: t("agent.testAuth"),
+          quota: t("agent.testQuota"),
+          incomplete: t("agent.incomplete"),
+          ineligible: t("agent.ineligible"),
+          unavailable: t("agent.unavailable"),
+          model: t("agent.noModels"),
+          request: t("agent.testModel"),
+          network: t("agent.testNetwork"),
+          timeout: t("agent.testTimeout"),
+          endpoint: t("agent.testNetwork"),
+          format: t("agent.testMismatch"),
+          effort: t("agent.effortUnavailable"),
+        };
+        setResult(
+          reasons[probe.error || ""] ||
+            (editing.kind === "codex" ? t("agent.codexFailed") : t("agent.testFailed")),
+        );
+        return;
+      }
+      setResult(
+        t("agent.testCatalogPassed", {
+          count: probe.model_count ?? 0,
+          ms: probe.elapsed_ms ?? 0,
+        }),
+      );
+    } catch (err) {
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      const status =
+        err && typeof err === "object" && "status" in err ? (err as { status?: number }).status : 0;
+      const keyText = keyErrorText(err);
+      const msg = err instanceof Error ? err.message : "";
+      if (status === 409) {
+        await handleConflict();
+        return;
+      }
+      setFailed(true);
+      setResult(keyText || (msg && msg !== "Invalid agent request" ? msg : t("agent.testFailed")));
+    } finally {
+      if (mountedRef.current && seq === opSeq.current) {
+        submitAbort.current = null;
+        setBusy(false);
+      }
+    }
+  }
+
+  async function submitSave() {
+    const payload = draftPayload();
+    if (locked || !payload || !editing || incomplete) return;
+    await writeDraft(payload);
+  }
+
+  async function removeProvider(provider: AgentProvider, rowLabel: string) {
+    if (locked || provider.kind === "codex") return;
+    if (!window.confirm(t("agent.removeConfirm", { name: rowLabel }))) return;
+    abortPendingWork();
+    const cfg = savedRef.current;
+    await writeDraft(
+      {
+        remove: true,
+        provider_id: provider.provider_id,
+        expected_provider_rev: provider.provider_rev,
+        expected_config_id: cfg?.config_id ?? null,
+      },
+      t("agent.removed"),
+    );
+  }
+
+  function maybeAutoRegister(status: Connection | null) {
+    if (!connectRequestedRef.current || !status) return;
+    if (status.error && !status.connected) {
+      connectRequestedRef.current = false;
+      return;
+    }
+    if (!status.connected || status.pending) {
+      if (!status.running && !status.pending) connectRequestedRef.current = false;
+      return;
+    }
+    const savedNow = savedRef.current;
+    if (!savedNow) return;
+    if ((savedNow.providers || []).some((p) => p.kind === "codex")) {
+      connectRequestedRef.current = false;
+      return;
+    }
+    if (busyRef.current || editingRef.current) return;
+    connectRequestedRef.current = false;
+    void writeDraft({ kind: "codex", expected_config_id: savedNow.config_id ?? null });
+  }
+
+  async function authorize(action: "login" | "logout") {
+    if (locked) return;
+    const seq = ++opSeq.current;
+    submitAbort.current?.abort();
+    const ctrl = new AbortController();
+    submitAbort.current = ctrl;
+    if (action === "login") connectRequestedRef.current = true;
+    setConnecting(true);
+    setResult("");
+    setFailed(false);
+    try {
+      const state = await api<Connection>("/agent/desktop-oauth", {
+        method: "POST",
+        signal: ctrl.signal,
+        body: { action },
+      });
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      const nextState: Connection = { ...state, running: state.running ?? true };
+      setBridge(nextState);
+      if (action === "login") maybeAutoRegister(nextState);
+      if (action === "logout") {
+        if (!nextState.connected) {
+          if (nextState.error === "revoke") {
+            setFailed(true);
+            setResult(t("agent.oauthRevoke"));
+          }
+          try {
+            const fresh = await api<AgentSettings>("/agent/settings");
+            if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+            savedRef.current = fresh;
+            setSaved(fresh);
+            clearDraftFields();
+            setEditing(null);
+            onSaved();
+          } catch {
+            // The bridge confirmed logout; settings will refresh on the next interaction.
+          }
+        }
+      }
+    } catch {
+      if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+      if (action === "logout") {
+        try {
+          const status = await api<Connection>("/agent/desktop-status");
+          if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+          setBridge(status);
+          if (!status.connected && status.error === "revoke") {
+            setFailed(true);
+            setResult(t("agent.oauthRevoke"));
+            return;
+          }
+        } catch {
+          if (!mountedRef.current || ctrl.signal.aborted || seq !== opSeq.current) return;
+          setBridge(null);
+        }
+      } else {
+        connectRequestedRef.current = false;
+      }
+      setFailed(true);
+      setResult(t("agent.codexFailed"));
+    } finally {
+      if (mountedRef.current && seq === opSeq.current) {
+        submitAbort.current = null;
+        setConnecting(false);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!desktopOwner || !isMember) return;
+    let active = true;
+    const refresh = () => {
+      void api<Connection>("/agent/desktop-status")
+        .then((status) => {
+          if (!active) return;
+          setBridge(status);
+          maybeAutoRegister(status);
+        })
+        .catch(() => {
+          if (!active) return;
+          setBridge(null);
+        });
+    };
+    refresh();
+    const timer = window.setInterval(refresh, bridge?.pending ? 1500 : 10000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [desktopOwner, isMember, bridge?.pending]);
+
+  const rows: {
+    key: string;
+    kind: AgentProviderKind;
+    provider: AgentProvider | null;
+    name: string;
+  }[] = [];
+  for (const kind of BUILTIN_KINDS) {
+    if ((kind === "ollama" || kind === "lmstudio" || kind === "codex") && !desktopOwner) continue;
+    const provider = (saved?.providers || []).find((p) => p.kind === kind) ?? null;
+    rows.push({
+      key: provider ? provider.provider_id : `builtin:${kind}`,
+      kind,
+      provider,
+      name: kindDisplayName(kind, ""),
+    });
+  }
+  for (const provider of (saved?.providers || []).filter((p) => p.kind === "custom")) {
+    rows.push({
+      key: provider.provider_id,
+      kind: "custom",
+      provider,
+      name: provider.name,
+    });
+  }
+
+  function providerStatus(row: { kind: AgentProviderKind; provider: AgentProvider | null }): {
+    text: string;
+    connected: boolean;
+  } {
+    if (row.kind === "codex") {
+      if (!bridge) return { text: "…", connected: false };
+      if (!bridge.running) return { text: t("agent.bridgeOffline"), connected: false };
+      if (bridge.pending) return { text: t("agent.oauthPending"), connected: false };
+      if (bridge.connected) return { text: t("agent.oauthConnected"), connected: true };
+      return { text: t("agent.disconnected"), connected: false };
+    }
+    if (!row.provider) return { text: t("agent.disconnected"), connected: false };
+    if ((row.kind === "openai" || row.kind === "gemini") && !row.provider.has_api_key) {
+      return { text: t("agent.disconnected"), connected: false };
+    }
+    return { text: t("agent.connected"), connected: true };
+  }
+
+  function rowRef(key: string) {
+    return (el: HTMLButtonElement | null) => {
+      if (el) rowActionRefs.current.set(key, el);
+    };
+  }
+
+  function renderEditor() {
+    if (!editing) return null;
+    const cfg = savedRef.current;
+    const original = editing.providerId
+      ? ((cfg?.providers || []).find((p) => p.provider_id === editing.providerId) ?? null)
+      : null;
+    const kind = editing.kind;
+    const keyOptional = kind === "custom" || kind === "ollama" || kind === "lmstudio";
+    const nextUrl = baseUrl.trim().replace(/\/+$/, "");
+    const sameUrl = Boolean(original && nextUrl === original.base_url.replace(/\/+$/, ""));
+    const keepable =
+      Boolean(original?.has_api_key) && (kind === "openai" || kind === "gemini" || sameUrl);
+    return (
+      <div
+        className="agent-provider-editor"
+        role="group"
+        aria-label={t("agent.provider")}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !isComposing(e)) {
+            e.preventDefault();
+            e.stopPropagation();
+            cancelEditor();
+          }
+        }}
+      >
+        {kind === "codex" && (
+          <>
+            <p className="share-desc">{t("agent.codexInfo")}</p>
+            <p className="share-desc">{t("agent.codexConsent")}</p>
+          </>
+        )}
+        {kind === "custom" && (
+          <label className="agent-field-label">
+            <span>{t("agent.providerName")}</span>
+            <input
+              className="field"
+              type="text"
+              maxLength={80}
+              value={name}
+              disabled={locked}
+              onChange={(e) => setName(e.target.value)}
+            />
+          </label>
+        )}
+        {(kind === "custom" || kind === "ollama" || kind === "lmstudio") && (
           <label className="agent-field-label">
             <span>{t("agent.baseUrlLabel")}</span>
             <input
               className="field"
               type="url"
+              maxLength={256}
               value={baseUrl}
               disabled={locked}
-              readOnly={provider !== "Custom"}
-              placeholder="https://example.invalid/v1"
+              placeholder={kind === "custom" ? "https://example.invalid/v1" : undefined}
               onChange={(e) => {
                 setBaseUrl(e.target.value);
                 setApiKey("");
+                setClearKey(false);
               }}
             />
           </label>
+        )}
+        {kind !== "codex" && (
           <label className="agent-field-label">
-            <span>{t("agent.modelLabel")}</span>
-            <input
-              className="field"
-              value={model}
-              disabled={locked}
-              maxLength={128}
-              placeholder={provider === "Ollama" ? "qwen2.5:7b" : t("agent.modelHint")}
-              onChange={(e) => setModel(e.target.value)}
-            />
-          </label>
-          <label className="agent-field-label">
-            <span>
-              {t("agent.apiKeyLabel")} {hasKey && "(" + t("agent.apiKeyConfigured") + ")"}
-            </span>
+            <span>{t("agent.apiKeyLabel")}</span>
             <input
               className="field"
               type="password"
@@ -1072,54 +4349,216 @@ export function AgentSettingsSection({
               maxLength={512}
               value={apiKey}
               disabled={locked}
-              placeholder={hasKey ? t("agent.keepKey") : t("agent.apiKeyPlaceholder")}
-              onChange={(e) => setApiKey(e.target.value)}
+              placeholder={keepable ? t("agent.keepKey") : t("agent.apiKeyPlaceholder")}
+              onChange={(e) => {
+                setApiKey(e.target.value);
+                if (e.target.value) setClearKey(false);
+              }}
             />
           </label>
-        </>
-      )}
-      <div className="set">
-        <Icon name="spark" />
-        <div>
-          <b>{t("agent.externalLlmTitle")}</b>
-          <p>{codex ? t("agent.codexConsent") : t("agent.externalLlmDesc")}</p>
-        </div>
-        <Switch.Root
-          type="button"
-          className="switch"
-          checked={enabled}
-          disabled={locked}
-          aria-label={t("agent.externalLlmTitle")}
-          onCheckedChange={setEnabled}
-        />
-      </div>
-      <p className="share-desc">{codex ? t("agent.codexUsage") : t("agent.testNotice")}</p>
-      <div className="agent-registration-actions">
-        <button
-          type="button"
-          className="btn"
-          disabled={locked || incomplete}
-          onClick={() => void submit("test")}
-        >
-          {t("agent.test")}
-        </button>
-        <button type="submit" className="btn pri" disabled={locked || incomplete}>
-          {saved?.model ? t("common.save") : t("agent.register")}
-        </button>
-        {saved?.model && (
+        )}
+        {keyOptional && original?.has_api_key && (
+          <label className="agent-check">
+            <input
+              type="checkbox"
+              checked={clearKey}
+              disabled={locked}
+              onChange={(e) => {
+                setClearKey(e.target.checked);
+                if (e.target.checked) setApiKey("");
+              }}
+            />
+            <span>{t("agent.clearKey")}</span>
+          </label>
+        )}
+        <div className="agent-registration-actions">
           <button
             type="button"
             className="btn"
-            disabled={locked}
-            onClick={() => void submit("remove")}
+            disabled={locked || incomplete}
+            onClick={() => void testDraft()}
           >
-            {t("agent.remove")}
+            {t("agent.test")}
           </button>
-        )}
+          <button type="submit" className="btn pri" disabled={locked || incomplete}>
+            {editing.providerId ? t("common.save") : t("agent.register")}
+          </button>
+          <button type="button" className="btn" onClick={cancelEditor}>
+            {t("common.cancel")}
+          </button>
+        </div>
+        <div role={failed ? "alert" : "status"} className={failed ? "agent-warning" : "share-desc"}>
+          {busy ? t("agent.testing") : result}
+        </div>
       </div>
-      <div role="status" className={failed ? "agent-warning" : "share-desc"}>
-        {busy ? t("agent.testing") : result}
+    );
+  }
+
+  return (
+    <form
+      className="settings-section agent-management"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submitSave();
+      }}
+      onChange={() => {
+        setResult("");
+        setFailed(false);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" && isComposing(e)) e.preventDefault();
+      }}
+    >
+      <strong tabIndex={-1} data-setting-id="agent.provider">
+        {t("agent.provider")}
+      </strong>
+      <p className="share-desc">{t("agent.accountConsent")}</p>
+      <p className="share-desc">{t("agent.catalogOnlyTestNotice")}</p>
+      <div className="agent-provider-list">
+        {rows.map((row) => {
+          const provider = row.provider;
+          const status = providerStatus(row);
+          const isSelected = Boolean(
+            saved?.enabled && saved.model && provider && saved.provider_id === provider.provider_id,
+          );
+          const editingHere = editing?.key === row.key;
+          return (
+            <React.Fragment key={row.key}>
+              <div className="agent-provider-row">
+                <span className="agent-provider-name">
+                  <span>{row.name}</span>
+                  {isSelected && (
+                    <span className="agent-provider-selected">{t("agent.active")}</span>
+                  )}
+                </span>
+                <span
+                  className="agent-provider-status"
+                  data-connected={status.connected ? "true" : "false"}
+                  role="status"
+                >
+                  {status.text}
+                </span>
+                <div className="agent-provider-actions">
+                  {row.kind === "codex" ? (
+                    <>
+                      {row.provider && !bridge?.pending && (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={locked}
+                          ref={rowRef(row.key)}
+                          onClick={() => startEditor("codex", row.provider, row.key)}
+                        >
+                          {t("agent.editProvider")}
+                        </button>
+                      )}
+                      {bridge?.pending ? (
+                        <button
+                          type="button"
+                          className="btn"
+                          disabled={locked}
+                          ref={!row.provider ? rowRef(row.key) : undefined}
+                          onClick={() => void authorize("logout")}
+                        >
+                          {t("common.cancel")}
+                        </button>
+                      ) : (
+                        <>
+                          {!bridge?.connected && (
+                            <button
+                              type="button"
+                              className="btn pri"
+                              disabled={locked || connecting}
+                              ref={!row.provider ? rowRef(row.key) : undefined}
+                              onClick={() => void authorize("login")}
+                            >
+                              {t("agent.connect")}
+                            </button>
+                          )}
+                          {!row.provider && bridge?.connected && (
+                            <button
+                              type="button"
+                              className="btn pri"
+                              disabled={locked}
+                              ref={rowRef(row.key)}
+                              onClick={() =>
+                                void writeDraft({
+                                  kind: "codex",
+                                  expected_config_id: saved?.config_id ?? null,
+                                })
+                              }
+                            >
+                              {t("agent.register")}
+                            </button>
+                          )}
+                          {(row.provider || bridge?.connected) && (
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={locked}
+                              onClick={() => void authorize("logout")}
+                            >
+                              {t("agent.oauthLogout")}
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </>
+                  ) : provider ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={locked}
+                        ref={rowRef(row.key)}
+                        onClick={() => startEditor(row.kind, provider, row.key)}
+                      >
+                        {t("agent.editProvider")}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={locked}
+                        onClick={() => void removeProvider(provider, row.name)}
+                      >
+                        {t("agent.remove")}
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn pri"
+                      disabled={locked}
+                      ref={rowRef(row.key)}
+                      onClick={() => startEditor(row.kind, null, row.key)}
+                    >
+                      {t("agent.connect")}
+                    </button>
+                  )}
+                </div>
+              </div>
+              {editingHere && renderEditor()}
+            </React.Fragment>
+          );
+        })}
       </div>
+      <div className="agent-provider-add">
+        <button
+          type="button"
+          className="btn line"
+          disabled={locked}
+          ref={rowRef("new:custom")}
+          onClick={() => startEditor("custom", null, "new:custom")}
+        >
+          <Icon name="plus" /> {t("agent.addCompatible")}
+        </button>
+      </div>
+      {editing?.key === "new:custom" && renderEditor()}
+      {!editing && (
+        <div role={failed ? "alert" : "status"} className={failed ? "agent-warning" : "share-desc"}>
+          {busy ? t("agent.testing") : result}
+        </div>
+      )}
     </form>
   );
 }

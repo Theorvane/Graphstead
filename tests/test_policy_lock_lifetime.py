@@ -52,6 +52,7 @@ class _UnitDB:
         self.lock_acquisitions = 0
         self.notes = {}
         self.versions = []
+        self.version_metadata = []
         self.jobs = {}
         self.grants = []
         self.org_enabled = False
@@ -79,6 +80,7 @@ class _UnitConnection:
         self._snapshot = (
             {k: dict(v) for k, v in self._db.notes.items()},
             list(self._db.versions),
+            list(self._db.version_metadata),
             dict(self._db.jobs),
             list(self._db.grants),
             self._db.access_version,
@@ -90,6 +92,7 @@ class _UnitConnection:
             (
                 self._db.notes,
                 self._db.versions,
+                self._db.version_metadata,
                 self._db.jobs,
                 self._db.grants,
                 self._db.access_version,
@@ -113,13 +116,20 @@ class _UnitConnection:
         snap = (
             {k: dict(v) for k, v in self._db.notes.items()},
             list(self._db.versions),
+            list(self._db.version_metadata),
             dict(self._db.jobs),
             list(self._db.grants),
         )
         try:
             yield self
         except BaseException:
-            self._db.notes, self._db.versions, self._db.jobs, self._db.grants = snap
+            (
+                self._db.notes,
+                self._db.versions,
+                self._db.version_metadata,
+                self._db.jobs,
+                self._db.grants,
+            ) = snap
             raise
 
     def execute(self, sql, args=None):
@@ -214,6 +224,9 @@ class _UnitConnection:
             return _FakeResult()
         if normalized.startswith('INSERT INTO versions'):
             self._db.versions.append(args)
+            return _FakeResult()
+        if normalized.startswith('INSERT INTO version_metadata'):
+            self._db.version_metadata.append(args)
             return _FakeResult()
         if normalized.startswith('INSERT INTO jobs'):
             self._db.jobs[str(args[0])] = args[1]
@@ -834,3 +847,179 @@ class PolicyLockLifetimePostgresTests(fixture._KnowledgeDatabaseFixture):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+@unittest.skipUnless(
+    os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1' and os.getenv('GRAPHSTEAD_TEST_REDIS') == '1',
+    'requires disposable PostgreSQL and authenticated Redis',
+)
+class ProposalPolicyLockPostgresTests(fixture._KnowledgeDatabaseFixture):
+    def setUp(self):
+        super().setUp()
+        self.objects.clear()
+        import json
+        from uuid import uuid4
+        from cryptography.fernet import Fernet
+        from fastapi import Request
+        from fastapi.testclient import TestClient
+        from app import agent_actions, agent_api, agent_tools, chat_api, databases_api
+        self.json = json
+        self.uuid4 = uuid4
+        with patch.dict(os.environ, ORIGIN='https://example.invalid'):
+            from app import main as main_mod
+        self.main_mod = main_mod
+        self.patches.enter_context(patch.dict(os.environ, CHAT_OUTBOX_KEY=Fernet.generate_key().decode()))
+        self.patches.enter_context(patch.dict(os.environ, AGENT_ENCRYPTION_KEY=Fernet.generate_key().decode()))
+        for module in (agent_actions, agent_api, agent_tools, chat_api, databases_api, main_mod, workspace_api):
+            self.patches.enter_context(patch.object(module, 'db', self.db))
+        self.patches.enter_context(patch.object(access, 'db', lambda: self.db().connection))
+        self.patches.enter_context(patch.object(agent_api, '_discover_catalog', return_value=[
+            {'id': 'one', 'label': 'one', 'default_effort': None, 'efforts': []}
+        ]))
+        uid = str(OWNER)
+        with self.db() as c:
+            pid = c.execute(
+                "INSERT INTO user_agent_providers(user_id,kind,name,base_url) "
+                "VALUES(%s,'custom','Custom 1','https://example.invalid') RETURNING provider_id",
+                (uid,),
+            ).fetchone()['provider_id']
+            c.execute(
+                "INSERT INTO user_agent_settings(user_id,base_url,model,provider_id) "
+                "VALUES(%s,'https://example.invalid','one',%s)",
+                (uid, pid),
+            )
+            note_id = str(uuid4())
+            c.execute("INSERT INTO notes(id,workspace_id,title,body,rev) VALUES(%s,%s,'Synthetic Lock Target','body',1)",
+                      (note_id, DEFAULT))
+        self.target_id = note_id
+        def current(request: Request):
+            return {'csrf': 'ok', 'scope': AccessScope(Principal(uid, DEFAULT), state=request.scope.get('state', {}))}
+        self.patches.enter_context(patch.dict(main_mod.app.dependency_overrides, {main_mod.current: current}))
+        self.client = TestClient(main_mod.app, base_url=main_mod.ORIGIN, headers={
+            'origin': main_mod.ORIGIN, 'x-csrf': 'ok',
+        })
+        self.addCleanup(self.client.close)
+        self.uid = uid
+        self.base = '/api/agent/sessions'
+        self.ids = []
+        self.addCleanup(self._clean)
+
+    def _clean(self):
+        from app import chat_store
+        for sid in self.ids:
+            try:
+                chat_store.delete_session(self.uid, DEFAULT, sid)
+            except Exception:
+                pass
+
+    def _propose(self, name, args):
+        from app import agent_api
+        res = self.client.post(self.base, json={})
+        self.assertEqual(res.status_code, 201, res.text)
+        sid = res.json()['id']
+        self.ids.append(sid)
+        call = dict(tool_calls=[dict(call_id='abc', name=name, arguments=self.json.dumps(args))],
+                    assistant_message={'role': 'assistant'})
+        with patch.object(agent_api, '_completion_turn', side_effect=[call]):
+            run = self.client.post('/api/agent/run', json=dict(
+                session_id=sid, expected_session_rev=1, prompt='change', lang='en'))
+        self.assertEqual(run.status_code, 200, run.text)
+        ref = run.json()['proposal']
+        detail = self.client.get(f'{self.base}/{sid}/proposals/{ref["proposal_id"]}')
+        self.assertEqual(detail.status_code, 200, detail.text)
+        return sid, ref, detail.json()['review_token']
+
+    def _assert_lock_free(self):
+        with self.db() as c:
+            c.execute("SET LOCAL lock_timeout='250ms'")
+            c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+            holders = c.execute(
+                "SELECT count(*) AS n FROM pg_locks WHERE locktype='advisory' AND objid=%s AND pid<>pg_backend_pid()",
+                (POLICY_LOCK,),
+            ).fetchone()['n']
+            self.assertEqual(holders, 0)
+
+    def test_proposal_upload_does_not_hold_policy_lock(self):
+        sid, ref, token = self._propose('update_page', dict(
+            note_id=self.target_id, expected_rev=1, mode='replace',
+            title=None, body='lock free body', find=None,
+        ))
+        started = threading.Event()
+        release = threading.Event()
+        objects = self.objects
+        class StalledS3:
+            def put_object(inner, **kw):
+                started.set()
+                if not release.wait(10):
+                    raise AssertionError('upload release timeout')
+                objects[kw['Key']] = kw['Body']
+            def delete_object(inner, **kw):
+                objects.pop(kw['Key'], None)
+        result = []
+        errors = []
+        def approve():
+            try:
+                result.append(self.client.post(f'{self.base}/{sid}/proposals/{ref["proposal_id"]}', json={
+                    'decision': 'approve', 'turn_id': ref['turn_id'], 'review_token': token,
+                }))
+            except BaseException as exc:
+                errors.append(exc)
+        with patch.object(store, 's3', return_value=StalledS3()):
+            thread = threading.Thread(target=approve)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(5), 'approval never reached S3 PUT')
+                self._assert_lock_free()
+            finally:
+                release.set()
+                thread.join(10)
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].status_code, 200, result[0].text)
+        with self.db() as c:
+            row = c.execute('SELECT rev,body FROM notes WHERE id=%s', (self.target_id,)).fetchone()
+            self.assertEqual(int(row['rev']), 2)
+            self.assertEqual(row['body'], 'lock free body')
+
+    def test_proposal_conflict_cleanup_does_not_hold_policy_lock(self):
+        sid, ref, token = self._propose('update_page', dict(
+            note_id=self.target_id, expected_rev=1, mode='replace',
+            title=None, body='conflicting body', find=None,
+        ))
+        cleanup_started = threading.Event()
+        cleanup_release = threading.Event()
+        objects = self.objects
+        outer = self
+        class ConflictS3:
+            def put_object(inner, **kw):
+                objects[kw['Key']] = kw['Body']
+                with outer.db() as c:
+                    c.execute('UPDATE notes SET rev=2 WHERE id=%s', (outer.target_id,))
+            def delete_object(inner, **kw):
+                cleanup_started.set()
+                if not cleanup_release.wait(10):
+                    raise AssertionError('cleanup release timeout')
+                objects.pop(kw['Key'], None)
+        result = []
+        errors = []
+        def approve():
+            try:
+                result.append(self.client.post(f'{self.base}/{sid}/proposals/{ref["proposal_id"]}', json={
+                    'decision': 'approve', 'turn_id': ref['turn_id'], 'review_token': token,
+                }))
+            except BaseException as exc:
+                errors.append(exc)
+        with patch.object(store, 's3', return_value=ConflictS3()):
+            thread = threading.Thread(target=approve)
+            thread.start()
+            try:
+                self.assertTrue(cleanup_started.wait(5), 'approval never reached orphan cleanup')
+                self._assert_lock_free()
+            finally:
+                cleanup_release.set()
+                thread.join(10)
+        self.assertFalse(errors, errors)
+        self.assertEqual(result[0].status_code, 409, result[0].text)
+        self.assertEqual(objects, {})
+        with self.db() as c:
+            self.assertEqual(int(c.execute('SELECT rev FROM notes WHERE id=%s', (self.target_id,)).fetchone()['rev']), 2)

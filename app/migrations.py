@@ -113,7 +113,7 @@ def migrate(c):
             PRIMARY KEY(link_id,user_id)
           );
         """)
-    if 20 not in done or 21 not in done:
+    if 20 not in done or 21 not in done or 22 not in done or 26 not in done:
         c.execute("""
           CREATE OR REPLACE FUNCTION block_previous_invites() RETURNS trigger LANGUAGE plpgsql AS $$
           BEGIN
@@ -150,3 +150,263 @@ def migrate(c):
         """)
     if 21 not in done:
         c.execute('INSERT INTO schema_migrations(version) VALUES(21)')
+    if 22 not in done:
+        # Additive trash metadata. Older deleted rows keep NULL actor/date.
+        c.execute("""
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS deleted_at timestamptz;
+          ALTER TABLE notes ADD COLUMN IF NOT EXISTS deleted_by uuid REFERENCES app_users(id) ON DELETE SET NULL;
+          CREATE INDEX IF NOT EXISTS notes_trash ON notes(workspace_id,deleted_at DESC) WHERE deleted;
+          INSERT INTO schema_migrations(version) VALUES(22);
+        """)
+    if 23 not in done:
+        c.execute("""
+          CREATE TABLE IF NOT EXISTS version_metadata(
+            note_id uuid NOT NULL,
+            rev bigint NOT NULL,
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            actor_id uuid REFERENCES app_users(id) ON DELETE SET NULL,
+            PRIMARY KEY(note_id,rev),
+            FOREIGN KEY(note_id,rev) REFERENCES versions(note_id,rev) ON DELETE CASCADE
+          );
+          INSERT INTO schema_migrations(version) VALUES(23);
+        """)
+    if 24 not in done:
+        c.execute("""
+          CREATE TABLE IF NOT EXISTS workspace_navigation(
+            user_id uuid NOT NULL,
+            workspace_id uuid NOT NULL,
+            pinned_note_ids uuid[] NOT NULL DEFAULT '{}' CHECK(cardinality(pinned_note_ids)<=100),
+            recent_note_ids uuid[] NOT NULL DEFAULT '{}' CHECK(cardinality(recent_note_ids)<=50),
+            recent_enabled boolean NOT NULL DEFAULT true,
+            section_order text[] NOT NULL DEFAULT ARRAY['favorites','recent','shared','databases','pages']
+              CHECK(cardinality(section_order)=5),
+            section_collapsed text[] NOT NULL DEFAULT '{}' CHECK(cardinality(section_collapsed)<=5),
+            section_hidden text[] NOT NULL DEFAULT '{}' CHECK(cardinality(section_hidden)<=5),
+            landing_note_id uuid,
+            rev bigint NOT NULL DEFAULT 0 CHECK(rev>=0),
+            updated_at timestamptz NOT NULL DEFAULT now(),
+            PRIMARY KEY(user_id,workspace_id),
+            FOREIGN KEY(workspace_id,user_id) REFERENCES workspace_members(workspace_id,user_id)
+              ON DELETE CASCADE
+          );
+          INSERT INTO schema_migrations(version) VALUES(24);
+        """)
+    if 25 not in done:
+        c.execute("""
+          CREATE TABLE IF NOT EXISTS user_agent_settings(
+            user_id uuid PRIMARY KEY REFERENCES app_users(id) ON DELETE CASCADE,
+            base_url text NOT NULL CHECK(length(btrim(base_url)) BETWEEN 1 AND 256),
+            model text NOT NULL CHECK(length(btrim(model)) BETWEEN 1 AND 128),
+            api_key text NOT NULL DEFAULT '' CHECK(api_key='' OR api_key LIKE 'enc:v1:%'),
+            reasoning_effort text CHECK(reasoning_effort IN ('low','medium','high','xhigh','max')),
+            config_id uuid NOT NULL DEFAULT gen_random_uuid(),
+            updated timestamptz NOT NULL DEFAULT now(),
+            CHECK(base_url<>'codex://desktop' OR
+                  (api_key='' AND user_id='00000000-0000-0000-0000-000000000001'::uuid))
+          );
+          INSERT INTO schema_migrations(version) VALUES(25);
+        """)
+    if 26 not in done:
+        c.execute("""
+          ALTER TABLE user_agent_settings ALTER COLUMN model DROP NOT NULL;
+          DO $$
+          BEGIN
+            IF NOT EXISTS (
+              SELECT 1 FROM pg_constraint
+              WHERE conrelid = 'user_agent_settings'::regclass
+                AND conname = 'user_agent_effort_requires_model'
+            ) THEN
+              ALTER TABLE user_agent_settings ADD CONSTRAINT user_agent_effort_requires_model
+                CHECK (model IS NOT NULL OR reasoning_effort IS NULL);
+            END IF;
+          END $$;
+          INSERT INTO schema_migrations(version) VALUES (26);
+        """)
+    if 27 not in done:
+        c.execute("""
+          CREATE TABLE IF NOT EXISTS chat_turn_commits(
+            turn_id uuid PRIMARY KEY,
+            user_id uuid NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+            workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+            session_id uuid NOT NULL,
+            expected_rev bigint NOT NULL CHECK(expected_rev >= 1),
+            committed_rev bigint NOT NULL CHECK(committed_rev = expected_rev + 1),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            UNIQUE(user_id, workspace_id, session_id, expected_rev)
+          );
+          INSERT INTO schema_migrations(version) VALUES (27);
+        """)
+    if 28 not in done:
+        c.execute("""
+          ALTER TABLE chat_turn_commits
+            ADD COLUMN IF NOT EXISTS request_hash bytea,
+            ADD COLUMN IF NOT EXISTS payload bytea,
+            ADD COLUMN IF NOT EXISTS status text NOT NULL DEFAULT 'legacy',
+            ADD COLUMN IF NOT EXISTS settled_at timestamptz;
+          UPDATE chat_turn_commits SET settled_at=created_at
+           WHERE status='legacy' AND settled_at IS NULL;
+          ALTER TABLE chat_turn_commits ALTER COLUMN status DROP DEFAULT;
+          DO $$
+          BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='chat_turn_commits'::regclass AND contype='p'
+                  AND pg_get_constraintdef(oid)='PRIMARY KEY (turn_id)') THEN
+              ALTER TABLE chat_turn_commits DROP CONSTRAINT chat_turn_commits_pkey;
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='chat_turn_commits'::regclass AND contype='p') THEN
+              ALTER TABLE chat_turn_commits ADD PRIMARY KEY(user_id,workspace_id,session_id,turn_id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='chat_turn_commits'::regclass AND conname='chat_turn_state_ck') THEN
+              ALTER TABLE chat_turn_commits ADD CONSTRAINT chat_turn_state_ck CHECK (
+                (status='legacy' AND request_hash IS NULL AND payload IS NULL AND settled_at IS NOT NULL)
+                OR (status='deleted' AND payload IS NULL AND settled_at IS NOT NULL)
+                OR (status IN ('pending_projection','projected')
+                    AND request_hash IS NOT NULL AND octet_length(request_hash)=32
+                    AND payload IS NOT NULL AND octet_length(payload) BETWEEN 1 AND 262144
+                    AND (status='projected')=(settled_at IS NOT NULL)));
+            END IF;
+          END $$;
+          CREATE INDEX IF NOT EXISTS chat_turn_settled_idx ON chat_turn_commits(settled_at)
+           WHERE settled_at IS NOT NULL;
+          CREATE INDEX IF NOT EXISTS chat_turn_pending_idx ON chat_turn_commits(created_at)
+           WHERE status='pending_projection';
+          CREATE TABLE IF NOT EXISTS chat_session_deletions(
+           user_id uuid NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+           workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+           session_id uuid NOT NULL, deleted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+           PRIMARY KEY(user_id,workspace_id,session_id));
+          CREATE INDEX IF NOT EXISTS chat_deletions_idx ON chat_session_deletions(deleted_at);
+          INSERT INTO schema_migrations(version) VALUES(28) ON CONFLICT DO NOTHING;
+        """)
+    if 29 not in done:
+        c.execute("""
+          ALTER TABLE chat_session_deletions ADD COLUMN IF NOT EXISTS redis_cleaned_at timestamptz;
+          CREATE INDEX IF NOT EXISTS chat_deletions_uncleaned_idx
+            ON chat_session_deletions(deleted_at) WHERE redis_cleaned_at IS NULL;
+          INSERT INTO schema_migrations(version) VALUES(29) ON CONFLICT DO NOTHING;
+        """)
+    if 30 not in done:
+        c.execute("""
+          DO $$
+          DECLARE con record;
+          BEGIN
+            -- Drop only the original four-column unique constraint by lookup;
+            -- its generated name may be truncated. Deleted rows must free the rev.
+            FOR con IN
+              SELECT conname FROM pg_constraint
+              WHERE conrelid='chat_turn_commits'::regclass
+                AND contype='u'
+                AND conkey = ARRAY(
+                  SELECT a.attnum
+                  FROM unnest(ARRAY['user_id','workspace_id','session_id','expected_rev'])
+                    WITH ORDINALITY AS cols(name, ord)
+                  JOIN pg_attribute a
+                    ON a.attrelid='chat_turn_commits'::regclass AND a.attname=cols.name
+                  ORDER BY cols.ord
+                )
+            LOOP
+              EXECUTE format('ALTER TABLE chat_turn_commits DROP CONSTRAINT %I', con.conname);
+            END LOOP;
+          END $$;
+          CREATE UNIQUE INDEX IF NOT EXISTS chat_turn_active_rev_uq
+            ON chat_turn_commits(user_id, workspace_id, session_id, expected_rev)
+            WHERE status IN ('pending_projection', 'projected', 'legacy');
+          ALTER TABLE chat_session_deletions ADD COLUMN IF NOT EXISTS last_attempt_at timestamptz;
+          INSERT INTO schema_migrations(version) VALUES (30) ON CONFLICT DO NOTHING;
+        """)
+    if 31 not in done:
+        c.execute(r"""
+CREATE TABLE IF NOT EXISTS user_agent_providers (
+    user_id uuid NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+    provider_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    kind text NOT NULL CHECK (kind IN
+        ('openai','gemini','ollama','lmstudio','codex','custom')),
+    name text NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 80),
+    base_url text NOT NULL CHECK (length(btrim(base_url)) BETWEEN 1 AND 256),
+    api_key text NOT NULL DEFAULT '' CHECK (api_key='' OR api_key LIKE 'enc:v1:%'),
+    provider_rev uuid NOT NULL DEFAULT gen_random_uuid(),
+    updated timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, provider_id),
+    CHECK (kind <> 'openai' OR base_url='https://api.openai.com/v1'),
+    CHECK (kind <> 'gemini' OR base_url='https://generativelanguage.googleapis.com/v1beta/openai'),
+    CHECK ((kind='codex') = (base_url='codex://desktop')),
+    CHECK (kind <> 'codex' OR api_key=''),
+    CHECK (kind NOT IN ('codex','ollama','lmstudio') OR
+           user_id='00000000-0000-0000-0000-000000000001'::uuid)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS user_agent_builtin_idx
+    ON user_agent_providers(user_id, kind) WHERE kind <> 'custom';
+CREATE UNIQUE INDEX IF NOT EXISTS user_agent_custom_name_idx
+    ON user_agent_providers(user_id, lower(btrim(name))) WHERE kind='custom';
+
+ALTER TABLE user_agent_settings ADD COLUMN IF NOT EXISTS provider_id uuid;
+UPDATE user_agent_settings SET provider_id=gen_random_uuid() WHERE provider_id IS NULL;
+
+WITH legacy AS (
+    SELECT s.*,
+           CASE
+             WHEN base_url='https://api.openai.com/v1' THEN 'openai'
+             WHEN base_url='https://generativelanguage.googleapis.com/v1beta/openai' THEN 'gemini'
+             WHEN base_url='codex://desktop' THEN 'codex'
+             WHEN user_id='00000000-0000-0000-0000-000000000001'::uuid AND
+                  base_url ~* '^https?://(localhost|127[.]0[.]0[.]1|host[.]docker[.]internal|\[::1\]):11434(/|$)'
+               THEN 'ollama'
+             WHEN user_id='00000000-0000-0000-0000-000000000001'::uuid AND
+                  base_url ~* '^https?://(localhost|127[.]0[.]0[.]1|host[.]docker[.]internal|\[::1\]):1234(/|$)'
+               THEN 'lmstudio'
+             ELSE 'custom'
+           END AS provider_kind
+      FROM user_agent_settings s
+)
+INSERT INTO user_agent_providers(user_id,provider_id,kind,name,base_url,api_key,updated)
+SELECT user_id,provider_id,provider_kind,
+       CASE provider_kind
+         WHEN 'openai' THEN 'OpenAI' WHEN 'gemini' THEN 'Gemini'
+         WHEN 'codex' THEN 'ChatGPT' WHEN 'ollama' THEN 'Ollama'
+         WHEN 'lmstudio' THEN 'LM Studio' ELSE 'Custom 1'
+       END,base_url,api_key,updated
+  FROM legacy
+ON CONFLICT (user_id,provider_id) DO NOTHING;
+
+ALTER TABLE user_agent_settings ALTER COLUMN provider_id SET NOT NULL;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+      SELECT 1 FROM pg_constraint WHERE conrelid='user_agent_settings'::regclass
+      AND conname='user_agent_selected_provider_fk'
+  ) THEN
+    ALTER TABLE user_agent_settings ADD CONSTRAINT user_agent_selected_provider_fk
+      FOREIGN KEY (user_id,provider_id)
+      REFERENCES user_agent_providers(user_id,provider_id);
+  END IF;
+END $$;
+INSERT INTO schema_migrations(version) VALUES(31) ON CONFLICT DO NOTHING;
+""")
+    if 32 not in done:
+        c.execute("""
+CREATE TABLE IF NOT EXISTS agent_action_proposals (
+  proposal_id uuid PRIMARY KEY,
+  user_id uuid NOT NULL,
+  workspace_id uuid NOT NULL,
+  session_id uuid NOT NULL,
+  turn_id uuid NOT NULL,
+  status text NOT NULL DEFAULT 'pending'
+    CHECK (status IN ('pending','approved','rejected','expired','cancelled')),
+  payload bytea,
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL,
+  decided_at timestamptz,
+  UNIQUE (user_id,workspace_id,session_id,turn_id),
+  FOREIGN KEY (user_id,workspace_id,session_id,turn_id)
+    REFERENCES chat_turn_commits(user_id,workspace_id,session_id,turn_id)
+    ON DELETE CASCADE,
+  CHECK (expires_at = created_at + interval '15 minutes'),
+  CHECK ((status='pending' AND decided_at IS NULL AND payload IS NOT NULL
+          AND octet_length(payload) BETWEEN 1 AND 131072)
+      OR (status<>'pending' AND decided_at IS NOT NULL AND payload IS NULL))
+);
+CREATE INDEX IF NOT EXISTS agent_action_expiry_idx
+  ON agent_action_proposals(user_id,workspace_id,expires_at)
+  WHERE status='pending';
+INSERT INTO schema_migrations(version) VALUES(32) ON CONFLICT DO NOTHING;
+""")

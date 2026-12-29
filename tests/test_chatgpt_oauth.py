@@ -68,7 +68,7 @@ class OAuthTest(unittest.TestCase):
         models = io.BytesIO(b'{"models":[{"slug":"example","visibility":"list"}]}')
         stream = io.BytesIO(b'data: {"type":"response.output_text.delta","delta":"ORBIT-42"}\n\ndata: {"type":"response.completed"}\n')
         with patch.object(auth, 'exchange', return_value=dict(self.tokens,refresh_token='rotated')), patch.object(auth, 'fetch', side_effect=[models, stream]) as fetch:
-            self.assertEqual(self.session.infer('prompt', 'sample'), {'text':'ORBIT-42'})
+            self.assertEqual(self.session.infer('prompt', 'sample', model='example'), {'text':'ORBIT-42'})
             body = fetch.call_args.kwargs['body']
             self.assertTrue(body['stream'])
             self.assertFalse(body['store'])
@@ -143,6 +143,32 @@ class OAuthTest(unittest.TestCase):
         with patch.object(self.session, '_infer', side_effect=auth.HTTPError('https://example.invalid',429,'quota',{},None)):
             self.assertEqual(self.session.infer('prompt','sample'), {'error':'quota'})
         self.assertTrue(self.session.status()['connected'])
+
+
+class BridgeToolLimitTest(unittest.TestCase):
+    def test_twenty_tools_allowed_twenty_one_rejected(self):
+        import importlib.util
+        path = Path(__file__).resolve().parents[1] / 'scripts' / 'codex-bridge.py'
+        spec = importlib.util.spec_from_file_location('codex_bridge_limit_test', path)
+        module = importlib.util.module_from_spec(spec)
+        sys.path.insert(0, str(path.parent))
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.path.remove(str(path.parent))
+        class Session:
+            def turn(self, *args, **kwargs):
+                return {'text': 'ok'}
+        tool = {'type': 'function', 'name': 'list_notes', 'parameters': {'type': 'object'}}
+        job = dict(action='turn', system='s', input=[{'role': 'user', 'content': 'x'}],
+                   model='example', tools=[tool] * 20, tool_choice='auto', timeout=10)
+        self.assertEqual(module.execute(Session(), job), {'text': 'ok'})
+        with self.assertRaises(ValueError):
+            module.execute(Session(), dict(job, tools=[tool] * 21))
+        with self.assertRaises(ValueError):
+            module.execute(Session(), dict(job, tools=[{'type': 'function', 'name': 'bad name', 'parameters': {}}]))
+        with self.assertRaises(ValueError):
+            module.execute(Session(), dict(job, tools=[{'type': 'function', 'name': 'ok'}]))
 
 
 if __name__ == '__main__':

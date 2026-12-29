@@ -160,7 +160,7 @@ def commit_uploaded_note(
                       (target_id, title, body, scope.principal.workspace_id, parent_id, source_id))
         else:
             c.execute('INSERT INTO notes(id,title,body) VALUES(%s,%s,%s)', (target_id, title, body))
-    c.execute('INSERT INTO versions VALUES(%s,%s,%s,%s,%s)', (target_id, rev, title, key, deleted))
+    record_version(c, target_id, rev, title, key, deleted, scope=scope)
     c.execute('INSERT INTO jobs(note_id,wanted) VALUES(%s,%s) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL', (target_id, rev))
     if run_org_fanout and c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
         c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
@@ -195,8 +195,15 @@ def initialize():
     client.put_bucket_versioning(Bucket='wiki',VersioningConfiguration={'Status':'Enabled'})
     with graph() as g:
         g.execute_query('CREATE CONSTRAINT note_id IF NOT EXISTS FOR (n:Note) REQUIRE n.id IS UNIQUE')
-def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None, _source_writer=None):
+def record_version(c, note_id, rev, title, key, deleted, scope=None):
+    actor_id = scope.principal.user_id if scope is not None else None
+    c.execute('INSERT INTO versions VALUES(%s,%s,%s,%s,%s)', (note_id, rev, title, key, deleted))
+    c.execute('INSERT INTO version_metadata(note_id,rev,actor_id) VALUES(%s,%s,%s)', (note_id, rev, actor_id))
+
+
+def save(title, body, note_id=None, expected=None, deleted=False, connection=None, scope=None, parent_id=None, _source_writer=None, _s3_config=None):
     title = _validate_note_input(title, body)
+    custom_client = s3(config=_s3_config) if _s3_config is not None else None
     if connection is not None:
         # Preserve exact transactional collaboration writer behavior on caller-owned connections.
         with contextlib.nullcontext(connection) as c:
@@ -226,7 +233,7 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
             else:
                 target_id = str(uuid.uuid4())
                 rev = 1
-            uploaded_client, key = upload_note_object(target_id, rev, body, _source_writer=_source_writer)
+            uploaded_client, key = upload_note_object(target_id, rev, body, _source_writer=_source_writer, client=custom_client)
             try:
                 if rev == 1:
                     if scope is not None:
@@ -238,7 +245,7 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
                         c.execute('INSERT INTO notes(id,title,body) VALUES(%s,%s,%s)', (target_id, title, body))
                 else:
                     c.execute('UPDATE notes SET title=%s,body=%s,rev=%s,deleted=%s,updated=now() WHERE id=%s', (title, body, rev, deleted, target_id))
-                c.execute('INSERT INTO versions VALUES(%s,%s,%s,%s,%s)', (target_id, rev, title, key, deleted))
+                record_version(c, target_id, rev, title, key, deleted, scope=scope)
                 c.execute('INSERT INTO jobs(note_id,wanted) VALUES(%s,%s) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL', (target_id, rev))
                 if c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
                     c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
@@ -285,7 +292,7 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
     commit_attempted = False
     try:
         _uploaded_client, uploaded_key = upload_note_object(
-            target_id, planned_rev, body, _source_writer=_source_writer, ledger=uploaded_ledger
+            target_id, planned_rev, body, _source_writer=_source_writer, client=custom_client, ledger=uploaded_ledger
         )
 
         # Phase 3: Short SQL-only commit transaction under ExclusiveLock(POLICY_LOCK).

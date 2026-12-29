@@ -4,7 +4,7 @@ Reconciled onto `dev` `4580a921ab607c86556d8874aa2b0afd3eb51c5e`. Upstream:
 `Theorvane/design-system` `88ae4753f86fd79d76e7835eca4fe26ce85e358b` (v2.4.0).
 
 Neither `dev` nor PR #48 contained a Design system view, so this one is new. Open it
-from the sidebar footer or with `/?view=design`. It has a live overview (version,
+from Settings → Preferences → Appearance → Design system, or with `/?view=design`. It has a live overview (version,
 preset, contrast, light/dark) and six sections: Themes, Color, Type, Layout,
 Components and Patterns.
 

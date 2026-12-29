@@ -18,13 +18,82 @@ OPTIONS = dict(env=ENV, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)
                capture_output=True, encoding='utf-8', errors='replace')
 
 
+MODEL_SLUG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$')
+ALLOWED_EFFORTS = ('low', 'medium', 'high', 'xhigh', 'max')
+
+
 def execute(session, job):
-    action = job['action']
+    if not isinstance(job, dict):
+        raise ValueError('job')
+    action = job.get('action')
+    if action == 'models':
+        if set(job.keys()) != {'action'}:
+            raise ValueError('fields')
+        return session.models()
+    if action == 'turn':
+        keys = set(job.keys())
+        if not keys.issubset({'action', 'system', 'input', 'model', 'effort', 'tools', 'tool_choice', 'timeout'}):
+            raise ValueError('fields')
+        system = job.get('system')
+        input_items = job.get('input')
+        model = job.get('model')
+        if not isinstance(system, str) or not isinstance(input_items, list) or not input_items:
+            raise ValueError('turn')
+        if not isinstance(model, str) or not MODEL_SLUG_RE.fullmatch(model):
+            return {'error': 'model'}
+        effort = job['effort'] if 'effort' in job else None
+        if 'effort' in job and (not isinstance(effort, str) or effort not in ALLOWED_EFFORTS):
+            return {'error': 'effort'}
+        tools = job.get('tools')
+        if tools is not None:
+            if not isinstance(tools, list) or len(tools) > 20:
+                raise ValueError('tools')
+            for t in tools:
+                if (
+                    not isinstance(t, dict)
+                    or t.get('type') != 'function'
+                    or not isinstance(t.get('name'), str)
+                    or not MODEL_SLUG_RE.fullmatch(t['name'])
+                    or not isinstance(t.get('parameters'), dict)
+                ):
+                    raise ValueError('tools')
+        tool_choice = job.get('tool_choice', 'auto')
+        if tool_choice not in ('auto', 'none', 'required'):
+            raise ValueError('tool_choice')
+        timeout = job.get('timeout', 60)
+        if type(timeout) not in (int, float) or timeout <= 0 or timeout > 75:
+            timeout = 60
+        return session.turn(
+            system,
+            input_items,
+            model=model,
+            effort=effort,
+            tools=tools,
+            tool_choice=tool_choice,
+            timeout=timeout,
+        )
     if action == 'infer':
-        return session.infer(job['system'], job['user'])
+        keys = set(job.keys())
+        if not keys.issubset({'action', 'system', 'user', 'model', 'effort'}):
+            raise ValueError('fields')
+        system = job.get('system')
+        user = job.get('user')
+        if not isinstance(system, str) or not isinstance(user, str):
+            raise ValueError('prompt')
+        model = job['model'] if 'model' in job else None
+        if 'model' in job and (not isinstance(model, str) or not MODEL_SLUG_RE.fullmatch(model)):
+            return {'error': 'model'}
+        effort = job['effort'] if 'effort' in job else None
+        if 'effort' in job and (not isinstance(effort, str) or effort not in ALLOWED_EFFORTS):
+            return {'error': 'effort'}
+        return session.infer(system, user, model=model, effort=effort)
     if action == 'login':
+        if set(job.keys()) != {'action'}:
+            raise ValueError('fields')
         session.start()
     elif action == 'logout':
+        if set(job.keys()) != {'action'}:
+            raise ValueError('fields')
         session.disconnect()
     else:
         raise ValueError('action')
@@ -93,6 +162,12 @@ def main():
             lock.seek(0)
             try:
                 msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return
+        else:
+            import fcntl
+            try:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
                 return
         if '--login' in sys.argv:

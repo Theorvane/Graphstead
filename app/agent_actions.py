@@ -1,0 +1,1961 @@
+"""Canonical agent proposal preparation and the human-only proposal API."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import math
+import re
+import secrets
+import unicodedata
+from datetime import date, datetime, timedelta, timezone
+from urllib.parse import urlsplit
+from uuid import UUID
+
+from cryptography.fernet import InvalidToken
+from fastapi import Depends, HTTPException, Request
+from psycopg import DatabaseError, OperationalError
+from psycopg.errors import LockNotAvailable, QueryCanceled
+
+from . import chat_outbox, chat_store, databases_api, store
+from .domain.titles import title_ok
+from .infra.storage import db
+from .workspace_migration import POLICY_LOCK
+
+PROPOSAL_PURPOSE = 'graphstead.agent.proposal'
+MAX_SAFE_INT = 9007199254740991
+MAX_PROPERTIES = 30
+MAX_OPTIONS = 40
+MAX_DESCENDANTS = 500
+MAX_CIPHERTEXT_BYTES = 131072
+PROPOSAL_TTL = timedelta(minutes=15)
+UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
+STAMP_RE = re.compile(r'^[0-9a-f]{64}$')
+DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+ISO_Z_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
+CREATE_KINDS = frozenset({'create_page', 'create_database', 'create_database_row'})
+PROPOSAL_KINDS = (
+    'create_page', 'update_page', 'move_page', 'trash_page',
+    'create_database', 'add_database_property', 'create_database_row',
+    'update_database_row', 'delete_database_row',
+)
+ENVELOPE_KEYS = frozenset({
+    'v', 'purpose', 'proposal_id', 'user_id', 'workspace_id', 'session_id',
+    'turn_id', 'expected_session_rev', 'request_hash_hex', 'config_id',
+    'desktop', 'created_at', 'expires_at', 'kind', 'args', 'new_entity_id',
+    'source_ids', 'preview_sha256', 'review_token',
+})
+
+
+def _canonical_json(value) -> str:
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def _sha256_json(value) -> str:
+    return hashlib.sha256(_canonical_json(value).encode('utf-8')).hexdigest()
+
+
+def _json_dump(value) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def _aware(value) -> datetime:
+    if isinstance(value, str):
+        parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
+    else:
+        parsed = value
+    if not isinstance(parsed, datetime):
+        raise ValueError('Invalid timestamp')
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _iso_z(value) -> str:
+    return _aware(value).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def _parse_iso_z(value) -> datetime:
+    if not isinstance(value, str) or not ISO_Z_RE.fullmatch(value):
+        raise ValueError('Invalid timestamp')
+    return datetime.strptime(value, '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=timezone.utc)
+
+
+def _canon_uuid(value, label='id') -> str:
+    if not isinstance(value, str) or not UUID_RE.fullmatch(value):
+        raise ValueError(f'Invalid {label}')
+    if str(UUID(value)) != value:
+        raise ValueError(f'Invalid {label}')
+    return value
+
+
+def _optional_uuid(value, label='id'):
+    if value is None:
+        return None
+    return _canon_uuid(value, label)
+
+
+def _strict_int(value, *, minimum, maximum, label='value') -> int:
+    if type(value) is not int or value < minimum or value > maximum:
+        raise ValueError(f'Invalid {label}')
+    return value
+
+
+def _reject_label_chars(value: str):
+    for ch in value:
+        if unicodedata.category(ch) in ('Cc', 'Cf'):
+            raise ValueError('Invalid control character')
+
+
+def _check_label(value, *, minimum: int, maximum: int, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'Invalid {label}')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'Invalid {label}') from None
+    if not minimum <= len(value) <= maximum:
+        raise ValueError(f'Invalid {label}')
+    if '\x00' in value:
+        raise ValueError(f'Invalid {label}')
+    _reject_label_chars(value)
+    return value
+
+
+def _check_content(value, *, maximum: int, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'Invalid {label}')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'Invalid {label}') from None
+    if len(value) > maximum or '\x00' in value:
+        raise ValueError(f'Invalid {label}')
+    return value
+
+
+def _check_multiline_label(value, *, minimum: int, maximum: int, label: str) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f'Invalid {label}')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError(f'Invalid {label}') from None
+    if not minimum <= len(value) <= maximum or '\x00' in value:
+        raise ValueError(f'Invalid {label}')
+    for ch in value:
+        if ch in '\n\r\t':
+            continue
+        if unicodedata.category(ch) in ('Cc', 'Cf'):
+            raise ValueError(f'Invalid {label}')
+    return value
+
+
+def _reject_secret_values(value):
+    if isinstance(value, str):
+        if chat_outbox._SECRET_RE.search(value):
+            raise ValueError('Sensitive value not allowed')
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            if isinstance(key, str) and chat_outbox._SECRET_RE.search(key):
+                raise ValueError('Sensitive value not allowed')
+            _reject_secret_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            _reject_secret_values(item)
+
+
+def _exact_keys(args, keys):
+    if not isinstance(args, dict) or set(args.keys()) != set(keys):
+        raise ValueError('Invalid arguments')
+
+
+def _schema_stamp(row) -> str:
+    props = row['properties'] if isinstance(row['properties'], list) else []
+    return _sha256_json([
+        str(row['workspace_id']), str(row['id']), row['name'], row['icon'],
+        row['description'], row['default_view'], props, _iso_z(row['updated']),
+    ])
+
+
+def _row_stamp(row) -> str:
+    values = row['values'] if isinstance(row['values'], dict) else {}
+    return _sha256_json([
+        str(row['workspace_id']), str(row['database_id']), str(row['id']),
+        row['title'], row['icon'], row['cover'], values, int(row['position']),
+        str(row['note_id']) if row['note_id'] else None, _iso_z(row['updated']),
+    ])
+
+
+def _normalize_property(raw) -> dict:
+    if not isinstance(raw, dict) or set(raw.keys()) != {'id', 'name', 'type', 'options'}:
+        raise ValueError('Invalid property')
+    pid = raw['id']
+    if not isinstance(pid, str) or not databases_api.PROP_ID_RE.fullmatch(pid):
+        raise ValueError('Invalid property id')
+    ptype = raw['type']
+    if not isinstance(ptype, str) or ptype not in databases_api.PROP_TYPES:
+        raise ValueError('Invalid property type')
+    name = raw['name']
+    if not isinstance(name, str) or len(name) > 60:
+        raise ValueError('Invalid property name')
+    _reject_label_chars(name)
+    if '\x00' in name:
+        raise ValueError('Invalid property name')
+    name = name.strip()
+    if not 1 <= len(name) <= 60:
+        raise ValueError('Invalid property name')
+    opts = raw['options']
+    if ptype in ('select', 'multi_select'):
+        if not isinstance(opts, list) or len(opts) > MAX_OPTIONS:
+            raise ValueError('Invalid property options')
+        clean_opts = []
+        seen_opts = set()
+        for opt in opts:
+            if not isinstance(opt, dict) or set(opt.keys()) != {'value', 'color'}:
+                raise ValueError('Invalid option')
+            val = opt['value']
+            if not isinstance(val, str) or len(val) > 60:
+                raise ValueError('Invalid option value')
+            _reject_label_chars(val)
+            if '\x00' in val:
+                raise ValueError('Invalid option value')
+            val = val.strip()
+            if not 1 <= len(val) <= 60 or val in seen_opts:
+                raise ValueError('Invalid or duplicate option')
+            color = opt['color']
+            if not isinstance(color, str) or color not in databases_api.COLORS:
+                raise ValueError('Invalid option color')
+            seen_opts.add(val)
+            clean_opts.append({'value': val, 'color': color})
+        entry = {'id': pid, 'name': name, 'type': ptype, 'options': clean_opts}
+        validated = databases_api.validate_properties([
+            {'id': pid, 'name': name, 'type': ptype, 'options': clean_opts}
+        ])[0]
+    else:
+        if opts is not None:
+            raise ValueError('Options must be null for this property type')
+        entry = {'id': pid, 'name': name, 'type': ptype}
+        validated = databases_api.validate_properties([
+            {'id': pid, 'name': name, 'type': ptype, 'options': None}
+        ])[0]
+    if validated != entry:
+        raise ValueError('Property normalization mismatch')
+    return entry
+
+
+def _normalize_properties_list(properties) -> list[dict]:
+    if not isinstance(properties, list) or len(properties) > MAX_PROPERTIES:
+        raise ValueError('Invalid properties')
+    clean = []
+    seen = set()
+    for raw in properties:
+        entry = _normalize_property(raw)
+        if entry['id'] in seen:
+            raise ValueError('Duplicate property id')
+        seen.add(entry['id'])
+        clean.append(entry)
+    return clean
+
+
+def _property_map(properties):
+    if not isinstance(properties, list):
+        raise ValueError('Invalid database schema')
+    mapping = {}
+    ordered = []
+    for item in properties:
+        if (not isinstance(item, dict) or not isinstance(item.get('id'), str)
+                or not isinstance(item.get('name'), str) or not isinstance(item.get('type'), str)
+                or item.get('type') not in databases_api.PROP_TYPES):
+            raise ValueError('Unmappable schema')
+        if item['id'] in mapping:
+            raise ValueError('Unmappable schema')
+        mapping[item['id']] = item
+        ordered.append(item)
+    return mapping, ordered
+
+
+def _validate_cell_value(prop: dict, value):
+    ptype = prop['type']
+    options = prop.get('options') if ptype in ('select', 'multi_select') and isinstance(prop.get('options'), list) else []
+    option_values = {o.get('value') for o in options if isinstance(o, dict) and isinstance(o.get('value'), str)}
+    if ptype == 'checkbox':
+        if type(value) is not bool:
+            raise ValueError('Checkbox requires a real boolean')
+        return value
+    if ptype == 'number':
+        if type(value) is bool or not isinstance(value, (int, float)):
+            raise ValueError('Number requires a numeric value')
+        if isinstance(value, float) and not math.isfinite(value):
+            raise ValueError('Number must be finite')
+        return value
+    if ptype == 'multi_select':
+        if not isinstance(value, list) or len(value) > 20:
+            raise ValueError('Invalid multi_select value')
+        out = []
+        for item in value:
+            if not isinstance(item, str) or len(item) > 60:
+                raise ValueError('Invalid multi_select item')
+            _reject_label_chars(item)
+            if '\x00' in item or item != item.strip() or not item:
+                raise ValueError('Invalid multi_select item')
+            if item in out:
+                raise ValueError('Duplicate multi_select value')
+            if option_values and item not in option_values:
+                raise ValueError('Unknown select option')
+            out.append(item)
+        return out
+    if not isinstance(value, str):
+        raise ValueError('Value requires a string')
+    if len(value) > 300:
+        raise ValueError('Value is too long')
+    try:
+        value.encode('utf-8')
+    except UnicodeEncodeError:
+        raise ValueError('Invalid value') from None
+    if '\x00' in value or value != value.strip() or not value:
+        raise ValueError('Invalid value')
+    if ptype == 'date':
+        if not DATE_RE.fullmatch(value):
+            raise ValueError('Invalid date')
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            raise ValueError('Invalid date') from None
+        return value
+    if ptype == 'url':
+        if any(ch.isspace() or ord(ch) < 32 for ch in value):
+            raise ValueError('Invalid url')
+        try:
+            parsed = urlsplit(value)
+            _ = parsed.port
+        except ValueError:
+            raise ValueError('Invalid url') from None
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc or not parsed.hostname:
+            raise ValueError('Invalid url')
+        if parsed.username is not None or parsed.password is not None or '@' in parsed.netloc:
+            raise ValueError('Invalid url')
+        return value
+    if ptype == 'select':
+        if option_values and value not in option_values:
+            raise ValueError('Unknown select option')
+        _reject_label_chars(value)
+        return value
+    return value
+
+
+def _merge_row_cells(properties: list[dict], cells, *, create: bool, old_values=None) -> dict:
+    prop_map, _ordered = _property_map(properties)
+    if not isinstance(cells, list) or len(cells) > 30:
+        raise ValueError('Invalid cells')
+    if create:
+        merged = {}
+    else:
+        if old_values is not None and not isinstance(old_values, dict):
+            raise ValueError('Unmappable row values')
+        merged = dict(old_values or {})
+        for key in merged:
+            if key not in prop_map:
+                raise ValueError('Unmappable row values')
+    seen = set()
+    for cell in cells:
+        if not isinstance(cell, dict) or set(cell.keys()) != {'property_id', 'value'}:
+            raise ValueError('Invalid cell')
+        pid = cell['property_id']
+        if not isinstance(pid, str) or pid not in prop_map or pid in seen:
+            raise ValueError('Invalid or duplicate cell property')
+        seen.add(pid)
+        value = cell['value']
+        if value is None:
+            if create:
+                raise ValueError('Null cell not allowed on create')
+            merged.pop(pid, None)
+            continue
+        merged[pid] = _validate_cell_value(prop_map[pid], value)
+    clean = databases_api.validate_row_values(merged, properties)
+    if _canonical_json(clean) != _canonical_json(merged):
+        raise ValueError('Lossy row values')
+    return clean
+
+
+def _row_snapshot(row, properties) -> dict:
+    prop_map, ordered = _property_map(properties)
+    values = row['values'] if isinstance(row['values'], dict) else {}
+    for key in values:
+        if key not in prop_map:
+            raise ValueError('Unmappable row values')
+    cells = []
+    for prop in ordered:
+        if prop['id'] in values:
+            value = values[prop['id']]
+            if type(value) is int and abs(value) > MAX_SAFE_INT:
+                value = str(value)
+            cells.append({
+                'property_id': prop['id'],
+                'name': prop['name'],
+                'type': prop['type'],
+                'value': value,
+            })
+    return {
+        'title': row['title'],
+        'icon': row['icon'],
+        'cover': row['cover'],
+        'position': int(row['position']),
+        'cells': cells,
+    }
+
+
+def _db_snapshot(row) -> dict:
+    props = row['properties'] if isinstance(row['properties'], list) else []
+    return {
+        'name': row['name'],
+        'description': row['description'],
+        'icon': row['icon'],
+        'default_view': row['default_view'],
+        'properties': json.loads(_json_dump(props)),
+    }
+
+
+def _local_readable_ids(scope, c) -> set[str]:
+    scope.member(c)
+    ids = scope.ids(c)
+    if not ids:
+        return set()
+    rows = c.execute(
+        'SELECT id FROM notes WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[])',
+        (scope.principal.workspace_id, ids),
+    ).fetchall()
+    return {str(row['id']) for row in rows}
+
+
+def _ancestor_chain(c, wid: str, parent_id, allowed_set: set[str]):
+    if parent_id is None:
+        return [], 'ok'
+    chain = []
+    seen = set()
+    cursor = str(parent_id)
+    while cursor:
+        if cursor in seen:
+            return None, 'cycle'
+        seen.add(cursor)
+        row = c.execute(
+            'SELECT id, workspace_id, parent_id, deleted, title, rev FROM notes WHERE id=%s',
+            (cursor,),
+        ).fetchone()
+        if (not row or str(row['workspace_id']) != str(wid) or row['deleted']
+                or str(row['id']) not in allowed_set):
+            return None, 'missing'
+        chain.append({'id': str(row['id']), 'title': row['title'], 'rev': int(row['rev'])})
+        if len(chain) > 32:
+            return None, 'deep'
+        cursor = str(row['parent_id']) if row['parent_id'] else None
+    chain.reverse()
+    return chain, 'ok'
+
+
+def _require_path_ok(status: str):
+    if status == 'missing':
+        raise HTTPException(404, 'Note not found or outside permitted scope')
+    if status in ('cycle', 'deep'):
+        raise HTTPException(409, 'invalid_ancestry')
+
+
+def _subtree_rows(c, wid: str, note_id: str):
+    rows = c.execute(
+        """WITH RECURSIVE sub(id, parent_id, path) AS (
+             SELECT id, parent_id, ARRAY[id] FROM notes
+              WHERE workspace_id=%s AND id=%s
+             UNION ALL
+             SELECT n.id, n.parent_id, s.path || n.id
+               FROM notes n JOIN sub s ON n.parent_id=s.id
+              WHERE n.workspace_id=%s AND NOT n.id=ANY(s.path)
+           )
+           SELECT id, parent_id FROM sub WHERE id<>%s ORDER BY id""",
+        (wid, note_id, wid, note_id),
+    ).fetchall()
+    return [{'id': str(row['id']), 'parent_id': str(row['parent_id']) if row['parent_id'] else None} for row in rows]
+
+
+def _active_link_ids(c, note_id: str):
+    rows = c.execute(
+        'SELECT id FROM share_links WHERE note_id=%s AND NOT revoked ORDER BY id',
+        (note_id,),
+    ).fetchall()
+    return [str(row['id']) for row in rows]
+
+
+def _has_descendants(c, wid: str, note_id: str) -> bool:
+    row = c.execute(
+        """WITH RECURSIVE sub(id, path) AS (
+             SELECT id, ARRAY[id] FROM notes WHERE workspace_id=%s AND id=%s
+             UNION ALL
+             SELECT n.id, s.path || n.id FROM notes n JOIN sub s ON n.parent_id=s.id
+              WHERE n.workspace_id=%s AND NOT n.id=ANY(s.path)
+           )
+           SELECT 1 AS present FROM sub WHERE id<>%s LIMIT 1""",
+        (wid, note_id, wid, note_id),
+    ).fetchone()
+    return row is not None
+
+
+def _workspace_info(c, scope) -> dict:
+    wid = str(scope.principal.workspace_id)
+    row = c.execute('SELECT id, name FROM workspaces WHERE id=%s', (wid,)).fetchone()
+    if not row:
+        raise HTTPException(404, 'Workspace not found')
+    return {'id': str(row['id']), 'name': row['name']}
+
+
+def _base_preview(kind: str, workspace: dict) -> dict:
+    return {
+        'kind': kind,
+        'workspace': workspace,
+        'target_id': '',
+        'database': None,
+        'from_path': None,
+        'to_path': None,
+        'expected_rev': None,
+        'mode': None,
+        'before': None,
+        'after': None,
+        'warnings': [],
+    }
+
+
+def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
+    """Validate one operation and build its canonical preview, guard, and sources."""
+    if kind not in PROPOSAL_KINDS:
+        raise ValueError('Unknown action')
+    scope.member(c)
+    if not isinstance(args, dict):
+        raise ValueError('Invalid arguments')
+    _reject_secret_values(args)
+    databases_api.reject_nul(args)
+    scope.can_create(c)
+    if kind == 'move_page':
+        scope.admin(c)
+    wid = str(scope.principal.workspace_id)
+    uid = scope.principal.user_id
+    workspace = _workspace_info(c, scope)
+    if kind in CREATE_KINDS:
+        new_entity_id = _canon_uuid(new_entity_id, 'new_entity_id')
+    elif new_entity_id is not None:
+        raise ValueError('Unexpected new_entity_id')
+    allowed = _local_readable_ids(scope, c)
+
+    if kind == 'create_page':
+        _exact_keys(args, ('parent_id', 'title', 'body', 'icon'))
+        parent_id = _optional_uuid(args['parent_id'], 'parent_id')
+        title = args['title']
+        if not isinstance(title, str):
+            raise ValueError('Invalid title')
+        _reject_label_chars(title)
+        title = title_ok(title)
+        body = _check_content(args['body'], maximum=4096, label='body')
+        icon = args['icon']
+        if icon is not None:
+            icon = _check_label(icon, minimum=0, maximum=16, label='icon')
+        else:
+            icon = ''
+        if parent_id is not None:
+            if parent_id not in allowed:
+                raise HTTPException(404, 'Note not found or outside permitted scope')
+            scope.require(parent_id, 'write', c)
+            parent_row = c.execute(
+                'SELECT id FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted',
+                (parent_id, wid),
+            ).fetchone()
+            if not parent_row:
+                raise HTTPException(404, 'Note not found or outside permitted scope')
+        _validate_title_body = store._validate_note_input(title, body)
+        title = _validate_title_body
+        chain, status = _ancestor_chain(c, wid, parent_id, allowed)
+        _require_path_ok(status)
+        sources = {entry['id'] for entry in (chain or [])}
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': new_entity_id,
+            'to_path': chain or [],
+            'after': {
+                'title': title,
+                'icon': icon,
+                'rev': 1,
+                'parent_id': parent_id,
+                'body': body,
+                'byte_count': len(body.encode('utf-8')),
+            },
+            'warnings': ['inherits_access'],
+        })
+        guard = {
+            'target_id': new_entity_id,
+            'parent_id': parent_id,
+            'title': title,
+            'body': body,
+            'icon': icon,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': sorted(sources)}
+
+    if kind == 'update_page':
+        _exact_keys(args, ('note_id', 'expected_rev', 'mode', 'title', 'body', 'find'))
+        note_id = _canon_uuid(args['note_id'], 'note_id')
+        expected_rev = _strict_int(args['expected_rev'], minimum=1, maximum=MAX_SAFE_INT, label='expected_rev')
+        mode = args['mode']
+        if mode not in ('append', 'replace', 'patch'):
+            raise ValueError('Invalid mode')
+        title_arg = args['title']
+        if title_arg is not None:
+            if not isinstance(title_arg, str):
+                raise ValueError('Invalid title')
+            _reject_label_chars(title_arg)
+            title_arg = title_ok(title_arg)
+        body_arg = _check_content(args['body'], maximum=4096, label='body')
+        find = args['find']
+        if mode == 'patch':
+            if not isinstance(find, str) or not 1 <= len(find) <= 4096:
+                raise ValueError('Invalid find')
+            _check_content(find, maximum=4096, label='find')
+        elif find is not None:
+            raise ValueError('find must be null for this mode')
+        if note_id not in allowed:
+            raise HTTPException(404, 'Note not found or outside permitted scope')
+        scope.require(note_id, 'write', c)
+        row = c.execute(
+            """SELECT id, workspace_id, title, body, rev, icon, cover, parent_id, deleted
+               FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted""",
+            (note_id, wid),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, 'Note not found or outside permitted scope')
+        if c.execute('SELECT 1 FROM collaboration_documents WHERE note_id=%s', (note_id,)).fetchone():
+            raise HTTPException(409, 'collaboration_required')
+        if int(row['rev']) != expected_rev:
+            raise HTTPException(409, 'proposal_stale')
+        old_title = row['title']
+        old_body = row['body']
+        old_icon = row['icon'] or ''
+        new_title = title_arg if title_arg is not None else old_title
+        if mode == 'append':
+            new_body = old_body + body_arg
+        elif mode == 'replace':
+            new_body = body_arg
+        else:
+            first = old_body.find(find)
+            if first < 0:
+                raise ValueError('Patch target not found')
+            if old_body.find(find, first + 1) >= 0:
+                raise ValueError('Ambiguous patch target')
+            new_body = old_body[:first] + body_arg + old_body[first + len(find):]
+        if new_title == old_title and new_body == old_body:
+            raise ValueError('No-op update')
+        new_title = store._validate_note_input(new_title, new_body)
+        chain, status = _ancestor_chain(c, wid, str(row['parent_id']) if row['parent_id'] else None, allowed)
+        _require_path_ok(status)
+        sources = {entry['id'] for entry in (chain or [])}
+        sources.add(note_id)
+        preview = _base_preview(kind, workspace)
+        warnings = []
+        if new_body == '' and old_body != '':
+            warnings.append('clears_body')
+        preview.update({
+            'target_id': note_id,
+            'from_path': chain or [],
+            'expected_rev': expected_rev,
+            'mode': mode,
+            'before': {
+                'title': old_title,
+                'icon': old_icon,
+                'rev': expected_rev,
+                'parent_id': str(row['parent_id']) if row['parent_id'] else None,
+                'body': old_body,
+                'byte_count': len(old_body.encode('utf-8')),
+            },
+            'after': {
+                'title': new_title,
+                'icon': old_icon,
+                'rev': expected_rev + 1,
+                'parent_id': str(row['parent_id']) if row['parent_id'] else None,
+                'body': new_body,
+                'byte_count': len(new_body.encode('utf-8')),
+                'mode': mode,
+            },
+            'warnings': warnings,
+        })
+        guard = {
+            'note_id': note_id,
+            'expected_rev': expected_rev,
+            'old_title': old_title,
+            'old_body': old_body,
+            'old_icon': old_icon,
+            'old_cover': row['cover'] or '',
+            'old_parent_id': str(row['parent_id']) if row['parent_id'] else None,
+            'new_title': new_title,
+            'new_body': new_body,
+            'mode': mode,
+            'find': find,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': sorted(sources)}
+
+    if kind == 'move_page':
+        _exact_keys(args, ('note_id', 'expected_rev', 'parent_id'))
+        note_id = _canon_uuid(args['note_id'], 'note_id')
+        expected_rev = _strict_int(args['expected_rev'], minimum=1, maximum=MAX_SAFE_INT, label='expected_rev')
+        parent_id = _optional_uuid(args['parent_id'], 'parent_id')
+        if note_id not in allowed:
+            raise HTTPException(404, 'Note not found or outside permitted scope')
+        scope.require(note_id, 'write', c)
+        row = c.execute(
+            """SELECT id, workspace_id, title, icon, rev, parent_id, deleted
+               FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted""",
+            (note_id, wid),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, 'Note not found or outside permitted scope')
+        if int(row['rev']) != expected_rev:
+            raise HTTPException(409, 'proposal_stale')
+        old_parent_id = str(row['parent_id']) if row['parent_id'] else None
+        if parent_id is not None:
+            if parent_id == note_id:
+                raise HTTPException(409, 'invalid_ancestry')
+            if parent_id not in allowed:
+                raise HTTPException(404, 'Note not found or outside permitted scope')
+            scope.require(parent_id, 'write', c)
+            parent_row = c.execute(
+                'SELECT id FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted',
+                (parent_id, wid),
+            ).fetchone()
+            if not parent_row:
+                raise HTTPException(404, 'Note not found or outside permitted scope')
+        if old_parent_id == parent_id:
+            raise ValueError('Page is already at that parent')
+        old_path, status = _ancestor_chain(c, wid, old_parent_id, allowed)
+        _require_path_ok(status)
+        new_path, status = _ancestor_chain(c, wid, parent_id, allowed)
+        _require_path_ok(status)
+        if any(entry['id'] == note_id for entry in (new_path or [])):
+            raise HTTPException(409, 'invalid_ancestry')
+        subtree = _subtree_rows(c, wid, note_id)
+        if len(subtree) > MAX_DESCENDANTS:
+            raise ValueError('Subtree is too large')
+        subtree_digest = _sha256_json([wid, note_id, subtree])
+        descendants = len(subtree)
+        sources = {entry['id'] for entry in (old_path or [])}
+        sources.update(entry['id'] for entry in (new_path or []))
+        sources.add(note_id)
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': note_id,
+            'from_path': old_path or [],
+            'to_path': new_path or [],
+            'expected_rev': expected_rev,
+            'before': {
+                'title': row['title'],
+                'icon': row['icon'] or '',
+                'rev': expected_rev,
+                'parent_id': old_parent_id,
+                'descendant_count': descendants,
+            },
+            'after': {
+                'title': row['title'],
+                'icon': row['icon'] or '',
+                'rev': expected_rev,
+                'parent_id': parent_id,
+                'descendant_count': descendants,
+            },
+            'warnings': ['changes_subtree_access'],
+        })
+        guard = {
+            'note_id': note_id,
+            'expected_rev': expected_rev,
+            'old_parent_id': old_parent_id,
+            'new_parent_id': parent_id,
+            'descendant_count': descendants,
+            'subtree_digest': subtree_digest,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': sorted(sources)}
+
+    if kind == 'trash_page':
+        _exact_keys(args, ('note_id', 'expected_rev'))
+        note_id = _canon_uuid(args['note_id'], 'note_id')
+        expected_rev = _strict_int(args['expected_rev'], minimum=1, maximum=MAX_SAFE_INT, label='expected_rev')
+        if note_id not in allowed:
+            raise HTTPException(404, 'Note not found or outside permitted scope')
+        scope.require(note_id, 'write', c)
+        row = c.execute(
+            """SELECT id, workspace_id, title, body, rev, icon, parent_id, deleted
+               FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted""",
+            (note_id, wid),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, 'Note not found or outside permitted scope')
+        if c.execute('SELECT 1 FROM collaboration_documents WHERE note_id=%s', (note_id,)).fetchone():
+            raise HTTPException(409, 'collaboration_required')
+        if int(row['rev']) != expected_rev:
+            raise HTTPException(409, 'proposal_stale')
+        old_parent_id = str(row['parent_id']) if row['parent_id'] else None
+        chain, status = _ancestor_chain(c, wid, old_parent_id, allowed)
+        _require_path_ok(status)
+        link_ids = _active_link_ids(c, note_id)
+        has_desc = _has_descendants(c, wid, note_id)
+        sources = {entry['id'] for entry in (chain or [])}
+        sources.add(note_id)
+        warnings = []
+        if has_desc:
+            warnings.append('changes_subtree_access')
+        if link_ids:
+            warnings.append('revokes_page_links')
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': note_id,
+            'from_path': chain or [],
+            'expected_rev': expected_rev,
+            'before': {
+                'title': row['title'],
+                'icon': row['icon'] or '',
+                'rev': expected_rev,
+                'parent_id': old_parent_id,
+                'deleted': False,
+            },
+            'after': {
+                'title': row['title'],
+                'icon': row['icon'] or '',
+                'rev': expected_rev + 1,
+                'parent_id': old_parent_id,
+                'deleted': True,
+            },
+            'warnings': warnings,
+        })
+        guard = {
+            'note_id': note_id,
+            'expected_rev': expected_rev,
+            'title': row['title'],
+            'body': row['body'],
+            'parent_id': old_parent_id,
+            'link_ids': link_ids,
+            'link_digest': _sha256_json(link_ids),
+            'has_descendants': has_desc,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': sorted(sources)}
+
+    if kind == 'create_database':
+        _exact_keys(args, ('name', 'description', 'icon', 'default_view', 'properties'))
+        name = _check_label(args['name'], minimum=1, maximum=100, label='name').strip()
+        if not 1 <= len(name) <= 100:
+            raise ValueError('Invalid name')
+        desc_arg = args['description']
+        if desc_arg is None:
+            description = ''
+        else:
+            description = _check_multiline_label(desc_arg, minimum=0, maximum=300, label='description').strip()
+            if len(description) > 300:
+                raise ValueError('Invalid description')
+        icon_arg = args['icon']
+        if icon_arg is None:
+            icon = 'i:table'
+        else:
+            icon = _check_label(icon_arg, minimum=0, maximum=16, label='icon')
+        default_view = args['default_view']
+        if not isinstance(default_view, str) or default_view not in databases_api.VIEW_TYPES:
+            raise ValueError('Invalid default_view')
+        properties = _normalize_properties_list(args['properties'])
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': new_entity_id,
+            'database': {'id': new_entity_id, 'name': name},
+            'after': {
+                'name': name,
+                'description': description,
+                'icon': icon,
+                'default_view': default_view,
+                'properties': json.loads(_json_dump(properties)),
+            },
+        })
+        guard = {
+            'new_database_id': new_entity_id,
+            'name': name,
+            'description': description,
+            'icon': icon,
+            'default_view': default_view,
+            'properties': properties,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': []}
+
+    if kind == 'add_database_property':
+        _exact_keys(args, ('database_id', 'expected_schema', 'property'))
+        database_id = _canon_uuid(args['database_id'], 'database_id')
+        expected_schema = args['expected_schema']
+        if not isinstance(expected_schema, str) or not STAMP_RE.fullmatch(expected_schema):
+            raise ValueError('Invalid expected_schema')
+        prop = _normalize_property(args['property'])
+        drow = c.execute(
+            """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
+               FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            (database_id, wid),
+        ).fetchone()
+        if not drow:
+            raise HTTPException(404, 'Database not found')
+        stamp = _schema_stamp(drow)
+        if not hmac.compare_digest(stamp, expected_schema):
+            raise HTTPException(409, 'proposal_stale')
+        old_props = drow['properties'] if isinstance(drow['properties'], list) else []
+        if len(old_props) >= MAX_PROPERTIES:
+            raise ValueError('Database already has the maximum number of properties')
+        if any(isinstance(item, dict) and item.get('id') == prop['id'] for item in old_props):
+            raise ValueError('Duplicate property id')
+        new_props = list(old_props) + [prop]
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': database_id,
+            'database': {'id': database_id, 'name': drow['name']},
+            'before': _db_snapshot(drow),
+            'after': _db_snapshot({**dict(drow), 'properties': new_props}),
+        })
+        guard = {
+            'database_id': database_id,
+            'schema_stamp': stamp,
+            'old_properties': old_props,
+            'new_properties': new_props,
+            'property': prop,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': []}
+
+    if kind == 'create_database_row':
+        _exact_keys(args, ('database_id', 'expected_schema', 'title', 'icon', 'cover', 'values'))
+        database_id = _canon_uuid(args['database_id'], 'database_id')
+        expected_schema = args['expected_schema']
+        if not isinstance(expected_schema, str) or not STAMP_RE.fullmatch(expected_schema):
+            raise ValueError('Invalid expected_schema')
+        title = _check_label(args['title'], minimum=1, maximum=200, label='title').strip()
+        if not 1 <= len(title) <= 200:
+            raise ValueError('Invalid title')
+        icon = '' if args['icon'] is None else _check_label(args['icon'], minimum=0, maximum=16, label='icon')
+        cover = '' if args['cover'] is None else _check_label(args['cover'], minimum=0, maximum=64, label='cover')
+        drow = c.execute(
+            """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
+               FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            (database_id, wid),
+        ).fetchone()
+        if not drow:
+            raise HTTPException(404, 'Database not found')
+        stamp = _schema_stamp(drow)
+        if not hmac.compare_digest(stamp, expected_schema):
+            raise HTTPException(409, 'proposal_stale')
+        props = drow['properties'] if isinstance(drow['properties'], list) else []
+        values = _merge_row_cells(props, args['values'], create=True)
+        pos_row = c.execute(
+            """SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM database_rows
+               WHERE database_id=%s AND workspace_id=%s""",
+            (database_id, wid),
+        ).fetchone()
+        position = int(pos_row['next_pos'])
+        new_row = {
+            'id': new_entity_id,
+            'title': title,
+            'icon': icon,
+            'cover': cover,
+            'values': values,
+            'position': position,
+        }
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': new_entity_id,
+            'database': {'id': database_id, 'name': drow['name']},
+            'after': _row_snapshot(new_row, props),
+        })
+        guard = {
+            'database_id': database_id,
+            'schema_stamp': stamp,
+            'row_id': new_entity_id,
+            'title': title,
+            'icon': icon,
+            'cover': cover,
+            'values': values,
+            'position': position,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': []}
+
+    if kind == 'update_database_row':
+        _exact_keys(args, (
+            'database_id', 'expected_schema', 'row_id', 'expected_row',
+            'title', 'icon', 'cover', 'values',
+        ))
+        database_id = _canon_uuid(args['database_id'], 'database_id')
+        row_id = _canon_uuid(args['row_id'], 'row_id')
+        expected_schema = args['expected_schema']
+        expected_row = args['expected_row']
+        if not isinstance(expected_schema, str) or not STAMP_RE.fullmatch(expected_schema):
+            raise ValueError('Invalid expected_schema')
+        if not isinstance(expected_row, str) or not STAMP_RE.fullmatch(expected_row):
+            raise ValueError('Invalid expected_row')
+        drow = c.execute(
+            """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
+               FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            (database_id, wid),
+        ).fetchone()
+        if not drow:
+            raise HTTPException(404, 'Database not found')
+        stamp = _schema_stamp(drow)
+        if not hmac.compare_digest(stamp, expected_schema):
+            raise HTTPException(409, 'proposal_stale')
+        rrow = c.execute(
+            """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, updated
+               FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s""",
+            (row_id, database_id, wid),
+        ).fetchone()
+        if not rrow:
+            raise HTTPException(404, 'Row not found')
+        current_row_stamp = _row_stamp(rrow)
+        if not hmac.compare_digest(current_row_stamp, expected_row):
+            raise HTTPException(409, 'proposal_stale')
+        props = drow['properties'] if isinstance(drow['properties'], list) else []
+        before_snapshot = _row_snapshot(rrow, props)
+        old_values = rrow['values'] if isinstance(rrow['values'], dict) else {}
+        title = rrow['title'] if args['title'] is None else _check_label(args['title'], minimum=1, maximum=200, label='title').strip()
+        if not 1 <= len(title) <= 200:
+            raise ValueError('Invalid title')
+        if args['icon'] is None:
+            icon = rrow['icon']
+        else:
+            icon = _check_label(args['icon'], minimum=0, maximum=16, label='icon')
+        if args['cover'] is None:
+            cover = rrow['cover']
+        else:
+            cover = _check_label(args['cover'], minimum=0, maximum=64, label='cover')
+        new_values = _merge_row_cells(props, args['values'], create=False, old_values=old_values)
+        if (title == rrow['title'] and icon == rrow['icon'] and cover == rrow['cover']
+                and _canonical_json(new_values) == _canonical_json(old_values)):
+            raise ValueError('No-op update')
+        new_row = {
+            'id': row_id,
+            'title': title,
+            'icon': icon,
+            'cover': cover,
+            'values': new_values,
+            'position': int(rrow['position']),
+        }
+        warnings = []
+        if rrow['note_id'] is not None:
+            warnings.append('linked_page_unchanged')
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': row_id,
+            'database': {'id': database_id, 'name': drow['name']},
+            'before': before_snapshot,
+            'after': _row_snapshot(new_row, props),
+            'warnings': warnings,
+        })
+        guard = {
+            'database_id': database_id,
+            'schema_stamp': stamp,
+            'row_stamp': current_row_stamp,
+            'row_id': row_id,
+            'old_title': rrow['title'],
+            'old_icon': rrow['icon'],
+            'old_cover': rrow['cover'],
+            'old_values': old_values,
+            'old_position': int(rrow['position']),
+            'old_note_id': str(rrow['note_id']) if rrow['note_id'] else None,
+            'title': title,
+            'icon': icon,
+            'cover': cover,
+            'values': new_values,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': []}
+
+    if kind == 'delete_database_row':
+        _exact_keys(args, ('database_id', 'expected_schema', 'row_id', 'expected_row'))
+        database_id = _canon_uuid(args['database_id'], 'database_id')
+        row_id = _canon_uuid(args['row_id'], 'row_id')
+        expected_schema = args['expected_schema']
+        expected_row = args['expected_row']
+        if not isinstance(expected_schema, str) or not STAMP_RE.fullmatch(expected_schema):
+            raise ValueError('Invalid expected_schema')
+        if not isinstance(expected_row, str) or not STAMP_RE.fullmatch(expected_row):
+            raise ValueError('Invalid expected_row')
+        drow = c.execute(
+            """SELECT id, workspace_id, name, description, icon, default_view, properties, updated
+               FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            (database_id, wid),
+        ).fetchone()
+        if not drow:
+            raise HTTPException(404, 'Database not found')
+        stamp = _schema_stamp(drow)
+        if not hmac.compare_digest(stamp, expected_schema):
+            raise HTTPException(409, 'proposal_stale')
+        rrow = c.execute(
+            """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, updated
+               FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s""",
+            (row_id, database_id, wid),
+        ).fetchone()
+        if not rrow:
+            raise HTTPException(404, 'Row not found')
+        current_row_stamp = _row_stamp(rrow)
+        if not hmac.compare_digest(current_row_stamp, expected_row):
+            raise HTTPException(409, 'proposal_stale')
+        props = drow['properties'] if isinstance(drow['properties'], list) else []
+        before_snapshot = _row_snapshot(rrow, props)
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': row_id,
+            'database': {'id': database_id, 'name': drow['name']},
+            'before': before_snapshot,
+            'after': None,
+            'warnings': ['permanent_row_delete', 'linked_page_unchanged'],
+        })
+        guard = {
+            'database_id': database_id,
+            'schema_stamp': stamp,
+            'row_stamp': current_row_stamp,
+            'row_id': row_id,
+            'old_title': rrow['title'],
+            'old_icon': rrow['icon'],
+            'old_cover': rrow['cover'],
+            'old_values': rrow['values'] if isinstance(rrow['values'], dict) else {},
+            'old_position': int(rrow['position']),
+            'old_note_id': str(rrow['note_id']) if rrow['note_id'] else None,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': []}
+
+    raise ValueError('Unknown action')
+
+
+def plan_digest(plan: dict) -> str:
+    return _sha256_json({
+        'preview': plan['preview'],
+        'guard': plan['guard'],
+        'source_ids': plan['source_ids'],
+    })
+
+
+def seal_proposal_envelope(envelope: dict) -> bytes:
+    if not isinstance(envelope, dict) or set(envelope.keys()) != ENVELOPE_KEYS:
+        raise chat_outbox.OutboxDataError('Invalid proposal envelope')
+    raw = _canonical_json(envelope).encode('utf-8')
+    if len(raw) > 200000:
+        raise chat_outbox.OutboxDataError('Proposal too large')
+    try:
+        ciphertext = chat_outbox._fernet().encrypt(raw)
+    except InvalidToken:
+        raise chat_outbox.OutboxUnavailable() from None
+    if not 1 <= len(ciphertext) <= MAX_CIPHERTEXT_BYTES:
+        raise chat_outbox.OutboxDataError('Invalid proposal size')
+    return ciphertext
+
+
+def _as_bytes(value):
+    if value is None:
+        return None
+    if isinstance(value, memoryview):
+        return value.tobytes()
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    return None
+
+
+def _decrypt_proposal_envelope(raw_payload, row, turn_payload: dict) -> dict:
+    payload = _as_bytes(raw_payload)
+    if not payload:
+        raise chat_outbox.OutboxCorrupt()
+    try:
+        raw = chat_outbox._fernet().decrypt(payload)
+    except (InvalidToken, ValueError):
+        raise chat_outbox.OutboxCorrupt() from None
+    try:
+        envelope = json.loads(raw.decode('utf-8'))
+    except (ValueError, UnicodeDecodeError):
+        raise chat_outbox.OutboxCorrupt() from None
+    if not isinstance(envelope, dict) or set(envelope.keys()) != ENVELOPE_KEYS:
+        raise chat_outbox.OutboxCorrupt()
+    if type(envelope.get('v')) is not int or envelope['v'] != 1:
+        raise chat_outbox.OutboxCorrupt()
+    if envelope.get('purpose') != PROPOSAL_PURPOSE:
+        raise chat_outbox.OutboxCorrupt()
+    for field, column in (
+        ('proposal_id', 'proposal_id'), ('user_id', 'user_id'),
+        ('workspace_id', 'workspace_id'), ('session_id', 'session_id'),
+        ('turn_id', 'turn_id'),
+    ):
+        try:
+            value = _canon_uuid(envelope.get(field), field)
+        except ValueError:
+            raise chat_outbox.OutboxCorrupt() from None
+        if value != str(row[column]):
+            raise chat_outbox.OutboxCorrupt()
+    try:
+        expected_rev = _strict_int(envelope.get('expected_session_rev'), minimum=1, maximum=9223372036854775806, label='rev')
+    except ValueError:
+        raise chat_outbox.OutboxCorrupt() from None
+    if expected_rev != int(row['expected_rev']):
+        raise chat_outbox.OutboxCorrupt()
+    row_hash = _as_bytes(row['request_hash'])
+    if row_hash is None or len(row_hash) != 32:
+        raise chat_outbox.OutboxCorrupt()
+    hash_hex = envelope.get('request_hash_hex')
+    if not isinstance(hash_hex, str) or not STAMP_RE.fullmatch(hash_hex):
+        raise chat_outbox.OutboxCorrupt()
+    if not hmac.compare_digest(hash_hex, row_hash.hex()):
+        raise chat_outbox.OutboxCorrupt()
+    config_id = envelope.get('config_id')
+    if config_id is not None:
+        try:
+            config_id = _canon_uuid(config_id, 'config_id')
+        except ValueError:
+            raise chat_outbox.OutboxCorrupt() from None
+    if config_id != turn_payload.get('config_id'):
+        raise chat_outbox.OutboxCorrupt()
+    if type(envelope.get('desktop')) is not bool:
+        raise chat_outbox.OutboxCorrupt()
+    if envelope['desktop'] != turn_payload.get('desktop'):
+        raise chat_outbox.OutboxCorrupt()
+    try:
+        created = _parse_iso_z(envelope.get('created_at'))
+        expires = _parse_iso_z(envelope.get('expires_at'))
+    except ValueError:
+        raise chat_outbox.OutboxCorrupt() from None
+    if expires != created + PROPOSAL_TTL:
+        raise chat_outbox.OutboxCorrupt()
+    if created != _aware(row['created_at']) or expires != _aware(row['expires_at']):
+        raise chat_outbox.OutboxCorrupt()
+    kind = envelope.get('kind')
+    if kind not in PROPOSAL_KINDS:
+        raise chat_outbox.OutboxCorrupt()
+    if not isinstance(envelope.get('args'), dict):
+        raise chat_outbox.OutboxCorrupt()
+    new_id = envelope.get('new_entity_id')
+    if kind in CREATE_KINDS:
+        try:
+            new_id = _canon_uuid(new_id, 'new_entity_id')
+        except ValueError:
+            raise chat_outbox.OutboxCorrupt() from None
+    elif new_id is not None:
+        raise chat_outbox.OutboxCorrupt()
+    source_ids = envelope.get('source_ids')
+    if not isinstance(source_ids, list):
+        raise chat_outbox.OutboxCorrupt()
+    clean_sources = []
+    for item in source_ids:
+        try:
+            clean_sources.append(_canon_uuid(item, 'source_id'))
+        except ValueError:
+            raise chat_outbox.OutboxCorrupt() from None
+    if clean_sources != sorted(set(clean_sources)):
+        raise chat_outbox.OutboxCorrupt()
+    digest = envelope.get('preview_sha256')
+    if not isinstance(digest, str) or not STAMP_RE.fullmatch(digest):
+        raise chat_outbox.OutboxCorrupt()
+    token = envelope.get('review_token')
+    if (not isinstance(token, str) or not 16 <= len(token) <= 128
+            or any(ch.isspace() for ch in token)):
+        raise chat_outbox.OutboxCorrupt()
+    return envelope
+
+
+def _turn_binding(env: dict, row, turn_payload: dict):
+    if turn_payload.get('scope') != 'workspace':
+        raise chat_outbox.OutboxCorrupt()
+    if str(turn_payload.get('turn_id')) != str(row['turn_id']):
+        raise chat_outbox.OutboxCorrupt()
+    if turn_payload.get('expected_rev') != int(row['expected_rev']):
+        raise chat_outbox.OutboxCorrupt()
+    if turn_payload.get('config_id') != env.get('config_id'):
+        raise chat_outbox.OutboxCorrupt()
+    if turn_payload.get('desktop') is not env.get('desktop'):
+        raise chat_outbox.OutboxCorrupt()
+    payload_sources = turn_payload.get('sources')
+    if not isinstance(payload_sources, list):
+        raise chat_outbox.OutboxCorrupt()
+    try:
+        payload_source_set = {_canon_uuid(item, 'source') for item in payload_sources}
+    except ValueError:
+        raise chat_outbox.OutboxCorrupt() from None
+    if not set(env['source_ids']).issubset(payload_source_set):
+        raise chat_outbox.OutboxCorrupt()
+
+
+def _upload_spec(kind: str, plan: dict):
+    guard = plan['guard']
+    if kind == 'create_page':
+        return {
+            'target_id': guard['target_id'], 'rev': 1,
+            'title': guard['title'], 'body': guard['body'],
+            'parent_id': guard['parent_id'], 'icon': guard['icon'],
+        }
+    if kind == 'update_page':
+        return {
+            'target_id': guard['note_id'], 'rev': guard['expected_rev'] + 1,
+            'title': guard['new_title'], 'body': guard['new_body'],
+        }
+    if kind == 'trash_page':
+        return {
+            'target_id': guard['note_id'], 'rev': guard['expected_rev'] + 1,
+            'title': guard['title'], 'body': guard['body'],
+        }
+    return None
+
+
+def _snapshot_key(row) -> tuple:
+    return (
+        str(row['proposal_id']), str(row['turn_id']), str(row['user_id']),
+        str(row['workspace_id']), str(row['session_id']), row['status'],
+        _as_bytes(row['payload']), _aware(row['created_at']), _aware(row['expires_at']),
+        _aware(row['decided_at']) if row['decided_at'] is not None else None,
+        row['turn_status'], int(row['expected_rev']),
+        _as_bytes(row['request_hash']), _as_bytes(row['turn_payload']),
+    )
+
+
+def _proposal_ref(row, status: str, expires_at=None) -> dict:
+    expires = expires_at if expires_at is not None else row['expires_at']
+    return {
+        'proposal_id': str(row['proposal_id']),
+        'turn_id': str(row['turn_id']),
+        'status': status,
+        'expires_at': _iso_z(expires),
+    }
+
+
+def _logical_status(status: str, expires_at, now) -> str:
+    if status == 'pending' and now is not None and _aware(expires_at) <= _aware(now):
+        return 'expired'
+    return status
+
+
+def _canon_route_uuid(value: str) -> str:
+    try:
+        return _canon_uuid(value, 'id')
+    except ValueError:
+        raise HTTPException(404, 'Proposal not found') from None
+
+
+def _verify_session_meta(uid: str, wid: str, sid: str):
+    try:
+        chat_store.get_session_meta(uid, wid, sid)
+    except chat_store.ChatNotFound:
+        raise HTTPException(404, 'Proposal not found') from None
+    except (chat_store.ChatStoreError, chat_store.ChatConflict):
+        raise HTTPException(503, 'action_unavailable') from None
+
+
+def _load_scoped_proposal(c, uid: str, wid: str, sid: str, pid: str, tid: str | None = None):
+    base = """SELECT p.proposal_id, p.user_id, p.workspace_id, p.session_id, p.turn_id,
+                     p.status, p.payload, p.created_at, p.expires_at, p.decided_at,
+                     t.status AS turn_status, t.expected_rev, t.request_hash,
+                     t.payload AS turn_payload, t.settled_at
+                FROM agent_action_proposals p
+                JOIN chat_turn_commits t
+                  ON t.user_id=p.user_id AND t.workspace_id=p.workspace_id
+                 AND t.session_id=p.session_id AND t.turn_id=p.turn_id
+               WHERE p.user_id=%s AND p.workspace_id=%s AND p.session_id=%s
+                 AND p.proposal_id=%s"""
+    args = [uid, wid, sid, pid]
+    if tid is not None:
+        base += ' AND p.turn_id=%s'
+        args.append(tid)
+    return c.execute(base, tuple(args)).fetchone()
+
+
+def _decision_from_request(raw: bytes):
+    if len(raw) > 1024:
+        raise HTTPException(400, 'invalid_action_request')
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise HTTPException(400, 'invalid_action_request') from None
+    try:
+        body = json.loads(
+            text,
+            object_pairs_hook=_no_duplicate_keys,
+            parse_constant=lambda _x: (_ for _ in ()).throw(ValueError('Non-finite number')),
+        )
+    except (ValueError, TypeError):
+        raise HTTPException(400, 'invalid_action_request') from None
+    if not isinstance(body, dict):
+        raise HTTPException(400, 'invalid_action_request')
+    decision = body.get('decision')
+    if decision == 'approve':
+        if set(body.keys()) != {'decision', 'turn_id', 'review_token'}:
+            raise HTTPException(400, 'invalid_action_request')
+    elif decision == 'reject':
+        if set(body.keys()) != {'decision', 'turn_id'}:
+            raise HTTPException(400, 'invalid_action_request')
+    else:
+        raise HTTPException(400, 'invalid_action_request')
+    try:
+        turn_id = _canon_uuid(body.get('turn_id'), 'turn_id')
+    except ValueError:
+        raise HTTPException(400, 'invalid_action_request') from None
+    review_token = None
+    if decision == 'approve':
+        review_token = body.get('review_token')
+        if not isinstance(review_token, str) or not 1 <= len(review_token) <= 256:
+            raise HTTPException(400, 'invalid_action_request')
+    return decision, turn_id, review_token
+
+
+def _no_duplicate_keys(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError('Duplicate key')
+        out[key] = value
+    return out
+
+
+def register_agent_actions(app, current, write_guard):
+    from .agent_api import _validate_turn_authorization
+
+    def _error_map_common(exc):
+        if isinstance(exc, HTTPException):
+            raise exc
+        if isinstance(exc, (chat_outbox.OutboxUnavailable, chat_outbox.OutboxCorrupt,
+                            chat_outbox.OutboxDataError, InvalidToken, ValueError)):
+            raise HTTPException(503, 'action_unavailable') from None
+        if isinstance(exc, (TimeoutError, LockNotAvailable, QueryCanceled,
+                            OperationalError, DatabaseError)):
+            raise HTTPException(503, 'action_unavailable') from None
+        raise HTTPException(503, 'action_unavailable') from None
+
+    @app.get('/api/agent/sessions/{sid}/proposals/{proposal_id}')
+    def get_proposal_route(sid: str, proposal_id: str, row=Depends(current)):
+        scope = row['scope']
+        uid = str(scope.principal.user_id)
+        wid = str(scope.principal.workspace_id)
+        sid = _canon_route_uuid(sid)
+        pid = _canon_route_uuid(proposal_id)
+        _verify_session_meta(uid, wid, sid)
+        try:
+            snapshot = None
+            terminal = None
+            raw_payload = None
+            with db() as c:
+                c.execute("SET LOCAL lock_timeout = '3000ms'")
+                c.execute("SET LOCAL statement_timeout = '4000ms'")
+                scope.authenticate(c)
+                scope.member(c)
+                if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                    raise HTTPException(404, 'Proposal not found')
+                prow = _load_scoped_proposal(c, uid, wid, sid, pid)
+                if not prow:
+                    raise HTTPException(404, 'Proposal not found')
+                if prow['turn_status'] == 'pending_projection':
+                    raise HTTPException(409, 'proposal_not_projected')
+                if prow['turn_status'] in ('deleted', 'legacy') or prow['turn_status'] != 'projected':
+                    raise HTTPException(404, 'Proposal not found')
+                now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
+                status = _logical_status(prow['status'], prow['expires_at'], now_row['now'])
+                if status != 'pending':
+                    terminal = _proposal_ref(prow, status)
+                else:
+                    scope.can_create(c)
+                    snapshot = _snapshot_key(prow)
+                    raw_payload = _as_bytes(prow['payload'])
+                    turn_payload_cipher = _as_bytes(prow['turn_payload'])
+                    row_hash = _as_bytes(prow['request_hash'])
+            if terminal is not None:
+                return terminal
+            if raw_payload is None or turn_payload_cipher is None or row_hash is None or len(row_hash) != 32:
+                raise HTTPException(503, 'action_unavailable')
+            key = chat_outbox.TurnKey(uid, wid, sid, str(prow['turn_id']))
+            turn_payload = chat_outbox.open_turn(key, row_hash, turn_payload_cipher)
+            env = _decrypt_proposal_envelope(raw_payload, prow, turn_payload)
+            _turn_binding(env, prow, turn_payload)
+            with db() as c:
+                c.execute("SET LOCAL lock_timeout = '3000ms'")
+                c.execute("SET LOCAL statement_timeout = '4000ms'")
+                scope.authenticate(c)
+                scope.member(c)
+                if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                    raise HTTPException(404, 'Proposal not found')
+                fresh = _load_scoped_proposal(c, uid, wid, sid, pid)
+                if not fresh:
+                    raise HTTPException(404, 'Proposal not found')
+                if fresh['turn_status'] == 'pending_projection':
+                    raise HTTPException(409, 'proposal_not_projected')
+                if fresh['turn_status'] in ('deleted', 'legacy') or fresh['turn_status'] != 'projected':
+                    raise HTTPException(404, 'Proposal not found')
+                now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
+                current_status = _logical_status(fresh['status'], fresh['expires_at'], now_row['now'])
+                if current_status != 'pending':
+                    scope.stamp(c)
+                    return _proposal_ref(fresh, current_status)
+                if _snapshot_key(fresh) != snapshot:
+                    raise HTTPException(409, 'proposal_stale')
+                scope.can_create(c)
+                _validate_turn_authorization(scope, c, turn_payload)
+                plan = prepare_action(c, scope, env['kind'], env['args'], env['new_entity_id'])
+                digest_hex = plan_digest(plan)
+                if not hmac.compare_digest(digest_hex, env['preview_sha256']):
+                    raise HTTPException(409, 'proposal_stale')
+                if plan['source_ids'] != env['source_ids']:
+                    raise HTTPException(409, 'proposal_stale')
+                ref = _proposal_ref(fresh, 'pending')
+                return {
+                    **ref,
+                    'preview': plan['preview'],
+                    'review_token': env['review_token'],
+                }
+        except HTTPException:
+            raise
+        except ValueError:
+            raise HTTPException(409, 'proposal_stale') from None
+        except Exception as exc:
+            _error_map_common(exc)
+
+    @app.post('/api/agent/sessions/{sid}/proposals/{proposal_id}')
+    async def decide_proposal_route(request: Request, sid: str, proposal_id: str, row=Depends(write_guard)):
+        ctype = request.headers.get('content-type', '').split(';', 1)[0].strip().lower()
+        if ctype != 'application/json' or request.query_params:
+            raise HTTPException(400, 'invalid_action_request')
+        body = await request.body()
+        decision, turn_id, review_token = _decision_from_request(body)
+        scope = row['scope']
+        uid = str(scope.principal.user_id)
+        wid = str(scope.principal.workspace_id)
+        sid = _canon_route_uuid(sid)
+        pid = _canon_route_uuid(proposal_id)
+
+        def decide():
+            _verify_session_meta(uid, wid, sid)
+
+            uploads = []
+            uploaded_key = None
+            commit_attempted = False
+            linked_applied = False
+            result_ref = None
+            try:
+                env = None
+                turn_payload = None
+                preflight_snapshot = None
+                preflight_spec = None
+                preflight_digest = None
+                with db() as c:
+                    c.execute("SET LOCAL lock_timeout = '3000ms'")
+                    c.execute("SET LOCAL statement_timeout = '4000ms'")
+                    scope.authenticate(c)
+                    scope.member(c)
+                    if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                        raise HTTPException(404, 'Proposal not found')
+                    prow = _load_scoped_proposal(c, uid, wid, sid, pid, turn_id)
+                    if not prow:
+                        raise HTTPException(404, 'Proposal not found')
+                    if prow['turn_status'] == 'pending_projection':
+                        raise HTTPException(409, 'proposal_not_projected')
+                    if prow['turn_status'] in ('deleted', 'legacy') or prow['turn_status'] != 'projected':
+                        raise HTTPException(404, 'Proposal not found')
+                    now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
+                    status = _logical_status(prow['status'], prow['expires_at'], now_row['now'])
+                    if status in ('expired', 'cancelled'):
+                        raise HTTPException(410, 'proposal_expired')
+                    if status == 'approved':
+                        if decision == 'approve':
+                            scope.stamp(c)
+                            return _proposal_ref(prow, 'approved')
+                        raise HTTPException(409, 'proposal_already_decided')
+                    if status == 'rejected':
+                        if decision == 'reject':
+                            scope.stamp(c)
+                            return _proposal_ref(prow, 'rejected')
+                        raise HTTPException(409, 'proposal_already_decided')
+                    if status != 'pending':
+                        raise HTTPException(503, 'action_unavailable')
+                    scope.can_create(c)
+                    if decision == 'approve':
+                        preflight_snapshot = _snapshot_key(prow)
+                        raw_payload = _as_bytes(prow['payload'])
+                        turn_payload_cipher = _as_bytes(prow['turn_payload'])
+                        row_hash = _as_bytes(prow['request_hash'])
+                    else:
+                        raw_payload = turn_payload_cipher = row_hash = None
+                if decision == 'approve':
+                    if raw_payload is None or turn_payload_cipher is None or row_hash is None or len(row_hash) != 32:
+                        raise HTTPException(503, 'action_unavailable')
+                    key = chat_outbox.TurnKey(uid, wid, sid, turn_id)
+                    turn_payload = chat_outbox.open_turn(key, row_hash, turn_payload_cipher)
+                    env = _decrypt_proposal_envelope(raw_payload, prow, turn_payload)
+                    _turn_binding(env, prow, turn_payload)
+                    if not hmac.compare_digest(review_token.encode('utf-8'), env['review_token'].encode('utf-8')):
+                        raise HTTPException(403, 'invalid_review_token')
+                    with db() as c:
+                        c.execute("SET LOCAL lock_timeout = '3000ms'")
+                        c.execute("SET LOCAL statement_timeout = '4000ms'")
+                        scope.authenticate(c)
+                        scope.member(c)
+                        if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                            raise HTTPException(404, 'Proposal not found')
+                        fresh = _load_scoped_proposal(c, uid, wid, sid, pid, turn_id)
+                        if not fresh:
+                            raise HTTPException(404, 'Proposal not found')
+                        if fresh['turn_status'] == 'pending_projection':
+                            raise HTTPException(409, 'proposal_not_projected')
+                        if fresh['turn_status'] in ('deleted', 'legacy') or fresh['turn_status'] != 'projected':
+                            raise HTTPException(404, 'Proposal not found')
+                        now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
+                        current_status = _logical_status(fresh['status'], fresh['expires_at'], now_row['now'])
+                        if current_status in ('expired', 'cancelled'):
+                            raise HTTPException(410, 'proposal_expired')
+                        if current_status in ('approved', 'rejected'):
+                            if (current_status == 'approved' and decision == 'approve') or (
+                                    current_status == 'rejected' and decision == 'reject'):
+                                scope.stamp(c)
+                                return _proposal_ref(fresh, current_status)
+                            raise HTTPException(409, 'proposal_already_decided')
+                        if current_status != 'pending':
+                            raise HTTPException(503, 'action_unavailable')
+                        if _snapshot_key(fresh) != preflight_snapshot:
+                            raise HTTPException(409, 'proposal_stale')
+                        scope.can_create(c)
+                        _validate_turn_authorization(scope, c, turn_payload)
+                        try:
+                            plan = prepare_action(c, scope, env['kind'], env['args'], env['new_entity_id'])
+                        except ValueError:
+                            raise HTTPException(409, 'proposal_stale') from None
+                        preflight_digest = plan_digest(plan)
+                        if not hmac.compare_digest(preflight_digest, env['preview_sha256']):
+                            raise HTTPException(409, 'proposal_stale')
+                        if plan['source_ids'] != env['source_ids']:
+                            raise HTTPException(409, 'proposal_stale')
+                        preflight_spec = _upload_spec(env['kind'], plan)
+                    if preflight_spec is not None:
+                        try:
+                            _, uploaded_key = store.upload_note_object(
+                                preflight_spec['target_id'], preflight_spec['rev'],
+                                preflight_spec['body'], ledger=uploads,
+                            )
+                        except Exception:
+                            if uploads:
+                                store.cleanup_note_objects(uploads)
+                                uploads = []
+                            raise HTTPException(503, 'action_unavailable') from None
+
+                with db() as c:
+                    c.execute("SET LOCAL lock_timeout = '3000ms'")
+                    c.execute("SET LOCAL statement_timeout = '4000ms'")
+                    c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+                    scope.authenticate(c)
+                    scope.member(c)
+                    scope.can_create(c)
+                    chat_outbox.insertion_lock(c, sid)
+                    if chat_outbox.has_deletion_marker(c, uid, wid, sid):
+                        raise HTTPException(404, 'Proposal not found')
+                    parent_row = c.execute(
+                        """SELECT * FROM chat_turn_commits
+                           WHERE user_id=%s AND workspace_id=%s AND session_id=%s AND turn_id=%s
+                           FOR UPDATE""",
+                        (uid, wid, sid, turn_id),
+                    ).fetchone()
+                    if not parent_row:
+                        raise HTTPException(404, 'Proposal not found')
+                    if parent_row['status'] == 'pending_projection':
+                        raise HTTPException(409, 'proposal_not_projected')
+                    if parent_row['status'] in ('deleted', 'legacy') or parent_row['status'] != 'projected':
+                        raise HTTPException(404, 'Proposal not found')
+                    locked = c.execute(
+                        """SELECT * FROM agent_action_proposals
+                           WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                             AND turn_id=%s AND proposal_id=%s FOR UPDATE""",
+                        (uid, wid, sid, turn_id, pid),
+                    ).fetchone()
+                    if not locked:
+                        raise HTTPException(404, 'Proposal not found')
+                    now_row = c.execute('SELECT clock_timestamp() AS now').fetchone()
+                    status = _logical_status(locked['status'], locked['expires_at'], now_row['now'])
+                    if status in ('expired', 'cancelled'):
+                        raise HTTPException(410, 'proposal_expired')
+                    if status in ('approved', 'rejected'):
+                        if (status == 'approved' and decision == 'approve') or (
+                                status == 'rejected' and decision == 'reject'):
+                            result_ref = _proposal_ref(locked, status)
+                            scope.stamp(c)
+                        else:
+                            raise HTTPException(409, 'proposal_already_decided')
+                    elif status != 'pending':
+                        raise HTTPException(503, 'action_unavailable')
+                    else:
+                        if decision == 'reject':
+                            updated = c.execute(
+                                """UPDATE agent_action_proposals
+                                   SET status='rejected', decided_at=clock_timestamp(), payload=NULL
+                                   WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                     AND turn_id=%s AND proposal_id=%s AND status='pending'
+                                     AND expires_at>clock_timestamp()
+                                   RETURNING proposal_id""",
+                                (uid, wid, sid, turn_id, pid),
+                            ).fetchone()
+                            if not updated:
+                                raise HTTPException(409, 'proposal_already_decided')
+                            scope.stamp(c)
+                            commit_attempted = True
+                            linked_applied = True
+                            result_ref = _proposal_ref(locked, 'rejected')
+                        else:
+                            locked_joined = _load_scoped_proposal(c, uid, wid, sid, pid, turn_id)
+                            if not locked_joined or _snapshot_key(locked_joined) != preflight_snapshot:
+                                raise HTTPException(409, 'proposal_stale')
+                            if _as_bytes(locked['payload']) != (preflight_snapshot[6] if preflight_snapshot else None):
+                                raise HTTPException(409, 'proposal_stale')
+                            _validate_turn_authorization(scope, c, turn_payload)
+                            kind = env['kind']
+                            args = env['args']
+                            if kind == 'create_page':
+                                parent_id = args['parent_id']
+                                if parent_id is not None:
+                                    c.execute(
+                                        'SELECT id FROM notes WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                        (wid, parent_id),
+                                    ).fetchone()
+                            elif kind in ('update_page', 'trash_page'):
+                                c.execute(
+                                    'SELECT id FROM notes WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                    (wid, args['note_id']),
+                                ).fetchone()
+                            elif kind == 'move_page':
+                                ids = [args['note_id']]
+                                if args['parent_id'] is not None:
+                                    ids.append(args['parent_id'])
+                                c.execute(
+                                    'SELECT id FROM notes WHERE workspace_id=%s AND id=ANY(%s::uuid[]) ORDER BY id FOR UPDATE',
+                                    (wid, ids),
+                                ).fetchall()
+                            elif kind in ('add_database_property', 'create_database_row'):
+                                c.execute(
+                                    'SELECT id FROM workspace_databases WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                    (wid, args['database_id']),
+                                ).fetchone()
+                            elif kind in ('update_database_row', 'delete_database_row'):
+                                c.execute(
+                                    'SELECT id FROM workspace_databases WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                    (wid, args['database_id']),
+                                ).fetchone()
+                                c.execute(
+                                    """SELECT id FROM database_rows
+                                       WHERE workspace_id=%s AND database_id=%s AND id=%s FOR UPDATE""",
+                                    (wid, args['database_id'], args['row_id']),
+                                ).fetchone()
+                            try:
+                                plan = prepare_action(c, scope, kind, args, env['new_entity_id'])
+                            except ValueError:
+                                raise HTTPException(409, 'proposal_stale') from None
+                            locked_digest = plan_digest(plan)
+                            if not hmac.compare_digest(locked_digest, env['preview_sha256']):
+                                raise HTTPException(409, 'proposal_stale')
+                            if plan['source_ids'] != env['source_ids']:
+                                raise HTTPException(409, 'proposal_stale')
+                            locked_spec = _upload_spec(kind, plan)
+                            if locked_spec != preflight_spec:
+                                raise HTTPException(409, 'proposal_stale')
+                            if locked_spec is not None:
+                                if not uploads or len(uploads) != 1 or not uploaded_key:
+                                    raise HTTPException(503, 'action_unavailable')
+                            guard = plan['guard']
+                            if kind == 'create_page':
+                                try:
+                                    store.commit_uploaded_note(
+                                        guard['title'], guard['body'], uploaded_key,
+                                        connection=c, scope=scope, parent_id=guard['parent_id'],
+                                        new_note_id=guard['target_id'], acquire_lock=False,
+                                        stamp_scope=False,
+                                    )
+                                except RuntimeError as exc:
+                                    if str(exc) == 'collaboration_required':
+                                        raise HTTPException(409, 'collaboration_required') from None
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                except LookupError:
+                                    raise HTTPException(404, 'Note not found or outside permitted scope') from None
+                                if guard.get('icon'):
+                                    icon_row = c.execute(
+                                        'UPDATE notes SET icon=%s WHERE workspace_id=%s AND id=%s RETURNING id',
+                                        (guard['icon'], wid, guard['target_id']),
+                                    ).fetchone()
+                                    if not icon_row:
+                                        raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'update_page':
+                                try:
+                                    store.commit_uploaded_note(
+                                        guard['new_title'], guard['new_body'], uploaded_key,
+                                        connection=c, note_id=guard['note_id'],
+                                        expected=guard['expected_rev'], deleted=False,
+                                        scope=scope, acquire_lock=False, verify_scope=True,
+                                        stamp_scope=False,
+                                    )
+                                except RuntimeError as exc:
+                                    if str(exc) == 'collaboration_required':
+                                        raise HTTPException(409, 'collaboration_required') from None
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                except LookupError:
+                                    raise HTTPException(404, 'Note not found or outside permitted scope') from None
+                            elif kind == 'trash_page':
+                                try:
+                                    store.commit_uploaded_note(
+                                        guard['title'], guard['body'], uploaded_key,
+                                        connection=c, note_id=guard['note_id'],
+                                        expected=guard['expected_rev'], deleted=True,
+                                        scope=scope, acquire_lock=False, verify_scope=True,
+                                        stamp_scope=False,
+                                    )
+                                except RuntimeError as exc:
+                                    if str(exc) == 'collaboration_required':
+                                        raise HTTPException(409, 'collaboration_required') from None
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                except LookupError:
+                                    raise HTTPException(404, 'Note not found or outside permitted scope') from None
+                                meta_row = c.execute(
+                                    """UPDATE notes SET deleted_at=now(), deleted_by=%s
+                                       WHERE workspace_id=%s AND id=%s RETURNING id""",
+                                    (uid, wid, guard['note_id']),
+                                ).fetchone()
+                                if not meta_row:
+                                    raise HTTPException(409, 'proposal_stale')
+                                c.execute(
+                                    'UPDATE share_links SET revoked=true WHERE note_id=%s AND NOT revoked',
+                                    (guard['note_id'],),
+                                )
+                            elif kind == 'move_page':
+                                moved = c.execute(
+                                    """UPDATE notes SET parent_id=%s
+                                       WHERE workspace_id=%s AND id=%s AND NOT deleted AND rev=%s
+                                         AND parent_id IS NOT DISTINCT FROM %s RETURNING id""",
+                                    (guard['new_parent_id'], wid, guard['note_id'],
+                                     guard['expected_rev'], guard['old_parent_id']),
+                                ).fetchone()
+                                if not moved:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'create_database':
+                                try:
+                                    props_json = _json_dump(guard['properties'])
+                                except (TypeError, ValueError):
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                created_db = c.execute(
+                                    """INSERT INTO workspace_databases(
+                                         id, workspace_id, name, icon, description, properties,
+                                         default_view, created_by)
+                                       VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s) RETURNING id""",
+                                    (guard['new_database_id'], wid, guard['name'], guard['icon'],
+                                     guard['description'], props_json, guard['default_view'], uid),
+                                ).fetchone()
+                                if not created_db:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'add_database_property':
+                                try:
+                                    new_props_json = _json_dump(guard['new_properties'])
+                                    old_props_json = _json_dump(guard['old_properties'])
+                                except (TypeError, ValueError):
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                updated_db = c.execute(
+                                    """UPDATE workspace_databases SET properties=%s::jsonb, updated=now()
+                                       WHERE workspace_id=%s AND id=%s AND properties=%s::jsonb RETURNING id""",
+                                    (new_props_json, wid, guard['database_id'], old_props_json),
+                                ).fetchone()
+                                if not updated_db:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'create_database_row':
+                                pos_row = c.execute(
+                                    """SELECT COALESCE(MAX(position), -1) + 1 AS next_pos
+                                       FROM database_rows WHERE database_id=%s AND workspace_id=%s""",
+                                    (guard['database_id'], wid),
+                                ).fetchone()
+                                if int(pos_row['next_pos']) != guard['position']:
+                                    raise HTTPException(409, 'proposal_stale')
+                                try:
+                                    vals_json = _json_dump(guard['values'])
+                                except (TypeError, ValueError):
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                created_row = c.execute(
+                                    """INSERT INTO database_rows(
+                                         id, database_id, workspace_id, title, icon, cover, values, position)
+                                       VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s) RETURNING id""",
+                                    (guard['row_id'], guard['database_id'], wid, guard['title'],
+                                     guard['icon'], guard['cover'], vals_json, guard['position']),
+                                ).fetchone()
+                                if not created_row:
+                                    raise HTTPException(409, 'proposal_stale')
+                                touched = c.execute(
+                                    'UPDATE workspace_databases SET updated=now() WHERE workspace_id=%s AND id=%s RETURNING id',
+                                    (wid, guard['database_id']),
+                                ).fetchone()
+                                if not touched:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'update_database_row':
+                                try:
+                                    vals_json = _json_dump(guard['values'])
+                                except (TypeError, ValueError):
+                                    raise HTTPException(409, 'proposal_stale') from None
+                                updated_row = c.execute(
+                                    """UPDATE database_rows
+                                       SET title=%s, icon=%s, cover=%s, values=%s::jsonb, updated=now()
+                                       WHERE id=%s AND database_id=%s AND workspace_id=%s RETURNING id""",
+                                    (guard['title'], guard['icon'], guard['cover'], vals_json,
+                                     guard['row_id'], guard['database_id'], wid),
+                                ).fetchone()
+                                if not updated_row:
+                                    raise HTTPException(409, 'proposal_stale')
+                                touched = c.execute(
+                                    'UPDATE workspace_databases SET updated=now() WHERE workspace_id=%s AND id=%s RETURNING id',
+                                    (wid, guard['database_id']),
+                                ).fetchone()
+                                if not touched:
+                                    raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'delete_database_row':
+                                deleted_row = c.execute(
+                                    """DELETE FROM database_rows
+                                       WHERE id=%s AND database_id=%s AND workspace_id=%s RETURNING id""",
+                                    (guard['row_id'], guard['database_id'], wid),
+                                ).fetchone()
+                                if not deleted_row:
+                                    raise HTTPException(409, 'proposal_stale')
+                            else:
+                                raise HTTPException(503, 'action_unavailable')
+                            terminal_update = c.execute(
+                                """UPDATE agent_action_proposals
+                                   SET status='approved', decided_at=clock_timestamp(), payload=NULL
+                                   WHERE user_id=%s AND workspace_id=%s AND session_id=%s
+                                     AND turn_id=%s AND proposal_id=%s AND status='pending'
+                                     AND expires_at>clock_timestamp()
+                                   RETURNING proposal_id""",
+                                (uid, wid, sid, turn_id, pid),
+                            ).fetchone()
+                            if not terminal_update:
+                                raise HTTPException(409, 'proposal_already_decided')
+                            scope.stamp(c)
+                            commit_attempted = True
+                            linked_applied = True
+                            result_ref = _proposal_ref(locked, 'approved')
+                if not linked_applied and uploads:
+                    store.cleanup_note_objects(uploads)
+                    uploads = []
+                return result_ref
+            except HTTPException:
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                if scope.state is not None and commit_attempted:
+                    scope.state['policy_lock_deadline'] = 0.0
+                raise
+            except (TimeoutError, LockNotAvailable, QueryCanceled, OperationalError, DatabaseError):
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                if scope.state is not None:
+                    scope.state['policy_lock_deadline'] = 0.0
+                raise HTTPException(503, 'action_unavailable', headers={'Retry-After': '5'}) from None
+            except (chat_outbox.OutboxUnavailable, chat_outbox.OutboxCorrupt,
+                    chat_outbox.OutboxDataError, InvalidToken):
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                raise HTTPException(503, 'action_unavailable') from None
+            except ValueError:
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                raise HTTPException(409, 'proposal_stale') from None
+            except Exception:
+                if commit_attempted and uploads:
+                    store.log_ambiguous_commit('policy_lock_proposal_apply')
+                elif uploads:
+                    store.cleanup_note_objects(uploads)
+                raise HTTPException(503, 'action_unavailable') from None
+        return await asyncio.to_thread(decide)
