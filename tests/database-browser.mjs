@@ -1826,6 +1826,52 @@ try {
     });
   }
 
+  for (const endpoint of ["status", "organization/settings"]) {
+    await scenario(`general refresh settles pages before ${endpoint} 503`, async () => {
+      await withPage(browser, {}, async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-view-tabs").getByRole("tab", { name: "Board" }).click();
+        const held = Promise.withResolvers();
+        const unrelated = Promise.withResolvers();
+        const serve = fixture.serve;
+        let reads = 0;
+        fixture.serve = async (route) => {
+          const path = new URL(route.request().url()).pathname;
+          if (path === "/api/notes" && ++reads === 1) await held.promise;
+          if (path === `/api/${endpoint}`) {
+            await unrelated.promise;
+            return route.fulfill({ status: 503, json: { detail: "Core read unavailable" } });
+          }
+          return serve(route);
+        };
+        const quick = l('.db-board-col[data-column="Todo"] .db-board-add-input');
+        await quick.fill("New linked task");
+        const started = page.waitForRequest("**/api/notes");
+        await quick.press("Enter");
+        const older = await started;
+        await l('.pages-group[aria-busy="true"]').waitFor();
+        const core = page.waitForRequest(`**/api/${endpoint}`);
+        const notes = page.waitForResponse("**/api/notes");
+        await l('.db-card[data-row-id="r1"] a.db-card-title').click();
+        const request = await core;
+        assert.equal((await notes).status(), 200);
+        const linked = page.locator("#side .pages-group .doc").filter({ hasText: "New linked task" });
+        await linked.waitFor();
+        assert.notEqual(await l(".pages-group").getAttribute("aria-busy"), "true");
+        unrelated.resolve();
+        assert.equal((await request.response()).status(), 503);
+        await page.getByText("Core read unavailable", { exact: false }).first().waitFor();
+        held.resolve();
+        await (await older.response()).finished();
+        assert.equal(reads, 2, "one post-add read and one general read");
+        assert.equal(await linked.count(), 1);
+        assert.equal(await l(".pages-group .db-sidebar-error").count(), 0);
+        assert.notEqual(await l(".pages-group").getAttribute("aria-busy"), "true");
+      });
+    });
+  }
+
   // 3e. Starter views, default-first tabs, and distinct table/gallery empty states.
   for (const lang of ["en", "ko"]) {
     for (const width of [1440, 390]) {
@@ -3072,6 +3118,53 @@ try {
       await page.waitForTimeout(250);
       assert.equal(fixture.noteWrites.length, noteWritesBefore, "mod+S did not invoke note save");
       assert.deepEqual(fixture.notes.get("a"), noteBefore, "note bytes/revision untouched");
+    });
+  });
+
+  await scenario("paginated database list waits for replacement after deletion", async () => {
+    await withPage(browser, { fixtureOptions: { manyDbs: true } }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      const items = page.locator("#side .nav-compact-list .pinned-page").filter({ hasText: /Roadmap|Big table|Many DB/ });
+      const more = l(".db-sidebar-load-more");
+      assert.equal(await items.count(), 100);
+      assert.equal(fixture.dbs.size, 107);
+      const release = Promise.withResolvers();
+      const serve = fixture.serve;
+      const offsets = [];
+      fixture.serve = async (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/api/databases" && route.request().method() === "GET") {
+          const offset = Number(url.searchParams.get("offset"));
+          offsets.push(offset);
+          if (!offset) await release.promise;
+        }
+        return serve(route);
+      };
+      await l(".db-header-actions .btn.icon").click();
+      await l(".pop").getByText("Delete database").click();
+      const first = page.waitForRequest("**/api/databases?*offset=0&*");
+      await l(".db-confirm-dlg [data-confirm-action]").click();
+      await first;
+      await page.waitForFunction(() => !document.querySelector(".db-shell"));
+      // A native click is ignored on a disabled button. If enabled, finish the stale append first.
+      if (await more.isEnabled()) {
+        const append = page.waitForResponse("**/api/databases?*offset=100&*");
+        await more.click();
+        await (await append).finished();
+      } else {
+        await more.evaluate((button) => button.click());
+      }
+      release.resolve();
+      await l("#toast").filter({ hasText: "Database deleted" }).waitFor();
+      assert.equal(await items.filter({ hasText: "Roadmap" }).count(), 0);
+      assert.equal(await items.filter({ hasText: "Many DB 099" }).count(), 1);
+      assert.equal(await items.count(), 100);
+      assert.deepEqual(offsets, [0]);
+      await more.click();
+      await more.waitFor({ state: "detached" });
+      assert.deepEqual(offsets, [0, 100]);
+      assert.equal(await items.count(), 106);
     });
   });
 

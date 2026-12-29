@@ -430,9 +430,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     } | null>(null),
     [databases, setDatabases] = useState<DatabaseSummary[]>([]),
     [databasesError, setDatabasesError] = useState<string | null>(null),
-    [databasesHasMore, setDatabasesHasMore] = useState(false),
-    [databasesNextOffset, setDatabasesNextOffset] = useState<number | null>(null),
-    [databasesLoadingMore, setDatabasesLoadingMore] = useState(false),
+    [databaseCursor, setDatabaseCursor] = useState<{ seq: number; offset: number } | null>(null),
+    [databasesLoading, setDatabasesLoading] = useState(false),
     [activeDatabase, setActiveDatabase] = useState<DatabaseDetail | null>(null),
     [dbEntryView, setDbEntryView] = useState<{ viewId?: string | null; q?: string }>({}),
     [createDbOpen, setCreateDbOpen] = useState(false),
@@ -820,9 +819,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setSessionTabs(emptySessionTabs());
     setDatabases([]);
     setDatabasesError(null);
-    setDatabasesHasMore(false);
-    setDatabasesNextOffset(null);
-    setDatabasesLoadingMore(false);
+    setDatabaseCursor(null);
+    setDatabasesLoading(false);
     setActiveDatabase(null);
     setDbEntryView({});
     setCreateDbOpen(false);
@@ -856,37 +854,34 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const next = Number(res.headers.get("X-Databases-Next-Offset") ?? offset + items.length);
     return { items, hasMore, nextOffset: Number.isFinite(next) ? next : offset + items.length };
   }
-  async function loadMoreDatabases() {
+  async function loadDatabases(cursor: typeof databaseCursor = null) {
     const wsId = workspaceIdRef.current;
-    if (!wsId || databasesNextOffset === null || databasesLoadingMore) return;
     const epoch = clearEpoch.current;
-    const seq = ++dbListSeq.current;
-    setDatabasesLoadingMore(true);
+    // Only a replacement starts a generation. An append belongs to the displayed page.
+    if (cursor && (!wsId || databasesLoading || cursor.seq !== dbListSeq.current)) return;
+    const seq = cursor?.seq ?? ++dbListSeq.current;
+    const current = () =>
+      seq === dbListSeq.current && epoch === clearEpoch.current && wsId === workspaceIdRef.current;
+    setDatabasesLoading(true);
     try {
-      const page = await fetchDatabasePage(wsId, databasesNextOffset, currentLanguage());
-      if (
-        seq !== dbListSeq.current ||
-        epoch !== clearEpoch.current ||
-        wsId !== workspaceIdRef.current
-      )
-        return;
+      const page = await fetchDatabasePage(wsId ?? "", cursor?.offset ?? 0, currentLanguage());
+      if (!current()) return;
       setDatabases((list) => {
+        if (!cursor) return page.items;
         const seen = new Set(list.map((item) => item.id));
         return [...list, ...page.items.filter((item) => !seen.has(item.id))];
       });
       setDatabasesError(null);
-      setDatabasesHasMore(page.hasMore);
-      setDatabasesNextOffset(page.hasMore ? page.nextOffset : null);
+      setDatabaseCursor(page.hasMore ? { seq, offset: page.nextOffset } : null);
     } catch (err) {
-      if (
-        seq === dbListSeq.current &&
-        epoch === clearEpoch.current &&
-        wsId === workspaceIdRef.current
-      ) {
-        setDatabasesError(formatError(err));
+      if (!current()) return;
+      if (!cursor) {
+        setDatabases([]);
+        setDatabaseCursor(null);
       }
+      setDatabasesError(formatError(err));
     } finally {
-      if (epoch === clearEpoch.current) setDatabasesLoadingMore(false);
+      if (current()) setDatabasesLoading(false);
     }
   }
   function notesRefreshCurrent(seq: number, wsId: string | null, epoch: number) {
@@ -904,18 +899,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   async function refreshNotes(origin?: { workspaceId: string; clearEpoch: number }) {
     if (origin && !isWorkspaceOriginCurrent(origin)) return;
     setNotesRefreshBusy(true);
-    await settleNotesRead(api("/notes")).catch(() => {});
+    await readNotes().catch(() => {});
   }
-  async function settleNotesRead(read: Promise<NoteSummary[]>) {
+  async function readNotes() {
     const seq = ++notesRefreshSeq.current;
     const wsId = workspaceIdRef.current;
     const epoch = clearEpoch.current;
     try {
-      const list = await read;
+      const list = await api("/notes");
       if (notesRefreshCurrent(seq, wsId, epoch)) {
         setNotes(list);
         setNotesRefreshError(null);
       }
+      return list;
     } catch (error) {
       if (notesRefreshCurrent(seq, wsId, epoch)) setNotesRefreshError(formatError(error));
       throw error;
@@ -927,17 +923,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     // Navigation must not discard the shared list; only a cleared context may.
     const epoch = clearEpoch.current;
     const requestedWsId = workspaceIdRef.current;
-    const dbSeq = ++dbListSeq.current;
-    const coreRead = service.refresh();
-    const [core, wsList, sharedList, pluginList, dbResult] = await Promise.all([
-      coreRead,
+    const [core, wsList, sharedList, pluginList] = await Promise.all([
+      service.refresh(readNotes()),
       api("/workspaces").catch(() => [] as WorkspaceSummary[]),
       api("/shared-notes").catch(() => [] as SharedNoteSummary[]),
       api<InstalledPlugin[]>("/plugins/installed").catch(() => [] as InstalledPlugin[]),
-      fetchDatabasePage(requestedWsId ?? "", 0, currentLanguage())
-        .then((page) => ({ ok: true as const, page }))
-        .catch((error: unknown) => ({ ok: false as const, error: formatError(error) })),
-      settleNotesRead(coreRead.then(({ notes }) => notes)),
+      loadDatabases(),
     ]);
     const { notes, status, policy, jev } = core;
     if (epoch !== clearEpoch.current) return;
@@ -953,9 +944,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setSharedNotes([]);
       setDatabases([]);
       setDatabasesError(null);
-      setDatabasesHasMore(false);
-      setDatabasesNextOffset(null);
-      setDatabasesLoadingMore(false);
+      setDatabaseCursor(null);
+      setDatabasesLoading(false);
       setActiveDatabase(null);
       setDbEntryView({});
       setCreateDbOpen(false);
@@ -980,13 +970,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setWorkspaces(wsList);
     setSharedNotes(sharedList);
     setInstalledPlugins(pluginList);
-    if (dbSeq === dbListSeq.current) {
-      const page = dbResult.ok ? dbResult.page : null;
-      setDatabases(page?.items ?? []);
-      setDatabasesError(dbResult.ok ? null : dbResult.error);
-      setDatabasesHasMore(page?.hasMore ?? false);
-      setDatabasesNextOffset(page?.hasMore ? page.nextOffset : null);
-    }
     if (active) {
       if (workspaceIdRef.current !== active.id) {
         workspaceIdRef.current = active.id;
@@ -1409,7 +1392,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       const epoch = contextEpoch.current;
       const id = state.current.note?.id;
       try {
-        const [status] = await Promise.all([api("/status"), settleNotesRead(api("/notes"))]);
+        const [status] = await Promise.all([api("/status"), readNotes()]);
         if (epoch !== contextEpoch.current) return;
         const detail = id
           ? await Promise.all([
@@ -3093,7 +3076,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       body: { ...payload, create_pages: true, lang: lang === "en" ? "en" : "ko" },
     });
     if (wsId !== workspaceIdRef.current || epoch !== clearEpoch.current) return;
-    dbListSeq.current++;
+    const seq = ++dbListSeq.current;
+    setDatabaseCursor((cursor) => cursor && { ...cursor, seq });
+    setDatabasesLoading(false);
     setDatabases((list) => [created, ...list.filter((item) => item.id !== created.id)]);
     setCreateDbOpen(false);
     notify(t("database.createdToast"));
@@ -3919,15 +3904,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     {!databases.length && !databasesError && (
                       <li className="pin-hint">{t("database.emptySidebar")}</li>
                     )}
-                    {databasesHasMore && (
+                    {databaseCursor && (
                       <li>
                         <button
                           type="button"
                           className="db-sidebar-load-more"
-                          disabled={databasesLoadingMore}
-                          onClick={() => void loadMoreDatabases()}
+                          disabled={databasesLoading}
+                          onClick={() => void loadDatabases(databaseCursor)}
                         >
-                          {databasesLoadingMore ? t("database.loading") : t("database.loadMore")}
+                          {databasesLoading ? t("database.loading") : t("database.loadMore")}
                         </button>
                       </li>
                     )}
