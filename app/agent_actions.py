@@ -5,12 +5,10 @@ import asyncio
 import hashlib
 import hmac
 import json
-import math
 import re
 import secrets
 import unicodedata
-from datetime import date, datetime, timedelta, timezone
-from urllib.parse import urlsplit
+from datetime import datetime, timedelta, timezone
 from uuid import UUID
 
 from cryptography.fernet import InvalidToken
@@ -32,7 +30,6 @@ MAX_CIPHERTEXT_BYTES = 131072
 PROPOSAL_TTL = timedelta(minutes=15)
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 STAMP_RE = re.compile(r'^[0-9a-f]{64}$')
-DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 ISO_Z_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
 CREATE_KINDS = frozenset({'create_page', 'create_database', 'create_database_row'})
 PROPOSAL_KINDS = (
@@ -279,75 +276,6 @@ def _property_map(properties):
         mapping[item['id']] = item
         ordered.append(item)
     return mapping, ordered
-
-
-def _validate_cell_value(prop: dict, value):
-    ptype = prop['type']
-    options = prop.get('options') if ptype in ('select', 'multi_select') and isinstance(prop.get('options'), list) else []
-    option_values = {o.get('value') for o in options if isinstance(o, dict) and isinstance(o.get('value'), str)}
-    if ptype == 'checkbox':
-        if type(value) is not bool:
-            raise ValueError('Checkbox requires a real boolean')
-        return value
-    if ptype == 'number':
-        if type(value) is bool or not isinstance(value, (int, float)):
-            raise ValueError('Number requires a numeric value')
-        if isinstance(value, float) and not math.isfinite(value):
-            raise ValueError('Number must be finite')
-        return value
-    if ptype == 'multi_select':
-        if not isinstance(value, list) or len(value) > 20:
-            raise ValueError('Invalid multi_select value')
-        out = []
-        for item in value:
-            if not isinstance(item, str) or len(item) > 60:
-                raise ValueError('Invalid multi_select item')
-            _reject_label_chars(item)
-            if '\x00' in item or item != item.strip() or not item:
-                raise ValueError('Invalid multi_select item')
-            if item in out:
-                raise ValueError('Duplicate multi_select value')
-            if option_values and item not in option_values:
-                raise ValueError('Unknown select option')
-            out.append(item)
-        return out
-    if not isinstance(value, str):
-        raise ValueError('Value requires a string')
-    if len(value) > 300:
-        raise ValueError('Value is too long')
-    try:
-        value.encode('utf-8')
-    except UnicodeEncodeError:
-        raise ValueError('Invalid value') from None
-    if '\x00' in value or value != value.strip() or not value:
-        raise ValueError('Invalid value')
-    if ptype == 'date':
-        if not DATE_RE.fullmatch(value):
-            raise ValueError('Invalid date')
-        try:
-            date.fromisoformat(value)
-        except ValueError:
-            raise ValueError('Invalid date') from None
-        return value
-    if ptype == 'url':
-        if any(ch.isspace() or ord(ch) < 32 for ch in value):
-            raise ValueError('Invalid url')
-        try:
-            parsed = urlsplit(value)
-            _ = parsed.port
-        except ValueError:
-            raise ValueError('Invalid url') from None
-        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc or not parsed.hostname:
-            raise ValueError('Invalid url')
-        if parsed.username is not None or parsed.password is not None or '@' in parsed.netloc:
-            raise ValueError('Invalid url')
-        return value
-    if ptype == 'select':
-        if option_values and value not in option_values:
-            raise ValueError('Unknown select option')
-        _reject_label_chars(value)
-        return value
-    return value
 
 
 def _merge_row_cells(properties: list[dict], cells, *, create: bool, old_values=None) -> dict:

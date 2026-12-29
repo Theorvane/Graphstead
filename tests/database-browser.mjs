@@ -505,6 +505,7 @@ function createFixture(options = {}) {
         visible_properties: visible,
         widths,
         filters: clone(raw.filters || []),
+        filter_match: raw.filter_match === "or" ? "or" : "and",
         sorts: clone(raw.sorts || []),
         group_by: raw.group_by || null,
         date_property_id: raw.date_property_id || null,

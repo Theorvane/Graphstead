@@ -582,9 +582,11 @@ function TitleEditor({
     onDraftChange?.(row.title);
   }, [row.title, dirty]);
 
-  async function performCommit(rawTitle = draft): Promise<boolean> {
+  async function performCommit(rawTitle = draft, force = false): Promise<boolean> {
     if (!canEdit) return true;
-    if (!dirty && queuedDraftRef.current === null && inFlightTitleRef.current === null) return true;
+    if (!force && !dirty && queuedDraftRef.current === null && inFlightTitleRef.current === null) {
+      return true;
+    }
     const title = rawTitle.trim();
     if (!title) {
       setStatus("rejected");
@@ -592,6 +594,7 @@ function TitleEditor({
       return false;
     }
     if (
+      !force &&
       title === row.title &&
       queuedDraftRef.current === null &&
       inFlightTitleRef.current === null
@@ -632,7 +635,7 @@ function TitleEditor({
         const nextTitle = queuedDraftRef.current;
         if (nextTitle === null) return true;
         queuedDraftRef.current = null;
-        return performCommit(nextTitle);
+        return performCommit(nextTitle, true);
       });
     }
     const pending = performCommit(latestDraftRef.current).finally(() => {
@@ -1574,6 +1577,7 @@ export function DatabaseView({
   const [resetToken, setResetToken] = useState(0);
   const rowQueuesRef = useRef<Map<string, Promise<MutationResult>>>(new Map());
   const [titleDraft, setTitleDraft] = useState(database.name);
+  const titleDraftRef = useRef(database.name);
   const [titleDirty, setTitleDirty] = useState(false);
   const [titleStatus, setTitleStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
   const [titleError, setTitleError] = useState<string | null>(null);
@@ -1648,9 +1652,13 @@ export function DatabaseView({
   }, [database.views, database.default_view_id, viewsDirty, initialViewId]);
 
   useEffect(() => {
-    if (!titleDirty) setTitleDraft(database.name);
+    if (!titleDirty) {
+      titleDraftRef.current = database.name;
+      setTitleDraft(database.name);
+    }
   }, [database.name, titleDirty]);
   useEffect(() => {
+    titleDraftRef.current = database.name;
     setTitleDraft(database.name);
     setTitleDirty(false);
     setTitleStatus("idle");
@@ -1662,9 +1670,18 @@ export function DatabaseView({
     const handle = window.setTimeout(() => {
       setSearchQ(searchInput.trim());
       setPage(1);
+      setUndatedPage(1);
     }, 200);
     return () => window.clearTimeout(handle);
   }, [searchInput, searchComposing]);
+
+  const filterResetKey = JSON.stringify({
+    filters: activeView?.filters ?? [],
+    filterMatch,
+  });
+  useEffect(() => {
+    setUndatedPage(1);
+  }, [searchQ, activeViewId, activeView?.date_property_id, filterResetKey]);
 
   function applyFresh(fresh: DatabaseDetail) {
     latestRef.current.rev = Math.max(latestRef.current.rev, fresh.database.rev);
@@ -1672,6 +1689,13 @@ export function DatabaseView({
       latestRef.current.content_rev,
       fresh.database.content_rev,
     );
+    if (viewsBaseRevRef.current && fresh.database.rev === viewsBaseRevRef.current.rev) {
+      // Reconcile content_rev after our own local row edit without advancing view schema rev.
+      viewsBaseRevRef.current.content_rev = Math.max(
+        viewsBaseRevRef.current.content_rev,
+        fresh.database.content_rev,
+      );
+    }
     for (const row of fresh.rows) latestRef.current.rows.set(row.id, row);
   }
 
@@ -1916,8 +1940,10 @@ export function DatabaseView({
       });
     });
     if (result.ok) {
-      setTitleDirty(false);
-      setTitleStatus("saved");
+      if (titleDraftRef.current.trim() === name) {
+        setTitleDirty(false);
+        setTitleStatus("saved");
+      }
     } else {
       setTitleStatus("rejected");
       setTitleError(result.message || t("errors.requestFailed"));
@@ -3212,6 +3238,7 @@ export function DatabaseView({
               value={titleDraft}
               disabled={!canEdit}
               onChange={(e) => {
+                titleDraftRef.current = e.target.value;
                 setTitleDraft(e.target.value);
                 setTitleDirty(true);
                 setTitleStatus("idle");
@@ -3338,6 +3365,7 @@ export function DatabaseView({
                   viewsBaseRevRef.current = null;
                   setViewsDirty(false);
                   setResetToken((n) => n + 1);
+                  titleDraftRef.current = database.name;
                   setTitleDraft(database.name);
                   setTitleDirty(false);
                   setTitleStatus("idle");
@@ -3366,6 +3394,7 @@ export function DatabaseView({
                   viewsBaseRevRef.current = null;
                   setViewsDirty(false);
                   setResetToken((n) => n + 1);
+                  titleDraftRef.current = database.name;
                   setTitleDraft(database.name);
                   setTitleDirty(false);
                   setTitleStatus("idle");
