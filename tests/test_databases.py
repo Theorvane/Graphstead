@@ -52,6 +52,67 @@ class DatabaseValidationTests(unittest.TestCase):
         )
         self.assertEqual(props[0]["options"][0]["value"], "In progress, review")
 
+    def test_tasks_templates_include_multi_select_tags(self):
+        for lang, catalog, tag_name in (("ko", STARTER_TEMPLATES, "태그"), ("en", STARTER_TEMPLATES_EN, "Tags")):
+            tpl = catalog["tasks"]
+            props = validate_properties(tpl["properties"])
+            by_id = {p["id"]: p for p in props}
+            self.assertTrue({"status", "priority", "due", "tags", "owner", "done"} <= set(by_id), msg=lang)
+            tags = by_id["tags"]
+            self.assertEqual(tags["name"], tag_name)
+            self.assertEqual(tags["type"], "multi_select")
+            self.assertGreaterEqual(len(tags["options"]), 2)
+            for row in tpl["sample_rows"]:
+                vals = validate_row_values(row["values"], props)
+                if "tags" in row["values"]:
+                    self.assertEqual(vals["tags"], row["values"]["tags"])
+                    self.assertLessEqual(len(vals["tags"]), 20)
+
+    def test_multi_select_lossless_bounds_and_option_validation(self):
+        props = validate_properties(
+            [
+                {
+                    "id": "tags",
+                    "name": "Tags",
+                    "type": "multi_select",
+                    "options": [
+                        {"value": "In progress, review", "color": "blue"},
+                        {"value": "RAG", "color": "purple"},
+                    ],
+                },
+                {"id": "labels", "name": "Labels", "type": "multi_select", "options": []},
+            ]
+        )
+        self.assertEqual(
+            validate_row_values({"tags": ["In progress, review", "RAG"]}, props),
+            {"tags": ["In progress, review", "RAG"]},
+        )
+        self.assertEqual(validate_row_values({"tags": []}, props), {"tags": []})
+        twenty = [f"t{i}" for i in range(20)]
+        self.assertEqual(validate_row_values({"labels": twenty}, props), {"labels": twenty})
+        bad_values = [
+            {"labels": twenty + ["t20"]},
+            {"labels": ["a\x00b"]},
+            {"labels": ["x" * 61]},
+            {"labels": ["line\nbreak"]},
+            {"labels": ["dup", "dup"]},
+            {"labels": "not-a-list"},
+            {"tags": ["In progress"]},
+            {"tags": ["In progress, review", "In progress, review"]},
+        ]
+        for patch in bad_values:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                validate_row_values(patch, props)
+        for options in (
+            [{"value": "a\x00b", "color": "gray"}],
+            [{"value": "x" * 61, "color": "gray"}],
+            [{"value": "bad\nvalue", "color": "gray"}],
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                validate_properties(
+                    [{"id": "t", "name": "T", "type": "multi_select", "options": options}]
+                )
+
     def test_validate_row_values_is_strict_and_lossless(self):
         props = validate_properties(
             [
