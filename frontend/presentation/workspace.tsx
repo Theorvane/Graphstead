@@ -113,6 +113,7 @@ import { currentLanguage, setLanguage, type Language } from "./i18n";
 import { createWorkspaceService } from "../application/workspace-service";
 import { initialEditorState, editorReducer } from "../domain/editor-state";
 import { canClearDirty, emptyHistory, recordEdit } from "../domain/document";
+const EDITOR_SURFACE_STORAGE_KEY = "graphstead-editor-surface-v1";
 function Icon({ name }: { name: string }) {
   return <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon(name) }} />;
 }
@@ -491,7 +492,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [searchMode, setSearchMode] = useState<SearchMode>("hybrid"),
     [searchRequest, setSearchRequest] = useState(0),
     [mode, setMode] = useState("block"),
-    [preview, setPreview] = useState(""),
+    [noteAccess, setNoteAccess] = useState<{
+      key: string;
+      state: "idle" | "loading" | "ready" | "error";
+      perms: NotePermissions | null;
+    }>({ key: "", state: "idle", perms: null }),
     [contextTab, setContextTab] = useState("agent"),
     [section, setSection] = useState(""),
     [toast, setToast] = useState(""),
@@ -590,6 +595,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
     source = useRef<HTMLTextAreaElement>(null),
+    canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
     pendingToc = useRef<{
       id: string | null | undefined;
@@ -664,11 +670,65 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }, [csrf, user?.id, workspaceId, agentSurfaceOpen, chatSessions.revalidate]);
   const [continuous, setContinuous] = useState(() => {
     try {
-      return localStorage.getItem("graphstead-continuous") === "true";
+      return localStorage.getItem(EDITOR_SURFACE_STORAGE_KEY) !== "legacy-rows";
     } catch {
-      return false;
+      return true;
     }
   });
+  const notePermissionKey =
+    csrf && user?.id && note?.id ? `${user.id}:${workspaceId ?? ""}:${note.id}` : "";
+  useEffect(() => {
+    if (!notePermissionKey || !note?.id) {
+      setNoteAccess({ key: "", state: "idle", perms: null });
+      return;
+    }
+    const noteId = note.id;
+    const key = notePermissionKey;
+    let disposed = false;
+    let controller = new AbortController();
+    setNoteAccess({ key, state: "loading", perms: null });
+    const load = async (ctrl: AbortController) => {
+      try {
+        const rawPerm = await api<unknown>(`/notes/${encodeURIComponent(noteId)}/permissions`, {
+          signal: ctrl.signal,
+        });
+        if (disposed || ctrl.signal.aborted) return;
+        const valid = validatePermissions(rawPerm, noteId);
+        if (!valid || !valid.read) {
+          setNoteAccess({ key, state: "error", perms: null });
+          return;
+        }
+        setNoteAccess({ key, state: "ready", perms: valid });
+      } catch (err) {
+        if (disposed || ctrl.signal.aborted) return;
+        if (accessFailure(err)) {
+          setNoteAccess({ key, state: "error", perms: null });
+          clearContext();
+          return;
+        }
+        setNoteAccess({ key, state: "error", perms: null });
+      }
+    };
+    void load(controller);
+    const refresh = () => {
+      if (disposed || document.visibilityState === "hidden") return;
+      const next = new AbortController();
+      controller = next;
+      void load(next);
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    const timer = setInterval(() => {
+      if (!document.hidden) refresh();
+    }, 15000);
+    return () => {
+      disposed = true;
+      controller.abort();
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+      clearInterval(timer);
+    };
+  }, [api, csrf, notePermissionKey, note?.id]);
   const Blocks = continuous ? ContinuousBlocks : RowBlocks;
   const [compactSettings, setCompactSettings] = useState(
     () => matchMedia("(max-width: 699px)").matches,
@@ -730,7 +790,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     clearEpoch.current++;
     setClearEpochNum((n) => n + 1);
     pendingToc.current = null;
-    setPreview("");
     setMode("block");
     setSearchOpen(false);
     state.current = { note: null, raw: "", dirty: false };
@@ -1168,7 +1227,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   function changeMode(value: string) {
     const current = window.wikiFlushBlock?.() ?? state.current.raw;
     if (current !== state.current.raw) setRaw(current);
-    setMode(value);
+    setMode(value === "source" ? "source" : "block");
+  }
+  function changeContinuous(next: boolean) {
+    const current = window.wikiFlushBlock?.() ?? state.current.raw;
+    if (current !== state.current.raw) setRaw(current);
+    setContinuous(next);
   }
   function focusTocSelection(): boolean {
     const pending = pendingToc.current;
@@ -1197,24 +1261,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     return true;
   }
   useEffect(() => {
-    if (!csrf || !note || mode === "block") return;
-    let cancelled = false;
-    const epoch = contextEpoch.current;
-    api<{ html: string }>("/preview", { method: "POST", body: { body: raw } })
-      .then((result) => {
-        if (!cancelled && epoch === contextEpoch.current) setPreview(result.html);
-      })
-      .catch((error) => {
-        if (!cancelled) notify(formatError(error));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [raw, note?.id, csrf, mode]);
-  useEffect(() => {
-    if (!jump.current || mode === "block") return;
+    if (!jump.current || !note) return;
     const epoch = contextEpoch.current,
-      id = note?.id,
+      id = note.id,
       anchor = jump.current;
     const frame = requestAnimationFrame(() => {
       if (
@@ -1249,10 +1298,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           );
           jump.current = null;
         }
-      } else if (preview && scrollToHeadingInBlocks({ anchor })) jump.current = null;
+      } else if (scrollToHeadingInBlocks({ anchor })) jump.current = null;
     });
     return () => cancelAnimationFrame(frame);
-  }, [mode, preview, note?.id]);
+  }, [mode, note, raw]);
   useEffect(() => {
     api("/setup/status")
       .then((s) => {
@@ -1285,7 +1334,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     try {
       localStorage.setItem("graphstead-font", pageFont);
       localStorage.setItem("graphstead-small-text", String(smallText));
-      localStorage.setItem("graphstead-continuous", String(continuous));
+      localStorage.setItem(EDITOR_SURFACE_STORAGE_KEY, continuous ? "unified" : "legacy-rows");
       localStorage.setItem("graphstead-full-width", String(fullWidth));
     } catch {}
   }, [pageFont, smallText, fullWidth, continuous]);
@@ -1383,7 +1432,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       manualNavDone.current = true;
       clearHistoryUrl();
       setHistoryTarget(null);
-      setPreview("");
       setNote(n);
       setSessionTabs((prev) => openSessionTab(prev, n.id));
       const isLocalOpen = n.workspace_id
@@ -1505,6 +1553,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     }
   }
   async function save() {
+    if (!canEditNoteRef.current) {
+      notify(t("errors.requestFailed"));
+      return;
+    }
     const s = state.current,
       flushed = window.wikiFlushBlock?.() ?? s.raw;
     if (!s.note) return;
@@ -2591,6 +2643,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const activeWorkspace = workspaces.find((w) => w.id === workspaceId) ?? workspaces[0] ?? null;
   const activeWorkspaceName = activeWorkspace?.name || t("sidebar.workspaceRoot");
   const canEditWorkspace = workspaceRole === "owner" || workspaceRole === "editor";
+  const canEditNote =
+    Boolean(csrf) &&
+    (note?.id
+      ? Boolean(
+          notePermissionKey &&
+            noteAccess.key === notePermissionKey &&
+            noteAccess.state === "ready" &&
+            noteAccess.perms?.read &&
+            noteAccess.perms?.write,
+        )
+      : Boolean(note) && canEditWorkspace);
+  canEditNoteRef.current = canEditNote;
   const rows = useMemo(() => pageRows(notes, filter, closedPages), [notes, filter, closedPages]);
   const ancestorNotes: NoteSummary[] = [],
     visitedParents = new Set<string>(note?.id ? [note.id] : []);
@@ -4925,10 +4989,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       <textarea
         id="m3-source"
         ref={source}
-        readOnly={!canEditWorkspace}
+        readOnly={!canEditNote}
+        aria-readonly={!canEditNote}
         spellCheck={false}
         value={raw.replace(/\r\n?/g, "\n")}
-        onChange={(event) => setRaw(MD.applyLf(raw, event.target.value))}
+        onChange={(event) => {
+          if (!canEditNoteRef.current) return;
+          setRaw(MD.applyLf(raw, event.target.value));
+        }}
       />
     </div>
   );
@@ -4937,23 +5005,28 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const hasCover = Boolean(note.cover);
     return (
       <header className={"page-heading" + (hasCover ? " has-cover" : "")}>
-        {note.icon && (
-          <IconPickerMenu
-            icon={note.icon}
-            onSelect={(icon) => void safe(() => updateMeta({ icon }))()}
-            trigger={
-              <button
-                type="button"
-                className={"page-hero-icon" + (hasCover ? " over-cover" : "")}
-                aria-label={t("notion.chooseIcon")}
-              >
-                <ContentIcon value={note.icon} />
-              </button>
-            }
-          />
-        )}
+        {note.icon &&
+          (canEditNote ? (
+            <IconPickerMenu
+              icon={note.icon}
+              onSelect={(icon) => void safe(() => updateMeta({ icon }))()}
+              trigger={
+                <button
+                  type="button"
+                  className={"page-hero-icon" + (hasCover ? " over-cover" : "")}
+                  aria-label={t("notion.chooseIcon")}
+                >
+                  <ContentIcon value={note.icon} />
+                </button>
+              }
+            />
+          ) : (
+            <span className={"page-hero-icon" + (hasCover ? " over-cover" : "")}>
+              <ContentIcon value={note.icon} />
+            </span>
+          ))}
         <div className="page-hover-controls">
-          {!note.icon && (
+          {canEditNote && !note.icon && (
             <IconPickerMenu
               icon={note.icon}
               onSelect={(icon) => void safe(() => updateMeta({ icon }))()}
@@ -4964,7 +5037,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               }
             />
           )}
-          {!hasCover && (
+          {canEditNote && !hasCover && (
             <button
               type="button"
               className="notion-ghost-btn"
@@ -4973,7 +5046,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               <Icon name="image" /> {t("notion.addCover")}
             </button>
           )}
-          {notes.length > 0 && (
+          {canEditNote && notes.length > 0 && (
             <button
               type="button"
               className="notion-ghost-btn"
@@ -5016,7 +5089,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               </Menu.Content>
             </Menu.Portal>
           </Menu.Root>
-          {pluginTemplates && canEditWorkspace && (
+          {pluginTemplates && canEditNote && (
             <Menu.Root>
               <Menu.Trigger type="button" className="notion-ghost-btn">
                 <Icon name="plugin" /> {t("plugins.insertTemplateAction")}
@@ -5045,9 +5118,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           rows={1}
           lang={note.title ? "" : undefined}
           aria-labelledby="page-title-label"
+          aria-readonly={!canEditNote}
+          readOnly={!canEditNote}
           placeholder={t("editor.untitledPlaceholder")}
           value={note.title}
           onChange={(e) => {
+            if (!canEditNoteRef.current) return;
             setNote({ ...note, title: e.target.value.replace(/[\r\n]+/g, " ") });
             setDirty(true);
           }}
@@ -5408,7 +5484,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   className="save"
                   onClick={safe(save)}
                   aria-label={t("topbar.savePageLabel")}
-                  disabled={!note || saving}
+                  disabled={!note || saving || !canEditNote}
                   data-dirty={dirty || conflict ? "true" : undefined}
                 >
                   <Icon
@@ -5664,7 +5740,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 <div className="scroll">
                   <PageCoverBanner
                     cover={note.cover}
-                    canEdit={canEditWorkspace}
+                    canEdit={canEditNote}
                     onChangeCover={(cover) => void safe(() => updateMeta({ cover }))()}
                   />
                   <div
@@ -5674,49 +5750,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     data-full-width={fullWidth ? "true" : undefined}
                   >
                     {pageHeading()}
-                    <div className="m3-editor-modes">
-                      <Segment
-                        value={mode}
-                        onChange={changeMode}
-                        label={lang === "ko" ? "편집 모드" : "Editing mode"}
-                        items={[
-                          ["block", lang === "ko" ? "편집기" : "Editor"],
-                          ["source", lang === "ko" ? "원문" : "Source"],
-                          ["split", lang === "ko" ? "분할" : "Split"],
-                          ["preview", lang === "ko" ? "미리보기" : "Preview"],
-                        ]}
-                      />
-                    </div>
-                    {mode === "block" ? (
+                    {mode === "source" ? (
+                      sourceEditor
+                    ) : (
                       <Blocks
                         key={note.id || "new"}
                         documentKey={note.id || "new"}
                         raw={raw}
                         setRaw={setRaw}
                         api={api}
+                        readOnly={!canEditNote}
                         onSection={setSection}
-                      />
-                    ) : mode === "source" ? (
-                      sourceEditor
-                    ) : mode === "split" ? (
-                      <div className="m3-source-split">
-                        {sourceEditor}
-                        <div
-                          className="md m3-preview"
-                          lang=""
-                          dangerouslySetInnerHTML={{ __html: preview }}
-                        />
-                      </div>
-                    ) : (
-                      <div
-                        className="md m3-preview"
-                        lang=""
-                        dangerouslySetInnerHTML={{ __html: preview }}
                       />
                     )}
                     <SubpageStrip
                       childrenNotes={childNotes}
-                      canEdit={canEditWorkspace}
+                      canEdit={canEditNote}
                       onOpen={safe(openNote)}
                       onAddSubpage={() => note.id && createSubpage(note.id)}
                     />
@@ -6438,7 +6487,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         fullWidth={fullWidth}
         onChangeFullWidth={setFullWidth}
         continuous={continuous}
-        onChangeContinuous={setContinuous}
+        onChangeContinuous={changeContinuous}
+        sourceMode={mode === "source"}
+        onChangeSource={(next) => changeMode(next ? "source" : "block")}
         moveShortcutVisible={moveShortcutSupported}
         initialFocusId={actionsTarget?.initialFocusId ?? null}
         onSelect={(actionId) => {

@@ -347,12 +347,14 @@ export function Blocks({
   setRaw,
   api,
   documentKey,
+  readOnly = false,
   onSection,
 }: {
   raw: string;
   setRaw: (value: string) => void;
   api: WikiClient;
   documentKey: string;
+  readOnly?: boolean;
   onSection?: (value: string) => void;
 }) {
   const empty = MD.parse(raw).length === 0;
@@ -378,12 +380,12 @@ export function Blocks({
   const rows = editingRows(blocks, selected === null ? null : range.current);
   useEffect(() => {
     const blank = MD.parse(raw).length === 0;
-    range.current = blank ? { start: anchor, end: anchor, sourceOnly: false } : null;
+    range.current = blank && !readOnly ? { start: anchor, end: anchor, sourceOnly: false } : null;
     activation.current.requested = false;
     activation.current.offset = null;
-    select(blank ? anchor : null);
+    select(blank && !readOnly ? anchor : null);
     setHtml([]);
-  }, [documentKey]);
+  }, [documentKey, readOnly]);
   useEffect(() => {
     let disposed = false;
     const timer = setTimeout(
@@ -418,13 +420,15 @@ export function Blocks({
     return next;
   }
   useEffect(() => {
+    if (readOnly) return;
     const flush = () => (reader.current ? patch(reader.current()) : rawRef.current);
     window.wikiFlushBlock = flush;
     return () => {
       if (window.wikiFlushBlock === flush) delete window.wikiFlushBlock;
     };
-  }, []);
+  }, [readOnly]);
   function edit(b: MarkdownBlock, offset: number | null = null) {
+    if (readOnly) return;
     if (selected === b.start) {
       activation.current.requested = true;
       const code =
@@ -448,6 +452,7 @@ export function Blocks({
     onSection?.(preceding ? MD.plain(raw.slice(preceding.start, preceding.end)) : "");
   }
   function insert(after?: MarkdownBlock) {
+    if (readOnly) return;
     let at: number | undefined;
     if (after) {
       const { index, current } = commandRows(after);
@@ -480,6 +485,7 @@ export function Blocks({
     select(start);
   }
   function finish() {
+    if (readOnly) return;
     if (reader.current) patch(reader.current());
     const start = range.current
       ? range.current.start + (range.current.separator?.length || 0)
@@ -502,6 +508,7 @@ export function Blocks({
     };
   }
   function move(b: MarkdownBlock, delta: number) {
+    if (readOnly) return;
     const { index: i, current } = commandRows(b, true);
     if (i < 0) return;
     const row = current[i];
@@ -521,6 +528,7 @@ export function Blocks({
     );
   }
   function remove(b: MarkdownBlock) {
+    if (readOnly) return;
     const { index, current } = commandRows(b);
     const row = current[index];
     if (!row) return;
@@ -581,11 +589,12 @@ export function Blocks({
         pointer.current = null;
       }}
       onClick={(event) => {
+        if (readOnly) return;
         if (event.target === event.currentTarget && !dragged.current && !hasSelection()) insert();
       }}
     >
       {rows.map((b, i) => {
-        const editing = selected === b.start,
+        const editing = !readOnly && selected === b.start,
           slice = raw.slice(b.start, editing ? (range.current?.end ?? b.end) : b.end),
           sourceOnly = editing ? range.current?.sourceOnly : !supported(b, raw);
         return (
@@ -597,7 +606,7 @@ export function Blocks({
                 }
                 data-t={b.type}
                 role="listitem"
-                tabIndex={0}
+                tabIndex={readOnly ? -1 : 0}
                 data-start={b.start}
                 onDragOver={(event) => {
                   if (dragRow.current === null) return;
@@ -618,6 +627,7 @@ export function Blocks({
                 }}
                 onClick={(event) => {
                   if (
+                    readOnly ||
                     !event.currentTarget.contains(event.target as Node) ||
                     dragged.current ||
                     hasSelection() ||
@@ -629,7 +639,7 @@ export function Blocks({
                   edit(b, clickedOffset(event));
                 }}
                 onKeyDown={(e) => {
-                  if (e.target !== e.currentTarget || isComposing(e)) return;
+                  if (readOnly || e.target !== e.currentTarget || isComposing(e)) return;
                   if (e.key === "Enter") {
                     e.preventDefault();
                     edit(b);
@@ -644,65 +654,67 @@ export function Blocks({
                   }
                 }}
               >
-                <div className="block-gutter" lang="en">
-                  <button
-                    type="button"
-                    className="block-add"
-                    aria-label="Add block below"
-                    title="Add block below"
-                    onClick={() => insert(b)}
-                  >
-                    <svg viewBox="0 0 24 24" aria-hidden="true">
-                      <path d="M12 5v14M5 12h14" />
-                    </svg>
-                  </button>
-                  <span
-                    className="block-handle"
-                    aria-hidden="true"
-                    title="Drag to move · Alt ↑↓ on a block to move with the keyboard"
-                    draggable={b.start !== b.end}
-                    onClick={(event) => event.stopPropagation()}
-                    onDragStart={(event) => {
-                      if (b.start === b.end) {
-                        event.preventDefault();
-                        return;
-                      }
-                      dragRow.current = i;
-                      event.dataTransfer.effectAllowed = "move";
-                      event.dataTransfer.setData("application/x-graphstead-block", documentKey);
-                      event.dataTransfer.setData("text/plain", "Graphstead block");
-                    }}
-                    onDragEnd={() => {
-                      dragRow.current = null;
-                      setDropIndex(null);
-                    }}
-                  >
-                    <svg viewBox="0 0 24 24" aria-hidden="true">
-                      <path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" />
-                    </svg>
-                  </span>
-                  <Menu.Root>
-                    <Menu.Trigger
-                      className="kind block-action-trigger"
-                      aria-label={(sourceOnly ? "Source" : kinds[b.type]) + " block actions"}
-                      title="Block actions"
+                {!readOnly && (
+                  <div className="block-gutter" lang="en">
+                    <button
+                      type="button"
+                      className="block-add"
+                      aria-label="Add block below"
+                      title="Add block below"
+                      onClick={() => insert(b)}
                     >
                       <svg viewBox="0 0 24 24" aria-hidden="true">
-                        <path d="M5 12h.01M12 12h.01M19 12h.01" />
+                        <path d="M12 5v14M5 12h14" />
                       </svg>
-                    </Menu.Trigger>
-                    <Menu.Portal>
-                      <Menu.Content
-                        className="pop block-actions"
-                        side="bottom"
-                        align="start"
-                        lang="en"
+                    </button>
+                    <span
+                      className="block-handle"
+                      aria-hidden="true"
+                      title="Drag to move · Alt ↑↓ on a block to move with the keyboard"
+                      draggable={b.start !== b.end}
+                      onClick={(event) => event.stopPropagation()}
+                      onDragStart={(event) => {
+                        if (b.start === b.end) {
+                          event.preventDefault();
+                          return;
+                        }
+                        dragRow.current = i;
+                        event.dataTransfer.effectAllowed = "move";
+                        event.dataTransfer.setData("application/x-graphstead-block", documentKey);
+                        event.dataTransfer.setData("text/plain", "Graphstead block");
+                      }}
+                      onDragEnd={() => {
+                        dragRow.current = null;
+                        setDropIndex(null);
+                      }}
+                    >
+                      <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" />
+                      </svg>
+                    </span>
+                    <Menu.Root>
+                      <Menu.Trigger
+                        className="kind block-action-trigger"
+                        aria-label={(sourceOnly ? "Source" : kinds[b.type]) + " block actions"}
+                        title="Block actions"
                       >
-                        {menuItems(b, Menu.Item)}
-                      </Menu.Content>
-                    </Menu.Portal>
-                  </Menu.Root>
-                </div>
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                          <path d="M5 12h.01M12 12h.01M19 12h.01" />
+                        </svg>
+                      </Menu.Trigger>
+                      <Menu.Portal>
+                        <Menu.Content
+                          className="pop block-actions"
+                          side="bottom"
+                          align="start"
+                          lang="en"
+                        >
+                          {menuItems(b, Menu.Item)}
+                        </Menu.Content>
+                      </Menu.Portal>
+                    </Menu.Root>
+                  </div>
+                )}
                 {editing ? (
                   sourceOnly ? (
                     <textarea
@@ -747,20 +759,24 @@ export function Blocks({
                 )}
               </div>
             </ContextMenu.Trigger>
-            <ContextMenu.Portal>
-              <ContextMenu.Content className="pop block-actions" lang="en">
-                {menuItems(b, ContextMenu.Item)}
-              </ContextMenu.Content>
-            </ContextMenu.Portal>
+            {!readOnly && (
+              <ContextMenu.Portal>
+                <ContextMenu.Content className="pop block-actions" lang="en">
+                  {menuItems(b, ContextMenu.Item)}
+                </ContextMenu.Content>
+              </ContextMenu.Portal>
+            )}
           </ContextMenu.Root>
         );
       })}
       <p className="vh" role="status" aria-live="polite" lang="en">
         {announcement}
       </p>
-      <button className="btn addblk" onClick={() => insert()}>
-        ＋ 블록 추가
-      </button>
+      {!readOnly && (
+        <button className="btn addblk" onClick={() => insert()}>
+          ＋ 블록 추가
+        </button>
+      )}
     </div>
   );
 }

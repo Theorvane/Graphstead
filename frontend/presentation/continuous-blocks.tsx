@@ -12,6 +12,16 @@ import {
   type DocumentSegment,
 } from "./block-session";
 import { Crepe, type CrepeLocale } from "@milkdown/crepe";
+import { editorViewCtx } from "@milkdown/kit/core";
+import { $inputRule } from "@milkdown/kit/utils";
+import { InputRule } from "@milkdown/kit/prose/inputrules";
+import { TextSelection } from "@milkdown/kit/prose/state";
+import { EditorView as CodeMirrorView } from "@codemirror/view";
+import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { tags } from "@lezer/highlight";
+import { flip, offset, shift, size } from "@floating-ui/dom";
+import { renderBlockMenu } from "./block-menu";
+import "./block-editor.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import "@milkdown/crepe/theme/common/style.css";
 import "@milkdown/crepe/theme/frame.css";
@@ -60,18 +70,62 @@ function isBlockKind(value: string): value is BlockKindKey {
 function unsafe(source: string) {
   return (
     source.includes("[[") ||
-    /\{[^\n]*\}|<\/?[A-Za-z]|^\s*(import|export)\s|!\[|^\s*\[[^\]]+\]:/m.test(source)
+    /\{[^\n]*\}|<\/?[A-Za-z]|^\s*(import|export)\s|!\[|^\s*\[[^\]]+\]:|^\s*>\s*\[![A-Z]+\]|^\s*:{3,}/m.test(
+      source,
+    )
   );
 }
 
 export function supported(block: MarkdownBlock, raw: string) {
+  if (block.type === "code") {
+    // Code contents are inert, including braces, HTML and wiki-like strings.
+    // Extended fence attributes and incomplete fences stay in source mode.
+    const source = raw.slice(block.start, block.end);
+    const fence = source.match(/^ {0,3}(`{3,}|~{3,})/);
+    return (
+      !!fence &&
+      /^[\w+.#-]*$/.test(block.lang ?? "") &&
+      new RegExp("\\n {0,3}" + fence[1][0] + "{" + fence[1].length + ",}\\s*$").test(source)
+    );
+  }
   return !["raw", "meta"].includes(block.type) && !unsafe(raw.slice(block.start, block.end));
+}
+
+/** Genuine gap in commonmark/GFM input rules: `[] ` (empty task box) at the
+ * start of a paragraph, plus `[ ] ` / `[x] ` when no list item wraps it yet. */
+function taskListShortcut() {
+  return $inputRule(
+    () =>
+      new InputRule(/^\[([ xX]?)\]\s$/, (state, match, start, end) => {
+        const $start = state.doc.resolve(start);
+        const checked = match[1]?.toLowerCase() === "x";
+        for (let depth = $start.depth; depth > 0; depth--) {
+          if ($start.node(depth).type.name !== "list_item") continue;
+          const itemPos = $start.before(depth);
+          const item = state.doc.nodeAt(itemPos);
+          if (!item || item.attrs.checked != null) return null;
+          return state.tr
+            .delete(start, end)
+            .setNodeMarkup(itemPos, undefined, { ...item.attrs, checked });
+        }
+        if ($start.depth !== 1 || start !== $start.start()) return null;
+        const bulletList = state.schema.nodes.bullet_list;
+        const listItem = state.schema.nodes.list_item;
+        const paragraph = state.schema.nodes.paragraph;
+        if (!bulletList || !listItem || !paragraph) return null;
+        const rest = $start.parent.content.cut(end - $start.start());
+        const item = listItem.create({ checked }, paragraph.create(null, rest));
+        const list = bulletList.create(null, item);
+        const tr = state.tr.replaceWith($start.before(), $start.after(), list);
+        return tr.setSelection(TextSelection.create(tr.doc, $start.before() + 3));
+      }),
+  );
 }
 
 interface SegmentHandle {
   read: () => string;
-  isDirty: () => boolean;
   focus: (edge?: "start" | "end") => void;
+  isComposing: () => boolean;
 }
 
 function placeCaretAtEdge(editor: HTMLElement, edge: "start" | "end") {
@@ -87,63 +141,125 @@ function placeCaretAtEdge(editor: HTMLElement, edge: "start" | "end") {
 
 function RichSegmentEditor({
   initialMarkdown,
+  lineEnding,
   crepeLocale,
   placeholder,
   ariaLabel,
   autoFocus,
+  readOnly,
+  segmentIndex,
+  segmentId,
   onChange,
   onHandle,
   onFocusSegment,
+  onCaretMoved,
 }: {
   initialMarkdown: string;
+  lineEnding: "\n" | "\r\n";
   crepeLocale: Partial<CrepeLocale>;
   placeholder: string;
   ariaLabel: string;
   autoFocus: boolean;
+  readOnly: boolean;
+  segmentIndex: number;
+  segmentId: string;
   onChange: (value: string) => void;
   onHandle: (handle: SegmentHandle | null) => void;
   onFocusSegment?: () => void;
+  onCaretMoved?: () => void;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const changeRef = useRef(onChange);
   const initialRef = useRef(initialMarkdown);
+  const templateRef = useRef(
+    /[\r\n]/.test(initialMarkdown)
+      ? initialMarkdown
+      : initialMarkdown + (lineEnding === "\r\n" ? "\r\n" : ""),
+  );
   const lastSyncedRef = useRef(initialMarkdown);
-  const dirtyRef = useRef(false);
   const composingRef = useRef(false);
+  const readOnlyRef = useRef(readOnly);
+  const caretRef = useRef(onCaretMoved);
   const crepeRef = useRef<Crepe | null>(null);
+  const [copyStatus, setCopyStatus] = useState("");
   changeRef.current = onChange;
+  readOnlyRef.current = readOnly;
+  caretRef.current = onCaretMoved;
 
   useEffect(() => {
     if (!root.current) return;
     let disposed = false;
     let ready = false;
+    let liveView: { composing: boolean } | null = null;
+
+    // Rich node views live inside the language-neutral document. Give their
+    // known English controls a local scope without assigning a language to data.
+    const scopeControls = () => {
+      root.current
+        ?.querySelectorAll<HTMLElement>(
+          "button, .milkdown-code-block .tools, .milkdown-code-block .language-picker",
+        )
+        .forEach((control) => {
+          control.lang = "en";
+        });
+      root.current
+        ?.querySelectorAll<HTMLElement>(".language-list [data-language]")
+        .forEach((option) => option.setAttribute("role", "option"));
+      const editable = !readOnlyRef.current;
+      root.current?.querySelectorAll<HTMLElement>(".cm-content").forEach((content) => {
+        const wanted = editable ? "true" : "false";
+        if (content.getAttribute("contenteditable") !== wanted)
+          content.setAttribute("contenteditable", wanted);
+        if (editable) content.removeAttribute("tabindex");
+        else content.setAttribute("tabindex", "-1");
+      });
+    };
+    const controlsObserver = new MutationObserver(scopeControls);
+    controlsObserver.observe(root.current, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["contenteditable"],
+    });
 
     // Crepe's slash menu listens on window capture. Register first so Korean/CJK IME
-    // composition keys cannot be mistaken for slash-menu commands.
+    // composition keys cannot be mistaken for slash-menu or shortcut commands.
     const guardComposition = (event: KeyboardEvent) => {
       if (
         root.current?.contains(event.target as Node) &&
         (composingRef.current || isComposing(event)) &&
-        ["Enter", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(event.key)
+        [
+          "Enter",
+          "Escape",
+          "ArrowUp",
+          "ArrowDown",
+          "ArrowLeft",
+          "ArrowRight",
+          "Home",
+          "End",
+          "Tab",
+        ].includes(event.key)
       ) {
         event.stopImmediatePropagation();
       }
     };
     window.addEventListener("keydown", guardComposition, true);
 
+    const styleNonce = document.querySelector<HTMLMetaElement>('meta[name="style-nonce"]')?.content;
     const instance = new Crepe({
       root: root.current,
       defaultValue: initialRef.current,
       preserveSource: true,
       ariaLabel,
       locale: crepeLocale,
+      tabIndent: false,
       exclude: ["Html", "Image"],
       features: {
         [Crepe.Feature.Mdx]: false,
         [Crepe.Feature.AI]: false,
         [Crepe.Feature.ImageBlock]: false,
         [Crepe.Feature.Latex]: false,
-        [Crepe.Feature.CodeMirror]: false,
+        [Crepe.Feature.CodeMirror]: true,
         [Crepe.Feature.TopBar]: false,
         [Crepe.Feature.BlockEdit]: true,
         [Crepe.Feature.Toolbar]: true,
@@ -153,12 +269,87 @@ function RichSegmentEditor({
         [Crepe.Feature.LinkTooltip]: true,
       },
       featureConfigs: {
+        [Crepe.Feature.BlockEdit]: {
+          renderMenu: renderBlockMenu,
+          slashMenu: {
+            floatingUIOptions: {
+              middleware: [
+                flip({
+                  boundary: root.current.closest(".scroll") ?? undefined,
+                  padding: 8,
+                }),
+                offset(10),
+                shift({
+                  boundary: root.current.closest(".scroll") ?? undefined,
+                  padding: 8,
+                }),
+                size({
+                  boundary: root.current.closest(".scroll") ?? undefined,
+                  padding: 8,
+                  apply({ availableHeight, elements }) {
+                    const list =
+                      elements.floating.querySelector<HTMLElement>(".block-command-list");
+                    if (list)
+                      list.style.maxHeight = `${Math.max(
+                        40,
+                        Math.min(
+                          350,
+                          availableHeight - (elements.floating.offsetHeight - list.offsetHeight),
+                        ),
+                      )}px`;
+                  },
+                }),
+              ],
+            },
+          },
+          textGroup: { label: "Text & structure" },
+          listGroup: { label: "Lists & tasks" },
+          advancedGroup: { label: "Code & data", image: null, math: null },
+        },
+        [Crepe.Feature.Toolbar]: {
+          boldLabel: "Bold",
+          italicLabel: "Italic",
+          codeLabel: "Inline code",
+          strikethroughLabel: "Strikethrough",
+          linkLabel: "Link",
+        },
+        [Crepe.Feature.CodeMirror]: {
+          onCopy: () => setCopyStatus("Code copied."),
+          theme: CodeMirrorView.theme({
+            "&": { backgroundColor: "var(--surface)", color: "var(--ink)" },
+            ".cm-content": { caretColor: "var(--ink)" },
+            ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--ink)" },
+            ".cm-gutters": {
+              backgroundColor: "var(--ground)",
+              color: "var(--ink-2)",
+              border: "none",
+            },
+            ".cm-activeLine, .cm-activeLineGutter": { backgroundColor: "var(--hover)" },
+            "&.cm-focused .cm-selectionBackground, .cm-selectionBackground": {
+              backgroundColor: "var(--out-soft)",
+            },
+          }),
+          extensions: [
+            ...(styleNonce ? [CodeMirrorView.cspNonce.of(styleNonce)] : []),
+            syntaxHighlighting(
+              HighlightStyle.define([
+                { tag: tags.keyword, color: "var(--tv-accent-soft-fg)", fontWeight: "600" },
+                { tag: [tags.number, tags.bool, tags.null], color: "var(--tv-accent-soft-fg)" },
+                { tag: [tags.string, tags.typeName], color: "var(--ink)", fontWeight: "500" },
+                { tag: tags.comment, color: "var(--ink-2)", fontStyle: "italic" },
+              ]),
+            ),
+          ],
+        },
+        [Crepe.Feature.Table]: { selectCellOnClick: false },
         [Crepe.Feature.Placeholder]: {
           text: placeholder,
           mode: "block",
         },
       },
     });
+    instance.setReadonly(readOnlyRef.current);
+    instance.editor.use(taskListShortcut());
     crepeRef.current = instance;
 
     const read = () => {
@@ -166,34 +357,63 @@ function RichSegmentEditor({
         .getMarkdown()
         .replace(/\r?\n$/, "")
         .replace(/\r\n?/g, "\n");
-      return MD.applyLf(initialRef.current, serialized);
+      return MD.applyLf(templateRef.current, serialized);
     };
 
-    instance.on((listener) =>
+    const sync = (force = false) => {
+      if (!ready || disposed || readOnlyRef.current) return;
+      if (!force && (composingRef.current || liveView?.composing)) return;
+      const next = read();
+      if (next === lastSyncedRef.current) return;
+      lastSyncedRef.current = next;
+      changeRef.current(next);
+    };
+
+    const onCompositionStart = () => {
+      composingRef.current = true;
+      root.current?.closest(".rich-segment")?.classList.add("is-composing");
+    };
+    const onCompositionEnd = () => {
+      composingRef.current = false;
+      root.current?.closest(".rich-segment")?.classList.remove("is-composing");
+      queueMicrotask(() => sync(true));
+    };
+    root.current.addEventListener("compositionstart", onCompositionStart, true);
+    root.current.addEventListener("compositionend", onCompositionEnd, true);
+
+    instance.on((listener) => {
       listener.markdownUpdated(() => {
         if (!ready || disposed) return;
-        const next = read();
-        if (next === lastSyncedRef.current) return;
-        dirtyRef.current = true;
-        lastSyncedRef.current = next;
-        changeRef.current(next);
-      }),
-    );
+        if (composingRef.current || liveView?.composing) return;
+        sync();
+      });
+      listener.selectionUpdated(() => {
+        if (disposed) return;
+        queueMicrotask(() => caretRef.current?.());
+      });
+    });
 
     instance.create().then(() => {
       ready = true;
       if (disposed) return;
+      instance.editor.action((ctx) => {
+        liveView = ctx.get(editorViewCtx);
+      });
+      instance.setReadonly(readOnlyRef.current);
+      scopeControls();
+      const editor = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+      if (editor) editor.lang = "";
       onHandle({
         read,
-        isDirty: () => dirtyRef.current,
+        isComposing: () => composingRef.current || Boolean(liveView?.composing),
         focus: (edge = "end") => {
-          const editor = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
-          if (editor) placeCaretAtEdge(editor, edge);
+          const target = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+          if (target) placeCaretAtEdge(target, edge);
         },
       });
-      if (autoFocus) {
-        const editor = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
-        if (editor) placeCaretAtEdge(editor, "end");
+      if (autoFocus && !readOnlyRef.current) {
+        const target = root.current?.querySelector<HTMLElement>('[contenteditable="true"]');
+        if (target) placeCaretAtEdge(target, "end");
       }
     });
 
@@ -202,6 +422,9 @@ function RichSegmentEditor({
       crepeRef.current = null;
       onHandle(null);
       window.removeEventListener("keydown", guardComposition, true);
+      root.current?.removeEventListener("compositionstart", onCompositionStart, true);
+      root.current?.removeEventListener("compositionend", onCompositionEnd, true);
+      controlsObserver.disconnect();
       instance.destroy();
     };
   }, []);
@@ -212,18 +435,31 @@ function RichSegmentEditor({
     if (editor) editor.setAttribute("aria-label", ariaLabel);
   }, [crepeLocale, ariaLabel]);
 
+  useEffect(() => {
+    crepeRef.current?.setReadonly(readOnly);
+    root.current?.querySelectorAll<HTMLElement>(".cm-content").forEach((content) => {
+      const wanted = readOnly ? "false" : "true";
+      if (content.getAttribute("contenteditable") !== wanted)
+        content.setAttribute("contenteditable", wanted);
+      if (readOnly) content.setAttribute("tabindex", "-1");
+      else content.removeAttribute("tabindex");
+    });
+  }, [readOnly]);
+
   return (
     <div
-      className="notion-segment rich-segment"
+      className="notion-segment rich-segment block-editor-session"
+      data-segment-id={segmentId}
+      data-segment-index={segmentIndex}
+      data-kind="rich"
+      data-readonly={readOnly ? "true" : undefined}
+      lang="en"
       onFocusCapture={() => onFocusSegment?.()}
-      onCompositionStartCapture={() => {
-        composingRef.current = true;
-      }}
-      onCompositionEndCapture={() => {
-        composingRef.current = false;
-      }}
     >
       <div ref={root} />
+      <span className="vh" role="status" aria-live="polite" lang="en">
+        {copyStatus}
+      </span>
     </div>
   );
 }
@@ -232,92 +468,112 @@ function RawSegmentBlock({
   slice,
   blockType,
   previewHtml,
+  readOnly,
+  segmentIndex,
+  segmentId,
+  onFocusSegment,
   onChange,
   onDelete,
 }: {
   slice: string;
   blockType?: string;
   previewHtml?: string;
+  readOnly: boolean;
+  segmentIndex: number;
+  segmentId: string;
+  onFocusSegment?: () => void;
   onChange: (next: string) => void;
   onDelete: () => void;
 }) {
   const { t } = useTranslation();
-  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(slice);
+  const composingRef = useRef(false);
+  const draftRef = useRef(slice);
   const label =
     blockType && isBlockKind(blockType) ? t(`blocks.kinds.${blockType}`) : t("blocks.kinds.raw");
 
+  useEffect(() => {
+    if (!composingRef.current) {
+      draftRef.current = slice;
+      setDraft(slice);
+    }
+  }, [slice]);
+
+  function commit(value: string) {
+    const next = MD.applyLf(slice, value);
+    draftRef.current = next;
+    setDraft(next);
+    if (next !== slice) onChange(next);
+  }
+
   return (
     <div
-      className={"notion-segment raw-segment" + (editing ? " editing" : "")}
+      className="notion-segment raw-segment"
       data-t={blockType || "raw"}
-      onClick={(event) => {
-        if (editing) return;
-        if ((event.target as Element).closest("a,button,textarea,input")) return;
-        setEditing(true);
-      }}
+      data-segment-id={segmentId}
+      data-segment-index={segmentIndex}
+      data-kind="raw"
+      data-readonly={readOnly ? "true" : undefined}
     >
       <div className="raw-segment-bar">
         <span className="raw-badge">{label}</span>
         <span className="raw-hint">{t("blocks.rawPreserved")}</span>
-        <div className="raw-actions">
-          <button
-            type="button"
-            className="btn raw-action-btn"
-            onClick={(event) => {
-              event.stopPropagation();
-              setEditing((prev) => !prev);
-            }}
-          >
-            {editing ? t("blocks.done") : t("blocks.edit")}
-          </button>
-          <Menu.Root>
-            <Menu.Trigger
-              type="button"
-              className="btn raw-action-btn"
-              aria-label={t("blocks.menuAriaLabel", { kind: label })}
-              onClick={(event) => event.stopPropagation()}
-            >
-              ⋯
-            </Menu.Trigger>
-            <Menu.Portal>
-              <Menu.Content className="pop" align="end">
-                <Menu.Item className="it" onSelect={() => setEditing(true)}>
-                  {t("blocks.edit")}
-                </Menu.Item>
-                <Menu.Item className="it del" onSelect={onDelete}>
-                  {t("blocks.deleteBlock")}
-                </Menu.Item>
-              </Menu.Content>
-            </Menu.Portal>
-          </Menu.Root>
-        </div>
+        {!readOnly && (
+          <div className="raw-actions">
+            <Menu.Root>
+              <Menu.Trigger
+                type="button"
+                className="btn raw-action-btn"
+                aria-label={t("blocks.menuAriaLabel", { kind: label })}
+              >
+                ⋯
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Content className="pop" align="end">
+                  <Menu.Item className="it del" onSelect={onDelete}>
+                    {t("blocks.deleteBlock")}
+                  </Menu.Item>
+                </Menu.Content>
+              </Menu.Portal>
+            </Menu.Root>
+          </div>
+        )}
       </div>
-      {editing ? (
-        <textarea
-          className="raw-textarea"
-          aria-label={t("blocks.rawTextareaLabel")}
-          value={slice}
-          rows={Math.max(2, slice.split(/\r?\n/).length)}
-          onChange={(e) => onChange(MD.applyLf(slice, e.target.value))}
-          onBlur={() => setEditing(false)}
-          onKeyDown={(e) => {
-            if (e.key === "Escape" && !isComposing(e)) {
-              e.preventDefault();
-              setEditing(false);
-            }
-          }}
-          autoFocus
-        />
-      ) : previewHtml && blockType !== "meta" && blockType !== "raw" ? (
-        <div
-          className="raw-preview"
-          data-block-body
-          dangerouslySetInnerHTML={{ __html: previewHtml }}
-        />
-      ) : (
+      {readOnly ? (
         <pre className="raw-code" data-block-body>
           {slice}
         </pre>
+      ) : (
+        <textarea
+          className="raw-textarea"
+          aria-label={t("blocks.rawTextareaLabel")}
+          value={draft}
+          rows={Math.max(2, slice.split(/\r?\n/).length)}
+          onFocus={() => onFocusSegment?.()}
+          onCompositionStart={() => {
+            composingRef.current = true;
+          }}
+          onCompositionEnd={(event) => {
+            composingRef.current = false;
+            commit(event.currentTarget.value);
+          }}
+          onChange={(event) => {
+            if (composingRef.current) {
+              draftRef.current = event.target.value;
+              setDraft(event.target.value);
+              return;
+            }
+            commit(event.target.value);
+          }}
+        />
+      )}
+      {previewHtml && blockType !== "meta" && blockType !== "raw" && (
+        <div
+          className="raw-preview"
+          data-block-body
+          lang=""
+          dangerouslySetInnerHTML={{ __html: previewHtml }}
+        />
       )}
     </div>
   );
@@ -328,23 +584,29 @@ export function Blocks({
   setRaw,
   api,
   documentKey,
+  readOnly = false,
   onSection,
 }: {
   raw: string;
   setRaw: (value: string) => void;
   api: WikiClient;
   documentKey: string;
+  readOnly?: boolean;
   onSection?: (value: string) => void;
 }) {
   const { t, i18n } = useTranslation();
   const [epoch, setEpoch] = useState(0);
   const rawRef = useRef(raw);
+  const readOnlyRef = useRef(readOnly);
+  readOnlyRef.current = readOnly;
   const segmentsRef = useRef<DocumentSegment[]>(
     buildSegments(raw, MD.parse(raw), supported, MD.eol(raw)),
   );
   const [segments, setSegments] = useState<DocumentSegment[]>(segmentsRef.current);
   const handlesRef = useRef(new Map<string, SegmentHandle>());
   const [rawPreviews, setRawPreviews] = useState<Record<string, string>>({});
+  const canvasRef = useRef<HTMLDivElement>(null);
+  const canvasComposingRef = useRef(false);
 
   const crepeLocale = useMemo<Partial<CrepeLocale>>(
     () => ({
@@ -444,6 +706,7 @@ export function Blocks({
   }, [rawSignature, documentKey, epoch]);
 
   function patchSegment(segmentId: string, text: string) {
+    if (readOnlyRef.current) return rawRef.current;
     const currentSegments = segmentsRef.current;
     const index = currentSegments.findIndex((s) => s.id === segmentId);
     if (index < 0) return rawRef.current;
@@ -460,6 +723,7 @@ export function Blocks({
   }
 
   function deleteSegment(segmentId: string) {
+    if (readOnlyRef.current) return;
     const currentSegments = segmentsRef.current;
     const index = currentSegments.findIndex((s) => s.id === segmentId);
     if (index < 0) return;
@@ -474,13 +738,13 @@ export function Blocks({
   }
 
   useEffect(() => {
+    if (readOnly) return;
     const flush = () => {
       for (const seg of [...segmentsRef.current]) {
         if (seg.kind !== "rich") continue;
         const handle = handlesRef.current.get(seg.id);
-        if (handle?.isDirty()) {
-          patchSegment(seg.id, handle.read());
-        }
+        if (!handle || handle.isComposing()) continue;
+        patchSegment(seg.id, handle.read());
       }
       return rawRef.current;
     };
@@ -488,29 +752,142 @@ export function Blocks({
     return () => {
       if (window.wikiFlushBlock === flush) delete window.wikiFlushBlock;
     };
-  }, []);
+  }, [readOnly]);
+
+  function reportSectionFromSelection() {
+    if (!onSection) return;
+    const selection = window.getSelection();
+    const canvas = canvasRef.current;
+    if (!selection || selection.rangeCount === 0 || !canvas) return;
+    const node = selection.anchorNode;
+    if (!node || !canvas.contains(node)) return;
+    const anchorEl = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+    if (!anchorEl) return;
+    const headings = [...canvas.querySelectorAll<HTMLElement>("h1,h2,h3,h4,h5,h6")].filter(
+      (heading) =>
+        !heading.closest(".milkdown-toolbar, .milkdown-slash-menu, .block-command-list, textarea"),
+    );
+    let active = "";
+    for (const heading of headings) {
+      if (
+        heading === anchorEl ||
+        heading.contains(anchorEl) ||
+        heading.compareDocumentPosition(anchorEl) & Node.DOCUMENT_POSITION_FOLLOWING
+      ) {
+        active = heading.textContent?.trim() ?? "";
+      } else {
+        break;
+      }
+    }
+    onSection(active);
+  }
+
+  function focusSegmentEdge(seg: DocumentSegment, edge: "start" | "end", column?: number) {
+    if (seg.kind === "rich") {
+      handlesRef.current.get(seg.id)?.focus(edge);
+      return;
+    }
+    const textarea = canvasRef.current?.querySelector<HTMLTextAreaElement>(
+      `[data-segment-id="${seg.id}"] textarea`,
+    );
+    if (!textarea) return;
+    textarea.focus();
+    const pos =
+      column === undefined
+        ? edge === "start"
+          ? 0
+          : textarea.value.length
+        : Math.max(0, Math.min(column, textarea.value.length));
+    textarea.setSelectionRange(pos, pos);
+  }
+
+  function moveAcrossSegments(event: React.KeyboardEvent<HTMLDivElement>) {
+    if (event.defaultPrevented) return;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
+    if (isComposing(event.nativeEvent) || canvasComposingRef.current) return;
+    const target = event.target as HTMLElement | null;
+    const segEl = target?.closest<HTMLElement>("[data-segment-index]");
+    if (!segEl) return;
+    const index = Number(segEl.dataset.segmentIndex);
+    const seg = segmentsRef.current[index];
+    if (!seg) return;
+    let boundary: "start" | "end" | null = null;
+    let column: number | undefined;
+    if (target instanceof HTMLTextAreaElement) {
+      if (target.selectionStart !== target.selectionEnd) return;
+      const caret = target.selectionStart;
+      const value = target.value;
+      const onFirstLine = !value.slice(0, caret).includes("\n");
+      const onLastLine = !value.slice(caret).includes("\n");
+      const lineStart = value.lastIndexOf("\n", caret - 1) + 1;
+      if (event.key === "ArrowLeft" && caret === 0) boundary = "start";
+      else if (event.key === "ArrowRight" && caret === value.length) boundary = "end";
+      else if (event.key === "ArrowUp" && onFirstLine) {
+        boundary = "start";
+        column = caret - lineStart;
+      } else if (event.key === "ArrowDown" && onLastLine) {
+        boundary = "end";
+        column = caret - lineStart;
+      } else return;
+    } else {
+      const editor = target?.closest<HTMLElement>('[contenteditable="true"]');
+      if (!editor) return;
+      const selection = window.getSelection();
+      if (!selection || !selection.isCollapsed || selection.rangeCount === 0) return;
+      const range = selection.getRangeAt(0);
+      if (!editor.contains(range.startContainer)) return;
+      const before = document.createRange();
+      before.selectNodeContents(editor);
+      before.setEnd(range.startContainer, range.startOffset);
+      const after = document.createRange();
+      after.selectNodeContents(editor);
+      after.setStart(range.endContainer, range.endOffset);
+      const atStart = before.toString().length === 0;
+      const atEnd = after.toString().length === 0;
+      if (event.key === "ArrowLeft" && atStart) boundary = "start";
+      else if (event.key === "ArrowRight" && atEnd) boundary = "end";
+      else if (event.key === "ArrowUp" && atStart) boundary = "start";
+      else if (event.key === "ArrowDown" && atEnd) boundary = "end";
+      else return;
+    }
+    if (!boundary) return;
+    const nextSeg = segmentsRef.current[index + (boundary === "start" ? -1 : 1)];
+    if (!nextSeg) return;
+    event.preventDefault();
+    focusSegmentEdge(nextSeg, boundary === "start" ? "end" : "start", column);
+  }
 
   const empty = !raw.trim();
-
-  function reportSection(segmentStart: number) {
-    if (!onSection) return;
-    const blocks = MD.parse(rawRef.current);
-    const preceding = blocks.filter((b) => b.start <= segmentStart && /^h/.test(b.type)).at(-1);
-    onSection(preceding ? MD.plain(rawRef.current.slice(preceding.start, preceding.end)) : "");
-  }
+  const sourceEol = MD.eol(raw);
 
   return (
     <div
+      ref={canvasRef}
       className={"md notion-canvas" + (empty ? " empty-document" : "")}
       id="blocks"
+      data-readonly={readOnly ? "true" : undefined}
       aria-label={t("blocks.listAriaLabel")}
+      onCompositionStartCapture={() => {
+        canvasComposingRef.current = true;
+      }}
+      onCompositionEndCapture={() => {
+        canvasComposingRef.current = false;
+      }}
+      onKeyDownCapture={moveAcrossSegments}
+      onFocusCapture={() => {
+        queueMicrotask(reportSectionFromSelection);
+      }}
+      onMouseUp={() => queueMicrotask(reportSectionFromSelection)}
+      onKeyUp={() => queueMicrotask(reportSectionFromSelection)}
       onClick={(event) => {
+        if (readOnly) return;
         if (event.target !== event.currentTarget) return;
         const lastRich = [...segmentsRef.current].reverse().find((s) => s.kind === "rich");
         if (lastRich) handlesRef.current.get(lastRich.id)?.focus("end");
       }}
     >
-      {segments.map((seg) => {
+      {segments.map((seg, index) => {
         const key = `${documentKey}:${epoch}:${seg.id}`;
         const slice = rawRef.current.slice(seg.start, seg.end);
         if (seg.kind === "rich") {
@@ -518,15 +895,26 @@ export function Blocks({
             seg.pending && seg.separator && slice.startsWith(seg.separator)
               ? slice.slice(seg.separator.length)
               : slice;
+          const lineEnding: "\n" | "\r\n" =
+            slice.includes("\r\n") || seg.separator?.includes("\r\n")
+              ? "\r\n"
+              : slice.includes("\n") || seg.separator === "\n"
+                ? "\n"
+                : sourceEol;
           return (
             <RichSegmentEditor
               key={key}
               initialMarkdown={initialMarkdown}
+              lineEnding={lineEnding}
               crepeLocale={crepeLocale}
               placeholder={t("blocks.placeholder")}
               ariaLabel={t("blocks.editorAriaLabel")}
               autoFocus={false}
-              onFocusSegment={() => reportSection(seg.start)}
+              readOnly={readOnly}
+              segmentIndex={index}
+              segmentId={seg.id}
+              onFocusSegment={() => queueMicrotask(reportSectionFromSelection)}
+              onCaretMoved={reportSectionFromSelection}
               onHandle={(handle) => {
                 if (handle) handlesRef.current.set(seg.id, handle);
                 else handlesRef.current.delete(seg.id);
@@ -541,6 +929,10 @@ export function Blocks({
             slice={slice}
             blockType={seg.blockType}
             previewHtml={rawPreviews[seg.id]}
+            readOnly={readOnly}
+            segmentIndex={index}
+            segmentId={seg.id}
+            onFocusSegment={() => queueMicrotask(reportSectionFromSelection)}
             onChange={(nextText) => patchSegment(seg.id, nextText)}
             onDelete={() => deleteSegment(seg.id)}
           />

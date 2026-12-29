@@ -87,6 +87,72 @@ test("pending insertion movement leaves its generated separator at the seam", ()
   }
 });
 
+test("pending trailing canvas retains its separator across repeated edits and clears exactly", () => {
+  const isSupported = (block, source) => !source.includes("[[");
+  for (const [source, eol] of [
+    ["[[x]]", "\n"],
+    ["[[x]]\r\n", "\r\n"],
+    ["[[x]]\r\n\r\n", "\r\n"],
+  ]) {
+    let raw = source;
+    let segments = buildSegments(raw, MD.parse(raw), isSupported, eol);
+    assert.equal(segments.length, 2);
+    assert.equal(segments[1].kind, "rich");
+    assert.equal(segments[1].pending, true);
+    const separator = segments[1].separator;
+    function edit(text) {
+      const seg = segments[1];
+      const replacement = seg.pending ? insertionText(text, seg.separator) : text;
+      raw = replaceSlice(raw, seg.start, seg.end, replacement);
+      segments = shiftSegmentsAfterEdit(segments, 1, replacement.length);
+      return raw;
+    }
+    assert.equal(edit("a"), source + (separator ?? "") + "a");
+    assert.equal(edit("ab"), source + (separator ?? "") + "ab");
+    assert.equal(edit("한글 입력"), source + (separator ?? "") + "한글 입력");
+    assert.equal(edit(""), source);
+    assert.equal(segments[1].start, source.length);
+    assert.equal(segments[1].end, source.length);
+    assert.equal(edit(""), source);
+  }
+});
+
+test("mixed-source roundtrip keeps frontmatter, CRLF, BOM and wiki slices exact", () => {
+  const isSupported = (block, source) =>
+    !["raw", "meta"].includes(block.type) && !source.slice(block.start, block.end).includes("[[");
+  const raw =
+    "\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n# Title\r\n\r\nBody\r\n\r\n[[Synthetic target|별]]\r\n";
+  const segments = buildSegments(raw, MD.parse(raw), isSupported, MD.eol(raw));
+  assert.deepEqual(
+    segments.map((s) => s.kind),
+    ["raw", "rich", "raw", "rich"],
+  );
+  let current = raw;
+  for (const replacement of ["# Title\r\n\r\nLonger body", "# Title\r\n\r\nBody"]) {
+    const seg = segments[1];
+    current = replaceSlice(current, seg.start, seg.end, replacement);
+    const next = shiftSegmentsAfterEdit(segments, 1, replacement.length);
+    assert.equal(current.slice(next[0].start, next[0].end), "---\r\nkind: synthetic\r\n---");
+    assert.equal(current.slice(next[1].start, next[1].end), replacement);
+    assert.equal(current.slice(next[2].start, next[2].end), "[[Synthetic target|별]]");
+    assert.equal(next[3].start, current.length);
+    segments.splice(0, segments.length, ...next);
+  }
+  assert.equal(current, raw);
+  // Clearing the pending trailing canvas restores the original mixed-source bytes.
+  const trailing = segments[3];
+  assert.equal(trailing.pending, true);
+  assert.equal(trailing.separator, "\r\n");
+  const replacement = insertionText("Tail", trailing.separator);
+  const added = replaceSlice(current, trailing.start, trailing.end, replacement);
+  const shifted = shiftSegmentsAfterEdit(segments, 3, replacement.length);
+  assert.equal(added, raw + replacement);
+  assert.equal(shifted[3].start, raw.length);
+  assert.equal(shifted[3].pending, true);
+  const cleared = replaceSlice(added, shifted[3].start, shifted[3].end, insertionText("", shifted[3].separator));
+  assert.equal(cleared, raw);
+});
+
 test("buildSegments merges contiguous rich blocks and isolates unsupported raw slices", () => {
   const isSupported = (b, source) =>
     !["raw", "meta"].includes(b.type) && !source.slice(b.start, b.end).includes("[[");
