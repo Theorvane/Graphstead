@@ -145,3 +145,36 @@ three regressions; the fixed helper passes them without dropping remote updates
 or discarding history. No mutation control is shipped or written into tracked
 production source. Same-reviewer exact-head COMMENT remains required; all partial
 C2/default-off and identity/persistence/presence/WSS gates remain unchanged.
+
+## Real Chromium verification
+
+`tests/collaboration-source-browser.mjs` bundles the real
+`collaboration-source.ts`, `collaboration-block-transactions.ts`,
+`collaboration-codec.ts` and `collaboration-lifecycle.ts` modules into a temporary
+loopback HTTP scratch directory and drives headless Chromium. It passes 56 checks
+across five scenarios (12 lossless Markdown slice/codec/undo checks, 13
+peer-preserving/undo-isolation checks, 12 microtask/macrotask lifecycle-fence
+checks, 8 two-page-context convergence checks and 4 fresh-state/missing-Playwright
+checks), plus four environment, one zero-page-error and two teardown checks.
+Coverage includes BOM/CRLF/combining-Unicode/CJK/Korean/frontmatter/wikilink/
+unsupported-Markdown slice fidelity and byte hashes, zero whole-note overwrite,
+reentrant peer admission with retained local undo/redo and no local-origin
+promotion, title/net-identical/read-set/observer/host-owned transaction controls,
+stale-generation stop/replace/revocation/factory-reentry/cleanup-failure fences,
+two independent browser contexts exchanging encoded Yjs updates (including
+same-point insertion and local-only undo), fresh post-reload state snapshots, and
+a missing-Playwright child run using an absent path inside the parent's private
+scratch directory that exits nonzero with no leftover temp dirs or browser
+processes; partial or probe runs fail closed unless the exact expected check
+counts are published. No production `frontend/` change was required.
+
+Tracking note: GitHub reports `#25` closed as completed on
+`2026-12-28T21:59:54Z`, while `#46` remains open. This verification does not
+establish the remaining server-derived identity/session-context lifecycle
+contract, live WSS/backend real-service acceptance, complete rich-block source
+mapping/renderer lifecycle, or C3 operational enablement gates; those outstanding
+gates still require maintainer tracking in the appropriate open issue or
+follow-up. `#46` remains open for the server-side awareness protocol, explicit
+opt-in consent UX, viewer policy, non-persistence proof and separate security
+review. No live backend, Docker, provider/model call, approval, merge, enablement
+or deployment was performed, and all C2 flags remain default-OFF.
