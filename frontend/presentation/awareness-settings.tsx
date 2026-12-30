@@ -9,12 +9,14 @@ export function AwarenessSettingsSection({
   settings,
   loading,
   onSaved,
+  onReconcile,
 }: {
   api: WikiClient;
   onNotify: (msg: string) => void;
   settings: AwarenessSettings | null;
   loading: boolean;
   onSaved: (next: AwarenessSettings) => AwarenessSettings | null;
+  onReconcile: () => void;
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
@@ -52,17 +54,20 @@ export function AwarenessSettingsSection({
         method: "PUT",
         body: { opt_out: optOut },
       });
-      if (!mountedRef.current) return;
       const savedNext = onSaved(next);
       if (!savedNext) {
+        onReconcile();
+        if (!mountedRef.current) return;
         setFailed(true);
         setResult(t("awareness.saveFailed"));
         return;
       }
+      onNotify(t("awareness.saved"));
+      if (!mountedRef.current) return;
       setOptOut(savedNext.opt_out);
       setResult(t("awareness.saved"));
-      onNotify(t("awareness.saved"));
     } catch {
+      onReconcile();
       if (!mountedRef.current) return;
       setFailed(true);
       setResult(t("awareness.saveFailed"));

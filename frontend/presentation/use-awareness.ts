@@ -426,6 +426,7 @@ export interface UseAwarenessSettingsOptions {
 export interface UseAwarenessSettingsResult extends AwarenessSettingsState {
   readonly refresh: () => Promise<AwarenessSettings | null>;
   readonly applySaved: (next: AwarenessSettings) => AwarenessSettings | null;
+  readonly reconcile: () => Promise<AwarenessSettings | null>;
 }
 
 /** Shared GET/PUT state for GET/PUT /api/settings/awareness. Refreshes on
@@ -449,26 +450,67 @@ export function useAwarenessSettings({
   keyRef.current = key;
   const seqRef = useRef(0);
   const channelRef = useRef<BroadcastChannel | null>(null);
+  const authoritativeRef = useRef<{
+    key: string;
+    resolved: boolean;
+    settings: AwarenessSettings | null;
+  }>({ key: "", resolved: false, settings: null });
+  const latestRequestRef = useRef<{
+    request: number;
+    key: string;
+    promise: Promise<AwarenessSettings | null>;
+  } | null>(null);
   const current =
     snapshot.key === key
       ? snapshot
       : { key, settings: null as AwarenessSettings | null, loaded: false, failed: false };
 
-  const load = useCallback(async (): Promise<AwarenessSettings | null> => {
+  const latestAuthoritative = useCallback(
+    async (activeKey: string, request: number): Promise<AwarenessSettings | null> => {
+      const latest = latestRequestRef.current;
+      if (latest && latest.key === activeKey && latest.request > request) {
+        try {
+          await latest.promise;
+        } catch {
+          // The latest read records its own fail-closed authoritative result.
+        }
+      }
+      if (keyRef.current !== activeKey) return null;
+      const authoritative = authoritativeRef.current;
+      return authoritative.key === activeKey && authoritative.resolved
+        ? authoritative.settings
+        : null;
+    },
+    [],
+  );
+
+  const load = useCallback((): Promise<AwarenessSettings | null> => {
     const activeKey = keyRef.current;
     const request = ++seqRef.current;
-    if (!activeKey) {
-      setSnapshot({ key: "", settings: null, loaded: false, failed: false });
-      return null;
-    }
-    try {
-      const raw = await api("/settings/awareness");
-      if (request !== seqRef.current || keyRef.current !== activeKey) return null;
-      const parsed = parseAwarenessSettings(raw);
-      if (!parsed) {
+    const promise = (async (): Promise<AwarenessSettings | null> => {
+      if (!activeKey) {
+        setSnapshot({ key: "", settings: null, loaded: false, failed: false });
+        return null;
+      }
+      let raw: unknown;
+      try {
+        raw = await api("/settings/awareness");
+      } catch {
+        if (keyRef.current !== activeKey) return null;
+        if (request !== seqRef.current) return latestAuthoritative(activeKey, request);
+        authoritativeRef.current = { key: activeKey, resolved: true, settings: null };
         setSnapshot({ key: activeKey, settings: null, loaded: true, failed: true });
         return null;
       }
+      if (keyRef.current !== activeKey) return null;
+      if (request !== seqRef.current) return latestAuthoritative(activeKey, request);
+      const parsed = parseAwarenessSettings(raw);
+      if (!parsed) {
+        authoritativeRef.current = { key: activeKey, resolved: true, settings: null };
+        setSnapshot({ key: activeKey, settings: null, loaded: true, failed: true });
+        return null;
+      }
+      authoritativeRef.current = { key: activeKey, resolved: true, settings: parsed };
       setSnapshot((previous) => {
         if (
           previous.key === activeKey &&
@@ -483,27 +525,29 @@ export function useAwarenessSettings({
         return { key: activeKey, settings: parsed, loaded: true, failed: false };
       });
       return parsed;
-    } catch {
-      if (request !== seqRef.current || keyRef.current !== activeKey) return null;
-      setSnapshot({ key: activeKey, settings: null, loaded: true, failed: true });
-      return null;
-    }
-  }, [api]);
+    })();
+    latestRequestRef.current = { request, key: activeKey, promise };
+    return promise;
+  }, [api, latestAuthoritative]);
 
   useEffect(() => {
     seqRef.current++;
+    authoritativeRef.current = { key, resolved: false, settings: null };
     if (!key) {
       setSnapshot({ key: "", settings: null, loaded: false, failed: false });
       return () => {
         seqRef.current++;
       };
     }
-    void load();
-    const onFocus = (): void => {
-      if (!document.hidden) void load();
+    const revalidate = (): void => {
+      if (document.hidden) return;
+      authoritativeRef.current = { key: keyRef.current, resolved: false, settings: null };
+      setSnapshot({ key: keyRef.current, settings: null, loaded: false, failed: false });
+      void load();
     };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onFocus);
+    void load();
+    window.addEventListener("focus", revalidate);
+    document.addEventListener("visibilitychange", revalidate);
     let channel: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== "undefined") {
       try {
@@ -512,7 +556,7 @@ export function useAwarenessSettings({
         channel.onmessage = (event: MessageEvent) => {
           if (!isPreferenceInvalidation(event.data)) return;
           // Preference-only invalidation: wipe shared state synchronously, then re-read.
-          seqRef.current++;
+          authoritativeRef.current = { key: keyRef.current, resolved: false, settings: null };
           setSnapshot({ key: keyRef.current, settings: null, loaded: false, failed: false });
           void load();
         };
@@ -522,8 +566,8 @@ export function useAwarenessSettings({
     }
     return () => {
       seqRef.current++;
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onFocus);
+      window.removeEventListener("focus", revalidate);
+      document.removeEventListener("visibilitychange", revalidate);
       if (channel) {
         if (channelRef.current === channel) channelRef.current = null;
         try {
@@ -539,11 +583,19 @@ export function useAwarenessSettings({
     const parsed = parseAwarenessSettings(next);
     if (!parsed) return null;
     seqRef.current++;
+    authoritativeRef.current = { key: keyRef.current, resolved: true, settings: parsed };
     setSnapshot({ key: keyRef.current, settings: parsed, loaded: true, failed: false });
     // Reuse the receiving channel as sender so this tab does not invalidate itself.
     postPreferenceInvalidation(channelRef.current);
     return parsed;
   }, []);
 
-  return { ...current, refresh: load, applySaved };
+  const reconcile = useCallback((): Promise<AwarenessSettings | null> => {
+    authoritativeRef.current = { key: keyRef.current, resolved: false, settings: null };
+    setSnapshot({ key: keyRef.current, settings: null, loaded: false, failed: false });
+    postPreferenceInvalidation(channelRef.current);
+    return load();
+  }, [load]);
+
+  return { ...current, refresh: load, applySaved, reconcile };
 }

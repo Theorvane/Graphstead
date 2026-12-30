@@ -61,6 +61,8 @@ function createHarness({
   role = "editor",
   write = true,
   settings = allowedSettings(),
+  username = OWNER_EMAIL,
+  displayName = OWNER_CHOSEN,
 } = {}) {
   const notes = new Map([
     [NOTE_A, noteRecord(NOTE_A, WORKSPACE, "Synthetic page A")],
@@ -74,10 +76,13 @@ function createHarness({
   ]);
   return {
     role,
+    username,
+    displayName,
     settings: { ...settings },
     notes,
     noteWrites,
     settingsGets: [],
+    putRequests: [],
     puts: [],
     connections: [],
     frames: [],
@@ -85,6 +90,7 @@ function createHarness({
     autoSnapshot: true,
     snapshotDelayMs: 10,
     getGates: new Map(),
+    putGates: new Map(),
     epoch: EPOCH,
   };
 }
@@ -119,8 +125,10 @@ async function attachHttpRoutes(page, h, label) {
       });
     }
     if (api === "/settings/awareness" && method === "GET") {
-      h.settingsGets.push({ label, at: Date.now() });
-      const gate = h.getGates.get(label);
+      const entry = { label, at: Date.now(), index: h.settingsGets.length };
+      h.settingsGets.push(entry);
+      let gate = h.getGates.get(label);
+      if (typeof gate === "function") gate = gate(entry);
       if (gate) await gate;
       try {
         return await route.fulfill({ json: h.settings });
@@ -137,9 +145,18 @@ async function attachHttpRoutes(page, h, label) {
       ) {
         return route.fulfill({ status: 400, json: { detail: "Invalid awareness settings request" } });
       }
+      const entry = { label, body, at: Date.now(), index: h.putRequests.length };
+      h.putRequests.push(entry);
+      let gate = h.putGates.get(label);
+      if (typeof gate === "function") gate = gate(entry);
+      if (gate) await gate;
       h.puts.push(body);
       h.settings = { ...h.settings, opt_out: body.opt_out };
-      return route.fulfill({ json: h.settings });
+      try {
+        return await route.fulfill({ json: h.settings });
+      } catch {
+        return;
+      }
     }
     const permMatch = api.match(/^\/notes\/([^/]+)\/permissions$/);
     if (permMatch && method === "GET") {
@@ -213,8 +230,8 @@ async function attachHttpRoutes(page, h, label) {
         role: h.role,
         user: {
           id: "synthetic-owner",
-          username: OWNER_EMAIL,
-          display_name: OWNER_CHOSEN,
+          username: h.username,
+          display_name: h.displayName,
           is_admin: false,
         },
       },
@@ -590,6 +607,147 @@ try {
     }
   }
 
+  // P1-1: login-derived display names are suppressed; a distinct chosen name publishes.
+  for (const identity of [
+    {
+      username: "synthetic-login",
+      displayName: "  Synthetic-Login  ",
+      forbidden: "synthetic-login",
+    },
+    {
+      username: "alice@example.invalid",
+      displayName: "ALICE",
+      forbidden: "alice",
+    },
+  ]) {
+    const h = createHarness(identity);
+    h.snapshotParticipants = [peerParticipant()];
+    const { page, errors } = await preparePage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      h,
+      label: `login-derived-${identity.username}`,
+    });
+    try {
+      await gotoNote(page);
+      await waitFor(() => h.connections.length === 1, "login-derived connection");
+      const conn = h.connections[0];
+      await waitFor(
+        () =>
+          conn.messages.some(
+            (frame) => frame.type === "awareness" && frame.state === "active",
+          ),
+        "login-derived active frame",
+      );
+      const active = conn.messages.find(
+        (frame) => frame.type === "awareness" && frame.state === "active",
+      );
+      assert.equal(Object.prototype.hasOwnProperty.call(active, "display_name"), false);
+      assert.equal(JSON.stringify(active).toLowerCase().includes(identity.forbidden), false);
+      assert.deepEqual(errors, []);
+      console.log("PASS login-derived display_name suppressed", identity.username);
+    } catch (error) {
+      console.error("FAIL login-derived display_name", identity.username, errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await page.close();
+    }
+  }
+
+  // P2-5: eight peers at 390px cap visible rows with +N and never intersect #note-title.
+  for (const theme of ["light", "dark"]) {
+    for (const lang of ["en", "ko"]) {
+      const h = createHarness();
+      h.snapshotParticipants = Array.from({ length: 8 }, (_, index) =>
+        peerParticipant({
+          handle: `ah_${String(index + 1).padStart(32, "0")}`,
+          color: ["teal", "coral", "amber", "cobalt", "plum", "olive", "crimson", "slate"][
+            index
+          ],
+          display_name:
+            index === 0
+              ? "Peer One Long Chosen Name"
+              : index === 1
+                ? "Peer Two Long Chosen Name"
+                : `Peer ${index + 1} Chosen`,
+          selection: index % 2 === 0 ? PEER_SELECTION : null,
+        }),
+      );
+      const { page, errors } = await preparePage(browser, {
+        width: 390,
+        height: 844,
+        theme,
+        lang,
+        h,
+        label: `peers-${theme}-${lang}`,
+      });
+      try {
+        await gotoNote(page);
+        await page.waitForFunction(
+          (aria) => {
+            const overlay = document.querySelector('[data-awareness-overlay="true"]');
+            return (
+              overlay?.getAttribute("aria-label") === aria &&
+              overlay.querySelectorAll(".awareness-presence-label").length === 2
+            );
+          },
+          localizedStatus(lang, "statusLive"),
+        );
+        const overflow = page.locator(".awareness-presence-overflow");
+        await overflow.waitFor();
+        assert.equal((await overflow.innerText()).trim(), "+6");
+        const geometry = await page.evaluate(() => {
+          const title = document.querySelector("#note-title");
+          const overlay = document.querySelector('[data-awareness-overlay="true"]');
+          const nodes = [
+            ...overlay.querySelectorAll(
+              ".awareness-presence-label, .awareness-presence-overflow",
+            ),
+          ];
+          const titleBox = title.getBoundingClientRect();
+          const boxes = nodes.map((node) => node.getBoundingClientRect());
+          const overlaps = boxes.filter(
+            (box) =>
+              !(
+                box.right <= titleBox.left ||
+                box.left >= titleBox.right ||
+                box.bottom <= titleBox.top ||
+                box.top >= titleBox.bottom
+              ),
+          ).length;
+          return {
+            overlaps,
+            nodes: nodes.length,
+            titleTop: titleBox.top,
+            maxLabelBottom: Math.max(...boxes.map((box) => box.bottom)),
+            htmlOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+            bodyOverflow: document.body.scrollWidth <= window.innerWidth,
+            boxesWithinViewport: boxes.every(
+              (box) => box.left >= -1 && box.right <= window.innerWidth + 1,
+            ),
+          };
+        });
+        assert.equal(geometry.nodes, 3);
+        assert.equal(geometry.overlaps, 0, JSON.stringify(geometry));
+        assert.equal(geometry.htmlOverflow, true);
+        assert.equal(geometry.bodyOverflow, true);
+        assert.equal(geometry.boxesWithinViewport, true);
+        await assertOverlayGeometry(page);
+        assert.deepEqual(errors, []);
+        console.log("PASS 8-peer 390 label cap", theme, lang);
+      } catch (error) {
+        console.error("FAIL 8-peer 390 label cap", theme, lang, errors, error);
+        process.exitCode = 1;
+        throw error;
+      } finally {
+        await page.close();
+      }
+    }
+  }
+
   // Default OFF: zero WebSocket attempts in both languages and viewports.
   for (const [width, height] of [
     [1440, 900],
@@ -813,6 +971,289 @@ try {
       throw error;
     } finally {
       await page.close();
+    }
+  }
+
+  // P2-3: focus revalidation suspends sends and clears presence until GET confirms.
+  {
+    const h = createHarness();
+    h.snapshotParticipants = [peerParticipant()];
+    const label = "focus-revalidate";
+    const { page, errors } = await preparePage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      h,
+      label,
+    });
+    try {
+      await gotoNote(page);
+      await waitFor(() => h.connections.length === 1, "focus revalidate connection");
+      await waitForLiveOverlay(page, "en");
+      const conn = h.connections[0];
+      await waitFor(
+        () =>
+          conn.messages.some(
+            (frame) => frame.type === "awareness" && frame.state === "active",
+          ),
+        "focus revalidate initial active frame",
+      );
+      let heldEntry = null;
+      let releaseFocus;
+      const focusGate = new Promise((resolve) => {
+        releaseFocus = resolve;
+      });
+      h.getGates.set(label, (entry) => {
+        if (heldEntry) return null;
+        heldEntry = entry;
+        return focusGate;
+      });
+      const focusAt = Date.now();
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await waitFor(() => heldEntry !== null, "focus GET held");
+      await page.waitForFunction(() => {
+        const overlay = document.querySelector('[data-awareness-overlay="true"]');
+        return (
+          overlay?.getAttribute("data-awareness-status") === "disabled" &&
+          overlay.querySelectorAll(".awareness-presence-label").length === 0
+        );
+      });
+      await waitFor(() => conn.closed, "socket closed during focus revalidation");
+      await page.waitForTimeout(10800);
+      const activeDuring = h.frames.filter(
+        ({ conn: source, frame, at }) =>
+          source === conn &&
+          at >= focusAt &&
+          frame.type === "awareness" &&
+          frame.state === "active",
+      );
+      assert.equal(activeDuring.length, 0, "heartbeat sent during pending focus refresh");
+      assert.equal(await page.locator(".awareness-presence-label").count(), 0);
+      assert.equal(h.connections.length, 1);
+      releaseFocus();
+      h.getGates.delete(label);
+      await waitFor(() => h.connections.length === 2, "reconnect after focus GET");
+      await waitForLiveOverlay(page, "en");
+      assert.deepEqual(errors, []);
+      console.log("PASS focus revalidation suspends presence");
+    } catch (error) {
+      console.error("FAIL focus revalidation", errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await page.close();
+    }
+  }
+
+  // P2-4: a superseded older reconnect GET must not disable a newer allowed read
+  // or revive a newer denied scope.
+  for (const newerDenied of [false, true]) {
+    const label = `reconnect-overlap-${newerDenied ? "denied" : "allowed"}`;
+    const h = createHarness();
+    h.snapshotParticipants = [peerParticipant()];
+    const { page, errors } = await preparePage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      h,
+      label,
+    });
+    try {
+      await gotoNote(page);
+      await waitFor(() => h.connections.length === 1, `${label} initial connection`);
+      await waitForLiveOverlay(page, "en");
+      const first = h.connections[0];
+      let heldEntry = null;
+      let releaseOlder;
+      const olderGate = new Promise((resolve) => {
+        releaseOlder = resolve;
+      });
+      let armGate = true;
+      h.getGates.set(label, (entry) => {
+        if (!armGate) return null;
+        armGate = false;
+        heldEntry = entry;
+        return olderGate;
+      });
+      await first.route.close();
+      await waitFor(() => heldEntry !== null, `${label} held reconnect GET`);
+      if (newerDenied) h.settings = allowedSettings({ opt_out: true });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      if (newerDenied) {
+        await page.waitForFunction(
+          (aria) =>
+            document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+            aria,
+          localizedStatus("en", "statusOptOut"),
+        );
+        assert.equal(h.connections.length, 1, `${label} denied focus opened a socket`);
+      } else {
+        await waitFor(
+          () => h.connections.length === 2,
+          `${label} newer allowed focus reconnected`,
+        );
+        await waitForLiveOverlay(page, "en");
+      }
+      // Simulate the delayed older response body still carrying allowed consent.
+      h.settings = allowedSettings();
+      releaseOlder();
+      await page.waitForTimeout(180);
+      if (newerDenied) {
+        await page.waitForFunction(
+          (aria) =>
+            document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+            aria,
+          localizedStatus("en", "statusOptOut"),
+        );
+        assert.equal(h.connections.length, 1, `${label} revived denied scope`);
+        assert.equal(await page.locator(".awareness-presence-label").count(), 0);
+      } else {
+        assert.equal(h.connections.length, 2, `${label} added a duplicate socket`);
+        await waitForLiveOverlay(page, "en");
+        await page.waitForFunction(
+          (aria) =>
+            document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+            aria,
+          localizedStatus("en", "statusLive"),
+        );
+      }
+      assert.deepEqual(errors, []);
+      console.log("PASS reconnect overlap", newerDenied ? "newer denied" : "newer allowed");
+    } catch (error) {
+      console.error("FAIL reconnect overlap", label, errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await page.close();
+    }
+  }
+
+  // P1-2: closing Settings while opt-out PUT is in flight still commits state,
+  // broadcasts invalidation, wipes peers and never emits a later heartbeat.
+  {
+    const context = await browser.newContext({
+      locale: "en-US",
+      viewport: { width: 1440, height: 900 },
+      colorScheme: "light",
+    });
+    const h = createHarness();
+    h.snapshotParticipants = [peerParticipant()];
+    const tabA = await preparePage(browser, {
+      theme: "light",
+      lang: "en",
+      h,
+      label: "unmount-A",
+      context,
+    });
+    const tabB = await preparePage(browser, {
+      theme: "light",
+      lang: "en",
+      h,
+      label: "unmount-B",
+      context,
+    });
+    try {
+      await gotoNote(tabA.page, NOTE_A);
+      await gotoNote(tabB.page, NOTE_A);
+      await waitFor(
+        () =>
+          h.connections.some((conn) => conn.label === "unmount-A") &&
+          h.connections.some((conn) => conn.label === "unmount-B"),
+        "unmount tabs connected",
+      );
+      await waitForLiveOverlay(tabA.page, "en");
+      await waitForLiveOverlay(tabB.page, "en");
+      const initialConnections = h.connections.length;
+      const bGetsBefore = h.settingsGets.filter((entry) => entry.label === "unmount-B").length;
+      const section = await openAwarenessSettings(tabA.page, 1440, "en");
+      const toggle = section.locator('[data-awareness-toggle="true"]');
+      await toggle.click();
+      assert.equal(await toggle.getAttribute("aria-checked"), "false");
+
+      let releasePut;
+      const putGate = new Promise((resolve) => {
+        releasePut = resolve;
+      });
+      h.putGates.set("unmount-A", putGate);
+      const responsePromise = tabA.page.waitForResponse(
+        (response) =>
+          response.url().endsWith("/api/settings/awareness") &&
+          response.request().method() === "PUT",
+      );
+      await section.locator('button[type="submit"]').click();
+      await waitFor(
+        () => h.putRequests.some((entry) => entry.label === "unmount-A"),
+        "held opt-out PUT request",
+      );
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const dialog = tabA.page.locator(".settings-dialog, .settings-dlg").first();
+        if (!(await dialog.isVisible().catch(() => false))) break;
+        await tabA.page.keyboard.press("Escape");
+        await tabA.page.waitForTimeout(30);
+      }
+      await tabA.page.locator(".settings-dialog, .settings-dlg").first().waitFor({
+        state: "hidden",
+      });
+      await tabA.page.waitForFunction(() => !document.querySelector(".awareness-settings"));
+
+      releasePut();
+      await responsePromise;
+      const optOutAt = Date.now();
+      assert.equal(h.settings.opt_out, true);
+      assert.deepEqual(h.puts.at(-1), { opt_out: true });
+      await tabA.page.waitForFunction(
+        (aria) =>
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+          aria,
+        localizedStatus("en", "statusOptOut"),
+      );
+      await tabB.page.waitForFunction(
+        (aria) =>
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+          aria,
+        localizedStatus("en", "statusOptOut"),
+      );
+      await waitFor(
+        async () =>
+          (await tabA.page.locator(".awareness-presence-label").count()) === 0 &&
+          (await tabB.page.locator(".awareness-presence-label").count()) === 0,
+        "peers wiped after closed-Settings save",
+      );
+      await waitFor(
+        () =>
+          h.settingsGets.filter((entry) => entry.label === "unmount-B").length > bGetsBefore,
+        "BroadcastChannel invalidation triggered tab B refresh",
+      );
+      await waitFor(
+        () =>
+          h.connections
+            .filter((conn) => conn.label === "unmount-A" || conn.label === "unmount-B")
+            .every((conn) => conn.closed),
+        "both sockets closed after closed-Settings save",
+      );
+      await tabA.page.waitForTimeout(10800);
+      const activeAfterSave = h.frames.filter(
+        ({ conn, frame, at }) =>
+          (conn.label === "unmount-A" || conn.label === "unmount-B") &&
+          at >= optOutAt &&
+          frame.type === "awareness" &&
+          frame.state === "active",
+      );
+      assert.equal(activeAfterSave.length, 0, "active frame sent after closed-Settings save");
+      assert.equal(h.connections.length, initialConnections);
+      assert.deepEqual(tabA.errors, []);
+      assert.deepEqual(tabB.errors, []);
+      console.log("PASS closed-Settings opt-out commit and invalidation");
+    } catch (error) {
+      console.error("FAIL closed-Settings opt-out", tabA.errors, tabB.errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await tabA.page.close();
+      await tabB.page.close();
+      await context.close();
     }
   }
 

@@ -337,6 +337,16 @@ function readShareTokenFromLocation(): string | null {
     return null;
   }
 }
+function chosenAwarenessDisplayName(user: UserProfile | null): string | null {
+  const displayName = typeof user?.display_name === "string" ? user.display_name.trim() : "";
+  if (!displayName) return null;
+  const username = typeof user?.username === "string" ? user.username.trim().toLowerCase() : "";
+  if (!username) return displayName;
+  const localPart = username.includes("@") ? username.slice(0, username.indexOf("@")).trim() : "";
+  const normalized = displayName.toLowerCase();
+  if (normalized === username || (localPart !== "" && normalized === localPart)) return null;
+  return displayName;
+}
 function scrollToHeadingInBlocks(target: { index?: number; text?: string; anchor?: string }) {
   const headingsEl = [
     ...document.querySelectorAll<HTMLElement>(
@@ -2824,7 +2834,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     noteId: awarenessNoteId,
     role: workspaceRole,
     writable: canEditNote,
-    displayName: user?.display_name ?? null,
+    displayName: chosenAwarenessDisplayName(user),
     allowInsecureLoopback:
       location.protocol === "http:" &&
       ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname),
@@ -6485,6 +6495,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 settings={awarenessSettings.settings}
                 loading={!awarenessSettings.loaded && !awarenessSettings.failed}
                 onSaved={awarenessSettings.applySaved}
+                onReconcile={() => void awarenessSettings.reconcile()}
               />
             </Tabs.Content>
 

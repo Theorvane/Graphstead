@@ -56,6 +56,7 @@ const COLOR_VALUES: Readonly<Record<AwarenessColor, string>> = {
   crimson: "#b8325a",
   slate: "#64748b",
 };
+const MAX_VISIBLE_LABELS = 2;
 
 function resolveStrings(input?: AwarenessOverlayStringsInput): AwarenessOverlayStrings {
   return {
@@ -99,6 +100,8 @@ export function AwarenessOverlay({
     color: isAwarenessColor(participant.color) ? participant.color : "slate",
   }));
   const statusText = strings.status[status] ?? strings.status.disabled;
+  const visibleRows = rows.slice(0, MAX_VISIBLE_LABELS);
+  const hiddenCount = rows.length - visibleRows.length;
   return (
     <div
       className={className ? `awareness-overlay ${className}` : "awareness-overlay"}
@@ -122,12 +125,16 @@ export function AwarenessOverlay({
           top: 0,
           right: 0,
           display: "flex",
-          flexWrap: "wrap",
+          flexWrap: "nowrap",
+          alignItems: "center",
+          justifyContent: "flex-end",
+          maxWidth: "100%",
+          minWidth: 0,
           gap: "0.25rem",
           pointerEvents: "none",
         }}
       >
-        {rows.map(({ participant, label, color }) => (
+        {visibleRows.map(({ participant, label, color }) => (
           <span
             key={participant.handle}
             className="awareness-presence-label"
@@ -152,6 +159,20 @@ export function AwarenessOverlay({
             ) : null}
           </span>
         ))}
+        {hiddenCount > 0 ? (
+          <span
+            className="awareness-presence-overflow"
+            data-awareness-overflow={hiddenCount}
+            style={{
+              fontSize: "0.75rem",
+              lineHeight: 1.4,
+              pointerEvents: "none",
+              userSelect: "none",
+            }}
+          >
+            +{hiddenCount}
+          </span>
+        ) : null}
       </div>
       {resolvePosition
         ? rows.map(({ participant, label, color }) => {
