@@ -1,5 +1,6 @@
 """Single durable latest-state consumer; external projections are retryable."""
 import random
+import threading
 import time
 import uuid
 from neo4j import unit_of_work
@@ -468,21 +469,24 @@ def _external_tick():
         return holder.get('note_id') is not None
 
 
+def _meeting_loop(cleanup):
+    # Separate single consumers: a blocked provider never owns the cleanup slot.
+    while True:
+        try:
+            if cleanup:
+                meetings_api.sweep_meetings(limit=25)
+                time.sleep(10)
+            elif not meetings_api.meeting_worker_tick(cleanup=False):
+                time.sleep(1)
+        except Exception:
+            time.sleep(3)
+
+
 def tick():
-    # One bounded meeting lane step; when no meeting work is due this does not
-    # alter normal indexing claims or order.
-    try:
-        meeting_handled = meetings_api.meeting_worker_tick()
-    except Exception:
-        meeting_handled = False
-    if _has_external_candidate():
-        handled = _external_tick()
-        if handled:
-            return True
-        return _local_tick() or bool(meeting_handled)
-    if _local_tick():
+    if _has_external_candidate() and _external_tick():
         return True
-    return bool(meeting_handled)
+    return _local_tick()
+
 
 if __name__ == '__main__':
     while True:
@@ -491,6 +495,8 @@ if __name__ == '__main__':
             break
         except Exception:
             time.sleep(5)
+    for cleanup in (True, False):
+        threading.Thread(target=_meeting_loop, args=(cleanup,), daemon=True).start()
     while True:
         try:
             if not tick():

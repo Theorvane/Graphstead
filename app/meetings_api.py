@@ -19,16 +19,18 @@ import re
 import secrets
 import socket
 import ssl
+import struct
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
 
+from botocore.config import Config
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from .access import AccessScope
+from .access import AccessScope, version
 from .domain.access import Principal
 from .infra.storage import db, s3
 from .llm.local_custody import (
@@ -218,10 +220,6 @@ def _env_enabled():
 def _require_env_enabled():
     if not _env_enabled():
         _fail(404, 'meetings_disabled')
-
-
-def _now_sql(c):
-    return c.execute('SELECT clock_timestamp() AS now').fetchone()['now']
 
 
 def _lock_shared(c):
@@ -854,11 +852,15 @@ def register_meetings_api(app, current, write_guard):
                 _fail(400, 'meeting_part_invalid')
             if content_length is not None and int(content_length) != len(raw):
                 _fail(400, 'meeting_part_invalid')
-            return await asyncio.to_thread(
-                _upload_part_sync, scope, mid, ordinal_int, raw,
+            # Shield the queued job too. Only its thread may scrub after handoff.
+            future = asyncio.get_running_loop().run_in_executor(
+                None, _upload_owned_part, scope, mid, ordinal_int, raw,
             )
+            raw = None
+            return await asyncio.shield(future)
         finally:
-            scrub_bytearray(raw)
+            if raw is not None:
+                scrub_bytearray(raw)
 
     @app.get('/api/meetings/{mid}')
     def get_meeting(mid: str, row=Depends(current)):
@@ -1042,6 +1044,13 @@ def register_meetings_api(app, current, write_guard):
 # Part upload and finalize helpers
 # ---------------------------------------------------------------------------
 
+def _upload_owned_part(scope, mid, ordinal, raw):
+    try:
+        return _upload_part_sync(scope, mid, ordinal, raw)
+    finally:
+        scrub_bytearray(raw)
+
+
 def _upload_part_sync(scope, mid, ordinal, raw):
     sha = hashlib.sha256(raw).hexdigest()
     length = len(raw)
@@ -1077,14 +1086,16 @@ def _upload_part_sync(scope, mid, ordinal, raw):
             _fail(409, 'meeting_part_conflict')
         if ordinal == 0 and not _magic_matches(recording['format'], raw):
             _fail(415, 'meeting_format_invalid')
-        total = c.execute(
-            '''SELECT coalesce(sum(bytes),0) AS n FROM meeting_parts
-               WHERE workspace_id=%s AND recording_id=%s
-                 AND cleanup_state IN ('active','pending_delete')''',
+        totals = c.execute(
+            '''SELECT coalesce(sum(bytes),0) AS n, coalesce(max(ordinal),-1)+1 AS next,
+                      bool_or(NOT attached) AS pending FROM meeting_parts
+               WHERE workspace_id=%s AND recording_id=%s''',
             (recording['workspace_id'], recording['id']),
-        ).fetchone()['n']
-        if int(total) + length > MAX_TOTAL_BYTES:
+        ).fetchone()
+        if int(totals['n']) + length > MAX_TOTAL_BYTES:
             _fail(413, 'meeting_too_large')
+        if ordinal != totals['next'] or totals['pending']:
+            _fail(409, 'meeting_parts_incomplete')
         object_key = _part_object_key(
             recording['workspace_id'], recording['id'], ordinal,
         )
@@ -1118,7 +1129,6 @@ def _upload_part_sync(scope, mid, ordinal, raw):
 
     encrypted_body = bytearray()
     key = None
-    write_attempted = False
     try:
         try:
             key = decrypt_secret(
@@ -1155,7 +1165,6 @@ def _upload_part_sync(scope, mid, ordinal, raw):
             )
             _fail(502, 'meeting_storage_failed')
         try:
-            write_attempted = True
             client = s3()
             client.put_object(
                 Bucket='wiki',
@@ -1231,17 +1240,13 @@ def _upload_part_sync(scope, mid, ordinal, raw):
                 'acknowledged': True,
                 'duplicate': False,
             }
-    except _RecordingChanged:
+    except Exception as exc:
         _drop_unattached_part(
             reservation['workspace_id'], reservation['recording_id'],
             ordinal, reservation['object_key'], enqueue_ledger=True,
         )
-        _fail(409, 'meeting_recording_changed')
-    except HTTPException:
-        _drop_unattached_part(
-            reservation['workspace_id'], reservation['recording_id'],
-            ordinal, reservation['object_key'], enqueue_ledger=True,
-        )
+        if isinstance(exc, _RecordingChanged):
+            _fail(409, 'meeting_recording_changed')
         raise
 
 
@@ -1256,9 +1261,156 @@ def _drop_unattached_part(workspace_id, recording_id, ordinal, object_key, *, en
         if enqueue_ledger:
             c.execute(
                 '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason)
-                   VALUES(%s,%s,'orphan') ON CONFLICT(object_key) DO NOTHING''',
-                (object_key, workspace_id),
+                   SELECT %s,%s,'orphan' WHERE NOT EXISTS (
+                     SELECT 1 FROM meeting_parts WHERE object_key=%s
+                       AND attached AND cleanup_state='active'
+                   ) ON CONFLICT(object_key) DO UPDATE SET
+                     deleted_at=NULL, cleanup_token=NULL, next_try=clock_timestamp(), attempts=0''',
+                (object_key, workspace_id, object_key),
             )
+
+
+def _media_duration_ms(fmt, chunks, size):
+    # Forward-only probe. Skip payloads in place, including MP4 mdat before moov.
+    chunk = b''
+    offset = position = 0
+
+    def read(n, *, skip=False):
+        nonlocal chunk, offset, position
+        if n < 0 or position + n > size or (not skip and n > 4096):
+            raise ValueError
+        result = b''
+        while n:
+            if offset == len(chunk):
+                chunk = next(chunks)
+                offset = 0
+            count = min(n, len(chunk) - offset)
+            if not skip:
+                result += chunk[offset:offset + count]
+            position += count
+            offset += count
+            n -= count
+        return result
+
+    def ebml_int(identifier=False):
+        first = read(1)[0]
+        width = 9 - first.bit_length()
+        if width > (4 if identifier else 8):
+            raise ValueError
+        value = first if identifier else first & (255 >> width)
+        value = (value << (8 * (width - 1))) | int.from_bytes(read(width - 1))
+        if not identifier and value == (1 << (7 * width)) - 1:
+            return size - position
+        return value
+
+    if fmt == 'wav':
+        if read(4) != b'RIFF' or int.from_bytes(read(4), 'little') != size - 8 or read(4) != b'WAVE':
+            raise ValueError
+        rate = data = 0
+        for _ in range(1024):
+            name, length = struct.unpack('<4sI', read(8))
+            if name == b'fmt ':
+                if rate or length < 16:
+                    raise ValueError
+                codec, channels, hz, rate, align, bits = struct.unpack('<HHIIHH', read(16))
+                if (codec != 1 or not rate or not bits or bits % 8
+                        or channels * bits != align * 8 or rate != hz * align):
+                    raise ValueError
+                length -= 16
+            elif name == b'data':
+                if data or not rate or not length or length % align:
+                    raise ValueError
+                data = length
+            read(length + length % 2, skip=True)
+            if position == size and rate and data:
+                return (data * 1000 + rate - 1) // rate
+    elif fmt == 'ogg':
+        # One logical Opus or Vorbis stream, ending on a complete EOS page.
+        previous = 0
+        for index in range(100000):
+            magic, version, flags, granule, serial, seq, _, count = struct.unpack(
+                '<4sBBQIIIB', read(27),
+            )
+            if magic != b'OggS' or version or seq != index:
+                raise ValueError
+            length = sum(read(count))
+            if not index:
+                stream = serial
+                if flags != 2 or length < 19:
+                    raise ValueError
+                header = read(19)
+                length -= 19
+                if header.startswith(b'OpusHead'):
+                    rate, delay = 48000, int.from_bytes(header[10:12], 'little')
+                elif header.startswith(b'\x01vorbis'):
+                    rate, delay = int.from_bytes(header[12:16], 'little'), 0
+                else:
+                    raise ValueError
+            if not rate or serial != stream or (index and flags & 2):
+                raise ValueError
+            read(length, skip=True)
+            if granule != 2**64 - 1:
+                if granule < previous:
+                    raise ValueError
+                previous = granule
+            if flags & 4:
+                if position != size or granule == 2**64 - 1:
+                    raise ValueError
+                return ((granule - delay) * 1000 + rate - 1) // rate
+    elif fmt == 'mp4':
+        end = size
+        movie = False
+        for _ in range(4096):
+            start = position
+            length, name = struct.unpack('>I4s', read(8))
+            if length == 1:
+                length = int.from_bytes(read(8))
+            stop = start + length
+            if not position <= stop <= end:
+                raise ValueError
+            if not movie and name == b'moov':
+                movie, end = True, stop
+            elif movie and name == b'mvhd':
+                version = read(4)[0]
+                if version > 1 or stop - position < (28 if version else 16):
+                    raise ValueError
+                width = 8 if version else 4
+                read(2 * width, skip=True)
+                scale = int.from_bytes(read(4))
+                duration = int.from_bytes(read(width))
+                if not scale or duration == 2**(8 * width) - 1:
+                    raise ValueError
+                return (duration * 1000 + scale - 1) // scale
+            else:
+                read(stop - position, skip=True)
+    elif fmt == 'webm':
+        if ebml_int(True) != 0x1a45dfa3:
+            raise ValueError
+        read(ebml_int(), skip=True)
+        if ebml_int(True) != 0x18538067:
+            raise ValueError
+        length = ebml_int()
+        end = position + length
+        if end > size:
+            raise ValueError
+        info = False
+        scale = 1000000
+        duration = None
+        for _ in range(4096):
+            tag, length = ebml_int(True), ebml_int()
+            if position + length > end:
+                raise ValueError
+            if not info and tag == 0x1549a966:
+                info, end = True, position + length
+            elif info and tag == 0x2ad7b1 and 1 <= length <= 8:
+                scale = int.from_bytes(read(length))
+            elif info and tag == 0x4489 and length in (4, 8) and duration is None:
+                duration = struct.unpack('>f' if length == 4 else '>d', read(length))[0]
+            else:
+                read(length, skip=True)
+            if position == end and info and duration is not None:
+                return math.ceil(duration * scale / 1000000)
+    raise ValueError
 
 
 def _finalize_recording(scope, mid, duration_ms):
@@ -1354,46 +1506,66 @@ def _finalize_recording(scope, mid, duration_ms):
         try:
             gcm = AESGCM(bytes(key))
             client = s3()
-            for index, part in enumerate(snapshot['parts']):
-                encrypted = _s3_get_bounded(
-                    client, part['object_key'], MAX_PART_BYTES + 28,
-                )
-                plaintext = None
-                try:
-                    if len(encrypted) < 12 + 16:
-                        raise _IntegrityError()
-                    body_nonce = bytes(encrypted[:12])
-                    if body_nonce != part['nonce']:
-                        raise _IntegrityError()
-                    try:
-                        decrypted = gcm.decrypt(
-                            body_nonce,
-                            bytes(encrypted[12:]),
-                            _part_aad(
-                                snapshot['workspace_id'],
-                                snapshot['recording_id'],
-                                part['ordinal'],
-                            ),
-                        )
-                    except Exception:
-                        raise _IntegrityError() from None
-                    plaintext = bytearray(decrypted)
-                    del decrypted
-                    if (
-                        len(plaintext) != part['bytes']
-                        or hashlib.sha256(plaintext).hexdigest() != part['sha256']
-                    ):
-                        raise _IntegrityError()
-                    if index == 0 and not _magic_matches(snapshot['format'], plaintext):
-                        raise _IntegrityError()
-                    hasher.update(
-                        f"{part['ordinal']}:{part['bytes']}:{part['sha256']}\n".encode('ascii')
+
+            def verified_parts():
+                nonlocal total
+                for index, part in enumerate(snapshot['parts']):
+                    encrypted = _s3_get_bounded(
+                        client, part['object_key'], MAX_PART_BYTES + 28,
                     )
-                    total += part['bytes']
-                finally:
-                    if plaintext is not None:
-                        scrub_bytearray(plaintext)
-                    scrub_bytearray(encrypted)
+                    plaintext = None
+                    try:
+                        if len(encrypted) < 12 + 16:
+                            raise _IntegrityError()
+                        body_nonce = bytes(encrypted[:12])
+                        if body_nonce != part['nonce']:
+                            raise _IntegrityError()
+                        try:
+                            decrypted = gcm.decrypt(
+                                body_nonce,
+                                bytes(encrypted[12:]),
+                                _part_aad(
+                                    snapshot['workspace_id'],
+                                    snapshot['recording_id'],
+                                    part['ordinal'],
+                                ),
+                            )
+                        except Exception:
+                            raise _IntegrityError() from None
+                        plaintext = bytearray(decrypted)
+                        del decrypted
+                        if (
+                            len(plaintext) != part['bytes']
+                            or hashlib.sha256(plaintext).hexdigest() != part['sha256']
+                        ):
+                            raise _IntegrityError()
+                        if index == 0 and not _magic_matches(snapshot['format'], plaintext):
+                            raise _IntegrityError()
+                        hasher.update(
+                            f"{part['ordinal']}:{part['bytes']}:{part['sha256']}\n".encode('ascii')
+                        )
+                        total += part['bytes']
+                        yield plaintext
+                    finally:
+                        if plaintext is not None:
+                            scrub_bytearray(plaintext)
+                        scrub_bytearray(encrypted)
+
+            chunks = verified_parts()
+            try:
+                try:
+                    measured = _media_duration_ms(snapshot['format'], chunks, expected_total)
+                except (ValueError, OverflowError, StopIteration):
+                    _fail(415, 'meeting_duration_unverified')
+                if measured <= 0:
+                    _fail(415, 'meeting_duration_unverified')
+                if measured > MAX_DURATION_MS:
+                    _fail(413, 'meeting_duration_too_long')
+                # Header-only probes still authenticate the rest of the manifest.
+                for _ in chunks:
+                    pass
+            finally:
+                chunks.close()
         except HTTPException:
             raise
         except _IntegrityError:
@@ -1633,13 +1805,6 @@ def _claim_meeting_job():
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
         _lock_shared(c)
-        c.execute(
-            '''UPDATE meeting_recordings SET
-                 state='outcome_unknown', error_code='delivery_unknown',
-                 claim_token=NULL, lease_until=NULL, revision=revision+1
-               WHERE state='processing' AND lease_until<=clock_timestamp()
-                 AND sending_started_at IS NOT NULL''',
-        )
         candidate = c.execute(
             '''SELECT * FROM meeting_recordings
                WHERE (state='queued'
@@ -1669,43 +1834,25 @@ def _claim_meeting_job():
         ).fetchone()
         if not updated:
             return None
-        parts = c.execute(
-            '''SELECT ordinal,object_key,bytes,sha256,encryption_meta
-               FROM meeting_parts
-               WHERE workspace_id=%s AND recording_id=%s
-                 AND cleanup_state='active' AND attached
-               ORDER BY ordinal''',
-            (updated['workspace_id'], updated['id']),
-        ).fetchall()
-        return {
-            'recording': dict(updated),
-            'parts': [dict(part) for part in parts],
-        }
+        return {'recording': dict(updated)}
 
 
-def _verify_worker_access(c, recording):
-    scope = AccessScope(
-        Principal(str(recording['creator_id']), str(recording['workspace_id'])),
-    )
-    _base_member(c, scope)
-    _live_note(c, scope, recording['note_id'])
-    current = c.execute(
-        '''SELECT * FROM meeting_recordings
-           WHERE workspace_id=%s AND id=%s FOR UPDATE''',
-        (recording['workspace_id'], recording['id']),
-    ).fetchone()
-    if (
-        not current
-        or current['state'] != 'processing'
-        or str(current['claim_token']) != str(recording['claim_token'])
-        or not current['wrapped_audio_key']
-    ):
+def _verify_worker_access(c, current, *, check_parts=True):
+    if not current['wrapped_audio_key'] or not _future(current['lease_until']):
         return None, 'fenced'
+    scope = AccessScope(
+        Principal(str(current['creator_id']), str(current['workspace_id'])),
+    )
+    try:
+        _authorize_note(c, scope, current['note_id'])
+    except HTTPException:
+        _worker_cancel(c, current, 'cancelled', 'access_denied', 'cancelled')
+        return None, 'cancelled'
     if not _future(current['expires_at']):
         _worker_cancel(c, current, 'expired', 'audio_expired', 'expired')
         return None, 'cancelled'
     settings = _get_settings(c, current['workspace_id'])
-    if settings is None or not settings['enabled'] or not _valid_settings_row(settings):
+    if not _env_enabled() or settings is None or not settings['enabled'] or not _valid_settings_row(settings):
         _worker_cancel(c, current, 'cancelled', 'configuration_changed', 'cancelled')
         return None, 'cancelled'
     if (
@@ -1730,6 +1877,8 @@ def _verify_worker_access(c, recording):
     ):
         _worker_cancel(c, current, 'failed', 'integrity_failed', 'failed')
         return None, 'cancelled'
+    if not check_parts:
+        return current, 'ok'
     parts = c.execute(
         '''SELECT ordinal,object_key,bytes,sha256,encryption_meta
            FROM meeting_parts
@@ -1781,10 +1930,7 @@ def _worker_preflight(workspace_id, recording_id, claim):
             or str(recording['claim_token']) != str(claim)
         ):
             return None, 'fenced'
-        result, status = _verify_worker_access(c, recording)
-        if status != 'ok':
-            return None, status
-        return result, 'ok'
+        return _verify_worker_access(c, recording)
 
 
 def _mark_sending_and_verify(context):
@@ -1807,13 +1953,8 @@ def _mark_sending_and_verify(context):
         verified, status = _verify_worker_access(c, row)
         if status != 'ok':
             return False, status
-        c.execute(
-            '''UPDATE meeting_recordings SET
-                 sending_started_at=clock_timestamp(),
-                 lease_until=clock_timestamp()+make_interval(secs=>%s)
-               WHERE workspace_id=%s AND id=%s AND claim_token=%s''',
-            (LEASE_SECONDS, row['workspace_id'], row['id'], row['claim_token']),
-        )
+        if not _renew_claim(c, row, mark=True):
+            return False, 'fenced'
         context['recording'] = verified['recording']
         context['settings'] = verified['settings']
         context['parts'] = verified['parts']
@@ -1885,27 +2026,6 @@ def _mark_failed(recording, code):
         ):
             return
         _worker_cancel(c, row, 'failed', code, 'failed')
-
-
-def _mark_expired_after_abort(recording):
-    with db() as c:
-        c.execute("SET LOCAL lock_timeout='3s'")
-        c.execute("SET LOCAL statement_timeout='30s'")
-        _lock_shared(c)
-        row = c.execute(
-            '''SELECT * FROM meeting_recordings
-               WHERE workspace_id=%s AND id=%s FOR UPDATE''',
-            (recording['workspace_id'], recording['id']),
-        ).fetchone()
-        if (
-            not row
-            or row['state'] != 'processing'
-            or str(row['claim_token']) != str(recording['claim_token'])
-            or not row['wrapped_audio_key']
-        ):
-            return
-        if not _future(row['expires_at']):
-            _worker_cancel(c, row, 'expired', 'audio_expired', 'expired')
 
 
 def _commit_ready(recording, segments, labels):
@@ -2119,6 +2239,18 @@ def _resolve_provider(workspace_id):
         raise _ProviderFailed('endpoint_blocked') from None
 
 
+class _ProviderResponse(http.client.HTTPResponse):
+    def _read_and_discard_trailer(self):
+        # HTTPResponse normally accepts EOF in place of the final CRLF.
+        for _ in range(100):
+            line = self.fp.readline(8193)
+            if line == b'\r\n':
+                return
+            if not line.endswith(b'\r\n') or len(line) > 8192:
+                break
+        raise http.client.IncompleteRead(b'')
+
+
 class _PinnedConnection:
     def __init__(self, validated, holder):
         self.validated = validated
@@ -2178,17 +2310,46 @@ class _PinnedConnection:
         self.conn = http.client.HTTPSConnection(
             PROVIDER_HOST, 443, context=context, timeout=READ_TIMEOUT_SECONDS,
         )
+        self.conn.response_class = _ProviderResponse
         self.conn.sock = self.tls_socket
         self.conn.auto_open = 0
         return self.conn
 
 
-def _stream_transcription(context, validated, api_key, key, abort_event, holder):
+def _send_part(connection, recording, plaintext, abort_event, deadline):
+    with memoryview(plaintext) as view:
+        for offset in range(0, len(view), 65536):
+            if abort_event.is_set() or time.monotonic() >= deadline:
+                raise _WorkerAborted()
+            policy_version = _sender_live(recording)
+            if policy_version is None:
+                raise _WorkerAborted()
+            # The policy transaction has ended. Serialize only this write with
+            # Delete Now, checking for intervening policy changes before sending.
+            with db() as c:
+                live = c.execute(
+                    '''SELECT 1 FROM meeting_recordings
+                       WHERE workspace_id=%s AND id=%s AND claim_token=%s
+                         AND state='processing' AND wrapped_audio_key<>''
+                         AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()
+                       FOR SHARE''',
+                    (recording['workspace_id'], recording['id'], recording['claim_token']),
+                ).fetchone()
+                if not live or version(c) != policy_version:
+                    raise _WorkerAborted()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or abort_event.is_set():
+                    raise _WorkerAborted()
+                connection.tls_socket.settimeout(min(READ_TIMEOUT_SECONDS, remaining))
+                with view[offset:offset + 65536] as chunk:
+                    connection.conn.send(chunk)
+
+
+def _stream_transcription(context, validated, api_key, key, abort_event, holder, deadline):
     recording = context['recording']
     parts = context['parts']
     diarize = bool(recording['diarize'])
     target = PROVIDER_TARGET_DIARIZED if diarize else PROVIDER_TARGET_PLAIN
-    deadline = time.monotonic() + PROVIDER_TIMEOUT_SECONDS
     connection = _PinnedConnection(validated, holder)
     response_body = None
     response = None
@@ -2224,7 +2385,9 @@ def _stream_transcription(context, validated, api_key, key, abort_event, holder)
         except (ssl.SSLError, OSError, http.client.HTTPException, ValueError):
             raise _ProviderUncertain() from None
         gcm = AESGCM(bytes(key))
-        client = s3()
+        timeout = min(READ_TIMEOUT_SECONDS, max(0.001, deadline - time.monotonic()))
+        client = s3(config=Config(connect_timeout=timeout, read_timeout=timeout,
+                                  retries={'total_max_attempts': 1}))
         for part in parts:
             if abort_event.is_set():
                 raise _WorkerAborted()
@@ -2267,27 +2430,7 @@ def _stream_transcription(context, validated, api_key, key, abort_event, holder)
                     or hashlib.sha256(plaintext).hexdigest() != part['sha256']
                 ):
                     raise _ProviderFailed('integrity_failed')
-                offset = 0
-                view = memoryview(plaintext)
-                try:
-                    while offset < len(view):
-                        if abort_event.is_set():
-                            raise _WorkerAborted()
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0:
-                            raise _ProviderUncertain()
-                        tls_socket.settimeout(min(READ_TIMEOUT_SECONDS, remaining))
-                        chunk = view[offset:offset + 65536]
-                        try:
-                            try:
-                                conn.send(chunk)
-                            except (ssl.SSLError, OSError, http.client.HTTPException, ValueError):
-                                raise _ProviderUncertain() from None
-                            offset += len(chunk)
-                        finally:
-                            chunk.release()
-                finally:
-                    view.release()
+                _send_part(connection, recording, plaintext, abort_event, deadline)
             finally:
                 if plaintext is not None:
                     scrub_bytearray(plaintext)
@@ -2319,6 +2462,14 @@ def _stream_transcription(context, validated, api_key, key, abort_event, holder)
             base_type = content_type.split(';', 1)[0].strip().lower()
             if base_type and base_type != 'application/json':
                 raise _ProviderFailed('response_invalid')
+        lengths = response.headers.get_all('content-length', [])
+        transfers = response.headers.get_all('transfer-encoding', [])
+        if response.chunked:
+            if lengths or len(transfers) != 1:
+                raise _ProviderUncertain()
+        elif transfers or len(lengths) != 1 or response.length is None:
+            raise _ProviderUncertain()
+        expected_length = response.length
         response_body = bytearray()
         while True:
             remaining = deadline - time.monotonic()
@@ -2345,6 +2496,8 @@ def _stream_transcription(context, validated, api_key, key, abort_event, holder)
             if len(response_body) + len(chunk) > MAX_PROVIDER_RESPONSE_BYTES:
                 raise _ProviderFailed('response_invalid')
             response_body.extend(chunk)
+        if expected_length is not None and len(response_body) != expected_length:
+            raise _ProviderUncertain()
         if not response_body:
             raise _ProviderFailed('response_invalid')
         try:
@@ -2379,42 +2532,47 @@ def _stream_transcription(context, validated, api_key, key, abort_event, holder)
         holder.close()
 
 
+def _renew_claim(c, recording, *, mark=False):
+    return c.execute(
+        '''UPDATE meeting_recordings SET
+             sending_started_at=CASE WHEN %s THEN clock_timestamp() ELSE sending_started_at END,
+             lease_until=clock_timestamp()+make_interval(secs=>%s)
+           WHERE workspace_id=%s AND id=%s AND claim_token=%s AND state='processing'
+             AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()
+             AND wrapped_audio_key<>'' AND (NOT %s OR sending_started_at IS NULL)''',
+        (mark, LEASE_SECONDS, recording['workspace_id'], recording['id'],
+         recording['claim_token'], mark),
+    ).rowcount == 1
+
+
+def _sender_live(recording, *, renew=False):
+    with db() as c:
+        c.execute("SET LOCAL lock_timeout='2s'")
+        c.execute("SET LOCAL statement_timeout='5s'")
+        _lock_shared(c)
+        row = c.execute(
+            '''SELECT * FROM meeting_recordings
+               WHERE workspace_id=%s AND id=%s AND claim_token=%s
+                 AND state='processing' AND sending_started_at IS NOT NULL FOR UPDATE''',
+            (recording['workspace_id'], recording['id'], recording['claim_token']),
+        ).fetchone()
+        if not row or _verify_worker_access(c, row, check_parts=False)[1] != 'ok':
+            return None
+        if renew and not _renew_claim(c, row):
+            return None
+        return version(c)
+
+
 def _heartbeat_loop(recording, stop_event, abort_event, holder, interval):
     while not stop_event.wait(interval):
         try:
-            with db() as c:
-                c.execute("SET LOCAL lock_timeout='2s'")
-                c.execute("SET LOCAL statement_timeout='5s'")
-                row = c.execute(
-                    '''SELECT state,claim_token,wrapped_audio_key,expires_at,
-                              lease_until<=clock_timestamp() AS expired
-                       FROM meeting_recordings
-                       WHERE workspace_id=%s AND id=%s''',
-                    (recording['workspace_id'], recording['id']),
-                ).fetchone()
-                if (
-                    not row
-                    or row['state'] != 'processing'
-                    or str(row['claim_token']) != str(recording['claim_token'])
-                    or not row['wrapped_audio_key']
-                    or not _future(row['expires_at'])
-                ):
-                    abort_event.set()
-                    holder.close()
-                    return
-                c.execute(
-                    '''UPDATE meeting_recordings SET
-                         lease_until=clock_timestamp()+make_interval(secs=>%s)
-                       WHERE workspace_id=%s AND id=%s AND claim_token=%s''',
-                    (
-                        LEASE_SECONDS, recording['workspace_id'],
-                        recording['id'], recording['claim_token'],
-                    ),
-                )
+            if _sender_live(recording, renew=True) is not None:
+                continue
         except Exception:
-            abort_event.set()
-            holder.close()
-            return
+            pass
+        abort_event.set()
+        holder.close()
+        return
 
 
 def _process_claimed(claimed):
@@ -2422,7 +2580,7 @@ def _process_claimed(claimed):
     context, status = _worker_preflight(
         recording['workspace_id'], recording['id'], recording['claim_token'],
     )
-    if status != 'ok' or context is None:
+    if status != 'ok':
         return
     api_key = None
     audio_key = None
@@ -2430,15 +2588,23 @@ def _process_claimed(claimed):
     abort_event = threading.Event()
     holder = _SocketHolder()
     heartbeat = None
+    deadline = time.monotonic() + PROVIDER_TIMEOUT_SECONDS
+
+    def timeout():
+        abort_event.set()
+        stop_event.set()
+        holder.close()
+        # A blocking resolver or SDK call may still own buffers and the slot.
+        # Fence its claim now, without releasing those resources prematurely.
+        _record_presend_failure(recording, 'provider_timeout')
+        _mark_outcome_unknown(recording)
+
+    watchdog = threading.Timer(max(0, deadline - time.monotonic()), timeout)
+    watchdog.daemon = True
+    watchdog.start()
     try:
         try:
-            api_envelope = _envelope_from_row({
-                'api_key_present': context['settings']['api_key_present'],
-                'api_key_ciphertext': context['settings']['api_key_ciphertext'],
-                'api_key_version': context['settings']['api_key_version'],
-                'api_key_key_id': context['settings']['api_key_key_id'],
-                'updated_at': context['settings']['updated_at'],
-            })
+            api_envelope = _envelope_from_row(context['settings'])
             if api_envelope is None:
                 _record_presend_failure(context['recording'], 'configuration_changed')
                 return
@@ -2458,7 +2624,10 @@ def _process_claimed(claimed):
         except _ProviderFailed as exc:
             _record_presend_failure(context['recording'], exc.code)
             return
-        marked, marker_status = _mark_sending_and_verify(context)
+        if abort_event.is_set() or time.monotonic() >= deadline:
+            _record_presend_failure(recording, 'provider_timeout')
+            return
+        marked, _ = _mark_sending_and_verify(context)
         if not marked:
             return
         heartbeat = threading.Thread(
@@ -2472,27 +2641,21 @@ def _process_claimed(claimed):
         heartbeat.start()
         try:
             segments, labels = _stream_transcription(
-                context, validated, api_key, audio_key, abort_event, holder,
+                context, validated, api_key, audio_key, abort_event, holder, deadline,
             )
-        except _WorkerAborted:
-            _mark_expired_after_abort(context['recording'])
-            return
+            if abort_event.is_set() or time.monotonic() >= deadline:
+                raise _ProviderUncertain()
         except _ProviderFailed as exc:
             _mark_failed(context['recording'], exc.code)
             return
-        except _ProviderUncertain:
-            _mark_outcome_unknown(context['recording'])
-            return
         except Exception:
+            # Includes cancellation, incomplete framing and uncertain delivery.
             _mark_outcome_unknown(context['recording'])
             return
-        finally:
-            stop_event.set()
-            holder.close()
-            if heartbeat is not None:
-                heartbeat.join(timeout=2.0)
         _commit_ready(context['recording'], segments, labels)
     finally:
+        watchdog.cancel()
+        watchdog.join()
         stop_event.set()
         holder.close()
         if heartbeat is not None:
@@ -2509,8 +2672,6 @@ def _cap_backoff(attempts):
 
 def sweep_meetings(limit=100):
     """Best-effort bounded cleanup of expired audio, drafts, orphans and leases."""
-    if not _env_enabled():
-        return {'expired_audio': 0, 'expired_drafts': 0, 'ledger_deleted': 0, 'ledger_failed': 0}
     expired_audio = 0
     expired_drafts = 0
     cleanup_items = []
@@ -2522,8 +2683,11 @@ def sweep_meetings(limit=100):
             '''UPDATE meeting_recordings SET
                  state='outcome_unknown', error_code='delivery_unknown',
                  claim_token=NULL, lease_until=NULL, revision=revision+1
-               WHERE state='processing' AND lease_until<=clock_timestamp()
-                 AND sending_started_at IS NOT NULL''',
+               WHERE (workspace_id,id) IN (
+                 SELECT workspace_id,id FROM meeting_recordings
+                 WHERE state='processing' AND lease_until<=clock_timestamp()
+                   AND sending_started_at IS NOT NULL FOR UPDATE SKIP LOCKED LIMIT %s)''',
+            (limit,),
         )
         stale = c.execute(
             '''SELECT * FROM meeting_recordings
@@ -2569,25 +2733,15 @@ def sweep_meetings(limit=100):
                    VALUES(%s,%s,'orphan') ON CONFLICT(object_key) DO NOTHING''',
                 (part['object_key'], part['workspace_id']),
             )
-        stale_unattached = c.execute(
-            '''SELECT * FROM meeting_parts
-               WHERE NOT attached AND cleanup_state='active'
-                 AND created_at < clock_timestamp() - interval '1 hour'
-               LIMIT %s''',
+        # The part trigger preserves the key only if this reservation is removed.
+        c.execute(
+            '''DELETE FROM meeting_parts WHERE object_key IN (
+                 SELECT object_key FROM meeting_parts
+                 WHERE NOT attached AND cleanup_state='active'
+                   AND created_at < clock_timestamp() - interval '1 hour'
+                 FOR UPDATE SKIP LOCKED LIMIT %s)''',
             (limit,),
-        ).fetchall()
-        for part in stale_unattached:
-            c.execute(
-                '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason)
-                   VALUES(%s,%s,'orphan') ON CONFLICT(object_key) DO NOTHING''',
-                (part['object_key'], part['workspace_id']),
-            )
-            c.execute(
-                '''DELETE FROM meeting_parts
-                   WHERE workspace_id=%s AND recording_id=%s AND ordinal=%s
-                     AND NOT attached''',
-                (part['workspace_id'], part['recording_id'], part['ordinal']),
-            )
+        )
         drafts = c.execute(
             '''SELECT * FROM meeting_recordings
                WHERE state='ready' AND draft_expires_at<=clock_timestamp()
@@ -2615,13 +2769,15 @@ def sweep_meetings(limit=100):
             (limit,),
         ).fetchall()
         for item in claimed_ledger:
+            token = uuid.uuid4()
             c.execute(
                 '''UPDATE meeting_cleanup_ledger SET
-                     next_try=clock_timestamp()+interval '60 seconds'
+                     cleanup_token=%s, next_try=clock_timestamp()+interval '60 seconds'
                    WHERE id=%s AND deleted_at IS NULL''',
-                (item['id'],),
+                (token, item['id']),
             )
             cleanup_items.append({
+                'token': token,
                 'id': item['id'],
                 'object_key': item['object_key'],
                 'attempts': int(item['attempts']),
@@ -2649,12 +2805,14 @@ def sweep_meetings(limit=100):
             c.execute("SET LOCAL statement_timeout='30s'")
             for item, success in outcomes:
                 if success:
-                    c.execute(
+                    completed = c.execute(
                         '''UPDATE meeting_cleanup_ledger SET
                              deleted_at=clock_timestamp()
-                           WHERE id=%s AND deleted_at IS NULL''',
-                        (item['id'],),
+                           WHERE id=%s AND cleanup_token=%s AND deleted_at IS NULL''',
+                        (item['id'], item['token']),
                     )
+                    if not completed.rowcount:
+                        continue
                     c.execute(
                         '''UPDATE meeting_parts SET cleanup_state='deleted'
                            WHERE object_key=%s AND cleanup_state='pending_delete' ''',
@@ -2666,8 +2824,8 @@ def sweep_meetings(limit=100):
                         '''UPDATE meeting_cleanup_ledger SET
                              attempts=attempts+1,
                              next_try=clock_timestamp()+make_interval(secs=>%s)
-                           WHERE id=%s AND deleted_at IS NULL''',
-                        (_cap_backoff(item['attempts'] + 1), item['id']),
+                           WHERE id=%s AND cleanup_token=%s AND deleted_at IS NULL''',
+                        (_cap_backoff(item['attempts'] + 1), item['id'], item['token']),
                     )
                     ledger_failed += 1
     return {
@@ -2678,15 +2836,10 @@ def sweep_meetings(limit=100):
     }
 
 
-def meeting_worker_tick():
-    if not _env_enabled():
-        return False
-    try:
-        claimed = _claim_meeting_job()
-    except Exception:
-        return False
+def meeting_worker_tick(*, cleanup=True):
+    result = sweep_meetings(limit=25) if cleanup else {}
+    claimed = _claim_meeting_job()
     if claimed is not None:
         _process_claimed(claimed)
         return True
-    result = sweep_meetings(limit=25)
     return any(result.values())

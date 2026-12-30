@@ -756,6 +756,16 @@ CREATE TABLE IF NOT EXISTS meeting_cleanup_ledger(
   deleted_at timestamptz,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE meeting_cleanup_ledger ADD COLUMN IF NOT EXISTS cleanup_token uuid;
+CREATE OR REPLACE FUNCTION meeting_preserve_object() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO meeting_cleanup_ledger(object_key, workspace_id, reason)
+  VALUES(OLD.object_key, OLD.workspace_id, 'orphan')
+  ON CONFLICT(object_key) DO NOTHING;
+  RETURN OLD;
+END $$;
+CREATE OR REPLACE TRIGGER meeting_preserve_object
+  BEFORE DELETE ON meeting_parts FOR EACH ROW EXECUTE FUNCTION meeting_preserve_object();
 CREATE INDEX IF NOT EXISTS meeting_cleanup_due
   ON meeting_cleanup_ledger(next_try) WHERE deleted_at IS NULL;
 DO $$
