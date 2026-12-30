@@ -942,14 +942,13 @@ def embed_workspace_texts(
         resolver=resolver, generation_id=generation_id,
         generation_status=generation_status, policy_epoch=policy_epoch,
         job_wanted=job_wanted, job_claim=job_claim,
-        query_binding=None, deadline=deadline,
+        query_binding=None, deadline=deadline, cancel_event=None,
     )
 
 
 @dataclass(frozen=True)
 class _QueryBinding:
     source: SourceRef
-    query: str
     user_id: str
     session_token: str
     approval_id: str
@@ -1045,9 +1044,12 @@ def embed_query_text(
     tls_context_factory: Callable[[], Any] | None = None,
     resolver: Callable[[str, int], Sequence[str]] | None = None,
     clock: Callable[[], float] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[float]:
     """Embed one user-permitted query with a fresh single-use ephemeral source consent."""
     deadline = time.monotonic() + TOTAL_TIMEOUT
+    if cancel_event is not None and cancel_event.is_set():
+        raise_security_error('transport')
     if not external_http_enabled():
         raise_security_error('slot_disabled')
     if type(query) is not str:
@@ -1074,7 +1076,6 @@ def embed_query_text(
     source.validate()
     binding = _QueryBinding(
         source=source,
-        query=normalized,
         user_id=user,
         session_token=session_token,
         approval_id=approval,
@@ -1087,7 +1088,7 @@ def embed_query_text(
         socket_factory=socket_factory, tls_context_factory=tls_context_factory,
         resolver=resolver, generation_id=None, generation_status=None,
         policy_epoch=None, job_wanted=None, job_claim=None,
-        query_binding=binding, deadline=deadline,
+        query_binding=binding, deadline=deadline, cancel_event=cancel_event,
     )
     if len(vectors) != 1:
         raise_security_error('transport')
@@ -1111,6 +1112,7 @@ def _dispatch_embedding(
     job_claim: str | None,
     query_binding: _QueryBinding | None,
     deadline: float,
+    cancel_event: threading.Event | None = None,
 ) -> list[list[float]]:
     def dispatch(cancelled, holder):
         if cancelled.is_set() or time.monotonic() >= deadline:
@@ -1409,11 +1411,41 @@ def _dispatch_embedding(
                 except Exception:
                     pass
 
-    return _run_bounded(dispatch, deadline)
+    return _run_bounded(dispatch, deadline, cancel_event)
 
 
-def _run_bounded(dispatch, deadline):
-    cancelled = threading.Event()
+class _DispatchCancellation:
+    """Event-like cancellation state that also observes the request cancel signal."""
+
+    def __init__(self, external: threading.Event | None):
+        self._external = external
+        self._internal = threading.Event()
+
+    def is_set(self) -> bool:
+        return self._internal.is_set() or (
+            self._external is not None and self._external.is_set()
+        )
+
+    def set(self) -> None:
+        self._internal.set()
+
+
+def _wait_for_dispatch_or_cancel(
+    done: threading.Event, deadline: float, cancel_event: threading.Event,
+) -> bool:
+    while True:
+        if done.is_set():
+            return True
+        if cancel_event.is_set():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return done.is_set()
+        done.wait(min(remaining, 0.02))
+
+
+def _run_bounded(dispatch, deadline, cancel_event=None):
+    cancelled = _DispatchCancellation(cancel_event)
     started = threading.Event()
     done = threading.Event()
     holder = _SocketHolder()
@@ -1443,7 +1475,10 @@ def _run_bounded(dispatch, deadline):
     try:
         thread.start()
         started.set()
-        finished = _wait_for_dispatch(done, deadline)
+        if cancel_event is None:
+            finished = _wait_for_dispatch(done, deadline)
+        else:
+            finished = _wait_for_dispatch_or_cancel(done, deadline, cancel_event)
     except BaseException:
         cancelled.set()
         started.set()
@@ -1467,6 +1502,8 @@ def _run_bounded(dispatch, deadline):
         except Exception:
             pass
         raise error
+    if 'result' not in outcome:
+        raise_security_error('transport')
     return outcome['result']
 
 

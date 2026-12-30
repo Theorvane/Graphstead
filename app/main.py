@@ -1,4 +1,4 @@
-import asyncio, base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, time, uuid, zipfile
+import asyncio, base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, threading, time, uuid, zipfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 from argon2 import PasswordHasher
@@ -481,7 +481,7 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
         live_map = read_service._live_allowed_map(c, ids)
     fallback_candidates = (
         read_service._canonical_candidates(q, ids, live=live_map)
-        if mode in ('keyword', 'hybrid') else []
+        if mode == 'hybrid' else []
     )
     heads = {wid: expected_active} if ids else {}
     with db() as c:
@@ -494,18 +494,15 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
         indexed_lexical = (
             read_service._indexed_lexical_candidates(
                 q, scope, suffix, params, query_text, model_version, heads, c, live=live_map,
-            ) if mode in ('keyword', 'hybrid') else []
+            ) if mode == 'hybrid' else []
         )
-        if mode in ('semantic', 'hybrid'):
-            rows = c.execute(
-                'SELECT r.*, n.title, n.workspace_id FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id '
-                "WHERE NOT n.deleted AND r.rev=n.rev AND r.model_version=%s" + suffix +
-                ' ORDER BY r.embedding <=> %s::vector LIMIT 50',
-                [model_version] + params + [query_text],
-            ).fetchall()
-            rows = [row for row in rows if live_map.get(str(row['note_id'])) == row['rev']]
-        else:
-            rows = []
+        rows = c.execute(
+            'SELECT r.*, n.title, n.workspace_id FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id '
+            "WHERE NOT n.deleted AND r.rev=n.rev AND r.model_version=%s" + suffix +
+            ' ORDER BY r.embedding <=> %s::vector LIMIT 50',
+            [model_version] + params + [query_text],
+        ).fetchall()
+        rows = [row for row in rows if live_map.get(str(row['note_id'])) == row['rev']]
         lexical_merged = {}
         for key, hit in fallback_candidates:
             lexical_merged[hit['citation_id']] = (key, hit, 'canonical')
@@ -528,23 +525,22 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
             ranked[hit['citation_id']] = {
                 'hit': dict(hit), 'score': score, 'methods': ['lexical'], 'provenance': provenance,
             }
-        if mode in ('semantic', 'hybrid'):
-            for rank, row in enumerate(rows):
-                key = row['citation_id']
-                score = 1 / (61 + rank)
-                if key in ranked:
-                    entry = ranked[key]
-                    entry['score'] += score
-                    if 'vector' not in entry['methods']:
-                        entry['methods'].append('vector')
-                    if entry['provenance'] == 'canonical':
-                        entry['hit'] = read_service._make_indexed_hit(row, q_norm, tokens, scope, heads)
-                        entry['provenance'] = 'indexed'
-                else:
-                    ranked[key] = {
-                        'hit': read_service._make_indexed_hit(row, q_norm, tokens, scope, heads),
-                        'score': score, 'methods': ['vector'], 'provenance': 'indexed',
-                    }
+        for rank, row in enumerate(rows):
+            key = row['citation_id']
+            score = 1 / (61 + rank)
+            if key in ranked:
+                entry = ranked[key]
+                entry['score'] += score
+                if 'vector' not in entry['methods']:
+                    entry['methods'].append('vector')
+                if entry['provenance'] == 'canonical':
+                    entry['hit'] = read_service._make_indexed_hit(row, q_norm, tokens, scope, heads)
+                    entry['provenance'] = 'indexed'
+            else:
+                ranked[key] = {
+                    'hit': read_service._make_indexed_hit(row, q_norm, tokens, scope, heads),
+                    'score': score, 'methods': ['vector'], 'provenance': 'indexed',
+                }
     with db() as c:
         final_ids = _search_workspace_ids(c, scope, wid)
         final_heads = {wid: expected_active} if final_ids else {}
@@ -570,7 +566,7 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
     result.extend(read_service._diversify(hits, 20))
     return result
 
-def _run_consented_search(q, mode, row, expected_active, approval_id, model):
+def _run_consented_search(q, mode, row, expected_active, approval_id, model, cancel_event=None):
     scope = row['scope']
     wid = scope.principal.workspace_id
     with db() as c:
@@ -592,7 +588,10 @@ def _run_consented_search(q, mode, row, expected_active, approval_id, model):
         model=model,
         expected_active=expected_active,
         connection_factory=db,
+        cancel_event=cancel_event,
     )
+    if cancel_event is not None and cancel_event.is_set():
+        raise SecurityError('transport')
     return _rank_external_search(
         q, mode, scope, query_vector, model_version, expected_active, policy_epoch,
     )
@@ -608,10 +607,14 @@ async def search_external(request:Request,row=Depends(write_guard)):
         raise
     except Exception:
         raise HTTPException(400, 'Invalid search request') from None
+    cancel_event = threading.Event()
     try:
         result = await asyncio.to_thread(
-            _run_consented_search, q, mode, row, expected_active, approval_id, model,
+            _run_consented_search, q, mode, row, expected_active, approval_id, model, cancel_event,
         )
+    except asyncio.CancelledError:
+        cancel_event.set()
+        raise
     except HTTPException:
         raise
     except SecurityError as error:
@@ -621,7 +624,7 @@ async def search_external(request:Request,row=Depends(write_guard)):
     except Exception:
         raise HTTPException(502, 'External query failed') from None
     response = JSONResponse(result)
-    response.headers['X-Semantic-Available'] = 'true'
+    response.headers['X-Semantic-Available'] = 'true' if result.semantic_available else 'false'
     return response
 
 @app.get('/api/resolve-note')

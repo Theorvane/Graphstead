@@ -32,6 +32,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.fernet import Fernet
+import httpx
 from fastapi import FastAPI, HTTPException, UploadFile
 from fastapi.testclient import TestClient
 from psycopg.errors import CheckViolation
@@ -2361,6 +2362,109 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
             events = c.execute('SELECT outcome,reason FROM embedding_egress_events ORDER BY at').fetchall()
             self.assertEqual([event['outcome'] for event in events], ['error', 'error'])
             self.assertEqual({event['reason'] for event in events}, {'dimension', 'transport'})
+
+    def test_http_post_search_keyword_semantic_available_matches_get(self):
+        self.publish_external_generation()
+        main = self.search_main()
+        client = self.search_client(main)
+        with self.query_transport() as bridge:
+            self.server.reset()
+            self.resolver_calls.clear()
+            baseline_paid = self.paid_event_count()
+            get_response = client.get('/api/search', params={'q': 'First', 'mode': 'keyword'})
+            post_response = client.post(
+                '/api/search', json=self.search_body(q='First', mode='keyword'),
+            )
+            self.assertEqual(get_response.status_code, 200, get_response.text)
+            self.assertEqual(post_response.status_code, 200, post_response.text)
+            self.assertEqual(get_response.headers.get('X-Semantic-Available'), 'false')
+            self.assertEqual(
+                post_response.headers.get('X-Semantic-Available'),
+                get_response.headers.get('X-Semantic-Available'),
+            )
+            self.assertEqual(
+                [hit['id'] for hit in post_response.json()],
+                [hit['id'] for hit in get_response.json()],
+            )
+            self.assert_zero_query_egress(bridge, baseline_paid)
+
+    def test_http_post_search_asgi_cancel_during_dns_aborts_dispatch(self):
+        self.publish_external_generation()
+        with self.db() as c:
+            c.execute('DELETE FROM embedding_consents')
+            c.execute('DELETE FROM embedding_egress_events')
+        main = self.search_main()
+        session_token = secrets.token_hex(16)
+        csrf = 'synthetic-csrf'
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO sessions(token,csrf,expires,user_id) VALUES(%s,%s,now()+interval '1 hour',%s)",
+                (main.digest(session_token), csrf, OWNER),
+            )
+        entered = threading.Event()
+        release = threading.Event()
+
+        def paused_resolver(host, port):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError('paused resolver timeout')
+            return ['93.184.216.34']
+
+        tracked = []
+        original_decrypt = provider.decrypt_secret
+
+        def tracking(envelope):
+            buffer = original_decrypt(envelope)
+            tracked.append(buffer)
+            return buffer
+
+        bridge = self.tls.socket_factory()
+
+        async def cancel_during_resolution():
+            transport = httpx.ASGITransport(app=main.app)
+            headers = {
+                'Origin': main.ORIGIN,
+                'X-CSRF': csrf,
+                'X-Workspace-Id': DEFAULT,
+                'Cookie': '__Host-wiki=' + session_token,
+            }
+            async with httpx.AsyncClient(
+                transport=transport, base_url=main.ORIGIN, headers=headers,
+            ) as client:
+                task = asyncio.create_task(
+                    client.post('/api/search', json=self.search_body(q='cancel-query-sentinel')),
+                )
+                self.assertTrue(await asyncio.to_thread(entered.wait, 5), 'dispatch never reached DNS')
+                self.assertTrue(tracked)
+                self.assertNotEqual(tracked[0], bytearray(len(tracked[0])))
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        try:
+            with self.enable_flag(), \
+                    patch.object(provider, '_default_socket_factory', bridge), \
+                    patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()), \
+                    patch.object(provider, '_default_resolver', paused_resolver), \
+                    patch.object(provider, 'decrypt_secret', side_effect=tracking):
+                asyncio.run(cancel_during_resolution())
+                release.set()
+                self._wait_dispatch_idle()
+                with provider._ADMISSION_LOCK:
+                    self.assertEqual(provider._ACTIVE_DISPATCHES, set())
+        finally:
+            release.set()
+        self.assertTrue(tracked)
+        for buffer in tracked:
+            self.assertEqual(buffer, bytearray(len(buffer)))
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(bridge.sockets, [])
+        self.assertEqual(self.resolver_calls, [])
+        self.assertEqual(self.paid_event_count(), 0)
+        with self.db() as c:
+            self.assertEqual(
+                c.execute('SELECT count(*) AS n FROM embedding_egress_events').fetchone()['n'], 0,
+            )
 
 
 if __name__ == '__main__':
