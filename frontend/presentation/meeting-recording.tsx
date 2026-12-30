@@ -811,19 +811,21 @@ export function MeetingRecording({
 
   function startTimer(gen: number) {
     clearTimers();
-    startedAtRef.current = Date.now();
+    startedAtRef.current = performance.now();
     timerRef.current = window.setInterval(() => {
       if (gen !== generationRef.current || !mountedRef.current) return;
-      const elapsed = Math.max(0, Date.now() - startedAtRef.current);
+      const elapsed = Math.max(0, performance.now() - startedAtRef.current);
       setElapsedMs(elapsed);
       if (
         phaseRef.current === "recording" &&
-        elapsed >= limitsRef.current.maxDurationMs &&
+        // Leave room for timer scheduling and the recorder's last complete packet.
+        elapsed >=
+          limitsRef.current.maxDurationMs - Math.min(1500, limitsRef.current.maxDurationMs / 2) &&
         !capTriggeredRef.current
       ) {
         capTriggeredRef.current = "duration";
         setWarning(t("meeting.stopReasonDuration", { minutes: maxMinutes }));
-        void finishRecording(gen, "duration");
+        finishRecording(gen);
       }
     }, 150);
   }
@@ -894,7 +896,7 @@ export function MeetingRecording({
           return;
         }
         uploadFailedRef.current = true;
-        if (!finishingRef.current) void finishRecording(gen, "upload_error");
+        if (!finishingRef.current) finishRecording(gen);
         if (mountedRef.current && gen === generationRef.current) {
           if (pendingFinalizeDurationRef.current !== null) updatePhase("upload_error");
           setError(err instanceof UncertainError ? t("meeting.partUncertain") : errorText(err));
@@ -914,7 +916,8 @@ export function MeetingRecording({
     if (nextOrdinalRef.current >= limitsRef.current.maxParts) {
       setError(t("meeting.tooLarge"));
       setErrorCode("meeting_too_large");
-      void finishRecording(gen, "parts");
+      abortLocalActivity(true);
+      updatePhase("upload_error");
       return;
     }
     const ordinal = nextOrdinalRef.current;
@@ -959,31 +962,29 @@ export function MeetingRecording({
 
   function appendRecordingBlob(blob: Blob, gen: number, id: string) {
     if (!blob.size || gen !== generationRef.current) return;
-    let allowed = blob;
-    const remaining = limitsRef.current.maxTotalBytes - capturedBytesRef.current;
-    if (remaining <= 0) {
-      capTriggeredRef.current = "size";
-      setWarning(t("meeting.stopReasonSize", { mib: maxMib }));
-      void finishRecording(gen, "size");
+    const { maxTotalBytes, maxPartBytes, maxParts, maxDurationMs } = limitsRef.current;
+    const remaining = Math.min(maxTotalBytes, maxParts * maxPartBytes) - capturedBytesRef.current;
+    if (blob.size > remaining || performance.now() - startedAtRef.current > maxDurationMs) {
+      // An oversized final event cannot be trimmed safely. Never seal a partial stream.
+      abortLocalActivity(true);
+      updatePhase("upload_error");
+      setWarning("");
+      setError(t("meeting.captureIncomplete"));
+      setErrorCode("meeting_capture_incomplete");
       return;
     }
-    if (blob.size > remaining) {
-      allowed = blob.slice(0, remaining);
+    capturedBytesRef.current += blob.size;
+    pendingChunksRef.current.push(blob);
+    pendingBytesRef.current += blob.size;
+    while (pendingBytesRef.current >= maxPartBytes) {
+      enqueuePart(takeExactPending(maxPartBytes), gen, id);
+    }
+    publishProgress();
+    // Reserve two more events, with a floor for quiet starts and variable bitrate.
+    if (!finishingRef.current && remaining - blob.size <= Math.max(32768, 2 * blob.size)) {
       capTriggeredRef.current = "size";
       setWarning(t("meeting.stopReasonSize", { mib: maxMib }));
-    }
-    if (allowed.size > 0) {
-      capturedBytesRef.current += allowed.size;
-      pendingChunksRef.current.push(allowed);
-      pendingBytesRef.current += allowed.size;
-      while (pendingBytesRef.current >= limitsRef.current.maxPartBytes) {
-        const part = takeExactPending(limitsRef.current.maxPartBytes);
-        enqueuePart(part, gen, id);
-      }
-      publishProgress();
-    }
-    if (capTriggeredRef.current === "size") {
-      void finishRecording(gen, "size");
+      finishRecording(gen);
       return;
     }
     let queued = pendingBytesRef.current;
@@ -995,7 +996,7 @@ export function MeetingRecording({
     ) {
       capTriggeredRef.current = "backpressure";
       setWarning(t("meeting.stopReasonBackpressure"));
-      void finishRecording(gen, "backpressure");
+      finishRecording(gen);
     }
   }
 
@@ -1066,7 +1067,7 @@ export function MeetingRecording({
     }
   }
 
-  function finishRecording(gen: number, reason: string) {
+  function finishRecording(gen: number) {
     if (gen !== generationRef.current) return;
     if (finishingRef.current) return;
     finishingRef.current = true;
@@ -1074,13 +1075,19 @@ export function MeetingRecording({
     const id = meetingIdRef.current;
     if (!id) return;
     const recorder = recorderRef.current;
-    const started = startedAtRef.current || Date.now();
+    const duration = Math.max(1, Math.ceil(performance.now() - startedAtRef.current));
     const complete = async () => {
       if (gen !== generationRef.current || !mountedRef.current) return;
+      if (duration > limitsRef.current.maxDurationMs) {
+        abortLocalActivity(true);
+        updatePhase("upload_error");
+        setWarning("");
+        setError(t("meeting.captureIncomplete"));
+        setErrorCode("meeting_capture_incomplete");
+        return;
+      }
       flushPending(gen, id);
       publishProgress();
-      const duration =
-        reason === "duration" ? limitsRef.current.maxDurationMs : Math.max(1, Date.now() - started);
       pendingFinalizeDurationRef.current = duration;
       if (uploadFailedRef.current) {
         updatePhase("upload_error");
@@ -1265,7 +1272,7 @@ export function MeetingRecording({
             setWarning(t("meeting.micEnded"));
           } else if (phaseRef.current === "recording") {
             setWarning(t("meeting.micEnded"));
-            void finishRecording(gen, "track_ended");
+            finishRecording(gen);
           }
         };
       }
@@ -1362,39 +1369,141 @@ export function MeetingRecording({
     );
   }
 
-  async function probeFileDuration(file: File): Promise<number | null> {
-    if (typeof Audio === "undefined") return null;
-    const url = URL.createObjectURL(file);
+  async function probeFileDuration(file: File, format: MeetingFormat): Promise<number | null> {
+    // Read container metadata only. Blob URLs violate the page CSP and decoded PCM
+    // can be much larger than the upload. The server still measures every file.
     try {
-      return await new Promise<number | null>((resolve) => {
-        const audio = new Audio();
-        let settled = false;
-        const finish = (value: number | null) => {
-          if (settled) return;
-          settled = true;
-          audio.src = "";
-          resolve(value);
-        };
-        const timer = window.setTimeout(() => finish(null), 1200);
-        audio.preload = "metadata";
-        audio.onloadedmetadata = () => {
-          window.clearTimeout(timer);
-          const duration = audio.duration;
-          if (Number.isFinite(duration) && duration > 0) {
-            finish(Math.ceil(duration * 1000));
-          } else finish(null);
-        };
-        audio.onerror = () => {
-          window.clearTimeout(timer);
-          finish(null);
-        };
-        audio.src = url;
-      });
+      const head = new DataView(await file.slice(0, 65536).arrayBuffer());
+      if (format === "wav") {
+        if (
+          head.getUint32(0) !== 0x52494646 ||
+          head.getUint32(8) !== 0x57415645 ||
+          head.getUint32(4, true) !== file.size - 8
+        )
+          return null;
+        let rate = 0;
+        let align = 0;
+        for (let i = 12; i + 8 <= head.byteLength; ) {
+          const tag = head.getUint32(i);
+          const size = head.getUint32(i + 4, true);
+          if (i + 8 + size > file.size) return null;
+          if (tag === 0x666d7420) {
+            // fmt
+            if (size < 16 || rate || head.getUint16(i + 8, true) !== 1) return null;
+            rate = head.getUint32(i + 16, true);
+            align = head.getUint16(i + 20, true);
+            const bits = head.getUint16(i + 22, true);
+            if (
+              !rate ||
+              !align ||
+              !bits ||
+              bits % 8 ||
+              align * 8 !== head.getUint16(i + 10, true) * bits ||
+              rate !== head.getUint32(i + 12, true) * align
+            )
+              return null;
+          }
+          if (tag === 0x64617461 && rate && size && size % align === 0)
+            return Math.ceil((size * 1000) / rate);
+          i += 8 + size + (size % 2);
+        }
+      }
+      if (format === "mp4") {
+        // Skip mdat by size, including when moov follows the payload.
+        let end = file.size;
+        let movie = false;
+        let offset = 0;
+        for (let n = 0; n < 64 && offset < end; n++) {
+          const box = new DataView(await file.slice(offset, offset + 48).arrayBuffer());
+          const extended = box.getUint32(0) === 1;
+          const size = extended ? Number(box.getBigUint64(8)) : box.getUint32(0);
+          const header = extended ? 16 : 8;
+          if (size < header || offset + size > end) return null;
+          if (!movie && box.getUint32(4) === 0x6d6f6f76) {
+            movie = true;
+            end = offset + size;
+            offset += header;
+            continue;
+          }
+          if (movie && box.getUint32(4) === 0x6d766864) {
+            const version = box.getUint8(header);
+            const scaleOffset = header + (version ? 20 : 12);
+            if (version > 1 || size < scaleOffset + (version ? 12 : 8)) return null;
+            const scale = box.getUint32(scaleOffset);
+            const ticks = version
+              ? Number(box.getBigUint64(scaleOffset + 4))
+              : box.getUint32(scaleOffset + 4);
+            return scale && ticks ? Math.ceil((ticks * 1000) / scale) : null;
+          }
+          offset += size;
+        }
+      }
+      if (format === "ogg" && head.getUint32(0) === 0x4f676753) {
+        const start = 27 + head.getUint8(26);
+        const opus = head.getBigUint64(start) === 0x4f70757348656164n;
+        if (
+          !opus &&
+          (head.getUint32(start) !== 0x01766f72 || head.getUint32(start + 3) !== 0x72626973)
+        )
+          return null;
+        const rate = opus ? 48000 : head.getUint32(start + 12, true);
+        const delay = opus ? head.getUint16(start + 10, true) : 0;
+        const tail = new DataView(await file.slice(-65536).arrayBuffer());
+        for (let i = tail.byteLength - 27; i >= 0; i--) {
+          if (
+            tail.getUint32(i) !== 0x4f676753 ||
+            !(tail.getUint8(i + 5) & 4) ||
+            tail.getUint32(i + 14) !== head.getUint32(14)
+          )
+            continue;
+          const count = tail.getUint8(i + 26);
+          let end = i + 27 + count;
+          for (let j = 0; j < count; j++) end += tail.getUint8(i + 27 + j);
+          if (end !== tail.byteLength) continue;
+          const samples = Number(tail.getBigUint64(i + 6, true)) - delay;
+          return rate && samples > 0 ? Math.ceil((samples * 1000) / rate) : null;
+        }
+      }
+      if (format === "webm" && head.getUint32(0) === 0x1a45dfa3) {
+        // Walk Segment Info only. Streaming files may omit Duration.
+        let offset = 0;
+        let end = head.byteLength;
+        let info = false;
+        let scale = 1000000;
+        let duration = 0;
+        while (offset < end) {
+          const width = Math.clz32(head.getUint8(offset)) - 23;
+          if (width > 4) return null;
+          let tag = 0;
+          for (let j = 0; j < width; j++) tag = tag * 256 + head.getUint8(offset++);
+          const first = head.getUint8(offset++);
+          const length = Math.clz32(first) - 23;
+          if (length > 8) return null;
+          let size = first & (255 >> length);
+          for (let j = 1; j < length; j++) size = size * 256 + head.getUint8(offset++);
+          if (!info && tag === 0x18538067) continue;
+          if (offset + size > end) return null;
+          if (!info && tag === 0x1549a966) {
+            info = true;
+            end = offset + size;
+            continue;
+          }
+          if (info && tag === 0x2ad7b1 && size <= 8) {
+            scale = 0;
+            for (let j = 0; j < size; j++) scale = scale * 256 + head.getUint8(offset + j);
+          }
+          if (info && tag === 0x4489 && (size === 4 || size === 8)) {
+            duration = size === 4 ? head.getFloat32(offset) : head.getFloat64(offset);
+          }
+          offset += size;
+        }
+        if (scale && Number.isFinite(duration) && duration > 0)
+          return Math.ceil((duration * scale) / 1000000);
+      }
     } catch {
-      return null;
-    } finally {
-      URL.revokeObjectURL(url);
+      // Missing or incomplete metadata is not evidence of an in-range duration.
     }
+    return null;
   }
 
   async function uploadFile(file: File) {
@@ -1446,7 +1555,7 @@ export function MeetingRecording({
     setLabelSuccess("");
     updatePhase("requesting");
     mimeRef.current = format === "webm" ? "audio/webm" : `audio/${format}`;
-    const duration = await probeFileDuration(file);
+    const duration = await probeFileDuration(file, format);
     if (gen !== generationRef.current || !mountedRef.current) return;
     if (duration !== null && duration > limitsRef.current.maxDurationMs) {
       updatePhase("idle");
@@ -1454,6 +1563,7 @@ export function MeetingRecording({
       setErrorCode("meeting_duration_too_long");
       return;
     }
+    if (duration === null) setWarning(t("meeting.durationUnknown"));
     capturedBytesRef.current = file.size;
     fileBacklogBytesRef.current = file.size;
     fileBacklogPartsRef.current = Math.ceil(file.size / limitsRef.current.maxPartBytes);
@@ -1527,7 +1637,7 @@ export function MeetingRecording({
   function stopCapture() {
     const gen = generationRef.current;
     if (phaseRef.current === "recording") {
-      void finishRecording(gen, "user");
+      finishRecording(gen);
     } else if (phaseRef.current === "requesting") {
       void cancelActive();
     }
@@ -1564,10 +1674,10 @@ export function MeetingRecording({
         setErrorCode("meeting_status_uncertain");
         return;
       }
-      if (next.total_bytes > 0) {
-        capturedBytesRef.current = next.total_bytes;
-        setTotalBytes(next.total_bytes);
-      }
+      capturedBytesRef.current = next.total_bytes;
+      uploadedBytesRef.current = next.total_bytes;
+      setUploadedBytes(next.total_bytes);
+      setTotalBytes(next.total_bytes);
       applyServerStatus(next, gen);
       if (next.state === "queued" || next.state === "processing") startPolling(id, gen);
     } catch (err) {
@@ -2364,11 +2474,15 @@ export function MeetingRecording({
 
           {showRecovery ? (
             <div className="meeting-recovery" data-meeting-recovery="true">
-              <p className="meeting-disclosure">{t("meeting.recoveryNotice")}</p>
+              <p className="meeting-disclosure">
+                {t(error ? "meeting.dismissWarning" : "meeting.recoveryNotice")}
+              </p>
               {status ? (
                 <p className="meeting-status" role="status">
                   {t(
-                    `meeting.state${status.state.charAt(0).toUpperCase()}${status.state.slice(1)}` as never,
+                    status.state === "outcome_unknown"
+                      ? "meeting.stateOutcomeUnknown"
+                      : (`meeting.state${status.state.charAt(0).toUpperCase()}${status.state.slice(1)}` as never),
                   )}
                   {status.total_bytes > 0
                     ? ` · ${t("meeting.bytesProgress", {
@@ -2399,6 +2513,27 @@ export function MeetingRecording({
                 >
                   {t("meeting.refreshStatus")}
                 </button>
+                {error && meetingId ? (
+                  <button
+                    type="button"
+                    className="btn line"
+                    data-meeting-dismiss="true"
+                    disabled={locked || refreshing}
+                    onClick={() => {
+                      try {
+                        if (sessionStorage.getItem(currentKey) === meetingId)
+                          sessionStorage.removeItem(currentKey);
+                      } catch {
+                        setError(t("meeting.dismissFailed"));
+                        return;
+                      }
+                      abortLocalActivity(true);
+                      resetLocal();
+                    }}
+                  >
+                    {t("meeting.dismissReference")}
+                  </button>
+                ) : null}
                 {showDelete ? (
                   <button
                     type="button"

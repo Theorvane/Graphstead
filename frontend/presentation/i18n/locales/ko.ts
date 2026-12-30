@@ -904,11 +904,19 @@ export const ko = {
       "삭제 결과를 확인할 수 없습니다. 다시 시도하기 전에 녹음 상태를 새로고침하세요. 자동 재시도는 하지 않았습니다.",
     refreshStatus: "상태 새로고침",
     statusUncertain: "녹음 상태를 읽지 못했습니다.",
+    captureIncomplete:
+      "마지막 오디오가 녹음 한도를 초과해 녹음을 마무리하지 못했습니다. 미완성 초안을 삭제하고 다시 시도하세요.",
+    durationUnknown:
+      "파일의 재생 시간을 확인할 수 없습니다. 업로드를 마무리하기 전에 서버에서 확인합니다.",
+    dismissWarning:
+      "서버에서 삭제되었는지 확인할 수 없습니다. 이 탭에서 기록만 지우면 서버에 초안과 오디오가 남아 있어도 다시 열지 못할 수 있습니다.",
+    dismissReference: "이 탭에서 기록만 지우기",
+    dismissFailed: "이 탭에서 녹음 기록을 지우지 못했습니다.",
     recoveryNotice:
       "이 문서의 녹음 초안을 찾았습니다. 마이크는 꺼져 있으며 자동으로 다시 시작되지 않습니다. 업로드된 오디오가 유효하면 마무리하거나 지금 삭제할 수 있습니다.",
     finalizeRecovery: "녹음 마무리",
-    stopReasonDuration: "{{minutes}}분 제한에 도달하여 녹음을 중지했습니다.",
-    stopReasonSize: "{{mib}} MiB 제한에 도달하여 녹음을 중지했습니다.",
+    stopReasonDuration: "{{minutes}}분 제한을 넘지 않도록 녹음을 미리 중지했습니다.",
+    stopReasonSize: "{{mib}} MiB 제한을 넘지 않도록 녹음을 미리 중지했습니다.",
     stopReasonBackpressure:
       "업로드가 지연되어 녹음을 중지했습니다. 이 탭을 열어 두거나 더 빠른 연결을 사용하세요.",
     micEnded: "마이크 접근이 종료되어 녹음을 중지했습니다.",

@@ -922,11 +922,19 @@ export const en: TranslationResources = {
       "The delete result could not be confirmed. Reload the recording status before trying again; no automatic retry was sent.",
     refreshStatus: "Refresh status",
     statusUncertain: "Could not read the recording status.",
+    captureIncomplete:
+      "The final audio exceeded a recording limit. The recording could not be finalized. Delete the incomplete draft and try again.",
+    durationUnknown:
+      "This file’s duration is unknown. The server will check it before finalizing the upload.",
+    dismissWarning:
+      "Server deletion is unconfirmed. Dismissing this reference only removes it from this tab. The draft and audio may remain on the server and you may lose access to them.",
+    dismissReference: "Dismiss local reference",
+    dismissFailed: "Could not remove this tab’s recording reference.",
     recoveryNotice:
       "A recording draft for this note was found. The microphone is off and never restarts automatically. You can finalize uploaded audio when valid or delete it now.",
     finalizeRecovery: "Finalize recording",
-    stopReasonDuration: "Recording stopped at the {{minutes}}-minute limit.",
-    stopReasonSize: "Recording stopped at the {{mib}} MiB limit.",
+    stopReasonDuration: "Recording stopped early to stay within the {{minutes}}-minute limit.",
+    stopReasonSize: "Recording stopped early to stay within the {{mib}} MiB limit.",
     stopReasonBackpressure:
       "Recording stopped because uploads fell behind. Keep this tab open or use a faster connection.",
     micEnded: "Microphone access ended. Recording stopped.",

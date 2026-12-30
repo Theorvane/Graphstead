@@ -334,6 +334,16 @@ async function attachRoutes(page, h) {
     const path = url.pathname;
     const api = path.startsWith("/api") ? path.slice(4) : path;
     const method = req.method();
+    if (path === "/" && h.csp) {
+      return route.fulfill({
+        contentType: "text/html",
+        headers: { "Content-Security-Policy": h.csp },
+        body: readFileSync("app/static/index.html", "utf8").replace(
+          "__STYLE_NONCE__",
+          "c3ludGhldGlj",
+        ),
+      });
+    }
     if (path === "/") return route.fulfill({ path: "app/static/index.html" });
     if (path.startsWith("/static/")) {
       const file = join(dist, basename(path));
@@ -781,6 +791,35 @@ async function attachRoutes(page, h) {
       rec.manifest_sha256 = hasher.digest("hex");
       rec.total_bytes = total;
       rec.duration_ms = body.duration_ms;
+      if (h.verifyChrome) {
+        const limits = preflightPayload(h, wid).limits;
+        const streamed = Buffer.concat(
+          h.requests.partPut.filter((part) => part.id === id).map((part) => part.buffer),
+        );
+        const measured = Number(
+          execFileSync(
+            process.env.PYTHON || "python3.12",
+            [
+              "-c",
+              `
+import math, struct, sys
+from pathlib import Path
+source = Path("app/meetings_api.py").read_text()
+exec(source[source.index("def _media_duration_ms"):source.index("def _finalize_recording")])
+data = sys.stdin.buffer.read()
+print(_media_duration_ms("webm", iter([data]), len(data)))
+`,
+            ],
+            { cwd: root, input: streamed },
+          ),
+        );
+        assert.ok(
+          measured > 0 && measured <= limits.max_duration_ms && streamed.length <= limits.max_bytes,
+          "Chrome streaming bytes pass server measurement",
+        );
+        console.log("PASS Chrome WebM", streamed.length, "bytes", measured, "ms");
+        rec.duration_ms = measured;
+      }
       rec.state = "sealed";
       rec.revision += 1;
       return json(200, { ...recordingPublic(rec), ...h.finalizeFault });
@@ -955,6 +994,8 @@ async function attachRoutes(page, h) {
       }
       const note_id = h.recordings.get(id).note_id;
       h.recordings.delete(id);
+      if (h.lostDeleteReceipt)
+        return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
       return json(200, { ok: true, id, workspace_id: wid, note_id });
     }
 
@@ -1947,6 +1988,7 @@ async function runMicConsentAndRecovery(browser) {
       window.MediaRecorder = window.__meetingProbe.originalMediaRecorder;
       window.__meetingProbe.mode = "real";
     });
+    h.verifyChrome = true;
     // Real fake-device recording: recording stops immediately when Stop is clicked.
     await panel.locator('[data-meeting-start="true"]').click();
     await page.waitForFunction(
@@ -1982,29 +2024,7 @@ async function runMicConsentAndRecovery(browser) {
     assert.equal(h.requests.createMeeting[0].idempotencyHeader, create1.idempotency_key);
     const recId = [...h.recordings.keys()][0];
     assert.equal(h.recordings.get(recId).format, "webm");
-    const streamed = Buffer.concat(h.requests.partPut.map((part) => part.buffer));
-    const measured = Number(
-      execFileSync(
-        process.env.PYTHON || "python3.12",
-        [
-          "-c",
-          `
-import math, struct, sys
-from pathlib import Path
-source = Path("app/meetings_api.py").read_text()
-exec(source[source.index("def _media_duration_ms"):source.index("def _finalize_recording")])
-data = sys.stdin.buffer.read()
-print(_media_duration_ms("webm", iter([data]), len(data)))
-`,
-        ],
-        { cwd: root, input: streamed },
-      ),
-    );
-    assert.ok(
-      measured > 0 && measured <= 7200000,
-      "Chrome streaming bytes pass server measurement",
-    );
-    console.log("PASS Chrome WebM", streamed.length, "bytes", measured, "ms");
+    h.verifyChrome = false;
     // Delete now at sealed stage calls both delete endpoints and resets.
     const deleteAudioBeforeSealed = h.requests.deleteAudio.length;
     const deleteMeetingBeforeSealed = h.requests.deleteMeeting.length;
@@ -2213,20 +2233,24 @@ async function runRetryCapsAndDelete(browser) {
       await context.close();
     }
   }
-  // Duration cap stops recording early, stops all tracks, seals, and still requires Step 2 consent.
-  {
+  // Verify the exact uploaded bytes, including the final event, with the Python parser.
+  for (const cap of ["duration", "bytes"]) {
+    const max_duration_ms = cap === "duration" ? 700 : 7200000;
+    const max_bytes = cap === "bytes" ? 5000 : 40 * 1024 * 1024;
     const h = createHarness({
       meetingReady: true,
       preflightOverrides: {
-        max_duration_ms: 700,
+        max_duration_ms,
+        max_bytes,
         limits: {
-          max_bytes: 40 * 1024 * 1024,
-          max_duration_ms: 700,
+          max_bytes,
+          max_duration_ms,
           part_max_bytes: 1024 * 1024,
           max_parts: 8192,
         },
       },
     });
+    h.verifyChrome = true;
     const { page, context, errors } = await openPage(browser, {
       width: 1440,
       height: 900,
@@ -2243,15 +2267,20 @@ async function runRetryCapsAndDelete(browser) {
           document.querySelector('[data-meeting-participant-consent="true"]'),
       );
       await panel.locator('[data-meeting-participant-consent="true"]').check();
+      await page.evaluate(() => {
+        window.__meetingProbe.events = [];
+        const start = MediaRecorder.prototype.start;
+        MediaRecorder.prototype.start = function (...args) {
+          this.addEventListener("dataavailable", (event) =>
+            window.__meetingProbe.events.push(event.data),
+          );
+          return start.apply(this, args);
+        };
+      });
       await panel.locator('[data-meeting-start="true"]').click();
-      await page.waitForFunction(
-        () =>
-          document
-            .querySelector('.meeting-recording [data-meeting-warning="true"]')
-            ?.textContent?.includes("1-minute"),
-        null,
-        { timeout: 6000 },
-      );
+      await panel
+        .locator("[data-meeting-warning]", { hasText: cap === "duration" ? "1-minute" : "MiB" })
+        .waitFor({ timeout: 6000 });
       assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
       await page.waitForFunction(
         () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "sealed",
@@ -2262,6 +2291,18 @@ async function runRetryCapsAndDelete(browser) {
         await panel.locator('[data-meeting-provider-consent="true"]').isChecked(),
         false,
       );
+      const emitted = await page.evaluate(async () =>
+        Array.from(new Uint8Array(await new Blob(window.__meetingProbe.events).arrayBuffer())),
+      );
+      assert.deepEqual(
+        Buffer.concat(h.requests.partPut.map((part) => part.buffer)),
+        Buffer.from(emitted),
+      );
+      const [recording] = h.recordings.values();
+      assert.ok(recording.total_bytes > 0 && recording.total_bytes < max_bytes);
+      assert.ok(recording.duration_ms > 0 && recording.duration_ms <= max_duration_ms);
+      assert.ok(h.requests.finalize[0].body.duration_ms < max_duration_ms);
+      console.log("PASS complete Chrome stream within", cap, "cap");
       await panel.locator('[data-meeting-delete-now="true"]').click();
       await page.waitForFunction(
         () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
@@ -2816,6 +2857,9 @@ async function runReceiptAndAccessGuards(browser) {
     "cancel-503",
     "ready-expired",
     "duration-over",
+    "long-mp4",
+    "long-webm",
+    "long-ogg",
     "revoke-live",
     "revoke-create",
     "ended-create",
@@ -2824,6 +2868,22 @@ async function runReceiptAndAccessGuards(browser) {
     "reload-ready",
   ]) {
     const h = createHarness({ meetingReady: true });
+    const overLimit = scenario === "duration-over" || scenario.startsWith("long-");
+    if (overLimit) {
+      h.csp = execFileSync(
+        process.env.PYTHON || "python3.12",
+        [
+          "-c",
+          `
+from pathlib import Path
+source = Path("app/main.py").read_text()
+exec(source[source.index("def _security_headers"):source.index("@app.middleware",source.index("def _security_headers"))])
+print(_security_headers("c3ludGhldGlj", "(self)")["Content-Security-Policy"])
+`,
+        ],
+        { cwd: root, encoding: "utf8" },
+      ).trim();
+    }
     const { page, context } = await openPage(browser, {
       width: 1440,
       height: 900,
@@ -2832,20 +2892,17 @@ async function runReceiptAndAccessGuards(browser) {
       harness: h,
     });
     page.setDefaultTimeout(8000);
+    if (h.csp)
+      await page.addInitScript(() => {
+        window.__violations = [];
+        document.addEventListener("securitypolicyviolation", (e) =>
+          window.__violations.push(e.violatedDirective),
+        );
+      });
     try {
       await openNoteUrl(page, h, NOTE_A);
       const { panel } = await openMeetingMode(page, T);
       await panel.locator("[data-meeting-participant-consent]").check();
-      if (scenario === "duration-over") {
-        await page.evaluate(() => {
-          window.Audio = class {
-            duration = 7200.001;
-            set src(value) {
-              if (value) setTimeout(() => this.onloadedmetadata(), 50);
-            }
-          };
-        });
-      }
       if (
         scenario.startsWith("revoke-") ||
         scenario === "ended-create" ||
@@ -2922,20 +2979,81 @@ async function runReceiptAndAccessGuards(browser) {
           h.finalizeFault = { state: "ready" };
           h.statusFault = { workspace_id: WID2 };
         }
-        await uploadMeetingFile(page, panel, {
-          name: "probe.webm",
-          mimeType: "audio/webm",
-          buffer: audioBuffer(1024),
-        });
-        if (scenario.startsWith("create-") || scenario === "duration-over") {
+        if (scenario === "duration-over") {
+          const rate = 4000;
+          const size = 7201 * rate;
+          const wav = Buffer.alloc(size + 44, 128);
+          wav.write("RIFF");
+          wav.writeUInt32LE(size + 36, 4);
+          wav.write("WAVEfmt ", 8);
+          wav.writeUInt32LE(16, 16);
+          wav.writeUInt16LE(1, 20);
+          wav.writeUInt16LE(1, 22);
+          wav.writeUInt32LE(rate, 24);
+          wav.writeUInt32LE(rate, 28);
+          wav.writeUInt16LE(1, 32);
+          wav.writeUInt16LE(8, 34);
+          wav.write("data", 36);
+          wav.writeUInt32LE(size, 40);
+          await uploadMeetingFile(page, panel, {
+            name: "long.wav",
+            mimeType: "audio/wav",
+            buffer: wav,
+          });
+        } else if (scenario === "long-mp4") {
+          const mp4 = Buffer.from(
+            "0000000866747970000000246d6f6f760000001c6d766864" + "00".repeat(20),
+            "hex",
+          );
+          mp4.writeUInt32BE(1000, 36);
+          mp4.writeUInt32BE(7201000, 40);
+          await uploadMeetingFile(page, panel, {
+            name: "long.mp4",
+            mimeType: "audio/mp4",
+            buffer: mp4,
+          });
+        } else if (scenario === "long-webm") {
+          const webm = Buffer.from("1a45dfa38018538067ff1549a9668b448988" + "00".repeat(8), "hex");
+          webm.writeDoubleBE(7201000, 18);
+          await uploadMeetingFile(page, panel, {
+            name: "long.webm",
+            mimeType: "audio/webm",
+            buffer: webm,
+          });
+        } else if (scenario === "long-ogg") {
+          const ogg = Buffer.alloc(76);
+          ogg.write("OggS");
+          ogg[5] = 2;
+          ogg[26] = 1;
+          ogg[27] = 19;
+          ogg.write("OpusHead", 28);
+          ogg.write("OggS", 47);
+          ogg[52] = 4;
+          ogg.writeBigUInt64LE(7201n * 48000n, 53);
+          ogg[73] = 1;
+          ogg[74] = 1;
+          await uploadMeetingFile(page, panel, {
+            name: "long.ogg",
+            mimeType: "audio/ogg",
+            buffer: ogg,
+          });
+        } else {
+          await uploadMeetingFile(page, panel, {
+            name: "probe.webm",
+            mimeType: "audio/webm",
+            buffer: audioBuffer(1024),
+          });
+        }
+        if (scenario.startsWith("create-") || overLimit) {
           await panel
             .locator(
-              scenario === "duration-over"
+              overLimit
                 ? '[data-meeting-error-code="meeting_duration_too_long"]'
                 : '[data-meeting-error-code="meeting_uncertain"]',
             )
             .waitFor();
-          assert.equal(h.requests.createMeeting.length, scenario === "duration-over" ? 0 : 1);
+          if (h.csp) assert.deepEqual(await page.evaluate(() => window.__violations), []);
+          assert.equal(h.requests.createMeeting.length, overLimit ? 0 : 1);
           assert.equal(h.requests.partPut.length, 0);
         } else if (scenario.startsWith("part-") || scenario === "finalize-state") {
           await panel.locator("[data-meeting-upload-error]").waitFor();
@@ -3034,12 +3152,129 @@ async function runReceiptAndAccessGuards(browser) {
   }
 }
 
+async function runRecoveryRegressions(browser) {
+  for (const scenario of [
+    "lost-delete",
+    "scope-404",
+    "recovered-progress",
+    "unknown-state",
+    "overflow-tail",
+  ]) {
+    const h = createHarness({ meetingReady: true, pollStates: ["outcome_unknown"] });
+    const { page, context } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    page.setDefaultTimeout(8000);
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const { panel } = await openMeetingMode(page, en);
+      await panel.locator("[data-meeting-participant-consent]").check();
+      if (scenario === "overflow-tail") {
+        await page.evaluate(() => {
+          window.__meetingProbe.mode = "stub";
+          window.MediaRecorder = class {
+            static isTypeSupported() {
+              return true;
+            }
+            start() {
+              this.state = "recording";
+            }
+            stop() {
+              this.state = "inactive";
+              this.ondataavailable?.({ data: new Blob([new Uint8Array(40 * 1024 * 1024 + 1)]) });
+              this.onstop?.();
+            }
+          };
+        });
+        await panel.locator("[data-meeting-start]").click();
+        await panel.locator("[data-meeting-stop]").click();
+        await panel.locator('[data-meeting-error-code="meeting_capture_incomplete"]').waitFor();
+        assert.equal(h.requests.partPut.length + h.requests.finalize.length, 0);
+        assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
+      } else if (scenario === "recovered-progress") {
+        h.finalizeError = { status: 503, detail: "meeting_storage_failed" };
+        await uploadMeetingFile(page, panel, {
+          name: "tiny.webm",
+          mimeType: "audio/webm",
+          buffer: audioBuffer(512),
+        });
+        await panel.locator("[data-meeting-upload-error]").waitFor();
+        await page.reload();
+        await openMeetingMode(page, en);
+        await panel.locator("[data-meeting-finalize-recovery]").waitFor();
+        assert.match(await panel.innerText(), /Uploaded 512 \/ 512 bytes/);
+      } else {
+        await startTinyUploadAndSeal(page, h, en, panel);
+        assert.ok((await panel.innerText()).includes(en.meeting.durationUnknown));
+        if (scenario === "unknown-state") {
+          await panel.locator("[data-meeting-provider-consent]").check();
+          await panel.locator("[data-meeting-transcribe]").click();
+          await panel.locator("[data-meeting-outcome-unknown]").waitFor();
+          h.audioDisabled = true;
+          await panel.locator("[data-meeting-delete-now]").click();
+          await panel.locator('[data-meeting-error-code="meeting_delete_uncertain"]').waitFor();
+          assert.ok((await panel.innerText()).includes(en.meeting.stateOutcomeUnknown));
+          assert.doesNotMatch(await panel.innerText(), /meeting\.state/);
+        } else {
+          const id = await panel.getAttribute("data-meeting-id");
+          if (scenario === "lost-delete") {
+            h.lostDeleteReceipt = true;
+            await panel.locator("[data-meeting-delete-now]").click();
+            await panel.locator('[data-meeting-error-code="meeting_delete_uncertain"]').waitFor();
+            assert.equal(h.recordings.has(id), false);
+          } else {
+            await page.route("**/api/meetings/" + id, (route) =>
+              route.fulfill({
+                status: 404,
+                json: { detail: "Meeting not found or outside permitted scope" },
+              }),
+            );
+          }
+          await page.evaluate(() =>
+            sessionStorage.setItem('meeting:["other","other","other"]', "unrelated"),
+          );
+          await page.reload();
+          await openMeetingMode(page, en);
+          await panel.locator("[data-meeting-dismiss]").waitFor();
+          await panel.locator("[data-meeting-refresh]").click();
+          await panel.locator("[data-meeting-dismiss]").waitFor();
+          assert.ok((await panel.innerText()).includes(en.meeting.dismissWarning));
+          assert.equal((await panel.innerText()).includes(en.meeting.deleted), false);
+          await panel.locator("[data-meeting-dismiss]").click();
+          await panel.locator("[data-meeting-participant-consent]").check();
+          assert.equal(await panel.locator("[data-meeting-start]").isEnabled(), true);
+          assert.deepEqual(
+            await page.evaluate(() =>
+              Object.entries(sessionStorage)
+                .filter(([key]) => key.startsWith("meeting:"))
+                .map(([, value]) => value),
+            ),
+            ["unrelated"],
+          );
+          assert.equal(h.requests.deleteMeeting.length, Number(scenario === "lost-delete"));
+          assert.equal(h.requests.deleteAudio.length, Number(scenario === "lost-delete"));
+          assert.equal(h.recordings.has(id), scenario === "scope-404");
+          assert.equal(await panel.locator("[data-meeting-notice]").count(), 0);
+        }
+      }
+      console.log("PASS", scenario);
+    } finally {
+      await context.close();
+    }
+  }
+}
+
 const browser = await chromium.launch({
   channel: "chrome",
   headless: true,
   args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
 });
 try {
+  await runRecoveryRegressions(browser);
   await runReceiptAndAccessGuards(browser);
   const quick = process.env.MEETING_TEST_QUICK === "1";
   const combos = quick
