@@ -100,12 +100,12 @@ workspace/folder, stop and report; never create a replacement note.
   (`list_notes`, `search`, `read`, `backlinks`, `links`) and no write tool.
 - With a valid note-scoped token, `list_notes`/`search` succeed with filtered
   in-scope results that exclude out-of-scope notes, and permitted reads return
-  the expected `untrusted_note_data` envelope without credentials. A direct
-  service read of an excluded note (backend REST/service API) returns HTTP `404`;
-  that is a data-scope result, not an authentication failure. In an MCP
-  `tools/call`, the same denial is normally a tool result with `isError=true`
-  carried over HTTP `200`; verify the tool error and that no excluded note data
-  is returned.
+  the expected `untrusted_note_data` envelope without credentials. Direct
+  service reads (`surface.read`) raise HTTP `404` for excluded or out-of-scope
+  notes; that is a data-scope result, not an authentication failure. Over MCP
+  `tools/call`, the transport normally returns HTTP `200` with a tool error
+  result (`isError=true`) and no excluded note data; verify the tool error and
+  the absence of excluded note data.
 - Separately, an invalid, expired, or revoked token (including after membership
   removal) fails authentication with HTTP `401`; verify revocation and filtering
   independently.
