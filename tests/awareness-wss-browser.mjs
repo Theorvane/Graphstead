@@ -131,7 +131,9 @@ async function attachHttpRoutes(page, h, label) {
       if (typeof gate === "function") gate = gate(entry);
       if (gate) await gate;
       try {
-        return await route.fulfill({ json: h.settings });
+        const result = await route.fulfill({ json: h.settings });
+        entry.resolvedAt = Date.now();
+        return result;
       } catch {
         return;
       }
@@ -147,13 +149,14 @@ async function attachHttpRoutes(page, h, label) {
       }
       const entry = { label, body, at: Date.now(), index: h.putRequests.length };
       h.putRequests.push(entry);
+      h.puts.push(body);
+      h.settings = { ...h.settings, opt_out: body.opt_out };
+      const responseSettings = h.settings;
       let gate = h.putGates.get(label);
       if (typeof gate === "function") gate = gate(entry);
       if (gate) await gate;
-      h.puts.push(body);
-      h.settings = { ...h.settings, opt_out: body.opt_out };
       try {
-        return await route.fulfill({ json: h.settings });
+        return await route.fulfill({ json: responseSettings });
       } catch {
         return;
       }
@@ -1127,6 +1130,205 @@ try {
       throw error;
     } finally {
       await page.close();
+    }
+  }
+
+  // R2 P1: stale opt-in 200 after commit cannot override a newer confirmed opt-out.
+  {
+    const context = await browser.newContext({
+      locale: "en-US",
+      viewport: { width: 1440, height: 900 },
+      colorScheme: "light",
+    });
+    const h = createHarness({ settings: allowedSettings({ opt_out: true }) });
+    h.snapshotParticipants = [peerParticipant()];
+    const tabA = await preparePage(browser, {
+      theme: "light",
+      lang: "en",
+      h,
+      label: "stale-A",
+      context,
+    });
+    const tabB = await preparePage(browser, {
+      theme: "light",
+      lang: "en",
+      h,
+      label: "stale-B",
+      context,
+    });
+    try {
+      await gotoNote(tabA.page, NOTE_A);
+      await waitFor(
+        () =>
+          h.settingsGets.some(
+            (entry) => entry.label === "stale-A" && entry.resolvedAt !== undefined,
+          ),
+        "tab A initial settings GET",
+      );
+      const aGetsInitial = h.settingsGets.filter((entry) => entry.label === "stale-A").length;
+      await tabA.page.waitForFunction(
+        (aria) =>
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+          aria,
+        localizedStatus("en", "statusOptOut"),
+      );
+      const sectionA = await openAwarenessSettings(tabA.page, 1440, "en");
+      const toggleA = sectionA.locator('[data-awareness-toggle="true"]');
+      assert.equal(await toggleA.getAttribute("aria-checked"), "false");
+      await toggleA.click();
+      assert.equal(await toggleA.getAttribute("aria-checked"), "true");
+
+      let releasePut;
+      const putGate = new Promise((resolve) => {
+        releasePut = resolve;
+      });
+      h.putGates.set("stale-A", putGate);
+      const responsePromise = tabA.page.waitForResponse(
+        (response) =>
+          response.url().endsWith("/api/settings/awareness") &&
+          response.request().method() === "PUT",
+      );
+      await sectionA.locator('button[type="submit"]').click();
+      await waitFor(
+        () =>
+          h.putRequests.some(
+            (entry) => entry.label === "stale-A" && entry.body.opt_out === false,
+          ),
+        "tab A opt-in commit before response hold",
+      );
+      assert.equal(h.settings.opt_out, false);
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const dialog = tabA.page.locator(".settings-dialog, .settings-dlg").first();
+        if (!(await dialog.isVisible().catch(() => false))) break;
+        await tabA.page.keyboard.press("Escape");
+        await tabA.page.waitForTimeout(30);
+      }
+      await tabA.page.locator(".settings-dialog, .settings-dlg").first().waitFor({
+        state: "hidden",
+      });
+      await tabA.page.waitForFunction(() => !document.querySelector(".awareness-settings"));
+
+      // Tab B reads the committed opt-in and connects.
+      await gotoNote(tabB.page, NOTE_A);
+      await waitFor(
+        () => h.connections.some((conn) => conn.label === "stale-B"),
+        "tab B enabled connection",
+      );
+      await waitForLiveOverlay(tabB.page, "en");
+      assert.equal(
+        h.connections.filter((conn) => conn.label === "stale-A").length,
+        0,
+        "tab A connected while its opt-in response was still held",
+      );
+
+      const sectionB = await openAwarenessSettings(tabB.page, 1440, "en");
+      const toggleB = sectionB.locator('[data-awareness-toggle="true"]');
+      assert.equal(await toggleB.getAttribute("aria-checked"), "true");
+      await toggleB.click();
+      assert.equal(await toggleB.getAttribute("aria-checked"), "false");
+      await Promise.all([
+        tabB.page.waitForResponse(
+          (response) =>
+            response.url().endsWith("/api/settings/awareness") &&
+            response.request().method() === "PUT",
+        ),
+        sectionB.locator('button[type="submit"]').click(),
+      ]);
+      assert.equal(h.settings.opt_out, true);
+      assert.deepEqual(h.puts.at(-1), { opt_out: true });
+      await waitFor(
+        () =>
+          h.connections
+            .filter((conn) => conn.label === "stale-B")
+            .every((conn) => conn.closed),
+        "tab B socket closed on opt-out",
+      );
+      await waitFor(() => {
+        const aGets = h.settingsGets.filter((entry) => entry.label === "stale-A");
+        return aGets.length > aGetsInitial && aGets.at(-1).resolvedAt !== undefined;
+      }, "tab A invalidation GET opt_out:true");
+      await tabA.page.waitForTimeout(60);
+      const bGetsBeforeRelease = h.settingsGets.filter(
+        (entry) => entry.label === "stale-B",
+      ).length;
+
+      // Release the stale committed opt-in 200 response with opt_out:false.
+      const staleReleaseAt = Date.now();
+      releasePut();
+      const staleResponse = await responsePromise;
+      assert.equal((await staleResponse.json()).opt_out, false);
+      await waitFor(
+        () =>
+          h.settingsGets.filter((entry) => entry.label === "stale-A").length >=
+          aGetsInitial + 2,
+        "fresh authoritative GET after superseded opt-in response",
+      );
+      await tabA.page.waitForTimeout(300);
+      assert.equal(h.settings.opt_out, true);
+      await tabA.page.waitForFunction(
+        (aria) =>
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+          aria,
+        localizedStatus("en", "statusOptOut"),
+      );
+      assert.equal(await tabA.page.locator(".awareness-presence-label").count(), 0);
+      const aConnections = h.connections.filter((conn) => conn.label === "stale-A");
+      assert.equal(aConnections.length, 0, "stale opt-in opened socket in tab A");
+      const aActiveFrames = h.frames.filter(
+        ({ conn, frame, at }) =>
+          conn.label === "stale-A" &&
+          at >= staleReleaseAt &&
+          frame.type === "awareness" &&
+          frame.state === "active",
+      );
+      assert.equal(aActiveFrames.length, 0, "stale opt-in sent active frame in tab A");
+      assert.equal(
+        h.settingsGets.filter((entry) => entry.label === "stale-B").length,
+        bGetsBeforeRelease,
+        "stale opt-in broadcast to tab B",
+      );
+
+      // A real fresh re-enable in tab B lets tab A connect and publish normally.
+      await toggleB.click();
+      assert.equal(await toggleB.getAttribute("aria-checked"), "true");
+      const reEnableAt = Date.now();
+      await Promise.all([
+        tabB.page.waitForResponse(
+          (response) =>
+            response.url().endsWith("/api/settings/awareness") &&
+            response.request().method() === "PUT",
+        ),
+        sectionB.locator('button[type="submit"]').click(),
+      ]);
+      assert.equal(h.settings.opt_out, false);
+      await waitFor(
+        () => h.connections.some((conn) => conn.label === "stale-A"),
+        "tab A reconnect after fresh re-enable",
+      );
+      const aConn = h.connections.find((conn) => conn.label === "stale-A");
+      await waitFor(
+        () =>
+          aConn.messages.some(
+            (frame) =>
+              frame.type === "awareness" &&
+              frame.state === "active" &&
+              frame.display_name === OWNER_CHOSEN,
+          ),
+        "tab A active frame after fresh re-enable",
+      );
+      await waitForLiveOverlay(tabA.page, "en");
+      assert.ok(reEnableAt > 0);
+      assert.deepEqual(tabA.errors, []);
+      assert.deepEqual(tabB.errors, []);
+      console.log("PASS stale opt-in response cannot override newer opt-out");
+    } catch (error) {
+      console.error("FAIL stale opt-in response", tabA.errors, tabB.errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await tabA.page.close();
+      await tabB.page.close();
+      await context.close();
     }
   }
 

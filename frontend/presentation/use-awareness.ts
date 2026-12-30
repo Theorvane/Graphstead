@@ -423,9 +423,21 @@ export interface UseAwarenessSettingsOptions {
   readonly workspaceId: string | null;
 }
 
+export interface AwarenessSaveToken {
+  readonly key: string;
+  readonly generation: number;
+}
+
+export type AwarenessSaveResult =
+  | { readonly outcome: "applied"; readonly settings: AwarenessSettings }
+  | { readonly outcome: "superseded" }
+  | { readonly outcome: "ignored" }
+  | { readonly outcome: "invalid" };
+
 export interface UseAwarenessSettingsResult extends AwarenessSettingsState {
   readonly refresh: () => Promise<AwarenessSettings | null>;
-  readonly applySaved: (next: AwarenessSettings) => AwarenessSettings | null;
+  readonly beginSave: () => AwarenessSaveToken;
+  readonly applySaved: (next: AwarenessSettings, token: AwarenessSaveToken) => AwarenessSaveResult;
   readonly reconcile: () => Promise<AwarenessSettings | null>;
 }
 
@@ -579,16 +591,33 @@ export function useAwarenessSettings({
     };
   }, [key, load]);
 
-  const applySaved = useCallback((next: AwarenessSettings): AwarenessSettings | null => {
-    const parsed = parseAwarenessSettings(next);
-    if (!parsed) return null;
-    seqRef.current++;
-    authoritativeRef.current = { key: keyRef.current, resolved: true, settings: parsed };
-    setSnapshot({ key: keyRef.current, settings: parsed, loaded: true, failed: false });
-    // Reuse the receiving channel as sender so this tab does not invalidate itself.
-    postPreferenceInvalidation(channelRef.current);
-    return parsed;
-  }, []);
+  const beginSave = useCallback(
+    (): AwarenessSaveToken => ({ key: keyRef.current, generation: seqRef.current }),
+    [],
+  );
+
+  const applySaved = useCallback(
+    (next: AwarenessSettings, token: AwarenessSaveToken): AwarenessSaveResult => {
+      const parsed = parseAwarenessSettings(next);
+      if (!parsed) return { outcome: "invalid" };
+      if (!token.key || token.key !== keyRef.current) return { outcome: "ignored" };
+      if (token.generation !== seqRef.current) {
+        // Superseded by a newer read, broadcast or preference generation: never
+        // stamp the stale response; keep presence suspended and reconcile freshly.
+        authoritativeRef.current = { key: keyRef.current, resolved: false, settings: null };
+        setSnapshot({ key: keyRef.current, settings: null, loaded: false, failed: false });
+        void load();
+        return { outcome: "superseded" };
+      }
+      seqRef.current++;
+      authoritativeRef.current = { key: keyRef.current, resolved: true, settings: parsed };
+      setSnapshot({ key: keyRef.current, settings: parsed, loaded: true, failed: false });
+      // Reuse the receiving channel as sender so this tab does not invalidate itself.
+      postPreferenceInvalidation(channelRef.current);
+      return { outcome: "applied", settings: parsed };
+    },
+    [load],
+  );
 
   const reconcile = useCallback((): Promise<AwarenessSettings | null> => {
     authoritativeRef.current = { key: keyRef.current, resolved: false, settings: null };
@@ -597,5 +626,5 @@ export function useAwarenessSettings({
     return load();
   }, [load]);
 
-  return { ...current, refresh: load, applySaved, reconcile };
+  return { ...current, refresh: load, beginSave, applySaved, reconcile };
 }

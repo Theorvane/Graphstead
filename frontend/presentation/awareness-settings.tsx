@@ -2,12 +2,14 @@ import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as Switch from "@radix-ui/react-switch";
 import type { AwarenessSettings, WikiClient } from "../contracts/wiki";
+import type { AwarenessSaveResult, AwarenessSaveToken } from "./use-awareness";
 
 export function AwarenessSettingsSection({
   api,
   onNotify,
   settings,
   loading,
+  onBeginSave,
   onSaved,
   onReconcile,
 }: {
@@ -15,7 +17,8 @@ export function AwarenessSettingsSection({
   onNotify: (msg: string) => void;
   settings: AwarenessSettings | null;
   loading: boolean;
-  onSaved: (next: AwarenessSettings) => AwarenessSettings | null;
+  onBeginSave: () => AwarenessSaveToken;
+  onSaved: (next: AwarenessSettings, token: AwarenessSaveToken) => AwarenessSaveResult;
   onReconcile: () => void;
 }) {
   const { t } = useTranslation();
@@ -49,22 +52,24 @@ export function AwarenessSettingsSection({
     setBusy(true);
     setFailed(false);
     setResult("");
+    const token = onBeginSave();
     try {
       const next = await api("/settings/awareness", {
         method: "PUT",
         body: { opt_out: optOut },
       });
-      const savedNext = onSaved(next);
-      if (!savedNext) {
+      const saved = onSaved(next, token);
+      if (saved.outcome === "invalid") {
         onReconcile();
         if (!mountedRef.current) return;
         setFailed(true);
         setResult(t("awareness.saveFailed"));
         return;
       }
+      if (saved.outcome !== "applied") return;
       onNotify(t("awareness.saved"));
       if (!mountedRef.current) return;
-      setOptOut(savedNext.opt_out);
+      setOptOut(saved.settings.opt_out);
       setResult(t("awareness.saved"));
     } catch {
       onReconcile();
