@@ -1,8 +1,11 @@
-import type { Handle } from "mdast-util-to-markdown";
 import type { Ctx } from "@milkdown/kit/ctx";
 import type { Editor } from "@milkdown/kit/core";
 import { editorViewCtx, remarkStringifyOptionsCtx } from "@milkdown/kit/core";
 import { TextSelection } from "@milkdown/kit/prose/state";
+
+type StringifyOptions = (typeof remarkStringifyOptionsCtx)["_defaultValue"];
+type StringifyHandlers = NonNullable<StringifyOptions["handlers"]>;
+type Handle = NonNullable<StringifyHandlers["text"]>;
 
 /** Stable slash item key and static icon matching the toolbar document-link glyph. */
 export const LINK_DOCUMENT_KEY = "link-document";
