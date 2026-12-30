@@ -796,20 +796,36 @@ export interface AwarenessSettings {
 export interface AwarenessSettingsUpdate {
   opt_out: boolean;
 }
-export interface AdoptionPreviewSource {
-  note_id: string;
-  title: string;
-  revision: number;
-  /** Only accessible inherited sources may be rendered; hidden entries are ignored. */
-  accessible?: boolean;
-  restricted?: boolean;
-}
 export interface AdoptionPreviewSourcePrecondition {
   note_id: string;
   revision: number;
   body_sha256: string;
 }
 export type AdoptionPreviewMode = "append" | "replace_body";
+export interface AdoptionAudienceShareLinkScope {
+  kind: "share_link";
+  scope_type: "note" | "workspace";
+  access_mode: "public_read" | "invite";
+  role: "viewer" | "editor";
+  expires: string | null;
+}
+export interface AdoptionAudienceMcpDelegationScope {
+  kind: "mcp_delegation";
+  scope_type: "notes" | "workspace";
+  role: "viewer" | "editor";
+  scopes: ("read" | "search" | "links")[];
+  expires: string | null;
+}
+export type AdoptionAudienceScope =
+  AdoptionAudienceShareLinkScope | AdoptionAudienceMcpDelegationScope;
+export interface AdoptionAudienceDiff {
+  source_common_readers: number;
+  target_readers: number;
+  added_readers: number;
+  added_editors: number;
+  added_link_scopes: AdoptionAudienceScope[];
+  public_read: boolean;
+}
 export interface AdoptionPreviewProposal {
   workspace_id: string;
   derived_artifact_id: string;
@@ -819,8 +835,8 @@ export interface AdoptionPreviewProposal {
   rule_version: string;
   schema_version: string;
   canonical_target_note_id: string;
-  expected_target_revision?: number;
-  expected_revision?: number;
+  expected_target_revision: number;
+  expected_revision: number;
   expected_target_body_sha256: string;
   expected_manual_annotations_rev: number;
   mode: AdoptionPreviewMode;
@@ -837,16 +853,21 @@ export interface AdoptionPreviewProposal {
   automatic_write_allowed: boolean;
   sharing_policy_gate_pending: boolean;
   execution_status: string;
-  proposal_digest?: string;
-  confirmation_digest?: string;
+  proposal_digest: string;
+  confirmation_digest: string;
+  audience_diff_digest: string;
+  declassification_required: boolean;
+  audience_diff: AdoptionAudienceDiff;
 }
 export interface AdoptionPreviewResponse {
   proposal: AdoptionPreviewProposal;
-  accessible_sources?: AdoptionPreviewSource[];
-  canonical_markdown?: string;
-  proposed_markdown?: string;
-  target_title?: string;
-  manual_annotations?: ManualAnnotations;
+}
+export interface AdoptionPreviewRequest {
+  derived_artifact_id: string;
+  derived_artifact_version: number;
+  canonical_target_note_id: string;
+  expected_revision: number;
+  mode: AdoptionPreviewMode;
 }
 export interface AdoptionConfirmRequest {
   derived_artifact_id: string;
@@ -854,16 +875,57 @@ export interface AdoptionConfirmRequest {
   canonical_target_note_id: string;
   expected_revision: number;
   confirmation_digest: string;
+  audience_diff_digest: string;
   mode: AdoptionPreviewMode;
   human_confirmed: true;
   auto_apply: false;
   modify_manual_annotations: false;
+  declassification_confirmed: boolean;
 }
 export interface AdoptionConfirmResult {
-  status?: string;
-  execution_status?: string;
-  proposal_digest?: string;
-  confirmation_digest?: string;
+  status: "committed";
+  execution_status: "committed";
+  proposal_digest: string;
+  confirmation_digest: string;
+  audience_diff_digest: string;
+  declassification_required: boolean;
+  declassification_confirmed: boolean;
+  target_note_id: string;
+  derived_artifact_id: string;
+  derived_artifact_version: number;
+  mode: AdoptionPreviewMode;
+  expected_revision: number;
+  revision: number;
+}
+export interface DerivedArtifact {
+  id: string;
+  version: number;
+  kind: string;
+  status: string;
+  rule_version: string;
+  schema_version: string;
+  payload_sha256: string;
+  payload: {
+    title: string;
+    markdown: string;
+    signals?: unknown[];
+    interpretation?: string;
+    untrusted_data?: boolean;
+    [key: string]: unknown;
+  };
+  untrusted_data?: boolean;
+  dependency_graph?: {
+    id: string;
+    version: number;
+    dependencies: { id: string; version: number }[];
+  }[];
+  sources?: {
+    note_id: string;
+    revision: number;
+    content_sha256: string;
+    projection_sha256: string;
+    sections?: unknown[];
+  }[];
 }
 export interface IssuedMcpToken {
   id: string;

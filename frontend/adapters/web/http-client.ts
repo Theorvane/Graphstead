@@ -72,10 +72,16 @@ export function createHttpClient({
       const fields =
         payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
       const message = fields.detail || fields.error;
+      const code =
+        typeof fields.code === "string"
+          ? fields.code
+          : typeof message === "string"
+            ? undefined
+            : "REQUEST_FAILED";
       throw new ApiError(
         typeof message === "string" ? message : "Request failed",
         response.status,
-        typeof message === "string" ? undefined : "REQUEST_FAILED",
+        code,
       );
     }
     if (streamRun && onAgentProgress) {
@@ -92,6 +98,10 @@ export function createHttpClient({
     if (path.startsWith("/search"))
       onSemantic?.(response.headers.get("X-Semantic-Available") !== "false");
     if (response.status === 204 || response.status === 205) return undefined;
+    // A successful confirm may have committed even if the receipt cannot be read.
+    if (path === "/knowledge/adoptions/confirm" && init.method === "POST") {
+      return response.json().catch(() => null);
+    }
     return response.json();
   };
 }
