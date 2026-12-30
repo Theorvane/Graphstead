@@ -6,18 +6,25 @@ import type { AwarenessSettings, WikiClient } from "../contracts/wiki";
 export function AwarenessSettingsSection({
   api,
   onNotify,
+  settings,
+  loading,
+  onSaved,
 }: {
   api: WikiClient;
   onNotify: (msg: string) => void;
+  settings: AwarenessSettings | null;
+  loading: boolean;
+  onSaved: (next: AwarenessSettings) => AwarenessSettings | null;
 }) {
   const { t } = useTranslation();
-  const [saved, setSaved] = useState<AwarenessSettings | null>(null);
-  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [failed, setFailed] = useState(false);
   const [result, setResult] = useState("");
-  const [optOut, setOptOut] = useState(false);
+  const [optOut, setOptOut] = useState(settings?.opt_out ?? false);
   const mountedRef = useRef(true);
+  const lastSavedKeyRef = useRef(
+    settings ? `${settings.deployment_enabled}:${settings.opt_out}` : "",
+  );
 
   useEffect(() => {
     mountedRef.current = true;
@@ -27,28 +34,16 @@ export function AwarenessSettingsSection({
   }, []);
 
   useEffect(() => {
-    let active = true;
-    void api("/settings/awareness")
-      .then((next) => {
-        if (!active) return;
-        setSaved(next);
-        setOptOut(next.opt_out);
-        setLoading(false);
-      })
-      .catch(() => {
-        if (!active) return;
-        setLoading(false);
-        setFailed(true);
-        setResult(t("awareness.loadFailed"));
-      });
-    return () => {
-      active = false;
-    };
-  }, [api]);
+    if (!settings) return;
+    const key = `${settings.deployment_enabled}:${settings.opt_out}`;
+    if (lastSavedKeyRef.current === key) return;
+    lastSavedKeyRef.current = key;
+    setOptOut(settings.opt_out);
+  }, [settings]);
 
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (busy || loading || !saved) return;
+    if (busy || loading || !settings) return;
     setBusy(true);
     setFailed(false);
     setResult("");
@@ -58,8 +53,13 @@ export function AwarenessSettingsSection({
         body: { opt_out: optOut },
       });
       if (!mountedRef.current) return;
-      setSaved(next);
-      setOptOut(next.opt_out);
+      const savedNext = onSaved(next);
+      if (!savedNext) {
+        setFailed(true);
+        setResult(t("awareness.saveFailed"));
+        return;
+      }
+      setOptOut(savedNext.opt_out);
       setResult(t("awareness.saved"));
       onNotify(t("awareness.saved"));
     } catch {
@@ -71,7 +71,7 @@ export function AwarenessSettingsSection({
     }
   }
 
-  if (loading) {
+  if (loading && !settings) {
     return (
       <section className="awareness-settings" aria-busy="true">
         <p className="awareness-loading" role="status">
@@ -81,7 +81,7 @@ export function AwarenessSettingsSection({
     );
   }
 
-  if (!saved) {
+  if (!settings) {
     return (
       <section className="awareness-settings">
         <p className="awareness-error" role="alert">
@@ -101,19 +101,19 @@ export function AwarenessSettingsSection({
       </div>
 
       <div
-        className={"awareness-banner " + (saved.deployment_enabled ? "is-live" : "is-off")}
+        className={"awareness-banner " + (settings.deployment_enabled ? "is-live" : "is-off")}
         role="status"
-        data-awareness-deployment={String(saved.deployment_enabled)}
-        data-awareness-scope={saved.scope}
+        data-awareness-deployment={String(settings.deployment_enabled)}
+        data-awareness-scope={settings.scope}
       >
         <div className="awareness-banner-head">
           <b>{t("awareness.statusHeading")}</b>
           <span className="awareness-badge">
-            {saved.deployment_enabled ? t("awareness.statusLive") : t("awareness.statusOff")}
+            {settings.deployment_enabled ? t("awareness.statusLive") : t("awareness.statusOff")}
           </span>
         </div>
         <p>
-          {saved.deployment_enabled ? t("awareness.deploymentOn") : t("awareness.deploymentOff")}
+          {settings.deployment_enabled ? t("awareness.deploymentOn") : t("awareness.deploymentOff")}
         </p>
       </div>
 
@@ -152,7 +152,7 @@ export function AwarenessSettingsSection({
         )}
 
         <div className="awareness-actions">
-          <button type="submit" className="btn pri" disabled={busy || loading || !saved}>
+          <button type="submit" className="btn pri" disabled={busy || loading || !settings}>
             {busy ? t("awareness.saving") : t("awareness.save")}
           </button>
           <p className="awareness-footnote">{t("awareness.footnote")}</p>

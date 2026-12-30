@@ -1,0 +1,989 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { existsSync } from "node:fs";
+import { basename, join } from "node:path";
+import { en } from "../frontend/presentation/i18n/locales/en.ts";
+import { ko } from "../frontend/presentation/i18n/locales/ko.ts";
+
+const { chromium } = createRequire(import.meta.url)("playwright-core");
+const dist = process.argv[2] || "frontend/dist";
+const LOCALES = { en, ko };
+
+const WORKSPACE = "00000000-0000-4000-8000-0000000000aa";
+const OTHER_WORKSPACE = "00000000-0000-4000-8000-0000000000ab";
+const NOTE_A = "00000000-0000-4000-8000-0000000000b1";
+const NOTE_B = "00000000-0000-4000-8000-0000000000b2";
+const SHARED_NOTE = "00000000-0000-4000-8000-0000000000b3";
+const EPOCH = "00000000-0000-4000-8000-0000000000c1";
+const PEER_HANDLE = "ah_00000000000000000000000000000001";
+const PEER_NAME = "Peer Chosen";
+const OWNER_EMAIL = "owner@example.invalid";
+const OWNER_CHOSEN = "Owner Chosen";
+const PEER_SELECTION = {
+  root: "body",
+  anchor: { kind: "item", client: 1, clock: 1, assoc: -1 },
+  head: { kind: "item", client: 1, clock: 2, assoc: 0 },
+};
+
+function allowedSettings(overrides = {}) {
+  return {
+    deployment_enabled: true,
+    opt_out: false,
+    scope: "editors_only",
+    ...overrides,
+  };
+}
+
+function peerParticipant(overrides = {}) {
+  return {
+    handle: PEER_HANDLE,
+    color: "teal",
+    selection: PEER_SELECTION,
+    ttl_remaining_ms: 30000,
+    display_name: PEER_NAME,
+    ...overrides,
+  };
+}
+
+function noteRecord(id, workspaceId, title) {
+  return {
+    id,
+    workspace_id: workspaceId,
+    title,
+    body: `# ${title}\n\nSynthetic body`,
+    rev: 2,
+    indexed: 2,
+    updated: "2026-01-01T00:00:00Z",
+  };
+}
+
+function createHarness({
+  role = "editor",
+  write = true,
+  settings = allowedSettings(),
+} = {}) {
+  const notes = new Map([
+    [NOTE_A, noteRecord(NOTE_A, WORKSPACE, "Synthetic page A")],
+    [NOTE_B, noteRecord(NOTE_B, WORKSPACE, "Synthetic page B")],
+    [SHARED_NOTE, noteRecord(SHARED_NOTE, OTHER_WORKSPACE, "Shared page S")],
+  ]);
+  const noteWrites = new Map([
+    [NOTE_A, write],
+    [NOTE_B, write],
+    [SHARED_NOTE, write],
+  ]);
+  return {
+    role,
+    settings: { ...settings },
+    notes,
+    noteWrites,
+    settingsGets: [],
+    puts: [],
+    connections: [],
+    frames: [],
+    snapshotParticipants: [],
+    autoSnapshot: true,
+    snapshotDelayMs: 10,
+    getGates: new Map(),
+    epoch: EPOCH,
+  };
+}
+
+async function waitFor(predicate, label, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const value = await predicate();
+    if (value) return value;
+    if (Date.now() > deadline) assert.fail(`Timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function localizedStatus(lang, key) {
+  const presence = LOCALES[lang].awareness.presence;
+  return `${presence.regionLabel}: ${presence[key]}`;
+}
+
+async function attachHttpRoutes(page, h, label) {
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const api = path.slice(4);
+    const method = req.method();
+    if (path === "/") return route.fulfill({ path: "app/static/index.html" });
+    if (path.startsWith("/static/")) {
+      const file = join(dist, basename(path));
+      return route.fulfill({
+        path: existsSync(file) ? file : join("app", path),
+      });
+    }
+    if (api === "/settings/awareness" && method === "GET") {
+      h.settingsGets.push({ label, at: Date.now() });
+      const gate = h.getGates.get(label);
+      if (gate) await gate;
+      try {
+        return await route.fulfill({ json: h.settings });
+      } catch {
+        return;
+      }
+    }
+    if (api === "/settings/awareness" && method === "PUT") {
+      const body = req.postDataJSON();
+      if (
+        !body ||
+        typeof body.opt_out !== "boolean" ||
+        Object.keys(body).length !== 1
+      ) {
+        return route.fulfill({ status: 400, json: { detail: "Invalid awareness settings request" } });
+      }
+      h.puts.push(body);
+      h.settings = { ...h.settings, opt_out: body.opt_out };
+      return route.fulfill({ json: h.settings });
+    }
+    const permMatch = api.match(/^\/notes\/([^/]+)\/permissions$/);
+    if (permMatch && method === "GET") {
+      const noteId = decodeURIComponent(permMatch[1]);
+      return route.fulfill({
+        json: {
+          id: noteId,
+          read: true,
+          write: h.noteWrites.get(noteId) === true,
+          admin: false,
+          restricted: false,
+          parent_id: null,
+          grants: [],
+        },
+      });
+    }
+    const transcribeMatch = api.match(/^\/notes\/([^/]+)\/transcribe$/);
+    if (transcribeMatch && method === "GET") {
+      return route.fulfill({
+        json: { enabled: false, ready: false, config_version: null },
+      });
+    }
+    const annotationMatch = api.match(/^\/notes\/([^/]+)\/annotations$/);
+    if (annotationMatch) {
+      return route.fulfill({
+        json: {
+          manual: { rev: 0, tags: [], categories: [], related: [], suppressions: {} },
+          related: [],
+          derived: null,
+        },
+      });
+    }
+    const versionMatch = api.match(/^\/notes\/([^/]+)\/versions$/);
+    if (versionMatch && method === "GET") {
+      const note = h.notes.get(decodeURIComponent(versionMatch[1]));
+      return route.fulfill({
+        json: {
+          id: note?.id ?? decodeURIComponent(versionMatch[1]),
+          current_rev: note?.rev ?? 1,
+          items: [],
+          next_before_rev: null,
+          collaborative: false,
+        },
+      });
+    }
+    const noteMatch = api.match(/^\/notes\/([^/]+)$/);
+    if (noteMatch && method === "GET") {
+      const note = h.notes.get(decodeURIComponent(noteMatch[1]));
+      if (!note) return route.fulfill({ status: 404, json: { detail: "Note not found" } });
+      return route.fulfill({ json: note });
+    }
+    if (api === "/notes" && method === "GET") {
+      return route.fulfill({
+        json: [...h.notes.values()]
+          .filter((note) => note.workspace_id === WORKSPACE)
+          .map(({ id, workspace_id, title, rev, indexed, updated }) => ({
+            id,
+            workspace_id,
+            title,
+            rev,
+            indexed,
+            updated,
+          })),
+      });
+    }
+    if (api.startsWith("/backlinks/")) return route.fulfill({ json: [] });
+    const fixed = {
+      "/session": {
+        csrf: "synthetic",
+        workspace_id: WORKSPACE,
+        role: h.role,
+        user: {
+          id: "synthetic-owner",
+          username: OWNER_EMAIL,
+          display_name: OWNER_CHOSEN,
+          is_admin: false,
+        },
+      },
+      "/workspaces": [{ id: WORKSPACE, name: "Synthetic workspace", role: h.role }],
+      "/shared-notes": [],
+      "/plugins/installed": [],
+      "/databases": [],
+      "/graph": { nodes: [], edges: [] },
+      "/status": { jobs: [], indexed: 2, total: 2 },
+      "/organization/settings": { enabled: false, rev: 1 },
+      "/jev/settings": null,
+      "/setup/status": { enabled: false },
+      "/preview-blocks": { html: ["<p>Synthetic body</p>"] },
+      "/agent/settings": {
+        enabled: false,
+        provider_id: null,
+        config_id: null,
+        base_url: "",
+        model: "",
+        has_api_key: false,
+        reasoning_effort: null,
+        providers: [],
+      },
+      "/agent/models": { config_id: null, groups: [] },
+      "/agent/desktop-status": { running: true, connected: false, pending: false },
+      "/workspace/me/navigation": {
+        rev: 0,
+        updated_at: null,
+        pinned_note_ids: [],
+        recent_note_ids: [],
+        recent_enabled: true,
+        section_order: ["favorites", "recent", "shared", "databases", "pages"],
+        section_hidden: [],
+        section_collapsed: [],
+        landing_note_id: null,
+      },
+    };
+    if (api in fixed) return route.fulfill({ json: fixed[api] });
+    return route.fulfill({ json: [] });
+  });
+}
+
+function sendSnapshot(conn, participants = conn.h.snapshotParticipants, options = {}) {
+  if (conn.closed) return;
+  conn.send({
+    type: "awareness_snapshot",
+    version: 1,
+    epoch: options.epoch ?? conn.h.epoch,
+    seq: options.seq ?? 0,
+    participants,
+  });
+}
+
+async function attachWsRoute(page, h, label) {
+  await page.routeWebSocket(
+    (url) => url.pathname.endsWith("/awareness/ws"),
+    (ws) => {
+      const parsed = new URL(ws.url());
+      const conn = {
+        h,
+        label,
+        url: ws.url(),
+        protocols: ws.protocols(),
+        noteId: parsed.pathname.split("/")[3],
+        workspaceId: parsed.searchParams.get("workspace"),
+        messages: [],
+        frames: [],
+        closed: false,
+        openedAt: Date.now(),
+        route: ws,
+        send(frame) {
+          if (conn.closed) return;
+          try {
+            ws.send(JSON.stringify(frame));
+          } catch {
+            // The page may have closed while a test snapshot was in flight.
+          }
+        },
+      };
+      h.connections.push(conn);
+      ws.onMessage((message) => {
+        const text = typeof message === "string" ? message : message.toString("utf8");
+        let frame;
+        try {
+          frame = JSON.parse(text);
+        } catch {
+          frame = { type: "invalid" };
+        }
+        conn.messages.push(frame);
+        conn.frames.push({ frame, at: Date.now() });
+        h.frames.push({ conn, frame, at: Date.now() });
+      });
+      ws.onClose(() => {
+        conn.closed = true;
+      });
+      if (h.autoSnapshot) {
+        const participants = h.snapshotParticipants;
+        setTimeout(() => sendSnapshot(conn, participants), h.snapshotDelayMs);
+      }
+    },
+  );
+}
+
+async function preparePage(
+  browser,
+  {
+    width = 1440,
+    height = 900,
+    theme = "light",
+    lang = "en",
+    h,
+    label,
+    context = null,
+  },
+) {
+  const page = context
+    ? await context.newPage()
+    : await browser.newPage({
+        locale: lang === "ko" ? "ko-KR" : "en-US",
+        viewport: { width, height },
+        colorScheme: theme,
+      });
+  page.setDefaultTimeout(4000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await page.addInitScript(
+    ({ theme, lang }) => {
+      localStorage.setItem("wiki-theme", theme);
+      localStorage.setItem("graphstead-lang", lang);
+    },
+    { theme, lang },
+  );
+  await attachHttpRoutes(page, h, label);
+  await attachWsRoute(page, h, label);
+  return { page, errors, label, lang };
+}
+
+async function gotoNote(
+  page,
+  noteId = NOTE_A,
+  workspace = WORKSPACE,
+  origin = "https://example.invalid",
+) {
+  await page.goto(`${origin}/?workspace=${workspace}&note=${noteId}`);
+  await page.locator("#note-title").waitFor();
+  await page.locator(".awareness-overlay").waitFor();
+}
+
+async function waitForLiveOverlay(page, lang, peerName = PEER_NAME) {
+  await page.waitForFunction(
+    ({ expected, peer }) => {
+      const overlay = document.querySelector('[data-awareness-overlay="true"]');
+      if (!overlay) return false;
+      if (overlay.getAttribute("data-awareness-status") !== "live") return false;
+      if (overlay.getAttribute("aria-label") !== expected) return false;
+      const labels = [...overlay.querySelectorAll(".awareness-presence-label")];
+      return labels.some((node) => (node.textContent || "").includes(peer));
+    },
+    { expected: localizedStatus(lang, "statusLive"), peer: peerName },
+  );
+}
+
+async function assertOverlayGeometry(page) {
+  const info = await page.evaluate(() => {
+    const overlay = document.querySelector('[data-awareness-overlay="true"]');
+    if (!overlay) return null;
+    const style = getComputedStyle(overlay);
+    const rect = overlay.getBoundingClientRect();
+    const labels = overlay.querySelectorAll(".awareness-presence-label");
+    return {
+      pointerEvents: style.pointerEvents,
+      outsideEditable:
+        overlay.closest(
+          '[contenteditable="true"], textarea, input, .milkdown, .rich-segment, .blk, #blocks, [role="textbox"]',
+        ) === null,
+      insidePage: overlay.closest(".page") !== null,
+      overlayWithinViewport:
+        rect.left >= -1 && rect.right <= window.innerWidth + 1 && rect.width <= window.innerWidth + 1,
+      labelsWithinViewport: [...labels].every((label) => {
+        const box = label.getBoundingClientRect();
+        return box.left >= -1 && box.right <= window.innerWidth + 1;
+      }),
+      htmlOverflow: document.documentElement.scrollWidth <= window.innerWidth,
+      bodyOverflow: document.body.scrollWidth <= window.innerWidth,
+    };
+  });
+  assert.ok(info, "overlay must exist");
+  assert.equal(info.pointerEvents, "none");
+  assert.equal(info.outsideEditable, true);
+  assert.equal(info.insidePage, true);
+  assert.equal(info.overlayWithinViewport, true);
+  assert.equal(info.labelsWithinViewport, true);
+  assert.equal(info.htmlOverflow, true);
+  assert.equal(info.bodyOverflow, true);
+}
+
+async function collectStorage(page) {
+  return page.evaluate(async () => {
+    const result = {
+      localStorage: JSON.stringify(localStorage),
+      sessionStorage: JSON.stringify(sessionStorage),
+      indexedDB: "",
+    };
+    if (typeof indexedDB.databases !== "function") return result;
+    const databases = await indexedDB.databases();
+    const dump = [];
+    for (const info of databases) {
+      if (!info.name) continue;
+      const db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open(info.name);
+        req.onerror = () => reject(req.error);
+        req.onsuccess = () => resolve(req.result);
+      });
+      try {
+        for (const storeName of Array.from(db.objectStoreNames)) {
+          const tx = db.transaction(storeName, "readonly");
+          const store = tx.objectStore(storeName);
+          const values = await new Promise((resolve, reject) => {
+            const req = store.getAll();
+            req.onerror = () => reject(req.error);
+            req.onsuccess = () => resolve(req.result);
+          });
+          dump.push({ database: info.name, store: storeName, values });
+        }
+      } finally {
+        db.close();
+      }
+    }
+    result.indexedDB = JSON.stringify(dump);
+    return result;
+  });
+}
+
+async function assertNoAwarenessPersistence(page) {
+  const storage = await collectStorage(page);
+  const forbidden = [
+    PEER_NAME,
+    PEER_HANDLE,
+    EPOCH,
+    "awareness_snapshot",
+    "awareness_event",
+    "graphstead-awareness-v1",
+  ];
+  for (const value of forbidden) {
+    assert.equal(
+      storage.localStorage.includes(value),
+      false,
+      `localStorage leaked awareness value: ${value}`,
+    );
+    assert.equal(
+      storage.sessionStorage.includes(value),
+      false,
+      `sessionStorage leaked awareness value: ${value}`,
+    );
+    assert.equal(
+      storage.indexedDB.includes(value),
+      false,
+      `IndexedDB leaked awareness value: ${value}`,
+    );
+  }
+}
+
+async function openAwarenessSettings(page, width, lang) {
+  if (
+    width === 390 &&
+    !(await page
+      .locator(".drawer")
+      .isVisible()
+      .catch(() => false))
+  ) {
+    await page.locator("[data-sidebar-toggle=true]:visible").first().click();
+  }
+  await page.locator(".account:visible").first().click();
+  const menu = page.locator(".pop.account-menu");
+  await menu.waitFor();
+  await menu
+    .locator('[role="menuitem"]')
+    .filter({ hasText: lang === "ko" ? "설정" : "Settings" })
+    .click();
+  await page.locator(".settings-dialog, .settings-dlg").first().waitFor();
+  const section = page.locator(".awareness-settings");
+  await section.locator('[data-awareness-toggle="true"]').waitFor();
+  return section;
+}
+
+async function openSidebarNote(page, width, title) {
+  if (
+    width === 390 &&
+    !(await page
+      .locator(".drawer")
+      .isVisible()
+      .catch(() => false))
+  ) {
+    await page.locator("[data-sidebar-toggle=true]:visible").first().click();
+  }
+  const row = page
+    .locator(`.notion-tree:visible [role="treeitem"][aria-label="${title}"] .page-name`)
+    .first();
+  await row.waitFor();
+  await row.click();
+  if (width === 390) {
+    await page.keyboard.press("Escape");
+    await page.locator(".drawer").waitFor({ state: "hidden" });
+  }
+  await page.waitForFunction(
+    (wanted) => document.querySelector("#note-title")?.value === wanted,
+    title,
+  );
+}
+
+const browser = await chromium.launch({ channel: "chrome", headless: true });
+try {
+  // Matrix: desktop/390px, light/dark, EN/KO, ON connection, peer, selection,
+  // pointer-transparent overlay outside editable DOM and zero overflow/persistence.
+  for (const [width, height] of [
+    [1440, 900],
+    [390, 844],
+  ]) {
+    for (const theme of ["light", "dark"]) {
+      for (const lang of ["en", "ko"]) {
+        const h = createHarness();
+        h.snapshotParticipants = [peerParticipant()];
+        const { page, errors } = await preparePage(browser, {
+          width,
+          height,
+          theme,
+          lang,
+          h,
+          label: `matrix-${width}-${height}-${theme}-${lang}`,
+        });
+        try {
+          await gotoNote(page);
+          await waitFor(() => h.connections.length === 1, "matrix awareness connection");
+          const conn = h.connections[0];
+          const socketUrl = new URL(conn.url);
+          assert.equal(socketUrl.origin, "wss://example.invalid");
+          assert.equal(socketUrl.pathname, `/api/notes/${NOTE_A}/awareness/ws`);
+          assert.equal(socketUrl.searchParams.get("workspace"), WORKSPACE);
+          assert.deepEqual([...socketUrl.searchParams.keys()], ["workspace"]);
+          assert.deepEqual(conn.protocols, ["graphstead-awareness-v1"]);
+          await waitForLiveOverlay(page, lang);
+          const indicator = page.locator(
+            ".awareness-presence-label [data-awareness-selection='true']",
+          );
+          await indicator.waitFor();
+          assert.equal(await indicator.count(), 1);
+          await waitFor(
+            () =>
+              conn.messages.some(
+                (frame) => frame.type === "awareness" && frame.state === "active",
+              ),
+            "matrix active frame",
+          );
+          const active = conn.messages.find(
+            (frame) => frame.type === "awareness" && frame.state === "active",
+          );
+          assert.equal(active.version, 1);
+          assert.equal(active.epoch, EPOCH);
+          assert.equal(active.display_name, OWNER_CHOSEN);
+          assert.equal(JSON.stringify(active).includes(OWNER_EMAIL), false);
+          await assertOverlayGeometry(page);
+          await assertNoAwarenessPersistence(page);
+          assert.deepEqual(errors, []);
+          console.log("PASS matrix", width, height, theme, lang);
+        } catch (error) {
+          console.error("FAIL matrix", width, height, theme, lang, errors, error);
+          process.exitCode = 1;
+          throw error;
+        } finally {
+          await page.close();
+        }
+      }
+    }
+  }
+
+  // Default OFF: zero WebSocket attempts in both languages and viewports.
+  for (const [width, height] of [
+    [1440, 900],
+    [390, 844],
+  ]) {
+    for (const lang of ["en", "ko"]) {
+      const h = createHarness({
+        settings: allowedSettings({ deployment_enabled: false }),
+      });
+      h.snapshotParticipants = [peerParticipant()];
+      const { page, errors } = await preparePage(browser, {
+        width,
+        height,
+        theme: "light",
+        lang,
+        h,
+        label: `off-${width}-${lang}`,
+      });
+      try {
+        await gotoNote(page);
+        await waitFor(() => h.settingsGets.length >= 1, "default-OFF settings GET");
+        const expected = localizedStatus(lang, "statusOff");
+        await page.waitForFunction(
+          (aria) =>
+            document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+            aria,
+          expected,
+        );
+        await page.waitForTimeout(120);
+        assert.equal(h.connections.length, 0);
+        assert.equal(h.frames.length, 0);
+        assert.equal(await page.locator(".awareness-presence-label").count(), 0);
+        assert.deepEqual(errors, []);
+        console.log("PASS default-OFF", width, lang);
+      } catch (error) {
+        console.error("FAIL default-OFF", width, lang, errors, error);
+        process.exitCode = 1;
+        throw error;
+      } finally {
+        await page.close();
+      }
+    }
+  }
+
+  // Connecting/live/disconnected labels and transient reconnect with settings refresh.
+  {
+    const h = createHarness();
+    h.autoSnapshot = false;
+    h.snapshotParticipants = [peerParticipant()];
+    const { page, errors } = await preparePage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      h,
+      label: "states",
+    });
+    try {
+      await gotoNote(page);
+      await waitFor(() => h.connections.length === 1, "connecting state connection");
+      const first = h.connections[0];
+      await page.waitForFunction(
+        (aria) =>
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("data-awareness-status") ===
+            "connecting" &&
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+            aria,
+        localizedStatus("en", "statusConnecting"),
+      );
+      sendSnapshot(first);
+      await waitForLiveOverlay(page, "en");
+      await first.route.close();
+      await page.waitForFunction(
+        (aria) =>
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("data-awareness-status") ===
+            "disconnected" &&
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+            aria,
+        localizedStatus("en", "statusDisconnected"),
+      );
+      await waitFor(() => h.connections.length === 2, "reconnect after transient close");
+      const second = h.connections[1];
+      assert.equal(second.url, first.url);
+      assert.deepEqual(second.protocols, ["graphstead-awareness-v1"]);
+      sendSnapshot(second, h.snapshotParticipants, { seq: 1 });
+      await waitForLiveOverlay(page, "en");
+      assert.deepEqual(errors, []);
+      console.log("PASS connection states and reconnect");
+    } catch (error) {
+      console.error("FAIL connection states", errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await page.close();
+    }
+  }
+
+  // Loopback ws:// fixture proves the explicit loopback allowance and protocol.
+  {
+    const h = createHarness();
+    h.snapshotParticipants = [peerParticipant()];
+    const { page, errors } = await preparePage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      h,
+      label: "loopback",
+    });
+    try {
+      await gotoNote(page, NOTE_A, WORKSPACE, "http://127.0.0.1:4319");
+      await waitFor(() => h.connections.length === 1, "loopback ws connection");
+      const conn = h.connections[0];
+      assert.equal(
+        conn.url,
+        `ws://127.0.0.1:4319/api/notes/${NOTE_A}/awareness/ws?workspace=${WORKSPACE}`,
+      );
+      assert.deepEqual(conn.protocols, ["graphstead-awareness-v1"]);
+      await waitForLiveOverlay(page, "en");
+      assert.deepEqual(errors, []);
+      console.log("PASS loopback ws");
+    } catch (error) {
+      console.error("FAIL loopback ws", errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await page.close();
+    }
+  }
+
+  // Viewer, read-only note and other-workspace note must never open awareness WS.
+  for (const scenario of [
+    { label: "viewer", role: "viewer", write: true, noteId: NOTE_A },
+    { label: "read-only", role: "editor", write: false, noteId: NOTE_A },
+    { label: "other-workspace", role: "editor", write: true, noteId: SHARED_NOTE },
+  ]) {
+    const h = createHarness({ role: scenario.role, write: scenario.write });
+    h.snapshotParticipants = [peerParticipant()];
+    const { page, errors } = await preparePage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      h,
+      label: `isolation-${scenario.label}`,
+    });
+    try {
+      await gotoNote(page, scenario.noteId);
+      await waitFor(() => h.settingsGets.length >= 1, `${scenario.label} settings GET`);
+      await page.waitForFunction(
+        (aria) =>
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+          aria,
+        localizedStatus("en", "statusOff"),
+      );
+      await page.waitForTimeout(120);
+      assert.equal(h.connections.length, 0, `${scenario.label} opened awareness WS`);
+      assert.equal(await page.locator(".awareness-presence-label").count(), 0);
+      assert.deepEqual(errors, []);
+      console.log("PASS isolation", scenario.label);
+    } catch (error) {
+      console.error("FAIL isolation", scenario.label, errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await page.close();
+    }
+  }
+
+  // Note switch A -> B: no stale A participants on B first render.
+  {
+    const h = createHarness();
+    h.autoSnapshot = false;
+    const { page, errors } = await preparePage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      h,
+      label: "note-switch",
+    });
+    try {
+      await gotoNote(page, NOTE_A);
+      await waitFor(() => h.connections.length === 1, "note A connection");
+      const connA = h.connections[0];
+      sendSnapshot(connA, [peerParticipant({ display_name: "Peer A" })]);
+      await waitForLiveOverlay(page, "en", "Peer A");
+
+      await openSidebarNote(page, 1440, "Synthetic page B");
+      await waitFor(
+        () =>
+          h.connections.length === 2 &&
+          h.connections[1].noteId === NOTE_B &&
+          h.connections[1].workspaceId === WORKSPACE,
+        "note B connection",
+      );
+      const connB = h.connections[1];
+      await page.waitForFunction(
+        ({ peer }) => {
+          const overlay = document.querySelector('[data-awareness-overlay="true"]');
+          if (!overlay) return false;
+          const labels = [...overlay.querySelectorAll(".awareness-presence-label")];
+          return (
+            overlay.getAttribute("data-awareness-status") === "connecting" &&
+            labels.length === 0 &&
+            !(overlay.textContent || "").includes(peer)
+          );
+        },
+        { peer: "Peer A" },
+      );
+      assert.equal(connA.closed, true);
+      sendSnapshot(connB, [peerParticipant({ display_name: "Peer B" })], { seq: 1 });
+      await waitForLiveOverlay(page, "en", "Peer B");
+      const labelsText = await page.locator(".awareness-presence-label").allInnerTexts();
+      assert.equal(labelsText.some((text) => text.includes("Peer A")), false);
+      assert.deepEqual(errors, []);
+      console.log("PASS note switch isolation");
+    } catch (error) {
+      console.error("FAIL note switch isolation", errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await page.close();
+    }
+  }
+
+  // Cross-tab opt-out via preference-only BroadcastChannel invalidation, then re-enable.
+  {
+    const context = await browser.newContext({
+      locale: "en-US",
+      viewport: { width: 1440, height: 900 },
+      colorScheme: "light",
+    });
+    const h = createHarness();
+    h.snapshotParticipants = [peerParticipant()];
+    const tabA = await preparePage(browser, {
+      theme: "light",
+      lang: "en",
+      h,
+      label: "optout-A",
+      context,
+    });
+    const tabB = await preparePage(browser, {
+      theme: "light",
+      lang: "en",
+      h,
+      label: "optout-B",
+      context,
+    });
+    try {
+      await gotoNote(tabA.page, NOTE_A);
+      await gotoNote(tabB.page, NOTE_A);
+      await waitFor(
+        () =>
+          h.connections.some((conn) => conn.label === "optout-A") &&
+          h.connections.some((conn) => conn.label === "optout-B"),
+        "both tabs connected",
+      );
+      await waitForLiveOverlay(tabA.page, "en");
+      await waitForLiveOverlay(tabB.page, "en");
+      const bConnectionsBefore = h.connections.filter((conn) => conn.label === "optout-B");
+      assert.equal(bConnectionsBefore.length, 1);
+      const bConn = bConnectionsBefore[0];
+      await waitFor(
+        () =>
+          bConn.messages.some(
+            (frame) => frame.type === "awareness" && frame.state === "active",
+          ),
+        "tab B initial active frame",
+      );
+
+      const section = await openAwarenessSettings(tabA.page, 1440, "en");
+      const toggle = section.locator('[data-awareness-toggle="true"]');
+      assert.equal(await toggle.getAttribute("aria-checked"), "true");
+
+      let releaseGate;
+      const gate = new Promise((resolve) => {
+        releaseGate = resolve;
+      });
+      h.getGates.set("optout-B", gate);
+      try {
+        await toggle.click();
+        assert.equal(await toggle.getAttribute("aria-checked"), "false");
+        await Promise.all([
+          tabA.page.waitForResponse(
+            (response) =>
+              response.url().endsWith("/api/settings/awareness") &&
+              response.request().method() === "PUT",
+          ),
+          section.locator('button[type="submit"]').click(),
+        ]);
+        assert.equal(h.settings.opt_out, true);
+        assert.deepEqual(h.puts.at(-1), { opt_out: true });
+        const optOutAt = Date.now();
+
+        // BroadcastChannel invalidation wipes tab B immediately, before its gated GET returns.
+        await waitFor(() => bConn.closed, "tab B socket closed on opt-out");
+        await waitFor(
+          async () =>
+            (await tabB.page.locator(".awareness-presence-label").count()) === 0,
+          "tab B overlay wiped on opt-out",
+        );
+        await tabB.page.waitForFunction(
+          (aria) =>
+            document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+            aria,
+          localizedStatus("en", "statusOff"),
+        );
+        await tabA.page.waitForFunction(
+          (aria) =>
+            document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+            aria,
+          localizedStatus("en", "statusOptOut"),
+        );
+        assert.equal(
+          h.settingsGets.some((entry) => entry.label === "optout-B" && entry.at >= optOutAt),
+          true,
+          "tab B refreshes shared settings after preference invalidation",
+        );
+        await tabB.page.waitForTimeout(180);
+        assert.equal(
+          h.connections.filter((conn) => conn.label === "optout-B").length,
+          1,
+          "tab B must not reconnect while opted out",
+        );
+        const framesDuringOptOut = h.frames.filter(
+          ({ conn, at }) => conn.label === "optout-B" && at >= optOutAt,
+        );
+        assert.equal(framesDuringOptOut.length, 0, "tab B sent frames while opted out");
+      } finally {
+        releaseGate();
+        h.getGates.delete("optout-B");
+      }
+
+      await tabB.page.waitForFunction(
+        (aria) =>
+          document.querySelector('[data-awareness-overlay="true"]')?.getAttribute("aria-label") ===
+          aria,
+        localizedStatus("en", "statusOptOut"),
+      );
+      assert.equal(
+        h.connections.filter((conn) => conn.label === "optout-B").length,
+        1,
+        "tab B stays disconnected after opt-out refresh",
+      );
+
+      // Re-enable in tab A; tab B re-reads settings and reconnects.
+      const reEnableAt = Date.now();
+      await toggle.click();
+      assert.equal(await toggle.getAttribute("aria-checked"), "true");
+      await Promise.all([
+        tabA.page.waitForResponse(
+          (response) =>
+            response.url().endsWith("/api/settings/awareness") &&
+            response.request().method() === "PUT",
+        ),
+        section.locator('button[type="submit"]').click(),
+      ]);
+      assert.equal(h.settings.opt_out, false);
+      assert.deepEqual(h.puts.at(-1), { opt_out: false });
+      await waitFor(
+        () => h.connections.filter((conn) => conn.label === "optout-B").length === 2,
+        "tab B reconnect after re-enable",
+      );
+      const bReconnect = h.connections.filter((conn) => conn.label === "optout-B")[1];
+      assert.equal(
+        bReconnect.url,
+        `wss://example.invalid/api/notes/${NOTE_A}/awareness/ws?workspace=${WORKSPACE}`,
+      );
+      await waitForLiveOverlay(tabB.page, "en");
+      await waitFor(
+        () =>
+          bReconnect.messages.some(
+            (frame) =>
+              frame.type === "awareness" &&
+              frame.state === "active" &&
+              frame.display_name === OWNER_CHOSEN,
+          ),
+        "tab B active frame after re-enable",
+      );
+      assert.ok(reEnableAt > 0);
+      assert.deepEqual(tabA.errors, []);
+      assert.deepEqual(tabB.errors, []);
+      console.log("PASS cross-tab opt-out and re-enable");
+    } catch (error) {
+      console.error("FAIL cross-tab opt-out", tabA.errors, tabB.errors, error);
+      process.exitCode = 1;
+      throw error;
+    } finally {
+      await tabA.page.close();
+      await tabB.page.close();
+      await context.close();
+    }
+  }
+} finally {
+  await browser.close();
+}

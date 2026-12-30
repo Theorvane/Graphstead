@@ -26,16 +26,24 @@ function emptyViewState(key: string): AwarenessViewState {
   return { key, status: "disabled", participants: EMPTY_PARTICIPANTS, epoch: null, seq: 0 };
 }
 
-/** Preference-only cross-tab invalidation: never includes names or settings. */
-export function broadcastAwarenessPreferenceChanged(): void {
+function postPreferenceInvalidation(channel?: BroadcastChannel | null): void {
   try {
+    if (channel) {
+      channel.postMessage(PREFERENCE_MESSAGE);
+      return;
+    }
     if (typeof BroadcastChannel === "undefined") return;
-    const channel = new BroadcastChannel(AWARENESS_PREFERENCE_CHANNEL);
-    channel.postMessage(PREFERENCE_MESSAGE);
-    channel.close();
+    const sender = new BroadcastChannel(AWARENESS_PREFERENCE_CHANNEL);
+    sender.postMessage(PREFERENCE_MESSAGE);
+    sender.close();
   } catch {
     // Best effort; the receiving tab always re-reads settings authoritatively.
   }
+}
+
+/** Preference-only cross-tab invalidation: never includes names or settings. */
+export function broadcastAwarenessPreferenceChanged(): void {
+  postPreferenceInvalidation(null);
 }
 
 function parseAwarenessSettings(value: unknown): AwarenessSettings | null {
@@ -80,6 +88,11 @@ export interface UseAwarenessOptions {
   readonly selection?: AwarenessSelection | null;
   readonly refreshKey?: number;
   readonly allowInsecureLoopback?: boolean;
+  /** Optional workspace-owned settings snapshot. When provided (including null),
+   * the hook follows this authoritative state instead of fetching settings itself. */
+  readonly settings?: AwarenessSettings | null;
+  /** Re-reads shared settings before every reconnect; used with `settings`. */
+  readonly reloadSettings?: () => Promise<AwarenessSettings | null>;
 }
 
 export interface UseAwarenessResult {
@@ -114,6 +127,13 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
 
   const socketRef = useRef<AwarenessSocketClient | null>(null);
   const checkSettingsRef = useRef<(() => void) | null>(null);
+  const controlled = options.settings !== undefined;
+  const sharedSettings = controlled ? (options.settings ?? null) : null;
+  const sharedAllowed = controlled && settingsAllowAwareness(sharedSettings);
+  const reloadSettingsRef = useRef(options.reloadSettings);
+  reloadSettingsRef.current = options.reloadSettings;
+  const sharedAllowedRef = useRef(true);
+  sharedAllowedRef.current = controlled ? sharedAllowed : true;
 
   const chosenDisplayName = useMemo(() => validateAwarenessDisplayName(displayName), [displayName]);
   const chosenSelection = useMemo(() => validateAwarenessSelection(selection), [selection]);
@@ -181,22 +201,7 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
     const workspace = workspaceId;
     const note = noteId;
 
-    const checkSettings = async (): Promise<void> => {
-      const currentRequest = ++requestSeq;
-      let raw: unknown;
-      try {
-        raw = await api("/settings/awareness");
-      } catch {
-        if (disposed || currentRequest !== requestSeq) return;
-        resetDisabled();
-        return;
-      }
-      if (disposed || currentRequest !== requestSeq) return;
-      const settings = parseAwarenessSettings(raw);
-      if (!settingsAllowAwareness(settings)) {
-        resetDisabled();
-        return;
-      }
+    const connectSocket = (): void => {
       const existing = socketRef.current;
       if (existing) {
         existing.setDisplayName(displayNameRef.current);
@@ -214,6 +219,12 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
           refreshSettings: async () => {
             if (disposed || socketRef.current === null || socketRef.current !== trackingSocket)
               return false;
+            if (controlled) {
+              const reload = reloadSettingsRef.current;
+              const next = reload ? await reload() : null;
+              if (disposed || socketRef.current !== trackingSocket) return false;
+              return settingsAllowAwareness(next);
+            }
             const nextRaw = await api("/settings/awareness");
             if (disposed || socketRef.current !== trackingSocket) return false;
             return settingsAllowAwareness(parseAwarenessSettings(nextRaw));
@@ -276,40 +287,77 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
       });
     };
 
+    const checkSettings = async (): Promise<void> => {
+      const currentRequest = ++requestSeq;
+      if (controlled) {
+        if (disposed || currentRequest !== requestSeq) return;
+        if (!sharedAllowed) {
+          resetDisabled();
+          return;
+        }
+        connectSocket();
+        return;
+      }
+      let raw: unknown;
+      try {
+        raw = await api("/settings/awareness");
+      } catch {
+        if (disposed || currentRequest !== requestSeq) return;
+        resetDisabled();
+        return;
+      }
+      if (disposed || currentRequest !== requestSeq) return;
+      const settings = parseAwarenessSettings(raw);
+      if (!settingsAllowAwareness(settings)) {
+        resetDisabled();
+        return;
+      }
+      connectSocket();
+    };
+
     checkSettingsRef.current = () => {
+      if (controlled && reloadSettingsRef.current) {
+        void reloadSettingsRef.current().catch(() => undefined);
+        return;
+      }
       void checkSettings();
     };
     void checkSettings();
 
-    const onFocus = (): void => {
-      void checkSettings();
-    };
-    const onVisibility = (): void => {
-      if (!document.hidden) void checkSettings();
-    };
-    window.addEventListener("focus", onFocus);
-    document.addEventListener("visibilitychange", onVisibility);
-
     let channel: BroadcastChannel | null = null;
-    if (typeof BroadcastChannel !== "undefined") {
-      try {
-        channel = new BroadcastChannel(AWARENESS_PREFERENCE_CHANNEL);
-        channel.onmessage = (event: MessageEvent) => {
-          if (disposed || !isPreferenceInvalidation(event.data)) return;
-          // Preference-only invalidation: wipe now, then re-read authoritative settings.
-          resetDisabled();
-          void checkSettings();
-        };
-      } catch {
-        channel = null;
+    let onFocus: (() => void) | null = null;
+    let onVisibility: (() => void) | null = null;
+    if (!controlled) {
+      const focusHandler = (): void => {
+        void checkSettings();
+      };
+      const visibilityHandler = (): void => {
+        if (!document.hidden) void checkSettings();
+      };
+      onFocus = focusHandler;
+      onVisibility = visibilityHandler;
+      window.addEventListener("focus", focusHandler);
+      document.addEventListener("visibilitychange", visibilityHandler);
+      if (typeof BroadcastChannel !== "undefined") {
+        try {
+          channel = new BroadcastChannel(AWARENESS_PREFERENCE_CHANNEL);
+          channel.onmessage = (event: MessageEvent) => {
+            if (disposed || !isPreferenceInvalidation(event.data)) return;
+            // Preference-only invalidation: wipe now, then re-read authoritative settings.
+            resetDisabled();
+            void checkSettings();
+          };
+        } catch {
+          channel = null;
+        }
       }
     }
 
     return () => {
       requestSeq++;
       disposed = true;
-      window.removeEventListener("focus", onFocus);
-      document.removeEventListener("visibilitychange", onVisibility);
+      if (onFocus) window.removeEventListener("focus", onFocus);
+      if (onVisibility) document.removeEventListener("visibilitychange", onVisibility);
       if (channel) {
         try {
           channel.close();
@@ -318,7 +366,7 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
         }
       }
       if (checkSettingsRef.current) checkSettingsRef.current = null;
-      stopSocket("leave");
+      stopSocket(controlled && !sharedAllowedRef.current ? "invalidate" : "leave");
       wipeState();
     };
   }, [
@@ -331,6 +379,8 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
     writable,
     eligible,
     allowInsecureLoopback,
+    controlled,
+    sharedAllowed,
     scopeKey,
   ]);
 
@@ -358,4 +408,142 @@ export function useAwareness(options: UseAwarenessOptions): UseAwarenessResult {
     seq: currentView.seq,
     refresh,
   };
+}
+
+export interface AwarenessSettingsState {
+  readonly settings: AwarenessSettings | null;
+  readonly loaded: boolean;
+  readonly failed: boolean;
+}
+
+export interface UseAwarenessSettingsOptions {
+  readonly api: WikiClient;
+  readonly authenticated: boolean;
+  readonly sessionIdentity: string;
+  readonly workspaceId: string | null;
+}
+
+export interface UseAwarenessSettingsResult extends AwarenessSettingsState {
+  readonly refresh: () => Promise<AwarenessSettings | null>;
+  readonly applySaved: (next: AwarenessSettings) => AwarenessSettings | null;
+}
+
+/** Shared GET/PUT state for GET/PUT /api/settings/awareness. Refreshes on
+ * session/workspace changes, tab focus and preference-only cross-tab invalidations;
+ * malformed or failed reads fail closed with no settings. */
+export function useAwarenessSettings({
+  api,
+  authenticated,
+  sessionIdentity,
+  workspaceId,
+}: UseAwarenessSettingsOptions): UseAwarenessSettingsResult {
+  const key =
+    authenticated && sessionIdentity ? JSON.stringify([sessionIdentity, workspaceId]) : "";
+  const [snapshot, setSnapshot] = useState<{
+    key: string;
+    settings: AwarenessSettings | null;
+    loaded: boolean;
+    failed: boolean;
+  }>(() => ({ key, settings: null, loaded: false, failed: false }));
+  const keyRef = useRef(key);
+  keyRef.current = key;
+  const seqRef = useRef(0);
+  const channelRef = useRef<BroadcastChannel | null>(null);
+  const current =
+    snapshot.key === key
+      ? snapshot
+      : { key, settings: null as AwarenessSettings | null, loaded: false, failed: false };
+
+  const load = useCallback(async (): Promise<AwarenessSettings | null> => {
+    const activeKey = keyRef.current;
+    const request = ++seqRef.current;
+    if (!activeKey) {
+      setSnapshot({ key: "", settings: null, loaded: false, failed: false });
+      return null;
+    }
+    try {
+      const raw = await api("/settings/awareness");
+      if (request !== seqRef.current || keyRef.current !== activeKey) return null;
+      const parsed = parseAwarenessSettings(raw);
+      if (!parsed) {
+        setSnapshot({ key: activeKey, settings: null, loaded: true, failed: true });
+        return null;
+      }
+      setSnapshot((previous) => {
+        if (
+          previous.key === activeKey &&
+          previous.loaded &&
+          !previous.failed &&
+          previous.settings !== null &&
+          previous.settings.deployment_enabled === parsed.deployment_enabled &&
+          previous.settings.opt_out === parsed.opt_out
+        ) {
+          return previous;
+        }
+        return { key: activeKey, settings: parsed, loaded: true, failed: false };
+      });
+      return parsed;
+    } catch {
+      if (request !== seqRef.current || keyRef.current !== activeKey) return null;
+      setSnapshot({ key: activeKey, settings: null, loaded: true, failed: true });
+      return null;
+    }
+  }, [api]);
+
+  useEffect(() => {
+    seqRef.current++;
+    if (!key) {
+      setSnapshot({ key: "", settings: null, loaded: false, failed: false });
+      return () => {
+        seqRef.current++;
+      };
+    }
+    void load();
+    const onFocus = (): void => {
+      if (!document.hidden) void load();
+    };
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        channel = new BroadcastChannel(AWARENESS_PREFERENCE_CHANNEL);
+        channelRef.current = channel;
+        channel.onmessage = (event: MessageEvent) => {
+          if (!isPreferenceInvalidation(event.data)) return;
+          // Preference-only invalidation: wipe shared state synchronously, then re-read.
+          seqRef.current++;
+          setSnapshot({ key: keyRef.current, settings: null, loaded: false, failed: false });
+          void load();
+        };
+      } catch {
+        channel = null;
+      }
+    }
+    return () => {
+      seqRef.current++;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+      if (channel) {
+        if (channelRef.current === channel) channelRef.current = null;
+        try {
+          channel.close();
+        } catch {
+          // Closing an already-closed channel is harmless.
+        }
+      }
+    };
+  }, [key, load]);
+
+  const applySaved = useCallback((next: AwarenessSettings): AwarenessSettings | null => {
+    const parsed = parseAwarenessSettings(next);
+    if (!parsed) return null;
+    seqRef.current++;
+    setSnapshot({ key: keyRef.current, settings: parsed, loaded: true, failed: false });
+    // Reuse the receiving channel as sender so this tab does not invalidate itself.
+    postPreferenceInvalidation(channelRef.current);
+    return parsed;
+  }, []);
+
+  return { ...current, refresh: load, applySaved };
 }

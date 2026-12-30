@@ -142,6 +142,14 @@ export function AwarenessOverlay({
             }}
           >
             {label}
+            {participant.selection ? (
+              <span
+                className="awareness-selection-indicator"
+                data-awareness-selection="true"
+                aria-hidden="true"
+                style={{ pointerEvents: "none" }}
+              />
+            ) : null}
           </span>
         ))}
       </div>
