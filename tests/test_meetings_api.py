@@ -250,6 +250,9 @@ class _TLSMockServer:
             self.connections += 1
             connection.settimeout(10)
             context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            # Unread TLS 1.3 tickets can turn intentional cancellation into a
+            # TCP reset on Linux before the server observes the sent prefix.
+            context.num_tickets = 0
             context.load_cert_chain(str(self._cert_path), str(self._key_path))
             context.set_servername_callback(
                 lambda _sock, server_name, _ctx: setattr(self, 'sni', server_name)
@@ -271,7 +274,11 @@ class _TLSMockServer:
             length = int(headers.get('content-length', '0'))
             body = bytearray(rest)
             while len(body) < length:
-                chunk = tls.recv(min(65536, length - len(body)))
+                try:
+                    chunk = tls.recv(min(65536, length - len(body)))
+                except (ConnectionResetError, ssl.SSLEOFError):
+                    # Preserve the exact bytes received before an aborted upload.
+                    break
                 if not chunk:
                     break
                 body.extend(chunk)
@@ -1823,7 +1830,8 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                     self.assertTrue(c.execute(
                         'SELECT pg_try_advisory_xact_lock_shared(%s) AS acquired', (POLICY_LOCK,),
                     ).fetchone()['acquired'])
-                self.assertTrue(server.request_received.wait(1), 'socket still open after delete')
+                self.assertTrue(server.request_received.wait(1), f'no EOF after delete: {server.error!r}')
+                self.assertEqual(int(server.request['headers']['content-length']), queued['total_bytes'])
                 self.assertEqual(server.request['body'], b'')
                 self.assertTrue(sender.is_alive())
             finally:
@@ -1930,6 +1938,8 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 server.close()
             self.assertEqual([r.status_code for r in responses], [200])
             self.assertEqual(self.recording_row(rid)['state'], 'cancelled')
+            self.assertIsNone(server.error)
+            self.assertEqual(int(server.request['headers']['content-length']), sum(map(len, parts)))
             self.assertEqual(server.request['body'], b''.join(parts[:index]))
 
     def test_live_sender_checks_expiry_permission_and_settings_after_read(self):
