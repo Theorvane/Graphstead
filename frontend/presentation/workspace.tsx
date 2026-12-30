@@ -6496,7 +6496,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 loading={!awarenessSettings.loaded && !awarenessSettings.failed}
                 onBeginSave={awarenessSettings.beginSave}
                 onSaved={awarenessSettings.applySaved}
-                onReconcile={() => void awarenessSettings.reconcile()}
+                onReconcile={awarenessSettings.reconcile}
               />
             </Tabs.Content>
 

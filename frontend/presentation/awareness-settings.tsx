@@ -19,7 +19,7 @@ export function AwarenessSettingsSection({
   loading: boolean;
   onBeginSave: () => AwarenessSaveToken;
   onSaved: (next: AwarenessSettings, token: AwarenessSaveToken) => AwarenessSaveResult;
-  onReconcile: () => void;
+  onReconcile: (token: AwarenessSaveToken) => boolean;
 }) {
   const { t } = useTranslation();
   const [busy, setBusy] = useState(false);
@@ -53,29 +53,25 @@ export function AwarenessSettingsSection({
     setFailed(false);
     setResult("");
     const token = onBeginSave();
+    function handleFailure() {
+      if (!onReconcile(token) || !mountedRef.current) return;
+      setFailed(true);
+      setResult(t("awareness.saveFailed"));
+    }
     try {
       const next = await api("/settings/awareness", {
         method: "PUT",
         body: { opt_out: optOut },
       });
       const saved = onSaved(next, token);
-      if (saved.outcome === "invalid") {
-        onReconcile();
-        if (!mountedRef.current) return;
-        setFailed(true);
-        setResult(t("awareness.saveFailed"));
-        return;
-      }
+      if (saved.outcome === "invalid") return handleFailure();
       if (saved.outcome !== "applied") return;
       onNotify(t("awareness.saved"));
       if (!mountedRef.current) return;
       setOptOut(saved.settings.opt_out);
       setResult(t("awareness.saved"));
     } catch {
-      onReconcile();
-      if (!mountedRef.current) return;
-      setFailed(true);
-      setResult(t("awareness.saveFailed"));
+      handleFailure();
     } finally {
       if (mountedRef.current) setBusy(false);
     }

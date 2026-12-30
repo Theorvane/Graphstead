@@ -6,6 +6,7 @@ import { en } from "../frontend/presentation/i18n/locales/en.ts";
 import { ko } from "../frontend/presentation/i18n/locales/ko.ts";
 
 const { chromium } = createRequire(import.meta.url)("playwright-core");
+const { build } = createRequire(new URL("../frontend/package.json", import.meta.url))("esbuild");
 const dist = process.argv[2] || "frontend/dist";
 const LOCALES = { en, ko };
 
@@ -545,8 +546,99 @@ async function openSidebarNote(page, width, title) {
   );
 }
 
+// Exercise both real save callbacks while changing scope without a page reload.
+async function checkSaveFailures(browser) {
+  const { outputFiles } = await build({
+    bundle: true,
+    write: false,
+    stdin: {
+      resolveDir: join(process.cwd(), "frontend"),
+      loader: "tsx",
+      contents: `
+        import React from "react";
+        import { createRoot } from "react-dom/client";
+        import { useAwarenessSettings } from "./presentation/use-awareness";
+        import { AwarenessSettingsSection } from "./presentation/awareness-settings";
+
+        const root = createRoot(document.body);
+        window.events = { gets: 0, broadcasts: [], clears: 0 };
+        BroadcastChannel.prototype.postMessage = message => window.events.broadcasts.push(message);
+        function api(path, options) {
+          if (options?.method === "PUT") {
+            return new Promise((resolve, reject) => {
+              window.finishSave = rejected => rejected ? reject(new Error("PUT failed")) : resolve({});
+            });
+          }
+          window.events.gets++;
+          if (window.holdRead) return new Promise(resolve => { window.finishRead = resolve; });
+          return window.allowed;
+        }
+        function Fixture({ sessionIdentity, workspaceId }) {
+          const state = useAwarenessSettings({ api, authenticated: true, sessionIdentity, workspaceId });
+          React.useLayoutEffect(() => {
+            if (!state.settings) window.events.clears++;
+          }, [state.settings]);
+          return <AwarenessSettingsSection api={api} onNotify={() => {}}
+            settings={state.settings} loading={!state.loaded}
+            onBeginSave={state.beginSave} onSaved={state.applySaved} onReconcile={state.reconcile} />;
+        }
+        window.renderScope = (user, workspace) =>
+          root.render(<Fixture sessionIdentity={user} workspaceId={workspace} />);
+      `,
+    },
+  });
+  for (const change of ["user", "workspace", "none"]) {
+    for (const rejected of [false, true]) {
+      const page = await browser.newPage();
+      const errors = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      try {
+        page.setDefaultTimeout(4000);
+        await page.addScriptTag({ content: outputFiles[0].text });
+        await page.evaluate(([allowed, workspace]) => {
+          window.allowed = allowed;
+          window.renderScope("owner", workspace);
+        }, [allowedSettings(), WORKSPACE]);
+        const submit = page.locator(".awareness-form button[type=submit]");
+        await page.locator("[data-awareness-toggle]").click();
+        await submit.click();
+        await page.waitForFunction(() => !!window.finishSave);
+        if (change !== "none") {
+          await page.evaluate(([user, workspace]) => window.renderScope(user, workspace), [
+            change === "user" ? "other" : "owner",
+            change === "workspace" ? OTHER_WORKSPACE : WORKSPACE,
+          ]);
+          await page.waitForFunction(() => window.events.gets === 2);
+          await submit.waitFor();
+        }
+        await page.evaluate((reject) => {
+          window.events.clears = 0;
+          window.holdRead = true;
+          window.finishSave(reject);
+        }, rejected);
+        if (change === "none") {
+          await page.locator(".awareness-loading").waitFor();
+          await page.evaluate(() => window.finishRead(window.allowed));
+        }
+        await page.locator(".awareness-form button[type=submit]:enabled").waitFor();
+        assert.deepEqual(await page.evaluate(() => window.events), {
+          gets: 2,
+          broadcasts: change === "none" ? [{ type: "awareness_preference_changed" }] : [],
+          clears: change === "none" ? 1 : 0,
+        });
+        assert.equal(await page.locator(".awareness-error").count(), change === "none" ? 1 : 0);
+        assert.deepEqual(errors, []);
+        console.log("PASS awareness PUT failure", { change, rejected });
+      } finally {
+        await page.close();
+      }
+    }
+  }
+}
+
 const browser = await chromium.launch({ channel: "chrome", headless: true });
 try {
+  await checkSaveFailures(browser);
   // Matrix: desktop/390px, light/dark, EN/KO, ON connection, peer, selection,
   // pointer-transparent overlay outside editable DOM and zero overflow/persistence.
   for (const [width, height] of [
@@ -1334,7 +1426,7 @@ try {
 
   // P1-2: closing Settings while opt-out PUT is in flight still commits state,
   // broadcasts invalidation, wipes peers and never emits a later heartbeat.
-  {
+  for (const focusDuringSave of [false, true]) {
     const context = await browser.newContext({
       locale: "en-US",
       viewport: { width: 1440, height: 900 },
@@ -1369,6 +1461,14 @@ try {
       await waitForLiveOverlay(tabB.page, "en");
       const initialConnections = h.connections.length;
       const bGetsBefore = h.settingsGets.filter((entry) => entry.label === "unmount-B").length;
+      await tabA.page.evaluate(() => {
+        window.invalidations = [];
+        const post = BroadcastChannel.prototype.postMessage;
+        BroadcastChannel.prototype.postMessage = function (message) {
+          if (this.name === "graphstead-awareness-preference-v1") window.invalidations.push(message);
+          return post.call(this, message);
+        };
+      });
       const section = await openAwarenessSettings(tabA.page, 1440, "en");
       const toggle = section.locator('[data-awareness-toggle="true"]');
       await toggle.click();
@@ -1400,9 +1500,22 @@ try {
       });
       await tabA.page.waitForFunction(() => !document.querySelector(".awareness-settings"));
 
-      releasePut();
-      await responsePromise;
+      if (focusDuringSave) {
+        const focusRead = tabA.page.waitForResponse(
+          (response) => response.url().endsWith("/api/settings/awareness") &&
+            response.request().method() === "GET",
+        );
+        await tabA.page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        assert.equal((await (await focusRead).json()).opt_out, true);
+        await tabA.page.waitForFunction(
+          (aria) => document.querySelector("[data-awareness-overlay]")?.getAttribute("aria-label") === aria,
+          localizedStatus("en", "statusOptOut"),
+        );
+        await waitForLiveOverlay(tabB.page, "en");
+      }
       const optOutAt = Date.now();
+      releasePut();
+      assert.equal((await (await responsePromise).json()).opt_out, true);
       assert.equal(h.settings.opt_out, true);
       assert.deepEqual(h.puts.at(-1), { opt_out: true });
       await tabA.page.waitForFunction(
@@ -1444,10 +1557,13 @@ try {
           frame.state === "active",
       );
       assert.equal(activeAfterSave.length, 0, "active frame sent after closed-Settings save");
+      assert.deepEqual(await tabA.page.evaluate(() => window.invalidations), [
+        { type: "awareness_preference_changed" },
+      ]);
       assert.equal(h.connections.length, initialConnections);
       assert.deepEqual(tabA.errors, []);
       assert.deepEqual(tabB.errors, []);
-      console.log("PASS closed-Settings opt-out commit and invalidation");
+      console.log("PASS closed-Settings opt-out commit and invalidation", { focusDuringSave });
     } catch (error) {
       console.error("FAIL closed-Settings opt-out", tabA.errors, tabB.errors, error);
       process.exitCode = 1;

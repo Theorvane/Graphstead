@@ -438,7 +438,7 @@ export interface UseAwarenessSettingsResult extends AwarenessSettingsState {
   readonly refresh: () => Promise<AwarenessSettings | null>;
   readonly beginSave: () => AwarenessSaveToken;
   readonly applySaved: (next: AwarenessSettings, token: AwarenessSaveToken) => AwarenessSaveResult;
-  readonly reconcile: () => Promise<AwarenessSettings | null>;
+  readonly reconcile: (token: AwarenessSaveToken) => boolean;
 }
 
 /** Shared GET/PUT state for GET/PUT /api/settings/awareness. Refreshes on
@@ -598,12 +598,14 @@ export function useAwarenessSettings({
 
   const applySaved = useCallback(
     (next: AwarenessSettings, token: AwarenessSaveToken): AwarenessSaveResult => {
+      if (!token.key || token.key !== keyRef.current) return { outcome: "ignored" };
       const parsed = parseAwarenessSettings(next);
       if (!parsed) return { outcome: "invalid" };
-      if (!token.key || token.key !== keyRef.current) return { outcome: "ignored" };
       if (token.generation !== seqRef.current) {
         // Superseded by a newer read, broadcast or preference generation: never
         // stamp the stale response; keep presence suspended and reconcile freshly.
+        // A confirmed opt-out still requires sibling tabs to revalidate.
+        if (parsed.opt_out) postPreferenceInvalidation(channelRef.current);
         authoritativeRef.current = { key: keyRef.current, resolved: false, settings: null };
         setSnapshot({ key: keyRef.current, settings: null, loaded: false, failed: false });
         void load();
@@ -619,12 +621,17 @@ export function useAwarenessSettings({
     [load],
   );
 
-  const reconcile = useCallback((): Promise<AwarenessSettings | null> => {
-    authoritativeRef.current = { key: keyRef.current, resolved: false, settings: null };
-    setSnapshot({ key: keyRef.current, settings: null, loaded: false, failed: false });
-    postPreferenceInvalidation(channelRef.current);
-    return load();
-  }, [load]);
+  const reconcile = useCallback(
+    (token: AwarenessSaveToken): boolean => {
+      if (!token.key || token.key !== keyRef.current) return false;
+      authoritativeRef.current = { key: keyRef.current, resolved: false, settings: null };
+      setSnapshot({ key: keyRef.current, settings: null, loaded: false, failed: false });
+      postPreferenceInvalidation(channelRef.current);
+      void load();
+      return true;
+    },
+    [load],
+  );
 
   return { ...current, refresh: load, beginSave, applySaved, reconcile };
 }
