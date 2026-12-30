@@ -27,9 +27,7 @@ export function AwarenessSettingsSection({
   const [result, setResult] = useState("");
   const [optOut, setOptOut] = useState(settings?.opt_out ?? false);
   const mountedRef = useRef(true);
-  const lastSavedKeyRef = useRef(
-    settings ? `${settings.deployment_enabled}:${settings.opt_out}` : "",
-  );
+  const lastSavedKeyRef = useRef("");
 
   useEffect(() => {
     mountedRef.current = true;
@@ -40,11 +38,12 @@ export function AwarenessSettingsSection({
 
   useEffect(() => {
     if (!settings) return;
-    const key = `${settings.deployment_enabled}:${settings.opt_out}`;
+    // Ignore read generations so an ordinary refresh preserves unsaved edits.
+    const key = `${onBeginSave().key}:${settings.deployment_enabled}:${settings.opt_out}`;
     if (lastSavedKeyRef.current === key) return;
     lastSavedKeyRef.current = key;
     setOptOut(settings.opt_out);
-  }, [settings]);
+  }, [settings, onBeginSave]);
 
   async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -53,28 +52,34 @@ export function AwarenessSettingsSection({
     setFailed(false);
     setResult("");
     const token = onBeginSave();
-    function handleFailure() {
-      if (!onReconcile(token) || !mountedRef.current) return;
-      setFailed(true);
-      setResult(t("awareness.saveFailed"));
-    }
+    let saved: AwarenessSaveResult;
     try {
       const next = await api("/settings/awareness", {
         method: "PUT",
         body: { opt_out: optOut },
       });
-      const saved = onSaved(next, token);
-      if (saved.outcome === "invalid") return handleFailure();
-      if (saved.outcome !== "applied") return;
-      onNotify(t("awareness.saved"));
-      if (!mountedRef.current) return;
-      setOptOut(saved.settings.opt_out);
-      setResult(t("awareness.saved"));
+      saved = onSaved(next, token);
     } catch {
-      handleFailure();
+      saved = { outcome: "invalid" };
     } finally {
       if (mountedRef.current) setBusy(false);
     }
+    if (saved.outcome === "invalid") {
+      if (!onReconcile(token) || !mountedRef.current) return;
+      setFailed(true);
+      setResult(t("awareness.saveFailed"));
+      return;
+    }
+    if (saved.outcome === "ignored") return;
+    if (saved.outcome === "superseded") {
+      // Accept the reconciliation read even when it repeats the original values.
+      if (mountedRef.current) lastSavedKeyRef.current = "";
+      return;
+    }
+    onNotify(t("awareness.saved"));
+    if (!mountedRef.current) return;
+    setOptOut(saved.settings.opt_out);
+    setResult(t("awareness.saved"));
   }
 
   if (loading && !settings) {

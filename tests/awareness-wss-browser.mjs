@@ -610,6 +610,7 @@ async function checkSaveFailures(browser) {
           ]);
           await page.waitForFunction(() => window.events.gets === 2);
           await submit.waitFor();
+          await page.locator('[data-awareness-toggle][aria-checked="true"]').waitFor();
         }
         await page.evaluate((reject) => {
           window.events.clears = 0;
@@ -638,6 +639,58 @@ async function checkSaveFailures(browser) {
 
 const browser = await chromium.launch({ channel: "chrome", headless: true });
 try {
+  // A's older opt-out completes after B re-enables. Keep Settings mounted throughout.
+  {
+    const context = await browser.newContext();
+    const h = createHarness();
+    h.snapshotParticipants = [peerParticipant()];
+    const a = await preparePage(browser, { h, label: "mounted-A", context });
+    const b = await preparePage(browser, { h, label: "mounted-B", context });
+    const held = Promise.withResolvers();
+    h.putGates.set(a.label, held.promise);
+    try {
+      await gotoNote(a.page);
+      await waitForLiveOverlay(a.page, "en");
+      const formA = await openAwarenessSettings(a.page, 1440, "en");
+      const toggleA = formA.locator("[data-awareness-toggle]");
+      await toggleA.click();
+      const refresh = a.page.waitForResponse("**/api/settings/awareness");
+      await a.page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      assert.equal((await (await refresh).json()).opt_out, false);
+      await waitForLiveOverlay(a.page, "en");
+      assert.equal(await toggleA.getAttribute("aria-checked"), "false", "focus lost unsaved edit");
+      await formA.locator("button[type=submit]").click();
+      await waitFor(() => h.settings.opt_out, "A committed opt-out");
+
+      await gotoNote(b.page);
+      const formB = await openAwarenessSettings(b.page, 1440, "en");
+      const toggleB = formB.locator("[data-awareness-toggle]");
+      assert.equal(await toggleB.getAttribute("aria-checked"), "false");
+      await toggleB.click();
+      const enabled = a.page.waitForResponse(
+        (response) => response.url().endsWith("/api/settings/awareness") &&
+          response.request().method() === "GET",
+      );
+      await formB.locator("button[type=submit]").click();
+      assert.equal((await (await enabled).json()).opt_out, false);
+      await waitForLiveOverlay(a.page, "en");
+
+      const reconciled = a.page.waitForResponse(
+        (response) => response.url().endsWith("/api/settings/awareness") &&
+          response.request().method() === "GET",
+      );
+      held.resolve();
+      assert.equal((await (await reconciled).json()).opt_out, false);
+      await waitForLiveOverlay(a.page, "en");
+      await formA.locator("button[type=submit]:enabled").waitFor();
+      assert.equal(await toggleA.getAttribute("aria-checked"), "true", "A must show live presence");
+      assert.deepEqual([...a.errors, ...b.errors], []);
+      console.log("PASS mounted switch follows newer cross-tab opt-in");
+    } finally {
+      held.resolve();
+      await context.close();
+    }
+  }
   await checkSaveFailures(browser);
   // Matrix: desktop/390px, light/dark, EN/KO, ON connection, peer, selection,
   // pointer-transparent overlay outside editable DOM and zero overflow/persistence.
