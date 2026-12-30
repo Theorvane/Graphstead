@@ -32,7 +32,15 @@ export function createHttpClient({
     let body = init.body;
     if (init.method && init.method !== "GET") {
       headers["X-CSRF"] ??= getCsrf() || "";
-      if (!(body instanceof FormData)) {
+      if (body instanceof Blob) {
+        const contentType = body.type.split(";", 1)[0].trim();
+        if (contentType) headers["Content-Type"] = contentType;
+        else {
+          for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === "content-type") delete headers[key];
+          }
+        }
+      } else if (!(body instanceof FormData)) {
         headers["Content-Type"] = "application/json";
         body = JSON.stringify(body || {});
       }
@@ -64,10 +72,16 @@ export function createHttpClient({
       const fields =
         payload && typeof payload === "object" ? (payload as Record<string, unknown>) : {};
       const message = fields.detail || fields.error;
+      const code =
+        typeof fields.code === "string"
+          ? fields.code
+          : typeof message === "string"
+            ? undefined
+            : "REQUEST_FAILED";
       throw new ApiError(
         typeof message === "string" ? message : "Request failed",
         response.status,
-        typeof message === "string" ? undefined : "REQUEST_FAILED",
+        code,
       );
     }
     if (streamRun && onAgentProgress) {
@@ -84,6 +98,15 @@ export function createHttpClient({
     if (path.startsWith("/search"))
       onSemantic?.(response.headers.get("X-Semantic-Available") !== "false");
     if (response.status === 204 || response.status === 205) return undefined;
+    // Meeting mutations may have committed even
+    // when a 2xx receipt is truncated. Let callers handle uncertainty.
+    const meetingPath =
+      path === "/settings/meetings" ||
+      path.startsWith("/meetings/") ||
+      (path.startsWith("/notes/") && path.includes("/meetings"));
+    if (meetingPath || (path === "/knowledge/adoptions/confirm" && init.method === "POST")) {
+      return response.json().catch(() => null);
+    }
     return response.json();
   };
 }

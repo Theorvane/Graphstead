@@ -1,4 +1,4 @@
-"""Disposable PostgreSQL coverage for collection storage migration 41 and historical v16/v33/v40."""
+"""Disposable PostgreSQL coverage for collection storage migration 42 and historical v16/v33/v41."""
 import ast
 import json
 import os
@@ -69,7 +69,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             )
         return nid
 
-    def _to_v40(self, c):
+    def _to_v41(self, c):
         c.execute("DROP TRIGGER linked_collection_invalidation ON notes")
         c.execute("DROP FUNCTION invalidate_linked_collection_views()")
         c.execute("""
@@ -138,10 +138,10 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                  section_hidden = array_replace(nav.section_hidden,'collections','databases');
         """)
         c.execute(_OLD_FUNCTION)
-        c.execute("DELETE FROM schema_migrations WHERE version=41")
+        c.execute("DELETE FROM schema_migrations WHERE version=42")
 
-    def _seed_v40(self, c):
-        self._to_v40(c)
+    def _seed_v41(self, c):
+        self._to_v41(c)
         wide = str(uuid.uuid4())
         narrow = str(uuid.uuid4())
         empty = str(uuid.uuid4())
@@ -215,9 +215,12 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
     def test_latest_schema_shape_and_replay(self):
         with self.db() as c:
             versions = [r['version'] for r in c.execute('SELECT version FROM schema_migrations ORDER BY version')]
+            self.assertEqual(versions.count(43), 1)
+            self.assertEqual(versions.count(42), 1)
             self.assertEqual(versions.count(41), 1)
             self.assertEqual(versions.count(40), 1)
             self.assertEqual(versions.count(33), 1)
+            self.assertEqual(versions[-4:], [40, 41, 42, 43])
             self.assertEqual(
                 {r['relname'] for r in c.execute(
                     "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
@@ -278,7 +281,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
         with self.db() as c:
             migrate(c)
             migrate(c)
-            self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=41').fetchone()['n'], 1)
+            versions = {r['version'] for r in c.execute('SELECT version FROM schema_migrations')}
+            self.assertTrue({40, 41, 42, 43} <= versions, versions)
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=42').fetchone()['n'], 1)
 
     def test_v16_extraction_in_isolated_schema(self):
         schema = 'v16_' + uuid.uuid4().hex[:8]
@@ -306,17 +311,17 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             c.execute('SET search_path TO public')
             c.execute('DROP SCHEMA ' + schema + ' CASCADE')
 
-    def test_v40_to_v41_preserves_data_navigation_and_triggers(self):
+    def test_v41_to_v42_preserves_data_navigation_and_triggers(self):
         with self.db() as c:
-            seeded = self._seed_v40(c)
+            seeded = self._seed_v41(c)
         with self.db() as c:
             c.execute("""
-              CREATE TEMP TABLE v40_collections_snapshot AS
+              CREATE TEMP TABLE v41_collections_snapshot AS
               SELECT id, workspace_id, name, icon, description, properties,
                      default_view AS fallback_view_kind, created_by, created, updated,
                      rev, content_rev, views, default_view_id
                 FROM workspace_databases;
-              CREATE TEMP TABLE v40_items_snapshot AS
+              CREATE TEMP TABLE v41_items_snapshot AS
               SELECT id, database_id AS collection_id, workspace_id, note_id, title, icon,
                      cover, values, position, created, updated, rev
                 FROM database_rows;
@@ -346,11 +351,11 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                  EXCEPT ALL
                  SELECT id, workspace_id, name, icon, description, properties, fallback_view_kind,
                         created_by, created, updated, rev, content_rev, views, default_view_id
-                   FROM v40_collections_snapshot)
+                   FROM v41_collections_snapshot)
                 UNION ALL
                 (SELECT id, workspace_id, name, icon, description, properties, fallback_view_kind,
                         created_by, created, updated, rev, content_rev, views, default_view_id
-                   FROM v40_collections_snapshot
+                   FROM v41_collections_snapshot
                  EXCEPT ALL
                  SELECT id, workspace_id, name, icon, description, properties, fallback_view_kind,
                         created_by, created, updated, rev, content_rev, views, default_view_id
@@ -366,11 +371,11 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                  EXCEPT ALL
                  SELECT id, collection_id, workspace_id, note_id, title, icon, cover, values,
                         position, created, updated, rev
-                   FROM v40_items_snapshot)
+                   FROM v41_items_snapshot)
                 UNION ALL
                 (SELECT id, collection_id, workspace_id, note_id, title, icon, cover, values,
                         position, created, updated, rev
-                   FROM v40_items_snapshot
+                   FROM v41_items_snapshot
                  EXCEPT ALL
                  SELECT id, collection_id, workspace_id, note_id, title, icon, cover, values,
                         position, created, updated, rev
@@ -427,9 +432,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                 )
                 c.execute("UPDATE notes SET title='Blocked' WHERE id=%s", (seeded['linked'],))
 
-    def test_partial_v33_and_40_to_41_through_runner(self):
+    def test_partial_v33_and_41_to_42_through_runner(self):
         with self.db() as c:
-            self._to_v40(c)
+            self._to_v41(c)
             c.execute('ALTER TABLE workspace_databases DROP COLUMN rev, DROP COLUMN content_rev, DROP COLUMN views, DROP COLUMN default_view_id')
             c.execute('ALTER TABLE database_rows DROP COLUMN rev')
             c.execute('DELETE FROM schema_migrations WHERE version=33')
@@ -439,14 +444,14 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             migrate(c)
             migrate(c)
             self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=33').fetchone()['n'], 1)
-            self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=41').fetchone()['n'], 1)
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=42').fetchone()['n'], 1)
             row = c.execute('SELECT fallback_view_kind, rev, content_rev, views, default_view_id FROM collections WHERE id=%s', (did,)).fetchone()
             self.assertEqual((row['fallback_view_kind'], int(row['rev']), int(row['content_rev']), row['views'], row['default_view_id']),
                              ('board', 1, 1, [], None))
 
     def test_atomic_failure_matrix_aborts_without_partial_changes(self):
         with self.db() as c:
-            seeded = self._seed_v40(c)
+            seeded = self._seed_v41(c)
         failures = []
 
         def attempt(label, mutate, restore=None):
@@ -462,7 +467,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                     with self.db() as c:
                         restore(c)
                 with self.db() as c:
-                    self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=41").fetchone())
+                    self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=42").fetchone())
                     self.assertIsNotNone(c.execute("SELECT to_regclass('workspace_databases') AS t").fetchone()['t'])
                     self.assertIsNone(c.execute("SELECT to_regclass('collections') AS t").fetchone()['t'])
                     self.assertIsNotNone(c.execute("SELECT to_regclass('database_rows') AS t").fetchone()['t'])
@@ -524,44 +529,44 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
         attempt('malformed note_properties', bad_np, fix_np)
         self.assertGreaterEqual(len(failures), 8)
         for label, message in failures:
-            self.assertTrue(message.startswith('Migration 41 rejected'), (label, message))
+            self.assertTrue(message.startswith('Migration 42 rejected'), (label, message))
             self.assertNotIn(seeded['wide'], message)
             self.assertNotIn('Roadmap', message)
 
     def test_marker_removal_fails_closed(self):
         with self.db() as c:
-            c.execute('DELETE FROM schema_migrations WHERE version=41')
+            c.execute('DELETE FROM schema_migrations WHERE version=42')
         with self.assertRaises(Exception) as err:
             with self.db() as c:
                 migrate(c)
         self.assertIn('mixed source/target', str(err.exception))
         with self.db() as c:
-            self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=41").fetchone())
+            self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=42").fetchone())
             self.assertIsNotNone(c.execute("SELECT to_regclass('collections') AS t").fetchone()['t'])
-            c.execute('INSERT INTO schema_migrations(version) VALUES(41)')
-            c.execute('DELETE FROM schema_migrations WHERE version=40')
+            c.execute('INSERT INTO schema_migrations(version) VALUES(42)')
+            c.execute('DELETE FROM schema_migrations WHERE version=41')
         with self.assertRaises(Exception) as err2:
             with self.db() as c:
                 migrate(c)
-        self.assertIn('Migration 40 replay rejected', str(err2.exception))
+        self.assertIn('Migration 41 replay rejected', str(err2.exception))
         with self.db() as c:
             self.assertIsNotNone(c.execute("SELECT to_regclass('collections') AS t").fetchone()['t'])
             self.assertIsNone(c.execute("SELECT to_regclass('workspace_databases') AS t").fetchone()['t'])
 
 
-    def _reset_for_40(self, c):
+    def _reset_for_41(self, c):
         old = c.execute("SELECT to_regclass('workspace_databases') AS t").fetchone()['t']
         new = c.execute("SELECT to_regclass('collections') AS t").fetchone()['t']
         if not (old is not None and new is None):
-            self._to_v40(c)
+            self._to_v41(c)
         c.execute('DROP TABLE IF EXISTS note_properties, workspace_property_definitions')
         c.execute('DROP INDEX IF EXISTS database_rows_db_note_uidx')
-        c.execute('DELETE FROM schema_migrations WHERE version=40')
+        c.execute('DELETE FROM schema_migrations WHERE version=41')
 
-    def test_migration_40_dedup_option_merge_and_backfill(self):
+    def test_migration_41_dedup_option_merge_and_backfill(self):
         nid = str(uuid.uuid4())
         with self.db() as c:
-            self._reset_for_40(c)
+            self._reset_for_41(c)
             c.execute(
                 """INSERT INTO notes(id,workspace_id,title,body)
                    VALUES(%s,%s,'Legacy Linked Note','body')""",
@@ -614,10 +619,10 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             self.assertEqual(np_row['properties'], {'status': 'Closed', 'a': '1', 'b': '2'})
             self.assertEqual(int(np_row['rev']), 1)
 
-    def test_migration_40_validation_failures_are_atomic(self):
+    def test_migration_41_validation_failures_are_atomic(self):
         db1, db2 = str(uuid.uuid4()), str(uuid.uuid4())
         with self.db() as c:
-            self._reset_for_40(c)
+            self._reset_for_41(c)
             c.execute(
                 """INSERT INTO workspace_databases(id,workspace_id,name,properties)
                    VALUES(%s,%s,'A',%s::jsonb),(%s,%s,'B',%s::jsonb)""",
@@ -629,15 +634,15 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                 migrate(c)
         self.assertIn('incompatible_types=1', str(err.exception))
         with self.db() as c:
-            self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=40").fetchone())
+            self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=41").fetchone())
             self.assertIsNone(c.execute("SELECT to_regclass('property_definitions') AS t").fetchone()['t'])
 
-    def test_migration_40_option_overflow_malformed_and_invalid_parents(self):
+    def test_migration_41_option_overflow_malformed_and_invalid_parents(self):
         db1, db2 = str(uuid.uuid4()), str(uuid.uuid4())
         opts1 = [{'value': f'o{i}', 'color': 'gray'} for i in range(25)]
         opts2 = [{'value': f'p{i}', 'color': 'blue'} for i in range(20)]
         with self.db() as c:
-            self._reset_for_40(c)
+            self._reset_for_41(c)
             c.execute(
                 """INSERT INTO workspace_databases(id,workspace_id,name,properties)
                    VALUES(%s,%s,'A',%s::jsonb),(%s,%s,'B',%s::jsonb)""",
@@ -682,13 +687,13 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                 migrate(c)
         self.assertIn('invalid_note_parents=1', str(parent_err.exception))
         with self.db() as c:
-            self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=40").fetchone())
+            self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=41").fetchone())
 
-    def test_migration_40_retry_preserves_catalog_values_and_timestamps(self):
+    def test_migration_41_retry_preserves_catalog_values_and_timestamps(self):
         nid = self.make_note('Retry note', body='body')
         did = str(uuid.uuid4())
         with self.db() as c:
-            self._to_v40(c)
+            self._to_v41(c)
             c.execute(
                 """INSERT INTO workspace_databases(id,workspace_id,name,properties)
                    VALUES(%s,%s,'Retry DB',%s::jsonb)""",
@@ -714,7 +719,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                 (DEFAULT, nid, json.dumps({'status': 'Kept', 'extra': 'global'})),
             )
             c.execute("DROP TABLE IF EXISTS workspace_property_migration_state")
-            c.execute("DELETE FROM schema_migrations WHERE version=40")
+            c.execute("DELETE FROM schema_migrations WHERE version=41")
         with self.db() as c:
             migrate(c)
             wpd = c.execute("SELECT name, options, rev, updated FROM property_definitions WHERE workspace_id=%s AND id='status'", (DEFAULT,)).fetchone()
@@ -733,7 +738,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             self.assertEqual(wpd2['updated'], wpd_updated)
             self.assertEqual(np2['updated'], np_updated)
 
-    def test_round2_migration_40_partial_constraint_validation(self):
+    def test_round2_migration_41_partial_constraint_validation(self):
         cases = [
             ('note_single_column_set_null',
              'ALTER TABLE database_rows ADD CONSTRAINT database_rows_note_workspace_fkey '
@@ -748,7 +753,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
         for label, ddl in cases:
             with self.subTest(case=label):
                 with self.db() as c:
-                    self._reset_for_40(c)
+                    self._reset_for_41(c)
                     c.execute('ALTER TABLE database_rows DROP CONSTRAINT IF EXISTS database_rows_note_workspace_fkey')
                     c.execute('ALTER TABLE database_rows DROP CONSTRAINT IF EXISTS database_rows_database_workspace_fkey')
                     c.execute(ddl)
@@ -757,9 +762,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                         migrate(c)
                 self.assertIn('rejected invalid constraint', str(err.exception))
                 with self.db() as c:
-                    self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=40').fetchone())
+                    self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=41').fetchone())
 
-    def test_round2_migration_40_json_scalar_type_validation(self):
+    def test_round2_migration_41_json_scalar_type_validation(self):
         for label, prop in (
             ('numeric_id', {'id': 1, 'name': 'X', 'type': 'text'}),
             ('numeric_type', {'id': 'x', 'name': 'X', 'type': 1}),
@@ -771,7 +776,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             with self.subTest(case=label):
                 did = str(uuid.uuid4())
                 with self.db() as c:
-                    self._reset_for_40(c)
+                    self._reset_for_41(c)
                     c.execute(
                         """INSERT INTO workspace_databases(id,workspace_id,name,properties)
                            VALUES(%s,%s,'Bad scalar',%s::jsonb)""",
@@ -782,7 +787,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                         migrate(c)
                 self.assertIn('malformed_schemas=1', str(err.exception))
                 with self.db() as c:
-                    self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=40').fetchone())
+                    self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=41').fetchone())
                     self.assertIsNone(c.execute("SELECT to_regclass('property_definitions') AS t").fetchone()['t'])
                     c.execute('DELETE FROM workspace_databases WHERE id=%s', (did,))
 
@@ -791,7 +796,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
         nid = self.make_note('Replay target')
         did = str(uuid.uuid4())
         with self.db() as c:
-            self._reset_for_40(c)
+            self._reset_for_41(c)
             c.execute(
                 """INSERT INTO workspace_databases(id,workspace_id,name,properties)
                    VALUES(%s,%s,'Replay DB',%s::jsonb)""",
@@ -810,17 +815,17 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             property_store.upsert_note_properties(c, DEFAULT, nid, {'x': None})
             np_row = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, nid)).fetchone()
             self.assertEqual((np_row['properties'], int(np_row['rev'])), ({}, 2))
-            c.execute('DELETE FROM schema_migrations WHERE version=40')
+            c.execute('DELETE FROM schema_migrations WHERE version=41')
         with self.assertRaises(Exception) as err:
             with self.db() as c:
                 migrate(c)
         self.assertIn('replay rejected', str(err.exception))
         with self.db() as c:
-            self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=40').fetchone())
+            self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=41').fetchone())
             np_row = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, nid)).fetchone()
             self.assertEqual((np_row['properties'], int(np_row['rev'])), ({}, 2))
 
-    def test_round3_migration_40_validates_note_properties_fk(self):
+    def test_round3_migration_41_validates_note_properties_fk(self):
         base_ddl = """CREATE TABLE note_properties(
           workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
           note_id uuid NOT NULL,
@@ -856,7 +861,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
         for label, fk, extra in cases:
             with self.subTest(case=label):
                 with self.db() as c:
-                    self._reset_for_40(c)
+                    self._reset_for_41(c)
                     c.execute(base_ddl.replace('__FK__', fk))
                     if extra:
                         c.execute(extra)
@@ -865,7 +870,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                         migrate(c)
                 self.assertIn('rejected invalid constraint', str(err.exception))
                 with self.db() as c:
-                    self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=40').fetchone())
+                    self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=41').fetchone())
                     self.assertIsNone(c.execute("SELECT to_regclass('property_definitions') AS t").fetchone()['t'])
 
 
@@ -874,13 +879,13 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             with self.db() as c:
                 migrate(c)
         message = str(err.exception)
-        self.assertTrue(message.startswith('Migration 41 rejected'), message)
+        self.assertTrue(message.startswith('Migration 42 rejected'), message)
         self.assertIn(fragment, message)
         return message
 
-    def test_round4_v40_rejects_valid_wrong_column_composite_item_fk(self):
+    def test_round4_v41_rejects_valid_wrong_column_composite_item_fk(self):
         with self.db() as c:
-            self._seed_v40(c)
+            self._seed_v41(c)
             c.execute('DELETE FROM database_rows')
             c.execute('ALTER TABLE database_rows DROP CONSTRAINT database_rows_note_workspace_fkey')
             c.execute("""ALTER TABLE database_rows ADD CONSTRAINT database_rows_note_workspace_fkey
@@ -893,9 +898,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             self.assertTrue(row['convalidated'])
         self._expect_migration_rejected('fk=1, extra_fk=0')
 
-    def test_round4_v40_rejects_valid_single_column_item_fk(self):
+    def test_round4_v41_rejects_valid_single_column_item_fk(self):
         with self.db() as c:
-            self._seed_v40(c)
+            self._seed_v41(c)
             c.execute('ALTER TABLE database_rows DROP CONSTRAINT database_rows_note_workspace_fkey')
             c.execute("""ALTER TABLE database_rows ADD CONSTRAINT database_rows_note_workspace_fkey
                 FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE""")
@@ -907,83 +912,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             self.assertTrue(row['convalidated'])
         self._expect_migration_rejected('fk=1, extra_fk=0')
 
-    def test_round4_v40_rejects_valid_single_column_note_properties_fk(self):
-        with self.db() as c:
-            self._seed_v40(c)
-            c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_workspace_id_note_id_fkey')
-            c.execute("""ALTER TABLE note_properties ADD CONSTRAINT note_properties_workspace_id_note_id_fkey
-                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE""")
-            row = c.execute(
-                """SELECT convalidated FROM pg_constraint
-                   WHERE conrelid='note_properties'::regclass
-                     AND conname='note_properties_workspace_id_note_id_fkey'"""
-            ).fetchone()
-            self.assertTrue(row['convalidated'])
-        self._expect_migration_rejected('fk=1, extra_fk=0')
-
-    def test_round4_v40_rejects_missing_note_properties_fk(self):
-        with self.db() as c:
-            self._seed_v40(c)
-            c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_workspace_id_note_id_fkey')
-        self._expect_migration_rejected('fk=1, extra_fk=0')
-
-    def test_round4_v40_rejects_missing_item_note_fk(self):
-        with self.db() as c:
-            self._seed_v40(c)
-            c.execute('ALTER TABLE database_rows DROP CONSTRAINT database_rows_note_workspace_fkey')
-        self._expect_migration_rejected('fk=1, extra_fk=0')
-
-    def test_round4_v40_rejects_unexpected_extra_note_fk(self):
-        with self.db() as c:
-            self._seed_v40(c)
-            c.execute("""ALTER TABLE database_rows ADD CONSTRAINT database_rows_note_extra_fkey
-                FOREIGN KEY(note_id) REFERENCES notes(id)""")
-        message = self._expect_migration_rejected('rejected source catalog shape')
-        self.assertIn('fk=0, extra_fk=', message)
-        self.assertNotIn('fk=0, extra_fk=0', message)
-
-    def test_round4_v40_rejects_rev_default_zero(self):
-        with self.db() as c:
-            self._seed_v40(c)
-            c.execute('ALTER TABLE database_rows ALTER COLUMN rev SET DEFAULT 0')
-        self._expect_migration_rejected('rejected source column shape')
-
-    def test_round4_v40_rejects_true_note_properties_check(self):
-        with self.db() as c:
-            self._seed_v40(c)
-            c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_rev_check')
-            c.execute("ALTER TABLE note_properties ADD CONSTRAINT note_properties_rev_check CHECK(true)")
-        message = self._expect_migration_rejected('rejected source catalog shape')
-        self.assertIn('check=1', message)
-
-    def test_round4_v41_rejects_valid_wrong_column_composite_item_fk(self):
-        with self.db() as c:
-            c.execute('ALTER TABLE collection_items DROP CONSTRAINT collection_items_note_workspace_fkey')
-            c.execute("""ALTER TABLE collection_items ADD CONSTRAINT collection_items_note_workspace_fkey
-                FOREIGN KEY(workspace_id,id) REFERENCES notes(workspace_id,id) ON DELETE CASCADE""")
-            row = c.execute(
-                """SELECT convalidated FROM pg_constraint
-                   WHERE conrelid='collection_items'::regclass
-                     AND conname='collection_items_note_workspace_fkey'"""
-            ).fetchone()
-            self.assertTrue(row['convalidated'])
-        self._expect_migration_rejected('fk=1, extra_fk=0')
-
-    def test_round4_v41_rejects_valid_single_column_item_fk(self):
-        with self.db() as c:
-            c.execute('ALTER TABLE collection_items DROP CONSTRAINT collection_items_note_workspace_fkey')
-            c.execute("""ALTER TABLE collection_items ADD CONSTRAINT collection_items_note_workspace_fkey
-                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE""")
-            row = c.execute(
-                """SELECT convalidated FROM pg_constraint
-                   WHERE conrelid='collection_items'::regclass
-                     AND conname='collection_items_note_workspace_fkey'"""
-            ).fetchone()
-            self.assertTrue(row['convalidated'])
-        self._expect_migration_rejected('fk=1, extra_fk=0')
-
     def test_round4_v41_rejects_valid_single_column_note_properties_fk(self):
         with self.db() as c:
+            self._seed_v41(c)
             c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_workspace_id_note_id_fkey')
             c.execute("""ALTER TABLE note_properties ADD CONSTRAINT note_properties_workspace_id_note_id_fkey
                 FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE""")
@@ -997,15 +928,89 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
 
     def test_round4_v41_rejects_missing_note_properties_fk(self):
         with self.db() as c:
+            self._seed_v41(c)
             c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_workspace_id_note_id_fkey')
         self._expect_migration_rejected('fk=1, extra_fk=0')
 
     def test_round4_v41_rejects_missing_item_note_fk(self):
         with self.db() as c:
-            c.execute('ALTER TABLE collection_items DROP CONSTRAINT collection_items_note_workspace_fkey')
+            self._seed_v41(c)
+            c.execute('ALTER TABLE database_rows DROP CONSTRAINT database_rows_note_workspace_fkey')
         self._expect_migration_rejected('fk=1, extra_fk=0')
 
     def test_round4_v41_rejects_unexpected_extra_note_fk(self):
+        with self.db() as c:
+            self._seed_v41(c)
+            c.execute("""ALTER TABLE database_rows ADD CONSTRAINT database_rows_note_extra_fkey
+                FOREIGN KEY(note_id) REFERENCES notes(id)""")
+        message = self._expect_migration_rejected('rejected source catalog shape')
+        self.assertIn('fk=0, extra_fk=', message)
+        self.assertNotIn('fk=0, extra_fk=0', message)
+
+    def test_round4_v41_rejects_rev_default_zero(self):
+        with self.db() as c:
+            self._seed_v41(c)
+            c.execute('ALTER TABLE database_rows ALTER COLUMN rev SET DEFAULT 0')
+        self._expect_migration_rejected('rejected source column shape')
+
+    def test_round4_v41_rejects_true_note_properties_check(self):
+        with self.db() as c:
+            self._seed_v41(c)
+            c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_rev_check')
+            c.execute("ALTER TABLE note_properties ADD CONSTRAINT note_properties_rev_check CHECK(true)")
+        message = self._expect_migration_rejected('rejected source catalog shape')
+        self.assertIn('check=1', message)
+
+    def test_round4_v42_rejects_valid_wrong_column_composite_item_fk(self):
+        with self.db() as c:
+            c.execute('ALTER TABLE collection_items DROP CONSTRAINT collection_items_note_workspace_fkey')
+            c.execute("""ALTER TABLE collection_items ADD CONSTRAINT collection_items_note_workspace_fkey
+                FOREIGN KEY(workspace_id,id) REFERENCES notes(workspace_id,id) ON DELETE CASCADE""")
+            row = c.execute(
+                """SELECT convalidated FROM pg_constraint
+                   WHERE conrelid='collection_items'::regclass
+                     AND conname='collection_items_note_workspace_fkey'"""
+            ).fetchone()
+            self.assertTrue(row['convalidated'])
+        self._expect_migration_rejected('fk=1, extra_fk=0')
+
+    def test_round4_v42_rejects_valid_single_column_item_fk(self):
+        with self.db() as c:
+            c.execute('ALTER TABLE collection_items DROP CONSTRAINT collection_items_note_workspace_fkey')
+            c.execute("""ALTER TABLE collection_items ADD CONSTRAINT collection_items_note_workspace_fkey
+                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE""")
+            row = c.execute(
+                """SELECT convalidated FROM pg_constraint
+                   WHERE conrelid='collection_items'::regclass
+                     AND conname='collection_items_note_workspace_fkey'"""
+            ).fetchone()
+            self.assertTrue(row['convalidated'])
+        self._expect_migration_rejected('fk=1, extra_fk=0')
+
+    def test_round4_v42_rejects_valid_single_column_note_properties_fk(self):
+        with self.db() as c:
+            c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_workspace_id_note_id_fkey')
+            c.execute("""ALTER TABLE note_properties ADD CONSTRAINT note_properties_workspace_id_note_id_fkey
+                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE""")
+            row = c.execute(
+                """SELECT convalidated FROM pg_constraint
+                   WHERE conrelid='note_properties'::regclass
+                     AND conname='note_properties_workspace_id_note_id_fkey'"""
+            ).fetchone()
+            self.assertTrue(row['convalidated'])
+        self._expect_migration_rejected('fk=1, extra_fk=0')
+
+    def test_round4_v42_rejects_missing_note_properties_fk(self):
+        with self.db() as c:
+            c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_workspace_id_note_id_fkey')
+        self._expect_migration_rejected('fk=1, extra_fk=0')
+
+    def test_round4_v42_rejects_missing_item_note_fk(self):
+        with self.db() as c:
+            c.execute('ALTER TABLE collection_items DROP CONSTRAINT collection_items_note_workspace_fkey')
+        self._expect_migration_rejected('fk=1, extra_fk=0')
+
+    def test_round4_v42_rejects_unexpected_extra_note_fk(self):
         with self.db() as c:
             c.execute("""ALTER TABLE collection_items ADD CONSTRAINT collection_items_note_extra_fkey
                 FOREIGN KEY(note_id) REFERENCES notes(id)""")
@@ -1013,7 +1018,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
         self.assertIn('fk=0, extra_fk=', message)
         self.assertNotIn('fk=0, extra_fk=0', message)
 
-    def test_round4_v41_rejects_rev_default_zero(self):
+    def test_round4_v42_rejects_rev_default_zero(self):
         for table in ('collection_items', 'note_properties'):
             with self.subTest(table=table):
                 with self.db() as c:
@@ -1022,7 +1027,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                 with self.db() as c:
                     c.execute(f'ALTER TABLE {table} ALTER COLUMN rev SET DEFAULT 1')
 
-    def test_round4_v41_rejects_true_checks(self):
+    def test_round4_v42_rejects_true_checks(self):
         for table, cname in (
             ('note_properties', 'note_properties_rev_check'),
             ('collection_items', 'collection_items_rev_check'),
@@ -1037,7 +1042,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                     c.execute(f'ALTER TABLE {table} DROP CONSTRAINT {cname}')
                     c.execute(f'ALTER TABLE {table} ADD CONSTRAINT {cname} CHECK(rev > 0)')
 
-    def test_round4_v41_rejects_broken_triggers(self):
+    def test_round4_v42_rejects_broken_triggers(self):
         with self.subTest(case='wrong_transition_aliases'):
             with self.db() as c:
                 c.execute('DROP TRIGGER linked_collection_invalidation ON notes')
@@ -1139,10 +1144,10 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             after = int(c.execute('SELECT content_rev FROM collections WHERE id=%s', (collection_id,)).fetchone()['content_rev'])
         self.assertEqual(after, before + 1)
 
-    def test_round5_v40_rejects_creator_cascade_with_nonempty_creator_and_control(self):
+    def test_round5_v41_rejects_creator_cascade_with_nonempty_creator_and_control(self):
         creator = str(uuid.uuid4())
         with self.db() as c:
-            seeded = self._seed_v40(c)
+            seeded = self._seed_v41(c)
             c.execute("INSERT INTO app_users(id,username) VALUES(%s,'collection-creator')", (creator,))
             c.execute("UPDATE workspace_databases SET created_by=%s WHERE id=%s", (creator, seeded['wide']))
             c.execute('ALTER TABLE workspace_databases DROP CONSTRAINT workspace_databases_created_by_fkey')
@@ -1165,10 +1170,10 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                 c.execute('DELETE FROM app_users WHERE id=%s', (creator,))
         self.assertIn('collections_created_by_fkey', str(err.exception))
 
-    def test_round5_v41_rejects_creator_cascade_with_nonempty_creator_and_control(self):
+    def test_round5_v42_rejects_creator_cascade_with_nonempty_creator_and_control(self):
         creator = str(uuid.uuid4())
         with self.db() as c:
-            seeded = self._seed_v40(c)
+            seeded = self._seed_v41(c)
             c.execute("INSERT INTO app_users(id,username) VALUES(%s,'collection-creator')", (creator,))
             c.execute("UPDATE workspace_databases SET created_by=%s WHERE id=%s", (creator, seeded['wide']))
         with self.db() as c:
@@ -1191,9 +1196,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                 c.execute('DELETE FROM app_users WHERE id=%s', (creator,))
         self.assertIn('collections_created_by_fkey', str(err.exception))
 
-    def test_round5_v40_rejects_wrong_column_workspace_fk(self):
+    def test_round5_v41_rejects_wrong_column_workspace_fk(self):
         with self.db() as c:
-            self._seed_v40(c)
+            self._seed_v41(c)
             c.execute('ALTER TABLE workspace_databases DROP CONSTRAINT workspace_databases_workspace_id_fkey')
             c.execute("""ALTER TABLE workspace_databases ADD CONSTRAINT workspace_databases_workspace_id_fkey
                 FOREIGN KEY(created_by) REFERENCES workspaces(id) ON DELETE CASCADE""")
@@ -1204,7 +1209,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             ).fetchone()['convalidated'])
         self._expect_migration_rejected('fk=1, extra_fk=0')
 
-    def test_round5_v41_rejects_wrong_column_workspace_fk(self):
+    def test_round5_v42_rejects_wrong_column_workspace_fk(self):
         with self.db() as c:
             c.execute('ALTER TABLE collections DROP CONSTRAINT collections_workspace_id_fkey')
             c.execute("""ALTER TABLE collections ADD CONSTRAINT collections_workspace_id_fkey
@@ -1215,9 +1220,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             ).fetchone()['convalidated'])
         self._expect_migration_rejected('fk=1, extra_fk=0')
 
-    def test_round5_v40_rejects_deferrable_definition_workspace_fk(self):
+    def test_round5_v41_rejects_deferrable_definition_workspace_fk(self):
         with self.db() as c:
-            self._seed_v40(c)
+            self._seed_v41(c)
             c.execute('ALTER TABLE workspace_property_definitions DROP CONSTRAINT workspace_property_definitions_workspace_id_fkey')
             c.execute("""ALTER TABLE workspace_property_definitions
                 ADD CONSTRAINT workspace_property_definitions_workspace_id_fkey
@@ -1231,7 +1236,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             self.assertTrue(row['condeferrable'])
         self._expect_migration_rejected('fk=1, extra_fk=0')
 
-    def test_round5_v41_rejects_deferrable_definition_workspace_fk(self):
+    def test_round5_v42_rejects_deferrable_definition_workspace_fk(self):
         with self.db() as c:
             c.execute('ALTER TABLE property_definitions DROP CONSTRAINT property_definitions_workspace_id_fkey')
             c.execute("""ALTER TABLE property_definitions
@@ -1246,9 +1251,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             self.assertTrue(row['condeferrable'])
         self._expect_migration_rejected('fk=1, extra_fk=0')
 
-    def test_round5_v40_and_v41_reject_missing_note_properties_workspace_fk(self):
+    def test_round5_v41_and_v42_reject_missing_note_properties_workspace_fk(self):
         with self.db() as c:
-            self._seed_v40(c)
+            self._seed_v41(c)
             c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_workspace_id_fkey')
         self._expect_migration_rejected('fk=1, extra_fk=0')
         with self.db() as c:
@@ -1260,9 +1265,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             c.execute('ALTER TABLE note_properties DROP CONSTRAINT note_properties_workspace_id_fkey')
         self._expect_migration_rejected('fk=1, extra_fk=0')
 
-    def test_round5_v40_rejects_missing_workspace_creator_definition_fks(self):
+    def test_round5_v41_rejects_missing_workspace_creator_definition_fks(self):
         with self.db() as c:
-            self._seed_v40(c)
+            self._seed_v41(c)
         cases = [
             ('workspace_databases_workspace_id_fkey',
              """ALTER TABLE workspace_databases ADD CONSTRAINT workspace_databases_workspace_id_fkey
@@ -1285,7 +1290,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                 with self.db() as c:
                     c.execute(restore_ddl)
 
-    def test_round5_v41_rejects_missing_workspace_creator_definition_fks(self):
+    def test_round5_v42_rejects_missing_workspace_creator_definition_fks(self):
         cases = [
             ('collections_workspace_id_fkey',
              """ALTER TABLE collections ADD CONSTRAINT collections_workspace_id_fkey
@@ -1307,9 +1312,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                 with self.db() as c:
                     c.execute(restore_ddl)
 
-    def test_round5_v40_rejects_malformed_fence_and_blocks_title(self):
+    def test_round5_v41_rejects_malformed_fence_and_blocks_title(self):
         with self.db() as c:
-            seeded = self._seed_v40(c)
+            seeded = self._seed_v41(c)
         for columns, when in (('body', None), ('title,body,rev,deleted', 'false')):
             with self.subTest(columns=columns, when=when):
                 with self.db() as c:
@@ -1322,9 +1327,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             migrate(c)
         self._assert_fence_blocks_title(seeded['linked'])
 
-    def test_round5_v40_rejects_old_invalidation_when_clause(self):
+    def test_round5_v41_rejects_old_invalidation_when_clause(self):
         with self.db() as c:
-            self._seed_v40(c)
+            self._seed_v41(c)
             c.execute('DROP TRIGGER linked_database_invalidation ON notes')
             c.execute("""CREATE TRIGGER linked_database_invalidation AFTER UPDATE ON notes
                 REFERENCING OLD TABLE AS old_notes NEW TABLE AS new_notes
@@ -1336,7 +1341,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
         with self.db() as c:
             migrate(c)
 
-    def test_round5_v41_rejects_malformed_fence_and_blocks_title(self):
+    def test_round5_v42_rejects_malformed_fence_and_blocks_title(self):
         note = self.make_note('Fence control')
         for columns, when in (('body', None), ('title,body,rev,deleted', 'false')):
             with self.subTest(columns=columns, when=when):
@@ -1348,7 +1353,7 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
                     self._restore_fence(c)
         self._assert_fence_blocks_title(note)
 
-    def test_round5_v41_rejects_invalidation_when_clause_and_control(self):
+    def test_round5_v42_rejects_invalidation_when_clause_and_control(self):
         note = self.make_note('Invalidation control')
         collection_id = self._make_linked_collection(note)
         self._assert_icon_bumps_collection(note, collection_id, 'i:lock')

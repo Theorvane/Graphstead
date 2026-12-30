@@ -1,4 +1,4 @@
-"""Historical v16 storage bootstrap and atomic in-place v41 collection migration."""
+"""Historical v16 storage bootstrap and atomic in-place v42 collection migration."""
 from .workspace_migration import POLICY_LOCK
 
 
@@ -39,7 +39,7 @@ def migrate_v16(c):
 
 _SOURCE_VALIDATION = r"""
 SELECT pg_advisory_xact_lock(1737001);
-DO $mig41$
+DO $mig42$
 DECLARE
   source_rels int; target_rels int; act_count int;
   bad_cols int; extra_cols int;
@@ -58,15 +58,15 @@ BEGIN
    WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
      AND c.relname IN ('collections','collection_items','property_definitions');
   IF source_rels <> 4 OR target_rels <> 0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected mixed source/target relations: source=%, target=%', source_rels, target_rels;
+    RAISE EXCEPTION 'Migration 42 rejected mixed source/target relations: source=%, target=%', source_rels, target_rels;
   END IF;
 
   IF to_regclass(format('%I.workspace_property_migration_state', current_schema())) IS NULL THEN
-    RAISE EXCEPTION 'Migration 41 rejected missing activation state: absent=1';
+    RAISE EXCEPTION 'Migration 42 rejected missing activation state: absent=1';
   END IF;
   SELECT count(*) INTO act_count FROM workspace_property_migration_state;
   IF act_count <> 1 OR NOT EXISTS (SELECT 1 FROM workspace_property_migration_state WHERE id=1) THEN
-    RAISE EXCEPTION 'Migration 41 rejected activation state: rows=%', act_count;
+    RAISE EXCEPTION 'Migration 42 rejected activation state: rows=%', act_count;
   END IF;
 
   WITH expected(tbl,col,typ,is_not_null,def_expr) AS (VALUES
@@ -126,7 +126,7 @@ BEGIN
     (SELECT count(*) FROM actual a LEFT JOIN expected e USING (tbl,col) WHERE e.col IS NULL)
   INTO bad_cols, extra_cols;
   IF bad_cols>0 OR extra_cols>0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected source column shape: bad_columns=%, extra_columns=%', bad_cols, extra_cols;
+    RAISE EXCEPTION 'Migration 42 rejected source column shape: bad_columns=%, extra_columns=%', bad_cols, extra_cols;
   END IF;
 
   SELECT count(*) INTO bad_coll FROM workspace_databases d
@@ -155,7 +155,7 @@ BEGIN
      GROUP BY database_id, note_id HAVING count(*)>1) x;
   IF bad_coll>0 OR bad_items>0 OR bad_defs_rows>0 OR bad_nps>0 OR bad_item_parents>0
      OR bad_item_notes>0 OR bad_np_notes>0 OR dup_links>0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected source data shapes: collections=%, items=%, definitions=%, note_properties=%, orphan_items=%, orphan_notes=%, orphan_note_properties=%, duplicate_links=%',
+    RAISE EXCEPTION 'Migration 42 rejected source data shapes: collections=%, items=%, definitions=%, note_properties=%, orphan_items=%, orphan_notes=%, orphan_note_properties=%, duplicate_links=%',
       bad_coll, bad_items, bad_defs_rows, bad_nps, bad_item_parents, bad_item_notes, bad_np_notes, dup_links;
   END IF;
 
@@ -166,7 +166,7 @@ BEGIN
             JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum)
          = ARRAY['workspace_id','id'];
   IF notes_unique < 1 THEN
-    RAISE EXCEPTION 'Migration 41 rejected missing notes unique key: count=%', notes_unique;
+    RAISE EXCEPTION 'Migration 42 rejected missing notes unique key: count=%', notes_unique;
   END IF;
 
   SELECT count(*) INTO bad_pk FROM (VALUES
@@ -301,7 +301,7 @@ BEGIN
      AND t.relname IN ('workspace_databases','database_rows','workspace_property_definitions','note_properties')
      AND (NOT i.indisvalid OR NOT i.indisready);
   IF bad_pk>0 OR bad_uq>0 OR bad_fk>0 OR extra_fk>0 OR bad_ck>0 OR bad_idx>0 OR bad_inv_idx>0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected source catalog shape: pk=%, unique=%, fk=%, extra_fk=%, check=%, index=%, invalid_index=%',
+    RAISE EXCEPTION 'Migration 42 rejected source catalog shape: pk=%, unique=%, fk=%, extra_fk=%, check=%, index=%, invalid_index=%',
       bad_pk, bad_uq, bad_fk, extra_fk, bad_ck, bad_idx, bad_inv_idx;
   END IF;
 
@@ -336,7 +336,7 @@ BEGIN
   SELECT count(*) INTO fence_fn FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
    WHERE n.nspname=current_schema() AND p.proname='collaboration_write_fence' AND p.pronargs=0;
   IF old_trig<>1 OR old_fn<>1 OR new_trig<>0 OR new_fn<>0 OR fence_trig<>1 OR fence_fn<>1 THEN
-    RAISE EXCEPTION 'Migration 41 rejected trigger shape: old_trigger=%, old_function=%, new_trigger=%, new_function=%, fence_trigger=%, fence_function=%',
+    RAISE EXCEPTION 'Migration 42 rejected trigger shape: old_trigger=%, old_function=%, new_trigger=%, new_function=%, fence_trigger=%, fence_function=%',
       old_trig, old_fn, new_trig, new_fn, fence_trig, fence_fn;
   END IF;
 
@@ -353,19 +353,19 @@ BEGIN
      AND nav.section_hidden <@ ARRAY['favorites','recent','shared','databases','pages']::text[]
    );
   IF bad_nav>0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected invalid source navigation: invalid=%, state=present', bad_nav;
+    RAISE EXCEPTION 'Migration 42 rejected invalid source navigation: invalid=%, state=present', bad_nav;
   END IF;
-END $mig41$;
+END $mig42$;
 """
 
 
-_APPLY_V41 = r"""
-CREATE TEMP TABLE mig41_before_collections ON COMMIT DROP AS
+_APPLY_V42 = r"""
+CREATE TEMP TABLE mig42_before_collections ON COMMIT DROP AS
   SELECT id, workspace_id, name, icon, description, properties,
          default_view AS fallback_view_kind, created_by, created, updated,
          rev, content_rev, views, default_view_id
     FROM workspace_databases;
-CREATE TEMP TABLE mig41_before_items ON COMMIT DROP AS
+CREATE TEMP TABLE mig42_before_items ON COMMIT DROP AS
   SELECT id, database_id AS collection_id, workspace_id, note_id, title, icon,
          cover, values, position, created, updated, rev
     FROM database_rows;
@@ -453,7 +453,7 @@ CREATE TRIGGER linked_collection_invalidation AFTER UPDATE ON notes
 
 
 _SHARED_TARGET_CHECKS = r"""
-DO $mig41$
+DO $mig42$
 DECLARE
   target_rels int; old_rels int; act_count int;
   bad_cols int; extra_cols int;
@@ -471,15 +471,15 @@ BEGIN
    WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
      AND c.relname IN ('workspace_databases','database_rows','workspace_property_definitions');
   IF target_rels <> 4 OR old_rels <> 0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected mixed source/target relations: target=%, old=%', target_rels, old_rels;
+    RAISE EXCEPTION 'Migration 42 rejected mixed source/target relations: target=%, old=%', target_rels, old_rels;
   END IF;
 
   IF to_regclass(format('%I.workspace_property_migration_state', current_schema())) IS NULL THEN
-    RAISE EXCEPTION 'Migration 41 rejected missing activation state: absent=1';
+    RAISE EXCEPTION 'Migration 42 rejected missing activation state: absent=1';
   END IF;
   SELECT count(*) INTO act_count FROM workspace_property_migration_state;
   IF act_count <> 1 OR NOT EXISTS (SELECT 1 FROM workspace_property_migration_state WHERE id=1) THEN
-    RAISE EXCEPTION 'Migration 41 rejected activation state: rows=%', act_count;
+    RAISE EXCEPTION 'Migration 42 rejected activation state: rows=%', act_count;
   END IF;
 
   WITH expected(tbl,col,typ,is_not_null,def_expr) AS (VALUES
@@ -539,7 +539,7 @@ BEGIN
     (SELECT count(*) FROM actual a LEFT JOIN expected e USING (tbl,col) WHERE e.col IS NULL)
   INTO bad_cols, extra_cols;
   IF bad_cols>0 OR extra_cols>0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected target column shape: bad_columns=%, extra_columns=%', bad_cols, extra_cols;
+    RAISE EXCEPTION 'Migration 42 rejected target column shape: bad_columns=%, extra_columns=%', bad_cols, extra_cols;
   END IF;
 
   SELECT count(*) INTO notes_unique FROM pg_constraint c
@@ -734,7 +734,7 @@ BEGIN
   IF notes_unique<1 OR bad_pk>0 OR bad_uq>0 OR bad_fk>0 OR extra_fk>0 OR bad_ck>0 OR bad_idx>0
      OR bad_inv_idx>0 OR bad_old_idx>0 OR old_trig<>0 OR old_fn<>0
      OR new_trig<>1 OR new_fn<>1 OR fence_trig<>1 OR fence_fn<>1 THEN
-    RAISE EXCEPTION 'Migration 41 rejected target catalog shape: unique=%, pk=%, unique_key=%, fk=%, extra_fk=%, check=%, index=%, invalid_index=%, old_index=%, old_trigger=%, old_function=%, trigger=%, function=%, fence_trigger=%, fence_function=%',
+    RAISE EXCEPTION 'Migration 42 rejected target catalog shape: unique=%, pk=%, unique_key=%, fk=%, extra_fk=%, check=%, index=%, invalid_index=%, old_index=%, old_trigger=%, old_function=%, trigger=%, function=%, fence_trigger=%, fence_function=%',
       notes_unique, bad_pk, bad_uq, bad_fk, extra_fk, bad_ck, bad_idx, bad_inv_idx, bad_old_idx,
       old_trig, old_fn, new_trig, new_fn, fence_trig, fence_fn;
   END IF;
@@ -757,7 +757,7 @@ BEGIN
    WHERE n.nspname=current_schema() AND c.relname='workspace_navigation' AND a.attname='section_order'
      AND (pg_get_expr(d.adbin,d.adrelid) NOT LIKE '%collections%' OR pg_get_expr(d.adbin,d.adrelid) LIKE '%databases%');
   IF bad_nav>0 OR bad_default>0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected target navigation: invalid=%, default=%', bad_nav, bad_default;
+    RAISE EXCEPTION 'Migration 42 rejected target navigation: invalid=%, default=%', bad_nav, bad_default;
   END IF;
 
   SELECT count(*) INTO bad_coll FROM collections d
@@ -782,15 +782,15 @@ BEGIN
      GROUP BY collection_id, note_id HAVING count(*)>1) x;
   IF bad_coll>0 OR bad_items>0 OR bad_defs_rows>0 OR bad_nps>0 OR bad_item_parents>0
      OR bad_item_notes>0 OR bad_np_notes>0 OR dup_links>0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected target data shapes: collections=%, items=%, definitions=%, note_properties=%, orphan_items=%, orphan_notes=%, orphan_note_properties=%, duplicate_links=%',
+    RAISE EXCEPTION 'Migration 42 rejected target data shapes: collections=%, items=%, definitions=%, note_properties=%, orphan_items=%, orphan_notes=%, orphan_note_properties=%, duplicate_links=%',
       bad_coll, bad_items, bad_defs_rows, bad_nps, bad_item_parents, bad_item_notes, bad_np_notes, dup_links;
   END IF;
-END $mig41$;
+END $mig42$;
 """
 
 
 _EQUALITY_CHECK = r"""
-DO $mig41$
+DO $mig42$
 DECLARE diff_c bigint; diff_i bigint; count_diff bigint;
 BEGIN
   SELECT count(*) INTO diff_c FROM (
@@ -800,11 +800,11 @@ BEGIN
      EXCEPT ALL
      SELECT id, workspace_id, name, icon, description, properties, fallback_view_kind,
             created_by, created, updated, rev, content_rev, views, default_view_id
-       FROM mig41_before_collections)
+       FROM mig42_before_collections)
     UNION ALL
     (SELECT id, workspace_id, name, icon, description, properties, fallback_view_kind,
             created_by, created, updated, rev, content_rev, views, default_view_id
-       FROM mig41_before_collections
+       FROM mig42_before_collections
      EXCEPT ALL
      SELECT id, workspace_id, name, icon, description, properties, fallback_view_kind,
             created_by, created, updated, rev, content_rev, views, default_view_id
@@ -817,11 +817,11 @@ BEGIN
      EXCEPT ALL
      SELECT id, collection_id, workspace_id, note_id, title, icon, cover, values,
             position, created, updated, rev
-       FROM mig41_before_items)
+       FROM mig42_before_items)
     UNION ALL
     (SELECT id, collection_id, workspace_id, note_id, title, icon, cover, values,
             position, created, updated, rev
-       FROM mig41_before_items
+       FROM mig42_before_items
      EXCEPT ALL
      SELECT id, collection_id, workspace_id, note_id, title, icon, cover, values,
             position, created, updated, rev
@@ -831,7 +831,7 @@ BEGIN
     SELECT workspace_id, linked
       FROM (
         SELECT 'before' AS side, workspace_id, (note_id IS NOT NULL) AS linked, count(*) AS n
-          FROM mig41_before_items GROUP BY 1,2,3
+          FROM mig42_before_items GROUP BY 1,2,3
         UNION ALL
         SELECT 'after' AS side, workspace_id, (note_id IS NOT NULL) AS linked, count(*) AS n
           FROM collection_items GROUP BY 1,2,3
@@ -840,19 +840,19 @@ BEGIN
      HAVING count(DISTINCT n) > 1 OR count(DISTINCT side) <> 2
   ) y;
   IF diff_c>0 OR diff_i>0 OR count_diff>0 THEN
-    RAISE EXCEPTION 'Migration 41 rejected projected data mismatch: collections=%, items=%, counts=%',
+    RAISE EXCEPTION 'Migration 42 rejected projected data mismatch: collections=%, items=%, counts=%',
       diff_c, diff_i, count_diff;
   END IF;
-END $mig41$;
+END $mig42$;
 """
 
 
-def migrate_v41(c, already=False):
-    """Atomically rename v40 storage to collection storage, validate, and stamp 41 outside."""
+def migrate_v42(c, already=False):
+    """Atomically rename v41 storage to collection storage, validate, and stamp 42 outside."""
     if already:
         c.execute(_SHARED_TARGET_CHECKS)
         return
     c.execute(_SOURCE_VALIDATION)
-    c.execute(_APPLY_V41)
+    c.execute(_APPLY_V42)
     c.execute(_EQUALITY_CHECK)
     c.execute(_SHARED_TARGET_CHECKS)

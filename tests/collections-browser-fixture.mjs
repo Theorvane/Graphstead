@@ -1465,6 +1465,78 @@ export function createCollectionFixture(options = {}) {
     }
     if (path.startsWith("/api/agent/sessions")) return route.fulfill({ json: [] });
     if (path === "/api/preview-blocks") return route.fulfill({ json: { html: ["<p>Body</p>"] } });
+    if (method === "GET" && path === "/api/settings/awareness") {
+      return route.fulfill({
+        json: { opt_out: false, deployment_enabled: false, scope: "editors_only" },
+      });
+    }
+    if (method === "GET" && path === "/api/settings/voice") {
+      if (role !== "owner") return fail(route, 403, "forbidden");
+      return route.fulfill({
+        json: {
+          enabled: false,
+          base_url: "",
+          model: "",
+          language: "auto",
+          api_key_present: false,
+          api_key_version: null,
+          api_key_readable: false,
+          needs_rotation: false,
+        },
+      });
+    }
+    if (method === "GET" && path === "/api/settings/meetings") {
+      if (role !== "owner") return fail(route, 403, "forbidden");
+      return route.fulfill({
+        json: {
+          enabled: false,
+          provider: "deepgram_nova3_ko",
+          language: "ko",
+          config_version: 1,
+          api_key_present: false,
+          api_key_version: null,
+          api_key_readable: false,
+          needs_rotation: false,
+        },
+      });
+    }
+    const fixtureTranscribe = path.match(/^\/api\/notes\/([^/]+)\/transcribe$/);
+    if (method === "GET" && fixtureTranscribe) {
+      return route.fulfill({
+        json: { enabled: false, ready: false, config_version: null },
+      });
+    }
+    const fixtureMeetingPreflight = path.match(/^\/api\/notes\/([^/]+)\/meetings\/preflight$/);
+    if (method === "GET" && fixtureMeetingPreflight) {
+      return route.fulfill({
+        json: {
+          enabled: false,
+          ready: false,
+          config_version: 1,
+          provider: "deepgram_nova3_ko",
+          language: "ko",
+          recipient: "api.deepgram.com",
+          supports_diarization: true,
+          diarization_default: true,
+          formats: ["mp4", "ogg", "wav", "webm"],
+          max_duration_ms: 120 * 60 * 1000,
+          max_bytes: 40 * 1024 * 1024,
+          max_part_bytes: 1024 * 1024,
+          max_parts: 8192,
+          limits: {
+            max_bytes: 40 * 1024 * 1024,
+            max_duration_ms: 120 * 60 * 1000,
+            part_max_bytes: 1024 * 1024,
+            max_parts: 8192,
+          },
+          retention: "delete_on_commit",
+          audio_expiry_hours: 24,
+          draft_expiry_days: 7,
+          consent_version: 1,
+          note_id: decodeURIComponent(fixtureMeetingPreflight[1]),
+        },
+      });
+    }
     if (method === "GET" && path === "/api/session") {
       return route.fulfill({
         json: {

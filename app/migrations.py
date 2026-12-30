@@ -659,20 +659,194 @@ INSERT INTO schema_migrations(version) VALUES (39) ON CONFLICT DO NOTHING;
     if 40 not in done:
         c.execute(r"""
 SELECT pg_advisory_xact_lock(1737001);
--- Guard inconsistent 40/41 markers and renamed relations before historical DDL.
-DO $$
-DECLARE has41 boolean; present_target int; present_source int;
+CREATE TABLE IF NOT EXISTS meeting_settings(
+  workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+  enabled boolean NOT NULL DEFAULT false,
+  provider text NOT NULL DEFAULT 'deepgram_nova3_ko'
+    CHECK(provider='deepgram_nova3_ko'),
+  language text NOT NULL DEFAULT 'ko' CHECK(language='ko'),
+  config_version bigint NOT NULL DEFAULT 1 CHECK(config_version > 0),
+  api_key_ciphertext text NOT NULL DEFAULT ''
+    CHECK(api_key_ciphertext='' OR api_key_ciphertext LIKE 'enc:v1:%'),
+  api_key_version int CHECK(api_key_version IS NULL OR api_key_version >= 1),
+  api_key_key_id text NOT NULL DEFAULT ''
+    CHECK(api_key_key_id='' OR api_key_key_id ~ '^sha256:[0-9a-f]{16}$'),
+  api_key_present boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES app_users(id) ON DELETE SET NULL,
+  CHECK ((api_key_present AND api_key_ciphertext<>'' AND api_key_version IS NOT NULL
+          AND api_key_key_id<>'')
+      OR (NOT api_key_present AND api_key_ciphertext='' AND api_key_version IS NULL
+          AND api_key_key_id='')),
+  CHECK (NOT enabled OR api_key_present)
+);
+CREATE TABLE IF NOT EXISTS meeting_recordings(
+  workspace_id uuid NOT NULL,
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  note_id uuid NOT NULL,
+  creator_id uuid NOT NULL REFERENCES app_users(id) ON DELETE RESTRICT,
+  state text NOT NULL DEFAULT 'uploading'
+    CHECK(state IN ('uploading','sealed','queued','processing','ready',
+                    'cancelled','failed','outcome_unknown','expired')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL DEFAULT (now() + interval '24 hours'),
+  draft_expires_at timestamptz NOT NULL DEFAULT (now() + interval '7 days'),
+  config_version bigint NOT NULL CHECK(config_version > 0),
+  consent_version bigint NOT NULL DEFAULT 1 CHECK(consent_version > 0),
+  consent_at timestamptz NOT NULL DEFAULT now(),
+  consent_by uuid NOT NULL REFERENCES app_users(id) ON DELETE RESTRICT,
+  consent_purpose text NOT NULL DEFAULT 'meeting_recording'
+    CHECK(consent_purpose='meeting_recording'),
+  send_consent_at timestamptz,
+  send_consent_by uuid REFERENCES app_users(id) ON DELETE RESTRICT,
+  send_consent_manifest_sha256 text
+    CHECK(send_consent_manifest_sha256 IS NULL
+          OR send_consent_manifest_sha256 ~ '^[0-9a-f]{64}$'),
+  send_consent_config_version bigint
+    CHECK(send_consent_config_version IS NULL OR send_consent_config_version > 0),
+  format text NOT NULL DEFAULT 'webm' CHECK(format IN ('webm','ogg','mp4','wav')),
+  diarize boolean NOT NULL DEFAULT true,
+  total_bytes bigint NOT NULL DEFAULT 0
+    CHECK(total_bytes BETWEEN 0 AND 41943040),
+  duration_ms bigint NOT NULL DEFAULT 0
+    CHECK(duration_ms BETWEEN 0 AND 7200000),
+  manifest_sha256 text CHECK(manifest_sha256 IS NULL OR manifest_sha256 ~ '^[0-9a-f]{64}$'),
+  wrapped_audio_key text NOT NULL DEFAULT ''
+    CHECK(wrapped_audio_key='' OR wrapped_audio_key LIKE 'enc:v1:%'),
+  wrapped_audio_key_id text NOT NULL DEFAULT ''
+    CHECK(wrapped_audio_key_id='' OR wrapped_audio_key_id ~ '^sha256:[0-9a-f]{16}$'),
+  wrapped_audio_key_version int
+    CHECK(wrapped_audio_key_version IS NULL OR wrapped_audio_key_version >= 1),
+  revision bigint NOT NULL DEFAULT 1 CHECK(revision > 0),
+  segments jsonb NOT NULL DEFAULT '[]'::jsonb
+    CHECK(jsonb_typeof(segments)='array' AND pg_column_size(segments) <= 2097152),
+  speaker_labels jsonb NOT NULL DEFAULT '{}'::jsonb
+    CHECK(jsonb_typeof(speaker_labels)='object' AND pg_column_size(speaker_labels) <= 65536),
+  sending_started_at timestamptz,
+  next_try timestamptz NOT NULL DEFAULT now(),
+  attempts int NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+  claim_token uuid,
+  lease_until timestamptz,
+  error_code text CHECK(error_code IS NULL OR error_code ~ '^[a-z0-9_]{1,64}$'),
+  idempotency_key text CHECK(idempotency_key IS NULL
+    OR idempotency_key ~ '^[A-Za-z0-9._:-]{1,128}$'),
+  PRIMARY KEY(workspace_id,id),
+  FOREIGN KEY(workspace_id,note_id) REFERENCES notes(workspace_id,id) ON DELETE CASCADE,
+  CHECK ((wrapped_audio_key='' AND wrapped_audio_key_id=''
+          AND wrapped_audio_key_version IS NULL)
+      OR (wrapped_audio_key<>'' AND wrapped_audio_key_id<>''
+          AND wrapped_audio_key_version IS NOT NULL)),
+  CHECK ((send_consent_at IS NULL AND send_consent_by IS NULL
+          AND send_consent_manifest_sha256 IS NULL
+          AND send_consent_config_version IS NULL)
+      OR (send_consent_at IS NOT NULL AND send_consent_by IS NOT NULL
+          AND send_consent_manifest_sha256 IS NOT NULL
+          AND send_consent_config_version IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS meeting_recordings_idempotency_idx
+  ON meeting_recordings(workspace_id, creator_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS meeting_recordings_note
+  ON meeting_recordings(workspace_id, note_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS meeting_recordings_due
+  ON meeting_recordings(next_try, lease_until)
+  WHERE state IN ('queued','processing');
+CREATE INDEX IF NOT EXISTS meeting_recordings_audio_expiry
+  ON meeting_recordings(expires_at) WHERE wrapped_audio_key <> '';
+CREATE INDEX IF NOT EXISTS meeting_recordings_draft_expiry
+  ON meeting_recordings(draft_expires_at) WHERE state='ready';
+CREATE TABLE IF NOT EXISTS meeting_parts(
+  workspace_id uuid NOT NULL,
+  recording_id uuid NOT NULL,
+  ordinal int NOT NULL CHECK(ordinal >= 0 AND ordinal < 8192),
+  object_key text NOT NULL UNIQUE
+    CHECK(length(object_key) BETWEEN 1 AND 512 AND object_key NOT LIKE '%..%'),
+  bytes int NOT NULL CHECK(bytes BETWEEN 1 AND 1048576),
+  sha256 text NOT NULL CHECK(sha256 ~ '^[0-9a-f]{64}$'),
+  encryption_meta jsonb NOT NULL DEFAULT '{}'::jsonb
+    CHECK(jsonb_typeof(encryption_meta)='object' AND pg_column_size(encryption_meta) <= 4096),
+  cleanup_state text NOT NULL DEFAULT 'active'
+    CHECK(cleanup_state IN ('active','pending_delete','deleted')),
+  attached boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(workspace_id,recording_id,ordinal),
+  FOREIGN KEY(workspace_id,recording_id)
+    REFERENCES meeting_recordings(workspace_id,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS meeting_parts_cleanup
+  ON meeting_parts(cleanup_state, created_at) WHERE cleanup_state <> 'deleted';
+CREATE TABLE IF NOT EXISTS meeting_cleanup_ledger(
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  object_key text NOT NULL UNIQUE,
+  workspace_id uuid NOT NULL,
+  reason text NOT NULL
+    CHECK(reason IN ('commit','expired','cancelled','manual_delete','failed','orphan')),
+  attempts int NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+  next_try timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE meeting_cleanup_ledger ADD COLUMN IF NOT EXISTS cleanup_token uuid;
+ALTER TABLE meeting_cleanup_ledger ADD COLUMN IF NOT EXISTS reconcile_until timestamptz;
+-- An unattached reservation may still have an outstanding PUT, even when the
+-- uploader disappeared before reporting its timeout. Fence older cleanup claims.
+CREATE OR REPLACE FUNCTION meeting_queue_cleanup(text, uuid, text, boolean)
+RETURNS void LANGUAGE sql AS $$
+  INSERT INTO meeting_cleanup_ledger(object_key, workspace_id, reason, reconcile_until)
+  VALUES($1, $2, $3, CASE WHEN NOT $4 THEN clock_timestamp()+interval '24 hours' END)
+  ON CONFLICT(object_key) DO UPDATE SET
+    deleted_at=NULL, cleanup_token=NULL, next_try=clock_timestamp(),
+    reconcile_until=excluded.reconcile_until
+  WHERE excluded.reconcile_until IS NOT NULL
+    AND meeting_cleanup_ledger.reconcile_until IS NULL;
+$$;
+CREATE OR REPLACE FUNCTION meeting_preserve_object() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=41) INTO has41;
+  PERFORM meeting_queue_cleanup(OLD.object_key, OLD.workspace_id, 'orphan', OLD.attached);
+  RETURN OLD;
+END $$;
+CREATE OR REPLACE TRIGGER meeting_preserve_object
+  BEFORE DELETE ON meeting_parts FOR EACH ROW EXECUTE FUNCTION meeting_preserve_object();
+CREATE INDEX IF NOT EXISTS meeting_cleanup_due
+  ON meeting_cleanup_ledger(next_try) WHERE deleted_at IS NULL;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed' AND tgrelid='meeting_settings'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed BEFORE INSERT OR UPDATE OR DELETE ON meeting_settings
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed'
+      AND tgrelid='meeting_recordings'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed
+      BEFORE DELETE ON meeting_recordings
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+END $$;
+INSERT INTO schema_migrations(version) VALUES (40) ON CONFLICT DO NOTHING;
+""")
+    if 41 not in done:
+        c.execute(r"""
+SELECT pg_advisory_xact_lock(1737001);
+-- Guard inconsistent 41/42 markers and renamed relations before historical DDL.
+DO $$
+DECLARE has42 boolean; present_target int; present_source int;
+BEGIN
+  SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=42) INTO has42;
   SELECT count(*) INTO present_target FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
    WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
      AND c.relname IN ('collections','collection_items','property_definitions');
   SELECT count(*) INTO present_source FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
    WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
      AND c.relname IN ('workspace_databases','database_rows','workspace_property_definitions');
-  IF has41 OR present_target > 0 OR (present_source NOT IN (2,3)) THEN
-    RAISE EXCEPTION 'Migration 40 replay rejected: inconsistent markers or relations (target=%, source=%, marker41=%)',
-      present_target, present_source, has41;
+  IF has42 OR present_target > 0 OR (present_source NOT IN (2,3)) THEN
+    RAISE EXCEPTION 'Migration 41 replay rejected: inconsistent markers or relations (target=%, source=%, marker42=%)',
+      present_target, present_source, has42;
   END IF;
 END $$;
 -- An activated installation has already run the initial backfill; forced replay
@@ -685,7 +859,7 @@ BEGIN
      AND to_regclass('workspace_property_migration_state') IS NOT NULL THEN
     EXECUTE 'SELECT count(*) FROM workspace_property_migration_state' INTO activated_count;
     IF activated_count > 0 THEN
-      RAISE EXCEPTION 'Migration 40 replay rejected: initial property backfill is already activated';
+      RAISE EXCEPTION 'Migration 41 replay rejected: initial property backfill is already activated';
     END IF;
   END IF;
 END $$;
@@ -734,7 +908,7 @@ BEGIN
   SELECT count(*) INTO bad_note_props FROM note_properties
   WHERE rev <= 0 OR jsonb_typeof(properties) IS DISTINCT FROM 'object';
   IF bad_defs > 0 OR bad_note_props > 0 THEN
-    RAISE EXCEPTION 'Migration 40 rejected malformed property tables: invalid_definitions=%, invalid_note_properties=%',
+    RAISE EXCEPTION 'Migration 41 rejected malformed property tables: invalid_definitions=%, invalid_note_properties=%',
       bad_defs, bad_note_props;
   END IF;
   SELECT count(*) INTO bad_note_fk
@@ -768,7 +942,7 @@ BEGIN
       ) = ARRAY['workspace_id','id']
     );
   IF bad_note_fk > 0 THEN
-    RAISE EXCEPTION 'Migration 40 rejected invalid constraint: note_properties_workspace_id_note_id_fkey';
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: note_properties_workspace_id_note_id_fkey';
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint c
@@ -791,7 +965,7 @@ BEGIN
         ORDER BY k.ord
       ) = ARRAY['workspace_id','id']
   ) THEN
-    RAISE EXCEPTION 'Migration 40 rejected invalid constraint: note_properties_workspace_id_note_id_fkey';
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: note_properties_workspace_id_note_id_fkey';
   END IF;
 END $$;
 -- Validate legacy shapes and parent workspaces before any mutation.
@@ -850,21 +1024,21 @@ BEGIN
     WHERE n.id=r.note_id AND n.workspace_id=r.workspace_id
   );
   IF malformed_schemas > 0 OR bad_row_values > 0 OR bad_db_parents > 0 OR bad_note_parents > 0 THEN
-    RAISE EXCEPTION 'Migration 40 rejected legacy data: malformed_schemas=%, invalid_row_values=%, invalid_database_parents=%, invalid_note_parents=%',
+    RAISE EXCEPTION 'Migration 41 rejected legacy data: malformed_schemas=%, invalid_row_values=%, invalid_database_parents=%, invalid_note_parents=%',
       malformed_schemas, bad_row_values, bad_db_parents, bad_note_parents;
   END IF;
 END $$;
 -- Stage every valid linked value, including trashed notes, before deduplicating links.
-DROP TABLE IF EXISTS pg_temp.mig40_linked_values;
-CREATE TEMP TABLE mig40_linked_values ON COMMIT DROP AS
+DROP TABLE IF EXISTS pg_temp.mig41_linked_values;
+CREATE TEMP TABLE mig41_linked_values ON COMMIT DROP AS
 SELECT r.workspace_id, r.note_id, kv.key, kv.value, r.updated AS row_updated, r.created AS row_created, r.id AS row_id
 FROM database_rows r
 JOIN notes n ON n.id=r.note_id AND n.workspace_id=r.workspace_id
 CROSS JOIN LATERAL jsonb_each(r.values) AS kv(key, value)
 WHERE r.note_id IS NOT NULL AND kv.value <> 'null'::jsonb;
 -- Build deterministic merged workspace property definitions.
-DROP TABLE IF EXISTS pg_temp.mig40_defs;
-CREATE TEMP TABLE mig40_defs ON COMMIT DROP AS
+DROP TABLE IF EXISTS pg_temp.mig41_defs;
+CREATE TEMP TABLE mig41_defs ON COMMIT DROP AS
 SELECT d.workspace_id,
        p->>'id' AS id,
        COALESCE(NULLIF(btrim(p->>'name'), ''), p->>'id') AS name,
@@ -881,27 +1055,27 @@ FROM workspace_databases d
 CROSS JOIN LATERAL jsonb_array_elements(d.properties) WITH ORDINALITY AS pe(p, ord)
 WHERE (p->>'id') ~ '^[a-z0-9][a-z0-9_-]{0,47}$'
   AND (p->>'type') IN ('text','select','multi_select','number','date','checkbox','url');
-DROP TABLE IF EXISTS pg_temp.mig40_merged_defs;
-CREATE TEMP TABLE mig40_merged_defs ON COMMIT DROP AS
+DROP TABLE IF EXISTS pg_temp.mig41_merged_defs;
+CREATE TEMP TABLE mig41_merged_defs ON COMMIT DROP AS
 WITH conflict_counts AS (
   SELECT
     (SELECT count(*) FROM (
-       SELECT workspace_id, id FROM mig40_defs GROUP BY workspace_id, id HAVING count(DISTINCT type) > 1
+       SELECT workspace_id, id FROM mig41_defs GROUP BY workspace_id, id HAVING count(DISTINCT type) > 1
        UNION
-       SELECT d.workspace_id, d.id FROM mig40_defs d
+       SELECT d.workspace_id, d.id FROM mig41_defs d
        JOIN workspace_property_definitions w ON w.workspace_id=d.workspace_id AND w.id=d.id
        WHERE w.type <> d.type
      ) conflicts) AS incompatible_types,
     (SELECT count(*) FROM (
        SELECT k.workspace_id, k.id
-       FROM (SELECT DISTINCT workspace_id, id FROM mig40_defs) k
+       FROM (SELECT DISTINCT workspace_id, id FROM mig41_defs) k
        LEFT JOIN workspace_property_definitions w ON w.workspace_id=k.workspace_id AND w.id=k.id
        CROSS JOIN LATERAL (
          SELECT opt->>'value' AS val
          FROM jsonb_array_elements(CASE WHEN jsonb_typeof(w.options)='array' THEN w.options ELSE '[]'::jsonb END) AS opt
          UNION
          SELECT opt->>'value'
-         FROM mig40_defs d
+         FROM mig41_defs d
          CROSS JOIN LATERAL jsonb_array_elements(d.options) AS opt
          WHERE d.workspace_id=k.workspace_id AND d.id=k.id
        ) vals
@@ -909,10 +1083,10 @@ WITH conflict_counts AS (
      ) overflows) AS option_overflows
 ), heads AS (
   SELECT DISTINCT ON (workspace_id, id) workspace_id, id, name, type
-  FROM mig40_defs
+  FROM mig41_defs
   ORDER BY workspace_id, id, def_rank
 ), keys AS (
-  SELECT DISTINCT workspace_id, id FROM mig40_defs
+  SELECT DISTINCT workspace_id, id FROM mig41_defs
 ), option_rows AS (
   SELECT k.workspace_id, k.id, 0::bigint AS source_rank, oe.ord AS option_ord,
          oe.opt->>'value' AS val, COALESCE(oe.opt->>'color', 'gray') AS color
@@ -925,7 +1099,7 @@ WITH conflict_counts AS (
   UNION ALL
   SELECT d.workspace_id, d.id, d.def_rank, oe.ord,
          oe.opt->>'value', COALESCE(oe.opt->>'color', 'gray')
-  FROM mig40_defs d
+  FROM mig41_defs d
   JOIN keys k ON k.workspace_id=d.workspace_id AND k.id=d.id
   CROSS JOIN LATERAL jsonb_array_elements(d.options) WITH ORDINALITY AS oe(opt, ord)
   WHERE d.type IN ('select','multi_select') AND jsonb_typeof(oe.opt)='object' AND oe.opt ? 'value'
@@ -955,19 +1129,19 @@ DO $$
 DECLARE incompatible bigint; overflow bigint;
 BEGIN
   SELECT COALESCE(max(incompatible_types), 0), COALESCE(max(option_overflows), 0)
-    INTO incompatible, overflow FROM mig40_merged_defs;
+    INTO incompatible, overflow FROM mig41_merged_defs;
   IF incompatible > 0 OR overflow > 0 THEN
-    RAISE EXCEPTION 'Migration 40 rejected property definitions: incompatible_types=%, option_overflows=%', incompatible, overflow;
+    RAISE EXCEPTION 'Migration 41 rejected property definitions: incompatible_types=%, option_overflows=%', incompatible, overflow;
   END IF;
 END $$;
 INSERT INTO workspace_property_definitions(workspace_id, id, name, type, options, rev)
 SELECT workspace_id, id, name, type, options, 1
-FROM mig40_merged_defs
+FROM mig41_merged_defs
 WHERE NOT existed
 ON CONFLICT (workspace_id, id) DO NOTHING;
 UPDATE workspace_property_definitions wpd
 SET options = m.options, updated = now()
-FROM mig40_merged_defs m
+FROM mig41_merged_defs m
 WHERE m.existed
   AND wpd.workspace_id = m.workspace_id
   AND wpd.id = m.id
@@ -980,7 +1154,7 @@ WITH ranked AS (
            PARTITION BY workspace_id, note_id, key
            ORDER BY row_updated DESC, row_created DESC, row_id DESC
          ) AS rn
-  FROM mig40_linked_values
+  FROM mig41_linked_values
 ), merged AS (
   SELECT workspace_id, note_id,
          jsonb_object_agg(key, value ORDER BY key) AS props
@@ -1021,7 +1195,7 @@ BEGIN
       ) = ARRAY['workspace_id','id']
     );
   IF bad_constraints > 0 THEN
-    RAISE EXCEPTION 'Migration 40 rejected invalid constraint: workspace_databases_workspace_id_id_key';
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: workspace_databases_workspace_id_id_key';
   END IF;
   SELECT count(*) INTO bad_constraints
   FROM pg_constraint c
@@ -1045,7 +1219,7 @@ BEGIN
       ) = ARRAY['workspace_id','id']
     );
   IF bad_constraints > 0 THEN
-    RAISE EXCEPTION 'Migration 40 rejected invalid constraint: database_rows_database_workspace_fkey';
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: database_rows_database_workspace_fkey';
   END IF;
   SELECT count(*) INTO bad_constraints
   FROM pg_constraint c
@@ -1069,7 +1243,7 @@ BEGIN
       ) = ARRAY['workspace_id','id']
     );
   IF bad_constraints > 0 THEN
-    RAISE EXCEPTION 'Migration 40 rejected invalid constraint: database_rows_note_workspace_fkey';
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: database_rows_note_workspace_fkey';
   END IF;
   IF NOT EXISTS (
     SELECT 1 FROM pg_constraint
@@ -1168,24 +1342,24 @@ DROP TRIGGER IF EXISTS linked_database_invalidation ON notes;
 CREATE TRIGGER linked_database_invalidation AFTER UPDATE ON notes
   REFERENCING OLD TABLE AS old_notes NEW TABLE AS new_notes
   FOR EACH STATEMENT EXECUTE FUNCTION invalidate_linked_database_views();
-DROP TABLE IF EXISTS pg_temp.mig40_linked_values;
-DROP TABLE IF EXISTS pg_temp.mig40_defs;
-DROP TABLE IF EXISTS pg_temp.mig40_merged_defs;
+DROP TABLE IF EXISTS pg_temp.mig41_linked_values;
+DROP TABLE IF EXISTS pg_temp.mig41_defs;
+DROP TABLE IF EXISTS pg_temp.mig41_merged_defs;
 CREATE TABLE IF NOT EXISTS workspace_property_migration_state(
   id int PRIMARY KEY CHECK(id=1),
   activated timestamptz NOT NULL DEFAULT now()
 );
 INSERT INTO workspace_property_migration_state(id) VALUES (1) ON CONFLICT (id) DO NOTHING;
-INSERT INTO schema_migrations(version) VALUES (40) ON CONFLICT DO NOTHING;
+INSERT INTO schema_migrations(version) VALUES (41) ON CONFLICT DO NOTHING;
 """)
-    if 41 not in done:
-        from .collection_migrations import migrate_v41
-        migrate_v41(c, already=False)
-        c.execute('INSERT INTO schema_migrations(version) VALUES (41)')
-    else:
-        from .collection_migrations import migrate_v41
-        migrate_v41(c, already=True)
     if 42 not in done:
-        from .cover_migrations import migrate_v42
-        migrate_v42(c)
+        from .collection_migrations import migrate_v42
+        migrate_v42(c, already=False)
         c.execute('INSERT INTO schema_migrations(version) VALUES (42)')
+    else:
+        from .collection_migrations import migrate_v42
+        migrate_v42(c, already=True)
+    if 43 not in done:
+        from .cover_migrations import migrate_v43
+        migrate_v43(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES (43)')

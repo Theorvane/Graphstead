@@ -600,6 +600,7 @@ export const en: TranslationResources = {
     tabPeople: "People",
     tabAgent: "AI agent",
     tabEmbedding: "Embeddings",
+    tabVoice: "Voice & Meeting Audio",
     headWorkspace: "Workspace general",
     groupWorkspace: "Workspace",
     groupFeatures: "Features",
@@ -715,19 +716,383 @@ export const en: TranslationResources = {
     saveFailed: "Could not save embedding settings.",
     noLiveCallNote: "Configuration only: no external embedding request is sent from this page.",
   },
+  voice: {
+    heading: "Voice & Meeting Audio",
+    description:
+      "Configure quick voice dictation and Deepgram Nova-3 Korean batch meeting recording with speaker diarization in one place. Both are off by default, keys stay separate, and audio is sent only after explicit consent.",
+    loading: "Loading voice settings…",
+    ownerOnly: "Only workspace owners can view or change voice settings.",
+    loadFailed: "Could not load voice settings.",
+    statusHeading: "Dictation status",
+    statusOff:
+      "Dictation is off. Turn it on and save an endpoint, model, and API key to use it in the editor.",
+    statusReady:
+      "Dictation is ready. Microphone access starts only after you click Record on a saved page.",
+    statusIncomplete:
+      "Enable dictation and provide a canonical HTTPS base URL, model, and API key.",
+    enabled: "Enable voice dictation",
+    enabledDescription:
+      "Off by default. Turning this on allows editors to send short audio clips to the configured provider after explicit consent.",
+    baseUrlLabel: "HTTPS base URL",
+    baseUrlPlaceholder: "https://api.invalid/v1",
+    baseUrlHint:
+      "Use a canonical https://host or https://host/v1 URL. Credentials, ports, queries, fragments, and other paths are rejected.",
+    modelLabel: "Model",
+    modelPlaceholder: "whisper-1",
+    modelHint: "Up to 128 ASCII letters, digits, or _ . / : - characters.",
+    languageLabel: "Language",
+    languageAuto: "Auto detect",
+    languageKo: "Korean",
+    languageEn: "English",
+    languageHint: "Sent to the provider as a language hint unless set to auto.",
+    keyLabel: "API key",
+    keyPlaceholderSaved: "Stored key is hidden. Leave blank to keep it, or enter a new key.",
+    keyPlaceholderEmpty: "Enter API key",
+    keyHint:
+      "Only an encrypted envelope is stored on the server. Saved keys are never shown again.",
+    keySaved: "Saved",
+    keyReplace: "Replace",
+    keyNotSet: "Not set",
+    replaceKey: "Replace key",
+    clearKey: "Clear input",
+    removeStoredKey: "Remove stored key",
+    keepStoredKey: "Keep stored key",
+    removeStoredKeyHint:
+      "Removing the stored key disables dictation and resets the endpoint, model, and language when you save.",
+    clearReady: "Stored key will be removed on save.",
+    disabledClearHint:
+      "Turn off dictation before removing the stored key, or enter a replacement key.",
+    unreadableHint:
+      "The stored key is unreadable. Enter a new key, or turn off dictation and remove the stored key.",
+    needsRotation:
+      "The stored key is readable with a previous server key and will be rotated on the next save.",
+    baseUrlInvalid: "Enter a valid canonical HTTPS base URL (https://host or https://host/v1).",
+    modelInvalid: "Enter a valid model identifier up to 128 characters.",
+    configInvalid: "Check the voice configuration fields.",
+    invalidConfiguration: "Enter an HTTPS base URL, model, and API key, then turn on dictation.",
+    keyInvalidError: "Enter a printable ASCII API key up to 512 characters with no spaces.",
+    keyRequiredError: "An API key is required when dictation is enabled or the endpoint changes.",
+    credentialUnreadable:
+      "The stored voice API key cannot be decrypted with the current server key. Enter a replacement key, or turn off dictation and remove the stored key. Existing settings were not changed.",
+    encryptionKeyUnavailable:
+      "The server encryption key (GRAPHSTEAD_LLM_KEY) is not configured. Existing voice settings were not changed.",
+    save: "Save voice settings",
+    saving: "Saving…",
+    saved: "Voice settings saved.",
+    removed: "Stored voice key removed and voice settings reset.",
+    saveFailed: "Could not save voice settings.",
+    noLiveCallNote:
+      "Settings only: no microphone access or provider request is sent from this page.",
+    label: "Voice & Meeting Audio",
+    checking: "Checking dictation availability…",
+    requestingMic: "Requesting microphone access…",
+    disabled: "Turn on voice dictation in Settings to use it here.",
+    unconfigured:
+      "Voice dictation is not configured yet. Ask a workspace owner to finish the endpoint, model, and key settings.",
+    consent:
+      "Sending audio shares it with the configured external provider. Nothing is sent until you click Send audio.",
+    record: "Record",
+    stop: "Stop",
+    cancel: "Cancel",
+    send: "Send audio",
+    sending: "Sending audio…",
+    append: "Append",
+    upload: "Upload audio file",
+    recording: "Recording…",
+    readyToSend: "Audio ready · {{seconds}}s · {{kb}} KB. Send it to the provider or cancel.",
+    readyToSendUpload: "Audio ready · {{kb}} KB. Send it to the provider or cancel.",
+    transcriptReady:
+      "Transcript preview. Append inserts it as a new paragraph and leaves existing text untouched.",
+    appended: "Transcript appended.",
+    appendBlocked: "Could not append because the page changed. Review the page and try again.",
+    micDenied:
+      "Microphone access was denied or blocked by the browser. Allow microphone access and try again.",
+    unsupported:
+      "Recording is not supported in this browser or insecure context. Use HTTPS with MediaRecorder support, or upload an audio file.",
+    permissionDenied: "You do not have permission to dictate into this page.",
+    tooLarge: "The recording is too large. Keep audio under 4 MiB and 120 seconds.",
+    timeout: "The transcription request timed out. Try again.",
+    failed: "Voice dictation failed. Try again.",
+    audioInvalid: "The audio clip is empty or invalid. Record or choose another clip.",
+    formatInvalid: "Unsupported audio format. Use WebM/Opus, Ogg/Opus, MP4, or WAV.",
+    busy: "The transcription service is busy. Wait a moment and try again.",
+    configChanged:
+      "Voice settings changed before audio was sent. Review the updated settings, then click Send audio again to confirm.",
+    configChangedAfterSend:
+      "Voice settings changed while sending. No transcript was returned, and the audio may already have reached the provider. Review the updated settings before sending again.",
+    previewReady: "Transcript preview ready.",
+    consentRequired: "Explicit consent is required before sending audio.",
+    endpointBlocked: "The configured provider endpoint is blocked by network safety rules.",
+    providerFailed: "The transcription provider failed. Nothing was appended.",
+    responseInvalid:
+      "The provider returned an invalid transcription response. Nothing was appended.",
+    collaborationRequired:
+      "Voice dictation is unavailable on collaborative notes. Use a local note instead.",
+    noteUnavailable: "This page is not available for dictation.",
+    sharedBlocked: "Dictation is unavailable on shared pages. Open a page in your workspace.",
+    readOnlyBlocked: "You have read-only access to this page.",
+    conflictBlocked: "Resolve the save conflict before dictating.",
+    savingBlocked: "Wait for the save to finish before dictating.",
+    saveFirst: "Save this page before dictating.",
+    timerLabel: "Recording duration",
+  },
+  meeting: {
+    settingsHeading: "Meeting recording & speaker diarization",
+    settingsDescription:
+      "Configure Deepgram Nova-3 Korean batch transcription for meeting recordings. Off by default; the API key is stored separately from dictation and is never copied between features.",
+    loading: "Loading meeting settings…",
+    ownerOnly: "Only workspace owners can view or change meeting settings.",
+    loadFailed: "Could not load meeting settings.",
+    statusHeading: "Meeting recording status",
+    statusOff:
+      "Meeting recording is off by default. Turn it on and save a Deepgram API key to record and upload meetings.",
+    statusReady:
+      "Meeting recording is ready. Audio is staged encrypted for up to 24 hours, deleted immediately when a transcript is committed, and can be deleted at any time.",
+    statusIncomplete:
+      "Enable meeting recording and save a Deepgram API key. Recording uses Deepgram Nova-3 Korean batch transcription.",
+    enabled: "Enable meeting recording",
+    enabledDescription:
+      "Off by default. Turning this on allows editors with note access to record or upload meetings after explicit participant and provider consent.",
+    providerLabel: "Provider",
+    providerValue: "Deepgram Nova-3 Korean batch (api.deepgram.com)",
+    languageLabel: "Language",
+    languageValue: "Korean",
+    keyLabel: "Deepgram API key",
+    keyPlaceholderSaved: "Stored key is hidden. Leave blank to keep it, or enter a new key.",
+    keyPlaceholderEmpty: "Enter Deepgram API key",
+    keyHint:
+      "Stored separately from voice dictation as an encrypted envelope. Saved keys are never shown again.",
+    keySaved: "Saved",
+    keyReplace: "Replace",
+    keyNotSet: "Not set",
+    replaceKey: "Replace key",
+    clearKey: "Clear input",
+    removeStoredKey: "Remove stored key",
+    keepStoredKey: "Keep stored key",
+    removeStoredKeyHint: "Removing the stored key disables meeting recording when you save.",
+    clearReady: "Stored key will be removed on save.",
+    disabledClearHint:
+      "Turn off meeting recording before removing the stored key, or enter a replacement key.",
+    unreadableHint:
+      "The stored meeting key is unreadable. Enter a new key, or turn off meeting recording and remove the stored key.",
+    needsRotation:
+      "The stored key is readable with a previous server key and will be rotated on the next save.",
+    keyInvalidError: "Enter a printable ASCII API key up to 512 characters with no spaces.",
+    keyRequiredError: "A Deepgram API key is required when meeting recording is enabled.",
+    credentialUnreadable:
+      "The stored meeting API key cannot be decrypted with the current server key. Enter a replacement key, or turn off meeting recording and remove the stored key. Existing settings were not changed.",
+    encryptionKeyUnavailable:
+      "The server encryption key (GRAPHSTEAD_LLM_KEY) is not configured. Existing meeting settings were not changed.",
+    save: "Save meeting settings",
+    saving: "Saving…",
+    saved: "Meeting settings saved.",
+    removed: "Stored meeting key removed and meeting settings reset.",
+    saveFailed: "Could not save meeting settings.",
+    cancel: "Cancel",
+    deploymentDisabled:
+      "Meeting recording is disabled in this deployment. The server returned 404 because MEETING_RECORDING_ENABLED is off or the feature is unavailable.",
+    saveUncertain:
+      "The save result could not be confirmed. Reload settings before trying again; no automatic retry was sent.",
+    noLiveCallNote:
+      "Settings only: no microphone access, upload, or provider request is sent from this page.",
+    modeTabLabel: "Voice and meeting audio mode",
+    tabDictation: "Quick dictation",
+    tabMeeting: "Meeting recording",
+    checking: "Checking meeting recording availability…",
+    disabled: "Meeting recording is unavailable in this editor state.",
+    deploymentDisabledEditor:
+      "Meeting recording is disabled in this deployment (MEETING_RECORDING_ENABLED is off or the route returned 404).",
+    workspaceDisabled:
+      "Meeting recording is off by default. Ask a workspace owner to enable it in Settings → Voice & Meeting Audio.",
+    unconfiguredEditor:
+      "Meeting recording is enabled but not configured yet. Ask a workspace owner to save a Deepgram API key.",
+    collaborative:
+      "Meeting recording is unavailable on collaborative pages. Use a local note instead.",
+    preflightError: "Could not check meeting recording availability.",
+    consentStep1:
+      "Everyone must agree to recording and speaker labeling. Audio uploads to this workspace as you record. Confirm everyone agreed.",
+    retentionDisclosure:
+      "Raw audio is staged in encrypted temporary storage for up to {{hours}} hours, expires automatically, and is deleted immediately when the transcript is committed. Delete now is available at every stage.",
+    limitsDisclosure:
+      "Limit: {{minutes}} min or {{mib}} MiB, whichever comes first. Audio uploads in ordered parts of at most {{partMib}} MiB.",
+    providerDisclosure:
+      "Audio is processed by {{provider}} ({{recipient}}). Nothing is sent to the provider until you complete a separate confirmation after recording or upload finishes.",
+    diarizeLabel: "Identify speakers (diarization)",
+    diarizeHint:
+      "Labels speakers as Speaker 1, Speaker 2, and so on. Speaker attribution can be wrong.",
+    startRecording: "Start recording",
+    requestingMic: "Requesting microphone access…",
+    recording: "Recording…",
+    stop: "Stop",
+    uploadAudio: "Upload audio file",
+    unsupported:
+      "Recording is not supported in this browser or insecure context. Use HTTPS with MediaRecorder support, or upload an audio file.",
+    micDenied:
+      "Microphone access was denied or blocked by the browser. Allow microphone access and try again.",
+    noAudio: "No audio was recorded. Record again or upload an audio file.",
+    bytesProgress: "Uploaded {{uploaded}} / {{total}} bytes",
+    backlogProgress: "Upload backlog: {{parts}} parts · {{bytes}} bytes",
+    timerLabel: "Recording timer",
+    uploading: "Uploading audio parts…",
+    finalizing: "Sealing recording…",
+    sealedSummary:
+      "Recording sealed ({{bytes}} bytes, {{duration}}). Review the provider consent below before sending it for transcription.",
+    consentStep2:
+      "I agree to send this sealed recording to {{provider}} ({{recipient}}) for transcription. This external transfer may incur provider charges.",
+    consentStep2Bound: "Bound to manifest {{manifest}} · config v{{config}}.",
+    transcribe: "Send for transcription",
+    transcribing: "Sending for transcription…",
+    stateUploading: "Uploading",
+    stateSealed: "Sealed",
+    stateQueued: "Queued",
+    stateProcessing: "Transcribing",
+    stateReady: "Transcript ready",
+    stateFailed: "Transcription failed",
+    stateCancelled: "Transcription cancelled",
+    stateExpired: "Expired",
+    stateOutcomeUnknown: "Delivery uncertain",
+    outcomeUnknownWarning:
+      "The transcription provider may already have received this audio, and retrying could bill again. Automatic retry is off. Confirm explicitly before retrying.",
+    retryConsentLabel:
+      "I understand the provider may already have this audio and I explicitly want to retry.",
+    retryTranscription: "Retry transcription",
+    failedMessage: "Transcription failed. The recording was not adopted.",
+    cancelledMessage:
+      "Transcription was cancelled. Delete the recording draft or start a new recording.",
+    expiredMessage:
+      "This recording or transcript draft has expired. Delete the draft or start a new recording.",
+    draftExpiry: "Transcript draft expires at {{when}}.",
+    transcriptHeading: "Transcript preview",
+    speakerAttributionWarning:
+      "Speaker attribution can be wrong. Review the transcript and labels before adding it to a note.",
+    labelsHeading: "Speaker labels",
+    speakerFallback: "Speaker {{number}}",
+    labelPlaceholder: "Name or label",
+    saveLabels: "Save labels",
+    savingLabels: "Saving labels…",
+    labelsSaved: "Speaker labels saved.",
+    labelInvalid: "Labels must be 1–80 characters, trimmed, without < or > or control characters.",
+    revisionConflict:
+      "Labels changed on another device or tab. Your typed draft was kept. Review and save again.",
+    labelsUncertain:
+      "The label update result could not be confirmed. Reload the recording status before trying again.",
+    labelsReload: "Reload labels",
+    transcriptEmpty: "No speech was transcribed.",
+    adoptHeading: "Add transcript to note",
+    appendToNote: "Append to note",
+    createNewNote: "Create new note",
+    adopting: "Adding transcript…",
+    adoptedAppend: "Transcript appended to this note.",
+    adoptedCreate: "Transcript added as a new note.",
+    adoptBlockedDraft: "Save or discard your current editor edits before adding the transcript.",
+    adoptBlockedRevision:
+      "This note changed since it was loaded. Reload before adding the transcript.",
+    adoptBlockedEligibility:
+      "Adding a transcript to a note is unavailable. The server cannot verify that the note will stay private when it is saved.",
+    adoptBlockedPermission: "You do not have permission to add to this note.",
+    adoptTooLarge: "The note would exceed the 256 KiB note size limit.",
+    adoptUncertain:
+      "The adoption result could not be confirmed. Reload the note to check before trying again; no automatic retry was sent.",
+    adoptBlockedScope: "The page changed before adoption completed.",
+    adoptFailed: "Could not add the transcript to the note.",
+    deleteNow: "Delete now",
+    deleting: "Deleting…",
+    deleted: "Staged audio and recording draft deleted.",
+    deleteFailed: "Could not delete the recording.",
+    deletePartial:
+      "The recording draft was deleted, but staged audio deletion could not be confirmed.",
+    deleteUncertain:
+      "The delete result could not be confirmed. Reload the recording status before trying again; no automatic retry was sent.",
+    refreshStatus: "Refresh status",
+    statusUncertain: "Could not read the recording status.",
+    captureIncomplete:
+      "The final audio exceeded a recording limit. The recording could not be finalized. Delete the incomplete draft and try again.",
+    durationUnknown:
+      "This file’s duration is unknown. The server will check it before finalizing the upload.",
+    dismissWarning:
+      "Server deletion is unconfirmed. Dismissing this reference only removes it from this tab. The draft and audio may remain on the server and you may lose access to them.",
+    dismissReference: "Dismiss local reference",
+    dismissFailed: "Could not remove this tab’s recording reference.",
+    recoveryNotice:
+      "A recording draft for this note was found. The microphone is off and never restarts automatically. You can finalize uploaded audio when valid or delete it now.",
+    finalizeRecovery: "Finalize recording",
+    stopReasonDuration: "Recording stopped early to stay within the {{minutes}}-minute limit.",
+    stopReasonSize: "Recording stopped early to stay within the {{mib}} MiB limit.",
+    stopReasonBackpressure:
+      "Recording stopped because uploads fell behind. Keep this tab open or use a faster connection.",
+    micEnded: "Microphone access ended. Recording stopped.",
+    partUncertain:
+      "An audio part result could not be confirmed. Reload the recording status before trying again; no automatic retry was sent.",
+    createUncertain:
+      "The recording draft result could not be confirmed. Check the note again before retrying; no automatic retry was sent.",
+    finalizeUncertain:
+      "The finalize result could not be confirmed. Refresh the recording status before trying again; no automatic retry was sent.",
+    transcribeUncertain:
+      "The transcription request result could not be confirmed. Refresh the recording status before trying again; no automatic retry was sent.",
+    uploadRetry: "Retry upload",
+    fileUploadIncomplete:
+      "File upload stopped. Delete this incomplete draft before uploading the file again.",
+    uploadFailed:
+      "Some audio parts could not be uploaded. Retry from this tab or delete the draft.",
+    newNoteTitle: "Meeting transcript",
+    configInvalid: "Check the meeting configuration fields.",
+    keyInvalid: "Enter a printable ASCII API key up to 512 characters with no spaces.",
+    keyRequired: "A Deepgram API key is required when meeting recording is enabled.",
+    requestInvalid: "The meeting request was invalid.",
+    formatInvalid: "Unsupported audio format. Use WebM/Opus, Ogg/Opus, MP4, or WAV.",
+    consentRequired: "Explicit participant recording consent is required.",
+    providerConsentRequired: "Explicit provider-send consent is required.",
+    partInvalid: "An audio part was invalid.",
+    partTooLarge: "An audio part exceeded the 1 MiB limit.",
+    tooLarge: "The recording exceeded the 40 MiB limit.",
+    durationInvalid: "The recording duration was invalid.",
+    durationTooLong: "The recording exceeded the 120-minute limit.",
+    durationUnverified: "The audio duration could not be verified.",
+    timeout: "The meeting request timed out. Try again.",
+    notFound: "This meeting recording was not found or is outside your scope.",
+    idempotencyConflict: "This recording conflict could not be resolved. Start again.",
+    notUploading: "This recording is no longer accepting uploads.",
+    notSealed: "This recording is not sealed yet.",
+    notReady: "The transcript is not ready yet.",
+    expired: "This recording or transcript draft has expired.",
+    audioDeleted: "The staged audio was already deleted.",
+    partsIncomplete: "Some audio parts are missing. Retry the upload or delete the draft.",
+    partConflict: "An audio part conflicted with an earlier upload.",
+    recordingChanged: "The recording changed while uploading.",
+    integrityFailed: "Recording integrity verification failed.",
+    manifestMismatch: "The recording manifest changed. Refresh before sending.",
+    configChanged: "Meeting settings changed before sending. Review settings and try again.",
+    retryConfirmationRequired:
+      "The provider may already have this audio. Explicit retry confirmation is required.",
+    revisionConflictError: "The recording revision changed. Refresh and try again.",
+    labelInvalidError: "Speaker labels were invalid.",
+    draftExpired: "The transcript draft has expired.",
+    storageFailed: "Temporary audio storage failed. Try again.",
+    busy: "The meeting service is busy. Wait a moment and try again.",
+    permissionDenied: "You do not have permission to use meeting recording on this page.",
+    providerFailed: "The transcription provider failed. Nothing was adopted.",
+    responseInvalid: "The provider returned an invalid transcript. Nothing was adopted.",
+    failed: "Meeting recording failed. Try again.",
+    endpointBlocked: "The provider endpoint was blocked by network safety rules.",
+    collaborationRequired:
+      "Meeting recording is unavailable on collaborative pages. Use a local note instead.",
+    noteUnavailable: "This page is not available for meeting recording.",
+    unconfigured:
+      "Meeting recording is enabled but not configured. Ask a workspace owner to save a key.",
+  },
   adoption: {
     sectionTitle: "Derived adoption preview",
     heading: "Review derived adoption",
     description:
-      "Derived knowledge inherits source document permissions and never broadens access. Nothing is applied until you review the diff and explicitly confirm.",
+      "Derived knowledge inherits source document permissions. Sharing with a broader audience requires an explicit declassification confirmation, and nothing is applied until you review the diff and confirm.",
     unavailableHeading: "Derived adoption is off",
     unavailableBody:
       "Derived adoption is disabled in this deployment. No preview, confirmation, or write request is sent.",
     unavailable404:
       "Derived adoption returned 404 because it is disabled in this deployment. Nothing was applied.",
-    permissionsLabel: "Source-inherited permissions",
+    permissionsLabel: "Audience impact",
     permissionsBody:
-      "Only people who can read every inherited source can see this derived proposal. Source access is checked live, and restricted sources are never named or counted here.",
+      "Only the live server audience review determines these counts and scope labels. Hidden readers, identities, and tokens are never shown.",
     inheritedSources: "Accessible inherited sources",
     noAccessibleSources: "No inherited source names are available to display.",
     restrictedHidden: "Restricted or inaccessible sources are not shown or counted.",
@@ -765,8 +1130,9 @@ export const en: TranslationResources = {
     confirmButton: "Confirm and submit adoption",
     confirmPending: "Submitting confirmation…",
     confirmNote:
-      "Confirmation sends only this reviewed proposal digest and expected revision. It never applies on render or automatically.",
+      "Confirmation sends only this reviewed proposal digest, audience digest, expected revision, and explicit confirmations. It never applies on render or automatically and never retries automatically.",
     digestLabel: "Proposal digest",
+    audienceDigestLabel: "Audience diff digest",
     unsupported:
       "This proposal cannot be confirmed because it is missing a human confirmation requirement, a reviewed digest, or safe manual-annotation guarantees.",
     confirmedStatus: "Adoption confirmation submitted.",
@@ -776,7 +1142,88 @@ export const en: TranslationResources = {
     confirmMissing: "This adoption preview is no longer available.",
     confirmConflict:
       "The proposal could not be confirmed because its preconditions changed. Refresh the preview and try again.",
+    confirmDeclassificationRequired:
+      "The required declassification confirmation no longer matches this proposal. Refresh the preview and try again.",
+    confirmInvalid:
+      "The confirmation request was rejected as invalid. Refresh the preview and try again.",
+    confirmLocalDraft:
+      "This note has unsaved local edits, an active composition, or a pending save. Save or discard your draft before confirming adoption, then load a new preview.",
+    confirmUncertain:
+      "The confirmation response could not be verified. Adoption status is uncertain. The request was not resubmitted. Reload and check the target note before trying again.",
     confirmFailed: "Could not submit the adoption confirmation.",
+    uncertainRefresh:
+      "Some page data could not be refreshed. Reload to check the note, history, and jobs.",
+    uncertainReconcile:
+      "Local changes or a newer revision were detected. Your draft was preserved.",
+    partialRefreshWarning:
+      "Adoption was confirmed, but some page data could not be refreshed. Reload to verify the latest note, history, and job state.",
+    reconcileWarning:
+      "The adoption was committed on the server, but local edits or a newer revision were detected. Your local draft was preserved and was not overwritten.",
+    previewMismatch:
+      "The preview response did not match the selected artifact, version, target, mode, and revision. Nothing can be confirmed.",
+    pickerArtifactUnavailable: "Select an artifact and version from the current search results.",
+    audienceHeading: "Audience impact",
+    audienceBody:
+      "These counts and scope labels come from the live server audience review. Hidden readers, identities, and tokens are never shown.",
+    sourceCommonReaders: "Source common readers",
+    targetReaders: "Target readers",
+    addedReaders: "Added readers",
+    addedEditors: "Added editors",
+    addedLinkScopes: "Added link or token scopes",
+    noAddedLinkScopes: "No added link or token scopes.",
+    publicReadYes: "Includes a public read link.",
+    publicReadNo: "No public read link.",
+    scopeShareLink: "Share link",
+    scopeMcpDelegation: "MCP delegation",
+    scopeNote: "This page",
+    scopeWorkspace: "Entire workspace",
+    scopeNotes: "Selected pages",
+    accessModePublicRead: "Public read",
+    accessModeInvite: "Invite",
+    roleViewer: "Viewer",
+    roleEditor: "Editor",
+    scopeNoExpiry: "No expiry",
+    scopeExpires: "Expires {{date}}",
+    mcpScopeRead: "read",
+    mcpScopeSearch: "search",
+    mcpScopeLinks: "links",
+    declassificationHeading: "Additional sharing requires explicit confirmation",
+    declassificationWarning:
+      "This target page has a broader audience than the source pages. Review the added readers and scopes above, then explicitly authorize the additional sharing below.",
+    declassificationNotRequired:
+      "No readers, editors, or link scopes are added beyond the source audience. No declassification confirmation is required.",
+    declassificationCheckbox:
+      "I authorize sharing this content with the additional readers, editors, share links, and MCP delegations shown above",
+    invalidPolicyHeading: "Preview cannot be confirmed",
+    invalidPolicy:
+      "This preview is missing required server policy fields or returned malformed policy data. Confirmation is disabled.",
+    pickerSearchLabel: "Search derived artifacts",
+    pickerSearchPlaceholder: "Search by title or content",
+    pickerSearchButton: "Search artifacts",
+    pickerSearching: "Searching…",
+    pickerSearchError: "Could not search derived artifacts. Try again.",
+    pickerResultsLabel: "Artifact",
+    pickerSelectArtifact: "Select an artifact",
+    pickerNoResults: "No authorized derived artifacts matched.",
+    pickerVersionLabel: "Artifact version",
+    pickerVersionInvalid: "Enter a positive artifact version.",
+    pickerTargetLabel: "Writable saved target page",
+    pickerSelectTarget: "Select a target page",
+    pickerNoTargets: "No saved writable pages are available.",
+    pickerModeLabel: "Adoption mode",
+    modeAppend: "Append",
+    modeReplaceBody: "Replace body",
+    pickerPreviewButton: "Load preview",
+    pickerPreviewPending: "Loading preview…",
+    pickerEditRequired: "Workspace editor or owner role is required for adoption.",
+    pickerPermissionNote:
+      "The server rechecks live read access to every source and write access to the target before preview and commit.",
+    previewInvalid:
+      "The preview request was rejected as invalid. Check the selected artifact version and target, then try again.",
+    previewForbidden:
+      "You do not have live read access to every source or write access to the target. Nothing was previewed.",
+    previewStale: "The artifact, source, target, or policy changed. Load the preview again.",
+    previewFailed: "Could not load the adoption preview.",
   },
   awareness: {
     heading: "Awareness",
@@ -800,6 +1247,15 @@ export const en: TranslationResources = {
     saved: "Awareness settings saved.",
     saveFailed: "Could not save awareness settings.",
     footnote: "Saved to your account.",
+    presence: {
+      regionLabel: "Live editors",
+      unnamedParticipant: "Editor",
+      statusConnecting: "Presence connecting",
+      statusLive: "Presence live",
+      statusDisconnected: "Presence disconnected",
+      statusOptOut: "Presence hidden (opted out)",
+      statusOff: "Presence off",
+    },
   },
   dialogs: {
     discardBeforeNavigate: "Discard unsaved edits and navigate away?",

@@ -47,6 +47,8 @@ export function SettingsSearch({
         return fx("settings.tabAgent");
       case "embedding":
         return fx("settings.tabEmbedding");
+      case "voice":
+        return fx("settings.tabVoice");
       case "organization":
         return fx("settings.tabOrganization");
       case "mcp":
@@ -193,6 +195,7 @@ export function SettingsSearch({
         koT("embedding.heading"),
         enT("embedding.heading"),
       ),
+      "voice.config": entry("voice.config", "voice", koT("voice.heading"), enT("voice.heading")),
       "organization.local": entry(
         "organization.local",
         "organization",

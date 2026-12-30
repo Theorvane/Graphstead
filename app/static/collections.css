@@ -1720,6 +1720,7 @@
 @media (pointer: coarse) {
   .col-link-btn { min-height: 44px; min-width: 44px; }
   .col-gallery-cover-edit { opacity: 1; width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
+  .col-gallery-menu { opacity: 1; width: 44px; min-width: 44px; height: 44px; min-height: 44px; }
   .col-peek-cover-edit,
   .col-peek-cover-remove,
   .col-peek-cover-add { min-height: 44px; min-width: 44px; }

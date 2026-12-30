@@ -2778,6 +2778,38 @@ try {
   );
 
   await scenario(
+    "1024px coarse pointer reveals gallery item menu at rest with 44px target",
+    async () => {
+      await withPage(browser, { width: 1024, height: 800, coarse: true }, async ({ page }) => {
+        assert.equal(
+          await page.evaluate(() => matchMedia("(pointer: coarse)").matches),
+          true,
+          "1024px emulated coarse pointer media matches",
+        );
+        await openCollection(page, "Roadmap");
+        await page.getByRole("tab", { name: "Gallery", exact: true }).click();
+        await page.locator(".col-gallery").waitFor();
+        const menu = page.locator(".col-gallery-menu").first();
+        await menu.waitFor();
+        const metrics = await menu.evaluate((el) => {
+          const rect = el.getBoundingClientRect();
+          return {
+            opacity: getComputedStyle(el).opacity,
+            width: rect.width,
+            height: rect.height,
+          };
+        });
+        assert.equal(metrics.opacity, "1", "gallery item menu visible at rest on coarse pointer");
+        assert.ok(
+          metrics.width >= 44 && metrics.height >= 44,
+          `1024px coarse gallery menu ${Math.round(metrics.width)}x${Math.round(metrics.height)} < 44px`,
+        );
+        await assertTouchTargets(page, [".col-gallery-menu"], "1024px coarse gallery menu");
+      });
+    },
+  );
+
+  await scenario(
     "1440px coarse pointer keeps every control at least 44px and strip controls hug values",
     async () => {
       await withPage(browser, { width: 1440, height: 900, coarse: true }, async ({ page }) => {

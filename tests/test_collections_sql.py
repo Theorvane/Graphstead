@@ -3330,4 +3330,3 @@ class GlobalNotePropertiesRound2Tests(DatabaseSQLFixture):
                 'SELECT content_rev FROM collections WHERE id=%s', (did,)
             ).fetchone()
             self.assertEqual(int(db_row['content_rev']), content_before + 1)
-

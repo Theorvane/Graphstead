@@ -1,9 +1,9 @@
-"""Migration 42: private cover assets, staging state, quota fields and reporting events."""
+"""Migration 43: private cover assets, staging state, quota fields and reporting events."""
 from .workspace_migration import POLICY_LOCK
 
 
-def migrate_v42(c):
-    """Additive cover tables. Historical v16/v18/v40/v41 definitions stay untouched."""
+def migrate_v43(c):
+    """Additive cover tables. Historical v16/v18/v41/v42 definitions stay untouched."""
     c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
     c.execute("""
       CREATE TABLE IF NOT EXISTS cover_assets(

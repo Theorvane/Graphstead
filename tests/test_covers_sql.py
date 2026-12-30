@@ -1,4 +1,4 @@
-"""Disposable PostgreSQL 17 + simulated S3 coverage for cover assets (migration 42)."""
+"""Disposable PostgreSQL 17 + simulated S3 coverage for cover assets (migration 43)."""
 import hashlib
 import io
 import json
@@ -225,11 +225,11 @@ class CoverAssetSQLTests(DatabaseSQLFixture):
             return c.execute('SELECT * FROM cover_assets WHERE id=%s', (asset_id,)).fetchone()
 
     # ---- tests --------------------------------------------------------
-    def test_migration_fresh_and_v41_to_v42_replay_and_schema(self):
+    def test_migration_fresh_and_v42_to_v43_replay_and_schema(self):
         with self.db() as c:
             versions = {r['version'] for r in c.execute('SELECT version FROM schema_migrations')}
+            self.assertIn(43, versions)
             self.assertIn(42, versions)
-            self.assertIn(41, versions)
             self.assertIn(18, versions)
             tables = {r['relname'] for r in c.execute(
                 "SELECT relname FROM pg_class WHERE relnamespace=current_schema()::regnamespace AND relkind='r'")}
@@ -249,16 +249,16 @@ class CoverAssetSQLTests(DatabaseSQLFixture):
             self.assertEqual(c.execute(
                 "SELECT data_type FROM information_schema.columns WHERE table_schema=current_schema() "
                 "AND table_name='collection_items' AND column_name='cover'").fetchone()['data_type'], 'text')
-        # Simulate a v41 database: drop v42 objects/version then replay migrate().
+        # Simulate a v42 database: drop v43 objects/version then replay migrate().
         with self.db() as c:
             c.execute('DROP TABLE cover_reporting_events')
             c.execute('DROP TABLE cover_assets')
-            c.execute('DELETE FROM schema_migrations WHERE version=42')
+            c.execute('DELETE FROM schema_migrations WHERE version=43')
         with self.db() as c:
             from app.migrations import migrate
             migrate(c)
             migrate(c)
-            self.assertTrue(c.execute("SELECT 1 FROM schema_migrations WHERE version=42").fetchone())
+            self.assertTrue(c.execute("SELECT 1 FROM schema_migrations WHERE version=43").fetchone())
             self.assertTrue(c.execute("SELECT to_regclass('cover_assets') AS t").fetchone()['t'])
 
     def test_gallery_preview_select_roundtrip_idempotency_and_no_note_version(self):
