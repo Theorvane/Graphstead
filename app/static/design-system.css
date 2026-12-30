@@ -156,7 +156,7 @@
 
 /* Patterns */
 .ds-frame { overflow: hidden; border: 1px solid var(--line); border-radius: var(--r-panel); background: var(--surface); }
-.ds .db-title-input { font-size: 22px; font-weight: 700; }
+.ds .col-name-input { font-size: 22px; font-weight: 700; }
 .ds-assistant { max-width: 400px; padding: 16px; background: var(--ground); }
 .ds-page-demo { padding: 40px 48px 44px; }
 .ds-page-demo .page-metadata { margin-bottom: 20px; }

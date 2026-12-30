@@ -1,8 +1,9 @@
 import * as MD from "../domain/markdown";
 import type { MarkdownBlock } from "../contracts/markdown";
-import type { WikiClient } from "../contracts/wiki";
+import type { NoteSummary, WikiClient } from "../contracts/wiki";
 import { isComposing } from "./events";
 import React, { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { replaceSlice } from "../domain/document";
 import {
   editingRows,
@@ -20,6 +21,16 @@ import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { flip, offset, shift, size } from "@floating-ui/dom";
 import { renderBlockMenu } from "./block-menu";
+import { citationLink } from "./note-navigation";
+import {
+  beginDocumentLink,
+  LINK_DOCUMENT_KEY,
+  LINK_DOCUMENT_SEARCH_LABEL,
+  linkDocumentIcon,
+  preserveWikilinksInMarkdown,
+  type DocumentLinkTarget,
+} from "./document-link";
+import { DocumentLinkDialog } from "./document-link-dialog";
 import "./block-editor.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as ContextMenu from "@radix-ui/react-context-menu";
@@ -71,18 +82,28 @@ function SliceEditor({
   onDone,
   onReady,
   activation,
+  onDocumentLink,
+  linkDocumentLabel,
+  linkDocumentDescription,
 }: {
   slice: string;
   onChange: (value: string) => void;
   onDone: () => void;
   onReady: (reader: (() => string) | null) => void;
   activation: { requested: boolean; offset: number | null };
+  onDocumentLink?: (target: DocumentLinkTarget) => void;
+  linkDocumentLabel: string;
+  linkDocumentDescription: string;
 }) {
   const root = useRef<HTMLDivElement>(null),
     change = useRef(onChange),
     initial = useRef(slice);
   const composing = useRef(false);
   const escapeInMenu = useRef(false);
+  const linkRequestRef = useRef(onDocumentLink);
+  const linkCopyRef = useRef({ label: linkDocumentLabel, description: linkDocumentDescription });
+  linkCopyRef.current = { label: linkDocumentLabel, description: linkDocumentDescription };
+  linkRequestRef.current = onDocumentLink;
   const [copyStatus, setCopyStatus] = useState("");
   change.current = onChange;
   useEffect(() => {
@@ -154,7 +175,23 @@ function SliceEditor({
       },
       featureConfigs: {
         [Crepe.Feature.BlockEdit]: {
-          renderMenu: renderBlockMenu,
+          renderMenu: (context) =>
+            renderBlockMenu(context, {
+              label: (item) =>
+                item.key === LINK_DOCUMENT_KEY ? linkCopyRef.current.label : item.label,
+              description: (item) =>
+                item.key === LINK_DOCUMENT_KEY ? linkCopyRef.current.description : undefined,
+            }),
+          buildMenu: (builder) => {
+            if (!linkRequestRef.current) return;
+            builder.getGroup("text").addItem(LINK_DOCUMENT_KEY, {
+              label: LINK_DOCUMENT_SEARCH_LABEL,
+              icon: linkDocumentIcon,
+              onRun: (ctx) => {
+                beginDocumentLink(ctx, (target) => linkRequestRef.current?.(target));
+              },
+            });
+          },
           // Canonical row controls own moves; avoid competing nested handles.
           blockHandle: { shouldShow: () => false },
           slashMenu: {
@@ -218,6 +255,7 @@ function SliceEditor({
         [Crepe.Feature.Table]: { selectCellOnClick: false },
       },
     });
+    preserveWikilinksInMarkdown(instance.editor);
     const read = () =>
       MD.applyLf(
         initial.current,
@@ -348,6 +386,7 @@ export function Blocks({
   api,
   documentKey,
   readOnly = false,
+  notes = [],
   onSection,
 }: {
   raw: string;
@@ -355,12 +394,54 @@ export function Blocks({
   api: WikiClient;
   documentKey: string;
   readOnly?: boolean;
+  notes?: NoteSummary[];
   onSection?: (value: string) => void;
 }) {
+  const { t } = useTranslation();
   const empty = MD.parse(raw).length === 0;
   const anchor = emptyAnchor(raw);
   const [selected, select] = useState<number | null>(() => (empty ? anchor : null)),
-    [html, setHtml] = useState<string[]>([]);
+    [html, setHtml] = useState<string[]>([]),
+    [linkPickerOpen, setLinkPickerOpen] = useState(false);
+  const pendingLinkRef = useRef<DocumentLinkTarget | null>(null);
+  const restoreLinkFocusRef = useRef<(() => void) | null>(null);
+  function requestDocumentLink(target: DocumentLinkTarget) {
+    pendingLinkRef.current = target;
+    restoreLinkFocusRef.current = null;
+    setLinkPickerOpen(true);
+  }
+  function finishDocumentLink(target?: NoteSummary) {
+    const pending = pendingLinkRef.current;
+    pendingLinkRef.current = null;
+    setLinkPickerOpen(false);
+    if (!pending) return;
+    if (target) {
+      try {
+        const link = citationLink({ id: target.id, anchor: "", title: target.title });
+        restoreLinkFocusRef.current = () => {
+          if (!pending.insert(link)) pending.cancel();
+        };
+        return;
+      } catch {}
+    }
+    restoreLinkFocusRef.current = () => pending.cancel();
+  }
+  function restoreLinkFocus() {
+    const restore = restoreLinkFocusRef.current;
+    restoreLinkFocusRef.current = null;
+    restore?.();
+  }
+  useEffect(() => {
+    if (!readOnly) return;
+    pendingLinkRef.current = null;
+    restoreLinkFocusRef.current = null;
+    setLinkPickerOpen(false);
+  }, [readOnly]);
+  useEffect(() => {
+    pendingLinkRef.current = null;
+    restoreLinkFocusRef.current = null;
+    setLinkPickerOpen(false);
+  }, [documentKey]);
   const rawRef = useRef(raw),
     range = useRef<BlockRange | null>(
       empty ? { start: anchor, end: anchor, sourceOnly: false } : null,
@@ -375,7 +456,11 @@ export function Blocks({
   const dragRow = useRef<number | null>(null);
   const [dropIndex, setDropIndex] = useState<number | null>(null);
   const [announcement, announce] = useState("");
-  rawRef.current = raw;
+  const lastRawProp = useRef(raw);
+  if (raw !== lastRawProp.current) {
+    lastRawProp.current = raw;
+    if (!range.current) rawRef.current = raw;
+  }
   const blocks = MD.parse(raw);
   const rows = editingRows(blocks, selected === null ? null : range.current);
   useEffect(() => {
@@ -743,6 +828,9 @@ export function Blocks({
                       onChange={patch}
                       onDone={finish}
                       activation={activation.current}
+                      onDocumentLink={requestDocumentLink}
+                      linkDocumentLabel={t("blocks.crepe.linkDocument")}
+                      linkDocumentDescription={t("blocks.crepe.linkDocumentDescription")}
                     />
                   )
                 ) : sourceOnly ? (
@@ -777,6 +865,14 @@ export function Blocks({
           ＋ 블록 추가
         </button>
       )}
+      <DocumentLinkDialog
+        open={linkPickerOpen && !readOnly}
+        notes={notes}
+        currentId={documentKey}
+        onSelect={(target) => finishDocumentLink(target)}
+        onClose={() => finishDocumentLink()}
+        onRestoreFocus={restoreLinkFocus}
+      />
     </div>
   );
 }

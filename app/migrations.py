@@ -88,8 +88,22 @@ def migrate(c):
         migrate_agent_settings(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(15)')
     if 16 not in done:
-        from .databases_api import migrate_databases
-        migrate_databases(c)
+        c.execute("""DO $$
+DECLARE present_target int; present_legacy int;
+BEGIN
+  SELECT count(*) INTO present_target FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('collections','collection_items','property_definitions');
+  SELECT count(*) INTO present_legacy FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('workspace_databases','database_rows','workspace_property_definitions');
+  IF present_target > 0 OR present_legacy > 0 THEN
+    RAISE EXCEPTION 'Migration 16 replay rejected: inconsistent collection relations (target=%, legacy=%)',
+      present_target, present_legacy;
+  END IF;
+END $$;""")
+        from .collection_migrations import migrate_v16
+        migrate_v16(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(16)')
     if 18 not in done:
         c.execute("""
@@ -191,6 +205,8 @@ def migrate(c):
           );
           INSERT INTO schema_migrations(version) VALUES(24);
         """)
+        if 41 in done:
+            c.execute("ALTER TABLE workspace_navigation ALTER COLUMN section_order SET DEFAULT ARRAY['favorites','recent','shared','collections','pages']")
     if 25 not in done:
         c.execute("""
           CREATE TABLE IF NOT EXISTS user_agent_settings(
@@ -411,6 +427,20 @@ CREATE INDEX IF NOT EXISTS agent_action_expiry_idx
 INSERT INTO schema_migrations(version) VALUES(32) ON CONFLICT DO NOTHING;
 """)
     if 33 not in done:
+        c.execute("""DO $$
+DECLARE present_target int; present_legacy int;
+BEGIN
+  SELECT count(*) INTO present_target FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('collections','collection_items','property_definitions');
+  SELECT count(*) INTO present_legacy FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('workspace_databases','database_rows');
+  IF present_target > 0 OR present_legacy <> 2 THEN
+    RAISE EXCEPTION 'Migration 33 replay rejected: inconsistent collection relations (target=%, legacy=%)',
+      present_target, present_legacy;
+  END IF;
+END $$;""")
         c.execute("""
 ALTER TABLE workspace_databases
   ADD COLUMN IF NOT EXISTS rev bigint NOT NULL DEFAULT 1,
@@ -629,6 +659,22 @@ INSERT INTO schema_migrations(version) VALUES (39) ON CONFLICT DO NOTHING;
     if 40 not in done:
         c.execute(r"""
 SELECT pg_advisory_xact_lock(1737001);
+-- Guard inconsistent 40/41 markers and renamed relations before historical DDL.
+DO $$
+DECLARE has41 boolean; present_target int; present_source int;
+BEGIN
+  SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=41) INTO has41;
+  SELECT count(*) INTO present_target FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('collections','collection_items','property_definitions');
+  SELECT count(*) INTO present_source FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('workspace_databases','database_rows','workspace_property_definitions');
+  IF has41 OR present_target > 0 OR (present_source NOT IN (2,3)) THEN
+    RAISE EXCEPTION 'Migration 40 replay rejected: inconsistent markers or relations (target=%, source=%, marker41=%)',
+      present_target, present_source, has41;
+  END IF;
+END $$;
 -- An activated installation has already run the initial backfill; forced replay
 -- after removing only the version marker must never resurrect cleared values.
 DO $$
@@ -1132,3 +1178,14 @@ CREATE TABLE IF NOT EXISTS workspace_property_migration_state(
 INSERT INTO workspace_property_migration_state(id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 INSERT INTO schema_migrations(version) VALUES (40) ON CONFLICT DO NOTHING;
 """)
+    if 41 not in done:
+        from .collection_migrations import migrate_v41
+        migrate_v41(c, already=False)
+        c.execute('INSERT INTO schema_migrations(version) VALUES (41)')
+    else:
+        from .collection_migrations import migrate_v41
+        migrate_v41(c, already=True)
+    if 42 not in done:
+        from .cover_migrations import migrate_v42
+        migrate_v42(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES (42)')

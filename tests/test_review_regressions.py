@@ -9,7 +9,9 @@ from unittest.mock import patch
 from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 from app import access
-from app import agent_api, auth_settings, databases_api, plugins_api, share_links, trash_api, workspace_api
+from app import (agent_api, auth_settings, collection_writes, collections_api, plugins_api,
+                 properties_api, share_links, trash_api, workspace_api)
+from app.domain import collection_rules as rules
 from app.access import AccessScope
 from app.domain.access import Principal
 from app.workspace_migration import DEFAULT, OWNER
@@ -23,7 +25,8 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
             from app import main
         self.main = main
         self.routes = {r.name: r.endpoint for r in main.app.routes if hasattr(r, 'endpoint')}
-        for mod in (main, workspace_api, agent_api, plugins_api, databases_api, share_links, auth_settings, trash_api):
+        for mod in (main, workspace_api, agent_api, plugins_api, collection_writes, collections_api,
+                    properties_api, share_links, auth_settings, trash_api):
             self.patches.enter_context(patch.object(mod, 'db', self.db))
         self.owner = {'scope': self.scope}
         self.uid = str(uuid.uuid4())
@@ -243,35 +246,42 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
         with self.db() as c:
             c.execute("INSERT INTO notes(id,workspace_id,title,body) VALUES(%s,%s,'Row 501','a'),(%s,%s,'Row 502','b')",
                       (n501, DEFAULT, n502, DEFAULT))
-            c.execute("INSERT INTO workspace_databases(id,workspace_id,name) VALUES(%s,%s,'Test')",(did,DEFAULT))
-            c.execute("""INSERT INTO database_rows(id,database_id,workspace_id,position,title,note_id)
+            c.execute("INSERT INTO collections(id,workspace_id,name) VALUES(%s,%s,'Test')",(did,DEFAULT))
+            c.execute("""INSERT INTO collection_items(id,collection_id,workspace_id,position,title,note_id)
                          SELECT gen_random_uuid(),%s,%s,i,'Row ' || i,
                            CASE WHEN i=501 THEN %s::uuid WHEN i=502 THEN %s::uuid ELSE NULL END
                          FROM generate_series(1,502) i""",(did,DEFAULT,n501,n502))
-        page = self.routes['get_database'](did,2,self.owner)
-        self.assertEqual(page['database']['row_count'],502)
-        self.assertEqual([r['title'] for r in page['rows']], ['Row 501', 'Row 502'])
-        linked_ids = [r['note_id'] for r in page['rows']]
+        # Detail returns only the collection envelope; paged query returns the 502 items.
+        detail = self.routes['get_collection'](did, self.owner)
+        self.assertEqual((detail['collection']['item_count'], detail['collection']['document_count']), (502, 2))
+        page = self.routes['query_collection'](
+            did, {'page': 251, 'limit': 2, 'expected_collection_rev': 1, 'expected_content_rev': 1}, self.owner)
+        self.assertEqual(page['item_count'], 502)
+        self.assertEqual(page['document_count'], 2)
+        self.assertEqual([r['title'] for r in page['items']], ['Row 501', 'Row 502'])
+        linked_ids = [r['note_id'] for r in page['items']]
         self.assertEqual(linked_ids, [n501, n502])
         self.assertEqual(len(set(linked_ids)), 2)
-        self.assertEqual([r['position'] for r in page['rows']], [500, 501])
+        self.assertEqual([r['position'] for r in page['items']], [500, 501])
         with self.assertRaises(HTTPException):
-            self.routes['open_or_create_row_page'](did,page['rows'][0]['id'],
-                {'expected_rev':1,'expected_db_rev':1},self.other)
+            self.routes['open_document'](did, page['items'][0]['id'],
+                {'expected_item_rev': 1, 'expected_collection_rev': 1}, self.other)
         with self.assertRaises(ValueError):
-            self.routes['create_row'](did,{'title':'bad\0title','expected_db_rev':1},self.owner)
-        patch_data = {'properties':[{'name':'Text','type':'text','id':'text'}],
-                      'expected_properties':[], 'expected_rev':1}
-        self.routes['update_database'](did,patch_data,self.owner)
-        stale = {'properties':[{'name':'Text','type':'text','id':'text'}],
-                 'expected_properties':[], 'expected_rev':2}
+            self.routes['create_item'](did, {'title': 'bad\0title', 'expected_collection_rev': 1}, self.owner)
+        patch_data = {'properties': [{'name': 'Text', 'type': 'text', 'id': 'text'}],
+                      'expected_properties': [], 'expected_collection_rev': 1,
+                      'expected_content_rev': 1}
+        self.routes['update_collection'](did, patch_data, self.owner)
+        stale = {'properties': [{'name': 'Text', 'type': 'text', 'id': 'text'}],
+                 'expected_properties': [], 'expected_collection_rev': 2,
+                 'expected_content_rev': 1}
         with self.assertRaises(HTTPException) as conflict:
-            self.routes['update_database'](did,stale,self.owner)
-        self.assertEqual(conflict.exception.status_code,409)
-        stale_rev = {'name':'Renamed','expected_rev':1}
+            self.routes['update_collection'](did, stale, self.owner)
+        self.assertEqual(conflict.exception.status_code, 409)
+        stale_rev = {'name': 'Renamed', 'expected_collection_rev': 1}
         with self.assertRaises(HTTPException) as conflict_rev:
-            self.routes['update_database'](did,stale_rev,self.owner)
-        self.assertEqual(conflict_rev.exception.status_code,409)
+            self.routes['update_collection'](did, stale_rev, self.owner)
+        self.assertEqual(conflict_rev.exception.status_code, 409)
 
     def test_signup_plugins_and_single_page_link(self):
         self.assertTrue(plugins_api._workspace_plugins(self.scope))
@@ -407,7 +417,7 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
     def test_invalid_text_rejected_before_writes(self):
         for obj in [{'icon':'x\0'}, {'values':{'property':['a\0']}}, {'name':'a\0'}, {'description':'b\0'}]:
             with self.assertRaises(ValueError):
-                databases_api.reject_nul(obj)
+                rules.reject_nul(obj)
         with self.assertRaises(ValueError):
             workspace_api.name('name\0')
         with self.assertRaises(ValueError):

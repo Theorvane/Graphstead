@@ -64,7 +64,7 @@ class AgentTools(unittest.TestCase):
             'list_notes', 'read_note', 'search_notes', 'get_graph_neighbors',
             'get_backlinks', 'extract_tasks',
         })
-        self.assertNotIn('list_databases', tools.SCOPE_TOOLS['graph'])
+        self.assertNotIn('list_collections', tools.SCOPE_TOOLS['graph'])
         for mode, role, durable, count in [
             ('workspace', None, False, 11), ('workspace', 'editor', True, 19),
             ('workspace', 'owner', True, 20), ('note', 'owner', True, 2),
@@ -82,12 +82,13 @@ class AgentTools(unittest.TestCase):
         self.assertEqual(len(tools.STEP_LABELS), 20)
         for name in tools.TOOL_BY_NAME:
             self.assertIn(name, tools.STEP_LABELS)
-        self.assertEqual(tools.STEP_LABELS['delete_database_row'], ('행 영구 삭제', 'Permanently delete row'))
+        self.assertEqual(tools.STEP_LABELS['delete_collection_item'], ('항목 제거', 'Remove item'))
         self.assertEqual(len(tools.PROPOSAL_TOOL_NAMES), 9)
         for name in tools.PROPOSAL_TOOL_NAMES:
             self.assertNotIn(name, {s['name'] for s in default_defs})
-        query_spec = tools.TOOL_BY_NAME['query_database_rows']['parameters']
+        query_spec = tools.TOOL_BY_NAME['query_collection_items']['parameters']
         self.assertTrue({'q', 'filters', 'sorts', 'group_by'} <= set(query_spec['required']))
+        self.assertNotIn('query', query_spec['properties'])
         self.assertEqual(len(tools.TOOL_DEFS), 20)
 
     def test_arguments(self):

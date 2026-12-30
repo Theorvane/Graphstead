@@ -9,7 +9,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamablehttp_client
 from app.store import db
 from app import read_service,jev
-NAMES = {'list_notes', 'search', 'read', 'backlinks', 'links', 'list_databases'}
+NAMES = {'list_notes', 'search', 'read', 'backlinks', 'links', 'list_collections'}
 
 
 def assert_discovery(tools):
@@ -159,8 +159,8 @@ async def mcp_checks():
             report['mcp_tool_names']=sorted(t.name for t in tools.tools)
             result=await client.call_tool('list_notes',{})
             check('mcp_list_notes_allowlist',not result.isError and result.structuredContent['trust']=='untrusted_note_data' and {x['id'] for x in result.structuredContent['data']}=={source,target})
-            result=await client.call_tool('list_databases',{})
-            check('mcp_note_token_no_databases',not result.isError and result.structuredContent['trust']=='untrusted_note_data' and result.structuredContent['data']==[])
+            result=await client.call_tool('list_collections',{})
+            check('mcp_note_token_no_collections',not result.isError and result.structuredContent['trust']=='untrusted_note_data' and result.structuredContent['data']==[])
             result=await client.call_tool('read',{'note_id':source});check('mcp_read_untrusted_data',not result.isError and result.structuredContent['trust']=='untrusted_note_data')
             result=await client.call_tool('search',{'query':'constellation bluebird','mode':'hybrid'});check('mcp_scoped_search',not result.isError and all(x['id'] in [source,target] for x in result.structuredContent['data']))
             result=await client.call_tool('backlinks',{'note_id':target});check('mcp_backlinks',not result.isError and any(x['id']==source for x in result.structuredContent['data']))

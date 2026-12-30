@@ -42,3 +42,33 @@ Do not strip dependency notices from built distributions. Container images and
 embedding models are external dependencies with their own terms. A source review
 does not clear a bundled binary/model/container distribution. Review dependency
 licenses for the exact intended distribution and obtain owner rights confirmation.
+
+## Bundled cover gallery (`app/cover_gallery/`)
+
+`app/cover_gallery/manifest.json` packages nine original cover images created
+specifically for Graphstead on 2026-12-30. They are Graphstead Original works,
+not scraped, downloaded, or copied from any third-party photo library. Each
+entry was re-encoded from its original synthetic source without upscaling and
+without EXIF/GPS/ICC metadata; banner and card WebP digests are recorded in the
+manifest and checked offline by `scripts/verify_cover_gallery.py`.
+
+| Entry ID | Category | Original title | Provenance |
+| --- | --- | --- | --- |
+| `nature-nordic-pine` | Nature | Nordic Pine Mountains / 북유럽 소나무 산맥 | Graphstead Original |
+| `nature-calm-ocean-dusk` | Nature | Calm Ocean Dusk / 고요한 바다 노을 | Graphstead Original |
+| `architecture-sunlit-concrete-gallery` | Architecture | Sunlit Concrete Gallery / 햇살 드는 콘크리트 갤러리 | Graphstead Original |
+| `architecture-japanese-cedar-pavilion` | Architecture | Japanese Cedar Pavilion / 일본 삼나무 파빌리온 | Graphstead Original |
+| `minimal-ivory-desert-dunes` | Minimal | Serene Ivory Dunes / 고요한 아이보리 사구 | Graphstead Original |
+| `minimal-eucalyptus-wall-shadows` | Minimal | Eucalyptus Wall Shadows / 유칼립투스 벽 그림자 | Graphstead Original |
+| `abstract-pastel-silk-waves` | Abstract | Pastel Silk Waves / 파스텔 실크 물결 | Graphstead Original |
+| `abstract-frosted-glass-curves` | Abstract | Frosted Glass Curves / 프로스티드 글래스 곡선 | Graphstead Original |
+| `space-indigo-violet-nebula` | Space | Indigo Violet Nebula / 인디고 바이올렛 성운 | Graphstead Original |
+
+The local catalog does not include any third-party photographs at this time.
+Future CC0, public-domain or CC BY 4.0 entries must record their reviewed
+source revision, author, license evidence and exact approved links here before
+they are added to the manifest. Optional online providers (Pexels, Unsplash and
+reviewer-allowlisted Wikimedia Commons) are queried only on explicit user
+search and are not bundled in this source tree. Unsplash remains disabled
+unless both credentials and a self-hosting/hotlinking agreement are configured;
+no Unsplash image is stored or served without that approval.

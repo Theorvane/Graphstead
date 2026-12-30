@@ -17,7 +17,11 @@ from fastapi import Depends, HTTPException, Request
 from psycopg import DatabaseError, OperationalError
 from psycopg.errors import LockNotAvailable, QueryCanceled
 
-from . import chat_outbox, chat_store, databases_api, store
+from . import cover_store
+from .domain import cover_rules
+from . import chat_outbox, chat_store, collection_store, property_store, store
+from .application import collection_commands as commands
+from .domain import collection_rules as rules
 from .domain.titles import title_ok
 from .infra.storage import db
 from .workspace_migration import POLICY_LOCK
@@ -32,11 +36,11 @@ PROPOSAL_TTL = timedelta(minutes=15)
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 STAMP_RE = re.compile(r'^[0-9a-f]{64}$')
 ISO_Z_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
-CREATE_KINDS = frozenset({'create_page', 'create_database', 'create_database_row'})
+CREATE_KINDS = frozenset({'create_page', 'create_collection', 'create_collection_item'})
 PROPOSAL_KINDS = (
     'create_page', 'update_page', 'move_page', 'trash_page',
-    'create_database', 'add_database_property', 'create_database_row',
-    'update_database_row', 'delete_database_row',
+    'create_collection', 'add_collection_property', 'create_collection_item',
+    'update_collection_item', 'delete_collection_item',
 )
 ENVELOPE_KEYS = frozenset({
     'v', 'purpose', 'proposal_id', 'user_id', 'workspace_id', 'session_id',
@@ -45,6 +49,12 @@ ENVELOPE_KEYS = frozenset({
     'source_ids', 'preview_sha256', 'review_token',
 })
 
+
+
+def _agent_cover_copyable(c, scope, wid, value):
+    if cover_rules.is_cover_handle(value):
+        return cover_store.verify_copyable(c, scope, wid, value)
+    return value
 
 def _canonical_json(value) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
@@ -170,21 +180,21 @@ def _exact_keys(args, keys):
 
 
 def _schema_stamp(row, properties=None) -> str:
-    return databases_api.effective_schema_stamp(row, properties)
+    return rules.effective_collection_stamp(row, properties)
 
 
-def _row_stamp(row, properties=None) -> str:
-    return databases_api.effective_row_stamp(row, properties)
+def _item_stamp(row, properties=None) -> str:
+    return rules.effective_item_stamp(row, properties)
 
 
 def _normalize_property(raw) -> dict:
     if not isinstance(raw, dict) or set(raw.keys()) != {'id', 'name', 'type', 'options'}:
         raise ValueError('Invalid property')
     pid = raw['id']
-    if not isinstance(pid, str) or not databases_api.PROP_ID_RE.fullmatch(pid):
+    if not isinstance(pid, str) or not rules.PROP_ID_RE.fullmatch(pid):
         raise ValueError('Invalid property id')
     ptype = raw['type']
-    if not isinstance(ptype, str) or ptype not in databases_api.PROP_TYPES:
+    if not isinstance(ptype, str) or ptype not in rules.PROP_TYPES:
         raise ValueError('Invalid property type')
     name = raw['name']
     if not isinstance(name, str) or len(name) > 60:
@@ -214,19 +224,19 @@ def _normalize_property(raw) -> dict:
             if not 1 <= len(val) <= 60 or val in seen_opts:
                 raise ValueError('Invalid or duplicate option')
             color = opt['color']
-            if not isinstance(color, str) or color not in databases_api.COLORS:
+            if not isinstance(color, str) or color not in rules.COLORS:
                 raise ValueError('Invalid option color')
             seen_opts.add(val)
             clean_opts.append({'value': val, 'color': color})
         entry = {'id': pid, 'name': name, 'type': ptype, 'options': clean_opts}
-        validated = databases_api.validate_properties([
+        validated = rules.validate_properties([
             {'id': pid, 'name': name, 'type': ptype, 'options': clean_opts}
         ])[0]
     else:
         if opts is not None:
             raise ValueError('Options must be null for this property type')
         entry = {'id': pid, 'name': name, 'type': ptype}
-        validated = databases_api.validate_properties([
+        validated = rules.validate_properties([
             {'id': pid, 'name': name, 'type': ptype, 'options': None}
         ])[0]
     if validated != entry:
@@ -250,13 +260,13 @@ def _normalize_properties_list(properties) -> list[dict]:
 
 def _property_map(properties):
     if not isinstance(properties, list):
-        raise ValueError('Invalid database schema')
+        raise ValueError('Invalid collection schema')
     mapping = {}
     ordered = []
     for item in properties:
         if (not isinstance(item, dict) or not isinstance(item.get('id'), str)
                 or not isinstance(item.get('name'), str) or not isinstance(item.get('type'), str)
-                or item.get('type') not in databases_api.PROP_TYPES):
+                or item.get('type') not in rules.PROP_TYPES):
             raise ValueError('Unmappable schema')
         if item['id'] in mapping:
             raise ValueError('Unmappable schema')
@@ -265,7 +275,7 @@ def _property_map(properties):
     return mapping, ordered
 
 
-def _merge_row_cells(properties: list[dict], cells, *, create: bool, old_values=None) -> dict:
+def _merge_item_cells(properties: list[dict], cells, *, create: bool, old_values=None) -> dict:
     prop_map, _ordered = _property_map(properties)
     if not isinstance(cells, list) or len(cells) > 30:
         raise ValueError('Invalid cells')
@@ -289,17 +299,17 @@ def _merge_row_cells(properties: list[dict], cells, *, create: bool, old_values=
                 raise ValueError('Null cell not allowed on create')
             merged.pop(pid, None)
             continue
-        existing = merged[pid] if (not create and pid in merged) else databases_api._UNSET
-        merged[pid] = databases_api.validate_cell_value(prop_map[pid], value, existing=existing)
+        existing = merged[pid] if (not create and pid in merged) else rules.UNSET
+        merged[pid] = rules.validate_cell_value(prop_map[pid], value, existing=existing)
     if create:
-        clean = databases_api.validate_row_values(merged, properties)
+        clean = rules.validate_item_values(merged, properties)
         if _canonical_json(clean) != _canonical_json(merged):
-            raise ValueError('Lossy row values')
+            raise ValueError('Lossy item values')
         return clean
     return merged
 
 
-def _row_snapshot(row, properties) -> dict:
+def _item_snapshot(row, properties) -> dict:
     prop_map, ordered = _property_map(properties)
     raw_values = row['values'] if isinstance(row['values'], dict) else {}
     values = {k: v for k, v in raw_values.items() if k in prop_map}
@@ -327,25 +337,25 @@ def _row_snapshot(row, properties) -> dict:
     }
 
 
-def _row_page_id(row_id: str) -> str:
-    return str(uuid.uuid5(uuid.NAMESPACE_URL, 'graphstead:database-row-page:' + row_id))
+def _item_document_id(item_id: str) -> str:
+    return rules.deterministic_document_id(item_id)
 
 
-def _visible_row_count(c, database_id: str, wid: str, readable) -> int:
+def _visible_item_count(c, collection_id: str, wid: str, readable) -> int:
     row = c.execute(
-        databases_api._EFFECTIVE_ROWS_CTE + 'SELECT count(*) AS n FROM effective_rows',
-        (database_id, wid, sorted({str(x) for x in readable})),
+        collection_store.EFFECTIVE_ITEMS_CTE + 'SELECT count(*) AS n FROM effective_rows',
+        (collection_id, wid, sorted({str(x) for x in readable})),
     ).fetchone()
     return int(row['n'])
 
 
-def _db_snapshot(row) -> dict:
+def _collection_snapshot(row) -> dict:
     props = row['properties'] if isinstance(row['properties'], list) else []
     return {
         'name': row['name'],
         'description': row['description'],
         'icon': row['icon'],
-        'default_view': row['default_view'],
+        'default_view_kind': row['fallback_view_kind'],
         'properties': json.loads(_json_dump(props)),
     }
 
@@ -445,7 +455,7 @@ def _base_preview(kind: str, workspace: dict) -> dict:
         'kind': kind,
         'workspace': workspace,
         'target_id': '',
-        'database': None,
+        'collection': None,
         'from_path': None,
         'to_path': None,
         'expected_rev': None,
@@ -464,7 +474,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
     if not isinstance(args, dict):
         raise ValueError('Invalid arguments')
     _reject_secret_values(args)
-    databases_api.reject_nul(args)
+    rules.reject_nul(args)
     scope.can_create(c)
     if kind == 'move_page':
         scope.admin(c)
@@ -770,8 +780,8 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         }
         return {'preview': preview, 'guard': guard, 'source_ids': sorted(sources)}
 
-    if kind == 'create_database':
-        _exact_keys(args, ('name', 'description', 'icon', 'default_view', 'properties'))
+    if kind == 'create_collection':
+        _exact_keys(args, ('name', 'description', 'icon', 'default_view_kind', 'properties'))
         name = _check_label(args['name'], minimum=1, maximum=100, label='name').strip()
         if not 1 <= len(name) <= 100:
             raise ValueError('Invalid name')
@@ -787,70 +797,72 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             icon = 'i:table'
         else:
             icon = _check_label(icon_arg, minimum=0, maximum=16, label='icon')
-        default_view = args['default_view']
-        if not isinstance(default_view, str) or default_view not in databases_api.VIEW_TYPES:
-            raise ValueError('Invalid default_view')
+        default_view_kind = args['default_view_kind']
+        if not isinstance(default_view_kind, str) or default_view_kind not in rules.VIEW_TYPES:
+            raise ValueError('Invalid default_view_kind')
         properties = _normalize_properties_list(args['properties'])
-        databases_api._property_definition_compat(c, wid, properties)
+        property_store.validate_catalog_option_order_color(c, wid, properties)
+        property_store.property_definition_compat(c, wid, properties)
         for prop in properties:
-            databases_api._assert_fresh_property_allowed(c, wid, prop['id'])
+            if not property_store.definition_exists(c, wid, prop['id']):
+                property_store.assert_fresh_property_allowed(c, wid, prop['id'])
         preview = _base_preview(kind, workspace)
         preview.update({
             'target_id': new_entity_id,
-            'database': {'id': new_entity_id, 'name': name},
+            'collection': {'id': new_entity_id, 'name': name},
             'after': {
                 'name': name,
                 'description': description,
                 'icon': icon,
-                'default_view': default_view,
+                'default_view_kind': default_view_kind,
                 'properties': json.loads(_json_dump(properties)),
             },
         })
         guard = {
-            'new_database_id': new_entity_id,
+            'new_collection_id': new_entity_id,
             'name': name,
             'description': description,
             'icon': icon,
-            'default_view': default_view,
+            'default_view_kind': default_view_kind,
             'properties': properties,
         }
         return {'preview': preview, 'guard': guard, 'source_ids': []}
 
-    if kind == 'add_database_property':
-        _exact_keys(args, ('database_id', 'expected_schema', 'property'))
-        database_id = _canon_uuid(args['database_id'], 'database_id')
+    if kind == 'add_collection_property':
+        _exact_keys(args, ('collection_id', 'expected_schema', 'property'))
+        collection_id = _canon_uuid(args['collection_id'], 'collection_id')
         expected_schema = args['expected_schema']
         if not isinstance(expected_schema, str) or not STAMP_RE.fullmatch(expected_schema):
             raise ValueError('Invalid expected_schema')
         prop = _normalize_property(args['property'])
         drow = c.execute(
-            '''SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s''',
-            (database_id, wid),
+            '''SELECT * FROM collections WHERE id=%s AND workspace_id=%s''',
+            (collection_id, wid),
         ).fetchone()
         if not drow:
-            raise HTTPException(404, 'Database not found')
+            raise HTTPException(404, 'Collection not found')
         old_props = drow['properties'] if isinstance(drow['properties'], list) else []
-        display_props = databases_api._canonical_properties(c, wid, old_props)
+        display_props = property_store.canonical_properties(c, wid, old_props)
         stamp = _schema_stamp(drow, display_props)
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
         if len(old_props) >= MAX_PROPERTIES:
-            raise ValueError('Database already has the maximum number of properties')
+            raise ValueError('Collection already has the maximum number of properties')
         if any(isinstance(item, dict) and item.get('id') == prop['id'] for item in old_props):
             raise ValueError('Duplicate property id')
-        databases_api._assert_fresh_property_allowed(c, wid, prop['id'], database_id=database_id)
+        property_store.assert_fresh_property_allowed(c, wid, prop['id'], collection_id=collection_id)
         new_props = list(old_props) + [prop]
-        databases_api._property_definition_compat(c, wid, new_props)
+        property_store.property_definition_compat(c, wid, new_props)
         preview = _base_preview(kind, workspace)
         preview.update({
-            'target_id': database_id,
-            'database': {'id': database_id, 'name': drow['name']},
-            'before': _db_snapshot(drow),
-            'after': _db_snapshot({**dict(drow), 'properties': new_props}),
+            'target_id': collection_id,
+            'collection': {'id': collection_id, 'name': drow['name']},
+            'before': _collection_snapshot(drow),
+            'after': _collection_snapshot({**dict(drow), 'properties': new_props}),
         })
         guard = {
-            'database_id': database_id,
-            'db_rev': int(drow['rev']),
+            'collection_id': collection_id,
+            'collection_rev': int(drow['rev']),
             'content_rev': int(drow['content_rev']),
             'schema_stamp': stamp,
             'old_properties': old_props,
@@ -859,55 +871,57 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         }
         return {'preview': preview, 'guard': guard, 'source_ids': []}
 
-    if kind == 'create_database_row':
-        required_keys = {'database_id', 'expected_schema', 'title', 'icon', 'cover', 'values'}
-        extra = set(args.keys()) - required_keys - {'create_page'}
+    if kind == 'create_collection_item':
+        required_keys = {'collection_id', 'expected_schema', 'title', 'icon', 'cover', 'values'}
+        extra = set(args.keys()) - required_keys - {'create_document'}
         if extra or not required_keys.issubset(set(args.keys())):
             raise ValueError('Invalid arguments')
-        create_page = args.get('create_page', True)
-        if type(create_page) is not bool:
-            raise ValueError('create_page must be a boolean')
-        database_id = _canon_uuid(args['database_id'], 'database_id')
+        create_document = args.get('create_document', True)
+        if type(create_document) is not bool:
+            raise ValueError('create_document must be a boolean')
+        collection_id = _canon_uuid(args['collection_id'], 'collection_id')
         expected_schema = args['expected_schema']
         if not isinstance(expected_schema, str) or not STAMP_RE.fullmatch(expected_schema):
             raise ValueError('Invalid expected_schema')
         title = title_ok(args['title'])
-        raw_icon = '' if args['icon'] is None else databases_api._strict_icon(args['icon'])
-        raw_cover = '' if args['cover'] is None else databases_api._strict_cover(args['cover'])
-        if create_page:
-            icon = databases_api._normalize_note_icon(raw_icon)
-            cover = databases_api._normalize_note_cover(raw_cover)
+        raw_icon = '' if args['icon'] is None else rules.strict_icon(args['icon'])
+        raw_cover = '' if args['cover'] is None else rules.strict_cover(args['cover'])
+        if create_document:
+            icon = rules.normalize_note_icon(raw_icon)
+            cover = rules.normalize_note_cover(raw_cover)
         else:
             icon = raw_icon
             cover = raw_cover
+        cover = _agent_cover_copyable(c, scope, wid, cover)
         drow = c.execute(
-            '''SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s''',
-            (database_id, wid),
+            '''SELECT * FROM collections WHERE id=%s AND workspace_id=%s''',
+            (collection_id, wid),
         ).fetchone()
         if not drow:
-            raise HTTPException(404, 'Database not found')
-        props = databases_api._canonical_properties(c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
+            raise HTTPException(404, 'Collection not found')
+        props = property_store.canonical_properties(
+            c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
         stamp = _schema_stamp(drow, props)
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
-        values = _merge_row_cells(props, args['values'], create=True)
+        values = _merge_item_cells(props, args['values'], create=True)
         pos_row = c.execute(
-            '''SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM database_rows
-               WHERE database_id=%s AND workspace_id=%s''',
-            (database_id, wid),
+            '''SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM collection_items
+               WHERE collection_id=%s AND workspace_id=%s''',
+            (collection_id, wid),
         ).fetchone()
         position = int(pos_row['next_pos'])
         visible = _local_readable_ids(scope, c)
-        visible_position = _visible_row_count(c, database_id, wid, visible)
-        note_id = _row_page_id(new_entity_id) if create_page else None
+        visible_position = _visible_item_count(c, collection_id, wid, visible)
+        note_id = _item_document_id(new_entity_id) if create_document else None
         if note_id == new_entity_id:
-            raise ValueError('Invalid row page identity')
+            raise ValueError('Invalid item document identity')
         summary_body = None
-        if create_page:
-            summary_body = databases_api._summary_body(
-                drow['name'], databases_api._visible_values(values, props), props,
+        if create_document:
+            summary_body = rules.summary_body(
+                drow['name'], rules.visible_values(values, props), props,
             )
-        new_row = {
+        new_item = {
             'id': new_entity_id,
             'title': title,
             'icon': icon,
@@ -919,17 +933,17 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         preview = _base_preview(kind, workspace)
         preview.update({
             'target_id': new_entity_id,
-            'database': {'id': database_id, 'name': drow['name']},
-            'after': _row_snapshot(new_row, props),
-            'warnings': ['creates_linked_page'] if create_page else [],
+            'collection': {'id': collection_id, 'name': drow['name']},
+            'after': _item_snapshot(new_item, props),
+            'warnings': ['creates_linked_document'] if create_document else [],
         })
         guard = {
-            'database_id': database_id,
-            'db_rev': int(drow['rev']),
+            'collection_id': collection_id,
+            'collection_rev': int(drow['rev']),
             'content_rev': int(drow['content_rev']),
             'schema_stamp': stamp,
-            'row_id': new_entity_id,
-            'create_page': create_page,
+            'item_id': new_entity_id,
+            'create_document': create_document,
             'note_id': note_id,
             'summary_body': summary_body,
             'title': title,
@@ -939,39 +953,40 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             'position': position,
         }
         plan = {'preview': preview, 'guard': guard, 'source_ids': []}
-        if create_page:
+        if create_document:
             plan['upload'] = {'target_id': note_id, 'rev': 1, 'body': summary_body}
         return plan
 
-    if kind == 'update_database_row':
+    if kind == 'update_collection_item':
         _exact_keys(args, (
-            'database_id', 'expected_schema', 'row_id', 'expected_row',
+            'collection_id', 'expected_schema', 'item_id', 'expected_item',
             'title', 'icon', 'cover', 'values',
         ))
-        database_id = _canon_uuid(args['database_id'], 'database_id')
-        row_id = _canon_uuid(args['row_id'], 'row_id')
+        collection_id = _canon_uuid(args['collection_id'], 'collection_id')
+        item_id = _canon_uuid(args['item_id'], 'item_id')
         expected_schema = args['expected_schema']
-        expected_row = args['expected_row']
+        expected_item = args['expected_item']
         if not isinstance(expected_schema, str) or not STAMP_RE.fullmatch(expected_schema):
             raise ValueError('Invalid expected_schema')
-        if not isinstance(expected_row, str) or not STAMP_RE.fullmatch(expected_row):
-            raise ValueError('Invalid expected_row')
+        if not isinstance(expected_item, str) or not STAMP_RE.fullmatch(expected_item):
+            raise ValueError('Invalid expected_item')
         drow = c.execute(
-            '''SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s''',
-            (database_id, wid),
+            '''SELECT * FROM collections WHERE id=%s AND workspace_id=%s''',
+            (collection_id, wid),
         ).fetchone()
         if not drow:
-            raise HTTPException(404, 'Database not found')
-        props = databases_api._canonical_properties(c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
+            raise HTTPException(404, 'Collection not found')
+        props = property_store.canonical_properties(
+            c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
         stamp = _schema_stamp(drow, props)
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
         readable = _local_readable_ids(scope, c)
-        eff = databases_api._load_effective_row(c, wid, database_id, row_id, readable)
+        eff = collection_store.load_effective_item(c, wid, collection_id, item_id, readable)
         if not eff:
-            raise HTTPException(404, 'Row not found')
-        current_row_stamp = _row_stamp(eff, props)
-        if not hmac.compare_digest(current_row_stamp, expected_row):
+            raise HTTPException(404, 'Item not found')
+        current_item_stamp = _item_stamp(eff, props)
+        if not hmac.compare_digest(current_item_stamp, expected_item):
             raise HTTPException(409, 'proposal_stale')
         linked_nid = str(eff['note_id']) if eff.get('note_id') else None
         lnote = None
@@ -982,14 +997,14 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
                 (linked_nid, wid),
             ).fetchone()
             if not lnote:
-                raise HTTPException(404, 'Row not found')
-        visible_old = databases_api._visible_values(
+                raise HTTPException(404, 'Item not found')
+        visible_old = rules.visible_values(
             eff['values'] if isinstance(eff['values'], dict) else {}, props,
         )
         edits = args['title'] is not None or args['icon'] is not None or args['cover'] is not None or bool(args['values'])
         if linked_nid and edits:
             scope.require(linked_nid, 'write', c)
-        before_snapshot = _row_snapshot({**dict(eff), 'values': eff['values']}, props)
+        before_snapshot = _item_snapshot({**dict(eff), 'values': eff['values']}, props)
         old_title = eff['title']
         old_icon = eff['icon'] or ''
         old_cover = eff['cover'] or ''
@@ -1004,22 +1019,21 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         if args['icon'] is None:
             icon = old_icon
         elif linked_nid:
-            icon = databases_api._normalize_note_icon(args['icon'])
+            icon = rules.normalize_note_icon(args['icon'])
         else:
             icon = _check_label(args['icon'], minimum=0, maximum=16, label='icon')
         if args['cover'] is None:
             cover = old_cover
-        elif linked_nid:
-            cover = databases_api._normalize_note_cover(args['cover'])
         else:
-            cover = _check_label(args['cover'], minimum=0, maximum=64, label='cover')
+            cover = rules.strict_cover(args['cover'])
+            cover = _agent_cover_copyable(c, scope, wid, cover)
         physical_old = eff['values'] if isinstance(eff.get('values'), dict) else {}
         value_changes = {}
         if linked_nid:
-            new_values = _merge_row_cells(props, args['values'], create=False, old_values=visible_old)
+            new_values = _merge_item_cells(props, args['values'], create=False, old_values=visible_old)
         else:
-            merged_physical = _merge_row_cells(props, args['values'], create=False, old_values=physical_old)
-            new_values = databases_api._visible_values(merged_physical, props)
+            merged_physical = _merge_item_cells(props, args['values'], create=False, old_values=physical_old)
+            new_values = rules.visible_values(merged_physical, props)
             for cell in args['values']:
                 pid = cell['property_id']
                 value_changes[pid] = merged_physical.get(pid) if pid in merged_physical else None
@@ -1036,16 +1050,9 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             raise HTTPException(409, 'collaboration_required')
         note_changes = {}
         if linked_nid and values_changed:
-            for prop in props:
-                pid = prop['id']
-                old_has = pid in visible_old
-                new_has = pid in new_values
-                if old_has != new_has or (
-                    old_has and new_has and _canonical_json(visible_old[pid]) != _canonical_json(new_values[pid])
-                ):
-                    note_changes[pid] = new_values.get(pid) if new_has else None
-        new_row = {
-            'id': row_id,
+            note_changes = commands.attempted_note_changes(visible_old, new_values, props)
+        new_item = {
+            'id': item_id,
             'title': title,
             'icon': icon,
             'cover': cover,
@@ -1055,23 +1062,23 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         }
         warnings = []
         if linked_nid and (title_changed or icon_changed or cover_changed or values_changed):
-            warnings.append('updates_linked_page')
+            warnings.append('updates_linked_document')
         preview = _base_preview(kind, workspace)
         preview.update({
-            'target_id': row_id,
-            'database': {'id': database_id, 'name': drow['name']},
+            'target_id': item_id,
+            'collection': {'id': collection_id, 'name': drow['name']},
             'before': before_snapshot,
-            'after': _row_snapshot(new_row, props),
+            'after': _item_snapshot(new_item, props),
             'warnings': warnings,
         })
         guard = {
-            'database_id': database_id,
+            'collection_id': collection_id,
             'schema_stamp': stamp,
-            'row_stamp': current_row_stamp,
-            'row_id': row_id,
-            'db_rev': int(drow['rev']),
+            'item_stamp': current_item_stamp,
+            'item_id': item_id,
+            'collection_rev': int(drow['rev']),
             'content_rev': int(drow['content_rev']),
-            'row_rev': int(eff['rev']),
+            'item_rev': int(eff['rev']),
             'old_title': old_title,
             'old_icon': old_icon,
             'old_cover': old_cover,
@@ -1103,57 +1110,60 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             }
         return plan
 
-    if kind == 'delete_database_row':
-        _exact_keys(args, ('database_id', 'expected_schema', 'row_id', 'expected_row'))
-        database_id = _canon_uuid(args['database_id'], 'database_id')
-        row_id = _canon_uuid(args['row_id'], 'row_id')
+    if kind == 'delete_collection_item':
+        _exact_keys(args, ('collection_id', 'expected_schema', 'item_id', 'expected_item'))
+        collection_id = _canon_uuid(args['collection_id'], 'collection_id')
+        item_id = _canon_uuid(args['item_id'], 'item_id')
         expected_schema = args['expected_schema']
-        expected_row = args['expected_row']
+        expected_item = args['expected_item']
         if not isinstance(expected_schema, str) or not STAMP_RE.fullmatch(expected_schema):
             raise ValueError('Invalid expected_schema')
-        if not isinstance(expected_row, str) or not STAMP_RE.fullmatch(expected_row):
-            raise ValueError('Invalid expected_row')
+        if not isinstance(expected_item, str) or not STAMP_RE.fullmatch(expected_item):
+            raise ValueError('Invalid expected_item')
         drow = c.execute(
-            '''SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s''',
-            (database_id, wid),
+            '''SELECT * FROM collections WHERE id=%s AND workspace_id=%s''',
+            (collection_id, wid),
         ).fetchone()
         if not drow:
-            raise HTTPException(404, 'Database not found')
-        props = databases_api._canonical_properties(c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
+            raise HTTPException(404, 'Collection not found')
+        props = property_store.canonical_properties(
+            c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
         stamp = _schema_stamp(drow, props)
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
         readable = _local_readable_ids(scope, c)
-        eff = databases_api._load_effective_row(c, wid, database_id, row_id, readable)
+        eff = collection_store.load_effective_item(c, wid, collection_id, item_id, readable)
         if not eff:
-            raise HTTPException(404, 'Row not found')
-        current_row_stamp = _row_stamp(eff, props)
-        if not hmac.compare_digest(current_row_stamp, expected_row):
+            raise HTTPException(404, 'Item not found')
+        current_item_stamp = _item_stamp(eff, props)
+        if not hmac.compare_digest(current_item_stamp, expected_item):
             raise HTTPException(409, 'proposal_stale')
         linked_nid = str(eff['note_id']) if eff.get('note_id') else None
-        before_snapshot = _row_snapshot({**dict(eff), 'values': eff['values']}, props)
-        warnings = ['permanent_row_delete']
+        before_snapshot = _item_snapshot({**dict(eff), 'values': eff['values']}, props)
+        warnings = ['removes_from_collection']
         if linked_nid:
-            warnings.append('linked_page_unchanged')
+            warnings.append('linked_document_unchanged')
+        else:
+            warnings.append('permanent_item_delete')
         preview = _base_preview(kind, workspace)
         preview.update({
-            'target_id': row_id,
-            'database': {'id': database_id, 'name': drow['name']},
+            'target_id': item_id,
+            'collection': {'id': collection_id, 'name': drow['name']},
             'before': before_snapshot,
             'after': None,
             'warnings': warnings,
         })
-        visible_values = databases_api._visible_values(
+        visible_values = rules.visible_values(
             eff['values'] if isinstance(eff['values'], dict) else {}, props,
         )
         guard = {
-            'database_id': database_id,
+            'collection_id': collection_id,
             'schema_stamp': stamp,
-            'row_stamp': current_row_stamp,
-            'row_id': row_id,
-            'db_rev': int(drow['rev']),
+            'item_stamp': current_item_stamp,
+            'item_id': item_id,
+            'collection_rev': int(drow['rev']),
             'content_rev': int(drow['content_rev']),
-            'row_rev': int(eff['rev']),
+            'item_rev': int(eff['rev']),
             'old_title': eff['title'],
             'old_icon': eff['icon'] or '',
             'old_cover': eff['cover'] or '',
@@ -1338,7 +1348,7 @@ def _upload_spec(kind: str, plan: dict):
             'target_id': guard['note_id'], 'rev': guard['expected_rev'] + 1,
             'title': guard['title'], 'body': guard['body'],
         }
-    if kind in ('create_database_row', 'update_database_row') and isinstance(plan.get('upload'), dict):
+    if kind in ('create_collection_item', 'update_collection_item') and isinstance(plan.get('upload'), dict):
         up = plan['upload']
         return {'target_id': up['target_id'], 'rev': up['rev'], 'body': up['body']}
     return None
@@ -1767,20 +1777,20 @@ def register_agent_actions(app, current, write_guard):
                                     'SELECT id FROM notes WHERE workspace_id=%s AND id=ANY(%s::uuid[]) ORDER BY id FOR UPDATE',
                                     (wid, ids),
                                 ).fetchall()
-                            elif kind in ('add_database_property', 'create_database_row'):
+                            elif kind in ('add_collection_property', 'create_collection_item'):
                                 c.execute(
-                                    'SELECT id FROM workspace_databases WHERE workspace_id=%s AND id=%s FOR UPDATE',
-                                    (wid, args['database_id']),
+                                    'SELECT id FROM collections WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                    (wid, args['collection_id']),
                                 ).fetchone()
-                            elif kind in ('update_database_row', 'delete_database_row'):
+                            elif kind in ('update_collection_item', 'delete_collection_item'):
                                 c.execute(
-                                    'SELECT id FROM workspace_databases WHERE workspace_id=%s AND id=%s FOR UPDATE',
-                                    (wid, args['database_id']),
+                                    'SELECT id FROM collections WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                    (wid, args['collection_id']),
                                 ).fetchone()
                                 c.execute(
-                                    """SELECT id FROM database_rows
-                                       WHERE workspace_id=%s AND database_id=%s AND id=%s FOR UPDATE""",
-                                    (wid, args['database_id'], args['row_id']),
+                                    """SELECT id FROM collection_items
+                                       WHERE workspace_id=%s AND collection_id=%s AND id=%s FOR UPDATE""",
+                                    (wid, args['collection_id'], args['item_id']),
                                 ).fetchone()
                             try:
                                 plan = prepare_action(c, scope, kind, args, env['new_entity_id'])
@@ -1870,32 +1880,32 @@ def register_agent_actions(app, current, write_guard):
                                 ).fetchone()
                                 if not moved:
                                     raise HTTPException(409, 'proposal_stale')
-                            elif kind == 'create_database':
+                            elif kind == 'create_collection':
                                 try:
                                     props_json = _json_dump(guard['properties'])
                                 except (TypeError, ValueError):
                                     raise HTTPException(409, 'proposal_stale') from None
-                                created_db = c.execute(
-                                    '''INSERT INTO workspace_databases(
+                                created_collection = c.execute(
+                                    '''INSERT INTO collections(
                                          id, workspace_id, name, icon, description, properties,
-                                         default_view, created_by)
+                                         fallback_view_kind, created_by)
                                        VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s) RETURNING id''',
-                                    (guard['new_database_id'], wid, guard['name'], guard['icon'],
-                                     guard['description'], props_json, guard['default_view'], uid),
+                                    (guard['new_collection_id'], wid, guard['name'], guard['icon'],
+                                     guard['description'], props_json, guard['default_view_kind'], uid),
                                 ).fetchone()
-                                if not created_db:
+                                if not created_collection:
                                     raise HTTPException(409, 'proposal_stale')
-                                databases_api._sync_property_definitions(
-                                    c, wid, guard['properties'], database_id=guard['new_database_id'],
+                                property_store.sync_property_definitions(
+                                    c, wid, guard['properties'], collection_id=guard['new_collection_id'],
                                 )
-                            elif kind == 'add_database_property':
+                            elif kind == 'add_collection_property':
                                 new_props = guard['new_properties']
                                 old_props = guard['old_properties']
                                 added_id = guard.get('property', {}).get('id') if isinstance(guard.get('property'), dict) else None
                                 if added_id:
                                     try:
-                                        databases_api._assert_fresh_property_allowed(
-                                            c, wid, added_id, database_id=guard['database_id'],
+                                        property_store.assert_fresh_property_allowed(
+                                            c, wid, added_id, collection_id=guard['collection_id'],
                                         )
                                     except HTTPException:
                                         raise HTTPException(409, 'proposal_stale') from None
@@ -1904,42 +1914,45 @@ def register_agent_actions(app, current, write_guard):
                                     old_props_json = _json_dump(old_props)
                                 except (TypeError, ValueError):
                                     raise HTTPException(409, 'proposal_stale') from None
-                                updated_db = c.execute(
-                                    '''UPDATE workspace_databases
+                                updated_collection = c.execute(
+                                    '''UPDATE collections
                                        SET properties=%s::jsonb, rev=rev+1, updated=now()
                                        WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
                                          AND properties=%s::jsonb RETURNING id''',
-                                    (new_props_json, wid, guard['database_id'], guard['db_rev'],
+                                    (new_props_json, wid, guard['collection_id'], guard['collection_rev'],
                                      guard['content_rev'], old_props_json),
                                 ).fetchone()
-                                if not updated_db:
+                                if not updated_collection:
                                     raise HTTPException(409, 'proposal_stale')
-                                databases_api._sync_property_definitions(
-                                    c, wid, new_props, previous_props=old_props, database_id=guard['database_id'],
+                                property_store.sync_property_definitions(
+                                    c, wid, new_props, previous_props=old_props,
+                                    collection_id=guard['collection_id'],
                                 )
-                            elif kind == 'create_database_row':
+                            elif kind == 'create_collection_item':
                                 pos_row = c.execute(
                                     """SELECT COALESCE(MAX(position), -1) + 1 AS next_pos
-                                       FROM database_rows WHERE database_id=%s AND workspace_id=%s""",
-                                    (guard['database_id'], wid),
+                                       FROM collection_items WHERE collection_id=%s AND workspace_id=%s""",
+                                    (guard['collection_id'], wid),
                                 ).fetchone()
                                 if int(pos_row['next_pos']) != guard['position']:
                                     raise HTTPException(409, 'proposal_stale')
-                                create_page = bool(guard.get('create_page', False))
-                                if create_page:
-                                    page_id = guard.get('note_id')
-                                    if (not isinstance(page_id, str) or page_id == guard['row_id']
+                                create_document = bool(guard.get('create_document', False))
+                                if cover_rules.is_cover_handle(guard.get('cover') or ''):
+                                    cover_store.verify_copyable(c, scope, wid, guard['cover'])
+                                if create_document:
+                                    document_id = guard.get('note_id')
+                                    if (not isinstance(document_id, str) or document_id == guard['item_id']
                                             or not uploaded_key or len(uploads) != 1):
                                         raise HTTPException(409, 'proposal_stale')
                                     if c.execute(
                                         'SELECT 1 FROM notes WHERE id=%s LIMIT 1',
-                                        (page_id,),
+                                        (document_id,),
                                     ).fetchone():
                                         raise HTTPException(409, 'proposal_stale')
                                     try:
                                         store.commit_uploaded_note(
                                             guard['title'], guard['summary_body'], uploaded_key,
-                                            connection=c, new_note_id=page_id, acquire_lock=False,
+                                            connection=c, new_note_id=document_id, acquire_lock=False,
                                             stamp_scope=False, scope=scope,
                                         )
                                     except RuntimeError as exc:
@@ -1949,45 +1962,49 @@ def register_agent_actions(app, current, write_guard):
                                     except LookupError:
                                         raise HTTPException(404, 'Note not found or outside permitted scope') from None
                                     if guard.get('icon') or guard.get('cover'):
-                                        databases_api._apply_note_metadata(
-                                            c, wid, page_id, guard['icon'], guard['cover'],
+                                        property_store.apply_note_metadata(
+                                            c, wid, document_id, guard['icon'], guard['cover'],
                                         )
-                                    created_row = c.execute(
-                                        """INSERT INTO database_rows(
-                                             id, database_id, workspace_id, note_id, title, icon, cover, values, position, rev)
+                                    created_item = c.execute(
+                                        """INSERT INTO collection_items(
+                                             id, collection_id, workspace_id, note_id, title, icon, cover, values, position, rev)
                                            VALUES(%s,%s,%s,%s,%s,%s,%s,'{}'::jsonb,%s,1) RETURNING id""",
-                                        (guard['row_id'], guard['database_id'], wid, page_id, guard['title'],
-                                         guard['icon'], guard['cover'], guard['position']),
+                                        (guard['item_id'], guard['collection_id'], wid, document_id,
+                                         guard['title'], guard['icon'], guard['cover'], guard['position']),
                                     ).fetchone()
-                                    if not created_row:
+                                    if not created_item:
                                         raise HTTPException(409, 'proposal_stale')
                                     if guard.get('values'):
-                                        databases_api._upsert_note_properties(c, wid, page_id, guard['values'])
+                                        property_store.upsert_note_properties(
+                                            c, wid, document_id, guard['values'])
                                 else:
                                     try:
                                         vals_json = _json_dump(guard['values'])
                                     except (TypeError, ValueError):
                                         raise HTTPException(409, 'proposal_stale') from None
-                                    created_row = c.execute(
-                                        """INSERT INTO database_rows(
-                                             id, database_id, workspace_id, title, icon, cover, values, position, rev)
+                                    created_item = c.execute(
+                                        """INSERT INTO collection_items(
+                                             id, collection_id, workspace_id, title, icon, cover, values, position, rev)
                                            VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s,1) RETURNING id""",
-                                        (guard['row_id'], guard['database_id'], wid, guard['title'],
+                                        (guard['item_id'], guard['collection_id'], wid, guard['title'],
                                          guard['icon'], guard['cover'], vals_json, guard['position']),
                                     ).fetchone()
-                                    if not created_row:
+                                    if not created_item:
                                         raise HTTPException(409, 'proposal_stale')
                                 touched = c.execute(
-                                    """UPDATE workspace_databases
+                                    """UPDATE collections
                                        SET content_rev=content_rev+1, updated=now()
                                        WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
                                        RETURNING id""",
-                                    (wid, guard['database_id'], guard['db_rev'], guard['content_rev']),
+                                    (wid, guard['collection_id'], guard['collection_rev'], guard['content_rev']),
                                 ).fetchone()
                                 if not touched:
                                     raise HTTPException(409, 'proposal_stale')
-                            elif kind == 'update_database_row':
+                            elif kind == 'update_collection_item':
                                 c.execute("SELECT set_config('graphstead.skip_note_db_bump','on',true)")
+                                if (guard.get('cover') != guard.get('old_cover')
+                                        and cover_rules.is_cover_handle(guard.get('cover') or '')):
+                                    cover_store.verify_copyable(c, scope, wid, guard['cover'])
                                 linked_nid = guard.get('old_note_id')
                                 if linked_nid:
                                     lnote = c.execute(
@@ -1996,7 +2013,7 @@ def register_agent_actions(app, current, write_guard):
                                         (linked_nid, wid),
                                     ).fetchone()
                                     if not lnote:
-                                        raise HTTPException(404, 'Row not found')
+                                        raise HTTPException(404, 'Item not found')
                                     if locked_spec is not None:
                                         try:
                                             store.commit_uploaded_note(
@@ -2011,7 +2028,7 @@ def register_agent_actions(app, current, write_guard):
                                                 raise HTTPException(409, 'collaboration_required') from None
                                             raise HTTPException(409, 'proposal_stale') from None
                                         except LookupError:
-                                            raise HTTPException(404, 'Row not found') from None
+                                            raise HTTPException(404, 'Item not found') from None
                                         except ValueError:
                                             raise HTTPException(409, 'proposal_stale') from None
                                     if guard.get('icon_changed') or guard.get('cover_changed'):
@@ -2021,24 +2038,24 @@ def register_agent_actions(app, current, write_guard):
                                         )
                                     props_changed = False
                                     if guard.get('note_changes'):
-                                        _p, _r, props_changed = databases_api._upsert_note_properties(
+                                        _p, _r, props_changed = property_store.upsert_note_properties(
                                             c, wid, linked_nid, guard['note_changes'],
                                         )
                                     if (locked_spec is not None or guard.get('icon_changed')
                                             or guard.get('cover_changed') or props_changed):
-                                        databases_api._bump_linked_db_content_revs(
-                                            c, wid, linked_nid, exclude_db_id=guard['database_id'],
+                                        property_store.bump_linked_collection_content_revs(
+                                            c, wid, linked_nid, exclude_collection_id=guard['collection_id'],
                                         )
                                     raw_row = c.execute(
-                                        'SELECT values FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s',
-                                        (guard['row_id'], guard['database_id'], wid),
+                                        'SELECT values FROM collection_items WHERE id=%s AND collection_id=%s AND workspace_id=%s',
+                                        (guard['item_id'], guard['collection_id'], wid),
                                     ).fetchone()
                                     row_values = raw_row['values'] if raw_row else {}
                                     vals_json = _json_dump(row_values if isinstance(row_values, dict) else {})
                                 else:
                                     raw_row = c.execute(
-                                        'SELECT values FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s FOR UPDATE',
-                                        (guard['row_id'], guard['database_id'], wid),
+                                        'SELECT values FROM collection_items WHERE id=%s AND collection_id=%s AND workspace_id=%s FOR UPDATE',
+                                        (guard['item_id'], guard['collection_id'], wid),
                                     ).fetchone()
                                     row_values = dict(raw_row['values']) if raw_row and isinstance(raw_row['values'], dict) else {}
                                     for change_pid, value in (guard.get('value_changes') or {}).items():
@@ -2050,41 +2067,44 @@ def register_agent_actions(app, current, write_guard):
                                         vals_json = _json_dump(row_values)
                                     except (TypeError, ValueError):
                                         raise HTTPException(409, 'proposal_stale') from None
-                                updated_row = c.execute(
-                                    '''UPDATE database_rows
+                                updated_item = c.execute(
+                                    '''UPDATE collection_items
                                        SET title=%s, icon=%s, cover=%s, values=%s::jsonb,
                                            rev=rev+1, updated=now()
-                                       WHERE id=%s AND database_id=%s AND workspace_id=%s AND rev=%s
+                                       WHERE id=%s AND collection_id=%s AND workspace_id=%s AND rev=%s
                                        RETURNING id''',
                                     (guard['title'], guard['icon'], guard['cover'], vals_json,
-                                     guard['row_id'], guard['database_id'], wid, guard['row_rev']),
+                                     guard['item_id'], guard['collection_id'], wid, guard['item_rev']),
                                 ).fetchone()
-                                if not updated_row:
+                                if not updated_item:
                                     raise HTTPException(409, 'proposal_stale')
                                 touched = c.execute(
-                                    '''UPDATE workspace_databases
+                                    '''UPDATE collections
                                        SET content_rev=content_rev+1, updated=now()
                                        WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
                                        RETURNING id''',
-                                    (wid, guard['database_id'], guard['db_rev'], guard['content_rev']),
+                                    (wid, guard['collection_id'], guard['collection_rev'], guard['content_rev']),
                                 ).fetchone()
                                 if not touched:
                                     raise HTTPException(409, 'proposal_stale')
-                            elif kind == 'delete_database_row':
-                                deleted_row = c.execute(
-                                    """DELETE FROM database_rows
-                                       WHERE id=%s AND database_id=%s AND workspace_id=%s AND rev=%s
+                                if (guard.get('cover') != guard.get('old_cover')
+                                        and cover_rules.is_cover_handle(guard.get('old_cover') or '')):
+                                    cover_store.touch_release(c, wid, guard['old_cover'])
+                            elif kind == 'delete_collection_item':
+                                deleted_item = c.execute(
+                                    """DELETE FROM collection_items
+                                       WHERE id=%s AND collection_id=%s AND workspace_id=%s AND rev=%s
                                        RETURNING id""",
-                                    (guard['row_id'], guard['database_id'], wid, guard['row_rev']),
+                                    (guard['item_id'], guard['collection_id'], wid, guard['item_rev']),
                                 ).fetchone()
-                                if not deleted_row:
+                                if not deleted_item:
                                     raise HTTPException(409, 'proposal_stale')
                                 touched = c.execute(
-                                    """UPDATE workspace_databases
+                                    """UPDATE collections
                                        SET content_rev=content_rev+1, updated=now()
                                        WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
                                        RETURNING id""",
-                                    (wid, guard['database_id'], guard['db_rev'], guard['content_rev']),
+                                    (wid, guard['collection_id'], guard['collection_rev'], guard['content_rev']),
                                 ).fetchone()
                                 if not touched:
                                     raise HTTPException(409, 'proposal_stale')

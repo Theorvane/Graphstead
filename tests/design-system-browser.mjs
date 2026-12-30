@@ -39,7 +39,8 @@ const overflow = () => { const main = document.querySelector("#main .scroll"); r
 
 const report = [];
 await Promise.all([[1440, 900], [390, 844]].flatMap(([width, height]) => ["light", "dark"].map(async (theme) => {
-  const page = await browser.newPage({ viewport: { width, height }, colorScheme: theme });
+  const page = await browser.newPage({ viewport: { width, height }, colorScheme: theme, locale: "en-US" });
+  await page.addInitScript(() => localStorage.setItem("graphstead-lang", "en"));
   const errors = [];
   page.on("pageerror", (error) => errors.push(error.message));
   page.on("dialog", (dialog) => { errors.push(`Unexpected dialog: ${dialog.message()}`); dialog.dismiss(); });
@@ -52,7 +53,7 @@ await Promise.all([[1440, 900], [390, 844]].flatMap(([width, height]) => ["light
     check(`${name} ${label} has no horizontal overflow`, await page.evaluate(overflow) <= 0);
   };
   const openDesign = async () => {
-    if (mobile) await page.click('[aria-label="Toggle sidebar"]');
+    if (mobile) await page.click('[data-sidebar-toggle="true"]');
     await page.locator(`${mobile ? ".drawer" : "#side"} .account:visible`).first().click();
     await page.locator('.pop.account-menu [role="menuitem"]').filter({ hasText: "Settings" }).click();
     await page.waitForSelector(".settings-dlg");
@@ -63,7 +64,7 @@ await Promise.all([[1440, 900], [390, 844]].flatMap(([width, height]) => ["light
     await page.waitForSelector(".ds");
   };
   await page.goto(`${origin}/?note=${note}`);
-  await page.waitForSelector(".blk [data-block-body]");
+  await page.waitForSelector("#blocks");
   await page.waitForTimeout(400);
   await sweep("workspace");
   check(`${name} no direct footer design action`, await page.locator('.nav footer button:has-text("Design system")').count() === 0);
@@ -80,7 +81,7 @@ await Promise.all([[1440, 900], [390, 844]].flatMap(([width, height]) => ["light
   await page.getByRole("button", { name: "Back to page" }).click();
   check(`${name} unsaved title survives`, await page.inputValue("#note-title") === draft);
   await openDesign();
-  if (mobile) await page.click('[aria-label="Toggle sidebar"]');
+  if (mobile) await page.click('[data-sidebar-toggle="true"]');
   await page.locator(`${mobile ? ".drawer" : "#side"} .doc[data-note-id="${note}"] .page-name`).click();
   check(`${name} reselecting the open page keeps edits`, await page.inputValue("#note-title") === draft);
   await openDesign();
@@ -95,7 +96,7 @@ await Promise.all([[1440, 900], [390, 844]].flatMap(([width, height]) => ["light
     }
     await sweep(label);
   }
-  for (const view of ["Board", "List"]) { await tab(view).click(); await sweep(`database ${view}`); }
+  for (const view of ["Board", "List"]) { await tab(view).click(); await sweep(`collection ${view}`); }
   await tab("Themes").focus();
   await page.keyboard.press("ArrowRight");
   // Radix moves roving focus in a timeout, so wait for the state rather than sampling it.

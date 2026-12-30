@@ -1,5 +1,17 @@
-import { databaseRequests } from "./database-requests";
-import { ContentIcon, databaseIcon } from "./content-icon";
+import { collectionRequests } from "../application/collection-requests";
+import { ContentIcon, collectionIcon } from "./content-icon";
+import type { Collection } from "../contracts/collections";
+import type { CoverResolveEntry, CoverTarget } from "../contracts/covers";
+import { createCollectionsClient } from "../adapters/web/collections-client";
+import { createCoversClient } from "../adapters/web/covers-client";
+import { createPropertiesClient } from "../adapters/web/properties-client";
+import {
+  coverRequestGuard,
+  coverTargetKey,
+  freshCoverRequestId,
+  resolveCoverEntries,
+} from "../application/cover-requests";
+import { coverErrorKey, isCoverHandle } from "../domain/cover";
 import * as MD from "../domain/markdown";
 import {
   accessFailure,
@@ -15,8 +27,6 @@ import type {
   Backlink,
   Citation,
   ClientFactory,
-  DatabaseDetail,
-  DatabaseSummary,
   EditorDocument,
   Graph,
   InstalledPlugin,
@@ -57,9 +67,11 @@ import { CommandPalettePanel, type PaletteCommand } from "./command-palette";
 import { PluginMarketplacePanel } from "./plugin-marketplace";
 import { AgentPanel, AgentSettingsSection, useAgentChat } from "./agent-panel";
 import { useChatSessions } from "./use-chat-sessions";
-import { CreateDatabasePanel, DatabaseView, type RowPageOrigin } from "./database-view";
-import { NotePropertiesBar } from "./note-properties";
-import { subscribeWorkspaceSync } from "./database-model";
+import { CollectionSidebar } from "./collections/collection-sidebar";
+import { CollectionWorkspace } from "./collections/collection-workspace";
+import { CreateCollectionPanel } from "./collections/create-collection";
+import { NotePropertiesStrip } from "./properties/note-properties-strip";
+import { subscribeWorkspaceSync } from "../adapters/web/workspace-sync";
 import {
   BUILTIN_TEMPLATES,
   buildStructuredRagPrompt,
@@ -70,7 +82,8 @@ import {
 } from "./plugin-runtime";
 import { WorkspaceSwitcher } from "./workspace-switcher";
 import { MovePagePanel } from "./move-page-modal";
-import { IconPickerMenu, PageCoverBanner } from "./page-cover";
+import { CoverPicker, type CoverApplyResult } from "./cover-picker";
+import { IconPickerMenu, PageCoverBanner, type ResolvedPageCover } from "./page-cover";
 import { DesignSystem, useThemePreset } from "./design-system";
 import { SubpageStrip, WikiLinkPickerPanel } from "./wikilink-picker";
 import { AdminAuthSection, McpTokensSection } from "./admin-mcp-sections";
@@ -391,6 +404,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [activeShareToken, setActiveShareToken] = useState<string | null>(() =>
       readShareTokenFromLocation(),
     ),
+    [draftNonce, setDraftNonce] = useState<string | null>(null),
+    [pageCoverPickerOpen, setPageCoverPickerOpen] = useState(false),
+    [pageCoverResolved, setPageCoverResolved] = useState<{
+      key: string;
+      entry: CoverResolveEntry;
+    } | null>(null),
     [pendingInviteToken, setPendingInviteToken] = useState<string | null>(null),
     [workspaceRole, setWorkspaceRole] = useState<"owner" | "editor" | "viewer" | null>(null),
     [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>([]),
@@ -430,17 +449,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       tab: "members" | "groups";
       serial: number;
     } | null>(null),
-    [databases, setDatabases] = useState<DatabaseSummary[]>([]),
-    [databasesError, setDatabasesError] = useState<string | null>(null),
-    [databaseCursor, setDatabaseCursor] = useState<{
+    [collections, setCollections] = useState<Collection[]>([]),
+    [collectionsError, setCollectionsError] = useState<string | null>(null),
+    [collectionCursor, setCollectionCursor] = useState<{
       seq: number;
       offset: number;
-      unconfirmed: ReadonlySet<string>;
     } | null>(null),
-    [databasesLoading, setDatabasesLoading] = useState(false),
-    [activeDatabase, setActiveDatabase] = useState<DatabaseDetail | null>(null),
-    [dbEntryView, setDbEntryView] = useState<{ viewId?: string | null; q?: string }>({}),
-    [createDbOpen, setCreateDbOpen] = useState(false),
+    [collectionsLoading, setCollectionsLoading] = useState(false),
+    [activeCollection, setActiveCollection] = useState<Collection | null>(null),
+    [collectionEntryView, setCollectionEntryView] = useState<{
+      viewId?: string | null;
+      q?: string;
+    }>({}),
+    [createCollectionOpen, setCreateCollectionOpen] = useState(false),
     [agentTrigger, setAgentTrigger] = useState<{
       seq: number;
       action: AgentActionType;
@@ -597,14 +618,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     toastTimer = useRef<number | undefined>(undefined),
     history = useRef(emptyHistory()),
     titleFocus = useRef(false),
+    draftNonceRef = useRef<string | null>(null),
+    pageCoverGuardRef = useRef<ReturnType<typeof coverRequestGuard> | null>(null),
     csrfRef = useRef(csrf),
     workspaceIdRef = useRef(workspaceId),
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
     notesRefreshSeq = useRef(0),
-    dbListSeq = useRef(0),
-    dbReplacementPending = useRef(false),
-    pendingDatabaseIds = useRef(new Set<string>()),
+    collectionListSeq = useRef(0),
+    selectionReplacementPending = useRef(false),
+    pendingCollectionIds = useRef(new Set<string>()),
     source = useRef<HTMLTextAreaElement>(null),
     canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
@@ -617,6 +640,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     } | null>(null);
   csrfRef.current = csrf;
   workspaceIdRef.current = workspaceId;
+  draftNonceRef.current = draftNonce;
   shareOpenRef.current = shareOpen;
   state.current = { note, raw, dirty };
   modeRef.current = mode;
@@ -638,6 +662,81 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       },
     });
   const api = client.current;
+  const collectionsClient = useMemo(() => createCollectionsClient(api), [api]);
+  const propertiesClient = useMemo(() => createPropertiesClient(api), [api]);
+  const coversClient = useMemo(() => createCoversClient(api), [api]);
+  if (!pageCoverGuardRef.current) pageCoverGuardRef.current = coverRequestGuard();
+  function clearDraftNonce() {
+    draftNonceRef.current = null;
+    setDraftNonce(null);
+  }
+  function ensureDraftNonce(): string {
+    if (draftNonceRef.current) return draftNonceRef.current;
+    const nonce = freshCoverRequestId();
+    draftNonceRef.current = nonce;
+    setDraftNonce(nonce);
+    return nonce;
+  }
+  const pageCoverTarget: CoverTarget | null = !note
+    ? null
+    : note.id
+      ? { kind: "note", id: note.id }
+      : draftNonce
+        ? { kind: "draft", nonce: draftNonce }
+        : null;
+  const pageCoverTargetKey = pageCoverTarget ? coverTargetKey(pageCoverTarget) : "";
+  const matchingPageCover: ResolvedPageCover | null =
+    note &&
+    pageCoverResolved &&
+    pageCoverResolved.key === pageCoverTargetKey &&
+    pageCoverResolved.entry.cover === note.cover
+      ? {
+          cover: pageCoverResolved.entry.cover,
+          credit: pageCoverResolved.entry.credit,
+          media: pageCoverResolved.entry.media,
+          width: pageCoverResolved.entry.width,
+          height: pageCoverResolved.entry.height,
+        }
+      : null;
+  useEffect(() => {
+    const guard = pageCoverGuardRef.current;
+    if (!guard) return;
+    if (!csrf || activeShareToken || !note || !isCoverHandle(note.cover) || !pageCoverTarget) {
+      guard.cancel();
+      setPageCoverResolved(null);
+      return;
+    }
+    const cover = note.cover;
+    const key = pageCoverTargetKey;
+    const target = pageCoverTarget;
+    const epoch = contextEpoch.current;
+    const ws = workspaceIdRef.current;
+    const { signal, isCurrent } = guard.start();
+    void resolveCoverEntries(coversClient, [{ target, cover }], signal, isCurrent)
+      .then((entries) => {
+        if (!isCurrent()) return;
+        if (epoch !== contextEpoch.current || ws !== workspaceIdRef.current) return;
+        const entry = entries.find((item) => item.cover === cover) ?? null;
+        setPageCoverResolved(entry ? { key, entry } : null);
+      })
+      .catch(() => {
+        if (isCurrent()) setPageCoverResolved(null);
+      });
+    return () => guard.cancel();
+  }, [
+    csrf,
+    activeShareToken,
+    note?.id,
+    note?.cover,
+    pageCoverTargetKey,
+    workspaceId,
+    clearEpochNum,
+    coversClient,
+  ]);
+  useEffect(() => {
+    setPageCoverPickerOpen(false);
+    setPageCoverResolved(null);
+  }, [workspaceId]);
   const agentChat = useAgentChat();
   const chatSessions = useChatSessions({
     api,
@@ -776,6 +875,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   });
   const pinned = useMemo(() => new Set(nav.prefs.pinned_note_ids), [nav.prefs.pinned_note_ids]);
   function clearContext() {
+    clearDraftNonce();
+    setPageCoverPickerOpen(false);
+    setPageCoverResolved(null);
+    pageCoverGuardRef.current?.cancel();
     setTrashOpen(false);
     setShareOpen(false);
     setRecentAllOpen(false);
@@ -808,7 +911,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setClosedPages(new Set());
     contextEpoch.current++;
     clearEpoch.current++;
-    pendingDatabaseIds.current.clear();
+    pendingCollectionIds.current.clear();
     notesRefreshSeq.current++;
     setNotesRefreshBusy(false);
     setNotesRefreshError(null);
@@ -826,14 +929,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setBacklinks([]);
     setUnlinkedMentions([]);
     setSessionTabs(emptySessionTabs());
-    setDatabases([]);
-    setDatabasesError(null);
-    setDatabaseCursor(null);
-    dbReplacementPending.current = false;
-    setDatabasesLoading(false);
-    setActiveDatabase(null);
-    setDbEntryView({});
-    setCreateDbOpen(false);
+    setCollections([]);
+    setCollectionsError(null);
+    setCollectionCursor(null);
+    selectionReplacementPending.current = false;
+    setCollectionsLoading(false);
+    setActiveCollection(null);
+    setCollectionEntryView({});
+    setCreateCollectionOpen(false);
     setNavHistory({ stack: [], index: -1 });
     setAnnotations(null);
     setStatus(null);
@@ -844,70 +947,46 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     jump.current = null;
     history.current = emptyHistory();
   }
-  async function fetchDatabasePage(wsId: string, offset: number, language: Language) {
-    const headers: Record<string, string> = {};
-    if (wsId) headers["X-Workspace-Id"] = wsId;
-    const res = await fetch(`/api/databases?limit=100&offset=${offset}&lang=${language}`, {
-      headers,
-    });
-    if (!res.ok) {
-      let detail = "";
-      try {
-        const payload = (await res.json()) as { detail?: unknown; error?: unknown };
-        const value = payload?.detail ?? payload?.error;
-        if (typeof value === "string") detail = value;
-      } catch {}
-      throw new Error(detail || `HTTP ${res.status}`);
-    }
-    const items = (await res.json()) as DatabaseSummary[];
-    const hasMore = res.headers.get("X-Databases-Has-More") === "true";
-    const next = Number(res.headers.get("X-Databases-Next-Offset") ?? offset + items.length);
-    return { items, hasMore, nextOffset: Number.isFinite(next) ? next : offset + items.length };
-  }
-  async function loadDatabases(cursor: typeof databaseCursor = null) {
+  async function loadCollections(cursor: typeof collectionCursor = null) {
     const wsId = workspaceIdRef.current;
     const epoch = clearEpoch.current;
-    // Only a replacement starts a generation. An append belongs to the displayed page.
-    if (cursor && (!wsId || databasesLoading || cursor.seq !== dbListSeq.current)) return;
-    const seq = cursor?.seq ?? ++dbListSeq.current;
+    if (cursor && (!wsId || collectionsLoading || cursor.seq !== collectionListSeq.current)) return;
+    const seq = cursor?.seq ?? ++collectionListSeq.current;
     const current = () =>
-      seq === dbListSeq.current && epoch === clearEpoch.current && wsId === workspaceIdRef.current;
-    // Only a pass started after a create can establish its absence.
-    const pending = cursor?.unconfirmed ?? new Set(pendingDatabaseIds.current);
-    const isPending = (item: DatabaseSummary) => item.workspace_id === wsId && pending.has(item.id);
-    if (!cursor) dbReplacementPending.current = true;
-    setDatabasesLoading(true);
+      seq === collectionListSeq.current &&
+      epoch === clearEpoch.current &&
+      wsId === workspaceIdRef.current;
+    if (!cursor) selectionReplacementPending.current = true;
+    setCollectionsLoading(true);
     try {
-      const page = await fetchDatabasePage(wsId ?? "", cursor?.offset ?? 0, currentLanguage());
-      if (!current()) return;
-      const unconfirmed = new Set(pending);
-      for (const item of page.items) {
-        unconfirmed.delete(item.id);
-        pendingDatabaseIds.current.delete(item.id);
-      }
-      if (!page.hasMore) {
-        for (const id of unconfirmed) pendingDatabaseIds.current.delete(id);
-      }
-      setDatabases((list) => {
-        const retained = list.filter((item) =>
-          isPending(item) ? page.hasMore && unconfirmed.has(item.id) : cursor !== null,
-        );
-        const seen = new Set(retained.map((item) => item.id));
-        return [...retained, ...page.items.filter((item) => !seen.has(item.id))];
+      const page = await collectionsClient.list({
+        limit: 100,
+        offset: cursor?.offset ?? 0,
+        lang: currentLanguage(),
       });
-      setDatabasesError(null);
-      setDatabaseCursor(page.hasMore ? { seq, offset: page.nextOffset, unconfirmed } : null);
+      if (!current()) return;
+      const items = Array.isArray(page.collections) ? page.collections : [];
+      setCollections((list) => {
+        const retained = cursor !== null ? list : [];
+        const seen = new Set(retained.map((item) => item.id));
+        return [...retained, ...items.filter((item) => !seen.has(item.id))];
+      });
+      setCollectionsError(null);
+      setCollectionCursor(
+        page.has_more && typeof page.next_offset === "number"
+          ? { seq, offset: page.next_offset }
+          : null,
+      );
     } catch (err) {
       if (!current()) return;
       if (!cursor) {
-        setDatabases((list) => list.filter(isPending));
-        setDatabaseCursor(null);
+        setCollectionCursor(null);
       }
-      setDatabasesError(formatError(err));
+      setCollectionsError(formatError(err));
     } finally {
       if (current()) {
-        if (!cursor) dbReplacementPending.current = false;
-        setDatabasesLoading(false);
+        if (!cursor) selectionReplacementPending.current = false;
+        setCollectionsLoading(false);
       }
     }
   }
@@ -932,7 +1011,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   syncRefreshRef.current = () => {
     if (!workspaceIdRef.current) return;
     void refreshNotes().catch(() => {});
-    void loadDatabases();
+    void loadCollections();
+    void reloadActiveCollection().catch(() => {});
   };
   useEffect(() => {
     if (!csrf) return;
@@ -974,35 +1054,35 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       api("/workspaces").catch(() => [] as WorkspaceSummary[]),
       api("/shared-notes").catch(() => [] as SharedNoteSummary[]),
       api<InstalledPlugin[]>("/plugins/installed").catch(() => [] as InstalledPlugin[]),
-      loadDatabases(),
+      loadCollections(),
     ]);
     const { notes, status, policy, jev } = core;
     if (epoch !== clearEpoch.current) return;
     const active = wsList.find((w) => w.id === requestedWsId) ?? wsList[0];
     if (active && requestedWsId !== null && active.id !== requestedWsId) {
-      // Membership fallback changed workspace: purge every database surface and abort
-      // in-flight database work before refetching under the new workspace.
+      // Membership fallback changed workspace: purge every collection surface and abort
+      // in-flight collection work before refetching under the new workspace.
       workspaceIdRef.current = active.id;
       setWorkspaceId(active.id);
       setWorkspaceRole(active.role);
       setWorkspaces(wsList);
       setNotes([]);
       setSharedNotes([]);
-      setDatabases([]);
-      setDatabasesError(null);
-      setDatabaseCursor(null);
-      setDatabasesLoading(false);
-      setActiveDatabase(null);
-      setDbEntryView({});
-      setCreateDbOpen(false);
+      setCollections([]);
+      setCollectionsError(null);
+      setCollectionCursor(null);
+      setCollectionsLoading(false);
+      setActiveCollection(null);
+      setCollectionEntryView({});
+      setCreateCollectionOpen(false);
       contextEpoch.current++;
       clearEpoch.current++;
-      pendingDatabaseIds.current.clear();
+      pendingCollectionIds.current.clear();
       notesRefreshSeq.current++;
       setNotesRefreshBusy(false);
       setNotesRefreshError(null);
       setClearEpochNum((n) => n + 1);
-      setView((current) => (current === "database" ? "doc" : current));
+      setView((current) => (current === "collection" ? "doc" : current));
       setSessionTabs(emptySessionTabs());
       try {
         localStorage.setItem("graphstead-workspace", active.id);
@@ -1229,27 +1309,104 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     }
     notify(t("share.inviteAcceptedToast"));
   }
-  async function updateMeta(patch: { icon?: string; cover?: string }) {
-    if (!note) return;
-    setNote((current) => (current ? { ...current, ...patch } : current));
-    if (!note.id) {
+  function coverMetaMessage(error: unknown): string {
+    const code = error instanceof Error ? error.message : "";
+    const key = coverErrorKey(code);
+    if (key) return String(t(key as never));
+    return formatError(error);
+  }
+  async function updateMeta(patch: { icon?: string; cover?: string }): Promise<CoverApplyResult> {
+    const currentNote = state.current.note;
+    if (!currentNote) return { ok: false, message: t("errors.requestFailed") };
+    const previousIcon = currentNote.icon ?? "";
+    const previousCover = currentNote.cover ?? "";
+    const hasCoverPatch = patch.cover !== undefined;
+    if (!currentNote.id) {
+      setNote((current) => (current ? { ...current, ...patch } : current));
       setDirty(true);
-      return;
+      return { ok: true };
     }
-    const saved = await api<{ id: string; icon: string; cover: string }>(`/notes/${note.id}/meta`, {
-      method: "PUT",
-      body: patch,
-    });
-    setNote((current) =>
-      current && current.id === saved.id
-        ? { ...current, icon: saved.icon, cover: saved.cover }
-        : current,
-    );
-    setNotes((list) =>
-      list.map((item) =>
-        item.id === saved.id ? { ...item, icon: saved.icon, cover: saved.cover } : item,
-      ),
-    );
+    const nid = currentNote.id;
+    const epoch = contextEpoch.current;
+    const ws = workspaceIdRef.current;
+    const body: Record<string, unknown> = { ...patch };
+    if (hasCoverPatch) body.expected_cover = previousCover;
+    if (draftNonceRef.current) body.draft_nonce = draftNonceRef.current;
+    setNote((current) => (current && current.id === nid ? { ...current, ...patch } : current));
+    try {
+      const saved = await api<{ id: string; icon: string; cover: string }>(`/notes/${nid}/meta`, {
+        method: "PUT",
+        body,
+      });
+      if (
+        epoch !== contextEpoch.current ||
+        ws !== workspaceIdRef.current ||
+        state.current.note?.id !== nid
+      ) {
+        return { ok: true };
+      }
+      setNote((current) =>
+        current && current.id === saved.id
+          ? { ...current, icon: saved.icon, cover: saved.cover }
+          : current,
+      );
+      setNotes((list) =>
+        list.map((item) =>
+          item.id === saved.id ? { ...item, icon: saved.icon, cover: saved.cover } : item,
+        ),
+      );
+      if (draftNonceRef.current) clearDraftNonce();
+      return { ok: true };
+    } catch (error) {
+      const message = coverMetaMessage(error);
+      setNote((current) =>
+        current && current.id === nid
+          ? { ...current, icon: previousIcon, cover: previousCover }
+          : current,
+      );
+      const status =
+        error && typeof error === "object" && "status" in error
+          ? Number((error as { status?: unknown }).status)
+          : 0;
+      const code = error instanceof Error ? error.message : "";
+      if (status === 409 && code === "cover_changed") {
+        try {
+          const fresh = await api<Note>(`/notes/${nid}`);
+          if (
+            epoch === contextEpoch.current &&
+            ws === workspaceIdRef.current &&
+            state.current.note?.id === nid
+          ) {
+            setNote((current) =>
+              current && current.id === nid
+                ? { ...current, icon: fresh.icon, cover: fresh.cover }
+                : current,
+            );
+            setNotes((list) =>
+              list.map((item) =>
+                item.id === fresh.id ? { ...item, icon: fresh.icon, cover: fresh.cover } : item,
+              ),
+            );
+          }
+        } catch {}
+      }
+      notify(message);
+      return { ok: false, message };
+    }
+  }
+  async function applyPageCover(cover: string): Promise<CoverApplyResult> {
+    if (!state.current.note) return { ok: false, message: t("errors.requestFailed") };
+    return updateMeta({ cover });
+  }
+  async function removePageCover(): Promise<CoverApplyResult> {
+    if (!state.current.note) return { ok: false, message: t("errors.requestFailed") };
+    return updateMeta({ cover: "" });
+  }
+  function openPageCoverPicker() {
+    const current = state.current.note;
+    if (!current) return;
+    if (!current.id) ensureDraftNonce();
+    setPageCoverPickerOpen(true);
   }
   async function duplicatePage(targetId: string) {
     if (mutationInFlightRef.current) return;
@@ -1501,12 +1658,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       anchor,
       revision,
       fromHistory = false,
-      rowPageOrigin,
     }: {
       anchor?: string | null;
       revision?: number;
       fromHistory?: boolean;
-      rowPageOrigin?: RowPageOrigin;
     } = {},
   ): Promise<boolean> {
     const previousRaw = state.current.raw,
@@ -1517,8 +1672,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     )
       return false;
     const epoch = ++contextEpoch.current;
-    // The row action now owns this note attempt, including any load error.
-    if (rowPageOrigin) rowPageOrigin.epoch = epoch;
     try {
       const [n, g, b, a] = await Promise.all([
         api<Note>("/notes/" + id),
@@ -1527,10 +1680,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         api<Annotations>("/notes/" + id + "/annotations"),
       ]);
       if (epoch !== contextEpoch.current) return false;
-      if (rowPageOrigin && !isRowPageOriginCurrent(rowPageOrigin)) return false;
       manualNavDone.current = true;
       clearHistoryUrl(n.id);
       setHistoryTarget(null);
+      setPageCoverPickerOpen(false);
+      clearDraftNonce();
       setNote(n);
       setSessionTabs((prev) => openSessionTab(prev, n.id));
       const isLocalOpen = n.workspace_id
@@ -1686,10 +1840,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           : current,
       );
       if (!s.note.id && (s.note.icon || s.note.cover)) {
+        const metaBody: Record<string, unknown> = {
+          icon: s.note.icon,
+          cover: s.note.cover,
+          expected_cover: "",
+        };
+        const nonce = draftNonceRef.current;
+        if (nonce) metaBody.draft_nonce = nonce;
         await api(`/notes/${saved.id}/meta`, {
           method: "PUT",
-          body: { icon: s.note.icon, cover: s.note.cover },
+          body: metaBody,
         });
+        if (nonce) clearDraftNonce();
       }
       if (canClearDirty(state.current, sent)) setDirty(false);
       setConflict(false);
@@ -1726,6 +1888,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     if ((state.current.dirty || flushed !== previousRaw) && !confirm(t("dialogs.discardBeforeNew")))
       return false;
     contextEpoch.current++;
+    setPageCoverPickerOpen(false);
+    clearDraftNonce();
+    setPageCoverResolved(null);
     setNote({ id: null, parent_id: parentId, title, rev: 0, indexed: 0 });
     setRawState("");
     setDirty(!!title);
@@ -1875,7 +2040,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           !paletteOpen &&
           !moveTarget &&
           !marketplaceOpen &&
-          !createDbOpen &&
+          !createCollectionOpen &&
           !wikiLinkOpen &&
           !e.repeat &&
           note?.id &&
@@ -1948,7 +2113,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       }
       if (mod && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        if (view === "database" || targetEl?.closest(".db-shell")) return;
+        if (view === "collection" || targetEl?.closest(".col-shell")) return;
         safe(save)();
       }
       if (
@@ -1994,7 +2159,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     paletteOpen,
     moveTarget,
     marketplaceOpen,
-    createDbOpen,
+    createCollectionOpen,
     wikiLinkOpen,
     workspaceRole,
     visibleNotes,
@@ -3069,79 +3234,64 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setAgentTrigger((prev) => ({ seq: (prev?.seq || 0) + 1, action, prompt: promptText }));
   }
 
-  const [beginDbRequest] = useState(databaseRequests);
-  const currentDb = useRef<string | null>(null);
-  currentDb.current = view === "database" ? (activeDatabase?.database.id ?? null) : null;
+  const [beginCollectionRequest] = useState(collectionRequests);
+  const currentCollection = useRef<string | null>(null);
+  currentCollection.current = view === "collection" ? (activeCollection?.id ?? null) : null;
 
-  function isRowPageOriginCurrent(origin: RowPageOrigin) {
-    return (
-      Boolean(origin.databaseId) &&
-      origin.databaseId === currentDb.current &&
-      origin.workspaceId === workspaceIdRef.current &&
-      origin.epoch === contextEpoch.current &&
-      !origin.hasConflict()
-    );
-  }
-
-  async function openDatabase(
-    dbId: string,
-    page = 1,
+  async function openCollection(
+    collectionId: string,
     reload = false,
     options: { viewId?: string | null; q?: string } = {},
-  ): Promise<DatabaseDetail | null> {
-    if (reload && currentDb.current !== dbId) return null;
+  ): Promise<Collection | null> {
+    if (reload && currentCollection.current !== collectionId) return null;
     const wsId = workspaceIdRef.current;
-    const applyResponse = beginDbRequest(dbId, reload ? "reload" : "navigation", wsId ?? "");
-    const epoch = reload ? contextEpoch.current : ++contextEpoch.current;
-    const detail = await api<DatabaseDetail>(
-      `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
+    const applyResponse = beginCollectionRequest(
+      collectionId,
+      reload ? "reload" : "navigation",
+      wsId ?? "",
     );
+    const epoch = reload ? contextEpoch.current : ++contextEpoch.current;
+    const fresh = await collectionsClient.get(collectionId, currentLanguage());
     if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return null;
-    if (reload && currentDb.current !== dbId) return null;
+    if (reload && currentCollection.current !== collectionId) return null;
     if (!applyResponse()) return null;
-    currentDb.current = dbId;
-    setActiveDatabase(detail);
-    setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));
+    currentCollection.current = collectionId;
+    setActiveCollection(fresh);
+    setCollections((list) => list.map((item) => (item.id === collectionId ? fresh : item)));
     if (!reload) {
-      setDbEntryView(options);
-      setView("database");
+      setCollectionEntryView(options);
+      setView("collection");
       setDrawer(false);
     }
-    return detail;
+    return fresh;
   }
 
-  async function createNewDatabase(payload: {
+  async function createNewCollection(payload: {
     name: string;
     template: "tasks" | "wiki_hub" | "blank";
     description?: string;
     seed_samples?: boolean;
+    create_documents?: boolean;
   }) {
     const wsId = workspaceIdRef.current;
     const epoch = clearEpoch.current;
-    const created = await api<DatabaseSummary>("/databases", {
-      method: "POST",
-      body: { ...payload, create_pages: true, lang: lang === "en" ? "en" : "ko" },
+    const created = await collectionsClient.create({
+      ...payload,
+      create_documents: payload.create_documents ?? true,
+      lang: currentLanguage(),
     });
     if (wsId !== workspaceIdRef.current || epoch !== clearEpoch.current) return;
-    pendingDatabaseIds.current.add(created.id);
-    setDatabases((list) => [created, ...list.filter((item) => item.id !== created.id)]);
-    if (dbReplacementPending.current) {
-      // The displayed list may be empty or predate a deletion. Rebuild it after the commit.
-      void loadDatabases();
-    } else {
-      const seq = ++dbListSeq.current;
-      setDatabaseCursor((cursor) => cursor && { ...cursor, seq });
-      setDatabasesLoading(false);
-    }
-    setCreateDbOpen(false);
-    notify(t("database.createdToast"));
-    void openDatabase(created.id).catch((err) => {
+    pendingCollectionIds.current.add(created.id);
+    setCollections((list) => [created, ...list.filter((item) => item.id !== created.id)]);
+    setCreateCollectionOpen(false);
+    notify(t("collections.createdToast"));
+    void openCollection(created.id).catch((err) => {
       if (wsId === workspaceIdRef.current && epoch === clearEpoch.current) {
-        notify(t("database.openFailed", { message: formatError(err) }), {
-          label: t("database.retry"),
+        notify(t("collections.openFailed", { message: formatError(err) }), {
+          label: t("common.retry"),
           run: () => {
             if (wsId === workspaceIdRef.current && epoch === clearEpoch.current) {
-              void openDatabase(created.id).catch((e) => notify(formatError(e)));
+              void openCollection(created.id).catch((e) => notify(formatError(e)));
             }
           },
         });
@@ -3150,13 +3300,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     void refreshNotes();
   }
 
-  async function removeDatabase(dbId: string, expected: { rev: number; content_rev: number }) {
+  async function removeCollection(
+    collectionArg: Collection,
+    expected: { collection_rev: number; content_rev: number },
+  ) {
+    const collectionId = collectionArg.id;
     const epoch = contextEpoch.current;
     const wsId = workspaceIdRef.current;
     try {
-      await api(`/databases/${dbId}`, {
-        method: "DELETE",
-        body: { expected_rev: expected.rev, expected_content_rev: expected.content_rev },
+      await collectionsClient.remove(collectionId, {
+        expected_collection_rev: expected.collection_rev,
+        expected_content_rev: expected.content_rev,
       });
     } catch (err) {
       if (epoch === contextEpoch.current && wsId === workspaceIdRef.current) {
@@ -3165,14 +3319,48 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       throw err;
     }
     if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
-    pendingDatabaseIds.current.delete(dbId);
-    if (activeDatabase?.database.id === dbId) {
-      setActiveDatabase(null);
-      setDbEntryView({});
-      setView((current) => (current === "database" ? "doc" : current));
+    pendingCollectionIds.current.delete(collectionId);
+    setCollections((list) => list.filter((item) => item.id !== collectionId));
+    if (activeCollection?.id === collectionId) {
+      setActiveCollection(null);
+      setCollectionEntryView({});
+      setView((current) => (current === "collection" ? "doc" : current));
     }
     await refresh();
-    notify(t("database.deletedToast"));
+    notify(t("collections.deletedToast"));
+  }
+
+  function updateCollectionState(updated: Collection) {
+    setActiveCollection((current) => (current && current.id === updated.id ? updated : current));
+    setCollections((list) =>
+      list.map((item) => (item.id === updated.id ? { ...item, ...updated } : item)),
+    );
+  }
+
+  function applyCollectionRevisions(collectionId: string, rev: number, contentRev: number) {
+    setActiveCollection((current) =>
+      current && current.id === collectionId
+        ? { ...current, rev, content_rev: contentRev }
+        : current,
+    );
+    setCollections((list) =>
+      list.map((item) =>
+        item.id === collectionId ? { ...item, rev, content_rev: contentRev } : item,
+      ),
+    );
+  }
+
+  async function reloadActiveCollection(): Promise<Collection | null> {
+    const id = currentCollection.current;
+    if (!id) return null;
+    const wsId = workspaceIdRef.current;
+    const epoch = clearEpoch.current;
+    const fresh = await collectionsClient.get(id, currentLanguage());
+    if (wsId !== workspaceIdRef.current || epoch !== clearEpoch.current) return null;
+    if (currentCollection.current !== id) return null;
+    setActiveCollection((current) => (current && current.id === id ? fresh : current));
+    setCollections((list) => list.map((item) => (item.id === id ? { ...item, ...fresh } : item)));
+    return fresh;
   }
 
   function replaceAgentMarkdown(md: string) {
@@ -3295,11 +3483,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       ...(canEditWorkspace
         ? [
             {
-              id: "core.new-database",
-              label: t("database.newDatabase"),
+              id: "core.new-collection",
+              label: t("collections.newCollection"),
               category: t("palette.catCore"),
               icon: "table",
-              run: () => setCreateDbOpen(true),
+              run: () => setCreateCollectionOpen(true),
             },
           ]
         : []),
@@ -3902,76 +4090,30 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     )}
                   </section>
                 ) : null,
-              databases: !isHidden("databases") ? (
-                <section key="databases" className="nav-group">
-                  <div className="nav-section workspace-section">
-                    <span>{t("database.sidebarHeading")}</span>
-                    <span className="nav-count">{databases.length}</span>
-                    {canEditWorkspace && (
-                      <Button
-                        icon="plus"
-                        label={t("database.newDatabase")}
-                        className="icon section-icon-btn"
-                        onClick={() => {
-                          setDrawer(false);
-                          setCreateDbOpen(true);
-                        }}
-                      />
-                    )}
-                  </div>
-                  <ul className="nav-compact-list">
-                    {databases.map((dbItem) => (
-                      <li key={dbItem.id}>
-                        <button
-                          className="pinned-page"
-                          aria-current={
-                            view === "database" && activeDatabase?.database.id === dbItem.id
-                              ? "page"
-                              : undefined
-                          }
-                          onClick={safe(() => openDatabase(dbItem.id))}
-                        >
-                          <span className="page-emoji" aria-hidden="true">
-                            <ContentIcon value={databaseIcon(dbItem.icon)} fallback="table" />
-                          </span>
-                          <span>{dbItem.name}</span>
-                          {dbItem.row_count !== undefined && (
-                            <span className="shared-badge">{dbItem.row_count}</span>
-                          )}
-                        </button>
-                      </li>
-                    ))}
-                    {databasesError && (
-                      <li className="db-sidebar-error" role="alert">
-                        <span>
-                          {t("database.listLoadFailed")}: {databasesError}
-                        </span>
-                        <button
-                          type="button"
-                          className="btn line"
-                          onClick={() => void safe(() => refresh())()}
-                        >
-                          {t("database.retry")}
-                        </button>
-                      </li>
-                    )}
-                    {!databases.length && !databasesError && (
-                      <li className="pin-hint">{t("database.emptySidebar")}</li>
-                    )}
-                    {databaseCursor && (
-                      <li>
-                        <button
-                          type="button"
-                          className="db-sidebar-load-more"
-                          disabled={databasesLoading}
-                          onClick={() => void loadDatabases(databaseCursor)}
-                        >
-                          {databasesLoading ? t("database.loading") : t("database.loadMore")}
-                        </button>
-                      </li>
-                    )}
-                  </ul>
-                </section>
+              collections: !isHidden("collections") ? (
+                <CollectionSidebar
+                  key="collections"
+                  collections={collections}
+                  collapsed={isCollapsed("collections")}
+                  onToggleCollapsed={() => toggleCol("collections")}
+                  activeCollectionId={view === "collection" ? (activeCollection?.id ?? null) : null}
+                  canEdit={canEditWorkspace}
+                  loading={collectionsLoading}
+                  error={collectionsError}
+                  hasMore={collectionCursor !== null}
+                  onLoadMore={() => {
+                    if (collectionCursor) void loadCollections(collectionCursor);
+                  }}
+                  onRetry={() => void safe(() => refresh())()}
+                  onCreate={() => {
+                    setDrawer(false);
+                    setCreateCollectionOpen(true);
+                  }}
+                  onOpenCollection={(id) => {
+                    setDrawer(false);
+                    void safe(() => openCollection(id))();
+                  }}
+                />
               ) : null,
               pages: !isHidden("pages") ? (
                 <section
@@ -4023,7 +4165,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         disabled={notesRefreshBusy}
                         onClick={() => void refreshNotes()}
                       >
-                        {notesRefreshBusy ? t("database.loading") : t("database.retry")}
+                        {notesRefreshBusy ? t("collections.loading") : t("common.retry")}
                       </button>
                     </div>
                   )}
@@ -4460,7 +4602,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       kind === "update_page" || kind === "move_page" || kind === "trash_page"
         ? preview.target_id
         : "";
-    const dbId = preview.database?.id ?? "";
+    const collectionId = preview.collection?.id ?? "";
     const epoch = contextEpoch.current;
     const wsId = workspaceIdRef.current;
     void (async () => {
@@ -4471,9 +4613,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         return;
       }
       if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
-      if (dbId && currentDb.current === dbId) {
+      if (collectionId && currentCollection.current === collectionId) {
         try {
-          await openDatabase(dbId, activeDatabase?.page ?? 1, true);
+          await openCollection(collectionId, true);
         } catch (e) {
           notify(formatError(e));
         }
@@ -5213,7 +5355,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             <button
               type="button"
               className="notion-ghost-btn"
-              onClick={() => void safe(() => updateMeta({ cover: "gradient-slate" }))()}
+              onClick={() => openPageCoverPicker()}
             >
               <Icon name="image" /> {t("notion.addCover")}
             </button>
@@ -5308,6 +5450,27 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             }
           }}
         />
+        {note?.id && workspaceId && (
+          <NotePropertiesStrip
+            key={`${workspaceId}:${note.id}:${clearEpochNum}`}
+            propertiesClient={propertiesClient}
+            collectionsClient={collectionsClient}
+            noteId={note.id}
+            workspaceId={workspaceId}
+            clearEpoch={clearEpochNum}
+            canEdit={canEditNote}
+            canEditWorkspace={canEditWorkspace}
+            collections={collections}
+            collectionsHasMore={collectionCursor !== null}
+            onLoadMoreCollections={() => {
+              if (collectionCursor) void loadCollections(collectionCursor);
+            }}
+            refreshKey={collections.map((c) => `${c.id}:${c.rev}:${c.content_rev}`).join(",")}
+            onOpenCollection={(collectionId) => void safe(() => openCollection(collectionId))()}
+            onNotify={notify}
+            onRefreshCollections={() => loadCollections()}
+          />
+        )}
         {annotations &&
           (annotations.manual.tags.length > 0 || annotations.manual.categories.length > 0) && (
             <div className="page-metadata" aria-label={t("editor.pageMetadataLabel")}>
@@ -5323,26 +5486,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               ))}
             </div>
           )}
-        {note?.id && workspaceId && (
-          <NotePropertiesBar
-            key={`${workspaceId}:${note.id}:${clearEpochNum}`}
-            api={api}
-            noteId={note.id}
-            workspaceId={workspaceId}
-            clearEpoch={clearEpochNum}
-            canEdit={canEditNote}
-            canEditWorkspace={canEditWorkspace}
-            databases={databases}
-            databasesHasMore={databaseCursor !== null}
-            onLoadMoreDatabases={() => {
-              if (databaseCursor) void loadDatabases(databaseCursor);
-            }}
-            refreshKey={databases.map((d) => `${d.id}:${d.rev}:${d.content_rev}`).join(",")}
-            onOpenDatabase={(dbId) => void safe(() => openDatabase(dbId, 1))()}
-            onNotify={notify}
-            onRefreshDatabases={() => loadDatabases()}
-          />
-        )}
       </header>
     );
   }
@@ -5381,12 +5524,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           </button>
           <button
             type="button"
-            className={"rail-btn" + (view === "database" ? " active" : "")}
-            title={t("agent.railDatabases")}
-            aria-label={t("agent.railDatabases")}
+            className={"rail-btn" + (view === "collection" ? " active" : "")}
+            title={t("agent.railCollections")}
+            aria-label={t("agent.railCollections")}
             onClick={() => {
-              if (databases.length > 0) void safe(() => openDatabase(databases[0].id))();
-              else if (canEditWorkspace) setCreateDbOpen(true);
+              if (collections.length > 0) void safe(() => openCollection(collections[0].id))();
+              else if (canEditWorkspace) setCreateCollectionOpen(true);
             }}
           >
             <Icon name="table" />
@@ -5893,34 +6036,29 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   onOpenNote={safe(openNote)}
                   onCloseFull={() => setView("doc")}
                 />
-              ) : view === "database" && activeDatabase ? (
-                <DatabaseView
-                  key={`${workspaceId ?? ""}:${activeDatabase.database.id}`}
-                  api={api}
-                  detail={activeDatabase}
+              ) : view === "collection" && activeCollection ? (
+                <CollectionWorkspace
+                  key={`${workspaceId ?? ""}:${activeCollection.id}`}
+                  collectionsClient={collectionsClient}
+                  propertiesClient={propertiesClient}
+                  coversClient={coversClient}
+                  collection={activeCollection}
                   canEdit={canEditWorkspace}
                   workspaceId={workspaceId ?? ""}
                   clearEpoch={clearEpochNum}
                   lang={lang === "en" ? "en" : "ko"}
-                  initialViewId={dbEntryView.viewId ?? null}
-                  initialQuery={dbEntryView.q ?? ""}
-                  onReload={(id, page) => openDatabase(id, page, true)}
-                  onDeleteDatabase={removeDatabase}
-                  onRefreshNotes={refreshNotes}
-                  isWorkspaceOriginCurrent={isWorkspaceOriginCurrent}
-                  captureRowPageOrigin={(hasConflict) => ({
-                    databaseId: currentDb.current,
-                    workspaceId: workspaceIdRef.current,
-                    epoch: contextEpoch.current,
-                    hasConflict,
-                  })}
-                  isRowPageOriginCurrent={isRowPageOriginCurrent}
-                  onOpenRowPage={async (nid, origin) => {
-                    if (!isRowPageOriginCurrent(origin)) return;
-                    await refresh();
-                    if (!isRowPageOriginCurrent(origin)) return;
-                    await openNote(nid, { rowPageOrigin: origin });
+                  initialViewId={collectionEntryView.viewId ?? null}
+                  initialQuery={collectionEntryView.q ?? ""}
+                  onCollectionUpdated={updateCollectionState}
+                  onCollectionRevisions={(rev, contentRev) =>
+                    applyCollectionRevisions(activeCollection.id, rev, contentRev)
+                  }
+                  onReloadCollection={reloadActiveCollection}
+                  onDeleteCollection={removeCollection}
+                  onOpenDocumentNote={async (noteId) => {
+                    await openNote(noteId);
                   }}
+                  onRefreshNotes={refreshNotes}
                   onNotify={notify}
                 />
               ) : designing ? (
@@ -5945,7 +6083,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   <PageCoverBanner
                     cover={note.cover}
                     canEdit={canEditNote}
-                    onChangeCover={(cover) => void safe(() => updateMeta({ cover }))()}
+                    resolved={matchingPageCover}
+                    onOpenPicker={canEditNote ? openPageCoverPicker : undefined}
+                    onRemoveCover={
+                      canEditNote
+                        ? () => {
+                            void safe(() => updateMeta({ cover: "" }))();
+                          }
+                        : undefined
+                    }
                   />
                   <div
                     className="page"
@@ -5964,6 +6110,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         setRaw={setRaw}
                         api={api}
                         readOnly={!canEditNote}
+                        notes={notes}
                         onSection={setSection}
                       />
                     )}
@@ -6853,11 +7000,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         />
       </Modal>
       <Modal
-        open={createDbOpen && canEditWorkspace}
-        onOpenChange={(open) => setCreateDbOpen(open && canEditWorkspace)}
-        title={t("database.createModalTitle")}
+        open={createCollectionOpen && canEditWorkspace}
+        onOpenChange={(open) => setCreateCollectionOpen(open && canEditWorkspace)}
+        title={t("collections.createModalTitle")}
       >
-        <CreateDatabasePanel onCreate={createNewDatabase} onClose={() => setCreateDbOpen(false)} />
+        <CreateCollectionPanel
+          onCreate={createNewCollection}
+          onClose={() => setCreateCollectionOpen(false)}
+        />
       </Modal>
       <Modal
         open={marketplaceOpen}
@@ -6878,6 +7028,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           {t("plugins.focusExitButton")}
         </Button>
       )}
+      <CoverPicker
+        open={pageCoverPickerOpen}
+        onOpenChange={(next) => {
+          setPageCoverPickerOpen(next);
+        }}
+        target={pageCoverTarget}
+        lang={lang === "en" ? "en" : "ko"}
+        currentCover={note?.cover ?? ""}
+        coversClient={coversClient}
+        onApply={(cover) => applyPageCover(cover)}
+        onRemove={() => removePageCover()}
+      />
       <input
         id="file"
         type="file"

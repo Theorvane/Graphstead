@@ -26,7 +26,13 @@ const descriptions: Record<string, string> = {
 /** Crepe owns slash detection, filtering, commands and positioning. The host
  * renders its public menu state and consumes only navigation keys while open.
  */
-export function renderBlockMenu(context: SlashMenuRenderContext): SlashMenuRenderer {
+export function renderBlockMenu(
+  context: SlashMenuRenderContext,
+  options: {
+    label?: (item: { key: string; label: string }) => string | undefined;
+    description?: (item: { key: string; label: string }) => string | undefined;
+  } = {},
+): SlashMenuRenderer {
   let state: SlashMenuState = { show: false, filter: "", groups: [], size: 0 };
   let active = 0;
   // Crepe constructs the plugin view before injecting its final EditorView.
@@ -130,9 +136,10 @@ export function renderBlockMenu(context: SlashMenuRenderContext): SlashMenuRende
           icon.innerHTML = item.icon;
           const copy = document.createElement("span");
           const title = document.createElement("strong");
-          title.textContent = item.label;
+          title.textContent = options.label?.(item) ?? item.label;
           const detail = document.createElement("small");
-          detail.textContent = descriptions[item.key] ?? "Insert a Markdown block";
+          detail.textContent =
+            options.description?.(item) ?? descriptions[item.key] ?? "Insert a Markdown block";
           copy.append(title, detail);
           option.append(icon, copy);
           option.addEventListener("pointermove", () => {

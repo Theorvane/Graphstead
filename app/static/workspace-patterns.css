@@ -1,55 +1,54 @@
-/* Database option pills (shared globally with live DatabaseView and Design system
-   specimens) plus scoped specimen overrides for the Design system Patterns panel.
-   Live DatabaseView and AgentPanel layout rules remain owned by workspace-shell.css. */
+/* Option pills shared with live collection views and Design system specimens,
+   plus scoped specimen overrides for the Design system Patterns panel. */
 
 /* Option pills. contrast.ts mirrors these two mixes for the AA audit across all 7 presets. */
-.db-pill, .db-pill-select { --opt: var(--opt-gray); display: inline-flex; align-items: center; padding: 1px 8px; border: 0; border-radius: var(--r-tag); background: color-mix(in srgb, var(--opt) 14%, var(--tv-surface)); color: color-mix(in srgb, var(--opt) 54%, var(--tv-fg)); font-size: 12.5px; font-weight: 500; line-height: 1.6; white-space: nowrap; }
-:is(.db-pill, .db-pill-select).color-gray { --opt: var(--opt-gray); }
-:is(.db-pill, .db-pill-select).color-blue { --opt: var(--opt-blue); }
-:is(.db-pill, .db-pill-select).color-green { --opt: var(--opt-green); }
-:is(.db-pill, .db-pill-select).color-yellow { --opt: var(--opt-yellow); }
-:is(.db-pill, .db-pill-select).color-red { --opt: var(--opt-red); }
-:is(.db-pill, .db-pill-select).color-purple { --opt: var(--opt-purple); }
-:is(.db-pill, .db-pill-select).color-pink { --opt: var(--opt-pink); }
-:is(.db-pill, .db-pill-select).color-orange { --opt: var(--opt-orange); }
+.property-option, .property-option-select { --opt: var(--opt-gray); display: inline-flex; align-items: center; padding: 1px 8px; border: 0; border-radius: var(--r-tag); background: color-mix(in srgb, var(--opt) 14%, var(--tv-surface)); color: color-mix(in srgb, var(--opt) 54%, var(--tv-fg)); font-size: 12.5px; font-weight: 500; line-height: 1.6; white-space: nowrap; }
+:is(.property-option, .property-option-select).color-gray { --opt: var(--opt-gray); }
+:is(.property-option, .property-option-select).color-blue { --opt: var(--opt-blue); }
+:is(.property-option, .property-option-select).color-green { --opt: var(--opt-green); }
+:is(.property-option, .property-option-select).color-yellow { --opt: var(--opt-yellow); }
+:is(.property-option, .property-option-select).color-red { --opt: var(--opt-red); }
+:is(.property-option, .property-option-select).color-purple { --opt: var(--opt-purple); }
+:is(.property-option, .property-option-select).color-pink { --opt: var(--opt-pink); }
+:is(.property-option, .property-option-select).color-orange { --opt: var(--opt-orange); }
 
 /* Scoped Design system Patterns specimens (database and AI previews). */
-.ds .db-shell { min-width: 0; background: var(--surface); }
-.ds .db-header { gap: 12px; padding: 24px 28px 0; border-bottom: 0; }
-.ds .db-title-input { font-size: 22px; font-weight: 700; letter-spacing: -.018em; }
-.ds .db-toolbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 12px; border-bottom: 1px solid var(--line); }
-.ds .db-view-tabs { display: flex; align-items: stretch; gap: 16px; }
-.ds .db-view-tab { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 2px; border-bottom: 0; border-radius: 0; background: none; color: var(--ink-2); font-size: 13px; font-weight: 500; }
-.ds .db-view-tab:hover { background: none; color: var(--ink); }
-.ds .db-view-tab.active, .ds .db-view-tab[aria-selected=true] { background: none; color: var(--ink); font-weight: 600; box-shadow: inset 0 -2px var(--out); }
-.ds .db-view-tab:focus-visible { outline-offset: -2px; border-radius: 4px; }
-.ds .db-view-tab .ic { width: 15px; height: 15px; }
-.ds .db-toolbar-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-block: 4px; }
-.ds .db-filter-input, .ds .db-sort-select { border-color: var(--line-control); background: var(--surface); }
-.ds .db-canvas { padding: 12px 28px 40px; }
+.ds .col-shell { min-width: 0; background: var(--surface); }
+.ds .col-header { gap: 12px; padding: 24px 28px 0; border-bottom: 0; }
+.ds .col-name-input { font-size: 22px; font-weight: 700; letter-spacing: -.018em; }
+.ds .col-tabbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0 12px; border-bottom: 1px solid var(--line); }
+.ds .col-view-tabs { display: flex; align-items: stretch; gap: 16px; }
+.ds .col-view-tab { display: inline-flex; align-items: center; gap: 6px; min-height: 36px; padding: 0 2px; border-bottom: 0; border-radius: 0; background: none; color: var(--ink-2); font-size: 13px; font-weight: 500; }
+.ds .col-view-tab:hover { background: none; color: var(--ink); }
+.ds .col-view-tab.active, .ds .col-view-tab[aria-selected=true] { background: none; color: var(--ink); font-weight: 600; box-shadow: inset 0 -2px var(--out); }
+.ds .col-view-tab:focus-visible { outline-offset: -2px; border-radius: 4px; }
+.ds .col-view-tab .ic { width: 15px; height: 15px; }
+.ds .col-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-block: 4px; }
+.ds .col-search-input, .ds .col-filter-input { border-color: var(--line-control); background: var(--surface); }
+.ds .col-canvas { padding: 12px 28px 40px; }
 
-.ds .db-table-wrap { width: 100%; overflow-x: auto; }
-.ds .db-table { width: 100%; border-collapse: collapse; font-size: 14px; }
-.ds .db-table th, .ds .db-table td { height: 38px; padding: 4px 12px 4px 0; border: 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; white-space: nowrap; }
-.ds .db-table th { height: 32px; background: none; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
-.ds .db-table tbody tr:hover { background: var(--hover); }
-.ds .db-table td:first-child { font-weight: 550; }
-.ds .db-col-title { min-width: 200px; }
-.ds .db-table-add-row { padding: 8px 0; border: 0; color: var(--ink-2); font-size: 13px; }
-.ds .db-num { font-variant-numeric: tabular-nums; color: var(--ink-2); }
-.ds .db-board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(220px, 1fr); gap: 12px; overflow-x: auto; padding: 0 0 8px; }
-.ds .db-board-col { display: flex; flex-direction: column; gap: 8px; width: auto; min-width: 0; padding: 8px; border: 0; border-radius: var(--r-card); background: var(--raised); }
-.ds .db-board-col-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 4px; color: var(--ink-2); font-size: 12.5px; }
-.ds .db-board-cards { display: flex; flex-direction: column; gap: 6px; }
-.ds .db-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: 14px; }
-.ds .db-card:hover { border-color: var(--line-control); }
-.ds .db-card b { font-weight: 550; }
-.ds .db-card-props { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--ink-2); font-size: 12.5px; }
-.ds .db-list { margin: 0; padding: 0; border: 0; border-radius: 0; list-style: none; }
-.ds .db-list-row { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
-.ds .db-list-row:hover { background: var(--hover); }
-.ds .db-list-title { flex: 1; min-width: 0; overflow: hidden; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
-.ds .db-list-meta { display: flex; flex: none; align-items: center; gap: 8px; color: var(--ink-2); font-size: 12.5px; }
+.ds .col-table-wrap { width: 100%; overflow-x: auto; }
+.ds .col-table { width: 100%; border-collapse: collapse; font-size: 14px; }
+.ds .col-table th, .ds .col-table td { height: 38px; padding: 4px 12px 4px 0; border: 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: middle; white-space: nowrap; }
+.ds .col-table th { height: 32px; background: none; color: var(--ink-2); font-size: 12.5px; font-weight: 500; }
+.ds .col-table tbody tr:hover { background: var(--hover); }
+.ds .col-table td:first-child { font-weight: 550; }
+.ds .col-col-title { min-width: 200px; }
+.ds .col-table-add-row { padding: 8px 0; border: 0; color: var(--ink-2); font-size: 13px; }
+.ds .col-num { font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.ds .col-board { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(220px, 1fr); gap: 12px; overflow-x: auto; padding: 0 0 8px; }
+.ds .col-board-col { display: flex; flex-direction: column; gap: 8px; width: auto; min-width: 0; padding: 8px; border: 0; border-radius: var(--r-card); background: var(--raised); }
+.ds .col-board-col-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 4px; color: var(--ink-2); font-size: 12.5px; }
+.ds .col-board-cards { display: flex; flex-direction: column; gap: 6px; }
+.ds .col-card { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); font-size: 14px; }
+.ds .col-card:hover { border-color: var(--line-control); }
+.ds .col-card b { font-weight: 550; }
+.ds .col-card-props { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; color: var(--ink-2); font-size: 12.5px; }
+.ds .col-list { margin: 0; padding: 0; border: 0; border-radius: 0; list-style: none; }
+.ds .col-list-row { display: flex; align-items: center; gap: 10px; min-height: 40px; padding: 4px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.ds .col-list-row:hover { background: var(--hover); }
+.ds .col-list-title { flex: 1; min-width: 0; overflow: hidden; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+.ds .col-list-meta { display: flex; flex: none; align-items: center; gap: 8px; color: var(--ink-2); font-size: 12.5px; }
 
 .ds .agent-panel { display: flex; flex-direction: column; gap: 14px; min-width: 0; }
 .ds .agent-quick-chips { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -81,12 +80,12 @@
 .ds .agent-send-btn:hover:not(:disabled) { background: var(--out-hover); opacity: 1; }
 .ds .agent-send-btn:disabled { background: var(--active); color: var(--ink-off); opacity: 1; }
 @media (max-width: 699px) {
-  .ds .db-header { padding: 16px 20px 0; }
-  .ds .db-canvas { padding: 8px 20px 32px; }
-  .ds .db-board { grid-auto-columns: minmax(232px, 78%); }
+  .ds .col-header { padding: 16px 20px 0; }
+  .ds .col-canvas { padding: 8px 20px 32px; }
+  .ds .col-board { grid-auto-columns: minmax(232px, 78%); }
 }
 @media (pointer: coarse), (max-width: 699px) {
-  .ds .db-view-tab { min-height: 44px; }
+  .ds .col-view-tab { min-height: 44px; }
   .ds .agent-chip, .ds .agent-cite-pill { min-height: 36px; }
   .ds .agent-send-btn { width: 40px; height: 40px; }
 }

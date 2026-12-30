@@ -3,9 +3,12 @@ import re
 import secrets
 import uuid
 
-from fastapi import Depends, HTTPException
+from fastapi import Depends, HTTPException, Response
 
 from .domain.preview import render_preview
+from .domain import cover_rules
+from . import cover_store
+from .infra import cover_storage
 from .infra.storage import db
 from .adoption_audience import (
     CONTINUING_POLICY_DETAIL,
@@ -218,6 +221,66 @@ def _live_note_sql(columns):
     ) SELECT {columns} FROM notes WHERE id=%s AND EXISTS(SELECT 1 FROM path WHERE parent_id IS NULL)"""
 
 
+def _resolve_public_cover(c, token, nid, asset_hex):
+    """Authorize a public cover read against the live published-note binding."""
+    if not is_valid_share_token(token) or not isinstance(asset_hex, str):
+        return None
+    if len(asset_hex) != 32 or any(ch not in '0123456789abcdef' for ch in asset_hex):
+        return None
+    try:
+        asset_uuid = str(uuid.UUID(hex=asset_hex))
+    except ValueError:
+        return None
+    catalog = c.execute(
+        """SELECT l.* FROM share_links l
+            WHERE l.token=%s AND NOT l.revoked AND (l.expires IS NULL OR l.expires>now())""",
+        (token,),
+    ).fetchone()
+    if not catalog or catalog['access_mode'] != 'public_read':
+        return None
+    link = dict(catalog)
+    wid = str(link['workspace_id'])
+    if link['scope_type'] == 'note':
+        if not link.get('note_id') or str(link['note_id']) != nid:
+            return None
+        nrow = c.execute(
+            _live_note_sql('id, workspace_id, cover'),
+            (nid, nid),
+        ).fetchone()
+        if not nrow or str(nrow['workspace_id']) != wid:
+            return None
+        allowed = public_link_allowed_targets(c, wid, link, [nid])
+        if nid not in allowed:
+            return None
+    else:
+        note = c.execute(
+            'SELECT id, workspace_id, cover FROM notes WHERE id=%s AND NOT deleted',
+            (nid,),
+        ).fetchone()
+        if not note or str(note['workspace_id']) != wid:
+            return None
+        ancestry = c.execute(
+            'SELECT id, parent_id, restricted FROM notes WHERE workspace_id=%s AND NOT deleted',
+            (wid,),
+        ).fetchall()
+        allowed = [str(r['id']) for r in filter_public_workspace_notes(ancestry)]
+        if nid not in allowed:
+            return None
+        allowed = public_link_allowed_targets(c, wid, link, allowed)
+        if nid not in allowed:
+            return None
+        nrow = note
+    if (nrow['cover'] or '') != 'cover:' + asset_hex:
+        return None
+    asset = c.execute(
+        """SELECT * FROM cover_assets WHERE id=%s AND workspace_id=%s AND status='attached'""",
+        (asset_uuid, wid),
+    ).fetchone()
+    if not asset:
+        return None
+    return dict(link), dict(asset), wid
+
+
 def register_share_links(app, origin: str, current, write_guard):
     @app.get('/api/notes/{nid}/share-links')
     def list_note_share_links(nid: str, row=Depends(current)):
@@ -361,6 +424,7 @@ def register_share_links(app, origin: str, current, write_guard):
                         'title': nrow['title'],
                         'icon': nrow['icon'] or '',
                         'cover': nrow['cover'] or '',
+                        'cover_credit': cover_store.public_credit(c, str(link['workspace_id']), nrow['cover'] or ''),
                         'rev': nrow['rev'],
                         'updated': nrow['updated'],
                         'html': rendered['html'],
@@ -406,6 +470,7 @@ def register_share_links(app, origin: str, current, write_guard):
                         'title': nrow['title'],
                         'icon': nrow['icon'] or '',
                         'cover': nrow['cover'] or '',
+                        'cover_credit': cover_store.public_credit(c, str(link['workspace_id']), nrow['cover'] or ''),
                         'rev': nrow['rev'],
                         'updated': nrow['updated'],
                         'html': rendered['html'],
@@ -422,6 +487,7 @@ def register_share_links(app, origin: str, current, write_guard):
                         'parent_id': str(r['parent_id']) if r['parent_id'] and str(r['parent_id']) in public_ids else None,
                         'icon': r['icon'] or '',
                         'cover': r['cover'] or '',
+                        'cover_credit': cover_store.public_credit(c, str(link['workspace_id']), r['cover'] or ''),
                         'rev': r['rev'],
                         'updated': r['updated'],
                     }
@@ -429,6 +495,46 @@ def register_share_links(app, origin: str, current, write_guard):
                 ],
                 'active_note': active_note,
             }
+
+    @app.get('/api/public/share/{token}/notes/{nid}/cover/{asset_hex}')
+    def public_share_cover(token: str, nid: str, asset_hex: str):
+        if not is_valid_share_token(token):
+            raise HTTPException(404, 'cover_unavailable')
+        try:
+            canonical_nid = identifier(nid)
+        except (ValueError, TypeError):
+            raise HTTPException(404, 'cover_unavailable') from None
+        if len(asset_hex) != 32 or any(ch not in '0123456789abcdef' for ch in asset_hex):
+            raise HTTPException(404, 'cover_unavailable')
+        with db() as c:
+            resolved = _resolve_public_cover(c, token, canonical_nid, asset_hex)
+            if not resolved:
+                raise HTTPException(404, 'cover_unavailable')
+            _link, asset, wid = resolved
+            expected_sha = asset['banner_sha256']
+        try:
+            client = cover_storage.make_client()
+            data = cover_storage.read_cover(
+                client, wid, asset_hex, 'banner', expected_sha, cover_storage.MAX_BANNER_BYTES)
+        except cover_storage.CoverStorageError as error:
+            if error.code in ('missing', 'invalid'):
+                raise HTTPException(404, 'cover_unavailable') from None
+            raise HTTPException(503, 'cover_unavailable') from None
+        # Recheck expiry/revocation/ancestry/binding after bounded storage I/O.
+        with db() as c:
+            recheck = _resolve_public_cover(c, token, canonical_nid, asset_hex)
+            if not recheck:
+                raise HTTPException(404, 'cover_unavailable')
+        return Response(
+            content=data,
+            media_type='image/webp',
+            headers={
+                'Content-Length': str(len(data)),
+                'X-Content-Type-Options': 'nosniff',
+                'Cache-Control': 'no-store',
+                'Cross-Origin-Resource-Policy': 'same-origin',
+            },
+        )
 
     @app.post('/api/share/{token}/accept')
     def accept_share_invite(token: str, row=Depends(write_guard)):
