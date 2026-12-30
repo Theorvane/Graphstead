@@ -170,6 +170,7 @@ def _word(text, start, end, speaker=None):
 class _MemoryS3:
     def __init__(self):
         self.objects = {}
+        self.versions = {}
         self.puts = []
         self.gets = []
         self.deletes = []
@@ -178,7 +179,9 @@ class _MemoryS3:
         body = bytes(kwargs['Body'])
         self.objects[kwargs['Key']] = body
         self.puts.append(kwargs['Key'])
-        return {}
+        version = str(uuid.uuid4())
+        self.versions.setdefault(kwargs['Key'], {})[version] = body
+        return {'VersionId': version}
 
     def get_object(self, **kwargs):
         key = kwargs['Key']
@@ -190,8 +193,34 @@ class _MemoryS3:
     def delete_object(self, **kwargs):
         key = kwargs['Key']
         self.deletes.append(key)
-        self.objects.pop(key, None)
-        return {}
+        if 'VersionId' not in kwargs:
+            marker = str(uuid.uuid4())
+            self.versions.setdefault(key, {})[marker] = None
+            self.objects.pop(key, None)
+            return {'VersionId': marker, 'DeleteMarker': True}
+        history = self.versions[key]
+        del history[kwargs['VersionId']]
+        if not history:
+            del self.versions[key]
+        latest = next(reversed(history.values()), None)
+        if latest is None:
+            self.objects.pop(key, None)
+        else:
+            self.objects[key] = latest
+        return {'VersionId': kwargs['VersionId']}
+
+    def list_object_versions(self, *, Bucket, Prefix, KeyMarker=None, VersionIdMarker=None):
+        entries = [(key, version) for key in sorted(self.versions) if key.startswith(Prefix)
+                   for version in reversed(self.versions[key])]
+        if KeyMarker is not None:
+            entries = entries[entries.index((KeyMarker, VersionIdMarker)) + 1:]
+        page = {'IsTruncated': len(entries) > 2}
+        for key, version in entries[:2]:
+            group = 'DeleteMarkers' if self.versions[key][version] is None else 'Versions'
+            page.setdefault(group, []).append({'Key': key, 'VersionId': version})
+        if page['IsTruncated']:
+            page['NextKeyMarker'], page['NextVersionIdMarker'] = entries[1]
+        return page
 
 
 class _TLSMockServer:
@@ -419,7 +448,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
             else:
                 os.environ['MEETING_RECORDING_ENABLED'] = old
 
-    def new_client(self, user_id, wid=DEFAULT, csrf='synthetic-csrf'):
+    def new_client(self, user_id, wid=DEFAULT, csrf='synthetic-csrf', *, raise_errors=True):
         token = secrets.token_hex(16)
         with self.db() as c:
             c.execute(
@@ -427,7 +456,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 "VALUES(%s,%s,now()+interval '1 hour',%s)",
                 (_MAIN.digest(token), csrf, user_id),
             )
-        client = TestClient(_MAIN.app, base_url=_MAIN.ORIGIN)
+        client = TestClient(_MAIN.app, base_url=_MAIN.ORIGIN, raise_server_exceptions=raise_errors)
         self.addCleanup(client.close)
         client.cookies.set('__Host-wiki', token)
         headers = {
@@ -1487,6 +1516,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         result = meetings_api.sweep_meetings()
         self.assertEqual(result['ledger_deleted'], len(parts))
         self.assertEqual(self.s3.objects, {})
+        self.assertEqual(self.s3.versions, {})
         self.assertTrue(all(item['deleted_at'] is not None for item in self.ledger_rows()))
         self.assertTrue(all(part['cleanup_state'] == 'deleted' for part in self.part_rows(rid)))
 
@@ -1964,6 +1994,77 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 1)
         self.assertNotIn(key, self.s3.objects)
 
+    def test_delete_now_purges_paginated_versions_and_markers_only_for_exact_key(self):
+        self.enable_meetings()
+        rid = self.create_ok()['id']
+        self.assertEqual(self.upload_part(rid, 0, self.audio_part()).status_code, 200)
+        key = self.part_rows(rid)[0]['object_key']
+        encrypted = self.s3.objects[key]
+        for _ in range(2):
+            self.s3.delete_object(Bucket='wiki', Key=key)
+            self.s3.put_object(Bucket='wiki', Key=key, Body=encrypted)
+        self.s3.delete_object(Bucket='wiki', Key=key)
+        self.assertEqual(len(self.s3.versions[key]), 6)
+        for other in (key + '.other', 'notes/kept.md'):
+            self.s3.put_object(Bucket='wiki', Key=other, Body=b'keep')
+        self.assertEqual(self.editor_client.delete(f'/api/meetings/{rid}/audio').status_code, 200)
+        self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 1)
+        self.assertEqual(set(self.s3.versions), {key + '.other', 'notes/kept.md'})
+        self.assertEqual(self.s3.objects, {key + '.other': b'keep', 'notes/kept.md': b'keep'})
+        self.assertIsNotNone(self.ledger_rows(key)[0]['deleted_at'])
+
+    def test_cleanup_requires_verified_empty_version_listing(self):
+        self.enable_meetings()
+        rid = self.create_ok()['id']
+        self.assertEqual(self.upload_part(rid, 0, self.audio_part()).status_code, 200)
+        key = self.part_rows(rid)[0]['object_key']
+        self.assertEqual(self.editor_client.delete(f'/api/meetings/{rid}/audio').status_code, 200)
+        with patch.object(self.s3, 'delete_object', return_value={}):
+            self.assertEqual(meetings_api.sweep_meetings()['ledger_failed'], 1)
+        self.assertIsNone(self.ledger_rows(key)[0]['deleted_at'])
+        self.assertIn(key, self.s3.versions)
+        with self.db() as c:
+            c.execute('UPDATE meeting_cleanup_ledger SET next_try=now() WHERE object_key=%s', (key,))
+        self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 1)
+        self.assertFalse(self.s3.versions)
+
+    def test_interrupted_timeout_preserves_reconciliation_on_delete_expiry_and_cascade(self):
+        self.enable_meetings()
+        client, _ = self.new_client(self.editor_id, raise_errors=False)
+        for cleanup in ('delete', 'expiry', 'cascade'):
+            with self.subTest(cleanup=cleanup):
+                rid = self.create_ok()['id']
+                with patch.object(self.s3, 'put_object', side_effect=TimeoutError) as put, \
+                        patch.object(meetings_api, 'db', side_effect=ConnectionError):
+                    response = self.upload_part(rid, 0, self.audio_part(), client=client)
+                self.assertEqual(response.status_code, 500)
+                key = put.call_args.kwargs['Key']
+                self.assertFalse(self.part_rows(rid)[0]['attached'])
+                self.assertFalse(self.ledger_rows(key))
+                if cleanup == 'delete':
+                    self.assertEqual(self.editor_client.delete(f'/api/meetings/{rid}/audio').status_code, 200)
+                elif cleanup == 'expiry':
+                    with self.db() as c:
+                        c.execute('UPDATE meeting_recordings SET expires_at=now() WHERE id=%s', (rid,))
+                else:
+                    with self.db() as c:
+                        c.execute('DELETE FROM meeting_recordings WHERE id=%s', (rid,))
+                self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 0)
+                item = self.ledger_rows(key)[0]
+                self.assertIsNone(item['deleted_at'])
+                self.assertTrue(meetings_api._future(item['reconcile_until']))
+                self.s3.put_object(**put.call_args.kwargs)
+                self.assertIn(key, self.s3.versions)
+                self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 0)
+                self.assertFalse(self.s3.objects)
+                self.assertFalse(self.s3.versions)
+                self.assertIsNone(self.ledger_rows(key)[0]['deleted_at'])
+                with self.db() as c:
+                    c.execute('UPDATE meeting_cleanup_ledger SET next_try=now(),reconcile_until=now() '
+                              'WHERE object_key=%s', (key,))
+                self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 1)
+                self.assertIsNotNone(self.ledger_rows(key)[0]['deleted_at'])
+
     def test_uncertain_put_reconciles_even_without_uploader_callback(self):
         self.enable_meetings()
         rid = self.create_ok()['id']
@@ -1972,7 +2073,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         key = put.call_args.kwargs['Key']
         self.assertFalse(self.part_rows(rid))
         self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 0)
-        self.assertEqual(self.s3.deletes, [key])
+        self.assertEqual(self.s3.deletes, [])  # never create a marker for an absent key
         item = self.ledger_rows(key)[0]
         self.assertIsNone(item['deleted_at'])
         self.assertTrue(meetings_api._future(item['reconcile_until']))
@@ -2014,8 +2115,9 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 thread.join(5)
         self.assertEqual(meetings_api.delete_meeting_objects()['ledger_deleted'], 1)
         self.assertFalse(self.s3.objects)
+        self.assertFalse(self.s3.versions)
 
-    def test_late_put_reopens_completed_cleanup(self):
+    def test_confirmed_late_put_reopens_provisional_cleanup(self):
         self.enable_meetings()
         rid = self.create_ok()['id']
         original = self.s3.put_object
@@ -2030,11 +2132,12 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         with patch.object(self.s3, 'put_object', put):
             self.assertEqual(self.upload_part(rid, 0, self.audio_part()).status_code, 409)
         self.assertEqual(completed[0][0], 200)
-        self.assertIsNotNone(completed[0][1])
+        self.assertIsNone(completed[0][1])
         self.assertTrue(self.s3.objects)
         self.assertIsNone(self.ledger_rows()[0]['deleted_at'])
         self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 1)
         self.assertFalse(self.s3.objects)
+        self.assertFalse(self.s3.versions)
 
     def test_stale_cleanup_completion_cannot_close_reopened_intent(self):
         self.enable_meetings()
@@ -2046,7 +2149,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
 
         def delete(**kwargs):
             original(**kwargs)
-            self.s3.objects[key] = b'late object'
+            self.s3.put_object(Bucket='wiki', Key=key, Body=b'late object')
             meetings_api._drop_unattached_part(DEFAULT, rid, 0, key, enqueue_ledger=True)
 
         with patch.object(self.s3, 'delete_object', delete):
@@ -2054,6 +2157,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertIsNone(self.ledger_rows(key)[0]['deleted_at'])
         self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 1)
         self.assertFalse(self.s3.objects)
+        self.assertFalse(self.s3.versions)
 
     def test_cancel_upload_after_reservation_preserves_plaintext_until_worker_exit(self):
         self.enable_meetings()
@@ -2260,7 +2364,6 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertIsNone(self.editor_client.get(f'/api/meetings/{rid}').json()['transcript'])
 
         # Delete recording enqueues all remaining object keys, deletes row, ledger survives.
-        self.s3.objects.clear()
         queued2, sealed2, parts2 = self.queued_recording()
         rid2 = queued2['id']
         object_keys = {part['object_key'] for part in self.part_rows(rid2)}
@@ -2304,6 +2407,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(self.ledger_rows()[0]['reason'], 'expired')
         meetings_api.sweep_meetings()
         self.assertEqual(self.s3.objects, {})
+        self.assertEqual(self.s3.versions, {})
         self.assertIsNotNone(self.ledger_rows()[0]['deleted_at'])
         self.assertEqual(self.part_rows(rid)[0]['cleanup_state'], 'deleted')
 
@@ -2336,7 +2440,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         created2 = self.create_ok()
         rid2 = created2['id']
         orphan_key = 'meetings/orphan/stale-object'
-        self.s3.objects[orphan_key] = b'orphan-data'
+        self.s3.put_object(Bucket='wiki', Key=orphan_key, Body=b'orphan-data')
         with self.db() as c:
             c.execute(
                 '''INSERT INTO meeting_parts(
@@ -2359,12 +2463,10 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 ('meetings/orphan/pending-object', DEFAULT),
             )
         result = meetings_api.sweep_meetings()
-        self.assertGreaterEqual(result['ledger_deleted'], 1)
-        self.assertNotIn('meetings/orphan/pending-object', self.s3.objects)
-        self.assertEqual(
-            self.ledger_rows('meetings/orphan/pending-object')[0]['deleted_at'] is not None,
-            True,
-        )
+        self.assertEqual(result['ledger_deleted'], 0)
+        pending = self.ledger_rows('meetings/orphan/pending-object')[0]
+        self.assertIsNone(pending['deleted_at'])
+        self.assertTrue(meetings_api._future(pending['reconcile_until']))
         # Stale unattached was enqueued and row removed; next sweep deletes object.
         self.assertIsNone(
             next((p for p in self.part_rows(rid2) if p['ordinal'] == 7), None),
@@ -2372,7 +2474,8 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(len(self.ledger_rows(orphan_key)), 1)
         meetings_api.sweep_meetings()
         self.assertNotIn(orphan_key, self.s3.objects)
-        self.assertIsNotNone(self.ledger_rows(orphan_key)[0]['deleted_at'])
+        self.assertIsNone(self.ledger_rows(orphan_key)[0]['deleted_at'])
+        self.assertTrue(meetings_api._future(self.ledger_rows(orphan_key)[0]['reconcile_until']))
 
     def test_staged_data_never_leaks_to_search_mcp_graph_export_or_embeddings(self):
         self.enable_meetings()

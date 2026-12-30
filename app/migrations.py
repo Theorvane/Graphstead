@@ -758,11 +758,21 @@ CREATE TABLE IF NOT EXISTS meeting_cleanup_ledger(
 );
 ALTER TABLE meeting_cleanup_ledger ADD COLUMN IF NOT EXISTS cleanup_token uuid;
 ALTER TABLE meeting_cleanup_ledger ADD COLUMN IF NOT EXISTS reconcile_until timestamptz;
+-- An unattached reservation may still have an outstanding PUT, even when the
+-- uploader disappeared before reporting its timeout. Fence older cleanup claims.
+CREATE OR REPLACE FUNCTION meeting_queue_cleanup(text, uuid, text, boolean)
+RETURNS void LANGUAGE sql AS $$
+  INSERT INTO meeting_cleanup_ledger(object_key, workspace_id, reason, reconcile_until)
+  VALUES($1, $2, $3, CASE WHEN NOT $4 THEN clock_timestamp()+interval '24 hours' END)
+  ON CONFLICT(object_key) DO UPDATE SET
+    deleted_at=NULL, cleanup_token=NULL, next_try=clock_timestamp(),
+    reconcile_until=excluded.reconcile_until
+  WHERE excluded.reconcile_until IS NOT NULL
+    AND meeting_cleanup_ledger.reconcile_until IS NULL;
+$$;
 CREATE OR REPLACE FUNCTION meeting_preserve_object() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
-  INSERT INTO meeting_cleanup_ledger(object_key, workspace_id, reason)
-  VALUES(OLD.object_key, OLD.workspace_id, 'orphan')
-  ON CONFLICT(object_key) DO NOTHING;
+  PERFORM meeting_queue_cleanup(OLD.object_key, OLD.workspace_id, 'orphan', OLD.attached);
   RETURN OLD;
 END $$;
 CREATE OR REPLACE TRIGGER meeting_preserve_object

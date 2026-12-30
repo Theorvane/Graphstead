@@ -624,17 +624,12 @@ def _notify_cancel(c, row):
 
 
 def _enqueue_parts_and_mark(c, row, reason):
-    parts = c.execute(
-        '''SELECT object_key FROM meeting_parts
+    c.execute(
+        '''SELECT meeting_queue_cleanup(object_key, workspace_id, %s, attached)
+           FROM meeting_parts
            WHERE workspace_id=%s AND recording_id=%s AND cleanup_state<>'deleted' ''',
-        (row['workspace_id'], row['id']),
-    ).fetchall()
-    for part in parts:
-        c.execute(
-            '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason)
-               VALUES(%s,%s,%s) ON CONFLICT(object_key) DO NOTHING''',
-            (part['object_key'], row['workspace_id'], reason),
-        )
+        (reason, row['workspace_id'], row['id']),
+    )
     c.execute(
         '''UPDATE meeting_parts SET cleanup_state='pending_delete'
            WHERE workspace_id=%s AND recording_id=%s AND cleanup_state='active' ''',
@@ -1028,17 +1023,7 @@ def register_meetings_api(app, current, write_guard):
         with mutation(scope, admin=False) as c:
             recording = _recording_row(c, scope, mid, lock=True)
             _notify_cancel(c, recording)
-            parts = c.execute(
-                '''SELECT object_key FROM meeting_parts
-                   WHERE workspace_id=%s AND recording_id=%s''',
-                (recording['workspace_id'], recording['id']),
-            ).fetchall()
-            for part in parts:
-                c.execute(
-                    '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason)
-                       VALUES(%s,%s,'cancelled') ON CONFLICT(object_key) DO NOTHING''',
-                    (part['object_key'], recording['workspace_id']),
-                )
+            _enqueue_parts_and_mark(c, recording, 'cancelled')
             deleted = c.execute(
                 '''DELETE FROM meeting_recordings
                    WHERE workspace_id=%s AND id=%s RETURNING id''',
@@ -1271,6 +1256,8 @@ def _drop_unattached_part(workspace_id, recording_id, ordinal, object_key, *,
             (workspace_id, recording_id, ordinal, object_key),
         )
         if enqueue_ledger:
+            # A confirmed late PUT supersedes the provisional reservation window.
+            # An ambiguous result always keeps reconciliation active.
             c.execute(
                 '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason,reconcile_until)
                    SELECT %s,%s,'orphan',
@@ -1280,8 +1267,7 @@ def _drop_unattached_part(workspace_id, recording_id, ordinal, object_key, *,
                        AND attached AND cleanup_state='active'
                    ) ON CONFLICT(object_key) DO UPDATE SET
                      deleted_at=NULL, cleanup_token=NULL, next_try=clock_timestamp(), attempts=0,
-                     reconcile_until=greatest(meeting_cleanup_ledger.reconcile_until,
-                                              excluded.reconcile_until)''',
+                     reconcile_until=excluded.reconcile_until''',
                 (object_key, workspace_id, uncertain, object_key),
             )
 
@@ -2055,12 +2041,7 @@ def _commit_ready(recording, segments, labels):
         verified, status = _verify_worker_access(c, row)
         if status != 'ok':
             return False
-        attached_parts = c.execute(
-            '''SELECT object_key FROM meeting_parts
-               WHERE workspace_id=%s AND recording_id=%s
-                 AND cleanup_state='active' AND attached''',
-            (row['workspace_id'], row['id']),
-        ).fetchall()
+        _enqueue_parts_and_mark(c, row, 'commit')
         c.execute(
             '''UPDATE meeting_recordings SET
                  state='ready', segments=%s::jsonb, speaker_labels=%s::jsonb,
@@ -2076,18 +2057,6 @@ def _commit_ready(recording, segments, labels):
                 row['workspace_id'], row['id'], row['claim_token'],
             ),
         )
-        c.execute(
-            '''UPDATE meeting_parts SET cleanup_state='pending_delete'
-               WHERE workspace_id=%s AND recording_id=%s
-                 AND cleanup_state='active' ''',
-            (row['workspace_id'], row['id']),
-        )
-        for part in attached_parts:
-            c.execute(
-                '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason)
-                   VALUES(%s,%s,'commit') ON CONFLICT(object_key) DO NOTHING''',
-                (part['object_key'], row['workspace_id']),
-            )
         return True
 
 
@@ -2741,22 +2710,17 @@ def expire_meetings(limit=100):
                 (row['workspace_id'], row['id']),
             )
             expired_audio += 1
-        orphan_parts = c.execute(
-            '''SELECT * FROM meeting_parts
-               WHERE cleanup_state='pending_delete'
+        c.execute(
+            '''SELECT meeting_queue_cleanup(object_key, workspace_id, 'orphan', attached)
+               FROM meeting_parts WHERE cleanup_state='pending_delete'
                  AND NOT EXISTS (
                    SELECT 1 FROM meeting_cleanup_ledger l
                    WHERE l.object_key=meeting_parts.object_key
+                     AND (meeting_parts.attached OR l.reconcile_until IS NOT NULL)
                  )
                LIMIT %s''',
             (limit,),
-        ).fetchall()
-        for part in orphan_parts:
-            c.execute(
-                '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason)
-                   VALUES(%s,%s,'orphan') ON CONFLICT(object_key) DO NOTHING''',
-                (part['object_key'], part['workspace_id']),
-            )
+        )
         # The part trigger preserves the key only if this reservation is removed.
         c.execute(
             '''DELETE FROM meeting_parts WHERE object_key IN (
@@ -2788,13 +2752,38 @@ def expire_meetings(limit=100):
     return {'expired_audio': expired_audio, 'expired_drafts': expired_drafts}
 
 
+def _meeting_versions(client, key):
+    if not key.startswith('meetings/'):
+        raise _IntegrityError()
+    markers = {}
+    seen = set()
+    while True:
+        page = client.list_object_versions(Bucket='wiki', Prefix=key, **markers)
+        for group in ('Versions', 'DeleteMarkers'):
+            for entry in page.get(group, ()):
+                if entry['Key'] == key:
+                    if not entry['VersionId']:
+                        raise _IntegrityError()
+                    yield entry['VersionId']
+        if page['IsTruncated'] is False:
+            return
+        cursor = (page['NextKeyMarker'], page.get('NextVersionIdMarker'))
+        if not cursor[0] or cursor in seen:
+            raise _IntegrityError()
+        seen.add(cursor)
+        markers = {'KeyMarker': cursor[0]}
+        if cursor[1]:
+            markers['VersionIdMarker'] = cursor[1]
+
+
 def delete_meeting_objects(limit=100):
     cleanup_items = []
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
         claimed_ledger = c.execute(
-            '''SELECT id,object_key,attempts,reconcile_until>clock_timestamp() AS recheck
+            '''SELECT id,object_key,attempts,reconcile_until>clock_timestamp() AS recheck,
+                      cleanup_token IS NULL AS first_check
                FROM meeting_cleanup_ledger
                WHERE deleted_at IS NULL AND next_try<=clock_timestamp()
                ORDER BY next_try, id
@@ -2815,6 +2804,7 @@ def delete_meeting_objects(limit=100):
                 'object_key': item['object_key'],
                 'attempts': int(item['attempts']),
                 'recheck': item['recheck'],
+                'first_check': item['first_check'],
             })
 
     ledger_deleted = 0
@@ -2832,22 +2822,26 @@ def delete_meeting_objects(limit=100):
             try:
                 if client is None:
                     raise RuntimeError('storage_unavailable')
-                client.delete_object(Bucket='wiki', Key=item['object_key'])
-                outcomes.append((item, True))
+                key = item['object_key']
+                # Collect before mutating so deleting a page cursor cannot skip versions.
+                for version_id in list(_meeting_versions(client, key)):
+                    client.delete_object(Bucket='wiki', Key=key, VersionId=version_id)
+                outcomes.append((item, not any(_meeting_versions(client, key))))
             except Exception:
                 outcomes.append((item, False))
         with db() as c:
             c.execute("SET LOCAL lock_timeout='3s'")
             c.execute("SET LOCAL statement_timeout='30s'")
             for item, success in outcomes:
-                # A timed-out PUT can still reach storage after an absent DELETE.
-                # Only a DELETE started after the reconciliation window is final.
+                # An absent key may still have a PUT in flight. Only a verified
+                # empty listing started after the reconciliation window is final.
                 if success and item['recheck']:
+                    # Check again on the next sweep before spacing out later probes.
                     c.execute(
                         '''UPDATE meeting_cleanup_ledger SET
-                             next_try=least(reconcile_until, clock_timestamp()+interval '5 minutes')
+                             next_try=least(reconcile_until, clock_timestamp()+make_interval(secs=>%s))
                            WHERE id=%s AND cleanup_token=%s AND deleted_at IS NULL''',
-                        (item['id'], item['token']),
+                        (0 if item['first_check'] else 300, item['id'], item['token']),
                     )
                 elif success:
                     completed = c.execute(
