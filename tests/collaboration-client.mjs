@@ -1549,6 +1549,100 @@ test("honest sync-state reducer distinguishes all 7 states without conflating du
   assert.equal(lateLive.awareness, "disabled");
 });
 
+test("partial rejected acknowledgement preserves epoch halt and rejects late awareness live", () => {
+  const scope = outboxScope();
+  const rejectedAt = (clientSeq, code, reason) => ({
+    operation: {
+      operationId: operationId(),
+      noteId: scope.note,
+      epoch,
+      clientSeq,
+      baseRevision: 1,
+      payload: makeDeltaPayload("Rejected "),
+      payloadBytes: 1,
+      createdAtMs: 100 + clientSeq,
+    },
+    code,
+    reason,
+    rejectedAtMs: 200 + clientSeq,
+  });
+  const earlier = rejectedAt(1, "validation_failed", "Invalid payload");
+  const duringEpoch = rejectedAt(2, "epoch_changed", "Epoch rotated");
+
+  let state = createInitialSyncState({ epoch, noteId: scope.note, awareness: "live" });
+  state = reduceSyncState(state, {
+    type: "operation_rejected",
+    rejected: earlier,
+    remainingPending: 1,
+    halt: false,
+  });
+  assert.equal(state.halted, false);
+  assert.equal(state.lastFailureCode, "validation_failed");
+
+  state = reduceSyncState(state, {
+    type: "epoch_changed",
+    reason: "Epoch rotated",
+    rejectedOperations: [duringEpoch],
+  });
+  assert.equal(state.halted, true);
+  assert.equal(state.writable, false);
+  assert.equal(state.awareness, "disabled");
+  assert.equal(state.rejectedOperations.length, 2);
+
+  const afterPartialAck = reduceSyncState(state, {
+    type: "rejected_acknowledged",
+    operationId: duringEpoch.operation.operationId,
+  });
+  assert.equal(afterPartialAck.halted, true);
+  assert.equal(afterPartialAck.writable, false);
+  assert.equal(afterPartialAck.lastFailureCode, "epoch_changed");
+  assert.deepEqual(
+    afterPartialAck.rejectedOperations.map((item) => item.operation.operationId),
+    [earlier.operation.operationId],
+  );
+
+  const lateLive = reduceSyncState(afterPartialAck, {
+    type: "awareness_status",
+    status: "live",
+  });
+  assert.equal(lateLive, afterPartialAck);
+  assert.equal(lateLive.halted, true);
+  assert.equal(lateLive.writable, false);
+  assert.equal(lateLive.awareness, "disabled");
+
+  const restored = reduceSyncState(afterPartialAck, {
+    type: "restored",
+    durableHeadSeq: 0,
+    canonicalRevision: 0,
+    pendingCount: 0,
+    rejectedOperations: [],
+    online: true,
+    writable: true,
+  });
+  assert.equal(restored.halted, false);
+  assert.equal(
+    reduceSyncState(restored, { type: "awareness_status", status: "live" }).awareness,
+    "live",
+  );
+
+  // Storage failure halts writes but must not suppress awareness status corrections.
+  const storageHalted = reduceSyncState(
+    createInitialSyncState({ epoch, noteId: scope.note, awareness: "live" }),
+    { type: "storage_failed", reason: "Outbox storage failed" },
+  );
+  assert.equal(storageHalted.halted, true);
+  assert.equal(storageHalted.writable, false);
+  assert.equal(storageHalted.lastFailureCode, "storage_error");
+  assert.equal(storageHalted.awareness, "live");
+  const storageDisconnected = reduceSyncState(storageHalted, {
+    type: "awareness_status",
+    status: "disconnected",
+  });
+  assert.equal(storageDisconnected.halted, true);
+  assert.equal(storageDisconnected.writable, false);
+  assert.equal(storageDisconnected.awareness, "disconnected");
+});
+
 test("rejected operations stay explicitly recoverable, never overwrite newer canonical source, and block out-of-order sends", async () => {
   const scope = outboxScope();
   const replicaId = operationId();
@@ -3731,6 +3825,8 @@ function createHookRunner(TestReact, useAwareness, initialProps) {
   const effectCleanups = new Map();
   let props = initialProps;
   let latest = null;
+  let firstRender = null;
+  let captureFirstRender = true;
   let rendering = false;
   let needsRender = true;
   let mounted = true;
@@ -3748,6 +3844,10 @@ function createHookRunner(TestReact, useAwareness, initialProps) {
         TestReact.__setActive(instance);
         latest = useAwareness(props);
         TestReact.__setActive(null);
+        if (captureFirstRender) {
+          firstRender = latest;
+          captureFirstRender = false;
+        }
         const pending = instance.pendingEffects.splice(0);
         for (const entry of pending) {
           const previousCleanup = effectCleanups.get(entry.index);
@@ -3774,8 +3874,13 @@ function createHookRunner(TestReact, useAwareness, initialProps) {
     get current() {
       return latest;
     },
+    get firstRender() {
+      return firstRender;
+    },
     setProps(next) {
       props = next;
+      firstRender = null;
+      captureFirstRender = true;
       needsRender = true;
       tick();
     },
@@ -3901,19 +4006,22 @@ test("awareness hook scopes state to current note and eligibility across delayed
       displayName: "Alice",
       ...overrides,
     });
-    const assertClean = () => {
-      assert.equal(runner.current.status, "disabled");
-      assert.deepEqual(runner.current.participants, []);
-      assert.equal(runner.current.epoch, null);
-      assert.equal(runner.current.seq, 0);
+    const assertClean = (view = runner.current) => {
+      assert.equal(view.status, "disabled");
+      assert.deepEqual(view.participants, []);
+      assert.equal(view.epoch, null);
+      assert.equal(view.seq, 0);
     };
+    const assertCleanFirstRender = () => assertClean(runner.firstRender);
 
     runner = createHookRunner(TestReact, useAwareness, propsFor(noteA));
     assert.equal(pendingSettings.length, 1);
     assertClean();
+    assertCleanFirstRender();
 
     // Delayed settings on A, switched to B first: stale A settings must open no socket.
     runner.setProps(propsFor(noteB));
+    assertCleanFirstRender();
     assertClean();
     assert.equal(pendingSettings.length, 2);
     pendingSettings[0].resolve(allowedSettings);
@@ -3945,6 +4053,7 @@ test("awareness hook scopes state to current note and eligibility across delayed
 
     // Switch from live B to A with delayed settings: first render is empty and B leaves.
     runner.setProps(propsFor(noteA));
+    assertCleanFirstRender();
     assertClean();
     assert.equal(socketB.closed, true);
     assert.equal(pendingSettings.length, 3);
@@ -3980,6 +4089,7 @@ test("awareness hook scopes state to current note and eligibility across delayed
 
     // Switch A -> B with delayed B snapshot: empty immediately, then connecting empty until snapshot.
     runner.setProps(propsFor(noteB));
+    assertCleanFirstRender();
     assertClean();
     assert.equal(socketA.closed, true);
     assert.equal(pendingSettings.length, 4);
@@ -4013,6 +4123,7 @@ test("awareness hook scopes state to current note and eligibility across delayed
 
     // Eligibility loss wipes on the first render and closes the active socket.
     runner.setProps(propsFor(noteB, { writable: false }));
+    assertCleanFirstRender();
     assertClean();
     assert.equal(socketB2.closed, true);
     assert.equal(pendingSettings.length, 4);
@@ -4024,8 +4135,9 @@ test("awareness hook scopes state to current note and eligibility across delayed
     );
     assertClean();
 
-    // Cleanup wipes even when the scope key is unchanged (same note, effect dependency change).
+    // Eligibility restoration also exposes a clean first render.
     runner.setProps(propsFor(noteB));
+    assertCleanFirstRender();
     assertClean();
     assert.equal(pendingSettings.length, 5);
     pendingSettings[4].resolve(allowedSettings);
@@ -4043,6 +4155,7 @@ test("awareness hook scopes state to current note and eligibility across delayed
       runner.current.participants.map((participant) => participant.display_name),
       ["Dana"],
     );
+    // Cleanup wipes even when the scope key is unchanged (same note, effect dependency change).
     runner.setProps(propsFor(noteB, { allowInsecureLoopback: true }));
     assertClean();
     assert.equal(socketB3.closed, true);
