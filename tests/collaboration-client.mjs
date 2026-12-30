@@ -1624,6 +1624,23 @@ test("partial rejected acknowledgement preserves epoch halt and rejects late awa
     reduceSyncState(restored, { type: "awareness_status", status: "live" }).awareness,
     "live",
   );
+
+  // Storage failure halts writes but must not suppress awareness status corrections.
+  const storageHalted = reduceSyncState(
+    createInitialSyncState({ epoch, noteId: scope.note, awareness: "live" }),
+    { type: "storage_failed", reason: "Outbox storage failed" },
+  );
+  assert.equal(storageHalted.halted, true);
+  assert.equal(storageHalted.writable, false);
+  assert.equal(storageHalted.lastFailureCode, "storage_error");
+  assert.equal(storageHalted.awareness, "live");
+  const storageDisconnected = reduceSyncState(storageHalted, {
+    type: "awareness_status",
+    status: "disconnected",
+  });
+  assert.equal(storageDisconnected.halted, true);
+  assert.equal(storageDisconnected.writable, false);
+  assert.equal(storageDisconnected.awareness, "disconnected");
 });
 
 test("rejected operations stay explicitly recoverable, never overwrite newer canonical source, and block out-of-order sends", async () => {

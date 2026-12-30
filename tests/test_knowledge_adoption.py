@@ -2955,10 +2955,57 @@ class KnowledgeAdoptionContinuingPolicy(_AdoptionFixture):
             )
         self.assertEqual(denied.exception.status_code, 404)
 
+    def test_rolled_back_grant_does_not_poison_retry_on_same_owner_scope(self):
+        from app import workspace_api
+
+        viewer = self.add_user(
+            role='viewer', username='rollback-grant-viewer@example.invalid',
+        )
+        source = self.nid
+        target = self.create_target(title='Rollback Grant Target')
+        self.restrict_note(source)
+        self.restrict_note(target)
+        self.confirm_adoption([source], target)
+
+        def grant(note_id):
+            with workspace_api.mutation(self.scope) as c:
+                c.execute(
+                    'UPDATE notes SET parent_id=%s,restricted=%s WHERE id=%s',
+                    (None, True, note_id),
+                )
+                c.execute('DELETE FROM note_grants WHERE note_id=%s', (note_id,))
+                c.execute(
+                    'INSERT INTO note_grants VALUES(%s,%s,%s)',
+                    (note_id, 'user', viewer),
+                )
+
+        with patch.object(workspace_api, 'db', self.db):
+            with self.assertRaises(HTTPException) as denied:
+                grant(target)
+            self.assertEqual(denied.exception.status_code, 409)
+            with self.db() as c:
+                self.assertIsNone(c.execute(
+                    'SELECT 1 FROM note_grants WHERE note_id=%s AND subject_id=%s',
+                    (target, viewer),
+                ).fetchone())
+            grant(source)
+            with self.db() as c:
+                self.assertIsNotNone(c.execute(
+                    'SELECT 1 FROM note_grants WHERE note_id=%s AND subject_kind=%s AND subject_id=%s',
+                    (source, 'user', viewer),
+                ).fetchone())
+                self.assertIsNone(c.execute(
+                    'SELECT 1 FROM note_grants WHERE note_id=%s AND subject_id=%s',
+                    (target, viewer),
+                ).fetchone())
+
     def test_direct_mutation_capture_fallback_removed(self):
         from app import adoption_audience
 
         _editor_id, editor = self.add_editor()
+        source = self.nid
+        target = self.create_target()
+        self.confirm_adoption([source], target)
         with patch.object(
             adoption_audience, 'live_audience',
             side_effect=AssertionError('direct fallback scanned workspace audience'),

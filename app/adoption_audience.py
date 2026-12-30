@@ -753,26 +753,41 @@ def live_audience(c, workspace_id: str, focus_ids) -> dict:
     return result
 
 
-def _cached_live_audience(c, principal, workspace_id: str, focus_ids) -> dict:
-    """Reuse one live audience snapshot across a single mutation pass.
+def _shared_audience_cache_allowed(c) -> bool:
+    row = c.execute(
+        '''SELECT current_setting('track_counts')='on' AS enabled,
+                  EXISTS(
+                    SELECT 1 FROM pg_stat_xact_user_tables
+                    WHERE schemaname=current_schema()
+                      AND (n_tup_ins>0 OR n_tup_upd>0 OR n_tup_del>0)
+                  ) AS changed'''
+    ).fetchone()
+    return bool(row and row['enabled'] is True and row['changed'] is not True)
 
-    The key includes the global access_version bumped by every policy/note
-    trigger; cached channels with expiry remain valid only until that expiry.
+
+def _cached_live_audience(c, principal, workspace_id: str, focus_ids) -> dict:
+    """Reuse one committed live audience snapshot within ordinary-save checks.
+
+    Reuse only occurs in read-only transactions keyed by the global
+    access_version bumped by every policy/note trigger; cached channels with
+    expiry remain valid only until that expiry. Mutation pre/post audiences are
+    always computed freshly per transaction.
     """
     focus = tuple(dict.fromkeys(str(nid) for nid in focus_ids))
+    shared = _shared_audience_cache_allowed(c)
     version_row = c.execute(
         'SELECT version, now() AS current_time FROM access_version WHERE id=1'
     ).fetchone()
     version = version_row['version'] if version_row else None
     current_time = version_row['current_time'] if version_row else None
-    cache = getattr(principal, '_graphstead_adoption_audience_cache', None)
+    cache = getattr(principal, '_graphstead_adoption_audience_cache', None) if shared else None
     key = (str(workspace_id), version, tuple(sorted(focus)))
     if version is not None and cache is not None and key in cache:
         cached, valid_until = cache[key]
         if valid_until is None or (current_time is not None and current_time < valid_until):
             return cached
     audience = live_audience(c, workspace_id, focus)
-    if version is not None and current_time is not None:
+    if shared and version is not None and current_time is not None:
         expiries = []
         cacheable = True
         for info in audience.values():
@@ -1001,8 +1016,8 @@ def validate_continuing_mutation(scope, c, db_factory=None):
     if db_factory is None:
         raise HTTPException(503, 'Service temporarily unavailable')
     with db_factory() as pre_c:
-        pre_audience = _cached_live_audience(pre_c, scope.principal, wid, sorted(focus))
-    audience = _cached_live_audience(c, scope.principal, wid, sorted(focus))
+        pre_audience = live_audience(pre_c, wid, sorted(focus))
+    audience = live_audience(c, wid, sorted(focus))
     owners = _workspace_owner_ids(c, wid)
     redemption = getattr(c, _REDEMPTION_ATTR, {})
     redeemed_readers = (

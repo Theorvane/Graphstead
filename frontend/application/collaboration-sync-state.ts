@@ -457,7 +457,7 @@ export function reduceSyncState(
     }
 
     case "awareness_status": {
-      if (current.halted) return current;
+      if (current.halted && current.lastFailureCode === "epoch_changed") return current;
       return { ...current, awareness: safeAwarenessStatus(event.status) };
     }
 
