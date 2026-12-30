@@ -116,7 +116,6 @@ export function shiftSegmentsAfterEdit(
       return {
         ...seg,
         end: seg.start + replacementLength,
-        pending: replacementLength === 0 && seg.pending,
       };
     }
     if (i > index) {

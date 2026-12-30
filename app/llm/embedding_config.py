@@ -7,7 +7,9 @@ decision enables a separately verified transport path.
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,7 +33,8 @@ MAX_URL_LENGTH = 2048
 MAX_EMBEDDING_INPUTS = 2048
 MAX_EMBEDDING_INPUT_BYTES = 4 * 1024 * 1024
 ENDPOINT_PATH = '/v1/embeddings'
-LIVE_EMBEDDING_HTTP_ENABLED = False
+LIVE_EMBEDDING_HTTP_ENABLED = False  # Retained for pure-contract compatibility; runtime lives in embedding_provider.
+EXTERNAL_FINGERPRINT_PREFIX = 'external_api:v1:sha256:'
 
 _PROVIDER_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{1,63}$')
 _MODEL_RE = re.compile(r'^[A-Za-z0-9_./:-]{1,128}$')
@@ -184,6 +187,9 @@ class EmbeddingConfig:
     dimension: int | None = None
     external_enabled: bool = False
     allow_loopback: bool = False
+    approval_id: str | None = None
+    tokenizer_sha256: str | None = None
+    dialect: str | None = None
 
     def __post_init__(self) -> None:
         if self.backend == MINILM_BACKEND:
@@ -202,7 +208,9 @@ class EmbeddingConfig:
             if (type(self.external_enabled) is not bool or self.external_enabled is not False
                     or type(self.base_url) is not str or self.base_url != ''
                     or self.encrypted_api_key is not None
-                    or type(self.allow_loopback) is not bool or self.allow_loopback is not False):
+                    or type(self.allow_loopback) is not bool or self.allow_loopback is not False
+                    or self.approval_id is not None or self.tokenizer_sha256 is not None
+                    or self.dialect is not None):
                 raise_security_error('configuration')
             return
         if self.backend != EXTERNAL_BACKEND:
@@ -219,6 +227,14 @@ class EmbeddingConfig:
         if (type(self.dimension) is not int
                 or not 1 <= self.dimension <= MAX_EMBEDDING_DIMENSION):
             raise_security_error('dimension')
+        if self.approval_id is not None and not _is_valid_approval_id(self.approval_id):
+            raise_security_error('configuration')
+        if self.tokenizer_sha256 is not None and (
+                type(self.tokenizer_sha256) is not str
+                or not re.fullmatch(r'[0-9a-f]{64}', self.tokenizer_sha256)):
+            raise_security_error('tokenizer')
+        if self.dialect is not None and self.dialect != 'embeddings-v1':
+            raise_security_error('dialect')
         if type(self.encrypted_api_key) is not EncryptedSecret:
             raise_security_error('custody')
         _credential_metadata(self.encrypted_api_key)
@@ -254,11 +270,40 @@ class EmbeddingConfig:
         )
 
 
-def embedding_generation_fingerprint(config: EmbeddingConfig) -> str:
-    """Canonical configured (backend, model, dimension) generation identity."""
+def canonical_external_endpoint(config: EmbeddingConfig) -> str:
+    """Exact canonical HTTPS /v1/embeddings destination without any I/O."""
     if type(config) is not EmbeddingConfig:
         raise_security_error('configuration')
     config.validate()
+    if config.backend != EXTERNAL_BACKEND:
+        raise_security_error('configuration')
+    endpoint, _rule = _parse_base_url(
+        config.base_url,
+        allow_loopback=config.allow_loopback,
+        approval_id=config.approval_id or _VALIDATION_APPROVAL_ID,
+    )
+    return endpoint
+
+
+def embedding_generation_fingerprint(config: EmbeddingConfig) -> str:
+    """Canonical configured generation identity; never includes keys."""
+    if type(config) is not EmbeddingConfig:
+        raise_security_error('configuration')
+    config.validate()
+    if config.backend == EXTERNAL_BACKEND and (
+            config.approval_id is not None or config.tokenizer_sha256 is not None
+            or config.dialect is not None):
+        endpoint = canonical_external_endpoint(config)
+        canonical = json.dumps({
+            'backend': config.backend,
+            'provider': config.provider,
+            'endpoint': endpoint,
+            'model': config.model,
+            'tokenizer_sha256': config.tokenizer_sha256,
+            'dialect': config.dialect,
+            'dimension': config.dimension,
+        }, sort_keys=True, separators=(',', ':'), ensure_ascii=True)
+        return EXTERNAL_FINGERPRINT_PREFIX + hashlib.sha256(canonical.encode('ascii')).hexdigest()
     return f'backend={config.backend};model={config.model};dimension={config.dimension}'
 
 

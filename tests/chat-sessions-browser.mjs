@@ -1,4 +1,4 @@
-import {chatFixture} from "./chat-fixture.mjs";
+import {chatFixture, heldAgentStream, appendHeldResult} from "./chat-fixture.mjs";
 import { createRequire } from "node:module";
 import { join, basename } from "node:path";
 import { existsSync } from "node:fs";
@@ -116,7 +116,7 @@ async function check(width, ko) {
         ...appended,answer:appended.answer,mode:"llm_rag",action:"ask",replace_allowed:false,
         suggested_links:[],tasks:[],source_truncated:false,insertable_markdown:"Result",suggested_title:"",
         citations:chat?[]:[{id:"b",title:"Page b",revision:1,anchor:"",snippet:"x",heading:"Page b"}],
-        steps:chat?[]:[{tool:"list_notes",label:"List",detail:"2",status:"done"},
+        steps:chat?[]:[{tool:"list_notes",label:"List",detail:"trace-"+runs.length,status:"done"},
           {tool:"read_note",label:"Read",detail:"unavailable",status:"error"}],
       }});
     }
@@ -1127,9 +1127,10 @@ async function check(width, ko) {
       assert.equal((await targetDeleteP).status(),deleteBStatus);
       assert.equal(delete404Sid,null);
       await page.waitForFunction(()=>document.querySelectorAll(".agent-stream .agent-msg-user").length===0);
-      assert.equal(await page.locator(".agent-stream .agent-steps-list").count(),0);
+      assert.equal(await page.locator(".agent-stream .agent-steps-list:not([hidden])").count(),0);
       assert.equal(await page.locator(".agent-stream").getByText(sourceLabel,{exact:true}).count(),0);
       assert.equal(await page.locator(".agent-stream").getByText("Answer "+sourceRun,{exact:true}).count(),0);
+      assert.equal(await page.locator(".agent-stream").evaluate((el,marker)=>!String(el.textContent||"").includes(marker),"trace-"+sourceRun),true,"source trace marker absent including hidden nodes");
       assert.equal(await l(".agent-composer-input:visible").inputValue(),draftLabel);
       releaseTargetDetail();
       await page.waitForTimeout(250);
@@ -1150,7 +1151,8 @@ async function check(width, ko) {
       assert.equal(await page.locator(".agent-stream").getByText(sourceLabel,{exact:true}).count(),0);
       assert.equal(await page.locator(".agent-stream").getByText(targetLabel,{exact:true}).count(),0);
       assert.equal(await page.locator(".agent-stream").getByText("Answer "+sourceRun,{exact:true}).count(),0);
-      assert.equal(await page.locator(".agent-stream .agent-steps-list").count(),0);
+      assert.equal(await page.locator(".agent-stream .agent-steps-list:not([hidden])").count(),0);
+      assert.equal(await page.locator(".agent-stream").evaluate((el,markers)=>!markers.some(m=>String(el.textContent||"").includes(m)),["trace-"+sourceRun,"trace-"+targetRun]),true,"prior trace markers absent including hidden nodes");
     }
 
     await open();
@@ -1283,11 +1285,12 @@ async function check(width, ko) {
         assert.equal((await targetDeleteP).status(),deleteBStatus);
         assert.equal(delete404Sid,null);
         await page.waitForFunction(()=>document.querySelectorAll(".agent-stream .agent-msg-user").length===0);
-        assert.equal(await page.locator(".agent-stream .agent-steps-list").count(),0);
+        assert.equal(await page.locator(".agent-stream .agent-steps-list:not([hidden])").count(),0);
         assert.equal(await page.locator(".agent-stream").getByText(targetLabel,{exact:true}).count(),0);
         assert.equal(await page.locator(".agent-stream").getByText("Answer "+targetRun,{exact:true}).count(),0);
         assert.equal(await page.locator(".agent-stream").getByText(sourceLabel,{exact:true}).count(),0);
         assert.equal(await page.locator(".agent-stream").getByText("Answer "+sourceRun,{exact:true}).count(),0);
+        assert.equal(await page.locator(".agent-stream").evaluate((el,markers)=>!markers.some(m=>String(el.textContent||"").includes(m)),["trace-"+sourceRun,"trace-"+targetRun]),true,"deleted trace markers absent including hidden nodes");
         assert.equal(await page.evaluate(()=>localStorage.getItem("gs:chat:active:admin:w")),null);
         assert.equal(await l(".agent-composer-input:visible").inputValue(),draftLabel);
         const newRun=runs.length+1;
@@ -1306,7 +1309,8 @@ async function check(width, ko) {
         assert.equal(await page.locator(".agent-stream").getByText("Answer "+targetRun,{exact:true}).count(),0);
         assert.equal(await page.locator(".agent-stream").getByText(sourceLabel,{exact:true}).count(),0);
         assert.equal(await page.locator(".agent-stream").getByText("Answer "+sourceRun,{exact:true}).count(),0);
-        assert.equal(await page.locator(".agent-stream .agent-steps-list").count(),0);
+        assert.equal(await page.locator(".agent-stream .agent-steps-list:not([hidden])").count(),0);
+        assert.equal(await page.locator(".agent-stream").evaluate((el,markers)=>!markers.some(m=>String(el.textContent||"").includes(m)),["trace-"+sourceRun,"trace-"+targetRun]),true,"prior trace markers absent including hidden nodes after new run");
       }
     }
     assert.deepEqual(errors,[]);
@@ -1314,5 +1318,773 @@ async function check(width, ko) {
   }catch(e){console.error(width,ko,e.message,errors,(await page.locator("body").innerText()).slice(-300));process.exitCode=1}
   finally{await page.close()}
 }
-try{for(const width of [1280,390]) for(const ko of [true,false]) await check(width,ko)}
-finally{await browser.close()}
+try{
+  for(const width of [1280,390]) for(const ko of [true,false]) await check(width,ko);
+} catch(e){console.error("FAIL matrix",e);process.exitCode=1}
+try{
+  for(const width of [1440,390]) for(const ko of [true,false]) for(const theme of ["light","dark"]) await heldSessionsCheck(width,ko,theme);
+} finally { await browser.close(); }
+
+
+async function heldSessionsCheck(width, ko, theme) {
+  const copy = {
+    working: ko ? "처리 중…" : "Working…",
+    choosing: ko ? "분석 및 도구 선택 중…" : "Analyzing and choosing tools…",
+    searching: ko ? "검색 중…" : "Searching…",
+    previousChat: ko ? "이전 대화" : "Previous chat",
+    requestFailed: ko ? "요청을 처리하지 못했습니다." : "Could not complete the request.",
+    interrupted: ko
+      ? "응답 대기를 중지했습니다. 서버에서 작업이 계속될 수 있습니다."
+      : "Stopped waiting. The server may still be processing the request.",
+    sourceChanged: ko
+      ? "선택한 문서의 접근 권한이 변경되었습니다. 새로고침 후 다시 시도하세요."
+      : "Access to the selected source changed. Reload and try again.",
+    recoveryConfigChanged: ko
+      ? "설정이 변경되어 이전 응답을 복구할 수 없습니다. 이전 요청을 버리거나 새 대화를 시작하세요."
+      : "Settings changed. Discard the pending turn or start a new chat.",
+  };
+  const setupPage = async (scenario) => {
+    const page = await browser.newPage({
+      locale: ko ? "ko-KR" : "en-US",
+      viewport: { width, height: width === 390 ? 844 : 900 },
+    });
+    await page.addInitScript((value) => localStorage.setItem("wiki-theme", value), theme);
+    page.setDefaultTimeout(9000);
+    const errors = [];
+    const consoleErrors = [];
+    const nav = navigationFixture();
+    const chats = chatFixture();
+    const state = {
+      loggedOut: false,
+      membershipLost: false,
+      recoverConflict: false,
+      heldDetail: null,
+    };
+    page.on("pageerror", (e) => errors.push(e.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    const notes = ["a", "b"].map((id) => ({
+      id,
+      title: "Page " + id,
+      body: "Fixture",
+      rev: 1,
+      workspace_id: "w",
+    }));
+    const data = {
+      "/session": {
+        csrf: "fixture",
+        workspace_id: "w",
+        role: "owner",
+        user: { id: "admin", display_name: "User", is_admin: true },
+      },
+      "/workspaces": [{ id: "w", role: "owner", name: "Alpha" }],
+      "/notes": notes,
+      "/notes/a": notes[0],
+      "/notes/b": notes[1],
+      "/graph": { nodes: [], edges: [] },
+      "/status": { jobs: [], indexed: 0, total: 0 },
+      "/organization/settings": { enabled: false },
+      "/setup/status": { enabled: false },
+      "/agent/settings": {
+        enabled: true,
+        provider_id: "p1",
+        config_id: "cfg",
+        base_url: "https://fixture.invalid",
+        model: "one",
+        reasoning_effort: null,
+        has_api_key: true,
+        providers: [
+          {
+            provider_id: "p1",
+            provider_rev: "r1",
+            kind: "custom",
+            name: "Fixture",
+            base_url: "https://fixture.invalid",
+            has_api_key: true,
+          },
+        ],
+      },
+      "/agent/models": {
+        config_id: "cfg",
+        groups: [
+          {
+            provider_id: "p1",
+            provider_rev: "r1",
+            name: "Fixture",
+            items: [{ id: "one", label: "One", efforts: [], default_effort: null }],
+            error: null,
+          },
+        ],
+      },
+    };
+    const held = await heldAgentStream(page);
+    await page.route("**/*", async (route) => {
+      const req = route.request();
+      const path = new URL(req.url()).pathname;
+      const k = path.slice(4);
+      if (k.startsWith("/agent/sessions")) {
+        if (state.loggedOut) return route.fulfill({ status: 401, json: { detail: "Login required" } });
+        if (state.membershipLost) {
+          if (req.method() === "GET" && k === "/agent/sessions") {
+            return route.fulfill({ json: { sessions: [] } });
+          }
+          if (req.method() === "GET" && /^\/agent\/sessions\/[^/]+$/.test(k)) {
+            return route.fulfill({ status: 403, json: { detail: "Workspace membership required" } });
+          }
+        }
+        if (
+          state.recoverConflict &&
+          req.method() === "POST" &&
+          k.endsWith("/recover")
+        ) {
+          state.recoverConflict = false;
+          return route.fulfill({ status: 409, json: { detail: "Agent settings changed" } });
+        }
+        if (state.heldDetail && req.method() === "GET" && k === `/agent/sessions/${state.heldDetail.sid}`) {
+          const heldDetail = state.heldDetail;
+          state.heldDetail = null;
+          heldDetail.started();
+          await heldDetail.release;
+        }
+        return chats.serve(route);
+      }
+      if (k === "/session" && state.loggedOut) {
+        return route.fulfill({ status: 401, json: { detail: "Login required" } });
+      }
+      if (path === "/") return route.fulfill({ path: "app/static/index.html" });
+      if (path.startsWith("/static/")) {
+        const f = join(process.argv[2], basename(path));
+        return route.fulfill({ path: existsSync(f) ? f : join("app", path) });
+      }
+      if (k === "/workspace/me/navigation") return nav.serve(route);
+      if (k.endsWith("/annotations"))
+        return route.fulfill({
+          json: { manual: { tags: [], categories: [], related: [] }, related: [], derived: null },
+        });
+      if (k === "/preview-blocks") return route.fulfill({ json: { html: ["<p>Fixture</p>"] } });
+      if (k.endsWith("/permissions"))
+        return route.fulfill({
+          json: { read: true, write: true, admin: true, parent_id: null, restricted: false, grants: [] },
+        });
+      return route.fulfill({ json: data[k] ?? [] });
+    });
+    return { page, chats, held, state, errors, consoleErrors };
+  };
+  const rec = (value) => JSON.stringify(value) + "\n";
+  const pendingKey = (sid) => `gs:chat:pending:v1:admin:w:${sid}`;
+  const openAI = async (page) => {
+    const l = (selector) => page.locator(selector).first();
+    await page.goto("https://example.invalid/?workspace=w&note=a");
+    await l("#note-title").waitFor();
+    if (width === 390) await l("[data-sidebar-toggle=true]:visible").click();
+    await page
+      .locator(".nav-quick-item:visible")
+      .getByText(ko ? "AI 에이전트" : "AI agent", { exact: true })
+      .click();
+    await l(".agent-composer-model:visible").getByText(/One/).waitFor();
+  };
+  const ensureLayout = async (page, layout) => {
+    const l = (selector) => page.locator(selector).first();
+    const panel = page.locator(`.agent-panel.agent-${layout}:visible`).first();
+    if ((await panel.count()) === 0) {
+      await l(".agent-panel:visible .chat-resize").click();
+      await panel.waitFor();
+    }
+    return panel;
+  };
+  const holdDetail = (state) => {
+    let startedResolve;
+    let releaseResolve;
+    const started = new Promise((resolve) => {
+      startedResolve = resolve;
+    });
+    const released = new Promise((resolve) => {
+      releaseResolve = resolve;
+    });
+    state.heldDetail = { sid: null, started: () => startedResolve(), release: released };
+    return {
+      setSid(sid) {
+        state.heldDetail.sid = sid;
+      },
+      started,
+      release: () => releaseResolve(),
+    };
+  };
+  try {
+    for (const scenario of ["source", "membership", "unauthorized", "disconnect"]) {
+      const { page, chats, held, state, errors, consoleErrors } = await setupPage(scenario);
+      const l = (selector) => page.locator(selector).first();
+      try {
+        await openAI(page);
+        await ensureLayout(page, "full");
+        if (scenario === "source") {
+          // First committed turn gives the session a sensitive title and answer.
+          await l(".agent-composer-input:visible").fill("Source secret prompt");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(1);
+          const firstBody = JSON.parse(held.calls[0].body);
+          const firstResult = appendHeldResult(chats, firstBody, {
+            mode: "llm_rag",
+            source_truncated: false,
+            replace_allowed: false,
+            action: "ask",
+            answer: "Source secret answer",
+            insertable_markdown: "Source secret answer",
+            suggested_title: "",
+            citations: [],
+            suggested_links: [],
+            tasks: [],
+            steps: [
+              {
+                tool: "read_note",
+                label: "raw",
+                kind: "read",
+                status: "done",
+                detail: "v1",
+                target: "Source secret target (v1)",
+                duration_ms: 1,
+              },
+            ],
+          });
+          await held.pushText(rec({ type: "done", result: firstResult }));
+          await page.getByText("Source secret answer", { exact: true }).waitFor();
+          assert.equal(await l(".chat-toolbar .chat-title:visible").innerText(), "Source secret prompt");
+          // Second turn streams a synthetic target, then a definitive source-access 409.
+          await l(".agent-composer-input:visible").fill("Second preview prompt");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(2);
+          const secondBody = JSON.parse(held.calls[1].body);
+          const sid = secondBody.session_id;
+          await held.pushText(rec({ type: "status", stage: "choosing" }));
+          await held.pushText(
+            rec({
+              type: "step_start",
+              id: 1,
+              step: { tool: "read_note", label: "Read note", kind: "read", status: "running", detail: "" },
+            }),
+          );
+          await held.pushText(
+            rec({
+              type: "step_end",
+              id: 1,
+              step: {
+                tool: "read_note",
+                label: "Read note",
+                kind: "read",
+                status: "done",
+                detail: "v1",
+                duration_ms: 5,
+                target: "Synthetic secret target (v1)",
+              },
+            }),
+          );
+          await page
+            .locator(".agent-panel:visible .agent-step-target")
+            .filter({ hasText: "Synthetic secret target" })
+            .last()
+            .waitFor();
+          const beforeLayout = await l(".agent-panel:visible").evaluate((el) =>
+            el.classList.contains("agent-full") ? "full" : "side",
+          );
+          await l(".agent-panel:visible .chat-resize").click();
+          await page
+            .locator(`.agent-panel.agent-${beforeLayout === "full" ? "side" : "full"}:visible .agent-step-target`)
+            .filter({ hasText: "Synthetic secret target" })
+            .waitFor();
+          assert.equal(held.calls.length, 2);
+          await ensureLayout(page, "full");
+          const entry = chats.all.get(sid);
+          entry.session.title = "Allowed title";
+          entry.messages = [];
+          entry.session.msg_count = 0;
+          const detail = holdDetail(state);
+          detail.setSid(sid);
+          await held.pushText(rec({ type: "error", status: 409, detail: "Source access changed" }));
+          await detail.started;
+          await page.waitForFunction(
+            (texts) => !texts.some((text) => document.body.innerText.includes(text)),
+            ["Synthetic secret target", "Source secret answer", "Source secret prompt"],
+          );
+          assert.equal(await page.locator(".agent-live-turn").count(), 0);
+          assert.equal(
+            await page.locator(".agent-stream").evaluate((el) => {
+              const text = String(el.textContent || "");
+              return !text.includes("Synthetic secret target") && !text.includes("Source secret answer");
+            }),
+            true,
+            "hidden transcript/target cleared",
+          );
+          assert.equal(await l(".chat-toolbar .chat-title:visible").innerText(), copy.previousChat);
+          assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), pendingKey(sid)), null);
+          await l(".chat-error").filter({ hasText: copy.sourceChanged }).waitFor();
+          detail.release();
+          await l(".chat-toolbar .chat-title:visible").filter({ hasText: "Allowed title" }).waitFor();
+          await page.waitForFunction(
+            () => !document.body.innerText.includes("Synthetic secret target") &&
+              !document.body.innerText.includes("Source secret answer"),
+          );
+          assert.equal(await page.locator(".agent-msg-user").count(), 0);
+          assert.equal(await page.locator(".chat-error").count(), 0);
+          // Corrected retry after a definitive 409 uses a fresh turn id and creates one pair.
+          await l(".agent-composer-input:visible").fill("Corrected retry");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(3);
+          const thirdBody = JSON.parse(held.calls[2].body);
+          assert.notEqual(thirdBody.turn_id, secondBody.turn_id);
+          const thirdResult = appendHeldResult(chats, thirdBody, {
+            mode: "llm_rag",
+            source_truncated: false,
+            replace_allowed: false,
+            action: "ask",
+            answer: "Corrected answer",
+            insertable_markdown: "Corrected answer",
+            suggested_title: "",
+            citations: [],
+            suggested_links: [],
+            tasks: [],
+            steps: [],
+          });
+          await held.pushText(rec({ type: "status", stage: "generating" }));
+          await held.pushText(rec({ type: "done", result: thirdResult }));
+          await page.getByText("Corrected answer", { exact: true }).waitFor();
+          assert.equal(held.calls.length, 3);
+          assert.equal(await page.locator(".agent-msg-user").count(), 1);
+          assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 1);
+          assert.equal(entry.messages.length, 2);
+          assert.equal(
+            await page.evaluate((key) => sessionStorage.getItem(key), pendingKey(sid)),
+            null,
+          );
+          await page.reload();
+          await openAI(page);
+          await page.getByText("Corrected answer", { exact: true }).waitFor();
+          assert.equal(
+            await page.locator(".agent-stream").evaluate((el) => {
+              const text = String(el.textContent || "");
+              return !text.includes("Source secret answer") && !text.includes("Synthetic secret target");
+            }),
+            true,
+            "no stale secret after reload",
+          );
+          assert.deepEqual(errors, []);
+          console.log("PASS held sessions source", width, ko ? "ko" : "en", theme);
+        } else if (scenario === "membership") {
+          await l(".agent-composer-input:visible").fill("Member secret prompt");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(1);
+          const firstBody = JSON.parse(held.calls[0].body);
+          const firstResult = appendHeldResult(chats, firstBody, {
+            mode: "llm_rag",
+            source_truncated: false,
+            replace_allowed: false,
+            action: "ask",
+            answer: "Member secret answer",
+            insertable_markdown: "Member secret answer",
+            suggested_title: "",
+            citations: [],
+            suggested_links: [],
+            tasks: [],
+            steps: [],
+          });
+          await held.pushText(rec({ type: "done", result: firstResult }));
+          await page.getByText("Member secret answer", { exact: true }).waitFor();
+          await l(".agent-composer-input:visible").fill("Member preview prompt");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(2);
+          const secondBody = JSON.parse(held.calls[1].body);
+          const sid = secondBody.session_id;
+          await held.pushText(rec({ type: "status", stage: "searching" }));
+          await held.pushText(
+            rec({
+              type: "step_start",
+              id: 1,
+              step: { tool: "search_notes", label: "Search notes", kind: "search", status: "running", detail: "" },
+            }),
+          );
+          await held.pushText(
+            rec({
+              type: "step_end",
+              id: 1,
+              step: {
+                tool: "search_notes",
+                label: "Search notes",
+                kind: "search",
+                status: "done",
+                detail: "1",
+                duration_ms: 4,
+                target: "Member preview secret",
+              },
+            }),
+          );
+          await l(".agent-step-target").filter({ hasText: "Member preview secret" }).waitFor();
+          state.membershipLost = true;
+          await held.pushText(rec({ type: "error", status: 403, detail: "Workspace membership required" }));
+          await page.waitForFunction(
+            () => document.querySelectorAll(".agent-live-turn").length === 0 &&
+              !document.body.innerText.includes("Member preview secret") &&
+              !document.body.innerText.includes("Member secret answer") &&
+              !document.body.innerText.includes("Member secret prompt"),
+          );
+          assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), pendingKey(sid)), null);
+          assert.equal(await page.evaluate(() => localStorage.getItem("gs:chat:active:admin:w")), null);
+          assert.equal(await page.locator(".agent-msg-user").count(), 0);
+          assert.equal(await page.locator(".chat-error").count(), 1);
+          const titleText = await l(".chat-toolbar .chat-title:visible").innerText();
+          assert.ok(!titleText.includes("Member secret"));
+          // Opening the session list must not surface inaccessible title rows.
+          await l('[aria-label="' + (ko ? "대화 세션" : "Chat sessions") + '"]:visible').click();
+          await page.locator(".chat-sessions-pop:visible").waitFor();
+          await page.waitForTimeout(100);
+          assert.equal(
+            await page.locator(".chat-sessions-pop").evaluate((el) => {
+              const text = String(el.textContent || "");
+              return !text.includes("Member secret prompt") && !text.includes("Member secret answer");
+            }),
+            true,
+          );
+          await page.keyboard.press("Escape");
+          await page.reload();
+          await openAI(page);
+          await page.waitForFunction(
+            () => !document.body.innerText.includes("Member secret prompt") &&
+              !document.body.innerText.includes("Member secret answer") &&
+              !document.body.innerText.includes("Member preview secret"),
+          );
+          assert.equal(await page.evaluate(() => localStorage.getItem("gs:chat:active:admin:w")), null);
+          assert.deepEqual(errors, []);
+          console.log("PASS held sessions membership", width, ko ? "ko" : "en", theme);
+        } else if (scenario === "unauthorized") {
+          await l(".agent-composer-input:visible").fill("Auth secret prompt");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(1);
+          const firstBody = JSON.parse(held.calls[0].body);
+          const firstResult = appendHeldResult(chats, firstBody, {
+            mode: "llm_rag",
+            source_truncated: false,
+            replace_allowed: false,
+            action: "ask",
+            answer: "Auth secret answer",
+            insertable_markdown: "Auth secret answer",
+            suggested_title: "",
+            citations: [],
+            suggested_links: [],
+            tasks: [],
+            steps: [],
+          });
+          await held.pushText(rec({ type: "done", result: firstResult }));
+          await page.getByText("Auth secret answer", { exact: true }).waitFor();
+          await l(".agent-composer-input:visible").fill("Auth preview prompt");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(2);
+          const secondBody = JSON.parse(held.calls[1].body);
+          await held.pushText(rec({ type: "status", stage: "choosing" }));
+          await held.pushText(
+            rec({
+              type: "step_start",
+              id: 1,
+              step: { tool: "read_note", label: "Read note", kind: "read", status: "running", detail: "" },
+            }),
+          );
+          await held.pushText(
+            rec({
+              type: "step_end",
+              id: 1,
+              step: {
+                tool: "read_note",
+                label: "Read note",
+                kind: "read",
+                status: "done",
+                detail: "v1",
+                duration_ms: 3,
+                target: "Auth preview secret (v1)",
+              },
+            }),
+          );
+          await l(".agent-step-target").filter({ hasText: "Auth preview secret" }).waitFor();
+          state.loggedOut = true;
+          await held.pushText(rec({ type: "error", status: 401, detail: "Login required" }));
+          await page.waitForFunction(
+            () => !document.body.innerText.includes("Auth preview secret") &&
+              !document.body.innerText.includes("Auth secret answer") &&
+              !document.body.innerText.includes("Auth secret prompt"),
+          );
+          assert.equal(
+            await page.evaluate(
+              () =>
+                Object.keys(sessionStorage).filter((key) => key.startsWith("gs:chat:pending:")).length,
+            ),
+            0,
+          );
+          assert.equal(
+            await page.evaluate(() =>
+              JSON.stringify(localStorage).includes("Auth secret"),
+            ),
+            false,
+          );
+          assert.equal(await page.locator(".agent-live-turn").count(), 0);
+          await page.reload();
+          await page.waitForFunction(
+            () => !document.body.innerText.includes("Auth preview secret") &&
+              !document.body.innerText.includes("Auth secret answer") &&
+              !document.body.innerText.includes("Auth secret prompt"),
+          );
+          assert.equal(
+            await page.evaluate(
+              () =>
+                Object.keys(sessionStorage).filter((key) => key.startsWith("gs:chat:pending:")).length,
+            ),
+            0,
+          );
+          void secondBody;
+          assert.deepEqual(errors, []);
+          console.log("PASS held sessions unauthorized", width, ko ? "ko" : "en", theme);
+        } else {
+          // Disconnect before commit.
+          await l(".agent-composer-input:visible").fill("Disconnect before");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(1);
+          const body1 = JSON.parse(held.calls[0].body);
+          const sid = body1.session_id;
+          const key = pendingKey(sid);
+          await held.pushText(rec({ type: "status", stage: "choosing" }));
+          await held.pushText(
+            rec({
+              type: "step_start",
+              id: 1,
+              step: { tool: "read_note", label: "Read note", kind: "read", status: "running", detail: "" },
+            }),
+          );
+          await held.pushText(
+            rec({
+              type: "step_end",
+              id: 1,
+              step: {
+                tool: "read_note",
+                label: "Read note",
+                kind: "read",
+                status: "done",
+                detail: "v1",
+                duration_ms: 2,
+                target: "Disconnect target (v1)",
+              },
+            }),
+          );
+          await l(".agent-step-target").filter({ hasText: "Disconnect target" }).waitFor();
+          await held.close();
+          await l(".chat-error").filter({ hasText: copy.requestFailed }).waitFor();
+          await l(".chat-pending-recovery:visible").waitFor();
+          assert.equal(await page.locator(".agent-live-turn").count(), 0);
+          assert.equal(
+            await page.locator(".agent-stream").evaluate((el) => String(el.textContent || "").includes("Disconnect target")),
+            false,
+          );
+          assert.equal(await page.evaluate((k) => sessionStorage.getItem(k) !== null, key), true);
+          await page.waitForTimeout(250);
+          assert.equal(held.calls.length, 1, "no duplicate POST after disconnect");
+          // Explicit retry reuses the fingerprint/turn id and creates one pair.
+          await l(".agent-composer-input:visible").fill("Disconnect before");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(2);
+          const body2 = JSON.parse(held.calls[1].body);
+          assert.equal(body2.turn_id, body1.turn_id);
+          assert.equal(body2.expected_session_rev, body1.expected_session_rev);
+          const recovered = appendHeldResult(chats, body2, {
+            mode: "llm_rag",
+            source_truncated: false,
+            replace_allowed: false,
+            action: "ask",
+            answer: "Recovered before answer",
+            insertable_markdown: "Recovered before answer",
+            suggested_title: "",
+            citations: [],
+            suggested_links: [],
+            tasks: [],
+            steps: [],
+          });
+          await held.pushText(rec({ type: "status", stage: "generating" }));
+          await held.pushText(rec({ type: "done", result: recovered }));
+          await page.getByText("Recovered before answer", { exact: true }).waitFor();
+          assert.equal(await page.evaluate((k) => sessionStorage.getItem(k), key), null);
+          assert.equal(held.calls.length, 2);
+          const entry = chats.all.get(sid);
+          assert.equal(entry.messages.length, 2);
+          assert.equal(await page.locator(".agent-msg-user").count(), 1);
+          assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 1);
+
+          // Malformed terminal retains the marker and clears the preview.
+          await l(".agent-composer-input:visible").fill("Malformed turn");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(3);
+          const body3 = JSON.parse(held.calls[2].body);
+          await held.pushText(rec({ type: "status", stage: "searching" }));
+          await l('.agent-steps-box[data-live="true"]').waitFor();
+          await held.pushText('{"type":"done","result":');
+          await held.close();
+          await l(".chat-error").filter({ hasText: copy.requestFailed }).waitFor();
+          await l(".chat-pending-recovery:visible").waitFor();
+          assert.equal(await page.locator(".agent-live-turn").count(), 0);
+          assert.equal(await page.evaluate((k) => sessionStorage.getItem(k) !== null, key), true);
+          assert.equal(held.calls.length, 3);
+          const discardMalformed = page.waitForResponse(
+            (r) => r.request().method() === "POST" && new URL(r.url()).pathname.endsWith("/pending/discard"),
+          );
+          await l(".chat-pending-recovery:visible").locator("button").last().click();
+          assert.equal((await discardMalformed).status(), 200);
+          await page.waitForFunction((k) => sessionStorage.getItem(k) === null, key);
+          await l(".chat-pending-recovery:visible").waitFor({ state: "hidden" });
+
+          // Explicit Stop aborts, clears live rows, and retains the uncertain marker.
+          await l(".agent-composer-input:visible").fill("Stop turn");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(4);
+          const body4 = JSON.parse(held.calls[3].body);
+          await held.pushText(rec({ type: "status", stage: "searching" }));
+          await held.pushText(
+            rec({
+              type: "step_start",
+              id: 1,
+              step: { tool: "read_note", label: "Read note", kind: "read", status: "running", detail: "" },
+            }),
+          );
+          await held.pushText(
+            rec({
+              type: "step_end",
+              id: 1,
+              step: {
+                tool: "read_note",
+                label: "Read note",
+                kind: "read",
+                status: "done",
+                detail: "v1",
+                duration_ms: 3,
+                target: "Stop target (v1)",
+              },
+            }),
+          );
+          await l(".agent-step-target").filter({ hasText: "Stop target" }).waitFor();
+          await l(".agent-send-btn:visible").click();
+          await l(".chat-error").filter({ hasText: copy.interrupted }).waitFor();
+          await l(".chat-pending-recovery:visible").waitFor();
+          assert.equal(await page.locator(".agent-live-turn").count(), 0);
+          assert.equal(
+            await page.locator(".agent-stream").evaluate((el) => String(el.textContent || "").includes("Stop target")),
+            false,
+          );
+          assert.equal(await page.evaluate((k) => sessionStorage.getItem(k) !== null, key), true);
+          assert.equal(held.calls.length, 4, "no duplicate POST after Stop");
+          await page.waitForTimeout(200);
+          assert.equal(held.calls.length, 4);
+          assert.equal(await held.pushText(rec({ type: "heartbeat" })), false, "late bytes ignored after stop");
+          const discardStop = page.waitForResponse(
+            (r) => r.request().method() === "POST" && new URL(r.url()).pathname.endsWith("/pending/discard"),
+          );
+          await l(".chat-pending-recovery:visible").locator("button").last().click();
+          assert.equal((await discardStop).status(), 200);
+          await page.waitForFunction((k) => sessionStorage.getItem(k) === null, key);
+          await l(".chat-pending-recovery:visible").waitFor({ state: "hidden" });
+
+          // Disconnect after fixture commit keeps the marker; reload + recover route 409 stays distinct.
+          await l(".agent-composer-input:visible").fill("Disconnect after");
+          await l(".agent-send-btn:visible").click();
+          await held.waitForCall(5);
+          const body5 = JSON.parse(held.calls[4].body);
+          const committedEntry = chats.all.get(sid);
+          await held.pushText(rec({ type: "status", stage: "generating" }));
+          await l('.agent-steps-box[data-live="true"]').waitFor();
+          const committed = appendHeldResult(chats, body5, {
+            mode: "llm_rag",
+            source_truncated: false,
+            replace_allowed: false,
+            action: "ask",
+            answer: "Committed after answer",
+            insertable_markdown: "Committed after answer",
+            suggested_title: "",
+            citations: [],
+            suggested_links: [],
+            tasks: [],
+            steps: [
+              {
+                tool: "read_note",
+                label: "raw",
+                kind: "read",
+                status: "done",
+                detail: "v1",
+                target: "Committed target (v1)",
+                duration_ms: 1,
+              },
+            ],
+          });
+          committedEntry.pending = {
+            turn_id: body5.turn_id,
+            expected_session_rev: body5.expected_session_rev,
+            status: "pending_projection",
+          };
+          void committed;
+          await held.close();
+          await l(".chat-error").filter({ hasText: copy.requestFailed }).waitFor();
+          await l(".chat-pending-recovery:visible").waitFor();
+          assert.equal(await page.evaluate((k) => sessionStorage.getItem(k) !== null, key), true);
+          assert.equal(await page.locator(".agent-live-turn").count(), 0);
+          await page.waitForTimeout(200);
+          assert.equal(held.calls.length, 5, "no duplicate POST after committed disconnect");
+          await page.reload();
+          await openAI(page);
+          await l(".chat-pending-recovery:visible").waitFor();
+          await page.locator(".agent-stream").getByText("Committed after answer", { exact: true }).waitFor();
+          assert.equal(await page.evaluate((k) => sessionStorage.getItem(k) !== null, key), true);
+          assert.equal(held.calls.length, 5);
+          state.recoverConflict = true;
+          const conflictRecover = page.waitForResponse(
+            (r) => r.request().method() === "POST" && new URL(r.url()).pathname.endsWith("/recover"),
+          );
+          await l(".chat-pending-recovery:visible").locator("button").first().click();
+          assert.equal((await conflictRecover).status(), 409);
+          await l(".chat-pending-recovery:visible").filter({ hasText: copy.recoveryConfigChanged }).waitFor();
+          assert.equal(await page.evaluate((k) => sessionStorage.getItem(k) !== null, key), true);
+          assert.equal(held.calls.length, 5, "recovery 409 does not resubmit the turn");
+          const resolvedRecover = page.waitForResponse(
+            (r) => r.request().method() === "POST" && new URL(r.url()).pathname.endsWith("/recover"),
+          );
+          await l(".chat-pending-recovery:visible").locator("button").first().click();
+          assert.equal((await resolvedRecover).status(), 200);
+          await page.waitForFunction((k) => sessionStorage.getItem(k) === null, key);
+          await l(".chat-pending-recovery:visible").waitFor({ state: "hidden" });
+          await page.waitForTimeout(120);
+          assert.equal(held.calls.length, 5);
+          assert.equal(
+            await page.locator(".agent-stream").getByText("Committed after answer", { exact: true }).count(),
+            1,
+          );
+          assert.equal(
+            await page.locator(".agent-stream .agent-user-bubble").filter({ hasText: "Disconnect after" }).count(),
+            1,
+          );
+          assert.deepEqual(errors, []);
+          console.log("PASS held sessions disconnect", width, ko ? "ko" : "en", theme);
+        }
+        const unexpectedConsole = consoleErrors.filter(
+          (text) => !/Failed to load resource: the server responded with a status of (401|403|409|429|503)/.test(text),
+        );
+        assert.deepEqual(unexpectedConsole, [], "console errors");
+      } catch (e) {
+        console.error(
+          "FAIL held sessions",
+          scenario,
+          width,
+          ko ? "ko" : "en",
+          theme,
+          e.stack.slice(0, 1800),
+          errors,
+          consoleErrors,
+          (await page.locator("body").innerText()).slice(-900),
+        );
+        process.exitCode = 1;
+      } finally {
+        await page.close();
+      }
+    }
+  } finally {
+    void copy;
+  }
+}

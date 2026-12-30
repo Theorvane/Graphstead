@@ -116,7 +116,7 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
 
     def tool_call(self, name, args):
         return dict(tool_calls=[dict(
-            call_id='abc', name=name, arguments=json.dumps(args),
+            call_id='call-' + uuid4().hex, name=name, arguments=json.dumps(args),
         )], assistant_message={'role': 'assistant'})
 
     def count(self, table, where='TRUE', args=()):

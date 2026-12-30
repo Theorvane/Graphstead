@@ -924,3 +924,118 @@ class PersonalSettings(_KnowledgeDatabaseFixture):
         cleared_again = self.select(self.viewer, cleared, '')
         self.assertEqual(cleared_again['config_id'], cleared['config_id'])
         self.assertEqual(self._version(), version)
+    def test_catalog_selection_effort_and_run_route_flow(self):
+        self.catalog.side_effect = self.real_discover
+        models = [
+            {'id': 'gpt-5.4'}, {'id': 'gpt-5.1'}, {'id': 'gpt-5-search-api'},
+            {'id': 'gpt-5-chat-latest'},
+        ] + [{'id': f'gpt-x-{i:03d}'} for i in range(70)]
+        with patch.object(agent, '_list_models', AsyncMock(return_value=models)):
+            saved = self.save(self.viewer, kind='openai', api_key='synthetic-key')
+            provider = saved['providers'][0]
+            grouped = asyncio.run(self.routes['agent_models']({'scope': self.viewer}))
+            items = {i['id']: i for i in grouped['groups'][0]['items']}
+            self.assertEqual(items['gpt-5.4']['efforts'], ['low', 'medium', 'high', 'xhigh'])
+            self.assertIsNone(items['gpt-5.4']['default_effort'])
+            self.assertEqual(items['gpt-5.1']['efforts'], ['low', 'medium', 'high'])
+            self.assertNotIn('gpt-5-search-api', items)
+            self.assertNotIn('gpt-5-chat-latest', items)
+            chosen = self.select(self.viewer, saved, 'gpt-5.4', 'xhigh', provider=provider)
+            self.assertEqual((chosen['model'], chosen['reasoning_effort']), ('gpt-5.4', 'xhigh'))
+            settings = self.get(self.viewer)
+            self.assertEqual((settings['model'], settings['reasoning_effort']), ('gpt-5.4', 'xhigh'))
+            # Stale config/provider revisions and stale effort are rejected with 409.
+            base_body = {
+                'expected_config_id': chosen['config_id'],
+                'provider_id': provider['provider_id'],
+                'expected_provider_rev': provider['provider_rev'],
+                'model': 'gpt-5.4',
+                'reasoning_effort': 'xhigh',
+            }
+            for patch_body in (
+                {'expected_config_id': '00000000-0000-0000-0000-000000000099'},
+                {'expected_provider_rev': '00000000-0000-0000-0000-000000000098'},
+                {'reasoning_effort': 'max'},
+                {'model': 'gpt-unlisted'},
+            ):
+                with self.assertRaises(HTTPException) as exc:
+                    asyncio.run(self.routes['update_agent_selection']({**base_body, **patch_body}, {'scope': self.viewer}))
+                self.assertEqual(exc.exception.status_code, 409)
+            # Direct path forwards Responses reasoning.effort and omits it when null.
+            turn = AsyncMock(return_value={'text': 'fixed', 'output': []})
+            with patch.object(agent, '_list_models', AsyncMock(return_value=models)), \
+                    patch.object(agent, '_responses_turn', new=turn):
+                result = asyncio.run(self.routes['run_agent']({
+                    'action': 'summarize', 'draft_body': 'sample', 'lang': 'en',
+                }, {'scope': self.viewer}))
+            self.assertEqual(result['answer'], 'fixed')
+            sent = turn.await_args.args[2]
+            self.assertEqual(sent['reasoning'], {'effort': 'xhigh'})
+            self.assertEqual(sent['store'], False)
+            # Null reset clears effort and reasoning is omitted.
+            reset = self.select(self.viewer, chosen, 'gpt-5.4', None, provider=provider)
+            self.assertIsNone(reset['reasoning_effort'])
+            turn = AsyncMock(return_value={'text': 'fixed', 'output': []})
+            with patch.object(agent, '_list_models', AsyncMock(return_value=models)), \
+                    patch.object(agent, '_responses_turn', new=turn):
+                asyncio.run(self.routes['run_agent']({
+                    'action': 'summarize', 'draft_body': 'sample', 'lang': 'en',
+                }, {'scope': self.viewer}))
+            self.assertNotIn('reasoning', turn.await_args.args[2])
+            # Tool path sends effort on each request and no tools on forced final synthesis.
+            chosen = self.select(self.viewer, reset, 'gpt-5.4', 'xhigh', provider=provider)
+            tool_responses = []
+            for i in range(5):
+                call = {'call_id': f'c{i}', 'name': 'list_notes',
+                        'arguments': json.dumps({'query': None, 'limit': i + 1})}
+                tool_responses.append({
+                    'tool_calls': [call],
+                    'output': [{'type': 'function_call', **call}],
+                })
+            turn = AsyncMock(side_effect=tool_responses + [
+                {'text': 'final answer', 'output': []},
+            ])
+            with patch.object(agent, '_list_models', AsyncMock(return_value=models)), \
+                    patch.object(agent, '_responses_turn', new=turn), \
+                    patch.object(agent.agent_tools, 'db', self.db):
+                result = asyncio.run(self.routes['run_agent']({
+                    'prompt': 'list notes', 'lang': 'en',
+                }, {'scope': self.viewer}))
+            self.assertEqual(result['answer'], 'final answer')
+            payloads = [c.args[2] for c in turn.await_args_list]
+            self.assertEqual(len(payloads), 6)
+            for payload in payloads:
+                self.assertEqual(payload['reasoning'], {'effort': 'xhigh'})
+                self.assertEqual(payload['store'], False)
+            self.assertIn('tools', payloads[0])
+            self.assertEqual(payloads[0]['tool_choice'], 'auto')
+            self.assertNotIn('tools', payloads[-1])
+            self.assertNotIn('tool_choice', payloads[-1])
+            # Explicit compatible provider metadata is honored; plain IDs get no options.
+            compat_items = [
+                {'id': 'compat', 'efforts': ['high', 'low'], 'default_effort': 'high'},
+                {'id': 'plain'},
+            ]
+            with patch.object(agent, '_list_models', AsyncMock(return_value=compat_items)):
+                compat_saved = self.save(
+                    self.viewer, kind='custom', name='Compat', base_url='https://example.invalid',
+                    api_key='', expected_config_id=chosen['config_id'])
+                compat = next(p for p in compat_saved['providers'] if p['name'] == 'Compat')
+                sel = self.select(self.viewer, compat_saved, 'compat', 'high', provider=compat)
+                self.assertEqual((sel['model'], sel['reasoning_effort']), ('compat', 'high'))
+                for model, effort in (('compat', 'medium'), ('plain', 'high'), ('missing', None)):
+                    with self.assertRaises(HTTPException) as exc:
+                        self.select(self.viewer, sel, model, effort, provider=compat)
+                    self.assertEqual(exc.exception.status_code, 409)
+        # >60 IDs retain the saved model first in listing and selection.
+        custom_ids = [{'id': f'model-{i:03d}'} for i in range(70)]
+        with patch.object(agent, '_list_models', AsyncMock(return_value=custom_ids)):
+            saved = self.save(self.viewer, kind='custom', name='Many', base_url='https://many.invalid',
+                              api_key='', expected_config_id=self.get(self.viewer)['config_id'])
+            many = next(p for p in saved['providers'] if p['name'] == 'Many')
+            grouped = asyncio.run(self.routes['agent_models']({'scope': self.viewer}))
+            self.assertEqual(len(grouped['groups'][0]['items']), 60)
+            chosen = self.select(self.viewer, saved, 'model-069', None, provider=many)
+            self.assertEqual(chosen['model'], 'model-069')
+            grouped = asyncio.run(self.routes['agent_models']({'scope': self.viewer}))
+            self.assertEqual(grouped['groups'][0]['items'][0]['id'], 'model-069')

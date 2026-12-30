@@ -2,13 +2,15 @@
 import json
 import math
 import re
+import time
 import unicodedata
 from datetime import datetime, timezone
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
-from . import databases_api, read_service
+from . import chat_outbox, databases_api, read_service
+from .chunking import tasks as markdown_tasks
 from .infra.storage import db
 
 MAX_ARG_BYTES = 4_096
@@ -158,7 +160,7 @@ TOOL_DEFS = [
     },
     {
         'name': 'list_notes',
-        'description': 'List visible notes in the active scope (title metadata only, sorted by most recently updated). Use this for inventory questions like "what notes exist?".',
+        'description': 'List visible notes in the active scope (title/revision metadata only, no body content, sorted by most recently updated). The optional query is a literal case-insensitive title substring filter. Use this for inventory questions like "what notes exist?", then read_note for content.',
         'parameters': {
             'type': 'object',
             'properties': {
@@ -177,7 +179,7 @@ TOOL_DEFS = [
     },
     {
         'name': 'read_note',
-        'description': 'Read a single visible note by UUID (up to 8000 chars). Call list_notes or search_notes first if you do not have the UUID.',
+        'description': 'Read a prefix of a single visible note by UUID (up to 8000 characters and the remaining tool result byte budget). Reports truncated=true and partial coverage when the body does not fit; call list_notes or search_notes first if you do not have the UUID and never claim a note body is empty without reading it.',
         'parameters': {
             'type': 'object',
             'properties': {
@@ -192,7 +194,7 @@ TOOL_DEFS = [
     },
     {
         'name': 'search_notes',
-        'description': 'Search visible notes using hybrid semantic+keyword retrieval or literal keyword search.',
+        'description': 'Search visible notes across titles, headings, and body content using hybrid semantic+keyword retrieval or literal keyword search. Returns bounded snippets and reports whether semantic retrieval was available.',
         'parameters': {
             'type': 'object',
             'properties': {
@@ -702,23 +704,54 @@ def _clamp_str(value, limit: int) -> str:
     return s[:limit]
 
 
+def _compact_json(data) -> str:
+    return json.dumps(data, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+
+
+def _encoded_bytes(data) -> int:
+    return len(_compact_json(data).encode('utf-8'))
+
+
 def _fit_json(data: dict, limit: int = MAX_RESULT_BYTES) -> str:
+    """Fit one compact result under a byte budget; prefer real evidence over errors."""
     if limit <= 0:
         return ''
-    encoded = json.dumps(data, ensure_ascii=False, separators=(',', ':'))
+    encoded = _compact_json(data)
     if len(encoded.encode('utf-8')) <= limit:
         return encoded
     slim = dict(data)
     if 'body' in slim and isinstance(slim['body'], str):
-        slim['body'] = slim['body'][: max(256, len(slim['body']) // 2)]
-        slim['truncated'] = True
-    for list_key in ('notes', 'hits', 'edges', 'backlinks', 'databases', 'tasks'):
-        if list_key in slim and isinstance(slim[list_key], list) and len(slim[list_key]) > 1:
-            slim[list_key] = slim[list_key][: max(1, len(slim[list_key]) // 2)]
-            slim['truncated'] = True
-    encoded = json.dumps(slim, ensure_ascii=False, separators=(',', ':'))
-    if len(encoded.encode('utf-8')) <= limit:
-        return encoded
+        body = slim['body']
+        upper = min(len(body), MAX_BODY_CHARS)
+
+        def build(n):
+            item = dict(slim)
+            item['body'] = body[:n]
+            item['truncated'] = True
+            return item
+
+        lo, hi, best = 1, upper, None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = build(mid)
+            if _encoded_bytes(candidate) <= limit:
+                best = candidate
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best is not None:
+            return _compact_json(best)
+    for list_key in ('notes', 'hits', 'edges', 'backlinks', 'databases', 'tasks', 'children', 'rows'):
+        if list_key in slim and isinstance(slim[list_key], list) and slim[list_key]:
+            items = slim[list_key]
+            for n in range(len(items) - 1, -1, -1):
+                candidate = dict(slim)
+                candidate[list_key] = items[:n]
+                if 'count' in candidate:
+                    candidate['count'] = n
+                candidate['truncated'] = True
+                if _encoded_bytes(candidate) <= limit:
+                    return _compact_json(candidate)
     for fallback in (
         '{"truncated":true,"error":"result_too_large"}',
         '{"error":"budget"}',
@@ -729,13 +762,15 @@ def _fit_json(data: dict, limit: int = MAX_RESULT_BYTES) -> str:
     return ''
 
 
-def _extract_tasks(body: str) -> list[dict]:
+def _extract_tasks(body: str) -> tuple[list[dict], bool]:
+    body = body or ''
+    partial = len(body) > MAX_BODY_CHARS
     out = []
-    for match in TASK_RE.finditer((body or '')[:MAX_BODY_CHARS]):
-        text = match.group(2).strip()[:240]
+    for item in markdown_tasks(body[:MAX_BODY_CHARS]):
+        text = item['text'][:240]
         if text:
-            out.append({'text': text, 'done': match.group(1).lower() == 'x'})
-    return out
+            out.append({'text': text, 'done': bool(item['done'])})
+    return out, partial
 
 
 def _strict_uuid(value) -> str:
@@ -812,6 +847,9 @@ class ToolContext:
         steps: list[dict] | None = None,
         role: str | None = None,
         durable: bool = False,
+        user_prompt: str | None = None,
+        suppress_reasoning: bool = False,
+        progress=None,
     ):
         self.scope = scope
         self.scope_mode = scope_mode
@@ -829,22 +867,135 @@ class ToolContext:
         self.graph_frozen_ids = set(graph_frozen_ids) if graph_frozen_ids is not None else None
         self.sources = sources if sources is not None else set()
         self.citations = citations if citations is not None else []
-        self._cite_keys = {
-            (c.get('id'), c.get('revision'), c.get('anchor', '')) for c in self.citations
-        }
+        self._cite_index = {}
+        for idx, item in enumerate(self.citations):
+            key = (item.get('id'), int(item.get('revision') or 1), item.get('anchor') or '', '')
+            self._cite_index.setdefault(key, idx + 1)
         self.steps = steps if steps is not None else []
         self.role = role
         self.durable = durable
         self.proposal_candidate = None
         self.total_bytes = 0
         self._reserve = 0
+        self.source_truncated = False
+        self.last_provider_ms = None
+        self._pending_step = None
+        self.user_prompt = user_prompt
+        self.suppress_reasoning = bool(suppress_reasoning)
+        self.progress = progress
+        self._live_read_note_id = None
 
-    def _add_citation(self, nid: str, title: str, heading: str, anchor: str, snippet: str, revision: int) -> int:
-        key = (nid, revision, anchor or '')
-        for idx, existing in enumerate(self.citations):
-            if (existing.get('id'), existing.get('revision'), existing.get('anchor', '')) == key:
-                return idx + 1
-        self._cite_keys.add(key)
+    def _progress_checkpoint(self):
+        if self.progress is not None:
+            self.progress.checkpoint()
+
+    def _progress_status(self, stage):
+        if self.progress is not None:
+            self.progress.status(stage)
+
+    def _progress_update_sources(self):
+        if self.progress is None:
+            return
+        update = getattr(self.progress, 'update_scope', None)
+        if callable(update):
+            update(sources=set(self.sources))
+
+    def _live_start(self, name: str):
+        if self.progress is None:
+            return None
+        labels = STEP_LABELS.get(name)
+        if labels is None:
+            return None
+        label = labels[0] if self.lang == 'ko' else labels[1]
+        clean = chat_outbox.sanitize_steps([{
+            'tool': name,
+            'label': label,
+            'status': 'running',
+            'detail': '',
+        }])
+        if (
+            len(clean) != 1
+            or clean[0].get('tool') != name
+            or clean[0].get('status') != 'running'
+            or clean[0].get('detail') != ''
+        ):
+            return None
+        return self.progress.start(name, label)
+
+    def _live_end(self, live_id, row):
+        if self.progress is None or live_id is None or not isinstance(row, dict):
+            return
+        candidate = {
+            'tool': row.get('tool'),
+            'label': row.get('label'),
+            'status': row.get('status'),
+            'detail': row.get('detail'),
+        }
+        for key in ('target', 'duration_ms', 'partial'):
+            if key in row:
+                candidate[key] = row[key]
+        clean = chat_outbox.sanitize_steps([candidate])
+        if len(clean) != 1:
+            return
+        step = clean[0]
+        if (
+            step.get('tool') != row.get('tool')
+            or step.get('status') not in ('done', 'error')
+        ):
+            return
+        duration = step.get('duration_ms')
+        if type(duration) is not int or not 0 <= duration <= 120_000:
+            duration = 0
+        out = {
+            'tool': step['tool'],
+            'label': step['label'],
+            'kind': step['kind'],
+            'status': step['status'],
+            'detail': step['detail'],
+            'duration_ms': duration,
+        }
+        if step.get('target'):
+            out['target'] = step['target']
+        if step.get('partial') is True:
+            out['partial'] = True
+        self._progress_update_sources()
+        self.progress.end(live_id, out, sources=set(self.sources))
+
+    def _query_target(self, value):
+        """Allow only a full query fragment grounded in the current user prompt."""
+        if not isinstance(value, str):
+            return None
+        raw = value.strip()
+        if not raw:
+            return None
+        if chat_outbox._step_unsafe(raw):
+            return None
+        query_norm = re.sub(r'\s+', ' ', unicodedata.normalize('NFC', raw).casefold()).strip()
+        if len(query_norm) < 2:
+            return None
+        if self.user_prompt is None:
+            return query_norm
+        prompt_norm = re.sub(
+            r'\s+', ' ', unicodedata.normalize('NFC', self.user_prompt or '').casefold()
+        ).strip()
+        if not prompt_norm or query_norm not in prompt_norm:
+            return None
+        return query_norm
+
+    def _citation_key(self, nid: str, revision: int, anchor: str, passage_key: str | None = None):
+        return (nid, int(revision or 1), anchor or '', passage_key or '')
+
+    def _peek_citation_index(self, nid: str, revision: int, anchor: str, passage_key: str | None = None) -> int:
+        key = self._citation_key(nid, revision, anchor, passage_key)
+        return self._cite_index.get(key, len(self.citations) + 1)
+
+    def _add_citation(self, nid: str, title: str, heading: str, anchor: str, snippet: str, revision: int, passage_key: str | None = None) -> int:
+        key = self._citation_key(nid, revision, anchor, passage_key)
+        existing = self._cite_index.get(key)
+        if existing is not None:
+            return existing
+        ref = len(self.citations) + 1
+        self._cite_index[key] = ref
         self.citations.append({
             'id': nid,
             'title': title,
@@ -853,16 +1004,57 @@ class ToolContext:
             'snippet': _clamp_str(snippet, 480),
             'revision': int(revision or 1),
         })
-        return len(self.citations)
+        return ref
 
-    def _record_step(self, tool: str, status: str, detail: str):
-        ko_label, en_label = STEP_LABELS.get(tool, (tool, tool))
-        self.steps.append({
-            'tool': tool,
-            'label': ko_label if self.lang == 'ko' else en_label,
+    def _record_step(self, tool: str, status: str, detail: str, *, target: str | None = None,
+                     summary: str | None = None, partial: bool = False):
+        labels = STEP_LABELS.get(tool)
+        if labels is None:
+            label = '알 수 없는 도구' if self.lang == 'ko' else 'Unknown tool'
+        else:
+            label = labels[0] if self.lang == 'ko' else labels[1]
+        pending = {
+            'tool': tool if tool in TOOL_BY_NAME else 'unknown_tool',
+            'label': label,
             'status': status,
             'detail': detail,
-        })
+        }
+        if target:
+            pending['target'] = target
+        if summary:
+            pending['summary'] = summary
+        if partial:
+            pending['_partial'] = True
+        self._pending_step = pending
+
+    def _finalize_step(self, started_ns: int):
+        pending = self._pending_step
+        self._pending_step = None
+        if pending is None:
+            pending = {
+                'tool': 'unknown_tool',
+                'label': '알 수 없는 도구' if self.lang == 'ko' else 'Unknown tool',
+                'status': 'error',
+                'detail': 'unavailable',
+            }
+        elapsed_ms = (time.monotonic_ns() - started_ns) // 1_000_000
+        duration_ms = int(min(120_000, max(0, elapsed_ms)))
+        partial = bool(pending.pop('_partial', False))
+        row = {
+            'tool': pending['tool'],
+            'label': pending['label'],
+            'status': pending['status'] if pending['status'] in ('done', 'running', 'error') else 'error',
+            'detail': pending['detail'],
+        }
+        if pending.get('summary'):
+            row['summary'] = pending['summary']
+        if pending.get('target'):
+            row['target'] = pending['target']
+        row['duration_ms'] = duration_ms
+        if partial:
+            row['partial'] = True
+        self.steps.append(row)
+        return row
 
     def _current_bounds(self, c) -> list[str]:
         self.check_sources_fn(self.scope, c, self.sources, self.desktop, self.expected_cfg_id)
@@ -898,23 +1090,82 @@ class ToolContext:
     def _result_budget(self) -> int:
         return max(0, min(MAX_RESULT_BYTES, MAX_TOTAL_RESULT_BYTES - self.total_bytes - max(0, self._reserve)))
 
-    def _fit_page(self, base: dict, list_key: str, items: list[dict], offset: int, has_more: bool) -> dict:
+    def _fit_list(self, base: dict, list_key: str, items: list[dict], *,
+                  offset: int | None = None, has_more: bool = False):
+        """Fit the largest list prefix under the current result budget."""
         budget = self._result_budget()
+        total = len(items)
 
-        def encoded_len(data):
-            return len(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        def build(n: int) -> dict:
+            more = bool(has_more or n < total)
+            data = dict(base)
+            data[list_key] = items[:n]
+            if 'count' in data:
+                data['count'] = n
+            if 'has_more' in data:
+                data['has_more'] = more
+            if 'next_offset' in data and offset is not None:
+                data['next_offset'] = offset + n if more else None
+            if 'truncated' in data:
+                data['truncated'] = bool(base.get('truncated')) or more
+            if 'partial' in data:
+                data['partial'] = bool(base.get('partial')) or more
+            return data
 
-        if not items:
-            data = {**base, list_key: [], 'next_offset': offset if has_more else None}
-            if encoded_len(data) <= budget:
-                return data
-            return {'error': 'result_too_large'}
-        for n in range(len(items), 0, -1):
-            more = has_more or n < len(items)
-            data = {**base, list_key: items[:n], 'next_offset': offset + n if more else None}
-            if encoded_len(data) <= budget:
-                return data
-        return {'error': 'result_too_large'}
+        lo, hi, best = 0, total, None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = build(mid)
+            if _encoded_bytes(candidate) <= budget:
+                best = (mid, candidate)
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best is None:
+            return None, True
+        n, data = best
+        if total > 0 and n == 0:
+            return None, True
+        while n < total:
+            candidate = build(n + 1)
+            if _encoded_bytes(candidate) <= budget:
+                n += 1
+                data = candidate
+            else:
+                break
+        return data, n < total
+
+    def _fit_body(self, base: dict, body: str, max_chars: int = MAX_BODY_CHARS):
+        budget = self._result_budget()
+        full = body or ''
+        upper = min(len(full), max_chars)
+        too_long = len(full) > max_chars
+
+        def build(n: int) -> dict:
+            data = dict(base)
+            data['body'] = full[:n]
+            data['truncated'] = bool(too_long or n < len(full))
+            return data
+
+        if not full:
+            data = build(0)
+            if _encoded_bytes(data) <= budget:
+                return data, False
+            return None, True
+        lo, hi, best = 1, upper, None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            candidate = build(mid)
+            if _encoded_bytes(candidate) <= budget:
+                best = (mid, candidate)
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        if best is None:
+            return None, True
+        n, data = best
+        truncated = bool(too_long or n < len(full))
+        return data, truncated
 
     def _charge(self, data: dict, reserve: int = 0) -> str:
         remaining = MAX_TOTAL_RESULT_BYTES - self.total_bytes - max(0, reserve)
@@ -934,49 +1185,93 @@ class ToolContext:
         return bool(row and int(row['total_bytes']) <= MAX_GRAPH_BYTES)
 
     def execute(self, name: str, raw_args: str, reserve: int = 0) -> str:
-        if MAX_TOTAL_RESULT_BYTES - self.total_bytes - max(0, reserve) < 32:
-            self._record_step(name if name in TOOL_BY_NAME else 'unknown_tool', 'error', 'budget_exhausted')
-            return self._charge({'error': 'budget_exhausted'}, reserve=reserve)
-
-        allowed_names = self._static_allowed_names()
-        if name not in allowed_names:
-            self._record_step(name if name in TOOL_BY_NAME else 'unknown_tool', 'error', 'not_allowed')
-            return self._charge({'error': 'tool_unavailable'}, reserve=reserve)
-
+        started_ns = time.monotonic_ns()
+        self._pending_step = None
+        self._live_read_note_id = None
+        aborted = False
+        live_id = None
         try:
-            args = parse_arguments(raw_args)
-        except Exception:
-            self._record_step(name, 'error', 'invalid_arguments')
-            return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
+            self._progress_checkpoint()
+            if MAX_TOTAL_RESULT_BYTES - self.total_bytes - max(0, reserve) < 32:
+                self._record_step(name if name in TOOL_BY_NAME else 'unknown_tool', 'error', 'budget_exhausted')
+                return self._charge({'error': 'budget_exhausted'}, reserve=reserve)
 
-        spec = TOOL_BY_NAME[name]
-        expected_keys = set(spec['parameters']['properties'].keys())
-        if not set(args.keys()).issubset(expected_keys):
-            self._record_step(name, 'error', 'invalid_arguments')
-            return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
-        for req in spec['parameters']['required']:
-            if req not in args:
+            allowed_names = self._static_allowed_names()
+            if name not in allowed_names:
+                self._record_step(name if name in TOOL_BY_NAME else 'unknown_tool', 'error', 'not_allowed')
+                return self._charge({'error': 'tool_unavailable'}, reserve=reserve)
+
+            try:
+                args = parse_arguments(raw_args)
+            except Exception:
                 self._record_step(name, 'error', 'invalid_arguments')
                 return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
 
-        self._reserve = reserve
-        try:
-            try:
-                result = self._dispatch(name, args)
-            except HTTPException as exc:
-                if exc.status_code in (401, 403, 409):
-                    raise
-                self._record_step(name, 'error', 'unavailable')
-                result = {'error': 'unavailable'}
-            except ValueError:
+            spec = TOOL_BY_NAME[name]
+            expected_keys = set(spec['parameters']['properties'].keys())
+            if not set(args.keys()).issubset(expected_keys):
                 self._record_step(name, 'error', 'invalid_arguments')
-                result = {'error': 'invalid_arguments'}
-            except Exception:
-                self._record_step(name, 'error', 'unavailable')
-                result = {'error': 'unavailable'}
+                return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
+            for req in spec['parameters']['required']:
+                if req not in args:
+                    self._record_step(name, 'error', 'invalid_arguments')
+                    return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
+
+            self._progress_checkpoint()
+            live_id = self._live_start(name)
+            started_ns = time.monotonic_ns()
+            self._reserve = reserve
+            try:
+                try:
+                    result = self._dispatch(name, args)
+                except HTTPException as exc:
+                    if exc.status_code in (401, 403, 409):
+                        raise
+                    self._record_step(name, 'error', 'unavailable')
+                    result = {'error': 'unavailable'}
+                except ValueError:
+                    self._record_step(name, 'error', 'invalid_arguments')
+                    result = {'error': 'invalid_arguments'}
+                except Exception:
+                    self._record_step(name, 'error', 'unavailable')
+                    result = {'error': 'unavailable'}
+                self._progress_checkpoint()
+            finally:
+                self._reserve = 0
+            if isinstance(result, dict) and 'error' in result:
+                if self._pending_step is None or self._pending_step.get('status') != 'error':
+                    self._record_step(name, 'error', str(result['error']))
+            payload = self._charge(result, reserve=reserve)
+            try:
+                parsed = json.loads(payload) if payload else None
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get('error') == 'result_too_large':
+                if self._pending_step is None or self._pending_step.get('status') != 'error':
+                    self._record_step(name, 'error', 'result_too_large')
+            elif isinstance(parsed, dict) and parsed.get('truncated'):
+                self.source_truncated = True
+                if self._pending_step is not None:
+                    self._pending_step['_partial'] = True
+            return payload
+        except BaseException:
+            aborted = True
+            raise
         finally:
-            self._reserve = 0
-        return self._charge(result, reserve=reserve)
+            if not aborted or self._pending_step is not None:
+                row = self._finalize_step(started_ns)
+                if live_id is not None and not aborted and row is not None:
+                    if (
+                        row.get('tool') == 'read_note'
+                        and row.get('target')
+                        and self._live_read_note_id
+                    ):
+                        with db() as c:
+                            still = self._current_bounds(c)
+                        if self._live_read_note_id not in still:
+                            raise HTTPException(403, 'Source access revoked')
+                    self._progress_checkpoint()
+                    self._live_end(live_id, row)
 
     def _dispatch(self, name: str, args: dict) -> dict:
         if name == 'get_workspace_info':
@@ -994,12 +1289,16 @@ class ToolContext:
                     'SELECT count(*) AS cnt FROM workspace_databases WHERE workspace_id=%s',
                     (self.scope.principal.workspace_id,),
                 ).fetchone()['cnt']
-            self._record_step(name, 'done', f"{ws['name']} ({len(allowed_ids)})")
+            count = len(allowed_ids)
+            self._record_step(
+                name, 'done',
+                f'{count}개' if self.lang == 'ko' else f'{count} note(s)',
+            )
             return {
                 'workspace_id': str(ws['id']),
                 'name': ws['name'],
                 'role': ws['role'],
-                'note_count': len(allowed_ids),
+                'note_count': count,
                 'database_count': int(db_count),
             }
 
@@ -1026,7 +1325,8 @@ class ToolContext:
                                        WHEN position(': ' in n.title)>0 THEN split_part(n.title,': ',1)
                                        ELSE '' END AS notebook
                            FROM notes n LEFT JOIN manual_annotations m ON m.note_id=n.id
-                           WHERE NOT n.deleted AND n.id=ANY(%s::uuid[]) AND lower(n.title) LIKE lower(%s)
+                           WHERE NOT n.deleted AND n.id=ANY(%s::uuid[])
+                             AND normalize(lower(n.title), NFC) LIKE normalize(lower(%s), NFC)
                            ORDER BY n.updated DESC, n.id LIMIT %s""",
                         (allowed_ids, pat, limit + 1),
                     ).fetchall()
@@ -1047,7 +1347,6 @@ class ToolContext:
             notes = []
             for r in rows:
                 nid = str(r['id'])
-                self.sources.add(nid)
                 pid = str(r['parent_id']) if r['parent_id'] else None
                 notes.append({
                     'id': nid,
@@ -1057,12 +1356,31 @@ class ToolContext:
                     'parent_id': pid if pid in allowed_set else None,
                     'notebook': r['notebook'] or '',
                 })
-            self._record_step(
-                name,
-                'done',
-                (f'{len(notes)}건' + ('+' if has_more else '')) if self.lang == 'ko' else (f'{len(notes)} note(s)' + ('+' if has_more else '')),
+            base = {
+                'notes': notes,
+                'count': len(notes),
+                'has_more': has_more,
+                'metadata_only': True,
+                'truncated': False,
+            }
+            data, cut = self._fit_list(base, 'notes', notes, has_more=has_more)
+            if data is None:
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            returned = data.get('notes') or []
+            for note in returned:
+                self.sources.add(note['id'])
+            partial = bool(data.get('truncated') or data.get('has_more'))
+            if partial:
+                self.source_truncated = True
+            count = len(returned)
+            detail = (
+                (f'{count}건' + ('+' if data.get('has_more') else '')) if self.lang == 'ko'
+                else (f'{count} note(s)' + ('+' if data.get('has_more') else ''))
             )
-            return {'notes': notes, 'count': len(notes), 'has_more': has_more, 'metadata_only': True}
+            target = self._query_target(q) if q else None
+            self._record_step(name, 'done', detail, target=target, partial=partial)
+            return data
 
         if name == 'read_note':
             nid = _parse_uuid(args['note_id'])
@@ -1072,45 +1390,69 @@ class ToolContext:
                 if nid not in allowed_ids:
                     self._record_step(name, 'error', 'unavailable')
                     return {'error': 'note_unavailable'}
-                self.sources.add(nid)
-                body = self.active_draft_body
-                truncated = len(body) > MAX_BODY_CHARS
-                snippet = body[:MAX_BODY_CHARS]
-                ref = self._add_citation(nid, self.active_title or nid, self.active_title or nid, '', snippet[:240], self.active_rev or 1)
-                self._record_step(name, 'done', f'{self.active_title or nid} (draft)')
-                return {
+                title = self.active_title or ''
+                rev = int(self.active_rev or 1)
+                ideal_ref = self._peek_citation_index(nid, rev, '', None)
+                base = {
                     'id': nid,
-                    'title': self.active_title,
-                    'rev': int(self.active_rev or 1),
+                    'title': title,
+                    'rev': rev,
                     'unsaved_draft': True,
-                    'body': snippet,
-                    'truncated': truncated,
-                    'citation': f'[{ref}]',
+                    'body': '',
+                    'truncated': False,
+                    'citation': f'[{ideal_ref}]',
                 }
+                data, truncated = self._fit_body(base, self.active_draft_body)
+                if data is None:
+                    self._record_step(name, 'error', 'result_too_large')
+                    return {'error': 'result_too_large'}
+                snippet = (data['body'][:240] if data['body'] else title[:240])
+                ref = self._add_citation(nid, title or nid, title or nid, '', snippet, rev)
+                data['citation'] = f'[{ref}]'
+                self.sources.add(nid)
+                if truncated:
+                    self.source_truncated = True
+                detail = ('draft' if self.lang == 'en' else '초안') + ((' (truncated)' if self.lang == 'en' else ' (잘림)') if truncated else '')
+                self._record_step(name, 'done', detail, partial=truncated)
+                return data
             with db() as c:
                 allowed_ids = self._current_bounds(c)
             if nid not in allowed_ids:
                 self._record_step(name, 'error', 'unavailable')
                 return {'error': 'note_unavailable'}
+            self._progress_checkpoint()
             n = read_service.read_note(nid, allowed_ids)
+            self._progress_checkpoint()
             with db() as c:
                 still = self._current_bounds(c)
             if nid not in still:
                 raise HTTPException(403, 'Source access revoked')
-            self.sources.add(nid)
-            raw_body = n['body'] or ''
-            truncated = len(raw_body) > MAX_BODY_CHARS
-            body_slice = raw_body[:MAX_BODY_CHARS]
-            ref = self._add_citation(nid, n['title'], n['title'], '', body_slice[:240], int(n['rev']))
-            self._record_step(name, 'done', f"{n['title']} (v{n['rev']})")
-            return {
+            title = n['title']
+            rev = int(n['rev'])
+            ideal_ref = self._peek_citation_index(nid, rev, '', None)
+            base = {
                 'id': nid,
-                'title': n['title'],
-                'rev': int(n['rev']),
-                'body': body_slice,
-                'truncated': truncated,
-                'citation': f'[{ref}]',
+                'title': title,
+                'rev': rev,
+                'body': '',
+                'truncated': False,
+                'citation': f'[{ideal_ref}]',
             }
+            data, truncated = self._fit_body(base, n['body'] or '')
+            if data is None:
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            snippet = (data['body'][:240] if data['body'] else title[:240])
+            ref = self._add_citation(nid, title, title, '', snippet, rev)
+            data['citation'] = f'[{ref}]'
+            self.sources.add(nid)
+            self._live_read_note_id = nid
+            if truncated:
+                self.source_truncated = True
+            detail = f'v{rev}' + ((' (truncated)' if self.lang == 'en' else ' (잘림)') if truncated else '')
+            target = f"{title} (v{rev})"
+            self._record_step(name, 'done', detail, target=target, partial=truncated)
+            return data
 
         if name == 'search_notes':
             q = args['query']
@@ -1119,27 +1461,48 @@ class ToolContext:
             mode = args.get('mode') or 'hybrid'
             if mode not in ('hybrid', 'keyword'):
                 raise ValueError('Invalid mode')
+            query = q.strip()
             with db() as c:
                 allowed_ids = self._current_bounds(c)
+            empty_base = {
+                'hits': [], 'mode': mode, 'semantic_available': True,
+                'count': 0, 'has_more': False, 'truncated': False,
+            }
             if not allowed_ids:
-                self._record_step(name, 'done', '0')
-                return {'hits': [], 'mode': mode, 'semantic_available': True}
-            raw_hits = read_service.search_notes(q.strip(), mode, allowed_ids, expand=False)
-            semantic_ok = getattr(raw_hits, 'semantic_available', True)
+                self._record_step(name, 'done', '0', target=self._query_target(query))
+                return empty_base
+            self._progress_status('searching')
+            self._progress_checkpoint()
+            raw_hits = read_service.search_notes(
+                query, mode, allowed_ids, expand=(self.scope_mode == 'workspace'),
+            )
+            self._progress_checkpoint()
+            semantic_ok = bool(getattr(raw_hits, 'semantic_available', True))
+            degraded = mode == 'hybrid' and not semantic_ok
             with db() as c:
                 still = set(self._current_bounds(c))
-            hits = []
-            for h in raw_hits:
+            filtered = [h for h in raw_hits if str(h['id']) in still]
+            more_hits = len(filtered) > 8
+            candidates = []
+            planned = {}
+            next_ref = len(self.citations)
+            for h in filtered[:8]:
                 hid = str(h['id'])
-                if hid not in still:
-                    continue
-                self.sources.add(hid)
                 rev = int(h.get('revision') or 1)
                 heading = h.get('heading') or h['title']
                 anchor = h.get('anchor') or ''
                 snippet = _clamp_str(h.get('snippet') or h.get('passage') or '', 480)
-                ref = self._add_citation(hid, h['title'], heading, anchor, snippet, rev)
-                hits.append({
+                passage_key = str(h.get('citation_id') or f"{anchor}:{h.get('start_line', '')}:{h.get('end_line', '')}:{h.get('content_hash', '')}")
+                key = self._citation_key(hid, rev, anchor, passage_key)
+                if key in self._cite_index:
+                    ref = self._cite_index[key]
+                elif key in planned:
+                    ref = planned[key]
+                else:
+                    next_ref += 1
+                    ref = next_ref
+                    planned[key] = ref
+                hit = {
                     'citation': f'[{ref}]',
                     'id': hid,
                     'title': h['title'],
@@ -1147,15 +1510,45 @@ class ToolContext:
                     'anchor': anchor,
                     'revision': rev,
                     'snippet': snippet,
-                })
-                if len(hits) >= 8:
-                    break
+                }
+                citation = {
+                    'id': hid,
+                    'title': h['title'],
+                    'heading': heading or h['title'],
+                    'anchor': anchor or '',
+                    'snippet': snippet,
+                    'revision': rev,
+                }
+                candidates.append((hit, key, ref, citation))
+            hits = [item[0] for item in candidates]
+            base = {
+                'hits': hits,
+                'mode': mode,
+                'semantic_available': semantic_ok,
+                'count': len(hits),
+                'has_more': False,
+                'truncated': bool(more_hits),
+            }
+            data, cut = self._fit_list(base, 'hits', hits, has_more=more_hits)
+            if data is None:
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            returned_hits = data.get('hits') or []
+            for hit, key, ref, citation in candidates[:len(returned_hits)]:
+                if key not in self._cite_index:
+                    self._cite_index[key] = ref
+                    self.citations.append(citation)
+                self.sources.add(hit['id'])
+            partial = bool(data.get('truncated') or degraded)
+            if partial:
+                self.source_truncated = True
             detail = (
-                (f'결과 {len(hits)}건' if self.lang == 'ko' else f'{len(hits)} hit(s)')
-                + ('' if semantic_ok else (' (키워드 폴백)' if self.lang == 'ko' else ' (keyword fallback)'))
+                (f'결과 {len(returned_hits)}건' if self.lang == 'ko' else f'{len(returned_hits)} hit(s)')
             )
-            self._record_step(name, 'done', detail)
-            return {'hits': hits, 'mode': mode, 'semantic_available': bool(semantic_ok)}
+            if degraded:
+                detail += ' (키워드 폴백)' if self.lang == 'ko' else ' (keyword fallback)'
+            self._record_step(name, 'done', detail, target=self._query_target(query), partial=partial)
+            return data
 
         if name in ('get_graph_neighbors', 'get_backlinks'):
             nid = _parse_uuid(args['note_id'])
@@ -1176,6 +1569,7 @@ class ToolContext:
                     still = set(self._current_bounds(c))
                 titles = {str(n['id']): n['title'] for n in g['nodes'] if str(n['id']) in still}
                 edges = []
+                more_edges = False
                 for e in g['edges']:
                     src = str(e['source'])
                     dst = str(e['target'])
@@ -1183,7 +1577,9 @@ class ToolContext:
                         continue
                     if src != nid and dst != nid:
                         continue
-                    self.sources.update((src, dst))
+                    if len(edges) >= 20:
+                        more_edges = True
+                        break
                     edges.append({
                         'direction': 'out' if src == nid else 'in',
                         'kind': str(e.get('kind') or 'wikilink'),
@@ -1192,39 +1588,95 @@ class ToolContext:
                         'target_id': dst,
                         'target_title': titles.get(dst, ''),
                     })
-                    if len(edges) >= 20:
-                        break
+                base = {'note_id': nid, 'edges': edges, 'partial': bool(more_edges)}
+                data, cut = self._fit_list(base, 'edges', edges, has_more=more_edges)
+                if data is None:
+                    self._record_step(name, 'error', 'result_too_large')
+                    return {'error': 'result_too_large'}
+                returned = data.get('edges') or []
                 self.sources.add(nid)
-                self._record_step(name, 'done', f'{len(edges)}건' if self.lang == 'ko' else f'{len(edges)} edge(s)')
-                return {'note_id': nid, 'edges': edges, 'partial': len(edges) >= 20}
+                for edge in returned:
+                    self.sources.update((edge['source_id'], edge['target_id']))
+                partial = bool(data.get('partial'))
+                if partial:
+                    self.source_truncated = True
+                self._record_step(
+                    name, 'done',
+                    f'{len(returned)}건' if self.lang == 'ko' else f'{len(returned)} edge(s)',
+                    partial=partial,
+                )
+                return data
             else:
                 bl = read_service.backlinks(nid, allowed_ids)
                 with db() as c:
                     still = set(self._current_bounds(c))
                 out = []
+                more_links = False
+                planned = {}
+                next_ref = len(self.citations)
                 for item in bl:
                     bid = str(item['id'])
                     if bid not in still:
                         continue
-                    self.sources.add(bid)
+                    if len(out) >= 12:
+                        more_links = True
+                        break
                     rev = int(item.get('revision') or 1)
                     anchor = item.get('anchor') or ''
                     ctx = _clamp_str(item.get('context') or '', 220)
-                    ref = self._add_citation(bid, item['title'], item['title'], anchor, ctx, rev)
-                    out.append({
-                        'citation': f'[{ref}]',
+                    kind = str(item.get('kind') or 'wikilink')
+                    passage_key = f'backlink:{anchor}:{kind}:{ctx[:80]}'
+                    key = self._citation_key(bid, rev, anchor, passage_key)
+                    if key in self._cite_index:
+                        ref = self._cite_index[key]
+                    elif key in planned:
+                        ref = planned[key]
+                    else:
+                        next_ref += 1
+                        ref = next_ref
+                        planned[key] = ref
+                    citation = {
                         'id': bid,
                         'title': item['title'],
-                        'context': ctx,
-                        'anchor': anchor,
+                        'heading': item['title'],
+                        'anchor': anchor or '',
+                        'snippet': ctx,
                         'revision': rev,
-                        'kind': str(item.get('kind') or 'wikilink'),
-                    })
-                    if len(out) >= 12:
-                        break
+                    }
+                    out.append((
+                        {
+                            'citation': f'[{ref}]',
+                            'id': bid,
+                            'title': item['title'],
+                            'context': ctx,
+                            'anchor': anchor,
+                            'revision': rev,
+                            'kind': kind,
+                        },
+                        key, ref, citation,
+                    ))
+                items = [entry[0] for entry in out]
+                base = {'note_id': nid, 'backlinks': items, 'partial': bool(more_links)}
+                data, cut = self._fit_list(base, 'backlinks', items, has_more=more_links)
+                if data is None:
+                    self._record_step(name, 'error', 'result_too_large')
+                    return {'error': 'result_too_large'}
+                returned_entries = data.get('backlinks') or []
+                for entry, key, ref, citation in out[:len(returned_entries)]:
+                    if key not in self._cite_index:
+                        self._cite_index[key] = ref
+                        self.citations.append(citation)
+                    self.sources.add(entry['id'])
                 self.sources.add(nid)
-                self._record_step(name, 'done', f'{len(out)}건' if self.lang == 'ko' else f'{len(out)} link(s)')
-                return {'note_id': nid, 'backlinks': out, 'partial': len(out) >= 12}
+                partial = bool(data.get('partial'))
+                if partial:
+                    self.source_truncated = True
+                self._record_step(
+                    name, 'done',
+                    f'{len(returned_entries)}건' if self.lang == 'ko' else f'{len(returned_entries)} link(s)',
+                    partial=partial,
+                )
+                return data
 
         if name == 'list_databases':
             with db() as c:
@@ -1252,8 +1704,21 @@ class ToolContext:
                     'rev': int(r['rev']),
                     'content_rev': int(r['content_rev']),
                 })
-            self._record_step(name, 'done', f'{len(dbs)}개' if self.lang == 'ko' else f'{len(dbs)} db(s)')
-            return {'databases': dbs, 'count': len(dbs)}
+            base = {'databases': dbs, 'count': len(dbs), 'truncated': False}
+            data, cut = self._fit_list(base, 'databases', dbs)
+            if data is None:
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            count = len(data.get('databases') or [])
+            partial = bool(data.get('truncated'))
+            if partial:
+                self.source_truncated = True
+            self._record_step(
+                name, 'done',
+                f'{count}개' if self.lang == 'ko' else f'{count} db(s)',
+                partial=partial,
+            )
+            return data
 
         if name == 'get_page_tree':
             parent_id = args.get('parent_id')
@@ -1285,6 +1750,8 @@ class ToolContext:
                         raise ValueError('Invalid path segment')
                     cleaned_path.append(segment)
                 path = cleaned_path
+            staged_sources = set()
+            chain_clipped = False
             with db() as c:
                 allowed = self._current_bounds(c)
                 allowed_set = set(allowed)
@@ -1328,7 +1795,7 @@ class ToolContext:
                         visited_path.add(nid)
                         entry = {'id': nid, 'title': row['title'], 'rev': int(row['rev'])}
                         path_entries.append(entry)
-                        self.sources.add(nid)
+                        staged_sources.add(nid)
                         current_parent = nid
                         parent_obj = entry
                     target_parent = current_parent
@@ -1347,7 +1814,7 @@ class ToolContext:
                         return {'error': 'unavailable'}
                     target_parent = str(prow['id'])
                     parent_obj = {'id': target_parent, 'title': prow['title'], 'rev': int(prow['rev'])}
-                    self.sources.add(target_parent)
+                    staged_sources.add(target_parent)
                     chain = []
                     seen = set()
                     cursor = target_parent
@@ -1365,13 +1832,14 @@ class ToolContext:
                             path_complete = False
                             break
                         chain.append({'id': str(row['id']), 'title': row['title'], 'rev': int(row['rev'])})
-                        self.sources.add(str(row['id']))
+                        staged_sources.add(str(row['id']))
                         cursor = str(row['parent_id']) if row['parent_id'] else None
                     chain.reverse()
                     path_entries = chain
                     if len(chain) > 32:
                         path_entries = chain[-32:]
                         path_complete = False
+                        chain_clipped = True
                 else:
                     target_parent = None
                     parent_obj = None
@@ -1413,10 +1881,7 @@ class ToolContext:
                 children = []
                 for row in page_rows:
                     cid = str(row['id'])
-                    self.sources.add(cid)
                     has_children = cid in witness
-                    if has_children:
-                        self.sources.add(witness[cid])
                     children.append({
                         'id': cid,
                         'title': row['title'],
@@ -1424,13 +1889,31 @@ class ToolContext:
                         'icon': row['icon'] or '',
                         'has_children': has_children,
                     })
-            base = {'parent': parent_obj, 'path': path_entries, 'path_complete': bool(path_complete)}
-            data = self._fit_page(base, 'children', children, offset, more)
-            if 'error' in data:
-                self._record_step(name, 'error', data['error'])
-            else:
-                count = len(data.get('children') or [])
-                self._record_step(name, 'done', f'{count}건' if self.lang == 'ko' else f'{count} page(s)')
+            base = {
+                'parent': parent_obj,
+                'path': path_entries,
+                'path_complete': bool(path_complete),
+                'next_offset': None,
+                'truncated': bool(not path_complete or chain_clipped),
+            }
+            data, cut = self._fit_list(base, 'children', children, offset=offset, has_more=more)
+            if data is None:
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            returned = data.get('children') or []
+            self.sources.update(staged_sources)
+            for child in returned:
+                self.sources.add(child['id'])
+                if child.get('has_children') and child['id'] in witness:
+                    self.sources.add(witness[child['id']])
+            partial = bool(data.get('truncated'))
+            if partial:
+                self.source_truncated = True
+            self._record_step(
+                name, 'done',
+                f'{len(returned)}건' if self.lang == 'ko' else f'{len(returned)} page(s)',
+                partial=partial,
+            )
             return data
 
         if name == 'get_database_schema':
@@ -1465,7 +1948,7 @@ class ToolContext:
                 'content_rev': int(row['content_rev']),
                 'schema_stamp': stamp,
             }
-            if len(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')) > self._result_budget():
+            if _encoded_bytes(data) > self._result_budget():
                 self._record_step(name, 'error', 'result_too_large')
                 return {'error': 'result_too_large'}
             self._record_step(
@@ -1554,13 +2037,21 @@ class ToolContext:
                 'row_count': result['row_count'],
                 'matched_count': result['matched_count'],
                 'group_totals': result['group_totals'],
+                'next_offset': None,
+                'truncated': bool(more),
             }
-            data = self._fit_page(base, 'rows', items, offset, more)
-            if 'error' in data:
-                self._record_step(name, 'error', data['error'])
-            else:
-                count = len(data.get('rows') or [])
-                self._record_step(name, 'done', f'{count}건' if self.lang == 'ko' else f'{count} row(s)')
+            data, cut = self._fit_list(base, 'rows', items, offset=offset, has_more=more)
+            if data is None:
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            partial = bool(data.get('truncated'))
+            if partial:
+                self.source_truncated = True
+            self._record_step(
+                name, 'done',
+                f"{len(data.get('rows') or [])}건" if self.lang == 'ko' else f"{len(data.get('rows') or [])} row(s)",
+                partial=partial,
+            )
             return data
 
         if name in PROPOSAL_TOOL_NAMES:
@@ -1606,7 +2097,7 @@ class ToolContext:
                 }
                 for source_id in plan['source_ids']:
                     self.sources.add(source_id)
-            self._record_step(name, 'done', '검토 필요' if self.lang == 'ko' else 'review required')
+            self._record_step(name, 'done', '검토 대기' if self.lang == 'ko' else 'awaiting review')
             return {'status': 'requires_review'}
 
         if name == 'extract_tasks':
@@ -1615,7 +2106,12 @@ class ToolContext:
                 target_id = _parse_uuid(target_id)
             if self.scope_mode == 'note':
                 if not self.active_note_id:
-                    return {'tasks': [], 'scanned_notes': 0}
+                    base = {'tasks': [], 'scanned_notes': 0, 'partial': False, 'truncated': False}
+                    self._record_step(
+                        name, 'done',
+                        '0건' if self.lang == 'ko' else '0 task(s)',
+                    )
+                    return base
                 if target_id is not None and target_id != self.active_note_id:
                     self._record_step(name, 'error', 'unavailable')
                     return {'error': 'note_unavailable'}
@@ -1639,16 +2135,44 @@ class ToolContext:
                         (allowed_ids,),
                     ).fetchall()
             tasks = []
+            scan_partial = target_id is None and len(allowed_ids) > 30
+            hit_limit = False
             for r in scan_rows:
                 rid = str(r['id'])
-                self.sources.add(rid)
-                for item in _extract_tasks(r['body']):
-                    tasks.append({'note_id': rid, 'note_title': r['title'], 'text': item['text'], 'done': item['done']})
+                items, body_partial = _extract_tasks(r['body'])
+                if body_partial:
+                    scan_partial = True
+                for item in items:
                     if len(tasks) >= 40:
+                        hit_limit = True
                         break
-                if len(tasks) >= 40:
+                    tasks.append({'note_id': rid, 'note_title': r['title'], 'text': item['text'], 'done': item['done']})
+                if hit_limit:
                     break
-            self._record_step(name, 'done', f'{len(tasks)}건' if self.lang == 'ko' else f'{len(tasks)} task(s)')
-            return {'tasks': tasks, 'scanned_notes': len(scan_rows), 'partial': len(tasks) >= 40 or (target_id is None and len(allowed_ids) > 30)}
+            initial_partial = bool(scan_partial or hit_limit)
+            base = {
+                'tasks': tasks,
+                'scanned_notes': len(scan_rows),
+                'partial': initial_partial,
+                'truncated': initial_partial,
+            }
+            data, cut = self._fit_list(base, 'tasks', tasks)
+            if data is None:
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            returned = data.get('tasks') or []
+            for task in returned:
+                self.sources.add(str(task['note_id']))
+            if target_id is not None:
+                self.sources.add(target_id)
+            partial = bool(data.get('partial'))
+            if partial:
+                self.source_truncated = True
+            self._record_step(
+                name, 'done',
+                f'{len(returned)}건' if self.lang == 'ko' else f'{len(returned)} task(s)',
+                partial=partial,
+            )
+            return data
 
         raise ValueError('Unknown tool')

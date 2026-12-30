@@ -16,6 +16,7 @@ import {
   isLeapYear,
   isValidDateString,
   isValidViewId,
+  MAX_MULTI_SELECT,
   materializeViews,
   parseDateParts,
   parseFieldRefKey,
@@ -119,7 +120,11 @@ test("title_ok client mirror matches Python parity rules", () => {
   assert.equal(titleOk("  Cafe\u0301 planning  "), true);
   assert.deepEqual(titleValidation("  Cafe\u0301  ").title, "Caf\u00e9");
   assert.equal(titleOk("a".repeat(180)), true);
-  assert.equal(titleOk("a".repeat(181)), false);
+  for (let length = 181; length <= 200; length++) {
+    assert.equal(titleOk("a".repeat(length)), false, `expected ${length}-character title rejected`);
+    assert.equal(titleValidation("a".repeat(length)).reason, "length");
+  }
+  assert.equal(titleOk("  " + "a".repeat(180) + "  "), true, "trimmed boundary is 180");
   assert.equal(titleOk("😀".repeat(180)), true, "code point length, not UTF-16 units");
   assert.equal(titleOk("😀".repeat(181)), false);
   for (const bad of [
@@ -247,6 +252,39 @@ test("strict cell serialization clears with null/[] and rejects invalid typed va
   assert.deepEqual(serializeCellValue(multi, []), { ok: true, value: [] });
   assert.deepEqual(buildCellPatch(multi, " "), { ok: true, patch: { tags: [] } });
   assert.equal(serializeCellValue(multi, ["RAG", "Bogus"]).ok, false);
+});
+
+test("multi_select preserves configured comma values losslessly and caps at 20 items", () => {
+  assert.equal(MAX_MULTI_SELECT, 20);
+  const configured = {
+    id: "tags",
+    name: "Tags",
+    type: "multi_select",
+    options: [
+      { value: "In progress, review", color: "blue" },
+      { value: "RAG", color: "purple" },
+    ],
+  };
+  assert.deepEqual(serializeCellValue(configured, ["In progress, review", "RAG"]), {
+    ok: true,
+    value: ["In progress, review", "RAG"],
+  });
+  assert.deepEqual(serializeCellValue(configured, ["In progress, review"]), {
+    ok: true,
+    value: ["In progress, review"],
+  });
+  assert.equal(serializeCellValue(configured, ["In progress"]).ok, false);
+  assert.equal(serializeCellValue(configured, ["review"]).ok, false);
+
+  const free = { id: "labels", name: "Labels", type: "multi_select", options: [] };
+  const twenty = Array.from({ length: MAX_MULTI_SELECT }, (_, i) => `t${i}`);
+  assert.deepEqual(serializeCellValue(free, twenty), { ok: true, value: twenty });
+  assert.deepEqual(serializeCellValue(free, twenty.join(",")), { ok: true, value: twenty });
+  assert.equal(serializeCellValue(free, [...twenty, "t20"]).ok, false);
+  assert.equal(serializeCellValue(free, `${twenty.join(",")},t20`).ok, false);
+  assert.equal(serializeCellValue(free, ["a\u0000b"]).ok, false);
+  assert.equal(serializeCellValue(free, ["x".repeat(61)]).ok, false);
+  assert.equal(serializeCellValue(free, ["line\nbreak"]).ok, false);
 });
 
 test("query payload builder emits structured field refs and bounded clauses", () => {

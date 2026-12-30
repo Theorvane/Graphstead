@@ -1,4 +1,4 @@
-import base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, time, uuid, zipfile
+import asyncio, base64, contextlib, hashlib, html, io, json, logging, os, re, secrets, time, uuid, zipfile
 from datetime import datetime, timezone
 from urllib.parse import quote
 from argon2 import PasswordHasher
@@ -22,8 +22,11 @@ from . import agent_api
 from . import chat_outbox
 from . import databases_api
 from . import embedding_api
+from . import voice_api
 from . import awareness_api
 from . import knowledge_service
+from . import knowledge_adoption
+from .knowledge_artifacts import AdoptionPolicyError, DerivedArtifactError
 from . import generation_service
 from . import artifact_service
 from .access import AccessScope,PolicyBoundary,workspace,version
@@ -34,7 +37,7 @@ from psycopg.errors import UniqueViolation
 from .store import (
     db, graph, initialize, save, reindex, embed, vector, normalize, s3, title_ok,
     s3_client, upload_note_object, commit_uploaded_note, cleanup_note_objects,
-    log_storage_timing, log_ambiguous_commit,
+    log_storage_timing, log_ambiguous_commit, REQUEUE_IF_UNCLAIMED,
 )
 
 @contextlib.asynccontextmanager
@@ -88,6 +91,13 @@ def write_guard(request:Request,session=Depends(current)):
         raise HTTPException(403,'CSRF validation failed')
     return session
 
+def _security_headers(style_nonce, microphone='()'):
+    return {
+        'Content-Security-Policy':f"default-src 'self'; script-src 'self'; style-src 'self' 'nonce-{style_nonce}'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
+        'Cache-Control':'no-store','Strict-Transport-Security':'max-age=31536000',
+        'Permissions-Policy':f'camera=(),microphone={microphone},geolocation=()'}
+
 @app.middleware('http')
 async def security(request,call_next):
     # Reject unknown hosts even when the app is reached on an internal network.
@@ -95,15 +105,18 @@ async def security(request,call_next):
         return Response('Unknown host',status_code=400,headers={'Cache-Control':'no-store'})
     request.state.style_nonce=secrets.token_urlsafe(24)
     response=await call_next(request)
-    response.headers.update({
-        'Content-Security-Policy':f"default-src 'self'; script-src 'self'; style-src 'self' 'nonce-{request.state.style_nonce}'; style-src-attr 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
-        'X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer',
-        'Cache-Control':'no-store','Strict-Transport-Security':'max-age=31536000',
-        'Permissions-Policy':'camera=(),microphone=(),geolocation=()'})
+    microphone='(self)' if request.method=='GET' and request.url.path=='/' else '()'
+    response.headers.update(_security_headers(request.state.style_nonce,microphone))
     return response
 
 def credential_route(request):
     return request.url.path in ('/api/login','/api/signup') or request.url.path.startswith('/api/setup/')
+
+def voice_route(request):
+    return (
+        request.url.path == '/api/settings/voice'
+        or (request.url.path.startswith('/api/notes/') and request.url.path.endswith('/transcribe'))
+    )
 
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request,error):
@@ -115,10 +128,13 @@ async def invalid_request(request,error):
     )
     is_embedding_path = request.url.path == '/api/settings/embedding'
     is_awareness_path = request.url.path == '/api/settings/awareness'
-    if credential_route(request) or is_agent_path or is_embedding_path or is_awareness_path:
+    is_voice_path = voice_route(request)
+    if credential_route(request) or is_agent_path or is_embedding_path or is_awareness_path or is_voice_path:
         detail = (
-            'Invalid embedding settings request' if is_embedding_path else (
-                'Invalid awareness settings request' if is_awareness_path else 'Invalid authentication request'
+            'Invalid voice request' if is_voice_path else (
+                'Invalid embedding settings request' if is_embedding_path else (
+                    'Invalid awareness settings request' if is_awareness_path else 'Invalid authentication request'
+                )
             )
         )
         return JSONResponse({'detail':detail},422)
@@ -131,9 +147,11 @@ async def bad_value(r,e):
         or r.url.path.startswith('/api/agent/sessions')
     )
     safe_msg = 'Invalid authentication request' if credential_route(r) else (
-        'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
-            'Invalid awareness settings request' if r.url.path == '/api/settings/awareness' else (
-                'Invalid agent request' if is_agent_path else str(e)
+        'Invalid voice request' if voice_route(r) else (
+            'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
+                'Invalid awareness settings request' if r.url.path == '/api/settings/awareness' else (
+                    'Invalid agent request' if is_agent_path else str(e)
+                )
             )
         )
     )
@@ -402,14 +420,14 @@ def global_owner(row):
 def status(row=Depends(current)):
     ids=row['scope'].ids()
     with db() as c:
-        jobs=c.execute("SELECT note_id,wanted,attempts,CASE WHEN error IS NOT NULL THEN 'projection_failed' END AS error,next_try,cancelled,attempts>=6 AS dead_letter FROM jobs WHERE note_id=ANY(%s::uuid[]) ORDER BY next_try LIMIT 100",(ids,)).fetchall()
+        jobs=c.execute("SELECT note_id,wanted,attempts,CASE WHEN error IS NOT NULL AND NOT starts_with(error,'claim:') THEN 'projection_failed' END AS error,next_try,cancelled,attempts>=6 AS dead_letter FROM jobs WHERE note_id=ANY(%s::uuid[]) ORDER BY next_try LIMIT 100",(ids,)).fetchall()
         n=c.execute('SELECT count(*) AS total,count(*) FILTER(WHERE indexed=rev) AS indexed FROM notes WHERE NOT deleted AND id=ANY(%s::uuid[])',(ids,)).fetchone()
     return {**n,'jobs':jobs,'embedding':'sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2 (local CPU)','revision':os.getenv('SOURCE_REVISION','development')}
 @app.post('/api/reindex')
 def rebuild(row=Depends(write_guard)):
     with mutation(row['scope'],False) as c:
         row['scope'].can_create(c)
-        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE id=ANY(%s::uuid[]) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL',(row['scope'].ids(c,'write'),))
+        c.execute("INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE id=ANY(%s::uuid[]) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL" + REQUEUE_IF_UNCLAIMED,(row['scope'].ids(c,'write'),))
     return {'ok':True}
 
 @app.get('/api/notes/{nid}/knowledge')
@@ -446,13 +464,131 @@ def artifact_publish(body:dict,row=Depends(write_guard)):
     derived_gate()
     return artifact_service.publish(body,row['scope'])
 
+_ADOPTION_MAX_BODY_BYTES = 65536
+
+def _adoption_gate():
+    if os.getenv('KNOWLEDGE_ADOPTION_ENABLED') != '1' or os.getenv('DERIVED_ARTIFACTS_ENABLED') != '1':
+        raise HTTPException(404, 'Adoption unavailable')
+
+def _adoption_fail(code, detail, status):
+    error = AdoptionPolicyError(code, detail, status_code=status)
+    try:
+        raise error from None
+    except AdoptionPolicyError:
+        error.__context__ = None
+        error.__cause__ = None
+        error.__suppress_context__ = True
+        raise
+
+def _reject_json_constant(_value):
+    raise ValueError('non-finite JSON constant')
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key')
+        result[key] = value
+    return result
+
+async def _read_adoption_json(request: Request) -> dict:
+    if request.headers.get('content-encoding'):
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    raw = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(raw) + len(chunk) > _ADOPTION_MAX_BODY_BYTES:
+            _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+        raw.extend(chunk)
+    if not raw:
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    try:
+        decoded = raw.decode('utf-8')
+        body = json.loads(
+            decoded,
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_unique_json_object,
+        )
+    except (UnicodeDecodeError, ValueError, TypeError):
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    if type(body) is not dict:
+        _adoption_fail('invalid_adoption_request', 'Invalid adoption request', 400)
+    return body
+
+def _adoption_error_response(error: DerivedArtifactError) -> JSONResponse:
+    return JSONResponse(
+        {'code': error.code, 'detail': error.detail},
+        status_code=error.status_code,
+        headers={'Cache-Control': 'no-store'},
+    )
+
+_ADOPTION_PATHS = frozenset({
+    '/api/knowledge/adoptions/preview',
+    '/api/knowledge/adoptions/confirm',
+})
+
+class AdoptionDisabledBoundary:
+    """Short-circuit disabled adoption POSTs before PolicyBoundary touches DB."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if (
+            scope['type'] == 'http'
+            and scope.get('method') == 'POST'
+            and scope.get('path') in _ADOPTION_PATHS
+            and (
+                os.getenv('KNOWLEDGE_ADOPTION_ENABLED') != '1'
+                or os.getenv('DERIVED_ARTIFACTS_ENABLED') != '1'
+            )
+        ):
+            headers = {
+                key.decode('latin-1').lower(): value.decode('latin-1')
+                for key, value in scope.get('headers', [])
+            }
+            nonce = secrets.token_urlsafe(24)
+            if headers.get('host') != ORIGIN.split('://', 1)[1]:
+                response = Response(
+                    'Unknown host',
+                    status_code=400,
+                    headers=_security_headers(nonce),
+                )
+            else:
+                response = JSONResponse(
+                    {'detail': 'Adoption unavailable'},
+                    status_code=404,
+                    headers=_security_headers(nonce),
+                )
+            return await response(scope, receive, send)
+        return await self.app(scope, receive, send)
+
 @app.post('/api/knowledge/adoptions/preview')
-def artifact_preview(row=Depends(write_guard)):
-    raise HTTPException(404,'Adoption unavailable')
+async def artifact_preview(
+    request: Request,
+    _gate=Depends(_adoption_gate),
+    row=Depends(write_guard),
+):
+    try:
+        body = await _read_adoption_json(request)
+        knowledge_adoption.attach_final_access_check(row['scope'], body)
+        return await asyncio.to_thread(knowledge_adoption.preview, body, row['scope'])
+    except DerivedArtifactError as error:
+        return _adoption_error_response(error)
 
 @app.post('/api/knowledge/adoptions/confirm')
-def artifact_confirm(row=Depends(write_guard)):
-    raise HTTPException(404,'Adoption unavailable')
+async def artifact_confirm(
+    request: Request,
+    _gate=Depends(_adoption_gate),
+    row=Depends(write_guard),
+):
+    try:
+        body = await _read_adoption_json(request)
+        knowledge_adoption.attach_final_access_check(row['scope'], body)
+        return await asyncio.to_thread(knowledge_adoption.confirm, body, row['scope'])
+    except DerivedArtifactError as error:
+        return _adoption_error_response(error)
 
 @app.get('/api/export')
 def export(row=Depends(current)):
@@ -528,7 +664,7 @@ async def import_notes(file:UploadFile=File(...),row=Depends(write_guard)):
                     for note_id,t,b,_client,key in staged
                 ]
                 if c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
-                    c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
+                    c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL' + REQUEUE_IF_UNCLAIMED)
                 scope.stamp(c)
                 commit_attempted=True
         finally:
@@ -552,6 +688,7 @@ from . import chat_api
 chat_api.register_chat_api(app,current,write_guard)
 databases_api.register_databases_api(app,current,write_guard)
 embedding_api.register_embedding_api(app,current,write_guard)
+voice_api.register_voice_api(app,current,write_guard)
 awareness_api.register_awareness_api(app,current,write_guard,registry=awareness_runtime.registry)
 from .trash_api import register_trash_api
 register_trash_api(app,current,write_guard)
@@ -567,6 +704,8 @@ def chat_health():
 # Add last so the exposure lock surrounds security middleware's body iterator
 # and the actual outer ASGI send, not an internal middleware memory channel.
 app.add_middleware(PolicyBoundary)
+# Disabled default-OFF adoption POSTs must not reach PolicyBoundary DB reads.
+app.add_middleware(AdoptionDisabledBoundary)
 
 from .collaboration_transport import install as install_collaboration
 install_collaboration(app,ORIGIN,current,write_guard)

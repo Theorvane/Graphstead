@@ -142,8 +142,10 @@ def register_workspace_api(app,current,write_guard,ph):
 
     @app.get('/api/shared-notes')
     def shared_notes(row=Depends(current)):
-        uid=str(row['user_id'])
+        uid=str(row['user_id']);scope=row['scope']
         with db() as c:
+            visible=scope.ids(c)
+            if not visible:return []
             return c.execute('''SELECT n.id,n.title,n.rev,n.indexed,n.updated,n.workspace_id,n.parent_id,n.restricted,n.icon,n.cover,
               w.name AS workspace_name, s.role AS share_role,
               CASE WHEN cardinality(m.categories)>0 THEN m.categories[1] WHEN position(': ' in n.title)>0 THEN split_part(n.title,': ',1) ELSE '문서' END AS notebook
@@ -151,8 +153,8 @@ def register_workspace_api(app,current,write_guard,ph):
               JOIN notes n ON n.id=s.note_id
               JOIN workspaces w ON w.id=n.workspace_id
               LEFT JOIN manual_annotations m ON m.note_id=n.id
-              WHERE s.user_id=%s AND NOT n.deleted
-              ORDER BY n.updated DESC, n.title LIMIT 1000''',(uid,)).fetchall()
+              WHERE s.user_id=%s AND NOT n.deleted AND s.note_id=ANY(%s::uuid[])
+              ORDER BY n.updated DESC, n.title LIMIT 1000''',(uid,visible)).fetchall()
 
     @app.get('/api/notes/{nid}/shares')
     def note_shares_list(nid:str,row=Depends(current)):

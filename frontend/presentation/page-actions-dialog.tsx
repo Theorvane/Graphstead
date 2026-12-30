@@ -34,6 +34,8 @@ export function PageActionsDialog({
   onChangeFullWidth,
   continuous,
   onChangeContinuous,
+  sourceMode,
+  onChangeSource,
   moveShortcutVisible,
   initialFocusId,
   onSelect,
@@ -59,6 +61,8 @@ export function PageActionsDialog({
   onChangeFullWidth: (v: boolean) => void;
   continuous: boolean;
   onChangeContinuous: (v: boolean) => void;
+  sourceMode: boolean;
+  onChangeSource: (v: boolean) => void;
   moveShortcutVisible: boolean;
   initialFocusId: PageActionId | null;
   onSelect: (id: PageActionId) => void;
@@ -275,6 +279,15 @@ export function PageActionsDialog({
                     checked={continuous}
                     aria-label={t("notion.continuous")}
                     onCheckedChange={onChangeContinuous}
+                  />
+                </div>
+                <div className="style-toggle-row">
+                  <span>{i18n.language === "ko" ? "Markdown 원문" : "Markdown source"}</span>
+                  <Switch.Root
+                    className="switch"
+                    checked={sourceMode}
+                    aria-label={i18n.language === "ko" ? "Markdown 원문" : "Markdown source"}
+                    onCheckedChange={onChangeSource}
                   />
                 </div>
                 <hr />

@@ -491,3 +491,138 @@ CREATE INDEX IF NOT EXISTS knowledge_adoption_confirmations_target
   ON knowledge_adoption_confirmations(workspace_id, target_note_id, committed_at DESC);
 INSERT INTO schema_migrations(version) VALUES (36) ON CONFLICT DO NOTHING;
 """)
+    if 37 not in done:
+        c.execute("""
+SELECT pg_advisory_xact_lock(1737001);
+CREATE TABLE IF NOT EXISTS voice_settings(
+  workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+  enabled boolean NOT NULL DEFAULT false,
+  base_url text NOT NULL DEFAULT '' CHECK(length(base_url) <= 2048),
+  model text NOT NULL DEFAULT '' CHECK(model='' OR model ~ '^[A-Za-z0-9_./:-]{1,128}$'),
+  language text NOT NULL DEFAULT 'auto' CHECK(language IN ('auto','ko','en')),
+  api_key_ciphertext text NOT NULL DEFAULT '' CHECK(api_key_ciphertext='' OR api_key_ciphertext LIKE 'enc:v1:%'),
+  api_key_version int CHECK(api_key_version IS NULL OR api_key_version >= 1),
+  api_key_key_id text NOT NULL DEFAULT '' CHECK(api_key_key_id='' OR api_key_key_id ~ '^sha256:[0-9a-f]{16}$'),
+  api_key_present boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES app_users(id) ON DELETE SET NULL,
+  CHECK ((api_key_present AND api_key_ciphertext<>'' AND api_key_version IS NOT NULL
+          AND api_key_key_id<>'' AND base_url<>'' AND model<>'')
+      OR (NOT api_key_present AND api_key_ciphertext='' AND api_key_version IS NULL
+          AND api_key_key_id='')),
+  CHECK (NOT enabled OR api_key_present)
+);
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed' AND tgrelid='voice_settings'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed BEFORE INSERT OR UPDATE OR DELETE ON voice_settings
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+END $$;
+INSERT INTO schema_migrations(version) VALUES (37) ON CONFLICT DO NOTHING;
+""")
+    if 38 not in done:
+        c.execute("""
+SELECT pg_advisory_xact_lock(1737001);
+ALTER TABLE knowledge_adoption_confirmations
+  ADD COLUMN IF NOT EXISTS declassification_confirmed boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS audience_diff_digest text CHECK (audience_diff_digest IS NULL OR audience_diff_digest ~ '^[0-9a-f]{64}$'),
+  ADD COLUMN IF NOT EXISTS audience_snapshot jsonb;
+ALTER TABLE knowledge_adoption_confirmations
+  DROP CONSTRAINT IF EXISTS knowledge_adoption_confirmations_audience_pair_check;
+ALTER TABLE knowledge_adoption_confirmations
+  ADD CONSTRAINT knowledge_adoption_confirmations_audience_pair_check
+  CHECK ((audience_diff_digest IS NULL) = (audience_snapshot IS NULL));
+ALTER TABLE knowledge_adoption_confirmations
+  DROP CONSTRAINT IF EXISTS knowledge_adoption_confirmations_declassification_check;
+ALTER TABLE knowledge_adoption_confirmations
+  ADD CONSTRAINT knowledge_adoption_confirmations_declassification_check
+  CHECK (
+    audience_snapshot IS NULL OR (
+      audience_snapshot ? 'declassification_required'
+      AND jsonb_typeof(audience_snapshot->'declassification_required') = 'boolean'
+      AND declassification_confirmed = (audience_snapshot->>'declassification_required')::boolean
+    )
+  );
+INSERT INTO schema_migrations(version) VALUES (38) ON CONFLICT DO NOTHING;
+""")
+    if 39 not in done:
+        c.execute("""
+SELECT pg_advisory_xact_lock(1737001);
+CREATE TABLE IF NOT EXISTS embedding_approvals(
+  id uuid PRIMARY KEY,
+  destination_url text NOT NULL UNIQUE
+    CHECK(destination_url LIKE 'https://%/v1/embeddings'
+          AND destination_url NOT LIKE '%?%' AND destination_url NOT LIKE '%#%'
+          AND destination_url NOT LIKE '%@%' AND destination_url NOT LIKE '% %'),
+  provider text NOT NULL CHECK(provider ~ '^[a-z0-9][a-z0-9._-]{1,63}$' AND provider<>'minilm'),
+  model text NOT NULL CHECK(model ~ '^[A-Za-z0-9_./:-]{1,128}$'),
+  tokenizer_sha256 text NOT NULL CHECK(tokenizer_sha256 ~ '^[0-9a-f]{64}$'),
+  policy_version bigint NOT NULL DEFAULT 1 CHECK(policy_version > 0),
+  approved boolean NOT NULL DEFAULT false,
+  expires_at timestamptz NOT NULL DEFAULT (now() + interval '1 day'),
+  revoked_at timestamptz,
+  requests_per_minute int NOT NULL DEFAULT 60 CHECK(requests_per_minute > 0),
+  bytes_per_day bigint NOT NULL DEFAULT 10485760 CHECK(bytes_per_day > 0),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE embedding_settings
+  ADD COLUMN IF NOT EXISTS approval_id uuid REFERENCES embedding_approvals(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS config_version bigint NOT NULL DEFAULT 1 CHECK(config_version > 0);
+CREATE TABLE IF NOT EXISTS embedding_consents(
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  note_id uuid NOT NULL,
+  revision bigint NOT NULL CHECK(revision > 0),
+  content_sha256 text NOT NULL CHECK(content_sha256 ~ '^[0-9a-f]{64}$'),
+  approval_id uuid NOT NULL REFERENCES embedding_approvals(id),
+  model text NOT NULL CHECK(model ~ '^[A-Za-z0-9_./:-]{1,128}$'),
+  policy_version bigint NOT NULL CHECK(policy_version > 0),
+  config_version bigint NOT NULL CHECK(config_version > 0),
+  consent_version bigint NOT NULL CHECK(consent_version > 0),
+  granted_by uuid NOT NULL REFERENCES app_users(id) ON DELETE RESTRICT,
+  explicit_confirmation text NOT NULL
+    CHECK(explicit_confirmation IN ('ALLOW_SOURCE_EGRESS','REVOKE_SOURCE_EGRESS')),
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY(workspace_id,note_id,consent_version),
+  FOREIGN KEY(workspace_id,note_id) REFERENCES notes(workspace_id,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS embedding_consents_note
+  ON embedding_consents(workspace_id,note_id,consent_version DESC);
+CREATE TABLE IF NOT EXISTS embedding_egress_events(
+  id uuid PRIMARY KEY,
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  approval_id uuid REFERENCES embedding_approvals(id) ON DELETE SET NULL,
+  source_ids uuid[] NOT NULL DEFAULT '{}',
+  policy_version bigint NOT NULL CHECK(policy_version > 0),
+  consent_version bigint CHECK(consent_version IS NULL OR consent_version > 0),
+  bytes bigint NOT NULL CHECK(bytes >= 0),
+  at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  outcome text NOT NULL CHECK(outcome IN ('reserved','allow','error','deny')),
+  reason text NOT NULL CHECK(reason ~ '^[a-z0-9_]{1,64}$')
+);
+CREATE INDEX IF NOT EXISTS embedding_egress_events_quota
+  ON embedding_egress_events(workspace_id,approval_id,at DESC);
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed' AND tgrelid='embedding_approvals'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed BEFORE INSERT OR UPDATE OR DELETE ON embedding_approvals
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed' AND tgrelid='embedding_consents'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed BEFORE INSERT OR UPDATE OR DELETE ON embedding_consents
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+END $$;
+INSERT INTO schema_migrations(version) VALUES (39) ON CONFLICT DO NOTHING;
+""")

@@ -1,3 +1,4 @@
+import type { AwarenessConnectionStatus } from "../contracts/awareness";
 import type {
   RejectedOperationRecord,
   SyncLifecycleState,
@@ -12,10 +13,23 @@ export interface InitialSyncStateOptions {
   readonly online?: boolean;
   readonly durableHeadSeq?: number;
   readonly canonicalRevision?: number;
+  readonly awareness?: AwarenessConnectionStatus;
 }
 
 const safeNonNegative = (value: number | undefined): number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+
+const awarenessStatuses: readonly AwarenessConnectionStatus[] = [
+  "disabled",
+  "connecting",
+  "live",
+  "disconnected",
+];
+
+const safeAwarenessStatus = (value: unknown): AwarenessConnectionStatus =>
+  typeof value === "string" && (awarenessStatuses as readonly string[]).includes(value)
+    ? (value as AwarenessConnectionStatus)
+    : "disabled";
 
 function mergeRejected(
   existing: readonly RejectedOperationRecord[],
@@ -71,7 +85,7 @@ export function createInitialSyncState(options: InitialSyncStateOptions): SyncSt
     rejectedOperations: [],
     lastFailureCode: null,
     lastFailureReason: null,
-    awareness: "disabled",
+    awareness: safeAwarenessStatus(options.awareness),
     halted: false,
   };
 }
@@ -101,6 +115,7 @@ export function reduceSyncState(
         rejectedOperations: [],
         lastFailureCode: "permission_lost",
         lastFailureReason: event.reason,
+        awareness: "disabled",
         halted: true,
       };
     }
@@ -117,6 +132,7 @@ export function reduceSyncState(
           rejectedOperations: [],
           lastFailureCode: "permission_lost",
           lastFailureReason: "Persisted session halted after permission loss",
+          awareness: "disabled",
           halted: true,
         };
       }
@@ -163,6 +179,7 @@ export function reduceSyncState(
               : rejectedOperations.length > 0
                 ? rejectedOperations[0].reason
                 : current.lastFailureReason,
+        awareness: halted ? "disabled" : current.awareness,
         halted,
       };
     }
@@ -436,8 +453,14 @@ export function reduceSyncState(
         rejectedOperations,
         lastFailureCode: "epoch_changed",
         lastFailureReason: event.reason,
+        awareness: "disabled",
         halted: true,
       };
+    }
+
+    case "awareness_status": {
+      if (current.halted && current.lastFailureCode === "epoch_changed") return current;
+      return { ...current, awareness: safeAwarenessStatus(event.status) };
     }
 
     case "storage_failed": {

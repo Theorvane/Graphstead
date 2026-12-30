@@ -24,8 +24,29 @@ The server needs a persistent Fernet key in the ignored local .env file under `A
 - Omitting a key field while editing keeps the saved key only for the same provider and URL. Changing a URL requires a fresh key or an explicit empty key for a keyless connection. Clearing or removing the active provider clears the selected model and rotates the active configuration so pending turns cannot replay against another provider.
 - Failed requests show a local fallback notice. A local answer does not verify model connectivity.
 
+### Model catalog convention and limits
+
+Compatible providers may optionally advertise reasoning options on each item returned by their `/models` endpoint by adding an `efforts` array and an optional `default_effort` string. Graphstead accepts only the canonical values `low`, `medium`, `high`, `xhigh`, `max` (deduplicated and returned in that order). `default_effort` is kept only when it is one of the advertised values. This is a Graphstead convention layered on the OpenAI-compatible catalog shape; plain `{"id": "..."}` items receive no effort options. Conflicting duplicate model IDs receive no inferred options. For built-in OpenAI providers Graphstead uses its conservative model-family table instead of trusting catalog metadata, and treats unknown GPT-5/GPT-6 reasoning variants as Responses API models with Auto only.
+
+Catalog reads are bounded to 60 eligible chat models after deterministic selection-aware ordering (the saved model first when still returned, then known chat aliases, then dated snapshots and other IDs). Model IDs are bounded to 128 printable non-whitespace characters, and embedding/audio/image/realtime/specialized non-chat models are excluded. The same eligibility is used for listing and selection. Actual agent routes are `GET /api/agent/models` (grouped catalog), `PUT /api/agent/selection` (persist provider/model/effort with config/provider revision checks), `POST /api/agent/settings` (providers), and `POST /api/agent/run` (turn execution, prompts up to 4,000 characters, up to 4,000 characters of active page context and up to five excerpts).
+
 ## Workspace-only change proposals
 
 Workspace tools can prepare a single concrete change for the current workspace. A proposal never executes during the model turn: an authenticated editor or owner must open the review card, inspect the exact before/after preview and warnings, and explicitly approve or reject it. Proposal content stays out of model output, chat steps and browser storage, and `review_token` is returned only with the authorized preview.
 
 Proposals expire 15 minutes after creation. Approval also requires the reviewed target to remain unchanged; stale preconditions, revoked permissions or a changed provider/config fail closed without applying a partial write. Permanently deleting a database row cannot be undone and leaves any linked page intact. If a decision response is lost, the UI checks the proposal status again instead of retrying the write. Existing provider credentials and chat outbox encryption depend on preserving `AGENT_ENCRYPTION_KEY` and `CHAT_OUTBOX_KEY` across restarts; proposal envelopes use the same persistent outbox key.
+
+### Live agent progress stream (NDJSON)
+
+`POST /api/agent/run` keeps its existing buffered JSON response unless the request carries exactly one trimmed, case-insensitive `Accept: application/x-ndjson` header. Absent headers, `*/*`, `application/json`, header lists/duplicates and any quality parameter retain JSON. There is no request-body flag, extra route or request-fingerprint change.
+
+A negotiated response uses `Content-Type: application/x-ndjson; charset=utf-8`, `Cache-Control: no-store`, `X-Accel-Buffering: no` and `Vary: Accept`, with no `Content-Length`, compression or manual transfer encoding. Each record is one compact UTF-8 JSON object (`ensure_ascii=False`, `allow_nan=False`) followed by LF. Events are:
+
+- `{"type":"status","stage": ...}` where stage is one of `preparing`, `choosing`, `continuing`, `searching`, `generating`, `saving`, `recovering`.
+- `{"type":"step_start","id":N,"step":{"tool","label","kind","status":"running","detail":""}}` — running rows never carry a target or title.
+- `{"type":"step_end","id":N,"step":{"tool","label","kind","status":"done"|"error","detail","duration_ms",...,"target"?,"partial"?}}` — emitted only after result fitting and live bounds checks; IDs are consecutive 1–16 and must match the open tool.
+- `{"type":"heartbeat"}` — transport-only after 15 seconds without output.
+- `{"type":"done","result": ...}` — the existing authorized `AgentRunResponse`.
+- `{"type":"error","status":N,"detail": ...}` — allowlisted safe status/detail pairs only. Unknown HTTP failures preserve the status with `Request failed`; validation uses `400 Invalid agent request`; operational/unknown failures use `503 chat_unavailable`. Raw exceptions, provider strings, SQL errors, stack traces and validation objects are never sent.
+
+Bounds are 4,096 bytes per non-result record, 4,194,304 bytes per result line, 128 records and 4,718,592 total bytes per stream, counting encoded payload before LF. JSON and final results are never truncated. Progress never streams reasoning rows/summaries, draft text, proposal arguments/previews/tokens, secrets, URLs or ungrounded targets. Correlation IDs are per-response integers and are not added to the result. Dependency failures and pre-route validation remain non-2xx JSON; after the 200 stream start, failures are terminal in-band `error` events.

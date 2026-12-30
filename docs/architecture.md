@@ -33,7 +33,19 @@ the original owner; additional workspaces do not inherit classification consent.
 
 API and MCP responses are buffered and rechecked against a policy version before
 they are sent. A change during a request returns `409 Access changed; retry request`.
-Bytes already sent cannot be recalled.
+Bytes already sent cannot be recalled. The single exception is `POST /api/agent/run`
+with the exact single `Accept: application/x-ndjson` value: `PolicyBoundary` issues a
+private capability, consumes only the typed `AgentRunStream` plus its empty 200 NDJSON
+placeholder, preserves the final security headers and delegates to one writer. Before
+every frame the writer serializes the immutable candidate, rechecks identity, session
+expiry, config, graph/source authorization and deletion markers in a fresh short
+transaction under the shared `POLICY_LOCK`, closes the connection, then hands bytes to
+a 5 second-bounded outer send. No database connection or advisory lock is held across
+provider calls, queue waits, backpressure or stream lifetime. Idle frames recheck every
+second with a gated heartbeat after 15 seconds of quiet; a denial or transport failure
+atomically stops publisher/producer work and emits one canonical error when writable.
+There remains an unavoidable interval between releasing the lock and network delivery;
+bytes already handed off cannot be recalled against a later revocation.
 
 Note identity is its UUID, so titles may repeat. `[[Title]]` resolves only when
 exactly one visible note matches; `[[id:UUID|Label]]` is always exact. Missing,

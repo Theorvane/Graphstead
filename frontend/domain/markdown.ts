@@ -47,10 +47,36 @@ const R = {
   quote: /^ {0,3}>/,
   item: /^(\s*)([-*+]|\d{1,9}[.)])\s+/,
   html: /^ {0,3}<(!--|\/?[a-zA-Z])/,
-  delim: /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/,
   setext: /^ {0,3}(=+|-+)\s*$/,
   math: /^\s*\$\$/,
 };
+function isDelimiterLine(line: string) {
+  const n = line.length;
+  let i = 0;
+  const skipSpace = () => {
+    while (i < n && /\s/.test(line[i])) i++;
+  };
+  skipSpace();
+  if (line[i] === "|") i++;
+  skipSpace();
+  for (;;) {
+    let j = i;
+    if (line[j] === ":") j++;
+    const start = j;
+    while (j < n && line[j] === "-") j++;
+    if (j === start) return false;
+    if (line[j] === ":") j++;
+    i = j;
+    skipSpace();
+    if (line[i] === "|") {
+      i++;
+      skipSpace();
+      if (i === n) return true;
+      continue;
+    }
+    return i === n;
+  }
+}
 export function parse(raw: string): MarkdownBlock[] {
   const L = lines(raw),
     B: MarkdownBlock[] = [];
@@ -123,7 +149,7 @@ export function parse(raw: string): MarkdownBlock[] {
       L[i + 1] &&
       L[i + 1].t.includes("-") &&
       L[i + 1].t.includes("|") &&
-      R.delim.test(L[i + 1].t)
+      isDelimiterLine(L[i + 1].t)
     ) {
       j = i + 1;
       while (L[j + 1] && !blank(L[j + 1]) && L[j + 1].t.includes("|")) j++;

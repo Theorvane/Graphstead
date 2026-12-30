@@ -57,7 +57,7 @@ import { CommandPalettePanel, type PaletteCommand } from "./command-palette";
 import { PluginMarketplacePanel } from "./plugin-marketplace";
 import { AgentPanel, AgentSettingsSection, useAgentChat } from "./agent-panel";
 import { useChatSessions } from "./use-chat-sessions";
-import { CreateDatabasePanel, DatabaseView } from "./database-view";
+import { CreateDatabasePanel, DatabaseView, type RowPageOrigin } from "./database-view";
 import {
   BUILTIN_TEMPLATES,
   buildStructuredRagPrompt,
@@ -113,6 +113,7 @@ import { currentLanguage, setLanguage, type Language } from "./i18n";
 import { createWorkspaceService } from "../application/workspace-service";
 import { initialEditorState, editorReducer } from "../domain/editor-state";
 import { canClearDirty, emptyHistory, recordEdit } from "../domain/document";
+const EDITOR_SURFACE_STORAGE_KEY = "graphstead-editor-surface-v1";
 function Icon({ name }: { name: string }) {
   return <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon(name) }} />;
 }
@@ -429,9 +430,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     } | null>(null),
     [databases, setDatabases] = useState<DatabaseSummary[]>([]),
     [databasesError, setDatabasesError] = useState<string | null>(null),
-    [databasesHasMore, setDatabasesHasMore] = useState(false),
-    [databasesNextOffset, setDatabasesNextOffset] = useState<number | null>(null),
-    [databasesLoadingMore, setDatabasesLoadingMore] = useState(false),
+    [databaseCursor, setDatabaseCursor] = useState<{
+      seq: number;
+      offset: number;
+      unconfirmed: ReadonlySet<string>;
+    } | null>(null),
+    [databasesLoading, setDatabasesLoading] = useState(false),
     [activeDatabase, setActiveDatabase] = useState<DatabaseDetail | null>(null),
     [dbEntryView, setDbEntryView] = useState<{ viewId?: string | null; q?: string }>({}),
     [createDbOpen, setCreateDbOpen] = useState(false),
@@ -466,6 +470,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [authBusy, setAuthBusy] = useState(false),
     [loginError, setLoginError] = useState(""),
     [notes, setNotes] = useState<NoteSummary[]>([]),
+    [notesRefreshBusy, setNotesRefreshBusy] = useState(false),
+    [notesRefreshError, setNotesRefreshError] = useState<string | null>(null),
     [saving, setSaving] = useState(false),
     [view, setView] = useState("doc"),
     [graph, setGraph] = useState<Graph>({ nodes: [], edges: [] }),
@@ -491,7 +497,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [searchMode, setSearchMode] = useState<SearchMode>("hybrid"),
     [searchRequest, setSearchRequest] = useState(0),
     [mode, setMode] = useState("block"),
-    [preview, setPreview] = useState(""),
+    [noteAccess, setNoteAccess] = useState<{
+      key: string;
+      state: "idle" | "loading" | "ready" | "error";
+      perms: NotePermissions | null;
+    }>({ key: "", state: "idle", perms: null }),
     [contextTab, setContextTab] = useState("agent"),
     [section, setSection] = useState(""),
     [toast, setToast] = useState(""),
@@ -589,7 +599,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     workspaceIdRef = useRef(workspaceId),
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
+    notesRefreshSeq = useRef(0),
+    dbListSeq = useRef(0),
+    dbReplacementPending = useRef(false),
+    pendingDatabaseIds = useRef(new Set<string>()),
     source = useRef<HTMLTextAreaElement>(null),
+    canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
     pendingToc = useRef<{
       id: string | null | undefined;
@@ -664,11 +679,74 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }, [csrf, user?.id, workspaceId, agentSurfaceOpen, chatSessions.revalidate]);
   const [continuous, setContinuous] = useState(() => {
     try {
-      return localStorage.getItem("graphstead-continuous") === "true";
+      return localStorage.getItem(EDITOR_SURFACE_STORAGE_KEY) !== "legacy-rows";
     } catch {
-      return false;
+      return true;
     }
   });
+  const notePermissionKey =
+    csrf && user?.id && note?.id ? `${user.id}:${workspaceId ?? ""}:${note.id}` : "";
+  useEffect(() => {
+    if (!notePermissionKey || !note?.id) {
+      setNoteAccess({ key: "", state: "idle", perms: null });
+      return;
+    }
+    const noteId = note.id;
+    const key = notePermissionKey;
+    let disposed = false;
+    let controller = new AbortController();
+    let requestSeq = 0;
+    setNoteAccess({ key, state: "loading", perms: null });
+    const load = async (ctrl: AbortController, seq: number) => {
+      const current = () => !disposed && !ctrl.signal.aborted && seq === requestSeq;
+      try {
+        const rawPerm = await api<unknown>(`/notes/${encodeURIComponent(noteId)}/permissions`, {
+          signal: ctrl.signal,
+        });
+        if (!current()) return;
+        const valid = validatePermissions(rawPerm, noteId);
+        if (!valid || !valid.read) {
+          if (!valid && canEditNoteRef.current) window.wikiFlushBlock?.();
+          setNoteAccess({ key, state: "error", perms: null });
+          return;
+        }
+        if (canEditNoteRef.current) window.wikiFlushBlock?.();
+        setNoteAccess({ key, state: "ready", perms: valid });
+      } catch (err) {
+        if (!current()) return;
+        if (accessFailure(err)) {
+          setNoteAccess({ key, state: "error", perms: null });
+          clearContext();
+          return;
+        }
+        if (canEditNoteRef.current) window.wikiFlushBlock?.();
+        setNoteAccess({ key, state: "error", perms: null });
+      }
+    };
+    const startLoad = () => {
+      controller.abort();
+      controller = new AbortController();
+      const seq = ++requestSeq;
+      void load(controller, seq);
+    };
+    startLoad();
+    const refresh = () => {
+      if (disposed || document.visibilityState === "hidden") return;
+      startLoad();
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    const timer = setInterval(() => {
+      if (!document.hidden) refresh();
+    }, 15000);
+    return () => {
+      disposed = true;
+      controller.abort();
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+      clearInterval(timer);
+    };
+  }, [api, csrf, notePermissionKey, note?.id]);
   const Blocks = continuous ? ContinuousBlocks : RowBlocks;
   const [compactSettings, setCompactSettings] = useState(
     () => matchMedia("(max-width: 699px)").matches,
@@ -728,9 +806,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setClosedPages(new Set());
     contextEpoch.current++;
     clearEpoch.current++;
+    pendingDatabaseIds.current.clear();
+    notesRefreshSeq.current++;
+    setNotesRefreshBusy(false);
+    setNotesRefreshError(null);
     setClearEpochNum((n) => n + 1);
     pendingToc.current = null;
-    setPreview("");
     setMode("block");
     setSearchOpen(false);
     state.current = { note: null, raw: "", dirty: false };
@@ -745,9 +826,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setSessionTabs(emptySessionTabs());
     setDatabases([]);
     setDatabasesError(null);
-    setDatabasesHasMore(false);
-    setDatabasesNextOffset(null);
-    setDatabasesLoadingMore(false);
+    setDatabaseCursor(null);
+    dbReplacementPending.current = false;
+    setDatabasesLoading(false);
     setActiveDatabase(null);
     setDbEntryView({});
     setCreateDbOpen(false);
@@ -781,41 +862,98 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const next = Number(res.headers.get("X-Databases-Next-Offset") ?? offset + items.length);
     return { items, hasMore, nextOffset: Number.isFinite(next) ? next : offset + items.length };
   }
-  async function loadMoreDatabases() {
+  async function loadDatabases(cursor: typeof databaseCursor = null) {
     const wsId = workspaceIdRef.current;
-    if (!wsId || databasesNextOffset === null || databasesLoadingMore) return;
     const epoch = clearEpoch.current;
-    setDatabasesLoadingMore(true);
+    // Only a replacement starts a generation. An append belongs to the displayed page.
+    if (cursor && (!wsId || databasesLoading || cursor.seq !== dbListSeq.current)) return;
+    const seq = cursor?.seq ?? ++dbListSeq.current;
+    const current = () =>
+      seq === dbListSeq.current && epoch === clearEpoch.current && wsId === workspaceIdRef.current;
+    // Only a pass started after a create can establish its absence.
+    const pending = cursor?.unconfirmed ?? new Set(pendingDatabaseIds.current);
+    const isPending = (item: DatabaseSummary) => item.workspace_id === wsId && pending.has(item.id);
+    if (!cursor) dbReplacementPending.current = true;
+    setDatabasesLoading(true);
     try {
-      const page = await fetchDatabasePage(wsId, databasesNextOffset, currentLanguage());
-      if (epoch !== clearEpoch.current || wsId !== workspaceIdRef.current) return;
+      const page = await fetchDatabasePage(wsId ?? "", cursor?.offset ?? 0, currentLanguage());
+      if (!current()) return;
+      const unconfirmed = new Set(pending);
+      for (const item of page.items) {
+        unconfirmed.delete(item.id);
+        pendingDatabaseIds.current.delete(item.id);
+      }
+      if (!page.hasMore) {
+        for (const id of unconfirmed) pendingDatabaseIds.current.delete(id);
+      }
       setDatabases((list) => {
-        const seen = new Set(list.map((item) => item.id));
-        return [...list, ...page.items.filter((item) => !seen.has(item.id))];
+        const retained = list.filter((item) =>
+          isPending(item) ? page.hasMore && unconfirmed.has(item.id) : cursor !== null,
+        );
+        const seen = new Set(retained.map((item) => item.id));
+        return [...retained, ...page.items.filter((item) => !seen.has(item.id))];
       });
       setDatabasesError(null);
-      setDatabasesHasMore(page.hasMore);
-      setDatabasesNextOffset(page.hasMore ? page.nextOffset : null);
+      setDatabaseCursor(page.hasMore ? { seq, offset: page.nextOffset, unconfirmed } : null);
     } catch (err) {
-      if (epoch === clearEpoch.current && wsId === workspaceIdRef.current) {
-        setDatabasesError(formatError(err));
+      if (!current()) return;
+      if (!cursor) {
+        setDatabases((list) => list.filter(isPending));
+        setDatabaseCursor(null);
       }
+      setDatabasesError(formatError(err));
     } finally {
-      if (epoch === clearEpoch.current) setDatabasesLoadingMore(false);
+      if (current()) {
+        if (!cursor) dbReplacementPending.current = false;
+        setDatabasesLoading(false);
+      }
+    }
+  }
+  function notesRefreshCurrent(seq: number, wsId: string | null, epoch: number) {
+    return (
+      seq === notesRefreshSeq.current &&
+      wsId === workspaceIdRef.current &&
+      epoch === clearEpoch.current
+    );
+  }
+  function isWorkspaceOriginCurrent(origin: { workspaceId: string; clearEpoch: number }) {
+    return (
+      origin.workspaceId === workspaceIdRef.current && origin.clearEpoch === clearEpoch.current
+    );
+  }
+  async function refreshNotes(origin?: { workspaceId: string; clearEpoch: number }) {
+    if (origin && !isWorkspaceOriginCurrent(origin)) return;
+    setNotesRefreshBusy(true);
+    await readNotes().catch(() => {});
+  }
+  async function readNotes() {
+    const seq = ++notesRefreshSeq.current;
+    const wsId = workspaceIdRef.current;
+    const epoch = clearEpoch.current;
+    try {
+      const list = await api("/notes");
+      if (notesRefreshCurrent(seq, wsId, epoch)) {
+        setNotes(list);
+        setNotesRefreshError(null);
+      }
+      return list;
+    } catch (error) {
+      if (notesRefreshCurrent(seq, wsId, epoch)) setNotesRefreshError(formatError(error));
+      throw error;
+    } finally {
+      if (notesRefreshCurrent(seq, wsId, epoch)) setNotesRefreshBusy(false);
     }
   }
   async function refresh() {
     // Navigation must not discard the shared list; only a cleared context may.
     const epoch = clearEpoch.current;
     const requestedWsId = workspaceIdRef.current;
-    const [core, wsList, sharedList, pluginList, dbResult] = await Promise.all([
-      service.refresh(),
+    const [core, wsList, sharedList, pluginList] = await Promise.all([
+      service.refresh(readNotes()),
       api("/workspaces").catch(() => [] as WorkspaceSummary[]),
       api("/shared-notes").catch(() => [] as SharedNoteSummary[]),
       api<InstalledPlugin[]>("/plugins/installed").catch(() => [] as InstalledPlugin[]),
-      fetchDatabasePage(requestedWsId ?? "", 0, currentLanguage())
-        .then((page) => ({ ok: true as const, page }))
-        .catch((error: unknown) => ({ ok: false as const, error: formatError(error) })),
+      loadDatabases(),
     ]);
     const { notes, status, policy, jev } = core;
     if (epoch !== clearEpoch.current) return;
@@ -831,14 +969,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setSharedNotes([]);
       setDatabases([]);
       setDatabasesError(null);
-      setDatabasesHasMore(false);
-      setDatabasesNextOffset(null);
-      setDatabasesLoadingMore(false);
+      setDatabaseCursor(null);
+      setDatabasesLoading(false);
       setActiveDatabase(null);
       setDbEntryView({});
       setCreateDbOpen(false);
       contextEpoch.current++;
       clearEpoch.current++;
+      pendingDatabaseIds.current.clear();
+      notesRefreshSeq.current++;
+      setNotesRefreshBusy(false);
+      setNotesRefreshError(null);
       setClearEpochNum((n) => n + 1);
       setView((current) => (current === "database" ? "doc" : current));
       setSessionTabs(emptySessionTabs());
@@ -846,26 +987,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         localStorage.setItem("graphstead-workspace", active.id);
       } catch {}
       await refresh();
+      clearHistoryUrl(undefined, true);
       return;
     }
-    setNotes(notes);
     setStatus(status);
     setPolicy(policy);
     setJev(jev);
     setWorkspaces(wsList);
     setSharedNotes(sharedList);
     setInstalledPlugins(pluginList);
-    if (dbResult.ok) {
-      setDatabases(dbResult.page.items);
-      setDatabasesError(null);
-      setDatabasesHasMore(dbResult.page.hasMore);
-      setDatabasesNextOffset(dbResult.page.hasMore ? dbResult.page.nextOffset : null);
-    } else {
-      setDatabases([]);
-      setDatabasesError(dbResult.error);
-      setDatabasesHasMore(false);
-      setDatabasesNextOffset(null);
-    }
     if (active) {
       if (workspaceIdRef.current !== active.id) {
         workspaceIdRef.current = active.id;
@@ -903,6 +1033,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setFilterOpen(false);
     clearContext();
     await refresh();
+    clearHistoryUrl(undefined, true);
     return true;
   }
   async function createNewWorkspace(wsName: string) {
@@ -922,6 +1053,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setFilterOpen(false);
     clearContext();
     await refresh();
+    clearHistoryUrl(undefined, true);
     notify(t("share.workspaceCreated"));
   }
   async function moveNote(noteId: string, parentId: string | null) {
@@ -1168,7 +1300,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   function changeMode(value: string) {
     const current = window.wikiFlushBlock?.() ?? state.current.raw;
     if (current !== state.current.raw) setRaw(current);
-    setMode(value);
+    setMode(value === "source" ? "source" : "block");
+  }
+  function changeContinuous(next: boolean) {
+    const current = window.wikiFlushBlock?.() ?? state.current.raw;
+    if (current !== state.current.raw) setRaw(current);
+    setContinuous(next);
   }
   function focusTocSelection(): boolean {
     const pending = pendingToc.current;
@@ -1197,24 +1334,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     return true;
   }
   useEffect(() => {
-    if (!csrf || !note || mode === "block") return;
-    let cancelled = false;
-    const epoch = contextEpoch.current;
-    api<{ html: string }>("/preview", { method: "POST", body: { body: raw } })
-      .then((result) => {
-        if (!cancelled && epoch === contextEpoch.current) setPreview(result.html);
-      })
-      .catch((error) => {
-        if (!cancelled) notify(formatError(error));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [raw, note?.id, csrf, mode]);
-  useEffect(() => {
-    if (!jump.current || mode === "block") return;
+    if (!jump.current || !note) return;
     const epoch = contextEpoch.current,
-      id = note?.id,
+      id = note.id,
       anchor = jump.current;
     const frame = requestAnimationFrame(() => {
       if (
@@ -1249,10 +1371,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           );
           jump.current = null;
         }
-      } else if (preview && scrollToHeadingInBlocks({ anchor })) jump.current = null;
+      } else if (scrollToHeadingInBlocks({ anchor })) jump.current = null;
     });
     return () => cancelAnimationFrame(frame);
-  }, [mode, preview, note?.id]);
+  }, [mode, note, raw]);
   useEffect(() => {
     api("/setup/status")
       .then((s) => {
@@ -1285,7 +1407,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     try {
       localStorage.setItem("graphstead-font", pageFont);
       localStorage.setItem("graphstead-small-text", String(smallText));
-      localStorage.setItem("graphstead-continuous", String(continuous));
+      localStorage.setItem(EDITOR_SURFACE_STORAGE_KEY, continuous ? "unified" : "legacy-rows");
       localStorage.setItem("graphstead-full-width", String(fullWidth));
     } catch {}
   }, [pageFont, smallText, fullWidth, continuous]);
@@ -1296,7 +1418,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       const epoch = contextEpoch.current;
       const id = state.current.note?.id;
       try {
-        const [status, notes] = await Promise.all([api("/status"), api("/notes")]);
+        const [status] = await Promise.all([api("/status"), readNotes()]);
+        if (epoch !== contextEpoch.current) return;
         const detail = id
           ? await Promise.all([
               api<Note>("/notes/" + id),
@@ -1307,7 +1430,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           : null;
         if (epoch !== contextEpoch.current) return;
         setStatus(status);
-        setNotes(notes);
         if (detail) {
           setGraph(detail[1]);
           setBacklinks(detail[2]);
@@ -1358,10 +1480,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       anchor,
       revision,
       fromHistory = false,
+      rowPageOrigin,
     }: {
       anchor?: string | null;
       revision?: number;
       fromHistory?: boolean;
+      rowPageOrigin?: RowPageOrigin;
     } = {},
   ): Promise<boolean> {
     const previousRaw = state.current.raw,
@@ -1372,6 +1496,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     )
       return false;
     const epoch = ++contextEpoch.current;
+    // The row action now owns this note attempt, including any load error.
+    if (rowPageOrigin) rowPageOrigin.epoch = epoch;
     try {
       const [n, g, b, a] = await Promise.all([
         api<Note>("/notes/" + id),
@@ -1380,10 +1506,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         api<Annotations>("/notes/" + id + "/annotations"),
       ]);
       if (epoch !== contextEpoch.current) return false;
+      if (rowPageOrigin && !isRowPageOriginCurrent(rowPageOrigin)) return false;
       manualNavDone.current = true;
-      clearHistoryUrl();
+      clearHistoryUrl(n.id);
       setHistoryTarget(null);
-      setPreview("");
       setNote(n);
       setSessionTabs((prev) => openSessionTab(prev, n.id));
       const isLocalOpen = n.workspace_id
@@ -1505,6 +1631,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     }
   }
   async function save() {
+    if (!canEditNoteRef.current) {
+      notify(t("errors.requestFailed"));
+      return;
+    }
     const s = state.current,
       flushed = window.wikiFlushBlock?.() ?? s.raw;
     if (!s.note) return;
@@ -1848,18 +1978,31 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     workspaceRole,
     visibleNotes,
   ]);
-  function clearHistoryUrl() {
+  function clearHistoryUrl(noteId?: string, clearWorkspaceLink = false) {
     const params = new URLSearchParams(location.search);
-    if (params.has("history") || params.has("version")) {
-      params.delete("history");
-      params.delete("version");
-      const qs = params.toString();
-      window.history.replaceState(
-        null,
-        "",
-        location.pathname + (qs ? "?" + qs : "") + location.hash,
-      );
+    const hadHistory = params.has("history") || params.has("version");
+    const wsId = workspaceIdRef.current;
+    const nextNote =
+      noteId &&
+      (params.get("note") !== noteId || (wsId !== null && params.get("workspace") !== wsId));
+    const workspaceLinkKeys = ["workspace", "note", "title", "anchor", "rev", "history", "version"];
+    const hadWorkspaceLink = clearWorkspaceLink && workspaceLinkKeys.some((key) => params.has(key));
+    if (!hadHistory && !nextNote && !hadWorkspaceLink) return;
+    if (clearWorkspaceLink) {
+      for (const key of workspaceLinkKeys) params.delete(key);
+    } else {
+      if (hadHistory) {
+        params.delete("history");
+        params.delete("version");
+      }
+      if (noteId) {
+        params.delete("title");
+        if (wsId) params.set("workspace", wsId);
+        params.set("note", noteId);
+      }
     }
+    const qs = params.toString();
+    window.history.replaceState(null, "", location.pathname + (qs ? "?" + qs : "") + location.hash);
   }
   function closeVersionHistory() {
     pendingHistory.current = null;
@@ -2591,6 +2734,18 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const activeWorkspace = workspaces.find((w) => w.id === workspaceId) ?? workspaces[0] ?? null;
   const activeWorkspaceName = activeWorkspace?.name || t("sidebar.workspaceRoot");
   const canEditWorkspace = workspaceRole === "owner" || workspaceRole === "editor";
+  const canEditNote =
+    Boolean(csrf) &&
+    (note?.id
+      ? Boolean(
+          notePermissionKey &&
+            noteAccess.key === notePermissionKey &&
+            noteAccess.state === "ready" &&
+            noteAccess.perms?.read &&
+            noteAccess.perms?.write,
+        )
+      : Boolean(note) && canEditWorkspace);
+  canEditNoteRef.current = canEditNote;
   const rows = useMemo(() => pageRows(notes, filter, closedPages), [notes, filter, closedPages]);
   const ancestorNotes: NoteSummary[] = [],
     visitedParents = new Set<string>(note?.id ? [note.id] : []);
@@ -2897,6 +3052,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const currentDb = useRef<string | null>(null);
   currentDb.current = view === "database" ? (activeDatabase?.database.id ?? null) : null;
 
+  function isRowPageOriginCurrent(origin: RowPageOrigin) {
+    return (
+      Boolean(origin.databaseId) &&
+      origin.databaseId === currentDb.current &&
+      origin.workspaceId === workspaceIdRef.current &&
+      origin.epoch === contextEpoch.current &&
+      !origin.hasConflict()
+    );
+  }
+
   async function openDatabase(
     dbId: string,
     page = 1,
@@ -2906,7 +3071,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     if (reload && currentDb.current !== dbId) return null;
     const wsId = workspaceIdRef.current;
     const applyResponse = beginDbRequest(dbId, reload ? "reload" : "navigation", wsId ?? "");
-    const epoch = contextEpoch.current;
+    const epoch = reload ? contextEpoch.current : ++contextEpoch.current;
     const detail = await api<DatabaseDetail>(
       `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
     );
@@ -2930,13 +3095,38 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     description?: string;
     seed_samples?: boolean;
   }) {
+    const wsId = workspaceIdRef.current;
+    const epoch = clearEpoch.current;
     const created = await api<DatabaseSummary>("/databases", {
       method: "POST",
-      body: { ...payload, lang: lang === "en" ? "en" : "ko" },
+      body: { ...payload, create_pages: true, lang: lang === "en" ? "en" : "ko" },
     });
-    await refresh();
-    await openDatabase(created.id);
+    if (wsId !== workspaceIdRef.current || epoch !== clearEpoch.current) return;
+    pendingDatabaseIds.current.add(created.id);
+    setDatabases((list) => [created, ...list.filter((item) => item.id !== created.id)]);
+    if (dbReplacementPending.current) {
+      // The displayed list may be empty or predate a deletion. Rebuild it after the commit.
+      void loadDatabases();
+    } else {
+      const seq = ++dbListSeq.current;
+      setDatabaseCursor((cursor) => cursor && { ...cursor, seq });
+      setDatabasesLoading(false);
+    }
+    setCreateDbOpen(false);
     notify(t("database.createdToast"));
+    void openDatabase(created.id).catch((err) => {
+      if (wsId === workspaceIdRef.current && epoch === clearEpoch.current) {
+        notify(t("database.openFailed", { message: formatError(err) }), {
+          label: t("database.retry"),
+          run: () => {
+            if (wsId === workspaceIdRef.current && epoch === clearEpoch.current) {
+              void openDatabase(created.id).catch((e) => notify(formatError(e)));
+            }
+          },
+        });
+      }
+    });
+    void refreshNotes();
   }
 
   async function removeDatabase(dbId: string, expected: { rev: number; content_rev: number }) {
@@ -2954,6 +3144,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       throw err;
     }
     if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+    pendingDatabaseIds.current.delete(dbId);
     if (activeDatabase?.database.id === dbId) {
       setActiveDatabase(null);
       setDbEntryView({});
@@ -3746,15 +3937,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     {!databases.length && !databasesError && (
                       <li className="pin-hint">{t("database.emptySidebar")}</li>
                     )}
-                    {databasesHasMore && (
+                    {databaseCursor && (
                       <li>
                         <button
                           type="button"
                           className="db-sidebar-load-more"
-                          disabled={databasesLoadingMore}
-                          onClick={() => void loadMoreDatabases()}
+                          disabled={databasesLoading}
+                          onClick={() => void loadDatabases(databaseCursor)}
                         >
-                          {databasesLoadingMore ? t("database.loading") : t("database.loadMore")}
+                          {databasesLoading ? t("database.loading") : t("database.loadMore")}
                         </button>
                       </li>
                     )}
@@ -3762,7 +3953,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </section>
               ) : null,
               pages: !isHidden("pages") ? (
-                <section key="pages" className="nav-group pages-group">
+                <section
+                  key="pages"
+                  className="nav-group pages-group"
+                  aria-busy={notesRefreshBusy || undefined}
+                >
                   <div className="nav-section workspace-section">
                     <span>{t("sidebar.pagesHeading")}</span>
                     <span className="nav-count">{notes.length}</span>
@@ -3791,6 +3986,26 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       />
                     )}
                   </div>
+
+                  {notesRefreshError && (
+                    <div
+                      className="db-sidebar-error"
+                      role="alert"
+                      data-notes-refresh-state={notesRefreshBusy ? "busy" : "error"}
+                    >
+                      <span>
+                        {t("sidebar.notesRefreshFailed")}: {notesRefreshError}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn line"
+                        disabled={notesRefreshBusy}
+                        onClick={() => void refreshNotes()}
+                      >
+                        {notesRefreshBusy ? t("database.loading") : t("database.retry")}
+                      </button>
+                    </div>
+                  )}
 
                   {(filterOpen || filter) && (
                     <div className="filter">
@@ -4925,10 +5140,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       <textarea
         id="m3-source"
         ref={source}
-        readOnly={!canEditWorkspace}
+        readOnly={!canEditNote}
+        aria-readonly={!canEditNote}
         spellCheck={false}
         value={raw.replace(/\r\n?/g, "\n")}
-        onChange={(event) => setRaw(MD.applyLf(raw, event.target.value))}
+        onChange={(event) => {
+          if (!canEditNoteRef.current) return;
+          setRaw(MD.applyLf(raw, event.target.value));
+        }}
       />
     </div>
   );
@@ -4937,23 +5156,28 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const hasCover = Boolean(note.cover);
     return (
       <header className={"page-heading" + (hasCover ? " has-cover" : "")}>
-        {note.icon && (
-          <IconPickerMenu
-            icon={note.icon}
-            onSelect={(icon) => void safe(() => updateMeta({ icon }))()}
-            trigger={
-              <button
-                type="button"
-                className={"page-hero-icon" + (hasCover ? " over-cover" : "")}
-                aria-label={t("notion.chooseIcon")}
-              >
-                <ContentIcon value={note.icon} />
-              </button>
-            }
-          />
-        )}
+        {note.icon &&
+          (canEditNote ? (
+            <IconPickerMenu
+              icon={note.icon}
+              onSelect={(icon) => void safe(() => updateMeta({ icon }))()}
+              trigger={
+                <button
+                  type="button"
+                  className={"page-hero-icon" + (hasCover ? " over-cover" : "")}
+                  aria-label={t("notion.chooseIcon")}
+                >
+                  <ContentIcon value={note.icon} />
+                </button>
+              }
+            />
+          ) : (
+            <span className={"page-hero-icon" + (hasCover ? " over-cover" : "")}>
+              <ContentIcon value={note.icon} />
+            </span>
+          ))}
         <div className="page-hover-controls">
-          {!note.icon && (
+          {canEditNote && !note.icon && (
             <IconPickerMenu
               icon={note.icon}
               onSelect={(icon) => void safe(() => updateMeta({ icon }))()}
@@ -4964,7 +5188,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               }
             />
           )}
-          {!hasCover && (
+          {canEditNote && !hasCover && (
             <button
               type="button"
               className="notion-ghost-btn"
@@ -4973,7 +5197,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               <Icon name="image" /> {t("notion.addCover")}
             </button>
           )}
-          {notes.length > 0 && (
+          {canEditNote && notes.length > 0 && (
             <button
               type="button"
               className="notion-ghost-btn"
@@ -5016,7 +5240,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               </Menu.Content>
             </Menu.Portal>
           </Menu.Root>
-          {pluginTemplates && canEditWorkspace && (
+          {pluginTemplates && canEditNote && (
             <Menu.Root>
               <Menu.Trigger type="button" className="notion-ghost-btn">
                 <Icon name="plugin" /> {t("plugins.insertTemplateAction")}
@@ -5045,9 +5269,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           rows={1}
           lang={note.title ? "" : undefined}
           aria-labelledby="page-title-label"
+          aria-readonly={!canEditNote}
+          readOnly={!canEditNote}
           placeholder={t("editor.untitledPlaceholder")}
           value={note.title}
           onChange={(e) => {
+            if (!canEditNoteRef.current) return;
             setNote({ ...note, title: e.target.value.replace(/[\r\n]+/g, " ") });
             setDirty(true);
           }}
@@ -5408,7 +5635,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   className="save"
                   onClick={safe(save)}
                   aria-label={t("topbar.savePageLabel")}
-                  disabled={!note || saving}
+                  disabled={!note || saving || !canEditNote}
                   data-dirty={dirty || conflict ? "true" : undefined}
                 >
                   <Icon
@@ -5632,14 +5859,26 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   detail={activeDatabase}
                   canEdit={canEditWorkspace}
                   workspaceId={workspaceId ?? ""}
+                  clearEpoch={clearEpochNum}
                   lang={lang === "en" ? "en" : "ko"}
                   initialViewId={dbEntryView.viewId ?? null}
                   initialQuery={dbEntryView.q ?? ""}
                   onReload={(id, page) => openDatabase(id, page, true)}
                   onDeleteDatabase={removeDatabase}
-                  onOpenRowPage={async (nid) => {
+                  onRefreshNotes={refreshNotes}
+                  isWorkspaceOriginCurrent={isWorkspaceOriginCurrent}
+                  captureRowPageOrigin={(hasConflict) => ({
+                    databaseId: currentDb.current,
+                    workspaceId: workspaceIdRef.current,
+                    epoch: contextEpoch.current,
+                    hasConflict,
+                  })}
+                  isRowPageOriginCurrent={isRowPageOriginCurrent}
+                  onOpenRowPage={async (nid, origin) => {
+                    if (!isRowPageOriginCurrent(origin)) return;
                     await refresh();
-                    await openNote(nid);
+                    if (!isRowPageOriginCurrent(origin)) return;
+                    await openNote(nid, { rowPageOrigin: origin });
                   }}
                   onNotify={notify}
                 />
@@ -5664,7 +5903,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 <div className="scroll">
                   <PageCoverBanner
                     cover={note.cover}
-                    canEdit={canEditWorkspace}
+                    canEdit={canEditNote}
                     onChangeCover={(cover) => void safe(() => updateMeta({ cover }))()}
                   />
                   <div
@@ -5674,49 +5913,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     data-full-width={fullWidth ? "true" : undefined}
                   >
                     {pageHeading()}
-                    <div className="m3-editor-modes">
-                      <Segment
-                        value={mode}
-                        onChange={changeMode}
-                        label={lang === "ko" ? "편집 모드" : "Editing mode"}
-                        items={[
-                          ["block", lang === "ko" ? "편집기" : "Editor"],
-                          ["source", lang === "ko" ? "원문" : "Source"],
-                          ["split", lang === "ko" ? "분할" : "Split"],
-                          ["preview", lang === "ko" ? "미리보기" : "Preview"],
-                        ]}
-                      />
-                    </div>
-                    {mode === "block" ? (
+                    {mode === "source" ? (
+                      sourceEditor
+                    ) : (
                       <Blocks
-                        key={note.id || "new"}
+                        key={`${note.id || "new"}:${canEditNote ? "edit" : "read"}`}
                         documentKey={note.id || "new"}
                         raw={raw}
                         setRaw={setRaw}
                         api={api}
+                        readOnly={!canEditNote}
                         onSection={setSection}
-                      />
-                    ) : mode === "source" ? (
-                      sourceEditor
-                    ) : mode === "split" ? (
-                      <div className="m3-source-split">
-                        {sourceEditor}
-                        <div
-                          className="md m3-preview"
-                          lang=""
-                          dangerouslySetInnerHTML={{ __html: preview }}
-                        />
-                      </div>
-                    ) : (
-                      <div
-                        className="md m3-preview"
-                        lang=""
-                        dangerouslySetInnerHTML={{ __html: preview }}
                       />
                     )}
                     <SubpageStrip
                       childrenNotes={childNotes}
-                      canEdit={canEditWorkspace}
+                      canEdit={canEditNote}
                       onOpen={safe(openNote)}
                       onAddSubpage={() => note.id && createSubpage(note.id)}
                     />
@@ -6438,7 +6650,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         fullWidth={fullWidth}
         onChangeFullWidth={setFullWidth}
         continuous={continuous}
-        onChangeContinuous={setContinuous}
+        onChangeContinuous={changeContinuous}
+        sourceMode={mode === "source"}
+        onChangeSource={(next) => changeMode(next ? "source" : "block")}
         moveShortcutVisible={moveShortcutSupported}
         initialFocusId={actionsTarget?.initialFocusId ?? null}
         onSelect={(actionId) => {

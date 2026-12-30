@@ -1,4 +1,4 @@
-import {chatFixture} from "./chat-fixture.mjs";
+import {chatFixture, heldAgentStream, appendHeldResult} from "./chat-fixture.mjs";
 import { createRequire } from "node:module";
 import { join, basename } from "node:path";
 import { existsSync } from "node:fs";
@@ -663,6 +663,958 @@ try {
       }
     }
   }
+  for (const width of [1440, 390]) for (const ko of [false, true]) for (const theme of ["light", "dark"])
+    await effortMatrixCheck(width, ko, theme);
+  for (const width of [1440, 390]) for (const ko of [false, true]) for (const theme of ["light", "dark"])
+    await heldModelsCheck(width, ko, theme);
 } finally {
   await browser.close();
+}
+
+
+async function effortMatrixCheck(width, ko, theme) {
+  const page = await browser.newPage({
+    locale: ko ? "ko-KR" : "en-US",
+    viewport: { width, height: width === 390 ? 844 : 900 },
+  });
+  await page.addInitScript((value) => localStorage.setItem("wiki-theme", value), theme);
+  page.setDefaultTimeout(9000);
+  const errors = [];
+  const consoleErrors = [];
+  const nav = navigationFixture();
+  const chats = chatFixture();
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  const provider = {
+    provider_id: "p1",
+    provider_rev: "r1",
+    kind: "openai",
+    name: "OpenAI",
+    base_url: "https://api.openai.com/v1",
+    has_api_key: true,
+  };
+  const items = [
+    { id: "gpt-5.1", label: "GPT-5.1", efforts: ["low", "medium", "high"], default_effort: null },
+    { id: "gpt-5.4-mini", label: "GPT-5.4-mini", efforts: ["low", "medium", "high", "xhigh"], default_effort: null },
+    { id: "gpt-5.5", label: "GPT-5.5", efforts: ["low", "medium", "high", "xhigh"], default_effort: null },
+    { id: "gpt-6.2-sol", label: "GPT-6.2-Sol", efforts: ["low", "medium", "high", "xhigh", "max"], default_effort: null },
+    { id: "gpt-5.4-pro", label: "GPT-5.4-Pro", efforts: ["medium", "high", "xhigh"], default_effort: null },
+    { id: "plain", label: "Plain", efforts: [], default_effort: null },
+  ];
+  const emptyState = () => ({
+    enabled: false,
+    provider_id: null,
+    config_id: null,
+    base_url: "",
+    model: "",
+    has_api_key: false,
+    reasoning_effort: null,
+    providers: [],
+  });
+  let state = {
+    enabled: true,
+    provider_id: "p1",
+    config_id: "cfg-0",
+    base_url: provider.base_url,
+    model: "gpt-5.1",
+    reasoning_effort: "max",
+    has_api_key: true,
+    providers: [{ ...provider }],
+  };
+  let configSeq = 0;
+  const selections = [];
+  let selectionConflictDetail = "";
+  let modelsFail = false;
+  let groupError = "";
+  let modelsGate = null;
+  let settingsDelay = 0;
+  let runConflict = null;
+  let settingsGets = 0;
+  const settingsCopy = () => ({ ...state, providers: state.providers.map((p) => ({ ...p })) });
+  const groups = () =>
+    state.enabled
+      ? [
+          {
+            provider_id: "p1",
+            provider_rev: "r1",
+            name: "OpenAI",
+            items,
+            error: null,
+          },
+        ]
+      : [];
+  const data = {
+    "/session": {
+      csrf: "fixture",
+      workspace_id: "w",
+      role: "owner",
+      user: { id: "admin", display_name: "User", is_admin: true },
+    },
+    "/workspaces": [{ id: "w", role: "owner", name: "Alpha" }],
+    "/notes": [],
+    "/graph": { nodes: [], edges: [] },
+    "/status": { jobs: [], indexed: 0, total: 0 },
+    "/organization/settings": { enabled: false },
+    "/setup/status": { enabled: false },
+    "/agent/desktop-status": { running: true, connected: true, pending: false },
+  };
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const k = path.slice(4);
+    if (k.startsWith("/agent/sessions")) return chats.serve(route);
+    if (path === "/") return route.fulfill({ path: "app/static/index.html" });
+    if (path.startsWith("/static/")) {
+      const f = join(process.argv[2], basename(path));
+      return route.fulfill({ path: existsSync(f) ? f : join("app", path) });
+    }
+    if (k === "/workspace/me/navigation") return nav.serve(route);
+    if (k === "/agent/settings" && req.method() === "GET") {
+      settingsGets++;
+      if (settingsDelay > 0) {
+        const delay = settingsDelay;
+        settingsDelay = 0;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+      return route.fulfill({ json: settingsCopy() });
+    }
+    if (k === "/agent/models") {
+      if (modelsGate) await modelsGate.promise;
+      if (modelsFail) return route.fulfill({ status: 503, json: { detail: "offline" } });
+      return route.fulfill({
+        json: {
+          config_id: state.config_id,
+          groups: groups().map((g) =>
+            groupError ? { ...g, items: [], error: groupError } : g,
+          ),
+        },
+      });
+    }
+    if (k === "/agent/selection" && req.method() === "PUT") {
+      const body = req.postDataJSON();
+      selections.push(body);
+      const activeProvider = state.providers.find((p) => p.provider_id === body.provider_id);
+      if (
+        !state.enabled ||
+        body.expected_config_id !== state.config_id ||
+        !activeProvider ||
+        body.expected_provider_rev !== activeProvider.provider_rev
+      )
+        return route.fulfill({ status: 409, json: { detail: "agent_settings_changed" } });
+      if (selectionConflictDetail) {
+        const detail = selectionConflictDetail;
+        selectionConflictDetail = "";
+        return route.fulfill({ status: 409, json: { detail } });
+      }
+      const item = items.find((it) => it.id === body.model);
+      if (body.model && !item)
+        return route.fulfill({ status: 409, json: { detail: "Selected model is unavailable" } });
+      if (body.reasoning_effort !== null && (!item || !item.efforts.includes(body.reasoning_effort)))
+        return route.fulfill({ status: 409, json: { detail: "Selected reasoning effort is unavailable" } });
+      state = {
+        ...state,
+        provider_id: "p1",
+        base_url: provider.base_url,
+        has_api_key: true,
+        model: body.model,
+        reasoning_effort: body.reasoning_effort,
+        config_id: "cfg-" + ++configSeq,
+      };
+      return route.fulfill({ json: settingsCopy() });
+    }
+    if (k === "/agent/run") {
+      if (runConflict) {
+        const conflict = runConflict;
+        runConflict = null;
+        if (conflict.fresh) state = conflict.fresh;
+        if (conflict.settingsDelay) settingsDelay = conflict.settingsDelay;
+        return route.fulfill({ status: 409, json: { detail: conflict.detail } });
+      }
+      const body = req.postDataJSON();
+      const appended = chats.append(body, "reply");
+      return route.fulfill({
+        json: {
+          ...appended,
+          answer: "reply",
+          mode: "llm_rag",
+          citations: [],
+          steps: [],
+          suggested_links: [],
+          tasks: [],
+          action: "ask",
+          suggested_title: "",
+          replace_allowed: false,
+          source_truncated: false,
+          insertable_markdown: "",
+        },
+      });
+    }
+    return route.fulfill({ json: data[k] ?? [] });
+  });
+  const l = (selector) => page.locator(selector).first();
+  const menu = page.locator(".agent-model-menu:visible").first();
+  const trigger = () => l(".agent-composer-model:visible");
+  const copy = {
+    stale: ko
+      ? "저장된 추론 강도를 이 모델에서 더 이상 지원하지 않습니다."
+      : "The saved reasoning effort is no longer supported by this model.",
+    reset: ko ? "자동으로 초기화" : "Reset to Auto",
+    auto: ko ? "자동" : "Automatic",
+    loading: ko ? "추론 강도 선택지를 불러오는 중…" : "Loading reasoning effort options…",
+    discovery: ko
+      ? "추론 강도 선택지를 불러오지 못했습니다. 모델 목록을 새로고침하세요."
+      : "Could not load reasoning effort options. Refresh the model list.",
+    noModel: ko
+      ? "추론 강도를 선택하려면 모델을 먼저 고르세요."
+      : "Select a model to choose reasoning effort.",
+    modelMissing: ko
+      ? "저장된 모델이 이 제공자의 목록에 없습니다. 다른 모델을 선택하세요."
+      : "The saved model is not available from this provider. Choose another model.",
+    unavailable: ko
+      ? "이 모델은 추론 강도 선택을 지원하지 않습니다"
+      : "This model does not advertise reasoning effort options",
+    selectedEffort: ko
+      ? "선택한 추론 강도를 더 이상 사용할 수 없습니다. 다른 추론 강도를 선택하세요."
+      : "The selected reasoning effort is no longer available. Choose another effort.",
+    selectedModel: ko
+      ? "선택한 모델을 더 이상 사용할 수 없습니다. 다른 모델을 선택하세요."
+      : "The selected model is no longer available. Choose another model.",
+    medium: ko ? "보통" : "Medium",
+    timeout: ko ? "모델 응답 시간이 초과되었습니다." : "Model request timed out.",
+    noModels: ko ? "연결된 모델 없음" : "No connected models",
+  };
+  const openAgent = async () => {
+    await page.goto("https://example.invalid/");
+    if (width === 390) await l("[data-sidebar-toggle=true]:visible").click();
+    await page
+      .locator(".nav-quick-item:visible")
+      .getByText(ko ? "AI 에이전트" : "AI agent", { exact: true })
+      .click();
+    await trigger().waitFor();
+  };
+  const openMenu = async () => {
+    if ((await page.locator(".agent-model-menu:visible").count()) === 0) await trigger().click();
+    await menu.waitFor();
+  };
+  const closeMenu = async () => {
+    if ((await page.locator(".agent-model-menu:visible").count()) > 0) {
+      await page.keyboard.press("Escape");
+      await page.locator(".agent-model-menu:visible").waitFor({ state: "hidden" });
+    }
+  };
+  const putSelection = async (action) => {
+    const response = page.waitForResponse(
+      (r) => r.url().endsWith("/api/agent/selection") && r.request().method() === "PUT",
+    );
+    await action();
+    const res = await response;
+    await page.waitForTimeout(30);
+    return res;
+  };
+  const ensureLayout = async (layout) => {
+    const panel = page.locator(`.agent-panel.agent-${layout}:visible`).first();
+    if ((await panel.count()) === 0) {
+      await l(".agent-panel:visible .chat-resize").click();
+      await panel.waitFor();
+    }
+    return panel;
+  };
+  const focusRange = async (range) => {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await range.focus();
+      await page.waitForTimeout(45);
+      if (await range.evaluate((el) => document.activeElement === el)) {
+        await page.waitForTimeout(60);
+        if (await range.evaluate((el) => document.activeElement === el)) return;
+      }
+    }
+    assert.equal(await range.evaluate((el) => document.activeElement === el), true, "range focused");
+  };
+  const checkGeometry = async (panel) => {
+    const geometry = await page.evaluate(() => {
+      const menuEl = document.querySelector(".agent-model-menu");
+      const panelEl = document.querySelector(".agent-panel:not([hidden])");
+      const menuRect = menuEl?.getBoundingClientRect();
+      const panelRect = panelEl?.getBoundingClientRect();
+      const children = menuEl
+        ? [...menuEl.querySelectorAll(".agent-model-search,.agent-model-list,.agent-effort-bar,.agent-effort-hint,.agent-effort-stale,.agent-model-footer")]
+        : [];
+      return {
+        docOverflow: document.documentElement.scrollWidth > innerWidth + 1,
+        panelOverflow: panelEl ? panelEl.scrollWidth > panelEl.clientWidth + 1 : false,
+        menuOverflow: menuEl ? menuEl.scrollWidth > menuEl.clientWidth + 1 : false,
+        menuInViewport:
+          !menuRect ||
+          (menuRect.left >= -1 &&
+            menuRect.right <= innerWidth + 1 &&
+            menuRect.top >= -1 &&
+            menuRect.bottom <= innerHeight + 1),
+        childOverflow: children.some((el) => el.scrollWidth > el.clientWidth + 1),
+        panelInViewport:
+          !panelRect || (panelRect.left >= -1 && panelRect.right <= innerWidth + 1),
+      };
+    });
+    assert.equal(geometry.docOverflow, false, "document horizontal overflow");
+    assert.equal(geometry.panelOverflow, false, "panel horizontal overflow");
+    assert.equal(geometry.menuOverflow, false, "menu horizontal overflow");
+    assert.equal(geometry.menuInViewport, true, "menu within viewport");
+    assert.equal(geometry.childOverflow, false, "menu child overflow");
+    assert.equal(geometry.panelInViewport, true, "panel within viewport");
+  };
+  try {
+    // Initial stale effort with a loaded model that does have effort options.
+    await openAgent();
+    await ensureLayout("full");
+    await openMenu();
+    await menu.locator(".agent-model-row").first().waitFor();
+    await menu.locator(".agent-effort-stale").waitFor();
+    assert.equal((await menu.locator(".agent-effort-stale").innerText()).includes(copy.stale), true);
+    assert.equal((await menu.locator(".agent-effort-reset").innerText()).trim(), copy.reset);
+    assert.equal(await menu.locator(".agent-effort-bar").count(), 0, "stale hides slider");
+    assert.equal(await menu.locator(".agent-effort-label").count(), 0, "no Automatic while stale");
+    assert.equal(await menu.locator(".agent-effort-hint").count(), 0);
+    const triggerStaleText = await trigger().innerText();
+    assert.ok(!/Automatic|자동|Max|최대/.test(triggerStaleText), "stale effort not shown as Auto/Max");
+    await putSelection(() => menu.locator(".agent-effort-reset").click());
+    assert.deepEqual(selections.at(-1), {
+      expected_config_id: "cfg-0",
+      provider_id: "p1",
+      expected_provider_rev: "r1",
+      model: "gpt-5.1",
+      reasoning_effort: null,
+    });
+    assert.equal(state.reasoning_effort, null);
+    await openMenu();
+    await menu.locator(".agent-effort-stale").waitFor({ state: "hidden" });
+    await menu.locator(".agent-effort-range:enabled").waitFor();
+    assert.equal((await menu.locator(".agent-effort-label").innerText()).trim(), copy.auto);
+    assert.equal(await menu.locator(".agent-effort-dot").count(), 4, "GPT-5.1 stops incl Auto");
+    // OpenAI effort tiers including Pro (no low).
+    const tiers = [
+      ["GPT-5.4-mini", 5],
+      ["GPT-5.5", 5],
+      ["GPT-5.4-Pro", 4],
+      ["GPT-6.2-Sol", 6],
+    ];
+    for (const [label, dots] of tiers) {
+      await openMenu();
+      await menu.locator(".agent-model-row").filter({ hasText: label }).waitFor();
+      await putSelection(() => menu.locator(".agent-model-row").filter({ hasText: label }).click());
+      assert.equal(selections.at(-1).reasoning_effort, null);
+      await trigger().getByText(label, { exact: false }).first().waitFor();
+      await openMenu();
+      await menu.locator(".agent-effort-range:enabled").waitFor();
+      await menu.locator(".agent-effort-dot").first().waitFor();
+      assert.equal(await menu.locator(".agent-effort-dot").count(), dots, label + " stops");
+      assert.equal((await menu.locator(".agent-effort-label").innerText()).trim(), copy.auto);
+      if (label === "GPT-5.4-Pro") {
+        const range = menu.locator(".agent-effort-range");
+        await focusRange(range);
+        await putSelection(() => page.keyboard.press("ArrowRight"));
+        assert.equal(selections.at(-1).reasoning_effort, "medium", "Pro omits low");
+        assert.equal((await menu.locator(".agent-effort-label").innerText()).trim(), copy.medium);
+      }
+      await checkGeometry(await ensureLayout("full"));
+    }
+    // PageUp/PageDown commit on the active slider (GPT-6.2-Sol, 6 stops).
+    await openMenu();
+    await menu.locator(".agent-effort-range:enabled").waitFor();
+    const range = menu.locator(".agent-effort-range");
+    await focusRange(range);
+    await putSelection(() => page.keyboard.press("PageUp"));
+    const upEffort = selections.at(-1).reasoning_effort;
+    assert.ok(["low", "medium", "high", "xhigh", "max"].includes(upEffort), "PageUp commits an effort");
+    assert.notEqual((await menu.locator(".agent-effort-label").innerText()).trim(), copy.auto);
+    await menu.locator(".agent-effort-range:enabled").waitFor();
+    await focusRange(range);
+    await putSelection(() => page.keyboard.press("PageDown"));
+    const downEffort = selections.at(-1).reasoning_effort;
+    assert.ok(
+      downEffort === null || ["low", "medium", "high", "xhigh", "max"].includes(downEffort),
+      "PageDown commits an effort",
+    );
+    assert.notEqual(downEffort, upEffort, "PageDown changed committed effort");
+    // Pointer cancellation reverts preview without saving.
+    await menu.locator(".agent-effort-range:enabled").waitFor();
+    const beforeCancel = selections.length;
+    const originalLabel = (await menu.locator(".agent-effort-label").innerText()).trim();
+    const currentIndex = Number(await range.inputValue());
+    const maxIndex = Number(await range.getAttribute("max"));
+    const box = await range.boundingBox();
+    assert.ok(box && box.width > 0);
+    const startX = box.x + box.width * (currentIndex > maxIndex / 2 ? 0.85 : 0.15);
+    const endX = box.x + box.width * (currentIndex > maxIndex / 2 ? 0.1 : 0.9);
+    await page.mouse.move(startX, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(endX, box.y + box.height / 2, { steps: 6 });
+    await page.waitForTimeout(80);
+    const previewLabel = (await menu.locator(".agent-effort-label").innerText()).trim();
+    assert.notEqual(previewLabel, originalLabel, "pointer drag previews effort");
+    await range.dispatchEvent("pointercancel", {
+      pointerId: 1,
+      pointerType: "mouse",
+      isPrimary: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    await range.evaluate((el) => {
+      try {
+        el.releasePointerCapture?.(1);
+      } catch {}
+    });
+    await page.mouse.move(1, 1);
+    await page.mouse.up();
+    await page.waitForTimeout(140);
+    assert.equal(
+      (await menu.locator(".agent-effort-label").innerText()).trim(),
+      originalLabel,
+      "pointer cancel reverts preview",
+    );
+    assert.equal(selections.length, beforeCancel, "pointer cancel does not save");
+    await closeMenu();
+    await checkGeometry(await ensureLayout("full"));
+    // Side layout keeps the same effort UI and geometry.
+    const sidePanel = await ensureLayout("side");
+    await openMenu();
+    await menu.locator(".agent-model-row").first().waitFor();
+    await menu.locator(".agent-effort-range:enabled").waitFor();
+    assert.equal(await menu.locator(".agent-effort-dot").count(), 6);
+    await checkGeometry(sidePanel);
+    await closeMenu();
+    // Hidden-slider stale effort (loaded model with no effort options).
+    state = {
+      ...state,
+      model: "plain",
+      reasoning_effort: "high",
+      config_id: "cfg-" + ++configSeq,
+    };
+    await openAgent();
+    await openMenu();
+    await menu.locator(".agent-effort-stale").waitFor();
+    assert.equal(await menu.locator(".agent-effort-bar").count(), 0, "slider hidden for no options");
+    assert.equal((await menu.locator(".agent-effort-hint").innerText()).trim(), copy.unavailable);
+    if (width === 390) {
+      const resetHeight = await menu
+        .locator(".agent-effort-reset")
+        .evaluate((el) => el.getBoundingClientRect().height);
+      assert.ok(resetHeight >= 44 - 0.5, "mobile reset tap target");
+    }
+    await putSelection(() => menu.locator(".agent-effort-reset").click());
+    assert.equal(selections.at(-1).reasoning_effort, null);
+    assert.equal(selections.at(-1).model, "plain");
+    await openMenu();
+    await menu.locator(".agent-effort-stale").waitFor({ state: "hidden" });
+    assert.equal((await menu.locator(".agent-effort-hint").innerText()).trim(), copy.unavailable);
+    assert.equal(await menu.locator(".agent-effort-bar").count(), 0);
+    await closeMenu();
+    // Missing saved model state.
+    state = { ...state, model: "removed-model", reasoning_effort: null, config_id: "cfg-" + ++configSeq };
+    await openAgent();
+    await openMenu();
+    await menu.locator(".agent-effort-hint").filter({ hasText: copy.modelMissing }).waitFor();
+    assert.equal((await menu.locator(".agent-effort-hint").innerText()).trim(), copy.modelMissing);
+    assert.equal(await menu.locator(".agent-effort-bar").count(), 0);
+    assert.equal(await menu.locator(".agent-effort-stale").count(), 0);
+    await closeMenu();
+    // Loading state (held model discovery).
+    state = { ...state, model: "gpt-5.1", reasoning_effort: null, config_id: "cfg-" + ++configSeq };
+    let releaseModels;
+    modelsGate = { promise: new Promise((resolve) => { releaseModels = resolve; }) };
+    await openAgent();
+    await openMenu();
+    await menu.locator(".agent-effort-hint").filter({ hasText: copy.loading }).waitFor();
+    assert.equal((await menu.locator(".agent-effort-hint").innerText()).trim(), copy.loading);
+    assert.equal(await menu.locator(".agent-effort-bar").count(), 0);
+    releaseModels();
+    modelsGate = null;
+    await menu.locator(".agent-model-row").first().waitFor();
+    await menu.locator(".agent-effort-range:enabled").waitFor();
+    await menu.locator(".agent-effort-hint").waitFor({ state: "hidden" });
+    assert.equal(await menu.locator(".agent-effort-dot").count(), 4);
+    await closeMenu();
+    // Discovery failure state.
+    modelsFail = true;
+    await openAgent();
+    await openMenu();
+    await menu.locator(".agent-effort-hint").filter({ hasText: copy.discovery }).waitFor();
+    assert.equal((await menu.locator(".agent-effort-hint").innerText()).trim(), copy.discovery);
+    assert.equal(await menu.locator(".agent-effort-bar").count(), 0);
+    assert.equal(await menu.locator(".agent-effort-stale").count(), 0);
+    modelsFail = false;
+    await closeMenu();
+    // Per-provider discovery failure (HTTP 200 with group error) is not a missing model.
+    groupError = "timeout";
+    state = {
+      ...state,
+      model: "gpt-5.1",
+      reasoning_effort: null,
+      config_id: "cfg-" + ++configSeq,
+    };
+    await openAgent();
+    await openMenu();
+    await menu.locator(".agent-effort-hint").filter({ hasText: copy.timeout }).waitFor();
+    assert.equal((await menu.locator(".agent-effort-hint").innerText()).trim(), copy.timeout);
+    assert.equal((await menu.innerText()).includes(copy.noModels), false);
+    assert.equal((await menu.innerText()).includes(copy.modelMissing), false);
+    await closeMenu();
+    groupError = "";
+    // No model selected.
+    state = { ...state, model: "", reasoning_effort: null, config_id: "cfg-" + ++configSeq };
+    await openAgent();
+    await openMenu();
+    await menu.locator(".agent-effort-hint").filter({ hasText: copy.noModel }).waitFor();
+    assert.equal((await menu.locator(".agent-effort-hint").innerText()).trim(), copy.noModel);
+    assert.equal(await menu.locator(".agent-effort-bar").count(), 0);
+    await closeMenu();
+    // Selection 409 maps to a localized error and refreshes settings.
+    state = { ...state, model: "gpt-5.1", reasoning_effort: null, config_id: "cfg-" + ++configSeq };
+    await openAgent();
+    await openMenu();
+    await menu.locator(".agent-effort-range:enabled").waitFor();
+    selectionConflictDetail = "Selected reasoning effort is unavailable";
+    const getsBeforeSelectionConflict = settingsGets;
+    const conflictRange = menu.locator(".agent-effort-range");
+    await focusRange(conflictRange);
+    const conflictResp = page.waitForResponse(
+      (r) => r.url().endsWith("/api/agent/selection") && r.request().method() === "PUT",
+    );
+    await page.keyboard.press("ArrowRight");
+    assert.equal((await conflictResp).status(), 409);
+    await menu.locator(".agent-model-status").filter({ hasText: copy.selectedEffort }).waitFor();
+    await page.waitForTimeout(120);
+    assert.ok(settingsGets > getsBeforeSelectionConflict, "selection 409 refreshes settings");
+    await menu.locator(".agent-effort-range:enabled").waitFor();
+    await conflictRange.evaluate((el) => el.blur());
+    await focusRange(conflictRange);
+    await putSelection(() => page.keyboard.press("ArrowRight"));
+    assert.equal(selections.at(-1).reasoning_effort, "low");
+    await closeMenu();
+    // Run 409 maps to a localized error and applies settings refresh after pending cleared.
+    const freshState = {
+      ...state,
+      model: "gpt-6.2-sol",
+      reasoning_effort: null,
+      config_id: "cfg-" + ++configSeq,
+    };
+    state = { ...state, model: "gpt-5.5", reasoning_effort: null, config_id: "cfg-" + ++configSeq };
+    await openAgent();
+    runConflict = {
+      detail: "Selected model is unavailable",
+      fresh: freshState,
+      settingsDelay: 140,
+    };
+    await l(".agent-composer-input:visible").fill("conflict please");
+    await l(".agent-send-btn:visible").click();
+    await page.locator(".chat-error").filter({ hasText: copy.selectedModel }).waitFor();
+    await trigger().getByText("GPT-6.2-Sol", { exact: false }).waitFor();
+    await page.waitForTimeout(160);
+    assert.equal(state.model, "gpt-6.2-sol");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1), true);
+    await checkGeometry(await ensureLayout("full"));
+    // Stale low on Pro -> reset Auto -> definitive run 409 clears pending and allows a corrected run.
+    state = {
+      ...state,
+      model: "gpt-5.4-pro",
+      reasoning_effort: "low",
+      config_id: "cfg-" + ++configSeq,
+    };
+    await openAgent();
+    await openMenu();
+    await menu.locator(".agent-effort-stale").waitFor();
+    assert.equal(await menu.locator(".agent-effort-bar").count(), 0);
+    const proConfigId = state.config_id;
+    const selectionCountBeforeReset = selections.length;
+    await putSelection(() => menu.locator(".agent-effort-reset").click());
+    assert.equal(selections.length, selectionCountBeforeReset + 1);
+    assert.deepEqual(selections.at(-1), {
+      expected_config_id: proConfigId,
+      provider_id: "p1",
+      expected_provider_rev: "r1",
+      model: "gpt-5.4-pro",
+      reasoning_effort: null,
+    });
+    assert.equal(state.reasoning_effort, null);
+    await closeMenu();
+    const freshConflictState = {
+      ...state,
+      model: "gpt-6.2-sol",
+      reasoning_effort: null,
+      config_id: "cfg-" + ++configSeq,
+    };
+    runConflict = {
+      detail: "Selected reasoning effort is unavailable",
+      fresh: freshConflictState,
+      settingsDelay: 520,
+    };
+    await l(".agent-composer-input:visible").fill("effort conflict please");
+    await l(".agent-send-btn:visible").click();
+    await page.locator(".chat-error").filter({ hasText: copy.selectedEffort }).waitFor();
+    await page.locator(".chat-pending-recovery").waitFor({ state: "hidden" });
+    await trigger().getByText("GPT-6.2-Sol", { exact: false }).waitFor();
+    assert.equal(await trigger().isDisabled(), false, "model picker enabled after definitive 409");
+    assert.equal(await page.locator(".chat-error").filter({ hasText: copy.selectedEffort }).count(), 1);
+    await openMenu();
+    await menu.locator(".agent-model-row").filter({ hasText: "GPT-5.5" }).waitFor();
+    await putSelection(() => menu.locator(".agent-model-row").filter({ hasText: "GPT-5.5" }).click());
+    assert.equal(selections.at(-1).model, "gpt-5.5");
+    await closeMenu();
+    await l(".agent-composer-input:visible").fill("corrected run");
+    const correctedRun = page.waitForResponse(
+      (r) => r.url().endsWith("/api/agent/run") && r.request().method() === "POST" && r.status() === 200,
+    );
+    await l(".agent-send-btn:visible").click();
+    assert.equal((await correctedRun).status(), 200);
+    await page.getByText("reply", { exact: true }).first().waitFor();
+    assert.deepEqual(errors, [], "page errors");
+    const unexpectedConsole = consoleErrors.filter(
+      (text) => !/Failed to load resource: the server responded with a status of (503|409)/.test(text),
+    );
+    assert.deepEqual(unexpectedConsole, [], "console errors");
+    console.log("PASS effort", width, ko ? "ko" : "en", theme);
+  } catch (e) {
+    console.error(
+      "FAIL effort",
+      width,
+      ko ? "ko" : "en",
+      theme,
+      e.stack.slice(0, 1600),
+      errors,
+      consoleErrors,
+      (await page.locator("body").innerText()).slice(-900),
+    );
+    process.exitCode = 1;
+  } finally {
+    await page.close();
+  }
+}
+
+
+async function heldModelsCheck(width, ko, theme) {
+  const page = await browser.newPage({
+    locale: ko ? "ko-KR" : "en-US",
+    viewport: { width, height: width === 390 ? 844 : 900 },
+  });
+  await page.addInitScript((value) => localStorage.setItem("wiki-theme", value), theme);
+  page.setDefaultTimeout(9000);
+  const errors = [];
+  const consoleErrors = [];
+  const nav = navigationFixture();
+  const chats = chatFixture();
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  const provider = {
+    provider_id: "p1",
+    provider_rev: "r1",
+    kind: "openai",
+    name: "OpenAI",
+    base_url: "https://api.openai.com/v1",
+    has_api_key: true,
+  };
+  const items = [
+    { id: "gpt-5.1", label: "GPT-5.1", efforts: ["low", "medium", "high"], default_effort: null },
+    {
+      id: "gpt-5.4-pro",
+      label: "GPT-5.4-Pro",
+      efforts: ["medium", "high", "xhigh"],
+      default_effort: null,
+    },
+    { id: "gpt-5.5", label: "GPT-5.5", efforts: ["low", "medium", "high", "xhigh"], default_effort: null },
+  ];
+  let configSeq = 0;
+  let state = {
+    enabled: true,
+    provider_id: "p1",
+    config_id: "cfg-0",
+    base_url: provider.base_url,
+    model: "gpt-5.4-pro",
+    reasoning_effort: "high",
+    has_api_key: true,
+    providers: [{ ...provider }],
+  };
+  const settingsCopy = () => ({ ...state, providers: state.providers.map((p) => ({ ...p })) });
+  let settingsGets = 0;
+  let selections = [];
+  const data = {
+    "/session": {
+      csrf: "fixture",
+      workspace_id: "w",
+      role: "owner",
+      user: { id: "admin", display_name: "User", is_admin: true },
+    },
+    "/workspaces": [{ id: "w", role: "owner", name: "Alpha" }],
+    "/notes": [],
+    "/graph": { nodes: [], edges: [] },
+    "/status": { jobs: [], indexed: 0, total: 0 },
+    "/organization/settings": { enabled: false },
+    "/setup/status": { enabled: false },
+    "/agent/desktop-status": { running: true, connected: true, pending: false },
+  };
+  const held = await heldAgentStream(page);
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const k = path.slice(4);
+    if (k.startsWith("/agent/sessions")) return chats.serve(route);
+    if (path === "/") return route.fulfill({ path: "app/static/index.html" });
+    if (path.startsWith("/static/")) {
+      const f = join(process.argv[2], basename(path));
+      return route.fulfill({ path: existsSync(f) ? f : join("app", path) });
+    }
+    if (k === "/workspace/me/navigation") return nav.serve(route);
+    if (k === "/agent/settings" && req.method() === "GET") {
+      settingsGets += 1;
+      return route.fulfill({ json: settingsCopy() });
+    }
+    if (k === "/agent/models") {
+      return route.fulfill({
+        json: {
+          config_id: state.config_id,
+          groups: [
+            {
+              provider_id: "p1",
+              provider_rev: "r1",
+              name: "OpenAI",
+              items,
+              error: null,
+            },
+          ],
+        },
+      });
+    }
+    if (k === "/agent/selection" && req.method() === "PUT") {
+      const body = req.postDataJSON();
+      selections.push(body);
+      const activeProvider = state.providers.find((p) => p.provider_id === body.provider_id);
+      if (
+        !state.enabled ||
+        body.expected_config_id !== state.config_id ||
+        !activeProvider ||
+        body.expected_provider_rev !== activeProvider.provider_rev
+      ) {
+        return route.fulfill({ status: 409, json: { detail: "agent_settings_changed" } });
+      }
+      state = {
+        ...state,
+        provider_id: "p1",
+        model: body.model,
+        reasoning_effort: body.reasoning_effort,
+        config_id: "cfg-" + ++configSeq,
+      };
+      return route.fulfill({ json: settingsCopy() });
+    }
+    return route.fulfill({ json: data[k] ?? [] });
+  });
+  const l = (selector) => page.locator(selector).first();
+  const rec = (value) => JSON.stringify(value) + "\n";
+  const copy = {
+    selectedEffort: ko
+      ? "선택한 추론 강도를 더 이상 사용할 수 없습니다. 다른 추론 강도를 선택하세요."
+      : "The selected reasoning effort is no longer available. Choose another effort.",
+    unavailable: ko
+      ? "대화 저장소에 연결할 수 없습니다. 잠시 후 다시 시도하세요."
+      : "Chat storage is temporarily unavailable. Please try again.",
+    working: ko ? "처리 중…" : "Working…",
+    choosing: ko ? "분석 및 도구 선택 중…" : "Analyzing and choosing tools…",
+    continuing: ko ? "응답 생성 또는 도구 선택 중…" : "Generating a response or choosing tools…",
+    pendingRecovery: ko
+      ? "이전 요청이 아직 확정되지 않았습니다."
+      : "A previous request may not be confirmed yet.",
+  };
+  const openAgent = async () => {
+    await page.goto("https://example.invalid/");
+    if (width === 390) await l("[data-sidebar-toggle=true]:visible").click();
+    await page
+      .locator(".nav-quick-item:visible")
+      .getByText(ko ? "AI 에이전트" : "AI agent", { exact: true })
+      .click();
+    await l(".agent-composer-model:visible").getByText(/GPT-5\.4-Pro/).waitFor();
+  };
+  const ensureLayout = async (layout) => {
+    const panel = page.locator(`.agent-panel.agent-${layout}:visible`).first();
+    if ((await panel.count()) === 0) {
+      await l(".agent-panel:visible .chat-resize").click();
+      await panel.waitFor();
+    }
+    return panel;
+  };
+  try {
+    await openAgent();
+    await ensureLayout("full");
+    // Streamed definitive 409 after a progress frame: clear marker, unlock picker, refresh settings.
+    await l(".agent-composer-input:visible").fill("effort conflict stream");
+    await l(".agent-send-btn:visible").click();
+    await held.waitForCall(1);
+    const body1 = JSON.parse(held.calls[0].body);
+    assert.equal(body1.model, "gpt-5.4-pro");
+    assert.equal(body1.reasoning_effort, "high");
+    assert.equal(body1.expected_config_id, "cfg-0");
+    const sessionId = body1.session_id;
+    const pendingKey = `gs:chat:pending:v1:admin:w:${sessionId}`;
+    await held.pushText(rec({ type: "status", stage: "choosing" }));
+    await l('.agent-steps-box[data-live="true"]').waitFor();
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key) !== null, pendingKey), true);
+    const getsBefore = settingsGets;
+    configSeq = 1;
+    state = { ...state, config_id: "cfg-1" };
+    await held.pushText(
+      rec({ type: "error", status: 409, detail: "Selected reasoning effort is unavailable" }),
+    );
+    await l(".chat-error").filter({ hasText: copy.selectedEffort }).waitFor();
+    assert.equal(await page.locator(".agent-live-turn").count(), 0);
+    assert.equal(await page.locator(".chat-pending-recovery").count(), 0, "no recovery banner");
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), pendingKey), null);
+    assert.equal(await page.locator(".agent-composer-model:visible").isDisabled(), false, "picker unlocked");
+    for (let attempt = 0; attempt < 30 && settingsGets <= getsBefore; attempt += 1) {
+      await page.waitForTimeout(50);
+    }
+    assert.ok(settingsGets > getsBefore, "settings refreshed after streamed 409");
+    assert.equal(held.calls.length, 1, "no automatic resubmission");
+    // Docking to side keeps the error and unlocked picker usable.
+    await ensureLayout("side");
+    assert.equal(await page.locator(".chat-error").filter({ hasText: copy.selectedEffort }).count(), 1);
+    await l(".agent-composer-model:visible").click();
+    const menu = page.locator(".agent-model-menu:visible").first();
+    await menu.locator(".agent-model-row").filter({ hasText: "GPT-5.5" }).waitFor();
+    const selectionDone = page.waitForResponse(
+      (r) => r.url().endsWith("/api/agent/selection") && r.request().method() === "PUT",
+    );
+    await menu.locator(".agent-model-row").filter({ hasText: "GPT-5.5" }).click();
+    assert.equal((await selectionDone).status(), 200);
+    assert.equal(selections.length, 1);
+    assert.equal(selections[0].expected_config_id, "cfg-1");
+    assert.equal(selections[0].model, "gpt-5.5");
+    await menu.waitFor({ state: "hidden" });
+    await l(".agent-composer-model:visible").getByText("GPT-5.5", { exact: false }).waitFor();
+    await l(".agent-composer-input:visible").fill("corrected run");
+    await l(".agent-send-btn:visible").click();
+    await held.waitForCall(2);
+    const body2 = JSON.parse(held.calls[1].body);
+    assert.equal(body2.prompt, "corrected run");
+    assert.equal(body2.model, "gpt-5.5");
+    assert.equal(body2.expected_config_id, "cfg-2");
+    assert.equal(body2.reasoning_effort, null);
+    await held.pushText(rec({ type: "status", stage: "generating" }));
+    const finalResult = appendHeldResult(chats, body2, {
+      mode: "llm_rag",
+      source_truncated: false,
+      replace_allowed: false,
+      action: "ask",
+      answer: "reply",
+      insertable_markdown: "reply",
+      suggested_title: "",
+      citations: [],
+      suggested_links: [],
+      tasks: [],
+      steps: [],
+    });
+    await held.pushText(rec({ type: "done", result: finalResult }));
+    await page.getByText("reply", { exact: true }).waitFor();
+    assert.equal(held.calls.length, 2);
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), pendingKey), null);
+    assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 1);
+
+    // 429 retains the uncertain marker and recovery controls, and wipes the preview.
+    await ensureLayout("side");
+    await l(".agent-composer-input:visible").fill("rate limited turn");
+    await l(".agent-send-btn:visible").click();
+    await held.waitForCall(3);
+    await held.pushText(rec({ type: "status", stage: "continuing" }));
+    await l('.agent-steps-box[data-live="true"]').waitFor();
+    await held.pushText(
+      rec({
+        type: "step_start",
+        id: 1,
+        step: { tool: "read_note", label: "Read note", kind: "read", status: "running", detail: "" },
+      }),
+    );
+    await held.pushText(
+      rec({
+        type: "step_end",
+        id: 1,
+        step: {
+          tool: "read_note",
+          label: "Read note",
+          kind: "read",
+          status: "done",
+          detail: "v1",
+          duration_ms: 2,
+          target: "Hidden preview target (v1)",
+        },
+      }),
+    );
+    await l(".agent-step-target").filter({ hasText: "Hidden preview target" }).waitFor();
+    const body3 = JSON.parse(held.calls[2].body);
+    const pending3 = `gs:chat:pending:v1:admin:w:${body3.session_id}`;
+    await held.pushText(
+      rec({ type: "error", status: 429, detail: "Agent busy. Try again later." }),
+    );
+    await l(".chat-pending-recovery:visible").waitFor();
+    assert.equal(await page.locator(".agent-live-turn").count(), 0);
+    assert.equal(
+      await page.locator(".agent-stream").evaluate((el) => String(el.textContent || "").includes("Hidden preview target")),
+      false,
+      "hidden preview cleared after 429",
+    );
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key) !== null, pending3), true);
+    assert.equal(held.calls.length, 3, "no automatic retry after 429");
+    assert.equal(await l(".agent-composer-model:visible").isDisabled(), true, "picker locked while pending");
+    const discard429 = page.waitForResponse(
+      (r) => r.request().method() === "POST" && new URL(r.url()).pathname.endsWith("/pending/discard"),
+    );
+    await l(".chat-pending-recovery:visible").locator("button").last().click();
+    assert.equal((await discard429).status(), 200);
+    await l(".chat-pending-recovery:visible").waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), pending3), null);
+
+    // 503 also retains recovery and shows the localized storage error.
+    await ensureLayout("full");
+    await l(".agent-composer-input:visible").fill("service unavailable turn");
+    await l(".agent-send-btn:visible").click();
+    await held.waitForCall(4);
+    await held.pushText(rec({ type: "status", stage: "searching" }));
+    await l('.agent-steps-box[data-live="true"]').waitFor();
+    const body4 = JSON.parse(held.calls[3].body);
+    const pending4Key = `gs:chat:pending:v1:admin:w:${body4.session_id}`;
+    await held.pushText(rec({ type: "error", status: 503, detail: "chat_unavailable" }));
+    await l(".chat-error").filter({ hasText: copy.unavailable }).waitFor();
+    await l(".chat-pending-recovery:visible").waitFor();
+    assert.equal(await page.locator(".agent-live-turn").count(), 0);
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key) !== null, pending4Key), true);
+    assert.equal(held.calls.length, 4, "no automatic retry after 503");
+    assert.equal(await page.locator(".agent-msg-assistant:not(.agent-live-turn)").count(), 1);
+    assert.equal(await page.locator(".agent-step-row").filter({ hasText: "Hidden preview target" }).count(), 0);
+    const discard503 = page.waitForResponse(
+      (r) => r.request().method() === "POST" && new URL(r.url()).pathname.endsWith("/pending/discard"),
+    );
+    await l(".chat-pending-recovery:visible").locator("button").last().click();
+    assert.equal((await discard503).status(), 200);
+    await l(".chat-pending-recovery:visible").waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate((key) => sessionStorage.getItem(key), pending4Key), null);
+    assert.deepEqual(errors, [], "page errors");
+    const unexpectedConsole = consoleErrors.filter(
+      (text) => !/Failed to load resource: the server responded with a status of (409|429|503)/.test(text),
+    );
+    assert.deepEqual(unexpectedConsole, [], "console errors");
+    console.log("PASS held models", width, ko ? "ko" : "en", theme);
+  } catch (e) {
+    console.error(
+      "FAIL held models",
+      width,
+      ko ? "ko" : "en",
+      theme,
+      e.stack.slice(0, 1800),
+      errors,
+      consoleErrors,
+      (await page.locator("body").innerText()).slice(-1000),
+    );
+    process.exitCode = 1;
+  } finally {
+    await page.close();
+  }
 }

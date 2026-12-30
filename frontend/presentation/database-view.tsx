@@ -34,6 +34,7 @@ import {
   fieldRefKey,
   freshViewId,
   isValidDateString,
+  MAX_MULTI_SELECT,
   materializeViews,
   parseDateParts,
   parseFieldRefKey,
@@ -75,6 +76,7 @@ const NON_CONFLICT_409 = new Set([
 ]);
 
 type RowPreconditions = { expectedRev: number; expectedDbRev: number };
+type AcknowledgedCell = { rev: number; value: unknown };
 type MutationResult = {
   ok: boolean;
   status?: number;
@@ -83,6 +85,7 @@ type MutationResult = {
   dbRev?: number;
 };
 type SaveState = {
+  pageRowId?: string;
   state: "idle" | "saving" | "saved" | "rejected" | "refresh-failed";
   message?: string;
 };
@@ -330,6 +333,8 @@ function CellEditor({
   canEdit,
   hasConflict = false,
   resetToken,
+  acknowledgedCell = null,
+  pending,
   getOriginRev,
   getOriginDbRev,
   onCommit,
@@ -343,6 +348,8 @@ function CellEditor({
   canEdit: boolean;
   hasConflict?: boolean;
   resetToken: number;
+  acknowledgedCell?: AcknowledgedCell | null;
+  pending: boolean;
   getOriginRev?: (rowId: string, displayedRev: number) => number;
   getOriginDbRev?: () => number;
   onCommit: (
@@ -360,17 +367,35 @@ function CellEditor({
   commitKey?: string;
 }) {
   const { t } = useTranslation();
-  const serverText = rawDisplay(prop, row.values[prop.id]);
-  const serverChecked = Boolean(row.values[prop.id]);
+  const activeAck = acknowledgedCell && acknowledgedCell.rev > row.rev ? acknowledgedCell : null;
+  const rawValue = activeAck ? activeAck.value : row.values[prop.id];
+  const sourceRev = activeAck ? activeAck.rev : row.rev;
+  const serverText = rawDisplay(prop, rawValue);
+  const serverChecked = Boolean(rawValue);
+  const serverUnset = prop.type === "checkbox" && (rawValue === undefined || rawValue === null);
+  const serverMulti = Array.isArray(rawValue) ? rawValue.map(String) : [];
+  const serverMultiKey = serverMulti.join("\u0000");
+  const multiOptions = prop.options || [];
+  const multiToggle = prop.type === "multi_select" && multiOptions.length > 0;
   const [draft, setDraft] = useState(serverText);
   const [checked, setChecked] = useState(serverChecked);
+  const [unset, setUnset] = useState(serverUnset);
+  const [selected, setSelected] = useState<string[]>(serverMulti);
   const [dirty, setDirty] = useState(false);
   const [status, setStatus] = useState<"idle" | "saving" | "saved" | "rejected">("idle");
   const [error, setError] = useState<string | null>(null);
+  const [capNoticeDismissed, setCapNoticeDismissed] = useState(false);
   const inFlight = useRef<Promise<boolean> | null>(null);
   const inFlightValueRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
   const queuedRef = useRef<{ has: boolean; raw: unknown }>({ has: false, raw: undefined });
-  const latestDraftRef = useRef<unknown>(prop.type === "checkbox" ? serverChecked : serverText);
+  const ackRevRef = useRef(sourceRev);
+  const latestDraftRef = useRef<unknown>(
+    prop.type === "checkbox"
+      ? serverChecked
+      : prop.type === "multi_select"
+        ? serverMulti
+        : serverText,
+  );
   const draftOriginRef = useRef<RowPreconditions | null>(null);
   const conflictedRef = useRef(false);
   const ime = useIme();
@@ -399,19 +424,53 @@ function CellEditor({
     queuedRef.current = { has: false, raw: undefined };
     draftOriginRef.current = null;
     conflictedRef.current = false;
-    latestDraftRef.current = prop.type === "checkbox" ? serverChecked : serverText;
+    ackRevRef.current = sourceRev;
+    latestDraftRef.current =
+      prop.type === "checkbox"
+        ? serverChecked
+        : prop.type === "multi_select"
+          ? serverMulti
+          : serverText;
     setDraft(serverText);
     setChecked(serverChecked);
+    setUnset(serverUnset);
+    setSelected(serverMulti);
     setDirty(false);
     setStatus("idle");
     setError(null);
+    setCapNoticeDismissed(false);
   }, [resetToken]);
-  useEffect(() => {
+  // Synchronize before an unlocked sibling can receive its next input.
+  React.useLayoutEffect(() => {
+    // A sibling saved this field after our failed edit. A row revision alone
+    // may be an unrelated save, in which case the draft is still retryable.
+    if (status === "rejected" && acknowledgedCell && acknowledgedCell.rev > ackRevRef.current) {
+      clearToServer();
+      return;
+    }
     if (dirty) return;
-    latestDraftRef.current = prop.type === "checkbox" ? serverChecked : serverText;
+    if (sourceRev < ackRevRef.current) return;
+    ackRevRef.current = sourceRev;
+    latestDraftRef.current =
+      prop.type === "checkbox"
+        ? serverChecked
+        : prop.type === "multi_select"
+          ? serverMulti
+          : serverText;
     setDraft(serverText);
     setChecked(serverChecked);
-  }, [serverText, serverChecked, dirty]);
+    setUnset(serverUnset);
+    setSelected(serverMulti);
+  }, [
+    serverText,
+    serverChecked,
+    serverUnset,
+    serverMultiKey,
+    sourceRev,
+    dirty,
+    status,
+    acknowledgedCell,
+  ]);
 
   async function commitRaw(
     raw: unknown,
@@ -429,6 +488,9 @@ function CellEditor({
     inFlightValueRef.current = { has: true, raw };
     const result = await onCommit(row, prop, serialized.value, preconditions);
     if (result.ok) {
+      if (typeof result.rowRev === "number") {
+        ackRevRef.current = Math.max(ackRevRef.current, result.rowRev);
+      }
       if (!queuedRef.current.has && Object.is(latestDraftRef.current, raw)) {
         draftOriginRef.current = null;
         setDirty(false);
@@ -484,7 +546,15 @@ function CellEditor({
   async function commitDraft(): Promise<boolean> {
     if (hasConflict || conflictedRef.current) return false;
     if (!dirty) return true;
-    return commitValue(prop.type === "checkbox" ? checked : draft);
+    return commitValue(
+      prop.type === "checkbox"
+        ? checked
+        : prop.type === "multi_select"
+          ? multiToggle
+            ? selected
+            : draft
+          : draft,
+    );
   }
 
   useCommitRegistration(registry, commitKey ?? "", commitDraft);
@@ -494,24 +564,35 @@ function CellEditor({
     conflictedRef.current = false;
     setDraft(serverText);
     setChecked(serverChecked);
+    setUnset(serverUnset);
+    setSelected(serverMulti);
     setDirty(false);
     setStatus("idle");
     setError(null);
   }
 
+  // The active editor can coalesce its own drafts. Other editors must wait
+  // for that field to settle before deriving another value from it.
+  const disabled = !canEdit || (pending && !inFlight.current);
   let control: React.ReactNode;
   if (prop.type === "checkbox") {
     control = (
       <input
         type="checkbox"
         aria-label={prop.name}
+        aria-checked={unset ? "mixed" : checked}
+        data-unset={unset ? "true" : "false"}
+        ref={(el) => {
+          if (el) el.indeterminate = unset;
+        }}
         checked={checked}
-        disabled={!canEdit}
+        disabled={disabled}
         onChange={(e) => {
           captureOrigin();
           const next = e.target.checked;
           latestDraftRef.current = next;
           setChecked(next);
+          setUnset(false);
           setDirty(true);
           setStatus("idle");
           void commitValue(next);
@@ -526,7 +607,7 @@ function CellEditor({
         className={`db-pill-select color-${colorForOption(prop, draft)}`}
         aria-label={prop.name}
         value={draft}
-        disabled={!canEdit}
+        disabled={disabled}
         onChange={(e) => {
           captureOrigin();
           const next = e.target.value;
@@ -546,6 +627,52 @@ function CellEditor({
         {draft && !known && <option value={draft}>{draft}</option>}
       </select>
     );
+  } else if (multiToggle) {
+    control = (
+      <>
+        <span className="db-pill-row db-multi-options" role="group" aria-label={prop.name}>
+          {multiOptions.map((opt) => {
+            const isSelected = selected.includes(opt.value);
+            const atCap = !isSelected && selected.length >= MAX_MULTI_SELECT;
+            return (
+              <label key={opt.value} className="db-check-inline">
+                <input
+                  type="checkbox"
+                  checked={isSelected}
+                  disabled={disabled || atCap}
+                  onChange={(e) => {
+                    const next = e.target.checked
+                      ? [...selected, opt.value]
+                      : selected.filter((v) => v !== opt.value);
+                    if (next.length < MAX_MULTI_SELECT) setCapNoticeDismissed(false);
+                    captureOrigin();
+                    latestDraftRef.current = next;
+                    setSelected(next);
+                    setDirty(true);
+                    setStatus("idle");
+                    void commitValue(next);
+                  }}
+                />
+                <span>{opt.value}</span>
+              </label>
+            );
+          })}
+        </span>
+        {selected.length >= MAX_MULTI_SELECT && !capNoticeDismissed && (
+          <span className="db-multi-cap" role="status" aria-live="polite">
+            <span>{t("database.multiSelectCap", { max: MAX_MULTI_SELECT })}</span>
+            <button
+              type="button"
+              className="db-multi-cap-dismiss"
+              aria-label={t("common.close")}
+              onClick={() => setCapNoticeDismissed(true)}
+            >
+              <Icon name="x" />
+            </button>
+          </span>
+        )}
+      </>
+    );
   } else {
     control = (
       <input
@@ -554,7 +681,7 @@ function CellEditor({
         type={prop.type === "date" ? "date" : prop.type === "url" ? "url" : "text"}
         inputMode={prop.type === "number" ? "decimal" : undefined}
         value={draft}
-        disabled={!canEdit}
+        disabled={disabled}
         placeholder={
           prop.type === "url" ? "https://…" : prop.type === "multi_select" ? "a, b" : "—"
         }
@@ -605,7 +732,7 @@ function CellEditor({
           <button
             type="button"
             className="db-cell-retry"
-            disabled={hasConflict || conflictedRef.current}
+            disabled={disabled || hasConflict || conflictedRef.current}
             onClick={() => void commitDraft()}
           >
             {t("database.retry")}
@@ -859,6 +986,86 @@ function TitleEditor({
   );
 }
 
+function BoardQuickAdd({
+  label,
+  disabled = false,
+  onAdd,
+}: {
+  label: string;
+  disabled?: boolean;
+  onAdd: (title: string) => Promise<MutationResult>;
+}) {
+  const { t } = useTranslation();
+  const [draft, setDraft] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const busyRef = useRef(false);
+  const ime = useIme();
+
+  async function submit() {
+    if (disabled || busyRef.current || ime.composing.current) return;
+    const title = draft.trim();
+    if (!title) return;
+    busyRef.current = true;
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await onAdd(title);
+      if (result.ok) {
+        setDraft("");
+      } else {
+        setError(result.message || t("errors.requestFailed"));
+      }
+    } catch (err) {
+      setError(errorMessage(err, (k) => t(k)));
+    } finally {
+      busyRef.current = false;
+      setBusy(false);
+    }
+  }
+
+  return (
+    <form
+      className="db-board-add-form"
+      onSubmit={(e) => {
+        e.preventDefault();
+        void submit();
+      }}
+    >
+      <input
+        type="text"
+        className="field db-board-add-input"
+        aria-label={`${t("database.newTask")} ${label}`}
+        placeholder={`+ ${t("database.newTask")}`}
+        value={draft}
+        disabled={disabled || busy}
+        onChange={(e) => setDraft(e.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
+        onKeyDown={(e) => {
+          if (e.key !== "Enter") return;
+          e.preventDefault();
+          if (ime.enterBlocked(e)) return;
+          void submit();
+        }}
+      />
+      <button
+        type="submit"
+        className="btn line db-board-add"
+        aria-label={`${t("database.newTask")} ${label}`}
+        disabled={disabled || busy || !draft.trim()}
+      >
+        + {t("database.newTask")}
+      </button>
+      {error && (
+        <span className="db-inline-error" role="alert">
+          {error}
+        </span>
+      )}
+    </form>
+  );
+}
+
 /* ------------------------------- Confirm dialog ----------------------------- */
 
 function ConfirmDialog({
@@ -1012,7 +1219,15 @@ function PropValueDisplay({ prop, value }: { prop: DatabaseProperty; value: unkn
   }
   if (prop.type === "url" && typeof value === "string") {
     return (
-      <a className="db-url" href={value} target="_blank" rel="noreferrer">
+      <a
+        className="db-url"
+        href={value}
+        target="_blank"
+        rel="noreferrer"
+        onClick={(e) => e.stopPropagation()}
+        onPointerDown={(e) => e.stopPropagation()}
+        onDragStart={(e) => e.stopPropagation()}
+      >
         {value}
       </a>
     );
@@ -1656,10 +1871,28 @@ function ColumnResizer({
 
 /* --------------------------------- Main view -------------------------------- */
 
+const BOARD_DRAG_TYPE = "application/x-graphstead-database-row";
+
+export type RowPageOrigin = {
+  databaseId: string | null;
+  workspaceId: string | null;
+  epoch: number;
+  hasConflict: () => boolean;
+};
+
 type ConfirmRequest =
   | { kind: "deleteDatabase" }
   | { kind: "deleteRow"; rowId: string }
   | { kind: "deleteView"; viewId: string };
+
+type BoardColumn = {
+  key: string | boolean | null;
+  label: string;
+  color: DatabaseOptionColor;
+  unknown: boolean;
+  items: DatabaseRow[];
+  total: number;
+};
 
 type ViewDialogState =
   | { mode: "new"; name: string; kind: DatabaseViewKind; datePropertyId: string }
@@ -1672,24 +1905,34 @@ export function DatabaseView({
   detail,
   canEdit,
   workspaceId,
+  clearEpoch,
   lang = "ko",
   initialViewId = null,
   initialQuery = "",
   onReload,
   onDeleteDatabase,
   onOpenRowPage,
+  onRefreshNotes,
+  isWorkspaceOriginCurrent,
+  captureRowPageOrigin,
+  isRowPageOriginCurrent,
   onNotify,
 }: {
   api: WikiClient;
   detail: DatabaseDetail;
   canEdit: boolean;
   workspaceId: string;
+  clearEpoch: number;
   lang?: "ko" | "en";
   initialViewId?: string | null;
   initialQuery?: string;
   onReload: (dbId: string, page?: number) => Promise<DatabaseDetail | null | void>;
   onDeleteDatabase: (dbId: string, expected: { rev: number; content_rev: number }) => Promise<void>;
-  onOpenRowPage: (noteId: string) => Promise<void>;
+  onOpenRowPage: (noteId: string, origin: RowPageOrigin) => Promise<void>;
+  onRefreshNotes: (origin?: { workspaceId: string; clearEpoch: number }) => Promise<void>;
+  isWorkspaceOriginCurrent: (origin: { workspaceId: string; clearEpoch: number }) => boolean;
+  captureRowPageOrigin: (hasConflict: () => boolean) => RowPageOrigin;
+  isRowPageOriginCurrent: (origin: RowPageOrigin) => boolean;
   onNotify: (msg: string) => void;
 }) {
   const { t } = useTranslation();
@@ -1708,6 +1951,13 @@ export function DatabaseView({
     database.views[0]?.id ||
     "";
   const [activeViewId, setActiveViewId] = useState(initialActive);
+  const tabViews = useMemo(() => {
+    const defaultId = database.default_view_id;
+    if (!defaultId) return views;
+    const index = views.findIndex((v) => v.id === defaultId);
+    if (index <= 0) return views;
+    return [views[index], ...views.slice(0, index), ...views.slice(index + 1)];
+  }, [views, database.default_view_id]);
   const activeView = views.find((v) => v.id === activeViewId) ?? views[0] ?? null;
   const activeKind: DatabaseViewKind = activeView?.kind ?? database.default_view_kind ?? "table";
   const filterMatch: "and" | "or" = activeView?.filter_match === "or" ? "or" : "and";
@@ -1729,7 +1979,11 @@ export function DatabaseView({
 
   const [saveState, setSaveState] = useState<SaveState>({ state: "idle" });
   const [conflict, setConflict] = useState<{ message: string } | null>(null);
+  const conflictRef = useRef<{ message: string } | null>(null);
   const [resetToken, setResetToken] = useState(0);
+  const [acknowledgedCells, setAcknowledgedCells] = useState<Map<string, AcknowledgedCell>>(
+    () => new Map(),
+  );
   const rowQueuesRef = useRef<Map<string, Promise<MutationResult>>>(new Map());
   const rowAckChainRef = useRef<Map<string, Map<number, number>>>(new Map());
   const rowAckListenersRef = useRef<Map<string, Set<(fromRev: number, toRev: number) => void>>>(
@@ -1813,12 +2067,19 @@ export function DatabaseView({
   const [inspectorRowId, setInspectorRowId] = useState<string | null>(null);
   const [inspectorSnapshot, setInspectorSnapshot] = useState<DatabaseRow | null>(null);
   const [inspectorTitle, setInspectorTitle] = useState("");
-  const [linkStatus, setLinkStatus] = useState<
-    Record<string, "available" | "unavailable" | "none">
-  >({});
-  const [linkWarning, setLinkWarning] = useState<string | null>(null);
-  const [createPageError, setCreatePageError] = useState<string | null>(null);
+  const [linkStatus, setLinkStatus] = useState<Record<string, { noteId: string } | "unavailable">>(
+    {},
+  );
+  const [pageFeedback, setPageFeedback] = useState<{
+    rowId: string;
+    message: string;
+    warning?: boolean;
+  } | null>(null);
   const [createPageBusy, setCreatePageBusy] = useState(false);
+  const [openPageBusy, setOpenPageBusy] = useState(false);
+  const pendingCellsRef = useRef(new Set<string>());
+  const [pendingCells, setPendingCells] = useState<Set<string>>(new Set());
+  const boardDragRef = useRef<{ rowId: string; rowRev: number; dbRev: number } | null>(null);
 
   const [confirm, setConfirm] = useState<ConfirmRequest | null>(null);
   const [confirmError, setConfirmError] = useState<string | null>(null);
@@ -1857,7 +2118,21 @@ export function DatabaseView({
   // Never advance database rev/content_rev from query responses; only loaded
   // snapshot refreshes (applyFresh) represent the views currently in state.
 
-  const liveRows = queryResult?.rows ?? detail.rows;
+  const snapshots = queryResult?.rows ?? detail.rows;
+  // Overlay accepted fields without advancing the displayed revision used for CAS.
+  const liveRows = useMemo(() => {
+    if (!acknowledgedCells.size) return snapshots;
+    return snapshots.map((row) => {
+      let values = row.values;
+      for (const prop of properties) {
+        const ack = acknowledgedCells.get(`${row.id}:${prop.id}`);
+        if (!ack || ack.rev <= row.rev) continue;
+        if (values === row.values) values = { ...row.values };
+        values[prop.id] = ack.value;
+      }
+      return values === row.values ? row : { ...row, values };
+    });
+  }, [snapshots, acknowledgedCells, properties]);
   mainRowsRef.current = liveRows;
   undatedRowsRef.current = undatedRows;
   liveRowsRef.current = undatedRows.length > 0 ? [...liveRows, ...undatedRows] : liveRows;
@@ -1870,6 +2145,25 @@ export function DatabaseView({
     !searchQ &&
     (activeView?.filters?.length ?? 0) === 0 &&
     (activeView?.sorts?.length ?? 0) === 0;
+
+  useEffect(() => {
+    if (acknowledgedCells.size === 0) return;
+    setAcknowledgedCells((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Map(prev);
+      for (const [key, ack] of prev) {
+        const rowId = key.slice(0, key.indexOf(":"));
+        const displayed =
+          snapshots.find((row) => row.id === rowId) ?? undatedRows.find((row) => row.id === rowId);
+        if (displayed ? displayed.rev >= ack.rev : rowId !== inspectorRowId) {
+          next.delete(key);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [snapshots, undatedRows, inspectorRowId, acknowledgedCells]);
 
   useEffect(() => {
     if (viewsDirty) return;
@@ -1945,6 +2239,17 @@ export function DatabaseView({
   function isConflict(error: unknown): boolean {
     return errorStatus(error) === 409 && !NON_CONFLICT_409.has(rawError(error));
   }
+  function titleErrorFor(raw: string): string | null {
+    const check = titleValidation(raw);
+    if (check.ok) return null;
+    return check.reason === "empty"
+      ? t("database.titleInvalidEmpty")
+      : check.reason === "length"
+        ? t("database.titleInvalidLength")
+        : check.reason === "path"
+          ? t("database.titleInvalidPath")
+          : t("database.titleInvalidControl");
+  }
 
   async function refreshAfterConflict() {
     try {
@@ -1955,7 +2260,9 @@ export function DatabaseView({
 
   function handleConflict(error: unknown) {
     const message = dbErrorText(error);
-    setConflict({ message });
+    const next = { message };
+    conflictRef.current = next;
+    setConflict(next);
     setSaveState({ state: "rejected", message });
     void refreshAfterConflict();
   }
@@ -2003,7 +2310,7 @@ export function DatabaseView({
 
   function performRowPatch(
     rowId: string,
-    patch: Record<string, unknown>,
+    patch: Record<string, unknown> & { values?: Record<string, unknown> },
     move?: { beforeRowId: string | null },
     preconditions?: RowPreconditions,
   ): Promise<MutationResult> {
@@ -2060,6 +2367,16 @@ export function DatabaseView({
         if (updated?.id) {
           latestRef.current.rows.set(updated.id, updated);
           ackRowRev = updated.rev;
+          const values = patch.values;
+          if (values) {
+            setAcknowledgedCells((prev) => {
+              const next = new Map(prev);
+              for (const propId of Object.keys(values)) {
+                next.set(`${rowId}:${propId}`, { rev: updated.rev, value: updated.values[propId] });
+              }
+              return next;
+            });
+          }
           if (typeof expectedRev === "number" && updated.rev > expectedRev) {
             let chain = rowAckChainRef.current.get(rowId);
             if (!chain) {
@@ -2094,7 +2411,21 @@ export function DatabaseView({
     preconditions?: RowPreconditions,
   ): Promise<MutationResult> {
     if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
-    return performRowPatch(row.id, { values: { [prop.id]: value } }, undefined, preconditions);
+    const key = `${row.id}:${prop.id}`;
+    if (pendingCellsRef.current.has(key)) return { ok: false };
+    pendingCellsRef.current.add(key);
+    setPendingCells(new Set(pendingCellsRef.current));
+    try {
+      return await performRowPatch(
+        row.id,
+        { values: { [prop.id]: value } },
+        undefined,
+        preconditions,
+      );
+    } finally {
+      pendingCellsRef.current.delete(key);
+      setPendingCells(new Set(pendingCellsRef.current));
+    }
   }
 
   async function updateTitle(
@@ -2111,36 +2442,102 @@ export function DatabaseView({
     await performRowPatch(row.id, patch);
   }
 
-  async function addRow(initialValues: Record<string, unknown> = {}) {
-    if (!canEdit) return;
+  async function moveBoardRow(
+    row: DatabaseRow,
+    colKey: string | boolean | null,
+    preconditions?: RowPreconditions,
+  ) {
+    if (!canEdit || !boardGroupProp || conflict !== null) return;
+    const displayed = liveRows.find((r) => r.id === row.id);
+    if (!displayed) return;
+    if (boardGroupProp.type === "checkbox") {
+      if (colKey !== null && typeof colKey !== "boolean") return;
+    } else if (
+      colKey !== null &&
+      (typeof colKey !== "string" ||
+        !(boardGroupProp.options || []).some((option) => option.value === colKey))
+    ) {
+      return;
+    }
+    const raw = displayed.values[boardGroupProp.id];
+    if (boardGroupProp.type === "checkbox") {
+      if (colKey === null ? typeof raw !== "boolean" : raw === colKey) return;
+    } else if (colKey === null ? raw === undefined || raw === null || raw === "" : raw === colKey) {
+      return;
+    }
+    await updateCell(
+      row,
+      boardGroupProp,
+      colKey,
+      preconditions ?? { expectedRev: displayed.rev, expectedDbRev: database.rev },
+    );
+  }
+
+  async function addRow(
+    initialValues: Record<string, unknown> = {},
+    title?: string,
+  ): Promise<MutationResult> {
+    if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
+    const refreshOrigin = { workspaceId, clearEpoch };
+    const rawTitle = title ?? t("database.untitledRow");
+    const check = titleValidation(rawTitle);
+    if (!check.ok) {
+      const message = titleErrorFor(rawTitle) ?? t("database.titleInvalidEmpty");
+      setSaveState({ state: "rejected", message });
+      return { ok: false, status: 400, message };
+    }
     let newRow: DatabaseRow | null = null;
     const result = await runMutation(async () => {
       newRow = await api<DatabaseRow>(`/databases/${database.id}/rows`, {
         method: "POST",
         body: {
-          title: t("database.untitledRow"),
+          title: check.title,
           values: initialValues,
           expected_db_rev: latestRef.current.rev,
+          create_page: true,
         },
       });
       if (newRow?.id) latestRef.current.rows.set(newRow.id, newRow);
     });
-    if (result.ok && newRow)
+    if (result.ok && newRow) {
       setCreatedRow({ id: (newRow as DatabaseRow).id, title: (newRow as DatabaseRow).title });
+      if ((newRow as DatabaseRow).note_id && isWorkspaceOriginCurrent(refreshOrigin)) {
+        void onRefreshNotes(refreshOrigin).catch(() => {});
+      }
+    }
+    return result;
   }
 
   async function duplicateRow(row: DatabaseRow) {
     if (!canEdit) return;
-    await runMutation(async () => {
-      const created = await api<DatabaseRow>(`/databases/${database.id}/rows/${row.id}/duplicate`, {
+    const refreshOrigin = { workspaceId, clearEpoch };
+    const latest = resolveRow(row.id) ?? row;
+    const check = titleValidation(latest.title);
+    if (!check.ok) {
+      const message = titleErrorFor(latest.title) ?? t("database.titleInvalidEmpty");
+      setSaveState({ state: "rejected", message });
+      return;
+    }
+    let createdRow: DatabaseRow | null = null;
+    const result = await runMutation(async () => {
+      createdRow = await api<DatabaseRow>(`/databases/${database.id}/rows/${row.id}/duplicate`, {
         method: "POST",
         body: {
-          expected_rev: resolveRow(row.id)?.rev ?? row.rev,
+          expected_rev: latest.rev,
           expected_db_rev: latestRef.current.rev,
+          create_page: true,
         },
       });
-      if (created?.id) latestRef.current.rows.set(created.id, created);
+      if (createdRow?.id) latestRef.current.rows.set(createdRow.id, createdRow);
     });
+    if (
+      result.ok &&
+      createdRow &&
+      (createdRow as DatabaseRow).note_id &&
+      isWorkspaceOriginCurrent(refreshOrigin)
+    ) {
+      void onRefreshNotes(refreshOrigin).catch(() => {});
+    }
   }
 
   async function deleteRow(rowId: string) {
@@ -2687,38 +3084,29 @@ export function DatabaseView({
     : null;
   const inspectorRow = liveInspectorRow ?? inspectorSnapshot;
   const effectiveInspectorRow = inspectorRow;
+  const showSaveState =
+    saveState.state !== "idle" &&
+    (!saveState.pageRowId || !inspectorRowId || saveState.pageRowId === inspectorRowId);
 
   function openInspector(row: DatabaseRow) {
     setInspectorRowId(row.id);
     setInspectorSnapshot(row);
     setInspectorTitle(row.title);
-    setLinkWarning(null);
-    setCreatePageError(null);
   }
   function closeInspector() {
     setInspectorRowId(null);
     setInspectorSnapshot(null);
-    setLinkWarning(null);
-    setCreatePageError(null);
   }
   useEffect(() => {
     if (inspectorRow) setInspectorTitle(inspectorRow.title);
   }, [inspectorRow?.id]);
 
   const titleCheck = titleValidation(inspectorTitle);
-  const titleErrorMessage = !titleCheck.ok
-    ? titleCheck.reason === "empty"
-      ? t("database.titleInvalidEmpty")
-      : titleCheck.reason === "length"
-        ? t("database.titleInvalidLength")
-        : titleCheck.reason === "path"
-          ? t("database.titleInvalidPath")
-          : t("database.titleInvalidControl")
-    : null;
+  const titleErrorMessage = titleErrorFor(inspectorTitle);
 
   const getLinkStatus = (row: DatabaseRow): "available" | "unavailable" | "none" => {
     const explicit = linkStatus[row.id];
-    if (explicit) return explicit;
+    if (explicit) return explicit === "unavailable" ? explicit : "available";
     return row.note_id ? "available" : "none";
   };
 
@@ -2733,30 +3121,135 @@ export function DatabaseView({
     return results.every(Boolean);
   }
 
+  function reportPageFailure(row: DatabaseRow, message: string, warning = false) {
+    setPageFeedback({ rowId: row.id, message, warning });
+    const title = resolveRow(row.id)?.title ?? row.title;
+    setSaveState({ state: "rejected", pageRowId: row.id, message: `${title} — ${message}` });
+  }
+
+  async function openLinkedPage(row: DatabaseRow) {
+    if (openPageBusy || createPageBusy) return;
+    setPageFeedback(null);
+    if (saveState.pageRowId) setSaveState({ state: "idle" });
+    if (conflict !== null) {
+      setPageFeedback({ rowId: row.id, message: t("database.conflictDescription") });
+      return;
+    }
+    if (getLinkStatus(row) === "unavailable") {
+      setPageFeedback({
+        rowId: row.id,
+        message: t("database.linkedPageUnavailable"),
+        warning: true,
+      });
+      return;
+    }
+    const origin = captureRowPageOrigin(() => conflictRef.current !== null);
+    setOpenPageBusy(true);
+    try {
+      const flushed = await flushPendingForRow(row.id);
+      if (!isRowPageOriginCurrent(origin)) return;
+      if (!flushed) {
+        setPageFeedback({ rowId: row.id, message: t("database.pendingEditsBlocked") });
+        return;
+      }
+      const settled = await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
+      let failedMessage: string | null = null;
+      for (const result of settled) {
+        if (result.status === "rejected") {
+          failedMessage = dbErrorText(result.reason);
+        } else {
+          const value = result.value;
+          if (
+            value &&
+            typeof value === "object" &&
+            "ok" in value &&
+            (value as { ok?: unknown }).ok === false
+          ) {
+            failedMessage = (value as { message?: string }).message || t("errors.requestFailed");
+          }
+        }
+      }
+      if (failedMessage) {
+        setPageFeedback({ rowId: row.id, message: failedMessage });
+        return;
+      }
+      const latest = resolveRow(row.id) ?? row;
+      const link = linkStatus[row.id];
+      const noteId =
+        latest.note_id ?? row.note_id ?? (link && link !== "unavailable" ? link.noteId : null);
+      if (!noteId) {
+        setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
+        setPageFeedback({
+          rowId: row.id,
+          message: t("database.linkedPageUnavailable"),
+          warning: true,
+        });
+        return;
+      }
+      await onOpenRowPage(noteId, origin);
+    } catch (error) {
+      if (!isRowPageOriginCurrent(origin)) return;
+      reportPageFailure(row, dbErrorText(error));
+    } finally {
+      setOpenPageBusy(false);
+    }
+  }
+
   async function createLinkedPage(row: DatabaseRow) {
     if (!canEdit) return;
+    setPageFeedback(null);
+    if (saveState.pageRowId) setSaveState({ state: "idle" });
     if (conflict !== null) {
-      setCreatePageError(t("database.conflictDescription"));
+      setPageFeedback({ rowId: row.id, message: t("database.conflictDescription") });
       return;
     }
     const check = titleValidation(inspectorTitle);
     if (!check.ok) {
-      setCreatePageError(titleErrorMessage);
+      setPageFeedback({
+        rowId: row.id,
+        message: titleErrorMessage ?? t("database.titleInvalidEmpty"),
+      });
       return;
     }
+    const origin = captureRowPageOrigin(() => conflictRef.current !== null);
+    let pageLinked = false;
     setCreatePageBusy(true);
-    setCreatePageError(null);
-    setLinkWarning(null);
     try {
       const flushed = await flushPendingForRow(row.id);
-      if (flushed) await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
       if (!flushed) {
-        setCreatePageError(t("database.pendingEditsBlocked"));
+        setPageFeedback({ rowId: row.id, message: t("database.pendingEditsBlocked") });
+        return;
+      }
+      const settled = await Promise.allSettled([...inflightRef.current]);
+      if (!isRowPageOriginCurrent(origin)) return;
+      let failedMessage: string | null = null;
+      for (const result of settled) {
+        if (result.status === "rejected") {
+          failedMessage = dbErrorText(result.reason);
+        } else {
+          const value = result.value;
+          if (
+            value &&
+            typeof value === "object" &&
+            "ok" in value &&
+            (value as { ok?: unknown }).ok === false
+          ) {
+            failedMessage = (value as { message?: string }).message || t("errors.requestFailed");
+          }
+        }
+      }
+      if (failedMessage) {
+        setPageFeedback({ rowId: row.id, message: failedMessage });
         return;
       }
       const latest = resolveRow(row.id) ?? row;
       if (!titleValidation(latest.title).ok) {
-        setCreatePageError(titleErrorMessage ?? t("database.titleInvalidEmpty"));
+        setPageFeedback({
+          rowId: row.id,
+          message: titleErrorMessage ?? t("database.titleInvalidEmpty"),
+        });
         return;
       }
       setSaveState({ state: "saving", message: t("database.savingState") });
@@ -2770,28 +3263,34 @@ export function DatabaseView({
           },
         },
       );
-      setLinkStatus((prev) => ({ ...prev, [row.id]: "available" }));
+      if (!isRowPageOriginCurrent(origin)) return;
+      pageLinked = true;
+      setLinkStatus((prev) => ({ ...prev, [row.id]: { noteId: res.note_id } }));
       try {
         const fresh = await onReload(database.id, detail.page);
         if (fresh) applyFresh(fresh);
       } catch {}
+      if (!isRowPageOriginCurrent(origin)) return;
       setSaveState({ state: "saved", message: t("common.saved") });
-      await onOpenRowPage(res.note_id);
-      setCreatePageBusy(false);
+      await onOpenRowPage(res.note_id, origin);
     } catch (error) {
-      setCreatePageBusy(false);
+      if (!isRowPageOriginCurrent(origin)) return;
+      if (pageLinked) {
+        reportPageFailure(row, t("database.linkedPageOpenFailed", { message: dbErrorText(error) }));
+        return;
+      }
       const raw = rawError(error);
       if (errorStatus(error) === 409 && raw === "linked_page_unavailable") {
         setLinkStatus((prev) => ({ ...prev, [row.id]: "unavailable" }));
-        setLinkWarning(t("database.linkedPageUnavailable"));
-        setSaveState({ state: "rejected", message: t("database.linkedPageUnavailable") });
+        reportPageFailure(row, t("database.linkedPageUnavailable"), true);
       } else if (isConflict(error)) {
         handleConflict(error);
-        setCreatePageError(dbErrorText(error));
+        setPageFeedback({ rowId: row.id, message: dbErrorText(error) });
       } else {
-        setCreatePageError(dbErrorText(error));
-        setSaveState({ state: "rejected", message: dbErrorText(error) });
+        reportPageFailure(row, dbErrorText(error));
       }
+    } finally {
+      setCreatePageBusy(false);
     }
   }
 
@@ -3093,10 +3592,20 @@ export function DatabaseView({
     return properties.filter((p) => visible.has(p.id));
   }, [activeView, properties]);
 
-  const boardColumns = useMemo(() => {
+  const boardColumns = useMemo<BoardColumn[]>(() => {
     if (!boardGroupProp) return [];
     const rowsForBoard = liveRows;
-    const totals: DatabaseGroupTotal[] = queryResult?.group_totals ?? [];
+    const totals: DatabaseGroupTotal[] = (queryResult?.group_totals ?? []).map((g) => ({ ...g }));
+    // Keep paginated lane totals in step with moves overlaid on this query.
+    for (const [index, row] of rowsForBoard.entries()) {
+      const before = snapshots[index].values[boardGroupProp.id] ?? null;
+      const after = row.values[boardGroupProp.id] ?? null;
+      if (before === after) continue;
+      const source = totals.find((g) => g.key === before);
+      const target = totals.find((g) => g.key === after);
+      if (source) source.count--;
+      if (target) target.count++;
+    }
     if (boardGroupProp.type === "checkbox") {
       const columns = [
         {
@@ -3139,14 +3648,7 @@ export function DatabaseView({
         unknownKeys.add(total.key);
       }
     }
-    const columns: {
-      key: string | null;
-      label: string;
-      color: DatabaseOptionColor;
-      unknown: boolean;
-      items: DatabaseRow[];
-      total: number;
-    }[] = (boardGroupProp.options || []).map((o) => ({
+    const columns: BoardColumn[] = (boardGroupProp.options || []).map((o) => ({
       key: o.value,
       label: o.value,
       color: o.color,
@@ -3183,7 +3685,7 @@ export function DatabaseView({
       });
     }
     return columns;
-  }, [boardGroupProp, liveRows, queryResult?.group_totals, t]);
+  }, [boardGroupProp, liveRows, snapshots, queryResult?.group_totals, t]);
 
   const calendarRowsByDate = useMemo(() => {
     const map = new Map<string, DatabaseRow[]>();
@@ -3199,8 +3701,27 @@ export function DatabaseView({
     return { map, undated: undatedRows };
   }, [calendarDateProp, liveRows, undatedRows]);
 
-  const showEmpty = queryState === "ready" && matchedCount === 0 && rowCount === 0 && !hasCriteria;
-  const showNoMatch = queryState === "ready" && matchedCount === 0 && (rowCount > 0 || hasCriteria);
+  const hasBoardLanes = activeKind === "board" && Boolean(boardGroupProp);
+  const showEmpty =
+    queryState === "ready" &&
+    matchedCount === 0 &&
+    rowCount === 0 &&
+    !hasCriteria &&
+    !hasBoardLanes;
+  const emptyTitle =
+    activeKind === "table"
+      ? t("database.emptyTable")
+      : activeKind === "gallery"
+        ? t("database.emptyGallery")
+        : t("database.emptyRows");
+  const emptyHint =
+    activeKind === "table"
+      ? t("database.emptyTableHint")
+      : activeKind === "gallery"
+        ? t("database.emptyGalleryHint")
+        : t("database.emptyRowsHint");
+  const showNoMatch =
+    queryState === "ready" && matchedCount === 0 && (rowCount > 0 || hasCriteria) && !hasBoardLanes;
   const showLoading = queryState === "loading" && !queryResult;
   const showError = queryState === "error";
   const displayReady = queryState === "ready" || (queryState === "loading" && queryResult !== null);
@@ -3458,19 +3979,85 @@ export function DatabaseView({
     );
   }
 
-  function renderRowCardProps(row: DatabaseRow, excludeId?: string) {
-    return visibleProps
-      .filter((p) => p.id !== excludeId)
-      .filter(
-        (p) =>
-          row.values[p.id] !== undefined && row.values[p.id] !== null && row.values[p.id] !== "",
-      )
-      .slice(0, 4)
-      .map((p) => (
-        <span key={p.id} className="db-card-prop">
+  function renderRowCardProps(row: DatabaseRow, labelled = false) {
+    const entries = visibleProps.filter((p) => {
+      if (labelled && p.type === "checkbox") return true;
+      const value = row.values[p.id];
+      if (value === undefined || value === null || value === "") return false;
+      if (Array.isArray(value) && value.length === 0) return false;
+      return true;
+    });
+    const shown = labelled ? entries : entries.slice(0, 4);
+    return shown.map((p) => {
+      const isGroupingCheckbox =
+        labelled && boardGroupProp?.type === "checkbox" && p.id === boardGroupProp.id;
+      if (labelled && p.type === "checkbox" && canEdit) {
+        if (isGroupingCheckbox) {
+          const raw = row.values[p.id];
+          const isUnset = raw === undefined || raw === null;
+          const isChecked = raw === true;
+          const busy = conflict !== null || pendingCells.has(`${row.id}:${p.id}`);
+          return (
+            <span key={p.id} className="db-card-prop" data-prop={p.id}>
+              <span className="db-field-caption">{p.name}: </span>
+              <span
+                className="db-card-prop-control"
+                onClick={(e) => e.stopPropagation()}
+                onPointerDown={(e) => e.stopPropagation()}
+                onDragStart={(e) => e.stopPropagation()}
+              >
+                <input
+                  type="checkbox"
+                  aria-label={p.name}
+                  aria-checked={isUnset ? "mixed" : isChecked}
+                  data-unset={isUnset ? "true" : "false"}
+                  ref={(el) => {
+                    if (el) el.indeterminate = isUnset;
+                  }}
+                  checked={isChecked}
+                  disabled={busy}
+                  onChange={(e) => {
+                    void moveBoardRow(row, e.target.checked);
+                  }}
+                />
+              </span>
+            </span>
+          );
+        }
+        return (
+          <span key={p.id} className="db-card-prop" data-prop={p.id}>
+            <span className="db-field-caption">{p.name}: </span>
+            <span
+              className="db-card-prop-control"
+              onClick={(e) => e.stopPropagation()}
+              onPointerDown={(e) => e.stopPropagation()}
+              onDragStart={(e) => e.stopPropagation()}
+            >
+              <CellEditor
+                row={row}
+                prop={p}
+                canEdit={canEdit}
+                hasConflict={conflict !== null}
+                resetToken={resetToken}
+                pending={pendingCells.has(`${row.id}:${p.id}`)}
+                acknowledgedCell={acknowledgedCells.get(`${row.id}:${p.id}`) ?? null}
+                getOriginRev={walkRowAckChain}
+                getOriginDbRev={() => database.rev}
+                onCommit={updateCell}
+                onQueueDelta={updateEditorQueueCount}
+                onRowAckSubscribe={subscribeRowAck}
+              />
+            </span>
+          </span>
+        );
+      }
+      return (
+        <span key={p.id} className="db-card-prop" data-prop={p.id}>
+          {labelled && <span className="db-field-caption">{p.name}: </span>}
           <PropValueDisplay prop={p} value={row.values[p.id]} />
         </span>
-      ));
+      );
+    });
   }
 
   return (
@@ -3576,7 +4163,7 @@ export function DatabaseView({
                   <Icon name="more" />
                 </Menu.Trigger>
                 <Menu.Portal>
-                  <Menu.Content className="pop" align="end" sideOffset={4}>
+                  <Menu.Content className="pop db-header-menu" align="end" sideOffset={4}>
                     <Menu.Item className="it" onSelect={() => setPropManagerOpen(true)}>
                       {t("database.manageProperties")}
                     </Menu.Item>
@@ -3598,7 +4185,7 @@ export function DatabaseView({
         </div>
         {database.description && <p className="db-description">{database.description}</p>}
         {!canEdit && <p className="db-readonly-notice">{t("database.readOnlyNotice")}</p>}
-        {(saveState.state !== "idle" || conflict) && (
+        {(showSaveState || conflict) && (
           <div className="db-status-bar">
             <div
               className={`db-save-state ${conflict ? "rejected" : saveState.state}`}
@@ -3656,6 +4243,7 @@ export function DatabaseView({
                 type="button"
                 className="btn pri"
                 onClick={() => {
+                  conflictRef.current = null;
                   setConflict(null);
                   rowAckChainRef.current.clear();
                   viewsBaseRevRef.current = null;
@@ -3686,6 +4274,7 @@ export function DatabaseView({
                 type="button"
                 className="btn line"
                 onClick={() => {
+                  conflictRef.current = null;
                   setConflict(null);
                   rowAckChainRef.current.clear();
                   viewsBaseRevRef.current = null;
@@ -3706,7 +4295,7 @@ export function DatabaseView({
         )}
         <div className="db-toolbar db-view-toolbar">
           <Tabs.List className="db-view-tabs" aria-label={t("database.viewsLabel")}>
-            {views.map((view) => (
+            {tabViews.map((view) => (
               <Tabs.Trigger
                 key={view.id}
                 value={view.id}
@@ -3732,7 +4321,7 @@ export function DatabaseView({
                   {t("database.viewActions")} ▾
                 </Menu.Trigger>
                 <Menu.Portal>
-                  <Menu.Content className="pop" align="end" sideOffset={4}>
+                  <Menu.Content className="pop db-view-menu" align="end" sideOffset={4}>
                     <Menu.Item className="it" onSelect={openNewViewDialog}>
                       {t("database.saveAsNewView")}
                     </Menu.Item>
@@ -4148,8 +4737,8 @@ export function DatabaseView({
           )}
           {showEmpty && (
             <div className="db-state db-state-empty">
-              <b>{t("database.emptyRows")}</b>
-              <span>{t("database.emptyRowsHint")}</span>
+              <b>{emptyTitle}</b>
+              <span>{emptyHint}</span>
               {canEdit ? (
                 <button type="button" className="btn pri" onClick={() => void addRow({})}>
                   + {t("database.newRow")}
@@ -4258,6 +4847,8 @@ export function DatabaseView({
                               canEdit={canEdit}
                               hasConflict={conflict !== null}
                               resetToken={resetToken}
+                              pending={pendingCells.has(`${row.id}:${p.id}`)}
+                              acknowledgedCell={acknowledgedCells.get(`${row.id}:${p.id}`) ?? null}
                               getOriginRev={walkRowAckChain}
                               getOriginDbRev={() => database.rev}
                               onCommit={updateCell}
@@ -4335,18 +4926,27 @@ export function DatabaseView({
                         col.unknown ? "unknown" : col.key === null ? "empty" : String(col.key)
                       }
                       onDragOver={(e) => {
-                        if (!canEdit || col.unknown || !boardGroupProp) return;
+                        if (!canEdit || col.unknown || !boardGroupProp || conflict !== null) return;
+                        if (!Array.from(e.dataTransfer.types || []).includes(BOARD_DRAG_TYPE))
+                          return;
                         e.preventDefault();
+                        e.dataTransfer.dropEffect = "move";
                       }}
                       onDrop={(e) => {
-                        if (!canEdit || col.unknown || !boardGroupProp) return;
+                        if (!canEdit || col.unknown || !boardGroupProp || conflict !== null) return;
+                        if (!Array.from(e.dataTransfer.types || []).includes(BOARD_DRAG_TYPE))
+                          return;
                         e.preventDefault();
-                        const rowId = e.dataTransfer.getData("text/plain");
-                        if (!rowId) return;
-                        let value: unknown = col.key;
-                        if (boardGroupProp.type === "select") value = col.key;
-                        else if (boardGroupProp.type === "checkbox") value = col.key;
-                        void performRowPatch(rowId, { values: { [boardGroupProp.id]: value } });
+                        const rowId = e.dataTransfer.getData(BOARD_DRAG_TYPE);
+                        const drag = boardDragRef.current;
+                        boardDragRef.current = null;
+                        if (!rowId || !drag || drag.rowId !== rowId) return;
+                        const row = liveRows.find((r) => r.id === rowId);
+                        if (!row) return;
+                        void moveBoardRow(row, col.key, {
+                          expectedRev: drag.rowRev,
+                          expectedDbRev: drag.dbRev,
+                        });
                       }}
                     >
                       <header className="db-board-col-head">
@@ -4361,40 +4961,162 @@ export function DatabaseView({
                         </span>
                       </header>
                       <div className="db-board-cards">
-                        {col.items.map((row) => (
-                          <article
-                            key={row.id}
-                            className="db-card"
-                            role="button"
-                            tabIndex={0}
-                            draggable={canEdit}
-                            data-row-id={row.id}
-                            onDragStart={(e) => e.dataTransfer.setData("text/plain", row.id)}
-                            onKeyDown={(e) => openRowOnKey(e, row)}
-                            onClick={() => openInspector(row)}
-                          >
-                            <div className="db-card-title-row">
-                              <span className="db-card-title">
-                                <ContentIcon value={databaseIcon(row.icon)} />
-                                <b>{row.title}</b>
-                              </span>
-                              <RowMenu {...rowMenuProps(row)} />
-                            </div>
-                            <div className="db-card-props">
-                              {renderRowCardProps(row, boardGroupProp.id)}
-                            </div>
-                          </article>
-                        ))}
+                        {col.items.map((row) => {
+                          const groupRaw = row.values[boardGroupProp.id];
+                          const currentLane =
+                            boardGroupProp.type === "checkbox"
+                              ? typeof groupRaw === "boolean"
+                                ? groupRaw
+                                  ? "true"
+                                  : "false"
+                                : ""
+                              : typeof groupRaw === "string"
+                                ? groupRaw
+                                : "";
+                          const laneOptions = boardColumns
+                            .filter((lane) => !lane.unknown)
+                            .map((lane) => ({
+                              value:
+                                lane.key === null
+                                  ? ""
+                                  : boardGroupProp.type === "checkbox"
+                                    ? lane.key === true
+                                      ? "true"
+                                      : "false"
+                                    : String(lane.key),
+                              label: lane.label,
+                            }));
+                          const hasCurrentLane = laneOptions.some(
+                            (option) => option.value === currentLane,
+                          );
+                          return (
+                            <article
+                              key={row.id}
+                              className="db-card"
+                              draggable={canEdit && conflict === null}
+                              data-row-id={row.id}
+                              onDragStart={(e) => {
+                                if (!canEdit || conflict !== null) {
+                                  e.preventDefault();
+                                  return;
+                                }
+                                e.dataTransfer.effectAllowed = "move";
+                                e.dataTransfer.setData(BOARD_DRAG_TYPE, row.id);
+                                boardDragRef.current = {
+                                  rowId: row.id,
+                                  rowRev: row.rev,
+                                  dbRev: database.rev,
+                                };
+                              }}
+                              onDragEnd={() => {
+                                boardDragRef.current = null;
+                              }}
+                              onClick={() => openInspector(row)}
+                            >
+                              <div className="db-card-title-row">
+                                {row.note_id ? (
+                                  <a
+                                    className="db-card-title"
+                                    href={`/?workspace=${encodeURIComponent(workspaceId)}&note=${encodeURIComponent(row.note_id)}`}
+                                    draggable={false}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      if (
+                                        e.metaKey ||
+                                        e.ctrlKey ||
+                                        e.shiftKey ||
+                                        e.altKey ||
+                                        e.button !== 0
+                                      ) {
+                                        return;
+                                      }
+                                      e.preventDefault();
+                                      void openLinkedPage(row);
+                                    }}
+                                    onDragStart={(e) => e.stopPropagation()}
+                                  >
+                                    <ContentIcon value={databaseIcon(row.icon)} />
+                                    <b>{row.title}</b>
+                                  </a>
+                                ) : (
+                                  <span className="db-card-title">
+                                    <ContentIcon value={databaseIcon(row.icon)} />
+                                    <b>{row.title}</b>
+                                  </span>
+                                )}
+                                <div
+                                  className="db-row-actions"
+                                  onDragStart={(e) => e.stopPropagation()}
+                                >
+                                  <button
+                                    type="button"
+                                    className="db-row-open-btn db-card-details-btn"
+                                    aria-label={t("database.openInspector")}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      openInspector(row);
+                                    }}
+                                    onPointerDown={(e) => e.stopPropagation()}
+                                    onDragStart={(e) => e.stopPropagation()}
+                                  >
+                                    <Icon name="open" />
+                                  </button>
+                                  <RowMenu {...rowMenuProps(row)} />
+                                </div>
+                              </div>
+                              <div className="db-card-props">{renderRowCardProps(row, true)}</div>
+                              {canEdit && (
+                                <select
+                                  className="field db-card-move"
+                                  aria-label={t("database.moveToColumn")}
+                                  value={currentLane}
+                                  disabled={
+                                    conflict !== null ||
+                                    pendingCells.has(`${row.id}:${boardGroupProp.id}`)
+                                  }
+                                  draggable={false}
+                                  onClick={(e) => e.stopPropagation()}
+                                  onPointerDown={(e) => e.stopPropagation()}
+                                  onDragStart={(e) => e.stopPropagation()}
+                                  onChange={(e) => {
+                                    const value = e.target.value;
+                                    let next: string | boolean | null = null;
+                                    if (value !== "") {
+                                      next =
+                                        boardGroupProp.type === "checkbox"
+                                          ? value === "true"
+                                          : value;
+                                    }
+                                    void moveBoardRow(row, next);
+                                  }}
+                                >
+                                  {!hasCurrentLane && currentLane !== "" && (
+                                    <option value={currentLane} disabled>
+                                      {String(groupRaw)}
+                                    </option>
+                                  )}
+                                  {laneOptions.map((option) => (
+                                    <option key={option.value} value={option.value}>
+                                      {option.label}
+                                    </option>
+                                  ))}
+                                </select>
+                              )}
+                            </article>
+                          );
+                        })}
                         {canEdit && !col.unknown && (
-                          <button
-                            type="button"
-                            className="db-board-add"
-                            onClick={() =>
-                              void addRow(col.key === null ? {} : { [boardGroupProp.id]: col.key })
+                          <BoardQuickAdd
+                            key={`quick-${col.key === null ? "__empty__" : `${typeof col.key}-${String(col.key)}`}`}
+                            label={col.label}
+                            disabled={conflict !== null}
+                            onAdd={(title) =>
+                              addRow(
+                                col.key === null ? {} : { [boardGroupProp.id]: col.key },
+                                title,
+                              )
                             }
-                          >
-                            + {t("database.newRow")}
-                          </button>
+                          />
                         )}
                       </div>
                     </section>
@@ -4754,6 +5476,10 @@ export function DatabaseView({
                           canEdit={canEdit}
                           hasConflict={conflict !== null}
                           resetToken={resetToken}
+                          pending={pendingCells.has(`${effectiveInspectorRow.id}:${prop.id}`)}
+                          acknowledgedCell={
+                            acknowledgedCells.get(`${effectiveInspectorRow.id}:${prop.id}`) ?? null
+                          }
                           getOriginRev={walkRowAckChain}
                           getOriginDbRev={() => database.rev}
                           onCommit={updateCell}
@@ -4787,44 +5513,46 @@ export function DatabaseView({
                           : t("database.linkNone")}
                     </b>
                   </div>
-                  {getLinkStatus(effectiveInspectorRow) === "available" &&
-                    effectiveInspectorRow.note_id && (
-                      <button
-                        type="button"
-                        className="btn pri"
-                        onClick={() => void onOpenRowPage(effectiveInspectorRow.note_id!)}
-                      >
-                        {t("database.openLinkedPage")}
-                      </button>
-                    )}
-                  {canEdit && getLinkStatus(effectiveInspectorRow) !== "available" && (
-                    <>
-                      <button
-                        type="button"
-                        className="btn line db-create-page-btn"
-                        disabled={!titleCheck.ok || createPageBusy || conflict !== null}
-                        onClick={() => void createLinkedPage(effectiveInspectorRow)}
-                      >
-                        {t("database.createWikiPage")}
-                      </button>
-                      <span className="db-create-page-hint">
-                        {t("database.createWikiPageHint")}
-                      </span>
-                      {titleErrorMessage && (
-                        <span className="db-title-warning" role="alert">
-                          {titleErrorMessage}
+                  {getLinkStatus(effectiveInspectorRow) === "available" && (
+                    <button
+                      type="button"
+                      className="btn pri"
+                      disabled={openPageBusy || createPageBusy || conflict !== null}
+                      onClick={() => void openLinkedPage(effectiveInspectorRow)}
+                    >
+                      {t("database.openLinkedPage")}
+                    </button>
+                  )}
+                  {canEdit &&
+                    !effectiveInspectorRow.note_id &&
+                    getLinkStatus(effectiveInspectorRow) === "none" && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn line db-create-page-btn"
+                          disabled={
+                            !titleCheck.ok || createPageBusy || openPageBusy || conflict !== null
+                          }
+                          onClick={() => void createLinkedPage(effectiveInspectorRow)}
+                        >
+                          {t("database.createWikiPage")}
+                        </button>
+                        <span className="db-create-page-hint">
+                          {t("database.createWikiPageHint")}
                         </span>
-                      )}
-                    </>
-                  )}
-                  {linkWarning && (
-                    <div className="db-link-warning" role="alert">
-                      {linkWarning}
-                    </div>
-                  )}
-                  {createPageError && (
-                    <div className="db-inline-error" role="alert">
-                      {createPageError}
+                        {titleErrorMessage && (
+                          <span className="db-title-warning" role="alert">
+                            {titleErrorMessage}
+                          </span>
+                        )}
+                      </>
+                    )}
+                  {pageFeedback?.rowId === effectiveInspectorRow.id && (
+                    <div
+                      className={pageFeedback.warning ? "db-link-warning" : "db-inline-error"}
+                      role="alert"
+                    >
+                      {pageFeedback.message}
                     </div>
                   )}
                 </div>

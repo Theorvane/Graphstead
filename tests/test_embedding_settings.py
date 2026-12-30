@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException
 from psycopg.errors import CheckViolation
 
 from app import embedding_api, workspace_api
+from app.infra import embedding_provider as provider
 from app.access import AccessScope
 from app.domain.access import Principal
 from app.llm.embedding_config import (
@@ -102,12 +103,49 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
             'provider': 'iamrouter',
             'base_url': 'https://router.invalid/v1',
             'model': 'synthetic-embedding-model',
-            'dimension': 1024,
+            'dimension': 384,
             'api_key': 'synthetic-secret-api-key',
             'allow_loopback': False,
         }
         body.update(changes)
         return body
+
+    def approve(self, *, base_url='https://router.invalid/v1', provider_name='iamrouter',
+                model='synthetic-embedding-model', approved=True, revoked=False,
+                expires_seconds=86400, requests_per_minute=60, bytes_per_day=1048576,
+                tokenizer_sha256='a' * 64, approval_id=None):
+        import uuid as _uuid
+        from datetime import datetime, timedelta, timezone as _tz
+        aid = approval_id or str(_uuid.uuid4())
+        destination = base_url.rstrip('/') + '/embeddings'
+        expires = datetime.now(_tz.utc) + timedelta(seconds=expires_seconds)
+        with self.db() as c:
+            c.execute(
+                '''INSERT INTO embedding_approvals(
+                     id,destination_url,provider,model,tokenizer_sha256,policy_version,
+                     approved,expires_at,revoked_at,requests_per_minute,bytes_per_day
+                   ) VALUES(%s,%s,%s,%s,%s,1,%s,%s,%s,%s,%s)
+                   ON CONFLICT(destination_url) DO UPDATE SET
+                     provider=excluded.provider, model=excluded.model,
+                     tokenizer_sha256=excluded.tokenizer_sha256,
+                     approved=excluded.approved, expires_at=excluded.expires_at,
+                     revoked_at=excluded.revoked_at,
+                     requests_per_minute=excluded.requests_per_minute,
+                     bytes_per_day=excluded.bytes_per_day
+                   RETURNING id''',
+                (aid, destination, provider_name, model, tokenizer_sha256,
+                 approved, expires, datetime.now(_tz.utc) if revoked else None,
+                 requests_per_minute, bytes_per_day),
+            ).fetchone()
+        with self.db() as c:
+            row = c.execute('SELECT id FROM embedding_approvals WHERE destination_url=%s', (destination,)).fetchone()
+            return str(row['id'])
+
+    def configured_fingerprint(self):
+        with self.db() as c:
+            row, config = embedding_api._settings_state(c, DEFAULT)
+            from app.llm.embedding_config import embedding_generation_fingerprint
+            return embedding_generation_fingerprint(config)
 
     def test_migration_34_fresh_upgrade_trigger_and_idempotence(self):
         with self.db() as c:
@@ -183,7 +221,12 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(result['base_url_host'], '')
         self.assertFalse(result['requires_generation_cutover'])
         self.assertFalse(result['live_http_enabled'])
-        self.assertEqual(result['live_http_enabled'], LIVE_EMBEDDING_HTTP_ENABLED)
+        self.assertEqual(result['live_http_enabled'], provider.external_http_enabled())
+        with patch.dict(os.environ, {'LIVE_EMBEDDING_HTTP_ENABLED': '1'}):
+            self.assertTrue(provider.external_http_enabled())
+        for value in ('', '0', 'true', 'yes', ' 1', '1 '):
+            with patch.dict(os.environ, {'LIVE_EMBEDDING_HTTP_ENABLED': value}):
+                self.assertFalse(provider.external_http_enabled())
         self.assertIsNone(self.row())
 
         for scope in (self.viewer, self.editor):
@@ -210,6 +253,8 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
         self.assertIsNone(self.row())
 
         cases = [
+            ({'dimension': 1024}, 'embedding_dimension_invalid'),
+            ({'dimension': 1536}, 'embedding_dimension_invalid'),
             ({'model': ''}, 'embedding_model_invalid'),
             ({'model': 'bad model'}, 'embedding_model_invalid'),
             ({'provider': 'minilm'}, 'embedding_provider_invalid'),
@@ -217,6 +262,7 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
             ({'dimension': 0}, 'embedding_dimension_invalid'),
             ({'dimension': 16385}, 'embedding_dimension_invalid'),
             ({'dimension': True}, 'embedding_dimension_invalid'),
+            ({'allow_loopback': True}, 'embedding_endpoint_blocked'),
             ({'base_url': 'http://router.invalid/v1'}, 'embedding_base_url_invalid'),
             ({'base_url': 'https://user:pass@router.invalid/v1'}, 'embedding_base_url_invalid'),
             ({'base_url': 'https://router.invalid/v1?key=secret'}, 'embedding_base_url_invalid'),
@@ -239,26 +285,47 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
                 self.assertEqual(caught.exception.detail, detail)
                 self.assertIsNone(self.row())
 
-        # Explicit 384 is valid, as its own model/dimension descriptor.
+        # No operator-provisioned approval means no save and no auto-approval.
+        with self.assertRaises(HTTPException) as caught:
+            self.put(self.external_body(dimension=384, model='embed-384'))
+        self.assertEqual(caught.exception.detail, 'embedding_approval_required')
+        self.assertIsNone(self.row())
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM embedding_approvals').fetchone()['n'], 0)
+
+        # Unapproved, revoked and expired approvals are rejected without mutation.
+        for kwargs, detail in (
+            ({'approved': False}, 'embedding_approval_required'),
+            ({'revoked': True}, 'embedding_approval_required'),
+            ({'expires_seconds': -5}, 'embedding_approval_required'),
+            ({'model': 'other-model'}, 'embedding_approval_required'),
+        ):
+            with self.subTest(approval=kwargs):
+                self.approve(base_url='https://router.invalid/v1',
+                             model=kwargs.pop('model', 'embed-384'), **kwargs)
+                with self.assertRaises(HTTPException) as caught:
+                    self.put(self.external_body(dimension=384, model='embed-384'))
+                self.assertEqual(caught.exception.detail, detail)
+                self.assertIsNone(self.row())
+
+        approval_id = self.approve(base_url='https://router.invalid/v1', model='embed-384')
         saved = self.put(self.external_body(dimension=384, model='embed-384'))
         self.assertEqual((saved['backend'], saved['model'], saved['dimension']),
                          (EXTERNAL_BACKEND, 'embed-384', 384))
+        self.assertEqual(saved['approval_id'], approval_id)
+        self.assertEqual(saved['config_version'], 1)
         self.assertTrue(saved['api_key_present'])
         self.assertEqual(saved['api_key_version'], 1)
+        self.assertFalse(saved['allow_loopback'])
 
-        # Loopback requires the explicit owner opt-in and remains blocked for private ranges.
-        loopback = self.put(self.external_body(
-            base_url='https://localhost:8443/v1', model='embed-local', allow_loopback=True,
-        ))
-        self.assertTrue(loopback['allow_loopback'])
-        self.assertEqual(loopback['base_url_host'], 'localhost:8443')
+        # Explicit allow_loopback is rejected for provider execution.
         with self.assertRaises(HTTPException) as caught:
-            self.put(self.external_body(
-                base_url='https://10.0.0.8/v1', model='embed-local', allow_loopback=True,
-            ))
+            self.put(self.external_body(base_url='https://localhost:8443/v1',
+                                        model='embed-local', allow_loopback=True))
         self.assertEqual(caught.exception.detail, 'embedding_endpoint_blocked')
 
     def test_missing_encryption_key_503_without_mutation(self):
+        self.approve()
         saved = self.put(self.external_body())
         before = dict(self.row())
         with patch.dict(os.environ, {}, clear=False):
@@ -281,6 +348,7 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
         self.assertFalse(cleared['api_key_present'])
 
     def test_encrypted_storage_versioning_and_no_secret_leakage(self):
+        self.approve()
         plaintext = 'synthetic-super-secret-key-0123456789'
         stream = io.StringIO()
         handler = logging.StreamHandler(stream)
@@ -359,20 +427,24 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
         self.assertFalse(no_active['requires_generation_cutover'])
         self.assertEqual(no_active['compatibility_reason'], 'no_active_generation')
 
-        self.set_active_fingerprint('backend=external_api;model=synthetic-embedding-model;dimension=1024')
-        saved = self.put(self.external_body())
+        approval_id = self.approve()
+        saved = self.put(self.external_body(dimension=384))
+        descriptor = self.configured_fingerprint()
+        self.assertTrue(descriptor.startswith('external_api:v1:sha256:'))
+        self.assertNotIn('synthetic-secret-api-key', descriptor)
+        self.set_active_fingerprint(descriptor)
+        saved = self.get()
         self.assertTrue(saved['active_generation_compatible'])
         self.assertFalse(saved['requires_generation_cutover'])
         self.assertEqual(saved['compatibility_reason'], 'compatible')
+        self.approve(model='other-embedding-model')
         changed = self.put(self.external_body(model='other-embedding-model', api_key=None))
         self.assertFalse(changed['active_generation_compatible'])
         self.assertTrue(changed['requires_generation_cutover'])
         self.assertEqual(changed['compatibility_reason'], 'generation_switch_required')
-        dim_changed = self.put(self.external_body(model='synthetic-embedding-model', dimension=384, api_key=None))
-        self.assertFalse(dim_changed['active_generation_compatible'])
-        self.assertTrue(dim_changed['requires_generation_cutover'])
 
     def test_saved_key_reuse_requires_readable_custody_envelope(self):
+        self.approve()
         self.put(self.external_body())
         before_row = dict(self.row())
         before_access = self.access_version()
@@ -387,6 +459,7 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
             self.assertEqual(self.access_version(), before_access)
 
             # The documented previous-key path still permits reuse during rotation.
+            self.approve(model='previous-key-model')
             with patch.dict(os.environ, {PREVIOUS_MASTER_KEY_ENV: self.key}):
                 reused = self.put({**self.external_body(model='previous-key-model'), 'api_key': None})
             self.assertEqual(reused['model'], 'previous-key-model')
@@ -394,6 +467,7 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
             self.assertEqual(reused['api_key_present'], True)
 
             # Explicit replacement under the new current key and MiniLM recovery succeed.
+            self.approve(model='replacement-model')
             replaced = self.put(self.external_body(model='replacement-model', api_key='new-secret-key'))
             self.assertEqual(replaced['api_key_version'], 2)
             self.assertTrue(replaced['api_key_present'])
@@ -422,11 +496,37 @@ class EmbeddingSettingsSQL(fixture._KnowledgeDatabaseFixture):
         with patch.object(embedding_api, 'mutation', observing_mutation), \
                 patch.object(socket, 'socket', side_effect=AssertionError('network used')), \
                 patch.object(socket, 'getaddrinfo', side_effect=AssertionError('dns used')):
+            self.approve()
             saved = self.put(self.external_body())
             fetched = self.get()
         self.assertEqual(held_locks, [False])
         self.assertTrue(saved['api_key_present'])
         self.assertFalse(fetched['live_http_enabled'])
+
+
+    def test_tampered_saved_ciphertext_fails_closed_503_without_mutation(self):
+        # The retained-key PUT readability check is a custody-format check only:
+        # no HTTP, no inference, and unreadable/tampered ciphertext fails 503
+        # before any settings mutation or approval binding.
+        self.approve()
+        saved = self.put(self.external_body())
+        self.assertTrue(saved['api_key_present'])
+        with self.db() as c:
+            c.execute(
+                "UPDATE embedding_settings SET api_key_ciphertext=%s WHERE workspace_id=%s",
+                ('enc:v1:not-a-valid-fernet-token', DEFAULT),
+            )
+        tampered = dict(self.row())
+        before_access = self.access_version()
+        with patch.object(socket, 'socket', side_effect=AssertionError('network used')), \
+                patch.object(socket, 'getaddrinfo', side_effect=AssertionError('dns used')):
+            with self.assertRaises(HTTPException) as caught:
+                self.put({**self.external_body(), 'api_key': None})
+        self.assertEqual(caught.exception.status_code, 503)
+        self.assertEqual(caught.exception.detail, 'llm_credential_unreadable')
+        self.assertNotIn('fernet', str(caught.exception))
+        self.assertEqual(dict(self.row()), tampered)
+        self.assertEqual(self.access_version(), before_access)
 
 
 if __name__ == '__main__':

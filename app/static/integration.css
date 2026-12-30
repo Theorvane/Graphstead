@@ -29,9 +29,14 @@
 .raw-hint{font-size:11px;opacity:.8}
 .raw-actions{margin-left:auto;display:flex;gap:4px}
 .raw-action-btn{min-height:24px;padding:2px 8px;font-size:11px;border-radius:4px}
-.raw-textarea{display:block;width:100%;border:0;outline:0;background:transparent;font:.875rem/1.65 var(--mono);resize:vertical;padding:4px 0}
-.raw-code{margin:0!important;padding:4px 0!important;border:0!important;background:transparent!important;font:.875rem/1.65 var(--mono);white-space:pre-wrap}
-.raw-preview{cursor:text}
+.raw-textarea{display:block;width:100%;border:0;outline:0;background:transparent;color:var(--ink);font:.875rem/1.65 var(--mono);resize:vertical;padding:4px 0}
+.raw-code{margin:0!important;padding:4px 0!important;border:0!important;background:transparent!important;color:var(--ink);font:.875rem/1.65 var(--mono);white-space:pre-wrap}
+.raw-preview{cursor:text;margin-top:6px;padding-top:6px;border-top:1px solid var(--line)}
+.raw-preview>:first-child{margin-top:0}.raw-preview>:last-child{margin-bottom:0}
+.notion-canvas[data-readonly="true"]{cursor:default}
+.notion-canvas[data-readonly="true"] .rich-segment .milkdown .editor{min-height:0}
+.rich-segment .milkdown-code-block{background:var(--ground);border-color:var(--line)}
+.rich-segment .milkdown .milkdown-block-handle{color:var(--ink-2)}
 .blk .milkdown-slash-menu{max-width:min(360px,calc(100vw - 32px));z-index:30}
 .blk .milkdown-slash-menu .menu-groups{max-height:min(40dvh,320px);overflow:auto}
 @media(max-width:699px){#blocks.empty-document .editor{min-height:35dvh}.rich-segment .milkdown .milkdown-block-handle{left:-28px}}

@@ -1,6 +1,12 @@
+import json
 import math
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
+from fastapi import FastAPI
+
+from app import databases_api
 from app.databases_api import (
     STARTER_TEMPLATES,
     STARTER_TEMPLATES_EN,
@@ -14,12 +20,80 @@ class DatabaseValidationTests(unittest.TestCase):
     def test_starter_templates_validate_cleanly(self):
         for catalog in (STARTER_TEMPLATES, STARTER_TEMPLATES_EN):
             for key, tpl in catalog.items():
+                if key == "blank":
+                    self.assertEqual(tpl["properties"], [])
+                    self.assertEqual(tpl["sample_rows"], [])
+                    self.assertEqual(validate_properties(tpl["properties"]), [])
+                    continue
                 props = validate_properties(tpl["properties"])
                 self.assertGreaterEqual(len(props), 2, msg=f"template {key} should have properties")
                 for row in tpl["sample_rows"]:
                     vals = validate_row_values(row["values"], props)
                     self.assertIsInstance(vals, dict)
                     self.assertNotEqual(row.get("cover"), "gradient-aurora")
+
+    def test_template_defaults_and_strict_create_flags(self):
+        app = FastAPI()
+        scope = Mock()
+        scope.principal = SimpleNamespace(workspace_id="workspace", user_id="user")
+        databases_api.register_databases_api(app, current=lambda: None, write_guard=lambda: None)
+        routes = {route.name: route.endpoint for route in app.routes if hasattr(route, "endpoint")}
+        create = routes["create_database"]
+        create_row = routes["create_row"]
+        duplicate_row = routes["duplicate_row"]
+
+        def run_create(body):
+            with (
+                patch.object(databases_api, "mutation") as mutation,
+                patch.object(databases_api, "_format_db", side_effect=lambda rec, count, lang: {"row_count": count}),
+                patch.object(databases_api.store, "upload_note_object") as upload,
+            ):
+                connection = mutation.return_value.__enter__.return_value
+                result = create({"name": "Seeded", "seed_samples": False, **body}, {"scope": scope})
+                return result, connection.execute.call_args_list, upload
+
+        result, calls, upload = run_create({})
+        self.assertEqual(result["row_count"], 0)
+        insert = next(call.args[1] for call in calls if "INSERT INTO workspace_databases" in call.args[0])
+        props = json.loads(insert[5])
+        self.assertEqual([p["id"] for p in props], ["status", "priority", "due", "tags", "owner", "done"])
+        self.assertEqual(insert[6], "board")
+        self.assertFalse(upload.called)
+        for bad in ("unknown", "", None, 7, ["tasks"]):
+            with self.subTest(template=bad), patch.object(databases_api, "mutation") as mutation:
+                with self.assertRaisesRegex(ValueError, "Unknown template|Invalid|template"):
+                    create({"name": "Bad", "template": bad, "seed_samples": False}, {"scope": scope})
+                self.assertFalse(mutation.called)
+        for bad in ("yes", 1, 0, None):
+            with self.subTest(create_pages=bad):
+                with self.assertRaisesRegex(ValueError, "create_pages"):
+                    create({"name": "Bad", "create_pages": bad, "seed_samples": False}, {"scope": scope})
+        for bad in ("yes", 1, 0, None):
+            with self.subTest(create_page=bad):
+                with self.assertRaisesRegex(ValueError, "create_page"):
+                    create_row(
+                        "00000000-0000-4000-8000-000000000001",
+                        {"title": "Row", "expected_db_rev": 1, "create_page": bad},
+                        {"scope": scope},
+                    )
+                with self.assertRaisesRegex(ValueError, "create_page"):
+                    duplicate_row(
+                        "00000000-0000-4000-8000-000000000001",
+                        "00000000-0000-4000-8000-000000000002",
+                        {"expected_rev": 1, "expected_db_rev": 1, "create_page": bad},
+                        {"scope": scope},
+                    )
+        # Raw title validation happens before placeholder fallback and before any DB access.
+        # Explicit null/boolean/non-string titles must not fall back to the placeholder.
+        for bad_title in ("x" * 181, "", "   ", ".hidden", "bad/title", None, True, 5, {"x": 1}):
+            with self.subTest(bad_title=bad_title), patch.object(databases_api, "db") as db:
+                with self.assertRaises(ValueError):
+                    create_row(
+                        "00000000-0000-4000-8000-000000000001",
+                        {"title": bad_title, "expected_db_rev": 1, "create_page": True},
+                        {"scope": scope},
+                    )
+                self.assertFalse(db.called)
 
     def test_validate_properties_rejects_duplicates_bad_types_and_bounds(self):
         with self.assertRaises(ValueError):
@@ -51,6 +125,147 @@ class DatabaseValidationTests(unittest.TestCase):
               "options": [{"value": "In progress, review", "color": "blue"}]}]
         )
         self.assertEqual(props[0]["options"][0]["value"], "In progress, review")
+
+    def test_tasks_templates_include_multi_select_tags(self):
+        for lang, catalog, tag_name in (("ko", STARTER_TEMPLATES, "태그"), ("en", STARTER_TEMPLATES_EN, "Tags")):
+            tpl = catalog["tasks"]
+            props = validate_properties(tpl["properties"])
+            by_id = {p["id"]: p for p in props}
+            self.assertTrue({"status", "priority", "due", "tags", "owner", "done"} <= set(by_id), msg=lang)
+            tags = by_id["tags"]
+            self.assertEqual(tags["name"], tag_name)
+            self.assertEqual(tags["type"], "multi_select")
+            self.assertGreaterEqual(len(tags["options"]), 2)
+            for row in tpl["sample_rows"]:
+                vals = validate_row_values(row["values"], props)
+                if "tags" in row["values"]:
+                    self.assertEqual(vals["tags"], row["values"]["tags"])
+                    self.assertLessEqual(len(vals["tags"]), 20)
+
+    def test_tasks_seed_tags_scope_and_wiki_hub_strict_validation(self):
+        app = FastAPI()
+        scope = Mock()
+        scope.principal = SimpleNamespace(workspace_id="workspace", user_id="user")
+        databases_api.register_databases_api(app, current=lambda: None, write_guard=lambda: None)
+        create = next(route.endpoint for route in app.routes if route.name == "create_database")
+
+        def run_create(body):
+            with (
+                patch.object(databases_api, "mutation") as mutation,
+                patch.object(databases_api, "_format_db", side_effect=lambda rec, count, lang: {"row_count": count}),
+            ):
+                connection = mutation.return_value.__enter__.return_value
+                result = create({"name": "Seeded", **body}, {"scope": scope})
+                return result, [call.args for call in connection.execute.call_args_list]
+
+        for lang, catalog in (("ko", STARTER_TEMPLATES), ("en", STARTER_TEMPLATES_EN)):
+            old_tasks_props = [
+                prop for prop in catalog["tasks"]["properties"] if prop["id"] != "tags"
+            ]
+            result, inserted = run_create(
+                {
+                    "template": "tasks",
+                    "lang": lang,
+                    "properties": old_tasks_props,
+                    "seed_samples": True,
+                }
+            )
+            self.assertEqual(result["row_count"], 3)
+            task_rows = [params for sql, params in inserted if "INSERT INTO database_rows" in sql]
+            self.assertEqual(len(task_rows), 3)
+            for params in task_rows:
+                self.assertNotIn("tags", json.loads(params[6]))
+            with self.assertRaisesRegex(ValueError, "Unknown property id: tags"):
+                validate_row_values({"tags": ["RAG"]}, validate_properties(old_tasks_props))
+            new_result, new_inserted = run_create(
+                {
+                    "template": "tasks",
+                    "lang": lang,
+                    "properties": catalog["tasks"]["properties"],
+                    "seed_samples": True,
+                }
+            )
+            self.assertEqual(new_result["row_count"], 3)
+            new_rows = [
+                params for sql, params in new_inserted if "INSERT INTO database_rows" in sql
+            ]
+            self.assertTrue(any("tags" in json.loads(params[6]) for params in new_rows))
+            narrow_props = [
+                {**prop, "options": [{"value": "Only", "color": "gray"}]}
+                if prop["id"] == "tags"
+                else prop
+                for prop in catalog["tasks"]["properties"]
+            ]
+            _, narrow_inserted = run_create(
+                {
+                    "template": "tasks",
+                    "lang": lang,
+                    "properties": narrow_props,
+                    "seed_samples": True,
+                }
+            )
+            narrow_rows = [
+                params for sql, params in narrow_inserted if "INSERT INTO database_rows" in sql
+            ]
+            for params in narrow_rows:
+                self.assertNotIn("tags", json.loads(params[6]))
+            old_wiki_props = [
+                prop for prop in catalog["wiki_hub"]["properties"] if prop["id"] != "tags"
+            ]
+            with self.assertRaisesRegex(ValueError, "Unknown property id: tags"):
+                run_create(
+                    {
+                        "template": "wiki_hub",
+                        "lang": lang,
+                        "properties": old_wiki_props,
+                        "seed_samples": True,
+                    }
+                )
+
+    def test_multi_select_lossless_bounds_and_option_validation(self):
+        props = validate_properties(
+            [
+                {
+                    "id": "tags",
+                    "name": "Tags",
+                    "type": "multi_select",
+                    "options": [
+                        {"value": "In progress, review", "color": "blue"},
+                        {"value": "RAG", "color": "purple"},
+                    ],
+                },
+                {"id": "labels", "name": "Labels", "type": "multi_select", "options": []},
+            ]
+        )
+        self.assertEqual(
+            validate_row_values({"tags": ["In progress, review", "RAG"]}, props),
+            {"tags": ["In progress, review", "RAG"]},
+        )
+        self.assertEqual(validate_row_values({"tags": []}, props), {"tags": []})
+        twenty = [f"t{i}" for i in range(20)]
+        self.assertEqual(validate_row_values({"labels": twenty}, props), {"labels": twenty})
+        bad_values = [
+            {"labels": twenty + ["t20"]},
+            {"labels": ["a\x00b"]},
+            {"labels": ["x" * 61]},
+            {"labels": ["line\nbreak"]},
+            {"labels": ["dup", "dup"]},
+            {"labels": "not-a-list"},
+            {"tags": ["In progress"]},
+            {"tags": ["In progress, review", "In progress, review"]},
+        ]
+        for patch in bad_values:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                validate_row_values(patch, props)
+        for options in (
+            [{"value": "a\x00b", "color": "gray"}],
+            [{"value": "x" * 61, "color": "gray"}],
+            [{"value": "bad\nvalue", "color": "gray"}],
+        ):
+            with self.subTest(options=options), self.assertRaises(ValueError):
+                validate_properties(
+                    [{"id": "t", "name": "T", "type": "multi_select", "options": options}]
+                )
 
     def test_validate_row_values_is_strict_and_lossless(self):
         props = validate_properties(

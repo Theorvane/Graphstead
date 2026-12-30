@@ -1,6 +1,7 @@
 """Tool authorization using the disposable PostgreSQL fixture."""
 import asyncio
 import os
+import time
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -431,3 +432,416 @@ class ToolSQL(_KnowledgeDatabaseFixture):
         with patch.object(agent,'_completion_turn',return_value={'text':'ok'}) as turn:
             self.ask('요약해줘',scope='note',draft_body='UNSAVED_CONTENT',draft_title='Draft')
             self.assertIn('UNSAVED_CONTENT',str(turn.call_args.args[2]['messages']))
+
+    def _insert_note(self, title, body, *, restricted=False, deleted=False, workspace_id=DEFAULT):
+        nid = str(uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body,restricted,deleted)
+                   VALUES(%s,%s,%s,%s,%s,%s)""",
+                (nid, workspace_id, title, body, restricted, deleted),
+            )
+        return nid
+
+    def test_read_note_utf8_budget_and_empty_draft_sql(self):
+        korean = self._insert_note('한' * 180, '가' * 8000)
+        ctx = self.ctx(self.viewer)
+        raw = ctx.execute('read_note', json.dumps({'note_id': korean}))
+        self.assertLessEqual(len(raw.encode('utf-8')), tools.MAX_RESULT_BYTES)
+        data = json.loads(raw)
+        self.assertTrue(data['truncated'])
+        self.assertTrue(data['body'])
+        self.assertTrue(('가' * 8000).startswith(data['body']))
+        self.assertLessEqual(len(data['body']), tools.MAX_BODY_CHARS)
+        self.assertTrue(ctx.source_truncated)
+        self.assertEqual(ctx.citations[0]['snippet'], data['body'][:240])
+        self.assertTrue(ctx.steps[-1].get('partial'))
+        self.assertIn('duration_ms', ctx.steps[-1])
+        # Empty stored note succeeds with empty body, not partial.
+        empty = self._insert_note('Empty Note', '')
+        ctx = self.ctx(self.viewer)
+        data = self.invoke(ctx, 'read_note', note_id=empty)
+        self.assertEqual((data['body'], data['truncated']), ('', False))
+        self.assertFalse(ctx.source_truncated)
+        # Explicit empty unsaved draft in note mode.
+        draft_ctx = tools.ToolContext(
+            scope=self.viewer, scope_mode='note', lang='en', desktop=False, expected_cfg_id=None,
+            local_ids_fn=agent._local_ids, check_sources_fn=agent._check_sources,
+            initial_allowed_ids=[empty], active_note_id=empty, active_title='Draft',
+            active_draft_body='', active_rev=1,
+        )
+        data = self.invoke(draft_ctx, 'read_note', note_id=empty)
+        self.assertEqual((data['body'], data['truncated'], data['unsaved_draft']), ('', False, True))
+        self.assertFalse(draft_ctx.source_truncated)
+        # List fit updates count/has_more/truncated and commits sources only for returned rows.
+        for i in range(6):
+            self._insert_note('List ' + str(i) + ' ' + 'L' * 160, 'body')
+        ctx = self.ctx(self.viewer)
+        ctx.total_bytes = tools.MAX_TOTAL_RESULT_BYTES - 2600
+        data = self.invoke(ctx, 'list_notes', query=None, limit=50)
+        self.assertLess(data['count'], 8)
+        self.assertEqual(data['count'], len(data['notes']))
+        self.assertTrue(data['has_more'])
+        self.assertTrue(data['truncated'])
+        self.assertTrue(ctx.source_truncated)
+        self.assertEqual(ctx.sources, {n['id'] for n in data['notes']})
+        self.assertIn(str(data['count']), ctx.steps[-1]['detail'])
+        self.assertTrue(ctx.steps[-1].get('partial'))
+
+    def test_search_terms_dates_title_diversity_and_literal_sql_sql(self):
+        from app import read_service, worker
+        title_id = self._insert_note('2026-12-28 회고', '별도 본문')
+        for i in range(201):
+            self._insert_note(f'Daily {i:03d}', '2026-12-28 공통 날짜 본문')
+        offset_id = self._insert_note('Offset Match', 'x' * 750 + ' 2026-12-28 target')
+        dup1 = self._insert_note('Duplicated Title', 'one')
+        dup2 = self._insert_note('Duplicated Title', 'two')
+        blank_id = self._insert_note('2026-12-28 Blank', '')
+        percent = self._insert_note('Percent note', '50% done')
+        under = self._insert_note('Under note', 'Under_score')
+        house = self._insert_note('House', '우리 집 이야기')
+        hanja = self._insert_note('Hanja', '家 이야기')
+        secret = self._insert_note('Secret 2026', '2026-12-28 secret', restricted=True)
+        hits = read_service.search_notes('2026-12-28', 'keyword', self.viewer)
+        ids = [h['id'] for h in hits]
+        self.assertIn(title_id, ids)
+        self.assertIn(blank_id, ids)
+        self.assertNotIn(secret, ids)
+        self.assertLessEqual(len(hits), 20)
+        self.assertEqual(set(ids[:2]), {title_id, blank_id})
+        # Passage diversity: one hit per note in the first pass.
+        self.assertEqual(len(ids), len(set(ids)))
+        offset_hits = read_service.search_notes('target', 'keyword', self.viewer)
+        self.assertTrue(offset_hits)
+        self.assertEqual(offset_hits[0]['id'], offset_id)
+        self.assertIn('2026-12-28', offset_hits[0]['snippet'])
+        self.assertLessEqual(len(offset_hits[0]['snippet']), 420)
+        # Identical titles are both visible as distinct notes.
+        dup_hits = read_service.search_notes('Duplicated Title', 'keyword', self.viewer)
+        self.assertEqual({h['id'] for h in dup_hits[:2]}, {dup1, dup2})
+        # Korean particle and one-character Hanja stems.
+        self.assertTrue(any(h['id'] == house for h in read_service.search_notes('집을', 'keyword', self.viewer)))
+        self.assertTrue(any(h['id'] == hanja for h in read_service.search_notes('家를', 'keyword', self.viewer)))
+        # Literal SQL escapes for %, _, and backslash.
+        only_percent = read_service.search_notes('%', 'keyword', self.viewer)
+        self.assertTrue(any(h['id'] == percent for h in only_percent))
+        self.assertFalse(any(h['id'] in (house, hanja, blank_id) for h in only_percent))
+        only_under = read_service.search_notes('_', 'keyword', self.viewer)
+        self.assertTrue(any(h['id'] == under for h in only_under))
+        self.assertFalse(any(h['id'] in (house, hanja, blank_id) for h in only_under))
+
+    def test_hybrid_sparse_title_and_stale_fallback(self):
+        from app import read_service, worker, store
+        with self.db() as c:
+            c.execute('UPDATE notes SET deleted=true WHERE id=%s', (self.other,))
+        indexed_other = store.save('Other Indexed', 'other indexed body', scope=self.scope)
+        self.due()
+        for _ in range(6):
+            if not worker.tick():
+                break
+        def revoke_during_embed(*args, **kwargs):
+            with self.db() as c:
+                c.execute('UPDATE notes SET restricted=true WHERE id=%s', (self.nid,))
+            return [0.0] * 384
+        class VectorCompat:
+            def __init__(self, inner):
+                self.inner = inner
+            def execute(self, sql, args=None):
+                if '<=>' in sql:
+                    sql = sql.replace('r.embedding <=> %s::vector',
+                                      'CASE WHEN r.embedding = %s::text THEN 0 ELSE 1 END')
+                return self.inner.execute(sql, args)
+        from contextlib import contextmanager
+        @contextmanager
+        def compat_db():
+            with self.db() as raw:
+                yield VectorCompat(raw)
+        with patch.object(read_service, 'db', compat_db), \
+                patch.object(read_service, 'embedding_version', return_value='fixture-model-v1'), \
+                patch.object(read_service, 'embed', side_effect=revoke_during_embed) as embed:
+            stale = read_service.search_notes('beta', 'hybrid', self.viewer)
+            self.assertGreaterEqual(embed.call_count, 1)
+        self.assertFalse(any(h['id'] == self.nid for h in stale))
+        # Indexed hybrid with a sparse title still finds the title representative.
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=false WHERE id=%s', (self.nid,))
+        title_id = store.save('SparseHybridTitle', 'other body', scope=self.scope)
+        self.due()
+        for _ in range(6):
+            if not worker.tick():
+                break
+        with patch.object(read_service, 'db', compat_db), \
+                patch.object(read_service, 'embedding_version', return_value='fixture-model-v1'), \
+                patch.object(read_service, 'embed', return_value=[0.0] * 384):
+            hits = read_service.search_notes('SparseHybridTitle', 'hybrid', self.viewer)
+        self.assertTrue(any(h['id'] == title_id for h in hits))
+        self.assertTrue(hits.semantic_available)
+
+    def test_plain_fallback_uses_scoped_body_and_states(self):
+        note_id = self._insert_note('Fallback Target', '# Evidence\nfallbackbodytoken old note')
+        for i in range(26):
+            self._insert_note(f'Recent {i}', 'recent body')
+        empty_id = self._insert_note('EmptyFallback', '')
+        secret = self._insert_note('RestrictedSecret', 'fallbackbodytoken forbidden', restricted=True)
+        with patch.object(agent, '_completion_turn', side_effect=agent.ToolUnsupported('tools_unsupported')) as turn, \
+                patch.object(agent, '_call_external_llm', return_value='plain answer') as plain:
+            res = self.ask('fallbackbodytoken')
+            self.assertEqual(res['answer'], 'plain answer')
+            self.assertEqual(turn.call_count, 1)
+            self.assertEqual(plain.call_count, 1)
+            prompt = plain.call_args.args[2]
+            self.assertIn('fallbackbodytoken', prompt)
+            self.assertNotIn('forbidden', prompt)
+            tools_steps = [s['tool'] for s in res['steps']]
+            self.assertIn('tools_fallback', tools_steps)
+            self.assertIn('hybrid_search', tools_steps)
+            self.assertIn('llm_synthesis', tools_steps)
+            self.assertFalse(res['replace_allowed'])
+            self.assertTrue(any(c['id'] == note_id for c in res['citations']))
+            self.assertFalse(any(c['id'] == secret for c in res['citations']))
+        # Broad inventory prompt sends metadata titles only, never unrelated bodies.
+        with patch.object(agent, '_completion_turn', side_effect=agent.ToolUnsupported('tools_unsupported')), \
+                patch.object(agent, '_call_external_llm', return_value='inventory') as plain:
+            self.ask('문서 뭐 있어')
+            prompt = plain.call_args.args[2]
+            self.assertIn('Metadata-only recent titles', prompt)
+            self.assertNotIn('recent body', prompt)
+        # No match yields explicit no_evidence coverage and metadata-only provenance.
+        with patch.object(agent, '_completion_turn', side_effect=agent.ToolUnsupported('tools_unsupported')), \
+                patch.object(agent, '_call_external_llm', return_value='none') as plain:
+            res = self.ask('zzznomatchzzz')
+            prompt = plain.call_args.args[2]
+            self.assertIn('no_evidence', prompt)
+            self.assertTrue(res['source_truncated'])
+            self.assertEqual(res['citations'], [])
+        # Clear blank-title match distinguishes empty coverage rather than grounded content.
+        with patch.object(agent, '_completion_turn', side_effect=agent.ToolUnsupported('tools_unsupported')), \
+                patch.object(agent, '_call_external_llm', return_value='empty') as plain:
+            res = self.ask('EmptyFallback', lang='en')
+            prompt = plain.call_args.args[2]
+            self.assertIn('Evidence coverage (empty)', prompt)
+            self.assertEqual(res['citations'], [])
+        # Same-title ambiguity is reported and both authorized notes remain candidates.
+        d1 = self._insert_note('SameTitle', 'same title first body')
+        d2 = self._insert_note('SameTitle', 'same title second body')
+        with patch.object(agent, '_completion_turn', side_effect=agent.ToolUnsupported('tools_unsupported')), \
+                patch.object(agent, '_call_external_llm', return_value='amb') as plain:
+            res = self.ask('SameTitle', lang='en')
+            prompt = plain.call_args.args[2]
+            self.assertIn('Evidence coverage (ambiguous)', prompt)
+            self.assertEqual({c['id'] for c in res['citations']}, {d1, d2})
+            self.assertTrue(res['source_truncated'])
+        # Only first-round explicit tool rejection allows one plain fallback request.
+        with patch.object(agent, '_completion_turn', side_effect=[
+                    self.call('list_notes', query=None, limit=None),
+                    agent.ToolUnsupported('tools_unsupported'),
+                ]), \
+                patch.object(agent, '_call_external_llm') as plain:
+            res = self.ask('documents')
+            plain.assert_not_called()
+            self.assertIn('llm_fallback', [s['tool'] for s in res['steps']])
+        for failure in (agent.ModelFailure('auth'), agent.ModelFailure('model'),
+                        agent.ModelFailure('effort'), agent.ModelFailure('timeout'),
+                        agent.ModelFailure('request'), agent.ModelFailure('quota')):
+            with patch.object(agent, '_completion_turn', side_effect=failure), \
+                    patch.object(agent, '_call_external_llm') as plain:
+                res = self.ask('documents')
+                plain.assert_not_called()
+                self.assertIn('llm_fallback', [s['tool'] for s in res['steps']])
+                self.assertEqual([s for s in res['steps'] if s['tool'] == 'llm_fallback'][-1]['status'], 'error')
+        # Revocation/revision change after context build propagates before sending or returning.
+        original_fallback = agent._fallback_context
+        def mutate(context, *args, **kwargs):
+            blocks, coverage = original_fallback(context, *args, **kwargs)
+            with self.db() as c:
+                c.execute('UPDATE notes SET restricted=true WHERE id=%s', (note_id,))
+            return blocks, coverage
+        with patch.object(agent, '_completion_turn', side_effect=agent.ToolUnsupported('tools_unsupported')), \
+                patch.object(agent, '_fallback_context', side_effect=mutate), \
+                patch.object(agent, '_call_external_llm') as plain:
+            with self.assertRaises(HTTPException) as err:
+                self.ask('fallbackbodytoken')
+            self.assertIn(err.exception.status_code, (403, 409))
+            plain.assert_not_called()
+
+    def test_failed_tool_preserves_metadata_sources_and_local_actions_stay_local(self):
+        from app.access import AccessScope
+        from app.domain.access import Principal
+        meta_id = self._insert_note('MetadataOnlySource', 'unique metadata only body')
+        scope = AccessScope(Principal(self.uid, DEFAULT), state={})
+        with patch.object(agent, '_completion_turn', side_effect=[
+                    self.call('list_notes', query=None, limit=None),
+                    agent.ModelFailure('timeout'),
+                ]), \
+                patch.object(agent.read_service, 'search_notes', return_value=[]) as search:
+            res = asyncio.run(self.routes['run_agent'](dict(prompt='custom question'), {'scope': scope}))
+        self.assertEqual(res['mode'], 'local_rag')
+        self.assertFalse(res['replace_allowed'])
+        step_tools = [s['tool'] for s in res['steps']]
+        self.assertIn('list_notes', step_tools)
+        self.assertIn('llm_fallback', step_tools)
+        self.assertEqual([s for s in res['steps'] if s['tool'] == 'llm_fallback'][-1]['status'], 'error')
+        check = scope.state['agent_check']
+        with self.db() as c:
+            check(c)
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=true WHERE id=%s', (meta_id,))
+        with self.assertRaises(HTTPException):
+            with self.db() as c:
+                check(c)
+        # Explicit local actions never call an LLM even when one is configured.
+        with patch.object(agent, '_call_external_llm') as plain, patch.object(agent, '_completion_turn') as turn, \
+                patch.object(agent, '_select_model') as select:
+            res = self.ask('할 일 뭐야?', action='extract_tasks')
+            self.assertEqual(res['mode'], 'local_rag')
+            plain.assert_not_called(); turn.assert_not_called(); select.assert_not_called()
+        # Tool search expands on scoped workspace hybrid but stays off in graph mode.
+        with self.db() as c:
+            c.execute('UPDATE notes SET body=%s WHERE id=%s', ('2026 linked [[MetadataOnlySource]]', self.nid))
+            c.execute('UPDATE notes SET body=%s WHERE id=%s', ('[[Synthetic]]', meta_id))
+        ctx = self.ctx(self.viewer, 'workspace')
+        with patch.object(agent.read_service, 'search_notes', return_value=[]) as search:
+            ctx.execute('search_notes', json.dumps({'query': 'beta', 'mode': 'hybrid'}))
+            self.assertTrue(search.call_args.kwargs.get('expand'))
+        gctx = self.ctx(self.viewer, 'graph')
+        gctx.graph_frozen_ids = {self.nid, meta_id}
+        with patch.object(agent.read_service, 'search_notes', return_value=[]) as search:
+            gctx.execute('search_notes', json.dumps({'query': 'beta', 'mode': 'hybrid'}))
+            self.assertFalse(search.call_args.kwargs.get('expand'))
+
+    def test_keyword_search_preserves_peer_note_before_candidate_cap(self):
+        from app import read_service
+        big = self._insert_note(
+            'Many Headings',
+            '\n'.join(f'## Heading {i}\nwordmarker wordmarker wordmarker' for i in range(140)),
+        )
+        peer = self._insert_note('Peer Note', 'single wordmarker occurrence')
+        hits = read_service.search_notes('wordmarker', 'keyword', self.viewer)
+        ids = [h['id'] for h in hits]
+        self.assertIn(peer, ids)
+        self.assertIn(big, ids)
+        self.assertLessEqual(len(ids), 20)
+
+    def test_plain_fallback_clipped_note_marks_partial(self):
+        self._insert_note('UniqueLongFallbackTitle', 'lorem ipsum ' * 210)
+        with patch.object(agent, '_completion_turn', side_effect=agent.ToolUnsupported('tools_unsupported')), \
+                patch.object(agent, '_call_external_llm', return_value='plain answer'):
+            res = self.ask('UniqueLongFallbackTitle', lang='en')
+        self.assertTrue(res['source_truncated'])
+        self.assertFalse(res['replace_allowed'])
+        self.assertTrue(any(step.get('partial') for step in res['steps']))
+        read_steps = [step for step in res['steps'] if step['tool'] == 'read_note']
+        self.assertTrue(read_steps)
+        self.assertTrue(any(step.get('partial') for step in read_steps))
+
+    def test_unsaved_draft_suppresses_reasoning_summary(self):
+        reasoning = {
+            'type': 'reasoning', 'id': 'rs_1',
+            'summary': [{'type': 'summary_text', 'text': 'Private draft marker.'}],
+        }
+        message = {
+            'type': 'message', 'id': 'msg_1', 'status': 'completed',
+            'content': [{'type': 'output_text', 'text': 'answer'}],
+        }
+        with patch.object(agent, '_uses_openai_responses', return_value=True), \
+                patch.object(agent, '_responses_turn', return_value={
+                    'text': 'answer', 'output': [reasoning, message]}):
+            res = self.ask('What is in the draft?', scope='note', note_id=self.nid,
+                           draft_body='Private draft marker.', lang='en')
+        self.assertEqual(res['answer'], 'answer')
+        self.assertNotIn('reasoning', [step['tool'] for step in res['steps']])
+        self.assertNotIn('Private draft marker.', json.dumps(res['steps']))
+
+    def test_query_target_must_be_full_contiguous_prompt_fragment(self):
+        long_prompt = ' '.join(f'a{i}' for i in range(16))
+        cases = [
+            (long_prompt, long_prompt + ' private draft', None),
+            ('alpha', 'alpha X Y Z', None),
+            ('2026으로 시작하는 문서', '2026', '2026'),
+        ]
+        for prompt, query, expected in cases:
+            for tool, args in (
+                ('search_notes', {'query': query, 'mode': 'keyword'}),
+                ('list_notes', {'query': query, 'limit': 1}),
+            ):
+                ctx = self.ctx(self.viewer)
+                ctx.user_prompt = prompt
+                self.invoke(ctx, tool, **args)
+                step = ctx.steps[-1]
+                self.assertEqual(step['tool'], tool)
+                if expected is None:
+                    self.assertNotIn('target', step)
+                else:
+                    self.assertEqual(step.get('target'), expected)
+
+    def test_plain_fallback_rechecks_deadline_after_context_verification(self):
+        clock = [1000.0]
+        real_time = time
+        real_verify = agent._verify_context_revisions
+
+        def advance_verify(tool_ctx):
+            clock[0] += 100.0
+            return real_verify(tool_ctx)
+
+        class FakeTime:
+            @staticmethod
+            def monotonic():
+                return clock[0]
+
+            @staticmethod
+            def monotonic_ns():
+                return real_time.monotonic_ns()
+
+        with patch.object(agent, '_completion_turn', side_effect=agent.ToolUnsupported('tools_unsupported')), \
+                patch.object(agent, '_call_external_llm') as plain, \
+                patch.object(agent, '_verify_context_revisions', side_effect=advance_verify), \
+                patch.object(agent, 'time', FakeTime):
+            res = self.ask('check timing', note_id=self.nid, lang='en')
+        plain.assert_not_called()
+        self.assertEqual(res['mode'], 'local_rag')
+        fallback = [step for step in res['steps'] if step['tool'] == 'llm_fallback']
+        self.assertTrue(fallback)
+        self.assertEqual(fallback[-1]['detail'], 'timeout')
+
+    def test_stream_frame_authorization_uses_short_live_checks(self):
+        scope = AccessScope(Principal(self.uid, DEFAULT), state={'policy_version': 1})
+        snapshot = {
+            'ready': True,
+            'scope': 'workspace',
+            'sources': frozenset({self.nid}),
+            'anchor_note_id': self.nid,
+            'graph_seed_id': None,
+            'graph_frozen_ids': None,
+            'config_id': None,
+            'desktop': False,
+            'session_id': None,
+        }
+        agent._check_stream_frame(scope, snapshot)
+        # Pre-context checks identity only and never queries note IDs/titles.
+        agent._check_stream_frame(scope, {'ready': False, 'session_id': None})
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=true WHERE id=%s', (self.nid,))
+        with self.assertRaises(HTTPException) as denied:
+            agent._check_stream_frame(scope, snapshot)
+        self.assertEqual((denied.exception.status_code, denied.exception.detail),
+                         (409, 'Source access changed'))
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=false WHERE id=%s', (self.nid,))
+        agent._check_stream_frame(scope, snapshot)
+        with self.db() as c:
+            c.execute('UPDATE app_users SET disabled=true WHERE id=%s', (self.uid,))
+        with self.assertRaises(HTTPException) as disabled:
+            agent._check_stream_frame(scope, snapshot)
+        self.assertEqual((disabled.exception.status_code, disabled.exception.detail),
+                         (401, 'Login required'))
+        with self.db() as c:
+            c.execute('UPDATE app_users SET disabled=false WHERE id=%s', (self.uid,))
+        marker_sid = str(uuid4())
+        marked = {**snapshot, 'session_id': marker_sid}
+        agent._check_stream_frame(scope, marked)
+        with self.db() as c:
+            agent.chat_outbox.mark_deleted(c, self.uid, DEFAULT, marker_sid)
+        with self.assertRaises(HTTPException) as deleted:
+            agent._check_stream_frame(scope, marked)
+        self.assertEqual((deleted.exception.status_code, deleted.exception.detail),
+                         (404, 'Session not found'))

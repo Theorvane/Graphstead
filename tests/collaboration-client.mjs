@@ -17,6 +17,8 @@ const result = await build({
       export * from './frontend/adapters/web/collaboration-block-transactions.ts';
       export * from './frontend/adapters/web/collaboration-codec.ts';
       export * from './frontend/adapters/web/collaboration-socket.ts';
+      export * from './frontend/contracts/awareness.ts';
+      export * from './frontend/adapters/web/awareness-socket.ts';
       export * from './frontend/application/collaboration-lifecycle.ts';
       export * from './frontend/application/collaboration-feature-guard.ts';
       export * from './frontend/application/collaboration-sync-state.ts';
@@ -165,7 +167,7 @@ const result = await build({
 });
 const output = join(directory, "client.mjs");
 await writeFile(output, result.outputFiles[0].text);
-const { SourceReplica, SourceSlice, sourceDelta, scalarText, Y, CollaborationSession, encodeBytes, decodeBytes, connectCollaboration, CollaborationLifecycle, LateRegisteredLifecycle } = await import(pathToFileURL(output));
+const { SourceReplica, SourceSlice, sourceDelta, scalarText, Y, CollaborationSession, encodeBytes, decodeBytes, connectCollaboration, CollaborationLifecycle, LateRegisteredLifecycle, buildAwarenessSocketUrl, connectAwareness, validateAwarenessDisplayName, validateAwarenessInboundFrame, validateAwarenessSelection } = await import(pathToFileURL(output));
 test.after(async () => rm(directory, { recursive: true, force: true }));
 const epoch = "00000000-0000-4000-8000-000000000001";
 let sequence = 10;
@@ -1089,7 +1091,7 @@ function makeDeltaPayload(text) {
   return encodeBytes(captured);
 }
 
-test("default-OFF feature guard blocks outbox/leases by default and strictly excludes awareness (#46) and viewers", async () => {
+test("default-OFF feature guard blocks outbox/leases by default, gates awareness behind a strict boolean flag, and never lets presence enter the durable outbox", async () => {
   assert.deepEqual(DEFAULT_COLLABORATION_FLAGS, {
     offlineOutboxEnabled: false,
     multiTabLeaseEnabled: false,
@@ -1102,12 +1104,45 @@ test("default-OFF feature guard blocks outbox/leases by default and strictly exc
     { allowed: false, code: "feature_disabled", reason: "Offline outbox is disabled by default" },
   );
   assert.equal(defaultGuard.canUseMultiTabLease().allowed, false);
-  assert.equal(defaultGuard.canPublishAwareness({ role: "owner" }).allowed, false);
-  assert.equal(defaultGuard.canPublishAwareness({ role: "viewer" }).code, "awareness_blocked");
+  assert.equal(defaultGuard.canPublishAwareness({ role: "owner", writable: true }).allowed, false);
+  assert.equal(
+    defaultGuard.canPublishAwareness({ role: "owner", writable: true }).code,
+    "awareness_blocked",
+  );
+  assert.equal(
+    defaultGuard.canPublishAwareness({ role: "viewer", writable: true }).code,
+    "awareness_blocked",
+  );
 
-  assert.throws(
-    () => createCollaborationFeatureGuard({ awarenessEnabled: true }),
-    /Awareness \(#46\) is excluded/,
+  const awarenessGuard = createCollaborationFeatureGuard({
+    offlineOutboxEnabled: true,
+    multiTabLeaseEnabled: true,
+    awarenessEnabled: true,
+  });
+  assert.equal(awarenessGuard.flags.awarenessEnabled, true);
+  assert.deepEqual(awarenessGuard.canPublishAwareness({ role: "owner", writable: true }), {
+    allowed: true,
+  });
+  assert.deepEqual(awarenessGuard.canPublishAwareness({ role: "editor", writable: true }), {
+    allowed: true,
+  });
+  // Missing write capability never implies permission.
+  for (const context of [
+    { role: "owner" },
+    { role: "editor" },
+    { role: "owner", writable: undefined },
+    { role: "editor", writable: false },
+  ]) {
+    assert.equal(awarenessGuard.canPublishAwareness(context).allowed, false);
+    assert.equal(awarenessGuard.canPublishAwareness(context).code, "write_forbidden");
+  }
+  assert.equal(
+    awarenessGuard.canPublishAwareness({ role: "viewer", writable: true }).code,
+    "awareness_blocked",
+  );
+  assert.equal(
+    createCollaborationFeatureGuard({ awarenessEnabled: "true" }).flags.awarenessEnabled,
+    false,
   );
 
   const enabledGuard = createCollaborationFeatureGuard({
@@ -1131,7 +1166,10 @@ test("default-OFF feature guard blocks outbox/leases by default and strictly exc
     enabledGuard.canEnqueueWrite({ role: "editor", writable: true, consented: true }).allowed,
     true,
   );
-  assert.throws(() => enabledGuard.assertAwarenessBlocked({ role: "editor" }), /awareness_blocked/);
+  for (const guard of [enabledGuard, awarenessGuard]) {
+    assert.throws(() => guard.assertAwarenessBlocked({ role: "editor" }), /awareness_blocked/);
+    assert.throws(() => guard.assertAwarenessBlocked({ role: "viewer" }), /awareness_blocked/);
+  }
 
   // Coordinator without explicit opt-in guard stays default-OFF.
   const scope = outboxScope();
@@ -1154,6 +1192,22 @@ test("default-OFF feature guard blocks outbox/leases by default and strictly exc
   await assert.rejects(offCoordinator.restore(), /disabled by default/);
   assert.equal((await offCoordinator.flush()).skippedReason, "feature_disabled");
   assert.throws(() => offCoordinator.publishAwareness(), /awareness_blocked/);
+  assert.equal(sent.length, 0);
+
+  // Even with the live awareness flag enabled, presence must never enter the durable outbox.
+  const awarenessCoordinator = new OfflineOutboxCoordinator({
+    scope,
+    replicaId: operationId(),
+    role: "editor",
+    writable: true,
+    consented: () => true,
+    storage,
+    guard: awarenessGuard,
+    transport: { sendOperation: async () => { throw new Error("must not send"); } },
+  });
+  assert.equal(awarenessGuard.canPublishAwareness({ role: "editor", writable: true }).allowed, true);
+  assert.throws(() => awarenessCoordinator.publishAwareness(), /awareness_blocked/);
+  assert.equal(awarenessCoordinator.pendingOperations.length, 0);
   assert.equal(sent.length, 0);
 
   // Viewer cannot enqueue writes or publish awareness even when outbox flag is ON and writable is erroneously true.
@@ -1396,6 +1450,19 @@ test("honest sync-state reducer distinguishes all 7 states without conflating du
   assert.equal(state.state, "durable_committed");
   assert.equal(state.indexedRevision, null);
   assert.equal(state.awareness, "disabled");
+  assert.equal(
+    createInitialSyncState({ epoch, noteId: outboxScope().note, awareness: "live" }).awareness,
+    "live",
+  );
+
+  state = reduceSyncState(state, { type: "awareness_status", status: "connecting" });
+  assert.equal(state.awareness, "connecting");
+  state = reduceSyncState(state, { type: "awareness_status", status: "live" });
+  assert.equal(state.awareness, "live");
+  state = reduceSyncState(state, { type: "awareness_status", status: "disconnected" });
+  assert.equal(state.awareness, "disconnected");
+  state = reduceSyncState(state, { type: "awareness_status", status: "live" });
+  assert.equal(state.awareness, "live");
 
   state = reduceSyncState(state, { type: "operation_enqueued", pendingCount: 1 });
   assert.equal(state.state, "local_pending");
@@ -1466,8 +1533,20 @@ test("honest sync-state reducer distinguishes all 7 states without conflating du
   assert.equal(state.state, "permission_lost");
   assert.equal(state.writable, false);
   assert.equal(state.rejectedOperations.length, 0);
+  assert.equal(state.awareness, "disabled");
   const afterAttempt = reduceSyncState(state, { type: "reconnected", writable: true });
   assert.equal(afterAttempt, state);
+
+  // A late awareness_status(live) cannot undo the epoch_changed awareness reset.
+  const epochHalted = reduceSyncState(
+    createInitialSyncState({ epoch, noteId: outboxScope().note, awareness: "live" }),
+    { type: "epoch_changed", reason: "Epoch rotated" },
+  );
+  assert.equal(epochHalted.halted, true);
+  assert.equal(epochHalted.awareness, "disabled");
+  const lateLive = reduceSyncState(epochHalted, { type: "awareness_status", status: "live" });
+  assert.equal(lateLive, epochHalted);
+  assert.equal(lateLive.awareness, "disabled");
 });
 
 test("rejected operations stay explicitly recoverable, never overwrite newer canonical source, and block out-of-order sends", async () => {
@@ -2744,4 +2823,1252 @@ test("epoch invalidation during stalled canonical save preserves revision 20 acr
   assert.equal(mutated.reducerRevision, 20);
   assert.throws(() => assert.equal(mutated.persistedRevision, 20), assert.AssertionError);
   assert.equal(mutated.persistedRevision, 2);
+});
+
+// === Stage 2 #46 awareness client, socket, overlay contract and feature guard ===
+
+const AWARENESS_WORKSPACE = "00000000-0000-4000-8000-0000000000aa";
+const AWARENESS_NOTE = "00000000-0000-4000-8000-0000000000bb";
+const AWARENESS_EPOCH = "00000000-0000-4000-8000-0000000000cc";
+const awarenessHandle = (value) => `ah_${String(value).padStart(32, "0")}`;
+
+function awarenessParticipant(handle, overrides = {}) {
+  return {
+    handle,
+    color: "teal",
+    selection: null,
+    ttl_remaining_ms: 30000,
+    ...overrides,
+  };
+}
+
+function awarenessSelection(index = 1) {
+  return {
+    root: "body",
+    anchor: { kind: "item", client: 1, clock: index, assoc: -1 },
+    head: { kind: "item", client: 1, clock: index + 1, assoc: 0 },
+  };
+}
+
+function awarenessSnapshot({ epoch = AWARENESS_EPOCH, seq = 0, participants = [] } = {}) {
+  return { type: "awareness_snapshot", version: 1, epoch, seq, participants };
+}
+
+function createAwarenessClock() {
+  let current = 0;
+  let nextId = 1;
+  const timers = new Map();
+  return {
+    now: () => current,
+    setTimeout(handler, timeoutMs) {
+      const id = nextId++;
+      timers.set(id, { handler, at: current + Math.max(0, timeoutMs) });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    setNow(value) {
+      current = value;
+    },
+    advance(ms) {
+      const target = current + Math.max(0, ms);
+      for (;;) {
+        let nextIdFound = null;
+        let next = null;
+        for (const [id, entry] of timers) {
+          if (entry.at > target) continue;
+          if (!next || entry.at < next.at || (entry.at === next.at && id < nextIdFound)) {
+            next = entry;
+            nextIdFound = id;
+          }
+        }
+        if (!next) break;
+        timers.delete(nextIdFound);
+        if (next.at > current) current = next.at;
+        next.handler();
+      }
+      if (target > current) current = target;
+    },
+    pendingDelays() {
+      return [...timers.values()]
+        .map((entry) => entry.at - current)
+        .sort((left, right) => left - right);
+    },
+  };
+}
+
+function createAwarenessHarness(configuration = {}) {
+  const clock = createAwarenessClock();
+  const sockets = [];
+  let refreshCalls = 0;
+  let refreshResult = configuration.refreshSettings ?? (async () => true);
+  class FakeSocket {
+    static OPEN = 1;
+    readyState = 0;
+    onopen = null;
+    onmessage = null;
+    onclose = null;
+    onerror = null;
+    frames = [];
+    closed = false;
+    constructor(url, protocol) {
+      this.url = url;
+      this.protocol = protocol;
+      sockets.push(this);
+    }
+    open() {
+      this.readyState = 1;
+      this.onopen?.({});
+    }
+    send(text) {
+      this.frames.push(JSON.parse(text));
+    }
+    close(code) {
+      this.closed = true;
+      this.readyState = 3;
+      this.lastCloseCode = code ?? null;
+    }
+    serverClose(code = 1006) {
+      this.closed = true;
+      this.readyState = 3;
+      this.onclose?.({ code });
+    }
+    message(frame) {
+      const data = typeof frame === "string" ? frame : JSON.stringify(frame);
+      this.onmessage?.({ data });
+    }
+  }
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    location: { origin: configuration.origin ?? "https://notes.example.invalid" },
+  };
+  return {
+    clock,
+    sockets,
+    refreshCalls: () => refreshCalls,
+    setRefreshResult(next) {
+      refreshResult = next;
+    },
+    connect(overrides = {}) {
+      const statuses = [];
+      const participants = [];
+      const errors = [];
+      const controller = connectAwareness({
+        workspace: AWARENESS_WORKSPACE,
+        note: AWARENESS_NOTE,
+        displayName: configuration.displayName,
+        allowInsecureLoopback: configuration.allowInsecureLoopback ?? false,
+        webSocket: FakeSocket,
+        now: clock.now,
+        setTimeout: clock.setTimeout,
+        clearTimeout: clock.clearTimeout,
+        refreshSettings: async () => {
+          refreshCalls++;
+          return refreshResult();
+        },
+        onStatus: (status) => statuses.push(status),
+        onParticipants: (list) => participants.push(list.map((item) => item.handle)),
+        onError: (code) => errors.push(code),
+        ...overrides,
+      });
+      return { controller, statuses, participants, errors };
+    },
+    restore() {
+      globalThis.window = previousWindow;
+    },
+  };
+}
+
+test("awareness socket uses current-host WSS, exact subprotocol, and loopback-only insecure test origin", () => {
+  assert.equal(
+    validateAwarenessInboundFrame({ ...awarenessSnapshot(), extra: true }),
+    null,
+  );
+  assert.equal(
+    validateAwarenessInboundFrame({
+      type: "awareness_snapshot",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 0,
+      participants: [{ ...awarenessParticipant(awarenessHandle(1)), extra: true }],
+    }),
+    null,
+  );
+  assert.equal(validateAwarenessInboundFrame({ type: "error", code: "invalid_message" })?.code, "invalid_message");
+  assert.equal(validateAwarenessInboundFrame({ type: "error", code: "unknown" }), null);
+  assert.equal(
+    validateAwarenessInboundFrame({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 0,
+      action: "upsert",
+      participant: awarenessParticipant("ah_invalid"),
+    }),
+    null,
+  );
+  assert.equal(
+    buildAwarenessSocketUrl({
+      origin: "https://notes.example.invalid",
+      workspace: AWARENESS_WORKSPACE,
+      note: AWARENESS_NOTE,
+    }),
+    `wss://notes.example.invalid/api/notes/${AWARENESS_NOTE}/awareness/ws?workspace=${AWARENESS_WORKSPACE}`,
+  );
+  assert.throws(
+    () =>
+      buildAwarenessSocketUrl({
+        origin: "http://notes.example.invalid",
+        workspace: AWARENESS_WORKSPACE,
+        note: AWARENESS_NOTE,
+      }),
+    /WSS/,
+  );
+  assert.throws(
+    () =>
+      buildAwarenessSocketUrl({
+        origin: "http://localhost:5173",
+        workspace: AWARENESS_WORKSPACE,
+        note: AWARENESS_NOTE,
+      }),
+    /WSS/,
+  );
+  assert.equal(
+    buildAwarenessSocketUrl({
+      origin: "http://localhost:5173",
+      workspace: AWARENESS_WORKSPACE,
+      note: AWARENESS_NOTE,
+      allowInsecureLoopback: true,
+    }),
+    `ws://localhost:5173/api/notes/${AWARENESS_NOTE}/awareness/ws?workspace=${AWARENESS_WORKSPACE}`,
+  );
+  assert.equal(
+    buildAwarenessSocketUrl({
+      origin: "http://[::1]:3000",
+      workspace: AWARENESS_WORKSPACE,
+      note: AWARENESS_NOTE,
+      allowInsecureLoopback: true,
+    }).startsWith("ws://[::1]:3000/api/notes/"),
+    true,
+  );
+  assert.throws(
+    () =>
+      buildAwarenessSocketUrl({
+        origin: "http://notes.example.invalid",
+        workspace: AWARENESS_WORKSPACE,
+        note: AWARENESS_NOTE,
+        allowInsecureLoopback: true,
+      }),
+    /WSS/,
+  );
+  assert.throws(
+    () =>
+      buildAwarenessSocketUrl({
+        origin: "https://notes.example.invalid",
+        workspace: AWARENESS_WORKSPACE.toUpperCase(),
+        note: AWARENESS_NOTE,
+      }),
+    /workspace/,
+  );
+  assert.throws(
+    () =>
+      buildAwarenessSocketUrl({
+        origin: "https://notes.example.invalid",
+        workspace: AWARENESS_WORKSPACE,
+        note: "not-a-uuid",
+      }),
+    /note/,
+  );
+
+  const harness = createAwarenessHarness();
+  try {
+    const connection = harness.connect();
+    assert.equal(harness.sockets.length, 1);
+    assert.equal(
+      harness.sockets[0].url,
+      `wss://notes.example.invalid/api/notes/${AWARENESS_NOTE}/awareness/ws?workspace=${AWARENESS_WORKSPACE}`,
+    );
+    assert.equal(harness.sockets[0].protocol, "graphstead-awareness-v1");
+    assert.deepEqual(connection.statuses, ["connecting"]);
+    assert.deepEqual(connection.participants, []);
+    assert.equal(connection.controller.status, "connecting");
+    connection.controller.invalidate();
+  } finally {
+    harness.restore();
+  }
+});
+
+test("awareness client modules contain no persistence, logging or analytics sinks", () => {
+  for (const file of [
+    "frontend/contracts/awareness.ts",
+    "frontend/adapters/web/awareness-socket.ts",
+    "frontend/presentation/use-awareness.ts",
+    "frontend/presentation/awareness-overlay.tsx",
+  ]) {
+    const source = readFileSync(resolve(root, file), "utf8");
+    assert.equal(
+      /(?:localStorage|sessionStorage|indexedDB|console\s*\.|sendBeacon|OutboxCoordinator|IndexedDbOutbox|analytics\s*[.(])/.test(
+        source,
+      ),
+      false,
+      file,
+    );
+  }
+});
+
+test("awareness socket waits for snapshot, replaces opaque handles, applies upsert/remove, resnapshots gaps and discards stale sockets", async () => {
+  const harness = createAwarenessHarness();
+  try {
+    const first = harness.connect();
+    const socket0 = harness.sockets[0];
+    socket0.open();
+    assert.equal(first.controller.status, "connecting");
+    // Events before the first snapshot fail closed and never populate state.
+    socket0.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 1,
+      action: "remove",
+      handle: awarenessHandle(1),
+    });
+    assert.equal(first.controller.status, "disabled");
+    assert.deepEqual(first.participants.at(-1), []);
+    assert.equal(socket0.closed, true);
+    assert.ok(first.errors.includes("protocol_error"));
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+
+    const second = harness.connect();
+    const socket1 = harness.sockets.at(-1);
+    socket1.open();
+    socket1.message(
+      awarenessSnapshot({
+        seq: 5,
+        participants: [
+          awarenessParticipant(awarenessHandle(1), { color: "coral", display_name: "Alice" }),
+          awarenessParticipant(awarenessHandle(2), { color: "teal" }),
+        ],
+      }),
+    );
+    assert.equal(second.controller.status, "live");
+    assert.equal(second.controller.epoch, AWARENESS_EPOCH);
+    assert.equal(second.controller.seq, 5);
+    assert.deepEqual(
+      second.controller.participants.map((participant) => participant.handle).sort(),
+      [awarenessHandle(1), awarenessHandle(2)],
+    );
+    const activeFrames = socket1.frames.filter((frame) => frame.type === "awareness");
+    assert.equal(activeFrames.length, 1);
+    assert.equal(activeFrames[0].state, "active");
+    assert.equal(activeFrames[0].version, 1);
+    assert.equal(activeFrames[0].epoch, AWARENESS_EPOCH);
+    assert.equal("display_name" in activeFrames[0], false);
+
+    socket1.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 6,
+      action: "upsert",
+      participant: awarenessParticipant(awarenessHandle(3), {
+        color: "plum",
+        display_name: "Bob",
+      }),
+    });
+    assert.deepEqual(
+      second.controller.participants.map((participant) => participant.handle).sort(),
+      [awarenessHandle(1), awarenessHandle(2), awarenessHandle(3)],
+    );
+    socket1.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 7,
+      action: "remove",
+      handle: awarenessHandle(1),
+    });
+    assert.deepEqual(
+      second.controller.participants.map((participant) => participant.handle).sort(),
+      [awarenessHandle(2), awarenessHandle(3)],
+    );
+
+    // A sequence gap triggers an immediate resnapshot on a fresh socket after settings refresh.
+    const refreshBefore = harness.refreshCalls();
+    socket1.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 9,
+      action: "remove",
+      handle: awarenessHandle(2),
+    });
+    assert.equal(second.controller.status, "connecting");
+    assert.deepEqual(second.participants.at(-1), []);
+    assert.equal(socket1.closed, true);
+    await tick();
+    assert.equal(harness.refreshCalls(), refreshBefore + 1);
+    assert.equal(harness.sockets.length, 3);
+    const socket2 = harness.sockets.at(-1);
+    assert.notEqual(socket2, socket1);
+    assert.equal(
+      socket2.url,
+      `wss://notes.example.invalid/api/notes/${AWARENESS_NOTE}/awareness/ws?workspace=${AWARENESS_WORKSPACE}`,
+    );
+    assert.equal(socket2.protocol, "graphstead-awareness-v1");
+    // Stale old socket frames are discarded.
+    socket1.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 8,
+      action: "upsert",
+      participant: awarenessParticipant(awarenessHandle(9)),
+    });
+    assert.deepEqual(second.controller.participants, []);
+    socket2.open();
+    socket2.message(
+      awarenessSnapshot({
+        seq: 9,
+        participants: [awarenessParticipant(awarenessHandle(3), { color: "plum" })],
+      }),
+    );
+    assert.equal(second.controller.status, "live");
+    assert.equal(second.controller.seq, 9);
+    assert.deepEqual(
+      second.controller.participants.map((participant) => participant.handle),
+      [awarenessHandle(3)],
+    );
+
+    // Epoch change wipes immediately, stops and never reconnects.
+    socket2.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: "00000000-0000-4000-8000-0000000000dd",
+      seq: 10,
+      action: "remove",
+      handle: awarenessHandle(3),
+    });
+    assert.deepEqual(second.participants.at(-1), []);
+    assert.equal(second.controller.participants.length, 0);
+    assert.equal(second.controller.status, "disabled");
+    assert.equal(socket2.closed, true);
+    assert.ok(second.errors.includes("epoch_changed"));
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+    const socketCountAfterEpoch = harness.sockets.length;
+    socket1.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 10,
+      action: "upsert",
+      participant: awarenessParticipant(awarenessHandle(10)),
+    });
+    assert.equal(harness.sockets.length, socketCountAfterEpoch);
+    assert.equal(second.controller.participants.length, 0);
+  } finally {
+    harness.restore();
+  }
+});
+
+test("awareness client rate-limits sends to 4/s including 10s heartbeat, validates chosen display names and sends clear on leave", () => {
+  assert.equal(validateAwarenessDisplayName("  Alice  "), "Alice");
+  assert.equal(validateAwarenessDisplayName("alice@example.invalid"), null);
+  assert.equal(validateAwarenessDisplayName("bad\u0007name"), null);
+  assert.equal(validateAwarenessDisplayName(""), null);
+  assert.equal(validateAwarenessDisplayName("x".repeat(65)), null);
+  assert.equal(validateAwarenessSelection(awarenessSelection(1))?.root, "body");
+  assert.equal(
+    validateAwarenessSelection({
+      ...awarenessSelection(1),
+      anchor: { kind: "item", client: 1.5, clock: 1, assoc: 0 },
+    }),
+    null,
+  );
+  assert.equal(validateAwarenessSelection({ ...awarenessSelection(1), root: "meta" }), null);
+
+  const harness = createAwarenessHarness({ displayName: "  Alice  " });
+  try {
+    const connection = harness.connect();
+    const socket = harness.sockets[0];
+    socket.open();
+    socket.message(awarenessSnapshot({ seq: 0, participants: [] }));
+    assert.equal(connection.controller.status, "live");
+    assert.equal(socket.frames.length, 1);
+    assert.equal(socket.frames[0].display_name, "Alice");
+    assert.equal("selection" in socket.frames[0], false);
+
+    for (let index = 1; index <= 10; index++)
+      connection.controller.setSelection(awarenessSelection(index));
+    let active = socket.frames.filter(
+      (frame) => frame.type === "awareness" && frame.state === "active",
+    );
+    assert.equal(active.length, 4);
+    assert.equal(active.at(-1).selection.head.clock, 4);
+    harness.clock.advance(1000);
+    active = socket.frames.filter(
+      (frame) => frame.type === "awareness" && frame.state === "active",
+    );
+    assert.equal(active.length, 5);
+    assert.equal(active.at(-1).selection.head.clock, 11);
+    for (let index = 11; index <= 15; index++)
+      connection.controller.setSelection(awarenessSelection(index));
+    active = socket.frames.filter(
+      (frame) => frame.type === "awareness" && frame.state === "active",
+    );
+    assert.equal(active.length, 8);
+    harness.clock.advance(1000);
+    active = socket.frames.filter(
+      (frame) => frame.type === "awareness" && frame.state === "active",
+    );
+    assert.equal(active.length, 9);
+    assert.equal(active.at(-1).selection.head.clock, 16);
+    assert.equal(active.every((frame) => frame.version === 1), true);
+    assert.equal(active.every((frame) => frame.epoch === AWARENESS_EPOCH), true);
+
+    // Idle heartbeat sends an active frame every 10 seconds.
+    connection.controller.invalidate();
+    harness.clock.setNow(0);
+    const idle = harness.connect();
+    const idleSocket = harness.sockets.at(-1);
+    idleSocket.open();
+    idleSocket.message(awarenessSnapshot({ seq: 0, participants: [] }));
+    assert.equal(idleSocket.frames.length, 1);
+    harness.clock.advance(9999);
+    assert.equal(idleSocket.frames.length, 1);
+    harness.clock.advance(1);
+    assert.equal(idleSocket.frames.length, 2);
+    assert.equal(idleSocket.frames.at(-1).type, "awareness");
+    assert.equal(idleSocket.frames.at(-1).state, "active");
+    harness.clock.advance(10000);
+    assert.equal(idleSocket.frames.length, 3);
+    idle.controller.invalidate();
+
+    // Heartbeat shares the same <=4/s rate limiter as selection updates.
+    harness.clock.setNow(0);
+    const busy = harness.connect();
+    const busySocket = harness.sockets.at(-1);
+    busySocket.open();
+    busySocket.message(awarenessSnapshot({ seq: 0, participants: [] }));
+    harness.clock.advance(9999);
+    for (let index = 1; index <= 4; index++)
+      busy.controller.setSelection(awarenessSelection(index));
+    assert.equal(busySocket.frames.length, 5, "initial active + four updates");
+    harness.clock.advance(1);
+    assert.equal(busySocket.frames.length, 5, "heartbeat waits for a rate slot");
+    harness.clock.advance(999);
+    assert.equal(busySocket.frames.length, 6);
+    assert.equal(busySocket.frames.at(-1).state, "active");
+    busy.controller.invalidate();
+
+    // Invalid chosen display name is omitted; leave sends clear without optional fields.
+    harness.clock.setNow(0);
+    const leaving = harness.connect({ displayName: "alice@example.invalid" });
+    const leaveSocket = harness.sockets.at(-1);
+    leaveSocket.open();
+    leaveSocket.message(
+      awarenessSnapshot({
+        seq: 0,
+        participants: [awarenessParticipant(awarenessHandle(7), { display_name: "Carol" })],
+      }),
+    );
+    assert.equal("display_name" in leaveSocket.frames[0], false);
+    assert.equal(leaving.controller.participants.length, 1);
+    leaving.controller.leave();
+    assert.deepEqual(leaving.participants.at(-1), []);
+    assert.equal(leaving.controller.status, "disabled");
+    assert.equal(leaveSocket.closed, true);
+    assert.deepEqual(leaveSocket.frames.at(-1), {
+      type: "awareness",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      state: "clear",
+    });
+    assert.deepEqual(Object.keys(leaveSocket.frames.at(-1)).sort(), [
+      "epoch",
+      "state",
+      "type",
+      "version",
+    ]);
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+  } finally {
+    harness.restore();
+  }
+});
+
+test("awareness leave requires this-socket snapshot and shares the rolling send budget without delaying teardown", async () => {
+  const harness = createAwarenessHarness();
+  try {
+    // Snapshot + 3 active updates already fill the 4/s budget: leave suppresses clear and tears down now.
+    const full = harness.connect();
+    const fullSocket = harness.sockets.at(-1);
+    fullSocket.open();
+    fullSocket.message(
+      awarenessSnapshot({
+        seq: 0,
+        participants: [awarenessParticipant(awarenessHandle(1))],
+      }),
+    );
+    assert.equal(fullSocket.frames.length, 1);
+    for (let index = 1; index <= 3; index++)
+      full.controller.setSelection(awarenessSelection(index));
+    assert.equal(fullSocket.frames.length, 4);
+    full.controller.leave();
+    assert.equal(fullSocket.frames.length, 4, "clear must not exceed 4 frames in one rolling second");
+    assert.equal(
+      fullSocket.frames.some((frame) => frame.state === "clear"),
+      false,
+    );
+    assert.deepEqual(full.participants.at(-1), []);
+    assert.equal(full.controller.status, "disabled");
+    assert.equal(fullSocket.closed, true);
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+
+    // Rolling budget survives a fast socket replacement; replacement active waits for a slot.
+    harness.clock.setNow(0);
+    const budget = harness.connect();
+    const socketA = harness.sockets.at(-1);
+    socketA.open();
+    socketA.message(awarenessSnapshot({ seq: 0, participants: [] }));
+    for (let index = 1; index <= 3; index++)
+      budget.controller.setSelection(awarenessSelection(index));
+    assert.equal(socketA.frames.length, 4);
+    socketA.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 2,
+      action: "remove",
+      handle: awarenessHandle(1),
+    });
+    await tick();
+    const socketB = harness.sockets.at(-1);
+    assert.notEqual(socketB, socketA);
+    socketB.open();
+    socketB.message(awarenessSnapshot({ seq: 2, participants: [] }));
+    assert.equal(socketB.frames.length, 0);
+    assert.equal(harness.clock.pendingDelays().includes(1000), true);
+    harness.clock.advance(1000);
+    assert.equal(socketB.frames.length, 1);
+    assert.equal(socketB.frames[0].state, "active");
+    budget.controller.invalidate();
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+
+    // A replacement socket without its own snapshot never sends clear with the prior epoch.
+    harness.clock.setNow(0);
+    const replacement = harness.connect();
+    const firstSocket = harness.sockets.at(-1);
+    firstSocket.open();
+    firstSocket.message(awarenessSnapshot({ seq: 0, participants: [] }));
+    firstSocket.serverClose(1006);
+    harness.clock.advance(500);
+    await tick();
+    const replacementSocket = harness.sockets.at(-1);
+    assert.notEqual(replacementSocket, firstSocket);
+    assert.equal(replacement.controller.status, "connecting");
+    replacementSocket.open();
+    replacement.controller.leave();
+    assert.equal(replacementSocket.frames.length, 0);
+    assert.equal(replacementSocket.closed, true);
+    assert.equal(replacement.controller.status, "disabled");
+    assert.deepEqual(replacement.participants.at(-1), []);
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+  } finally {
+    harness.restore();
+  }
+});
+
+test("awareness client expires participants monotonically with ttl_remaining_ms capped at 30s", () => {
+  const harness = createAwarenessHarness();
+  try {
+    const connection = harness.connect();
+    const socket = harness.sockets[0];
+    socket.open();
+    socket.message(
+      awarenessSnapshot({
+        seq: 0,
+        participants: [
+          awarenessParticipant(awarenessHandle(1), { ttl_remaining_ms: 45000 }),
+        ],
+      }),
+    );
+    assert.equal(connection.controller.participants.length, 1);
+    harness.clock.advance(29999);
+    assert.equal(connection.controller.participants.length, 1);
+    harness.clock.advance(1);
+    assert.equal(connection.controller.participants.length, 0);
+    assert.deepEqual(connection.participants.at(-1), []);
+    connection.controller.invalidate();
+  } finally {
+    harness.restore();
+  }
+
+  const monotonic = createAwarenessHarness();
+  try {
+    const connection = monotonic.connect();
+    const socket = monotonic.sockets[0];
+    socket.open();
+    socket.message(
+      awarenessSnapshot({
+        seq: 0,
+        participants: [awarenessParticipant(awarenessHandle(2), { ttl_remaining_ms: 30000 })],
+      }),
+    );
+    assert.equal(connection.controller.participants.length, 1);
+    monotonic.clock.setNow(20000);
+    socket.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 1,
+      action: "upsert",
+      participant: awarenessParticipant(awarenessHandle(2), { ttl_remaining_ms: 1000 }),
+    });
+    monotonic.clock.setNow(5000);
+    socket.message({
+      type: "awareness_event",
+      version: 1,
+      epoch: AWARENESS_EPOCH,
+      seq: 2,
+      action: "upsert",
+      participant: awarenessParticipant(awarenessHandle(2), { ttl_remaining_ms: 30000 }),
+    });
+    // Monotonic clock was observed at 20000, so the 30s expiry is at 50000.
+    monotonic.clock.advance(44999);
+    assert.equal(connection.controller.participants.length, 1);
+    monotonic.clock.advance(1);
+    assert.equal(connection.controller.participants.length, 0);
+    assert.deepEqual(connection.participants.at(-1), []);
+    connection.controller.invalidate();
+  } finally {
+    monotonic.restore();
+  }
+});
+
+test("awareness client wipes immediately on opt-out, disconnect, revocation and errors, and reconnects only with capped backoff after settings refresh", async () => {
+  const harness = createAwarenessHarness();
+  try {
+    const optOut = harness.connect();
+    const optSocket = harness.sockets.at(-1);
+    optSocket.open();
+    optSocket.message(
+      awarenessSnapshot({
+        seq: 1,
+        participants: [awarenessParticipant(awarenessHandle(1))],
+      }),
+    );
+    assert.equal(optOut.controller.participants.length, 1);
+    optOut.controller.invalidate();
+    assert.deepEqual(optOut.participants.at(-1), []);
+    assert.equal(optOut.controller.participants.length, 0);
+    assert.equal(optOut.controller.status, "disabled");
+    assert.equal(optSocket.closed, true);
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+    // Stale socket frames and closes after invalidation are discarded.
+    optSocket.message({ type: "error", code: "unauthorized" });
+    optSocket.serverClose(1006);
+    assert.equal(optOut.controller.status, "disabled");
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+
+    const refreshBeforeRevocation = harness.refreshCalls();
+    const revoked = harness.connect();
+    const revokedSocket = harness.sockets.at(-1);
+    revokedSocket.open();
+    revokedSocket.message(
+      awarenessSnapshot({
+        seq: 1,
+        participants: [awarenessParticipant(awarenessHandle(2))],
+      }),
+    );
+    revokedSocket.serverClose(1008);
+    assert.deepEqual(revoked.participants.at(-1), []);
+    assert.equal(revoked.controller.status, "disabled");
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+    assert.equal(harness.refreshCalls(), refreshBeforeRevocation);
+
+    const missing = harness.connect();
+    const missingSocket = harness.sockets.at(-1);
+    missingSocket.open();
+    missingSocket.serverClose(4403);
+    assert.equal(missing.controller.status, "disabled");
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+    assert.ok(missing.errors.includes("awareness_disabled"));
+
+    const consent = harness.connect();
+    const consentSocket = harness.sockets.at(-1);
+    consentSocket.open();
+    consentSocket.message(
+      awarenessSnapshot({
+        seq: 1,
+        participants: [awarenessParticipant(awarenessHandle(3))],
+      }),
+    );
+    consentSocket.message({ type: "error", code: "consent_required" });
+    assert.deepEqual(consent.participants.at(-1), []);
+    assert.equal(consent.controller.status, "disabled");
+    assert.equal(consentSocket.closed, true);
+    assert.ok(consent.errors.includes("consent_required"));
+
+    // Transient disconnect wipes immediately and waits for settings refresh + backoff timer.
+    const refreshBeforeTransient = harness.refreshCalls();
+    const transient = harness.connect();
+    const transientSocket = harness.sockets.at(-1);
+    transientSocket.open();
+    transientSocket.message(
+      awarenessSnapshot({
+        seq: 1,
+        participants: [awarenessParticipant(awarenessHandle(4))],
+      }),
+    );
+    assert.equal(transient.controller.status, "live");
+    transientSocket.serverClose(1006);
+    assert.deepEqual(transient.participants.at(-1), []);
+    assert.equal(transient.controller.status, "disconnected");
+    assert.equal(harness.refreshCalls(), refreshBeforeTransient);
+    assert.deepEqual(harness.clock.pendingDelays(), [500]);
+    harness.clock.advance(499);
+    await tick();
+    assert.equal(harness.refreshCalls(), refreshBeforeTransient);
+    harness.clock.advance(1);
+    await tick();
+    assert.equal(harness.refreshCalls(), refreshBeforeTransient + 1);
+    const firstReconnectSocket = harness.sockets.at(-1);
+    assert.notEqual(firstReconnectSocket, transientSocket);
+    assert.equal(firstReconnectSocket.url, transientSocket.url);
+    assert.equal(transient.controller.status, "connecting");
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+
+    // Repeated pre-snapshot failures back off with exponential cap at 30s.
+    const delays = [];
+    let currentSocket = firstReconnectSocket;
+    for (let index = 0; index < 8; index++) {
+      currentSocket.open();
+      assert.deepEqual(harness.clock.pendingDelays(), []);
+      currentSocket.serverClose(1006);
+      const delay = harness.clock.pendingDelays()[0];
+      delays.push(delay);
+      harness.clock.advance(delay);
+      await tick();
+      currentSocket = harness.sockets.at(-1);
+    }
+    assert.deepEqual(delays, [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000]);
+    transient.controller.invalidate();
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+
+    // A failed settings refresh on reconnect disables instead of reopening.
+    harness.setRefreshResult(async () => false);
+    const denied = harness.connect();
+    const deniedSocket = harness.sockets.at(-1);
+    deniedSocket.open();
+    deniedSocket.message(
+      awarenessSnapshot({
+        seq: 1,
+        participants: [awarenessParticipant(awarenessHandle(5))],
+      }),
+    );
+    deniedSocket.serverClose(1006);
+    assert.equal(denied.controller.status, "disconnected");
+    assert.deepEqual(harness.clock.pendingDelays(), [500]);
+    harness.clock.advance(500);
+    await tick();
+    assert.equal(denied.controller.status, "disabled");
+    assert.equal(harness.sockets.at(-1), deniedSocket);
+    assert.deepEqual(harness.clock.pendingDelays(), []);
+  } finally {
+    harness.restore();
+  }
+});
+
+const FAKE_REACT_SOURCE = `
+let active = null;
+export function __setActive(value) { active = value; }
+export function useState(initial) {
+  const instance = active;
+  const index = instance.cursor++;
+  if (!(index in instance.slots)) {
+    instance.slots[index] = typeof initial === "function" ? initial() : initial;
+  }
+  const setState = (updater) => {
+    const previous = instance.slots[index];
+    const next = typeof updater === "function" ? updater(previous) : updater;
+    if (Object.is(previous, next)) return;
+    instance.slots[index] = next;
+    instance.rerender();
+  };
+  return [instance.slots[index], setState];
+}
+export function useRef(initial) {
+  const instance = active;
+  const index = instance.cursor++;
+  if (!(index in instance.slots)) instance.slots[index] = { current: initial };
+  return instance.slots[index];
+}
+export function useMemo(factory, deps) {
+  const instance = active;
+  const index = instance.cursor++;
+  const previous = instance.slots[index];
+  const changed = !previous || !deps || !previous.deps || deps.some((dep, i) => !Object.is(dep, previous.deps[i]));
+  if (changed) instance.slots[index] = { value: factory(), deps };
+  return instance.slots[index].value;
+}
+export function useCallback(fn, deps) {
+  return useMemo(() => fn, deps);
+}
+export function useEffect(effect, deps) {
+  const instance = active;
+  const index = instance.cursor++;
+  const previous = instance.slots[index];
+  const changed = !previous || !deps || !previous.deps || deps.some((dep, i) => !Object.is(dep, previous.deps[i]));
+  if (changed) {
+    instance.slots[index] = { deps };
+    instance.pendingEffects.push({ index, effect });
+  }
+}
+`;
+
+function createHookRunner(TestReact, useAwareness, initialProps) {
+  const instance = { cursor: 0, slots: [], pendingEffects: [], rerender: () => {} };
+  const effectCleanups = new Map();
+  let props = initialProps;
+  let latest = null;
+  let rendering = false;
+  let needsRender = true;
+  let mounted = true;
+  const tick = () => {
+    if (!mounted) return;
+    if (rendering) {
+      needsRender = true;
+      return;
+    }
+    rendering = true;
+    try {
+      while (needsRender) {
+        needsRender = false;
+        instance.cursor = 0;
+        TestReact.__setActive(instance);
+        latest = useAwareness(props);
+        TestReact.__setActive(null);
+        const pending = instance.pendingEffects.splice(0);
+        for (const entry of pending) {
+          const previousCleanup = effectCleanups.get(entry.index);
+          if (previousCleanup) {
+            effectCleanups.delete(entry.index);
+            previousCleanup();
+          }
+          const cleanup = entry.effect();
+          effectCleanups.set(entry.index, typeof cleanup === "function" ? cleanup : null);
+        }
+      }
+    } finally {
+      rendering = false;
+      TestReact.__setActive(null);
+    }
+  };
+  instance.rerender = () => {
+    if (!mounted) return;
+    needsRender = true;
+    tick();
+  };
+  tick();
+  return {
+    get current() {
+      return latest;
+    },
+    setProps(next) {
+      props = next;
+      needsRender = true;
+      tick();
+    },
+    unmount() {
+      mounted = false;
+      for (const cleanup of effectCleanups.values()) if (cleanup) cleanup();
+      effectCleanups.clear();
+    },
+  };
+}
+
+test("awareness hook scopes state to current note and eligibility across delayed settings and delayed snapshots", async () => {
+  const hookResult = await build({
+    stdin: {
+      contents: `import * as TestReact from 'react';
+        import { useAwareness } from './frontend/presentation/use-awareness.ts';
+        export { TestReact, useAwareness };`,
+      resolveDir: root,
+    },
+    nodePaths: [join(root, "frontend/node_modules")],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    write: false,
+    plugins: [
+      {
+        name: "fake-react",
+        setup(builder) {
+          builder.onResolve({ filter: /^react$/ }, () => ({ path: "react", namespace: "fake-react" }));
+          builder.onLoad({ filter: /.*/, namespace: "fake-react" }, () => ({
+            contents: FAKE_REACT_SOURCE,
+            loader: "js",
+          }));
+        },
+      },
+    ],
+  });
+  const hookEntry = join(directory, "awareness-hook.mjs");
+  await writeFile(hookEntry, hookResult.outputFiles[0].text);
+  const { TestReact, useAwareness } = await import(pathToFileURL(hookEntry));
+
+  const previousWindow = globalThis.window;
+  const previousDocument = globalThis.document;
+  const previousBroadcastChannel = globalThis.BroadcastChannel;
+  const previousWebSocket = globalThis.WebSocket;
+  const sockets = [];
+  class HookSocket {
+    readyState = 0;
+    onmessage = null;
+    onclose = null;
+    onerror = null;
+    frames = [];
+    closed = false;
+    constructor(url, protocol) {
+      this.url = url;
+      this.protocol = protocol;
+      sockets.push(this);
+    }
+    open() {
+      this.readyState = 1;
+    }
+    send(text) {
+      this.frames.push(JSON.parse(text));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+    message(frame) {
+      this.onmessage?.({ data: JSON.stringify(frame) });
+    }
+  }
+  globalThis.window = {
+    location: { origin: "https://notes.example.invalid" },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.document = {
+    hidden: false,
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.BroadcastChannel = class {
+    constructor(name) {
+      this.name = name;
+      this.onmessage = null;
+      this.closed = false;
+    }
+    close() {
+      this.closed = true;
+    }
+    postMessage() {}
+  };
+  globalThis.WebSocket = HookSocket;
+
+  let runner = null;
+  try {
+    const pendingSettings = [];
+    const api = (path) => {
+      assert.equal(path, "/settings/awareness");
+      return new Promise((resolve, reject) => pendingSettings.push({ resolve, reject }));
+    };
+    const allowedSettings = {
+      deployment_enabled: true,
+      opt_out: false,
+      scope: "editors_only",
+    };
+    const settle = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await tick();
+    };
+    const noteA = "00000000-0000-4000-8000-0000000000e1";
+    const noteB = "00000000-0000-4000-8000-0000000000e2";
+    const propsFor = (noteId, overrides = {}) => ({
+      api,
+      authenticated: true,
+      sessionIdentity: "synthetic-session",
+      workspaceId: AWARENESS_WORKSPACE,
+      noteId,
+      role: "editor",
+      writable: true,
+      displayName: "Alice",
+      ...overrides,
+    });
+    const assertClean = () => {
+      assert.equal(runner.current.status, "disabled");
+      assert.deepEqual(runner.current.participants, []);
+      assert.equal(runner.current.epoch, null);
+      assert.equal(runner.current.seq, 0);
+    };
+
+    runner = createHookRunner(TestReact, useAwareness, propsFor(noteA));
+    assert.equal(pendingSettings.length, 1);
+    assertClean();
+
+    // Delayed settings on A, switched to B first: stale A settings must open no socket.
+    runner.setProps(propsFor(noteB));
+    assertClean();
+    assert.equal(pendingSettings.length, 2);
+    pendingSettings[0].resolve(allowedSettings);
+    await settle();
+    assert.equal(sockets.length, 0);
+    assertClean();
+    pendingSettings[1].resolve(allowedSettings);
+    await settle();
+    assert.equal(sockets.length, 1);
+    const socketB = sockets[0];
+    assert.equal(socketB.url.includes(noteB), true);
+    assert.equal(socketB.protocol, "graphstead-awareness-v1");
+    assert.equal(runner.current.status, "connecting");
+    assert.deepEqual(runner.current.participants, []);
+    socketB.open();
+    socketB.message(
+      awarenessSnapshot({
+        epoch: AWARENESS_EPOCH,
+        seq: 2,
+        participants: [awarenessParticipant(awarenessHandle(2), { display_name: "Bob" })],
+      }),
+    );
+    assert.equal(runner.current.status, "live");
+    assert.deepEqual(
+      runner.current.participants.map((participant) => participant.display_name),
+      ["Bob"],
+    );
+    assert.equal(runner.current.seq, 2);
+
+    // Switch from live B to A with delayed settings: first render is empty and B leaves.
+    runner.setProps(propsFor(noteA));
+    assertClean();
+    assert.equal(socketB.closed, true);
+    assert.equal(pendingSettings.length, 3);
+    socketB.message(
+      awarenessSnapshot({
+        seq: 9,
+        participants: [awarenessParticipant(awarenessHandle(2), { display_name: "Bob" })],
+      }),
+    );
+    assertClean();
+    pendingSettings[2].resolve(allowedSettings);
+    await settle();
+    assert.equal(sockets.length, 2);
+    const socketA = sockets[1];
+    assert.equal(socketA.url.includes(noteA), true);
+    socketA.open();
+    assert.equal(runner.current.status, "connecting");
+    assert.deepEqual(runner.current.participants, []);
+    assert.equal(runner.current.epoch, null);
+    socketA.message(
+      awarenessSnapshot({
+        epoch: AWARENESS_EPOCH,
+        seq: 5,
+        participants: [awarenessParticipant(awarenessHandle(1), { display_name: "Alice" })],
+      }),
+    );
+    assert.equal(runner.current.status, "live");
+    assert.deepEqual(
+      runner.current.participants.map((participant) => participant.display_name),
+      ["Alice"],
+    );
+    assert.equal(runner.current.seq, 5);
+
+    // Switch A -> B with delayed B snapshot: empty immediately, then connecting empty until snapshot.
+    runner.setProps(propsFor(noteB));
+    assertClean();
+    assert.equal(socketA.closed, true);
+    assert.equal(pendingSettings.length, 4);
+    pendingSettings[3].resolve(allowedSettings);
+    await settle();
+    assert.equal(sockets.length, 3);
+    const socketB2 = sockets[2];
+    assert.equal(socketB2.url.includes(noteB), true);
+    socketB2.open();
+    assert.equal(runner.current.status, "connecting");
+    assert.deepEqual(runner.current.participants, []);
+    assert.equal(runner.current.epoch, null);
+    socketA.message(
+      awarenessSnapshot({
+        seq: 5,
+        participants: [awarenessParticipant(awarenessHandle(1), { display_name: "Alice" })],
+      }),
+    );
+    assert.deepEqual(runner.current.participants, []);
+    socketB2.message(
+      awarenessSnapshot({
+        seq: 3,
+        participants: [awarenessParticipant(awarenessHandle(3), { display_name: "Cara" })],
+      }),
+    );
+    assert.equal(runner.current.status, "live");
+    assert.deepEqual(
+      runner.current.participants.map((participant) => participant.display_name),
+      ["Cara"],
+    );
+
+    // Eligibility loss wipes on the first render and closes the active socket.
+    runner.setProps(propsFor(noteB, { writable: false }));
+    assertClean();
+    assert.equal(socketB2.closed, true);
+    assert.equal(pendingSettings.length, 4);
+    socketB2.message(
+      awarenessSnapshot({
+        seq: 4,
+        participants: [awarenessParticipant(awarenessHandle(3), { display_name: "Cara" })],
+      }),
+    );
+    assertClean();
+
+    // Cleanup wipes even when the scope key is unchanged (same note, effect dependency change).
+    runner.setProps(propsFor(noteB));
+    assertClean();
+    assert.equal(pendingSettings.length, 5);
+    pendingSettings[4].resolve(allowedSettings);
+    await settle();
+    assert.equal(sockets.length, 4);
+    const socketB3 = sockets[3];
+    socketB3.open();
+    socketB3.message(
+      awarenessSnapshot({
+        seq: 6,
+        participants: [awarenessParticipant(awarenessHandle(4), { display_name: "Dana" })],
+      }),
+    );
+    assert.deepEqual(
+      runner.current.participants.map((participant) => participant.display_name),
+      ["Dana"],
+    );
+    runner.setProps(propsFor(noteB, { allowInsecureLoopback: true }));
+    assertClean();
+    assert.equal(socketB3.closed, true);
+    assert.equal(pendingSettings.length, 6);
+    pendingSettings[5].resolve(allowedSettings);
+    await settle();
+    assert.equal(sockets.length, 5);
+    const socketB4 = sockets[4];
+    socketB4.open();
+    socketB4.message(
+      awarenessSnapshot({
+        seq: 7,
+        participants: [awarenessParticipant(awarenessHandle(5), { display_name: "Eve" })],
+      }),
+    );
+    assert.deepEqual(
+      runner.current.participants.map((participant) => participant.display_name),
+      ["Eve"],
+    );
+    runner.unmount();
+    assert.equal(socketB4.closed, true);
+  } finally {
+    if (runner) runner.unmount();
+    globalThis.window = previousWindow;
+    globalThis.document = previousDocument;
+    globalThis.BroadcastChannel = previousBroadcastChannel;
+    globalThis.WebSocket = previousWebSocket;
+  }
 });

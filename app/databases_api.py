@@ -13,7 +13,7 @@ from .infra.storage import db
 from .domain.titles import title_ok
 from .workspace_api import identifier, mutation
 from .workspace_migration import POLICY_LOCK
-from . import store
+from . import store, workspace_api
 
 PROP_TYPES = {'text', 'select', 'multi_select', 'number', 'date', 'checkbox', 'url'}
 VIEW_TYPES = {'table', 'board', 'gallery', 'list'}
@@ -69,13 +69,24 @@ _STARTER_TEMPLATES_KO = {
                 ],
             },
             {'id': 'due', 'name': '마감일', 'type': 'date'},
+            {
+                'id': 'tags',
+                'name': '태그',
+                'type': 'multi_select',
+                'options': [
+                    {'value': '기획', 'color': 'blue'},
+                    {'value': '개발', 'color': 'green'},
+                    {'value': '버그', 'color': 'red'},
+                    {'value': '긴급', 'color': 'orange'},
+                ],
+            },
             {'id': 'owner', 'name': '담당자', 'type': 'text'},
             {'id': 'done', 'name': '완료', 'type': 'checkbox'},
         ],
         'sample_rows': [
-            {'title': 'LLM Wiki 아키텍처 정리', 'icon': 'i:sense', 'values': {'status': '진행 중', 'priority': '높음', 'done': False}},
-            {'title': 'MCP 도구 권한 점검', 'icon': 'i:lock', 'values': {'status': '할 일', 'priority': '보통', 'done': False}},
-            {'title': '첫 지식 베이스 세팅', 'icon': 'i:spark', 'values': {'status': '완료', 'priority': '낮음', 'done': True}},
+            {'title': 'LLM Wiki 아키텍처 정리', 'icon': 'i:sense', 'values': {'status': '진행 중', 'priority': '높음', 'tags': ['기획', '개발'], 'done': False}},
+            {'title': 'MCP 도구 권한 점검', 'icon': 'i:lock', 'values': {'status': '할 일', 'priority': '보통', 'tags': ['버그'], 'done': False}},
+            {'title': '첫 지식 베이스 세팅', 'icon': 'i:spark', 'values': {'status': '완료', 'priority': '낮음', 'tags': ['개발'], 'done': True}},
         ],
     },
     'wiki_hub': {
@@ -114,20 +125,7 @@ _STARTER_TEMPLATES_KO = {
     'blank': {
         'icon': 'i:table',
         'default_view': 'table',
-        'properties': [
-            {
-                'id': 'status',
-                'name': '상태',
-                'type': 'select',
-                'options': [
-                    {'value': '시작 전', 'color': 'gray'},
-                    {'value': '진행 중', 'color': 'blue'},
-                    {'value': '완료', 'color': 'green'},
-                ],
-            },
-            {'id': 'tags', 'name': '태그', 'type': 'multi_select', 'options': []},
-            {'id': 'notes', 'name': '메모', 'type': 'text'},
-        ],
+        'properties': [],
         'sample_rows': [],
     },
 }
@@ -158,13 +156,24 @@ _STARTER_TEMPLATES_EN = {
                 ],
             },
             {'id': 'due', 'name': 'Due date', 'type': 'date'},
+            {
+                'id': 'tags',
+                'name': 'Tags',
+                'type': 'multi_select',
+                'options': [
+                    {'value': 'Planning', 'color': 'blue'},
+                    {'value': 'Development', 'color': 'green'},
+                    {'value': 'Bug', 'color': 'red'},
+                    {'value': 'Urgent', 'color': 'orange'},
+                ],
+            },
             {'id': 'owner', 'name': 'Owner', 'type': 'text'},
             {'id': 'done', 'name': 'Done', 'type': 'checkbox'},
         ],
         'sample_rows': [
-            {'title': 'LLM Wiki architecture notes', 'icon': 'i:sense', 'values': {'status': 'In progress', 'priority': 'High', 'done': False}},
-            {'title': 'MCP tool permission audit', 'icon': 'i:lock', 'values': {'status': 'To do', 'priority': 'Medium', 'done': False}},
-            {'title': 'Initial knowledge base setup', 'icon': 'i:spark', 'values': {'status': 'Done', 'priority': 'Low', 'done': True}},
+            {'title': 'LLM Wiki architecture notes', 'icon': 'i:sense', 'values': {'status': 'In progress', 'priority': 'High', 'tags': ['Planning', 'Development'], 'done': False}},
+            {'title': 'MCP tool permission audit', 'icon': 'i:lock', 'values': {'status': 'To do', 'priority': 'Medium', 'tags': ['Bug'], 'done': False}},
+            {'title': 'Initial knowledge base setup', 'icon': 'i:spark', 'values': {'status': 'Done', 'priority': 'Low', 'tags': ['Development'], 'done': True}},
         ],
     },
     'wiki_hub': {
@@ -203,20 +212,7 @@ _STARTER_TEMPLATES_EN = {
     'blank': {
         'icon': 'i:table',
         'default_view': 'table',
-        'properties': [
-            {
-                'id': 'status',
-                'name': 'Status',
-                'type': 'select',
-                'options': [
-                    {'value': 'Not started', 'color': 'gray'},
-                    {'value': 'In progress', 'color': 'blue'},
-                    {'value': 'Done', 'color': 'green'},
-                ],
-            },
-            {'id': 'tags', 'name': 'Tags', 'type': 'multi_select', 'options': []},
-            {'id': 'notes', 'name': 'Notes', 'type': 'text'},
-        ],
+        'properties': [],
         'sample_rows': [],
     },
 }
@@ -226,8 +222,10 @@ STARTER_TEMPLATES_EN = _STARTER_TEMPLATES_EN
 
 
 def _template_for(lang: str, key: str) -> dict:
+    if not isinstance(key, str) or key not in ('tasks', 'wiki_hub', 'blank'):
+        raise ValueError('Unknown template')
     catalog = STARTER_TEMPLATES_EN if lang == 'en' else STARTER_TEMPLATES
-    return catalog.get(key, catalog['blank'])
+    return catalog[key]
 
 
 def reject_nul(value):
@@ -528,6 +526,58 @@ def _readable_note_ids(scope, c) -> set[str]:
         (scope.principal.workspace_id, list(ids)),
     ).fetchall()
     return {str(r['id']) for r in rows}
+
+
+def _summary_body(db_name, values, properties):
+    prop_lines = []
+    for p in properties:
+        if not isinstance(p, dict) or not isinstance(p.get('id'), str) or p['id'] not in values:
+            continue
+        raw_val = values[p['id']]
+        if isinstance(raw_val, list):
+            rendered = ', '.join(str(x) for x in raw_val)
+        elif isinstance(raw_val, bool):
+            rendered = 'true' if raw_val else 'false'
+        else:
+            rendered = str(raw_val)
+        prop_lines.append(f"- **{p.get('name', p['id'])}**: {rendered}")
+    body = f"## {db_name}\n" + ('\n'.join(prop_lines) if prop_lines else '') + '\n\n'
+    if len(body.encode('utf-8')) > 262144 or '\x00' in body:
+        raise ValueError('Note exceeds 256 KiB')
+    return body
+
+
+def _commit_linked_pages(scope, pages, apply, operation):
+    uploads = []
+    commit_attempted = False
+    try:
+        for page in pages:
+            _client, page['key'] = store.upload_note_object(
+                page['note_id'], 1, page['body'], ledger=uploads
+            )
+        with workspace_api.db() as c:
+            c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+            scope.authenticate(c)
+            result = apply(c)
+            for page in pages:
+                if page.get('icon') or page.get('cover'):
+                    c.execute(
+                        'UPDATE notes SET icon=%s, cover=%s WHERE id=%s',
+                        (
+                            (page.get('icon') or '').removeprefix('e:'),
+                            page.get('cover') or '',
+                            page['note_id'],
+                        ),
+                    )
+            scope.stamp(c)
+            commit_attempted = True
+        return result
+    except BaseException:
+        if commit_attempted:
+            store.log_ambiguous_commit(operation)
+        else:
+            store.cleanup_note_objects(uploads)
+        raise
 
 
 def _view_names(lang='ko'):
@@ -1709,7 +1759,7 @@ def register_databases_api(app, current, write_guard):
             raise ValueError('Invalid database payload')
         allowed = {
             'name', 'icon', 'description', 'template', 'default_view', 'properties',
-            'seed_samples', 'lang', 'views', 'default_view_id',
+            'seed_samples', 'lang', 'views', 'default_view_id', 'create_pages',
         }
         if set(body.keys()) - allowed:
             raise ValueError('Unknown database field')
@@ -1719,7 +1769,7 @@ def register_databases_api(app, current, write_guard):
         lang = body.get('lang', 'ko')
         if lang not in ('ko', 'en'):
             raise ValueError('Invalid lang')
-        template_key = body.get('template', 'tasks')
+        template_key = body['template'] if 'template' in body else 'tasks'
         tpl = _template_for(lang, template_key)
         icon = _strict_icon(body.get('icon') if body.get('icon') is not None else tpl['icon'], 'icon')
         description = _db_description(body.get('description', ''))
@@ -1730,6 +1780,9 @@ def register_databases_api(app, current, write_guard):
         seed = body.get('seed_samples', True)
         if type(seed) is not bool:
             raise ValueError('seed_samples must be a boolean')
+        create_pages = body.get('create_pages', False)
+        if type(create_pages) is not bool:
+            raise ValueError('create_pages must be a boolean')
         stored_views = []
         default_view_id = None
         default_view_col = default_view
@@ -1751,27 +1804,113 @@ def register_databases_api(app, current, write_guard):
                     default_view_col = chosen['kind']
         else:
             default_view_id = None
+        seed_task_tags = False
+        if seed and template_key == 'tasks':
+            tags_prop = next(
+                (p for p in properties if isinstance(p, dict) and p.get('id') == 'tags'),
+                None,
+            )
+            if isinstance(tags_prop, dict) and tags_prop.get('type') == 'multi_select':
+                allowed_tags = {
+                    o.get('value') for o in (tags_prop.get('options') or [])
+                    if isinstance(o, dict) and isinstance(o.get('value'), str)
+                }
+                seed_task_tags = True
+                for sample in tpl.get('sample_rows', []):
+                    sample_values = sample.get('values', {})
+                    if not isinstance(sample_values, dict) or 'tags' not in sample_values:
+                        continue
+                    raw_tags = sample_values.get('tags')
+                    if not isinstance(raw_tags, list) or any(
+                        not isinstance(tag, str) or (allowed_tags and tag not in allowed_tags)
+                        for tag in raw_tags
+                    ):
+                        seed_task_tags = False
+                        break
         did = str(uuid.uuid4())
-        with mutation(scope, False) as c:
-            scope.can_create(c)
-            rec = c.execute(
-                """INSERT INTO workspace_databases(id,workspace_id,name,icon,description,properties,
-                                                    default_view,views,default_view_id,created_by)
-                   VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb,%s,%s) RETURNING *""",
-                (did, wid, name, icon, description, json.dumps(properties, ensure_ascii=False),
-                 default_view_col, json.dumps(stored_views, ensure_ascii=False), default_view_id,
-                 scope.principal.user_id),
-            ).fetchone()
-            sample_rows = tpl.get('sample_rows', []) if seed else []
-            for idx, sample in enumerate(sample_rows):
-                rid = str(uuid.uuid4())
-                vals = validate_row_values(sample.get('values', {}), properties)
-                c.execute(
-                    """INSERT INTO database_rows(id,database_id,workspace_id,title,icon,cover,values,position)
-                       VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s)""",
-                    (rid, did, wid, sample['title'], sample.get('icon', ''), sample.get('cover', ''), json.dumps(vals, ensure_ascii=False), idx),
-                )
-        return _format_db(rec, len(sample_rows), lang)
+        sample_rows = tpl.get('sample_rows', []) if seed else []
+        prepared = []
+        for sample in sample_rows:
+            sample_values = sample.get('values', {})
+            if (
+                template_key == 'tasks'
+                and not seed_task_tags
+                and isinstance(sample_values, dict)
+                and 'tags' in sample_values
+            ):
+                sample_values = {
+                    key: value for key, value in sample_values.items() if key != 'tags'
+                }
+            vals = validate_row_values(sample_values, properties)
+            title = title_ok(sample['title'])
+            prepared.append({
+                'row_id': str(uuid.uuid4()),
+                'note_id': str(uuid.uuid4()) if create_pages else None,
+                'title': title,
+                'body': _summary_body(name, _visible_values(vals, properties), properties) if create_pages else None,
+                'icon': sample.get('icon', ''),
+                'cover': sample.get('cover', ''),
+                'vals': vals,
+            })
+        if create_pages:
+            with db() as c:
+                scope.authenticate(c)
+                scope.can_create(c)
+            pages = [
+                {
+                    'note_id': item['note_id'],
+                    'title': item['title'],
+                    'body': item['body'],
+                    'icon': item['icon'],
+                    'cover': item['cover'],
+                }
+                for item in prepared
+            ]
+
+            def apply(c):
+                scope.can_create(c)
+                rec = c.execute(
+                    """INSERT INTO workspace_databases(id,workspace_id,name,icon,description,properties,
+                                                        default_view,views,default_view_id,created_by)
+                       VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb,%s,%s) RETURNING *""",
+                    (did, wid, name, icon, description, json.dumps(properties, ensure_ascii=False),
+                     default_view_col, json.dumps(stored_views, ensure_ascii=False), default_view_id,
+                     scope.principal.user_id),
+                ).fetchone()
+                for idx, item in enumerate(prepared):
+                    store.commit_uploaded_note(
+                        item['title'], item['body'], pages[idx]['key'],
+                        connection=c, new_note_id=item['note_id'],
+                        acquire_lock=False, stamp_scope=False, scope=scope,
+                    )
+                    c.execute(
+                        """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,icon,cover,values,position)
+                           VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s)""",
+                        (item['row_id'], did, wid, item['note_id'], item['title'],
+                         item['icon'], item['cover'], json.dumps(item['vals'], ensure_ascii=False), idx),
+                    )
+                return rec
+
+            rec = _commit_linked_pages(scope, pages, apply, 'policy_lock_create_database')
+        else:
+            with mutation(scope, False) as c:
+                scope.can_create(c)
+                rec = c.execute(
+                    """INSERT INTO workspace_databases(id,workspace_id,name,icon,description,properties,
+                                                        default_view,views,default_view_id,created_by)
+                       VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb,%s,%s) RETURNING *""",
+                    (did, wid, name, icon, description, json.dumps(properties, ensure_ascii=False),
+                     default_view_col, json.dumps(stored_views, ensure_ascii=False), default_view_id,
+                     scope.principal.user_id),
+                ).fetchone()
+                for idx, item in enumerate(prepared):
+                    c.execute(
+                        """INSERT INTO database_rows(id,database_id,workspace_id,title,icon,cover,values,position)
+                           VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s)""",
+                        (item['row_id'], did, wid, item['title'], item['icon'], item['cover'],
+                         json.dumps(item['vals'], ensure_ascii=False), idx),
+                    )
+        return _format_db(rec, len(prepared), lang)
 
     @app.get('/api/databases/{db_id}')
     def get_database(db_id: str, page: int = 1, row=Depends(current), lang: str = 'ko'):
@@ -2000,11 +2139,22 @@ def register_databases_api(app, current, write_guard):
         did = identifier(db_id)
         if not isinstance(body, dict):
             raise ValueError('Invalid row payload')
-        allowed = {'title', 'icon', 'cover', 'values', 'expected_db_rev'}
+        allowed = {'title', 'icon', 'cover', 'values', 'expected_db_rev', 'create_page'}
         if set(body.keys()) - allowed:
             raise ValueError('Unknown row field')
         expected_db_rev = _require_rev(body, 'expected_db_rev')
-        title = _row_title(body.get('title'), default='제목 없음')
+        create_page = body.get('create_page', False)
+        if type(create_page) is not bool:
+            raise ValueError('create_page must be a boolean')
+        if create_page:
+            if 'title' not in body:
+                title = title_ok('제목 없음')
+            elif not isinstance(body.get('title'), str):
+                raise ValueError('Invalid row title')
+            else:
+                title = title_ok(body.get('title'))
+        else:
+            title = _row_title(body.get('title'), default='제목 없음')
         icon = _strict_icon(body.get('icon', ''))
         cover = _strict_cover(body.get('cover', ''))
         values = body.get('values', {})
@@ -2012,7 +2162,63 @@ def register_databases_api(app, current, write_guard):
             raise ValueError('Row values must be an object')
         scope = row['scope']
         wid = scope.principal.workspace_id
-        with mutation(scope, False) as c:
+        if not create_page:
+            with mutation(scope, False) as c:
+                scope.can_create(c)
+                drow = c.execute(
+                    'SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s FOR UPDATE',
+                    (did, wid),
+                ).fetchone()
+                if not drow:
+                    raise HTTPException(404, 'Database not found')
+                if int(drow['rev']) != expected_db_rev:
+                    raise HTTPException(409, 'Database changed; reload before editing.')
+                props = drow['properties'] if isinstance(drow['properties'], list) else []
+                vals = validate_row_values(values, props)
+                pos_row = c.execute(
+                    'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM database_rows WHERE database_id=%s AND workspace_id=%s',
+                    (did, wid),
+                ).fetchone()
+                rid = str(uuid.uuid4())
+                rec = c.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,title,icon,cover,values,position)
+                       VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s) RETURNING *""",
+                    (rid, did, wid, title, icon, cover, json.dumps(vals, ensure_ascii=False), int(pos_row['next_pos'])),
+                ).fetchone()
+                touched = c.execute(
+                    """UPDATE workspace_databases SET content_rev=content_rev+1, updated=now()
+                       WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING id""",
+                    (did, wid, expected_db_rev),
+                ).fetchone()
+                if not touched:
+                    raise HTTPException(409, 'Database changed; reload before editing.')
+                readable = _readable_note_ids(scope, c)
+            return _format_row(rec, props, readable)
+        with db() as c:
+            scope.authenticate(c)
+            scope.can_create(c)
+            drow = c.execute(
+                'SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s',
+                (did, wid),
+            ).fetchone()
+            if not drow:
+                raise HTTPException(404, 'Database not found')
+            if int(drow['rev']) != expected_db_rev:
+                raise HTTPException(409, 'Database changed; reload before editing.')
+            props = drow['properties'] if isinstance(drow['properties'], list) else []
+            vals = validate_row_values(values, props)
+            summary_body = _summary_body(drow['name'], _visible_values(vals, props), props)
+        note_id = str(uuid.uuid4())
+        row_id = str(uuid.uuid4())
+        pages = [{
+            'note_id': note_id,
+            'title': title,
+            'body': summary_body,
+            'icon': icon,
+            'cover': cover,
+        }]
+
+        def apply(c):
             scope.can_create(c)
             drow = c.execute(
                 'SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s FOR UPDATE',
@@ -2024,15 +2230,22 @@ def register_databases_api(app, current, write_guard):
                 raise HTTPException(409, 'Database changed; reload before editing.')
             props = drow['properties'] if isinstance(drow['properties'], list) else []
             vals = validate_row_values(values, props)
+            if _summary_body(drow['name'], _visible_values(vals, props), props) != summary_body:
+                raise HTTPException(409, 'Database changed; reload before editing.')
             pos_row = c.execute(
                 'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM database_rows WHERE database_id=%s AND workspace_id=%s',
                 (did, wid),
             ).fetchone()
-            rid = str(uuid.uuid4())
+            store.commit_uploaded_note(
+                title, summary_body, pages[0]['key'],
+                connection=c, new_note_id=note_id, acquire_lock=False,
+                stamp_scope=False, scope=scope,
+            )
             rec = c.execute(
-                """INSERT INTO database_rows(id,database_id,workspace_id,title,icon,cover,values,position)
-                   VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s) RETURNING *""",
-                (rid, did, wid, title, icon, cover, json.dumps(vals, ensure_ascii=False), int(pos_row['next_pos'])),
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,icon,cover,values,position)
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s) RETURNING *""",
+                (row_id, did, wid, note_id, title, icon, cover,
+                 json.dumps(vals, ensure_ascii=False), int(pos_row['next_pos'])),
             ).fetchone()
             touched = c.execute(
                 """UPDATE workspace_databases SET content_rev=content_rev+1, updated=now()
@@ -2041,7 +2254,9 @@ def register_databases_api(app, current, write_guard):
             ).fetchone()
             if not touched:
                 raise HTTPException(409, 'Database changed; reload before editing.')
-            readable = _readable_note_ids(scope, c)
+            return rec, props, _readable_note_ids(scope, c)
+
+        rec, props, readable = _commit_linked_pages(scope, pages, apply, 'policy_lock_create_row')
         return _format_row(rec, props, readable)
 
     @app.put('/api/databases/{db_id}/rows/{row_id}')
@@ -2166,13 +2381,93 @@ def register_databases_api(app, current, write_guard):
         reject_nul(body)
         did = identifier(db_id)
         rid = identifier(row_id)
-        if not isinstance(body, dict) or set(body.keys()) - {'expected_rev', 'expected_db_rev'}:
+        if not isinstance(body, dict) or set(body.keys()) - {'expected_rev', 'expected_db_rev', 'create_page'}:
             raise ValueError('Invalid duplicate payload')
         expected_rev = _require_rev(body, 'expected_rev')
         expected_db_rev = _require_rev(body, 'expected_db_rev')
+        create_page = body.get('create_page', False)
+        if type(create_page) is not bool:
+            raise ValueError('create_page must be a boolean')
         scope = row['scope']
         wid = scope.principal.workspace_id
-        with mutation(scope, False) as c:
+        if not create_page:
+            with mutation(scope, False) as c:
+                scope.can_create(c)
+                drow = c.execute(
+                    'SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s FOR UPDATE',
+                    (did, wid),
+                ).fetchone()
+                if not drow:
+                    raise HTTPException(404, 'Database not found')
+                if int(drow['rev']) != expected_db_rev:
+                    raise HTTPException(409, 'Database changed; reload before editing.')
+                cur = c.execute(
+                    'SELECT * FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s FOR UPDATE',
+                    (rid, did, wid),
+                ).fetchone()
+                if not cur:
+                    raise HTTPException(404, 'Row not found')
+                if int(cur['rev']) != expected_rev:
+                    raise HTTPException(409, 'Row changed; reload before editing.')
+                pos_row = c.execute(
+                    'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM database_rows WHERE database_id=%s AND workspace_id=%s',
+                    (did, wid),
+                ).fetchone()
+                new_id = str(uuid.uuid4())
+                props = drow['properties'] if isinstance(drow['properties'], list) else []
+                rec = c.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,icon,cover,values,position)
+                       VALUES(%s,%s,%s,NULL,%s,%s,%s,%s::jsonb,%s) RETURNING *""",
+                    (new_id, did, wid, cur['title'], cur['icon'], cur['cover'],
+                     json.dumps(cur['values'] if isinstance(cur['values'], dict) else {}, ensure_ascii=False),
+                     int(pos_row['next_pos'])),
+                ).fetchone()
+                touched = c.execute(
+                    """UPDATE workspace_databases SET content_rev=content_rev+1, updated=now()
+                       WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING id""",
+                    (did, wid, expected_db_rev),
+                ).fetchone()
+                if not touched:
+                    raise HTTPException(409, 'Database changed; reload before editing.')
+                readable = _readable_note_ids(scope, c)
+            return _format_row(rec, props, readable)
+        with db() as c:
+            scope.authenticate(c)
+            scope.can_create(c)
+            drow = c.execute(
+                'SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s',
+                (did, wid),
+            ).fetchone()
+            if not drow:
+                raise HTTPException(404, 'Database not found')
+            if int(drow['rev']) != expected_db_rev:
+                raise HTTPException(409, 'Database changed; reload before editing.')
+            cur = c.execute(
+                'SELECT * FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s',
+                (rid, did, wid),
+            ).fetchone()
+            if not cur:
+                raise HTTPException(404, 'Row not found')
+            if int(cur['rev']) != expected_rev:
+                raise HTTPException(409, 'Row changed; reload before editing.')
+            title = title_ok(cur['title'])
+            props = drow['properties'] if isinstance(drow['properties'], list) else []
+            source_title = cur['title']
+            source_values = cur['values'] if isinstance(cur['values'], dict) else {}
+            summary_body = _summary_body(drow['name'], _visible_values(source_values, props), props)
+            icon = cur['icon']
+            cover = cur['cover']
+        new_id = str(uuid.uuid4())
+        note_id = str(uuid.uuid4())
+        pages = [{
+            'note_id': note_id,
+            'title': title,
+            'body': summary_body,
+            'icon': icon,
+            'cover': cover,
+        }]
+
+        def apply(c):
             scope.can_create(c)
             drow = c.execute(
                 'SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s FOR UPDATE',
@@ -2190,18 +2485,26 @@ def register_databases_api(app, current, write_guard):
                 raise HTTPException(404, 'Row not found')
             if int(cur['rev']) != expected_rev:
                 raise HTTPException(409, 'Row changed; reload before editing.')
+            cur_values = cur['values'] if isinstance(cur['values'], dict) else {}
+            props = drow['properties'] if isinstance(drow['properties'], list) else []
+            if cur['title'] != source_title or cur_values != source_values:
+                raise HTTPException(409, 'Row changed; reload before editing.')
+            if _summary_body(drow['name'], _visible_values(cur_values, props), props) != summary_body:
+                raise HTTPException(409, 'Database changed; reload before editing.')
             pos_row = c.execute(
                 'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM database_rows WHERE database_id=%s AND workspace_id=%s',
                 (did, wid),
             ).fetchone()
-            new_id = str(uuid.uuid4())
-            props = drow['properties'] if isinstance(drow['properties'], list) else []
+            store.commit_uploaded_note(
+                title, summary_body, pages[0]['key'],
+                connection=c, new_note_id=note_id, acquire_lock=False,
+                stamp_scope=False, scope=scope,
+            )
             rec = c.execute(
                 """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,icon,cover,values,position)
-                   VALUES(%s,%s,%s,NULL,%s,%s,%s,%s::jsonb,%s) RETURNING *""",
-                (new_id, did, wid, cur['title'], cur['icon'], cur['cover'],
-                 json.dumps(cur['values'] if isinstance(cur['values'], dict) else {}, ensure_ascii=False),
-                 int(pos_row['next_pos'])),
+                   VALUES(%s,%s,%s,%s,%s,%s,%s,%s::jsonb,%s) RETURNING *""",
+                (new_id, did, wid, note_id, title, icon, cover,
+                 json.dumps(source_values, ensure_ascii=False), int(pos_row['next_pos'])),
             ).fetchone()
             touched = c.execute(
                 """UPDATE workspace_databases SET content_rev=content_rev+1, updated=now()
@@ -2210,7 +2513,9 @@ def register_databases_api(app, current, write_guard):
             ).fetchone()
             if not touched:
                 raise HTTPException(409, 'Database changed; reload before editing.')
-            readable = _readable_note_ids(scope, c)
+            return rec, props, _readable_note_ids(scope, c)
+
+        rec, props, readable = _commit_linked_pages(scope, pages, apply, 'policy_lock_duplicate_row')
         return _format_row(rec, props, readable)
 
     @app.delete('/api/databases/{db_id}/rows/{row_id}')
@@ -2295,82 +2600,62 @@ def register_databases_api(app, current, write_guard):
             title = title_ok(cur['title'])
             props = cur['db_props'] if isinstance(cur['db_props'], list) else []
             vals = _visible_values(cur['values'] if isinstance(cur['values'], dict) else {}, props)
-            prop_lines = []
-            for p in props:
-                if not isinstance(p, dict) or not isinstance(p.get('id'), str) or p['id'] not in vals:
-                    continue
-                raw_val = vals[p['id']]
-                if isinstance(raw_val, list):
-                    rendered = ', '.join(str(x) for x in raw_val)
-                elif isinstance(raw_val, bool):
-                    rendered = 'true' if raw_val else 'false'
-                else:
-                    rendered = str(raw_val)
-                prop_lines.append(f"- **{p.get('name', p['id'])}**: {rendered}")
-            summary_body = f"## {cur['db_name']}\n" + ('\n'.join(prop_lines) if prop_lines else '') + '\n\n'
-            if len(summary_body.encode('utf-8')) > 262144 or '\x00' in summary_body:
-                raise ValueError('Note exceeds 256 KiB')
+            summary_body = _summary_body(cur['db_name'], vals, props)
             icon = cur['icon']
             cover = cur['cover']
 
         note_id = str(uuid.uuid4())
-        uploads = []
-        sql_done = False
-        key = None
-        try:
-            _client, key = store.upload_note_object(note_id, 1, summary_body, ledger=uploads)
-            with mutation(scope, False) as c:
-                scope.member(c)
-                scope.can_create(c)
-                drow = c.execute(
-                    'SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s FOR UPDATE',
-                    (did, wid),
-                ).fetchone()
-                if not drow:
-                    raise HTTPException(404, 'Database not found')
-                if int(drow['rev']) != expected_db_rev:
-                    raise HTTPException(409, 'Database changed; reload before editing.')
-                cur2 = c.execute(
-                    'SELECT * FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s FOR UPDATE',
-                    (rid, did, wid),
-                ).fetchone()
-                if not cur2:
-                    raise HTTPException(404, 'Row not found')
-                if int(cur2['rev']) != expected_rev:
-                    raise HTTPException(409, 'Row changed; reload before editing.')
-                if cur2['note_id']:
-                    raise HTTPException(409, 'Row already has a linked page')
-                if cur2['title'] != cur['title'] or cur2['values'] != cur['values']:
-                    raise HTTPException(409, 'Row changed; reload before editing.')
-                store.commit_uploaded_note(
-                    title, summary_body, key,
-                    connection=c, new_note_id=note_id, acquire_lock=False, stamp_scope=False,
-                    scope=scope,
-                )
-                if icon or cover:
-                    c.execute(
-                        'UPDATE notes SET icon=%s, cover=%s WHERE id=%s',
-                        (icon.removeprefix('e:'), cover, note_id),
-                    )
-                updated_row = c.execute(
-                    """UPDATE database_rows SET note_id=%s, rev=rev+1, updated=now()
-                       WHERE id=%s AND database_id=%s AND workspace_id=%s AND rev=%s RETURNING rev""",
-                    (note_id, rid, did, wid, expected_rev),
-                ).fetchone()
-                if not updated_row:
-                    raise HTTPException(409, 'Row changed; reload before editing.')
-                touched = c.execute(
-                    """UPDATE workspace_databases SET content_rev=content_rev+1, updated=now()
-                       WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING content_rev""",
-                    (did, wid, expected_db_rev),
-                ).fetchone()
-                if not touched:
-                    raise HTTPException(409, 'Database changed; reload before editing.')
-                sql_done = True
-        except BaseException:
-            if sql_done:
-                store.log_ambiguous_commit('policy_lock_open_page')
-            else:
-                store.cleanup_note_objects(uploads)
-            raise
+        pages = [{
+            'note_id': note_id,
+            'title': title,
+            'body': summary_body,
+            'icon': icon,
+            'cover': cover,
+        }]
+
+        def apply(c):
+            scope.member(c)
+            scope.can_create(c)
+            drow = c.execute(
+                'SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s FOR UPDATE',
+                (did, wid),
+            ).fetchone()
+            if not drow:
+                raise HTTPException(404, 'Database not found')
+            if int(drow['rev']) != expected_db_rev:
+                raise HTTPException(409, 'Database changed; reload before editing.')
+            cur2 = c.execute(
+                'SELECT * FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s FOR UPDATE',
+                (rid, did, wid),
+            ).fetchone()
+            if not cur2:
+                raise HTTPException(404, 'Row not found')
+            if int(cur2['rev']) != expected_rev:
+                raise HTTPException(409, 'Row changed; reload before editing.')
+            if cur2['note_id']:
+                raise HTTPException(409, 'Row already has a linked page')
+            if cur2['title'] != cur['title'] or cur2['values'] != cur['values']:
+                raise HTTPException(409, 'Row changed; reload before editing.')
+            store.commit_uploaded_note(
+                title, summary_body, pages[0]['key'],
+                connection=c, new_note_id=note_id, acquire_lock=False, stamp_scope=False,
+                scope=scope,
+            )
+            updated_row = c.execute(
+                """UPDATE database_rows SET note_id=%s, rev=rev+1, updated=now()
+                   WHERE id=%s AND database_id=%s AND workspace_id=%s AND rev=%s RETURNING rev""",
+                (note_id, rid, did, wid, expected_rev),
+            ).fetchone()
+            if not updated_row:
+                raise HTTPException(409, 'Row changed; reload before editing.')
+            touched = c.execute(
+                """UPDATE workspace_databases SET content_rev=content_rev+1, updated=now()
+                   WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING content_rev""",
+                (did, wid, expected_db_rev),
+            ).fetchone()
+            if not touched:
+                raise HTTPException(409, 'Database changed; reload before editing.')
+            return True
+
+        _commit_linked_pages(scope, pages, apply, 'policy_lock_open_page')
         return {'note_id': note_id}

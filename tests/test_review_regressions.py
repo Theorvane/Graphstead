@@ -306,12 +306,12 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
         def user(request: Request):
             return {'scope': AccessScope(Principal(self.uid,DEFAULT),state=request.scope['state'])}
 
-        def answer(*args):
+        def answer(*args, **_kwargs):
             with self.db() as c:
                 c.execute("INSERT INTO notes(id,title,body) VALUES(%s,'Unrelated','Sample')",(uuid.uuid4(),))
             return 'Reply'
 
-        def leave(*args):
+        def leave(*args, **_kwargs):
             with self.db() as c:
                 c.execute('DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s',(DEFAULT,self.uid))
             return 'Discard'
