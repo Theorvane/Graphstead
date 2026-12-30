@@ -616,6 +616,13 @@ def _s3_get_bounded(client, key, max_bytes):
     return data
 
 
+def _notify_cancel(c, row):
+    # Delivered on commit across API/worker processes. Never broadcast a claim token.
+    if row['claim_token']:
+        digest = hashlib.sha256(str(row['claim_token']).encode()).hexdigest()
+        c.execute("SELECT pg_notify('meeting_cancel', %s)", (digest,))
+
+
 def _enqueue_parts_and_mark(c, row, reason):
     parts = c.execute(
         '''SELECT object_key FROM meeting_parts
@@ -916,7 +923,7 @@ def register_meetings_api(app, current, write_guard):
             _fail(400, 'meeting_duration_invalid')
         if duration > MAX_DURATION_MS:
             _fail(413, 'meeting_duration_too_long')
-        return await asyncio.to_thread(_finalize_recording, scope, mid, duration)
+        return await asyncio.to_thread(_finalize_recording, scope, mid)
 
     @app.post('/api/meetings/{mid}/transcribe')
     async def transcribe_meeting(mid: str, request: Request, row=Depends(write_guard)):
@@ -979,6 +986,7 @@ def register_meetings_api(app, current, write_guard):
         scope = row['scope']
         with mutation(scope, admin=False) as c:
             recording = _recording_row(c, scope, mid, lock=True)
+            _notify_cancel(c, recording)
             _enqueue_parts_and_mark(c, recording, 'manual_delete')
             if recording['state'] == 'ready':
                 new_state = 'ready'
@@ -1019,6 +1027,7 @@ def register_meetings_api(app, current, write_guard):
         scope = row['scope']
         with mutation(scope, admin=False) as c:
             recording = _recording_row(c, scope, mid, lock=True)
+            _notify_cancel(c, recording)
             parts = c.execute(
                 '''SELECT object_key FROM meeting_parts
                    WHERE workspace_id=%s AND recording_id=%s''',
@@ -1165,7 +1174,9 @@ def _upload_part_sync(scope, mid, ordinal, raw):
             )
             _fail(502, 'meeting_storage_failed')
         try:
-            client = s3()
+            client = s3(config=Config(connect_timeout=CONNECT_TIMEOUT_SECONDS,
+                                      read_timeout=UPLOAD_TIMEOUT_SECONDS,
+                                      retries={'total_max_attempts': 1}))
             client.put_object(
                 Bucket='wiki',
                 Key=reservation['object_key'],
@@ -1175,7 +1186,7 @@ def _upload_part_sync(scope, mid, ordinal, raw):
         except Exception:
             _drop_unattached_part(
                 reservation['workspace_id'], reservation['recording_id'],
-                ordinal, reservation['object_key'], enqueue_ledger=True,
+                ordinal, reservation['object_key'], enqueue_ledger=True, uncertain=True,
             )
             _fail(502, 'meeting_storage_failed')
     finally:
@@ -1250,7 +1261,8 @@ def _upload_part_sync(scope, mid, ordinal, raw):
         raise
 
 
-def _drop_unattached_part(workspace_id, recording_id, ordinal, object_key, *, enqueue_ledger):
+def _drop_unattached_part(workspace_id, recording_id, ordinal, object_key, *,
+                          enqueue_ledger, uncertain=False):
     with db() as c:
         c.execute(
             '''DELETE FROM meeting_parts
@@ -1260,13 +1272,17 @@ def _drop_unattached_part(workspace_id, recording_id, ordinal, object_key, *, en
         )
         if enqueue_ledger:
             c.execute(
-                '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason)
-                   SELECT %s,%s,'orphan' WHERE NOT EXISTS (
+                '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason,reconcile_until)
+                   SELECT %s,%s,'orphan',
+                          CASE WHEN %s THEN clock_timestamp()+interval '24 hours' END
+                   WHERE NOT EXISTS (
                      SELECT 1 FROM meeting_parts WHERE object_key=%s
                        AND attached AND cleanup_state='active'
                    ) ON CONFLICT(object_key) DO UPDATE SET
-                     deleted_at=NULL, cleanup_token=NULL, next_try=clock_timestamp(), attempts=0''',
-                (object_key, workspace_id, object_key),
+                     deleted_at=NULL, cleanup_token=NULL, next_try=clock_timestamp(), attempts=0,
+                     reconcile_until=greatest(meeting_cleanup_ledger.reconcile_until,
+                                              excluded.reconcile_until)''',
+                (object_key, workspace_id, uncertain, object_key),
             )
 
 
@@ -1413,7 +1429,7 @@ def _media_duration_ms(fmt, chunks, size):
     raise ValueError
 
 
-def _finalize_recording(scope, mid, duration_ms):
+def _finalize_recording(scope, mid):
     with db() as c:
         _lock_shared(c)
         recording = _recording_row(c, scope, mid)
@@ -1614,7 +1630,7 @@ def _finalize_recording(scope, mid, duration_ms):
         if (
             recording['state'] == 'sealed'
             and recording['manifest_sha256'] == manifest
-            and int(recording['duration_ms']) == duration_ms
+            and int(recording['duration_ms']) == measured
             and int(recording['total_bytes']) == total
         ):
             return _recording_public(recording)
@@ -1623,7 +1639,7 @@ def _finalize_recording(scope, mid, duration_ms):
                  state='sealed', total_bytes=%s, duration_ms=%s,
                  manifest_sha256=%s, error_code=NULL, revision=revision+1
                WHERE workspace_id=%s AND id=%s RETURNING *''',
-            (total, duration_ms, manifest, recording['workspace_id'], recording['id']),
+            (total, measured, manifest, recording['workspace_id'], recording['id']),
         ).fetchone()
         return _recording_public(updated)
 
@@ -1953,6 +1969,12 @@ def _mark_sending_and_verify(context):
         verified, status = _verify_worker_access(c, row)
         if status != 'ok':
             return False, status
+        if (any(verified['settings'][field] != context['settings'][field]
+                for field in ('api_key_ciphertext', 'api_key_version', 'api_key_key_id'))
+                or row['manifest_sha256'] != recording['manifest_sha256']
+                or row['wrapped_audio_key'] != recording['wrapped_audio_key']):
+            _worker_cancel(c, row, 'cancelled', 'configuration_changed', 'cancelled')
+            return False, 'cancelled'
         if not _renew_claim(c, row, mark=True):
             return False, 'fenced'
         context['recording'] = verified['recording']
@@ -1961,7 +1983,7 @@ def _mark_sending_and_verify(context):
         return True, 'marked'
 
 
-def _record_presend_failure(recording, code):
+def _record_delivery_failure(recording, code):
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
@@ -1976,28 +1998,10 @@ def _record_presend_failure(recording, code):
             or row['state'] != 'processing'
             or str(row['claim_token']) != str(recording['claim_token'])
             or not row['wrapped_audio_key']
-            or row['sending_started_at'] is not None
         ):
             return
-        _set_claim_failure(c, row, code)
-
-
-def _mark_outcome_unknown(recording):
-    with db() as c:
-        c.execute("SET LOCAL lock_timeout='3s'")
-        c.execute("SET LOCAL statement_timeout='30s'")
-        _lock_shared(c)
-        row = c.execute(
-            '''SELECT * FROM meeting_recordings
-               WHERE workspace_id=%s AND id=%s FOR UPDATE''',
-            (recording['workspace_id'], recording['id']),
-        ).fetchone()
-        if (
-            not row
-            or row['state'] != 'processing'
-            or str(row['claim_token']) != str(recording['claim_token'])
-            or not row['wrapped_audio_key']
-        ):
+        if row['sending_started_at'] is None:
+            _set_claim_failure(c, row, code)
             return
         c.execute(
             '''UPDATE meeting_recordings SET
@@ -2324,30 +2328,30 @@ def _send_part(connection, recording, plaintext, abort_event, deadline):
             policy_version = _sender_live(recording)
             if policy_version is None:
                 raise _WorkerAborted()
-            # The policy transaction has ended. Serialize only this write with
-            # Delete Now, checking for intervening policy changes before sending.
+            # A global version change may concern a different workspace. Recheck
+            # this recording before deciding to abandon a paid transfer.
             with db() as c:
                 live = c.execute(
-                    '''SELECT 1 FROM meeting_recordings
-                       WHERE workspace_id=%s AND id=%s AND claim_token=%s
-                         AND state='processing' AND wrapped_audio_key<>''
-                         AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()
-                       FOR SHARE''',
+                    '''SELECT version FROM access_version WHERE id=1 AND EXISTS (
+                         SELECT 1 FROM meeting_recordings
+                         WHERE workspace_id=%s AND id=%s AND claim_token=%s
+                           AND state='processing' AND wrapped_audio_key<>''
+                           AND lease_until>clock_timestamp() AND expires_at>clock_timestamp()
+                       )''',
                     (recording['workspace_id'], recording['id'], recording['claim_token']),
                 ).fetchone()
-                if not live or version(c) != policy_version:
-                    raise _WorkerAborted()
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or abort_event.is_set():
-                    raise _WorkerAborted()
-                connection.tls_socket.settimeout(min(READ_TIMEOUT_SECONDS, remaining))
-                with view[offset:offset + 65536] as chunk:
-                    connection.conn.send(chunk)
+            if not live or (live['version'] != policy_version and _sender_live(recording) is None):
+                raise _WorkerAborted()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or abort_event.is_set():
+                raise _WorkerAborted()
+            connection.tls_socket.settimeout(min(READ_TIMEOUT_SECONDS, remaining))
+            with view[offset:offset + 65536] as chunk:
+                connection.conn.send(chunk)
 
 
 def _stream_transcription(context, validated, api_key, key, abort_event, holder, deadline):
     recording = context['recording']
-    parts = context['parts']
     diarize = bool(recording['diarize'])
     target = PROVIDER_TARGET_DIARIZED if diarize else PROVIDER_TARGET_PLAIN
     connection = _PinnedConnection(validated, holder)
@@ -2374,6 +2378,11 @@ def _stream_transcription(context, validated, api_key, key, abort_event, holder,
             conn.putheader('Accept', 'application/json')
             conn.putheader('Accept-Encoding', 'identity')
             conn.putheader('Connection', 'close')
+            # putheader only buffers. Commit the marker after TLS and immediately
+            # before endheaders can send the credential or any other request byte.
+            if not _mark_sending_and_verify(context)[0] or abort_event.is_set():
+                raise _WorkerAborted()
+            recording = context['recording']
             tls_socket = connection.tls_socket
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -2388,7 +2397,7 @@ def _stream_transcription(context, validated, api_key, key, abort_event, holder,
         timeout = min(READ_TIMEOUT_SECONDS, max(0.001, deadline - time.monotonic()))
         client = s3(config=Config(connect_timeout=timeout, read_timeout=timeout,
                                   retries={'total_max_attempts': 1}))
-        for part in parts:
+        for part in context['parts']:
             if abort_event.is_set():
                 raise _WorkerAborted()
             remaining = deadline - time.monotonic()
@@ -2553,8 +2562,8 @@ def _sender_live(recording, *, renew=False):
         row = c.execute(
             '''SELECT * FROM meeting_recordings
                WHERE workspace_id=%s AND id=%s AND claim_token=%s
-                 AND state='processing' AND sending_started_at IS NOT NULL FOR UPDATE''',
-            (recording['workspace_id'], recording['id'], recording['claim_token']),
+                 AND state='processing' AND (%s OR sending_started_at IS NOT NULL) FOR UPDATE''',
+            (recording['workspace_id'], recording['id'], recording['claim_token'], renew),
         ).fetchone()
         if not row or _verify_worker_access(c, row, check_parts=False)[1] != 'ok':
             return None
@@ -2563,16 +2572,31 @@ def _sender_live(recording, *, renew=False):
         return version(c)
 
 
-def _heartbeat_loop(recording, stop_event, abort_event, holder, interval):
-    while not stop_event.wait(interval):
-        try:
-            if _sender_live(recording, renew=True) is not None:
-                continue
-        except Exception:
-            pass
-        abort_event.set()
-        holder.close()
-        return
+def _heartbeat_loop(recording, stop_event, abort_event, holder, interval, listening):
+    digest = hashlib.sha256(str(recording['claim_token']).encode()).hexdigest()
+    try:
+        with db() as c:
+            listener = c.execute('LISTEN meeting_cancel').connection
+            listener.commit()  # No transaction or policy lock while waiting.
+            listening.set()
+            next_renew = time.monotonic() + interval
+            while not stop_event.is_set():
+                if time.monotonic() >= next_renew:
+                    if _sender_live(recording, renew=True) is None:
+                        break
+                    next_renew = time.monotonic() + interval
+                if not _future(recording['expires_at']):
+                    break
+                if any(event.payload == digest for event in listener.notifies(
+                        timeout=0.1, stop_after=1)):
+                    break
+            else:
+                return
+    except Exception:
+        pass
+    abort_event.set()
+    holder.close()
+    listening.set()
 
 
 def _process_claimed(claimed):
@@ -2596,8 +2620,7 @@ def _process_claimed(claimed):
         holder.close()
         # A blocking resolver or SDK call may still own buffers and the slot.
         # Fence its claim now, without releasing those resources prematurely.
-        _record_presend_failure(recording, 'provider_timeout')
-        _mark_outcome_unknown(recording)
+        _record_delivery_failure(recording, 'provider_timeout')
 
     watchdog = threading.Timer(max(0, deadline - time.monotonic()), timeout)
     watchdog.daemon = True
@@ -2606,7 +2629,7 @@ def _process_claimed(claimed):
         try:
             api_envelope = _envelope_from_row(context['settings'])
             if api_envelope is None:
-                _record_presend_failure(context['recording'], 'configuration_changed')
+                _record_delivery_failure(context['recording'], 'configuration_changed')
                 return
             api_key = decrypt_secret(api_envelope)
             wrapped = EncryptedSecret(
@@ -2617,28 +2640,29 @@ def _process_claimed(claimed):
             )
             audio_key = decrypt_secret(wrapped)
         except LocalCustodyError:
-            _record_presend_failure(context['recording'], 'custody_unavailable')
+            _record_delivery_failure(context['recording'], 'custody_unavailable')
             return
         try:
             validated = _resolve_provider(context['recording']['workspace_id'])
         except _ProviderFailed as exc:
-            _record_presend_failure(context['recording'], exc.code)
+            _record_delivery_failure(context['recording'], exc.code)
             return
         if abort_event.is_set() or time.monotonic() >= deadline:
-            _record_presend_failure(recording, 'provider_timeout')
+            _record_delivery_failure(recording, 'provider_timeout')
             return
-        marked, _ = _mark_sending_and_verify(context)
-        if not marked:
-            return
+        listening = threading.Event()
         heartbeat = threading.Thread(
             target=_heartbeat_loop,
             args=(
                 context['recording'], stop_event, abort_event, holder,
-                max(0.05, LEASE_SECONDS / 3.0),
+                max(0.05, LEASE_SECONDS / 3.0), listening,
             ),
             daemon=True,
         )
         heartbeat.start()
+        if not listening.wait(max(0, deadline - time.monotonic())) or abort_event.is_set():
+            _record_delivery_failure(recording, 'provider_unavailable')
+            return
         try:
             segments, labels = _stream_transcription(
                 context, validated, api_key, audio_key, abort_event, holder, deadline,
@@ -2650,7 +2674,7 @@ def _process_claimed(claimed):
             return
         except Exception:
             # Includes cancellation, incomplete framing and uncertain delivery.
-            _mark_outcome_unknown(context['recording'])
+            _record_delivery_failure(recording, 'provider_unavailable')
             return
         _commit_ready(context['recording'], segments, labels)
     finally:
@@ -2670,11 +2694,10 @@ def _cap_backoff(attempts):
     return min(300, 2 ** max(1, attempts))
 
 
-def sweep_meetings(limit=100):
-    """Best-effort bounded cleanup of expired audio, drafts, orphans and leases."""
+def expire_meetings(limit=100):
+    """SQL-only expiry runs independently of admission and storage latency."""
     expired_audio = 0
     expired_drafts = 0
-    cleanup_items = []
     with db() as c:
         c.execute("SET LOCAL lock_timeout='3s'")
         c.execute("SET LOCAL statement_timeout='30s'")
@@ -2705,6 +2728,7 @@ def sweep_meetings(limit=100):
             (limit,),
         ).fetchall()
         for row in expiring:
+            _notify_cancel(c, row)
             _enqueue_parts_and_mark(c, row, 'expired')
             c.execute(
                 '''UPDATE meeting_recordings SET
@@ -2761,8 +2785,17 @@ def sweep_meetings(limit=100):
                 (row['workspace_id'], row['id']),
             )
             expired_drafts += 1
+    return {'expired_audio': expired_audio, 'expired_drafts': expired_drafts}
+
+
+def delete_meeting_objects(limit=100):
+    cleanup_items = []
+    with db() as c:
+        c.execute("SET LOCAL lock_timeout='3s'")
+        c.execute("SET LOCAL statement_timeout='30s'")
         claimed_ledger = c.execute(
-            '''SELECT id,object_key,attempts FROM meeting_cleanup_ledger
+            '''SELECT id,object_key,attempts,reconcile_until>clock_timestamp() AS recheck
+               FROM meeting_cleanup_ledger
                WHERE deleted_at IS NULL AND next_try<=clock_timestamp()
                ORDER BY next_try, id
                FOR UPDATE SKIP LOCKED LIMIT %s''',
@@ -2781,6 +2814,7 @@ def sweep_meetings(limit=100):
                 'id': item['id'],
                 'object_key': item['object_key'],
                 'attempts': int(item['attempts']),
+                'recheck': item['recheck'],
             })
 
     ledger_deleted = 0
@@ -2788,7 +2822,9 @@ def sweep_meetings(limit=100):
     if cleanup_items:
         client = None
         try:
-            client = s3()
+            client = s3(config=Config(connect_timeout=CONNECT_TIMEOUT_SECONDS,
+                                      read_timeout=READ_TIMEOUT_SECONDS,
+                                      retries={'total_max_attempts': 1}))
         except Exception:
             client = None
         outcomes = []
@@ -2804,7 +2840,16 @@ def sweep_meetings(limit=100):
             c.execute("SET LOCAL lock_timeout='3s'")
             c.execute("SET LOCAL statement_timeout='30s'")
             for item, success in outcomes:
-                if success:
+                # A timed-out PUT can still reach storage after an absent DELETE.
+                # Only a DELETE started after the reconciliation window is final.
+                if success and item['recheck']:
+                    c.execute(
+                        '''UPDATE meeting_cleanup_ledger SET
+                             next_try=least(reconcile_until, clock_timestamp()+interval '5 minutes')
+                           WHERE id=%s AND cleanup_token=%s AND deleted_at IS NULL''',
+                        (item['id'], item['token']),
+                    )
+                elif success:
                     completed = c.execute(
                         '''UPDATE meeting_cleanup_ledger SET
                              deleted_at=clock_timestamp()
@@ -2828,12 +2873,11 @@ def sweep_meetings(limit=100):
                         (_cap_backoff(item['attempts'] + 1), item['id'], item['token']),
                     )
                     ledger_failed += 1
-    return {
-        'expired_audio': expired_audio,
-        'expired_drafts': expired_drafts,
-        'ledger_deleted': ledger_deleted,
-        'ledger_failed': ledger_failed,
-    }
+    return {'ledger_deleted': ledger_deleted, 'ledger_failed': ledger_failed}
+
+
+def sweep_meetings(limit=100):
+    return expire_meetings(limit) | delete_meeting_objects(limit)
 
 
 def meeting_worker_tick(*, cleanup=True):

@@ -469,15 +469,16 @@ def _external_tick():
         return holder.get('note_id') is not None
 
 
-def _meeting_loop(cleanup):
-    # Separate single consumers: a blocked provider never owns the cleanup slot.
+def _meeting_loop(step):
+    # Dedicated consumers keep SQL expiry independent of both remote services.
     while True:
         try:
-            if cleanup:
-                meetings_api.sweep_meetings(limit=25)
+            if step is None:
+                if not meetings_api.meeting_worker_tick(cleanup=False):
+                    time.sleep(1)
+            else:
+                step(limit=25)
                 time.sleep(10)
-            elif not meetings_api.meeting_worker_tick(cleanup=False):
-                time.sleep(1)
         except Exception:
             time.sleep(3)
 
@@ -495,8 +496,8 @@ if __name__ == '__main__':
             break
         except Exception:
             time.sleep(5)
-    for cleanup in (True, False):
-        threading.Thread(target=_meeting_loop, args=(cleanup,), daemon=True).start()
+    for step in (meetings_api.expire_meetings, meetings_api.delete_meeting_objects, None):
+        threading.Thread(target=_meeting_loop, args=(step,), daemon=True).start()
     while True:
         try:
             if not tick():

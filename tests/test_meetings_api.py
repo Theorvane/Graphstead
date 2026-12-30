@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import http.client
 import io
 import json
 import os
@@ -24,7 +25,7 @@ import time
 import unittest
 import uuid
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -476,10 +477,10 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 (object_key,),
             ).fetchall()
 
-    def audio_part(self, marker=b'AUDIO', size=128, mime='webm'):
+    def audio_part(self, marker=b'AUDIO', size=128, mime='webm', duration_ms=1000):
         prefix = {
             'webm': (bytes.fromhex('1a45dfa3 80 18538067 ff 1549a966 8b 4489 88')
-                     + struct.pack('>d', 1000)),
+                     + struct.pack('>d', duration_ms)),
             'ogg': b'OggS',
             'mp4': b'\x00\x00\x00\x18ftypmp42',
             'wav': b'RIFF\x24\x00\x00\x00WAVE',
@@ -541,7 +542,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
     def sealed_recording(self, *, parts=None, duration_ms=1000, diarize=True, fmt='webm'):
         created = self.create_ok(diarize=diarize, fmt=fmt)
         rid = created['id']
-        parts = parts or [self.audio_part(b'AUDIO-ONE'), self.audio_part(b'AUDIO-TWO')]
+        parts = parts or [self.audio_part(b'AUDIO-ONE', duration_ms=duration_ms), self.audio_part(b'AUDIO-TWO')]
         for ordinal, data in enumerate(parts):
             response = self.upload_part(rid, ordinal, data)
             self.assertEqual(response.status_code, 200, response.text)
@@ -1301,7 +1302,7 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(meetings_api.PROVIDER_TARGET_PLAIN, '/v1/listen?model=nova-3&language=ko')
         parts = []
         for index in range(5):
-            payload = bytearray(self.audio_part(size=32))
+            payload = bytearray(self.audio_part(size=32, duration_ms=5000))
             payload.extend(f'CHUNK-{index}-'.encode('ascii'))
             repeat = (300 * 1024 - len(payload)) // 16
             payload.extend(b'SYNTHETIC-AUDIO!' * repeat)
@@ -1757,6 +1758,125 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertIsNone(row['sending_started_at'])
         self.assertEqual(int(row['attempts']), 0)
 
+    def test_stalled_send_does_not_block_delete_or_policy_readers(self):
+        self.enable_meetings()
+        queued, _, _ = self.queued_recording()
+        rid = queued['id']
+        entered, release = threading.Event(), threading.Event()
+        original = http.client.HTTPSConnection.send
+        server = _TLSMockServer(self.ca_path, self.cert_path, self.key_path, lambda _: [])
+
+        def stalled(conn, data):
+            if isinstance(data, memoryview):
+                entered.set()
+                release.wait(5)
+            return original(conn, data)
+
+        sender = threading.Thread(target=meetings_api.meeting_worker_tick)
+        responses = []
+        deleter = threading.Thread(target=lambda: responses.append(
+            self.editor_client.delete(f'/api/meetings/{rid}/audio'),
+        ))
+        with self.pinned_transport(server), patch.object(http.client.HTTPSConnection, 'send', stalled):
+            try:
+                sender.start()
+                self.assertTrue(entered.wait(3))
+                with self.db() as c:
+                    self.assertIsNotNone(c.execute(
+                        'SELECT 1 FROM meeting_recordings WHERE id=%s FOR UPDATE SKIP LOCKED', (rid,),
+                    ).fetchone())
+                deleter.start()
+                deleter.join(2)
+                self.assertFalse(deleter.is_alive())
+                self.assertEqual(responses[0].status_code, 200)
+                with self.db() as c:
+                    self.assertTrue(c.execute(
+                        'SELECT pg_try_advisory_xact_lock_shared(%s) AS acquired', (POLICY_LOCK,),
+                    ).fetchone()['acquired'])
+                self.assertTrue(server.request_received.wait(1), 'socket still open after delete')
+                self.assertEqual(server.request['body'], b'')
+                self.assertTrue(sender.is_alive())
+            finally:
+                release.set()
+                sender.join(5)
+                if deleter.ident:
+                    deleter.join(5)
+                server.close()
+        self.assertFalse(sender.is_alive())
+        self.assertEqual(self.recording_row(rid)['state'], 'cancelled')
+
+    def test_owner_clear_after_tls_sends_no_request_headers(self):
+        self.enable_meetings()
+        queued, _, _ = self.queued_recording()
+        original = meetings_api._PinnedConnection.open
+        server = _TLSMockServer(self.ca_path, self.cert_path, self.key_path, lambda _: [])
+        observed = []
+
+        def clear_after_open(connection, deadline, abort):
+            conn = original(connection, deadline, abort)
+            observed.append(self.recording_row(queued['id'])['sending_started_at'])
+            observed.append(self.owner_client.put(
+                '/api/settings/meetings', json={'enabled': False, 'clear_api_key': True},
+            ).status_code)
+            return conn
+
+        try:
+            with self.pinned_transport(server), patch.object(
+                    meetings_api._PinnedConnection, 'open', clear_after_open):
+                meetings_api.meeting_worker_tick()
+        finally:
+            server.close()
+        self.assertEqual(observed, [None, 200])
+        self.assertEqual(server.request, {'request_line': '', 'headers': {}, 'body': b''})
+        row = self.recording_row(queued['id'])
+        self.assertEqual(row['state'], 'cancelled')
+        self.assertIsNone(row['sending_started_at'])
+
+    def test_measured_duration_allows_last_word_beyond_client_estimate(self):
+        self.enable_meetings()
+        wav = struct.pack('<4sI8sIHHIIHH4sI', b'RIFF', 8036, b'WAVEfmt ',
+                          16, 1, 1, 4000, 4000, 1, 8, b'data', 8000) + bytes(8000)
+        queued, sealed, _ = self.queued_recording(parts=[wav], duration_ms=1900, fmt='wav')
+        self.assertEqual(sealed['duration_ms'], 2000)
+        body = _deepgram_payload([_word('last', 1.7, 1.95, 0)], duration=2.0)
+        server = _TLSMockServer(self.ca_path, self.cert_path, self.key_path, lambda _: _http_response(body))
+        try:
+            with self.pinned_transport(server):
+                meetings_api.meeting_worker_tick()
+        finally:
+            server.close()
+        row = self.recording_row(queued['id'])
+        self.assertEqual(row['state'], 'ready')
+        self.assertEqual(row['segments'][0]['end_ms'], 1950)
+
+    def test_unrelated_settings_change_rechecks_and_continues_transfer(self):
+        self.enable_meetings()
+        queued, _, parts = self.queued_recording()
+        original = meetings_api._sender_live
+        versions = []
+
+        def change_other_workspace(recording, **kwargs):
+            result = original(recording, **kwargs)
+            if not versions:
+                with self.db() as c:
+                    c.execute('INSERT INTO meeting_settings(workspace_id) VALUES(%s)', (self.other_wid,))
+            versions.append(result)
+            return result
+
+        body = _deepgram_payload([_word('word', 0, 0.5, 0)])
+        server = _TLSMockServer(self.ca_path, self.cert_path, self.key_path, lambda _: _http_response(body))
+        try:
+            with self.pinned_transport(server), patch.object(
+                    meetings_api, '_sender_live', change_other_workspace):
+                meetings_api.meeting_worker_tick()
+        finally:
+            server.close()
+        self.assertGreater(len(versions), len(parts))
+        self.assertGreater(versions[1], versions[0])
+        self.assertEqual(server.request['body'], b''.join(parts))
+        self.assertEqual(server.connections, 1)
+        self.assertEqual(self.recording_row(queued['id'])['state'], 'ready')
+
     def test_delete_during_object_read_fences_first_and_later_parts(self):
         self.enable_meetings()
         for index in (0, 1):
@@ -1843,6 +1963,57 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertIsNone(self.ledger_rows(key)[0]['deleted_at'])
         self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 1)
         self.assertNotIn(key, self.s3.objects)
+
+    def test_uncertain_put_reconciles_even_without_uploader_callback(self):
+        self.enable_meetings()
+        rid = self.create_ok()['id']
+        with patch.object(self.s3, 'put_object', side_effect=TimeoutError) as put:
+            self.assertEqual(self.upload_part(rid, 0, self.audio_part()).status_code, 502)
+        key = put.call_args.kwargs['Key']
+        self.assertFalse(self.part_rows(rid))
+        self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 0)
+        self.assertEqual(self.s3.deletes, [key])
+        item = self.ledger_rows(key)[0]
+        self.assertIsNone(item['deleted_at'])
+        self.assertTrue(meetings_api._future(item['reconcile_until']))
+        self.s3.put_object(**put.call_args.kwargs)
+        self.assertEqual(self.editor_client.delete(f'/api/meetings/{rid}/audio').status_code, 200)
+        with self.db() as c:
+            c.execute('UPDATE meeting_cleanup_ledger SET reconcile_until=now(),next_try=now() '
+                      'WHERE object_key=%s', (key,))
+        self.assertEqual(meetings_api.sweep_meetings()['ledger_deleted'], 1)
+        self.assertNotIn(key, self.s3.objects)
+        self.assertIsNotNone(self.ledger_rows(key)[0]['deleted_at'])
+
+    def test_sql_expiry_progresses_while_storage_delete_stalls_disabled(self):
+        self.enable_meetings()
+        first, second = self.create_ok()['id'], self.create_ok()['id']
+        for rid in (first, second):
+            self.assertEqual(self.upload_part(rid, 0, self.audio_part()).status_code, 200)
+        self.assertEqual(self.editor_client.delete(f'/api/meetings/{first}/audio').status_code, 200)
+        entered, release = threading.Event(), threading.Event()
+        original = self.s3.delete_object
+
+        def delayed(**kwargs):
+            entered.set()
+            release.wait(5)
+            return original(**kwargs)
+
+        thread = threading.Thread(target=meetings_api.delete_meeting_objects)
+        with self.flag('0'), patch.object(self.s3, 'delete_object', delayed):
+            try:
+                thread.start()
+                self.assertTrue(entered.wait(3))
+                with self.db() as c:
+                    c.execute('UPDATE meeting_recordings SET expires_at=now() WHERE id=%s', (second,))
+                self.assertEqual(meetings_api.expire_meetings()['expired_audio'], 1)
+                self.assertEqual(self.recording_row(second)['wrapped_audio_key'], '')
+                self.assertTrue(thread.is_alive())
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertEqual(meetings_api.delete_meeting_objects()['ledger_deleted'], 1)
+        self.assertFalse(self.s3.objects)
 
     def test_late_put_reopens_completed_cleanup(self):
         self.enable_meetings()
@@ -1989,9 +2160,9 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         with self.db() as c:
             c.execute('UPDATE meeting_recordings SET lease_until=now() WHERE id=%s', (queued['id'],))
         abort = threading.Event()
-        stop = Mock()
-        stop.wait.side_effect = [False, True]
-        meetings_api._heartbeat_loop(claim, stop, abort, meetings_api._SocketHolder(), 0)
+        meetings_api._heartbeat_loop(
+            claim, threading.Event(), abort, meetings_api._SocketHolder(), 0, threading.Event(),
+        )
         self.assertTrue(abort.is_set())
         self.assertFalse(meetings_api._future(self.recording_row(queued['id'])['lease_until']))
 

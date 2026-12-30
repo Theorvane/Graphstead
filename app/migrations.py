@@ -757,6 +757,7 @@ CREATE TABLE IF NOT EXISTS meeting_cleanup_ledger(
   created_at timestamptz NOT NULL DEFAULT now()
 );
 ALTER TABLE meeting_cleanup_ledger ADD COLUMN IF NOT EXISTS cleanup_token uuid;
+ALTER TABLE meeting_cleanup_ledger ADD COLUMN IF NOT EXISTS reconcile_until timestamptz;
 CREATE OR REPLACE FUNCTION meeting_preserve_object() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   INSERT INTO meeting_cleanup_ledger(object_key, workspace_id, reason)
