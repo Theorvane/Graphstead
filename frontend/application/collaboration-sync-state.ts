@@ -322,18 +322,16 @@ export function reduceSyncState(
         ...current,
         state,
         rejectedOperations: remaining,
-        lastFailureCode:
-          remaining.length > 0
+        lastFailureCode: current.halted
+          ? current.lastFailureCode
+          : remaining.length > 0
             ? remaining[0].code
-            : current.halted
-              ? current.lastFailureCode
-              : null,
-        lastFailureReason:
-          remaining.length > 0
+            : null,
+        lastFailureReason: current.halted
+          ? current.lastFailureReason
+          : remaining.length > 0
             ? remaining[0].reason
-            : current.halted
-              ? current.lastFailureReason
-              : null,
+            : null,
       };
     }
 
