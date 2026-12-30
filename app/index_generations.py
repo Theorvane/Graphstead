@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from .chunking import sections
 from .domain.knowledge import identity
 from .workspace_migration import POLICY_LOCK
+from .infra import embedding_provider as provider
 
 TABLES = ('chunks', 'knowledge_legacy_inputs', 'retrieval_chunks', 'knowledge_state')
 MAX_GENERATIONS = 4
@@ -135,6 +136,8 @@ def validate(c, generation):
     if c.execute(f'SELECT 1 FROM {target}.retrieval_chunks WHERE model_version<>%s LIMIT 1', (generation['model_version'],)).fetchone(): return False
     if c.execute(f'''SELECT 1 FROM {target}.retrieval_chunks r JOIN index_generation_sources s ON s.note_id=r.note_id
       WHERE s.generation_id=%s AND r.rev<>s.revision LIMIT 1''',(generation['id'],)).fetchone():return False
+    if provider.is_external_generation_model(generation['model_version']):
+        if not provider.validate_generation_policy(c, generation): return False
     return True
 
 

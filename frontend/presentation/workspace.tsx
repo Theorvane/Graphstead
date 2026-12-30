@@ -430,9 +430,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     } | null>(null),
     [databases, setDatabases] = useState<DatabaseSummary[]>([]),
     [databasesError, setDatabasesError] = useState<string | null>(null),
-    [databasesHasMore, setDatabasesHasMore] = useState(false),
-    [databasesNextOffset, setDatabasesNextOffset] = useState<number | null>(null),
-    [databasesLoadingMore, setDatabasesLoadingMore] = useState(false),
+    [databaseCursor, setDatabaseCursor] = useState<{
+      seq: number;
+      offset: number;
+      unconfirmed: ReadonlySet<string>;
+    } | null>(null),
+    [databasesLoading, setDatabasesLoading] = useState(false),
     [activeDatabase, setActiveDatabase] = useState<DatabaseDetail | null>(null),
     [dbEntryView, setDbEntryView] = useState<{ viewId?: string | null; q?: string }>({}),
     [createDbOpen, setCreateDbOpen] = useState(false),
@@ -467,6 +470,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [authBusy, setAuthBusy] = useState(false),
     [loginError, setLoginError] = useState(""),
     [notes, setNotes] = useState<NoteSummary[]>([]),
+    [notesRefreshBusy, setNotesRefreshBusy] = useState(false),
+    [notesRefreshError, setNotesRefreshError] = useState<string | null>(null),
     [saving, setSaving] = useState(false),
     [view, setView] = useState("doc"),
     [graph, setGraph] = useState<Graph>({ nodes: [], edges: [] }),
@@ -594,6 +599,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     workspaceIdRef = useRef(workspaceId),
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
+    notesRefreshSeq = useRef(0),
+    dbListSeq = useRef(0),
+    dbReplacementPending = useRef(false),
+    pendingDatabaseIds = useRef(new Set<string>()),
     source = useRef<HTMLTextAreaElement>(null),
     canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
@@ -797,6 +806,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setClosedPages(new Set());
     contextEpoch.current++;
     clearEpoch.current++;
+    pendingDatabaseIds.current.clear();
+    notesRefreshSeq.current++;
+    setNotesRefreshBusy(false);
+    setNotesRefreshError(null);
     setClearEpochNum((n) => n + 1);
     pendingToc.current = null;
     setMode("block");
@@ -813,9 +826,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setSessionTabs(emptySessionTabs());
     setDatabases([]);
     setDatabasesError(null);
-    setDatabasesHasMore(false);
-    setDatabasesNextOffset(null);
-    setDatabasesLoadingMore(false);
+    setDatabaseCursor(null);
+    dbReplacementPending.current = false;
+    setDatabasesLoading(false);
     setActiveDatabase(null);
     setDbEntryView({});
     setCreateDbOpen(false);
@@ -849,41 +862,98 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const next = Number(res.headers.get("X-Databases-Next-Offset") ?? offset + items.length);
     return { items, hasMore, nextOffset: Number.isFinite(next) ? next : offset + items.length };
   }
-  async function loadMoreDatabases() {
+  async function loadDatabases(cursor: typeof databaseCursor = null) {
     const wsId = workspaceIdRef.current;
-    if (!wsId || databasesNextOffset === null || databasesLoadingMore) return;
     const epoch = clearEpoch.current;
-    setDatabasesLoadingMore(true);
+    // Only a replacement starts a generation. An append belongs to the displayed page.
+    if (cursor && (!wsId || databasesLoading || cursor.seq !== dbListSeq.current)) return;
+    const seq = cursor?.seq ?? ++dbListSeq.current;
+    const current = () =>
+      seq === dbListSeq.current && epoch === clearEpoch.current && wsId === workspaceIdRef.current;
+    // Only a pass started after a create can establish its absence.
+    const pending = cursor?.unconfirmed ?? new Set(pendingDatabaseIds.current);
+    const isPending = (item: DatabaseSummary) => item.workspace_id === wsId && pending.has(item.id);
+    if (!cursor) dbReplacementPending.current = true;
+    setDatabasesLoading(true);
     try {
-      const page = await fetchDatabasePage(wsId, databasesNextOffset, currentLanguage());
-      if (epoch !== clearEpoch.current || wsId !== workspaceIdRef.current) return;
+      const page = await fetchDatabasePage(wsId ?? "", cursor?.offset ?? 0, currentLanguage());
+      if (!current()) return;
+      const unconfirmed = new Set(pending);
+      for (const item of page.items) {
+        unconfirmed.delete(item.id);
+        pendingDatabaseIds.current.delete(item.id);
+      }
+      if (!page.hasMore) {
+        for (const id of unconfirmed) pendingDatabaseIds.current.delete(id);
+      }
       setDatabases((list) => {
-        const seen = new Set(list.map((item) => item.id));
-        return [...list, ...page.items.filter((item) => !seen.has(item.id))];
+        const retained = list.filter((item) =>
+          isPending(item) ? page.hasMore && unconfirmed.has(item.id) : cursor !== null,
+        );
+        const seen = new Set(retained.map((item) => item.id));
+        return [...retained, ...page.items.filter((item) => !seen.has(item.id))];
       });
       setDatabasesError(null);
-      setDatabasesHasMore(page.hasMore);
-      setDatabasesNextOffset(page.hasMore ? page.nextOffset : null);
+      setDatabaseCursor(page.hasMore ? { seq, offset: page.nextOffset, unconfirmed } : null);
     } catch (err) {
-      if (epoch === clearEpoch.current && wsId === workspaceIdRef.current) {
-        setDatabasesError(formatError(err));
+      if (!current()) return;
+      if (!cursor) {
+        setDatabases((list) => list.filter(isPending));
+        setDatabaseCursor(null);
       }
+      setDatabasesError(formatError(err));
     } finally {
-      if (epoch === clearEpoch.current) setDatabasesLoadingMore(false);
+      if (current()) {
+        if (!cursor) dbReplacementPending.current = false;
+        setDatabasesLoading(false);
+      }
+    }
+  }
+  function notesRefreshCurrent(seq: number, wsId: string | null, epoch: number) {
+    return (
+      seq === notesRefreshSeq.current &&
+      wsId === workspaceIdRef.current &&
+      epoch === clearEpoch.current
+    );
+  }
+  function isWorkspaceOriginCurrent(origin: { workspaceId: string; clearEpoch: number }) {
+    return (
+      origin.workspaceId === workspaceIdRef.current && origin.clearEpoch === clearEpoch.current
+    );
+  }
+  async function refreshNotes(origin?: { workspaceId: string; clearEpoch: number }) {
+    if (origin && !isWorkspaceOriginCurrent(origin)) return;
+    setNotesRefreshBusy(true);
+    await readNotes().catch(() => {});
+  }
+  async function readNotes() {
+    const seq = ++notesRefreshSeq.current;
+    const wsId = workspaceIdRef.current;
+    const epoch = clearEpoch.current;
+    try {
+      const list = await api("/notes");
+      if (notesRefreshCurrent(seq, wsId, epoch)) {
+        setNotes(list);
+        setNotesRefreshError(null);
+      }
+      return list;
+    } catch (error) {
+      if (notesRefreshCurrent(seq, wsId, epoch)) setNotesRefreshError(formatError(error));
+      throw error;
+    } finally {
+      if (notesRefreshCurrent(seq, wsId, epoch)) setNotesRefreshBusy(false);
     }
   }
   async function refresh() {
     // Navigation must not discard the shared list; only a cleared context may.
     const epoch = clearEpoch.current;
     const requestedWsId = workspaceIdRef.current;
-    const [core, wsList, sharedList, pluginList, dbResult] = await Promise.all([
-      service.refresh(),
+    const [core, wsList, sharedList, pluginList] = await Promise.all([
+      service.refresh(readNotes()),
       api("/workspaces").catch(() => [] as WorkspaceSummary[]),
       api("/shared-notes").catch(() => [] as SharedNoteSummary[]),
       api<InstalledPlugin[]>("/plugins/installed").catch(() => [] as InstalledPlugin[]),
-      fetchDatabasePage(requestedWsId ?? "", 0, currentLanguage())
-        .then((page) => ({ ok: true as const, page }))
-        .catch((error: unknown) => ({ ok: false as const, error: formatError(error) })),
+      loadDatabases(),
     ]);
     const { notes, status, policy, jev } = core;
     if (epoch !== clearEpoch.current) return;
@@ -899,14 +969,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setSharedNotes([]);
       setDatabases([]);
       setDatabasesError(null);
-      setDatabasesHasMore(false);
-      setDatabasesNextOffset(null);
-      setDatabasesLoadingMore(false);
+      setDatabaseCursor(null);
+      setDatabasesLoading(false);
       setActiveDatabase(null);
       setDbEntryView({});
       setCreateDbOpen(false);
       contextEpoch.current++;
       clearEpoch.current++;
+      pendingDatabaseIds.current.clear();
+      notesRefreshSeq.current++;
+      setNotesRefreshBusy(false);
+      setNotesRefreshError(null);
       setClearEpochNum((n) => n + 1);
       setView((current) => (current === "database" ? "doc" : current));
       setSessionTabs(emptySessionTabs());
@@ -917,24 +990,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       clearHistoryUrl(undefined, true);
       return;
     }
-    setNotes(notes);
     setStatus(status);
     setPolicy(policy);
     setJev(jev);
     setWorkspaces(wsList);
     setSharedNotes(sharedList);
     setInstalledPlugins(pluginList);
-    if (dbResult.ok) {
-      setDatabases(dbResult.page.items);
-      setDatabasesError(null);
-      setDatabasesHasMore(dbResult.page.hasMore);
-      setDatabasesNextOffset(dbResult.page.hasMore ? dbResult.page.nextOffset : null);
-    } else {
-      setDatabases([]);
-      setDatabasesError(dbResult.error);
-      setDatabasesHasMore(false);
-      setDatabasesNextOffset(null);
-    }
     if (active) {
       if (workspaceIdRef.current !== active.id) {
         workspaceIdRef.current = active.id;
@@ -1357,7 +1418,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       const epoch = contextEpoch.current;
       const id = state.current.note?.id;
       try {
-        const [status, notes] = await Promise.all([api("/status"), api("/notes")]);
+        const [status] = await Promise.all([api("/status"), readNotes()]);
+        if (epoch !== contextEpoch.current) return;
         const detail = id
           ? await Promise.all([
               api<Note>("/notes/" + id),
@@ -1368,7 +1430,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           : null;
         if (epoch !== contextEpoch.current) return;
         setStatus(status);
-        setNotes(notes);
         if (detail) {
           setGraph(detail[1]);
           setBacklinks(detail[2]);
@@ -3034,13 +3095,38 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     description?: string;
     seed_samples?: boolean;
   }) {
+    const wsId = workspaceIdRef.current;
+    const epoch = clearEpoch.current;
     const created = await api<DatabaseSummary>("/databases", {
       method: "POST",
-      body: { ...payload, lang: lang === "en" ? "en" : "ko" },
+      body: { ...payload, create_pages: true, lang: lang === "en" ? "en" : "ko" },
     });
-    await refresh();
-    await openDatabase(created.id);
+    if (wsId !== workspaceIdRef.current || epoch !== clearEpoch.current) return;
+    pendingDatabaseIds.current.add(created.id);
+    setDatabases((list) => [created, ...list.filter((item) => item.id !== created.id)]);
+    if (dbReplacementPending.current) {
+      // The displayed list may be empty or predate a deletion. Rebuild it after the commit.
+      void loadDatabases();
+    } else {
+      const seq = ++dbListSeq.current;
+      setDatabaseCursor((cursor) => cursor && { ...cursor, seq });
+      setDatabasesLoading(false);
+    }
+    setCreateDbOpen(false);
     notify(t("database.createdToast"));
+    void openDatabase(created.id).catch((err) => {
+      if (wsId === workspaceIdRef.current && epoch === clearEpoch.current) {
+        notify(t("database.openFailed", { message: formatError(err) }), {
+          label: t("database.retry"),
+          run: () => {
+            if (wsId === workspaceIdRef.current && epoch === clearEpoch.current) {
+              void openDatabase(created.id).catch((e) => notify(formatError(e)));
+            }
+          },
+        });
+      }
+    });
+    void refreshNotes();
   }
 
   async function removeDatabase(dbId: string, expected: { rev: number; content_rev: number }) {
@@ -3058,6 +3144,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       throw err;
     }
     if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+    pendingDatabaseIds.current.delete(dbId);
     if (activeDatabase?.database.id === dbId) {
       setActiveDatabase(null);
       setDbEntryView({});
@@ -3850,15 +3937,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     {!databases.length && !databasesError && (
                       <li className="pin-hint">{t("database.emptySidebar")}</li>
                     )}
-                    {databasesHasMore && (
+                    {databaseCursor && (
                       <li>
                         <button
                           type="button"
                           className="db-sidebar-load-more"
-                          disabled={databasesLoadingMore}
-                          onClick={() => void loadMoreDatabases()}
+                          disabled={databasesLoading}
+                          onClick={() => void loadDatabases(databaseCursor)}
                         >
-                          {databasesLoadingMore ? t("database.loading") : t("database.loadMore")}
+                          {databasesLoading ? t("database.loading") : t("database.loadMore")}
                         </button>
                       </li>
                     )}
@@ -3866,7 +3953,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 </section>
               ) : null,
               pages: !isHidden("pages") ? (
-                <section key="pages" className="nav-group pages-group">
+                <section
+                  key="pages"
+                  className="nav-group pages-group"
+                  aria-busy={notesRefreshBusy || undefined}
+                >
                   <div className="nav-section workspace-section">
                     <span>{t("sidebar.pagesHeading")}</span>
                     <span className="nav-count">{notes.length}</span>
@@ -3895,6 +3986,26 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       />
                     )}
                   </div>
+
+                  {notesRefreshError && (
+                    <div
+                      className="db-sidebar-error"
+                      role="alert"
+                      data-notes-refresh-state={notesRefreshBusy ? "busy" : "error"}
+                    >
+                      <span>
+                        {t("sidebar.notesRefreshFailed")}: {notesRefreshError}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn line"
+                        disabled={notesRefreshBusy}
+                        onClick={() => void refreshNotes()}
+                      >
+                        {notesRefreshBusy ? t("database.loading") : t("database.retry")}
+                      </button>
+                    </div>
+                  )}
 
                   {(filterOpen || filter) && (
                     <div className="filter">
@@ -5748,11 +5859,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   detail={activeDatabase}
                   canEdit={canEditWorkspace}
                   workspaceId={workspaceId ?? ""}
+                  clearEpoch={clearEpochNum}
                   lang={lang === "en" ? "en" : "ko"}
                   initialViewId={dbEntryView.viewId ?? null}
                   initialQuery={dbEntryView.q ?? ""}
                   onReload={(id, page) => openDatabase(id, page, true)}
                   onDeleteDatabase={removeDatabase}
+                  onRefreshNotes={refreshNotes}
+                  isWorkspaceOriginCurrent={isWorkspaceOriginCurrent}
                   captureRowPageOrigin={(hasConflict) => ({
                     databaseId: currentDb.current,
                     workspaceId: workspaceIdRef.current,

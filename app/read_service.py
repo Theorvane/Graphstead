@@ -5,6 +5,7 @@ import unicodedata
 from uuid import UUID
 from fastapi import HTTPException
 from .store import db, graph, normalize, embed, vector, embedding_version
+from .infra import embedding_provider as provider
 
 _GRAPH_GUARD_NOTES = 400
 _GRAPH_GUARD_BYTES = 2_000_000
@@ -206,6 +207,23 @@ def query_profile(c, ids):
     if len(profiles) > 1:
         raise RuntimeError('mixed_query_profiles')
     return profiles[0] if profiles else None
+
+
+def _policy_epoch(c):
+    return c.execute('SELECT version FROM access_version WHERE id=1').fetchone()['version']
+
+
+def query_model_version(c, ids):
+    suffix, params = allowed_sql(ids, 'n.id')
+    models = [r['model_version'] for r in c.execute(
+        '''SELECT DISTINCT g.model_version FROM notes n
+           JOIN index_generation_heads h ON h.workspace_id=n.workspace_id JOIN index_generations g ON g.id=h.generation_id
+           WHERE NOT n.deleted AND g.status='published' ''' + suffix,
+        params,
+    )]
+    if len(models) > 1:
+        raise RuntimeError('mixed_query_models')
+    return models[0] if models else None
 
 
 # --- Lexical policy (shared by cold canonical and indexed branches) ---
@@ -761,8 +779,12 @@ def search_notes(q, mode='keyword', ids=None, expand=True):
     try:
         with db() as c:
             profile = query_profile(c, ids)
-        if profile is None:
+            generation_model = query_model_version(c, ids)
+            policy_epoch = _policy_epoch(c)
+        if profile is None or generation_model is None:
             raise RuntimeError('published_generation_unavailable')
+        if provider.is_external_generation_model(generation_model):
+            raise RuntimeError('external_query_requires_consent')
         version = embedding_version(profile=profile)
         with db() as c:
             ready = generation_ready(c, ids, version)
@@ -907,7 +929,8 @@ def search_notes(q, mode='keyword', ids=None, expand=True):
     result = SearchResults()
     result.semantic_available = available
     with db() as c:
-        if not generation_ready(c, ids, version) or published_heads(c, ids) != heads:
+        if (not generation_ready(c, ids, version) or published_heads(c, ids) != heads
+                or _policy_epoch(c) != policy_epoch):
             if mode == 'semantic':
                 raise HTTPException(503, 'Local semantic index unavailable')
             return canonical_lexical(q, ids)

@@ -14,6 +14,10 @@ S3_READ_TIMEOUT = 5
 S3_MAX_ATTEMPTS = 2
 SLOW_TIMING_MS = 250.0
 
+# Same-revision fanout must leave an in-flight external projection in charge.
+REQUEUE_IF_UNCLAIMED = """ WHERE jobs.wanted<>excluded.wanted OR jobs.next_try<=clock_timestamp()
+    OR NOT starts_with(coalesce(jobs.error,''),'claim:')"""
+
 _DEFAULT_S3_CONFIG = Config(
     connect_timeout=S3_CONNECT_TIMEOUT,
     read_timeout=S3_READ_TIMEOUT,
@@ -163,7 +167,7 @@ def commit_uploaded_note(
     record_version(c, target_id, rev, title, key, deleted, scope=scope)
     c.execute('INSERT INTO jobs(note_id,wanted) VALUES(%s,%s) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL', (target_id, rev))
     if run_org_fanout and c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
-        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
+        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL' + REQUEUE_IF_UNCLAIMED)
     if stamp_scope and scope is not None:
         scope.stamp(c)
     return target_id
@@ -248,7 +252,7 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
                 record_version(c, target_id, rev, title, key, deleted, scope=scope)
                 c.execute('INSERT INTO jobs(note_id,wanted) VALUES(%s,%s) ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL', (target_id, rev))
                 if c.execute('SELECT enabled FROM organization_settings WHERE id=1').fetchone()['enabled']:
-                    c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL')
+                    c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes WHERE NOT deleted ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,next_try=now(),error=NULL' + REQUEUE_IF_UNCLAIMED)
                 if scope is not None:
                     scope.stamp(c)
             except BaseException:
@@ -331,4 +335,4 @@ def save(title, body, note_id=None, expected=None, deleted=False, connection=Non
         raise
 def reindex():
     with db() as c:
-        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL')
+        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL' + REQUEUE_IF_UNCLAIMED)

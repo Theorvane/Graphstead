@@ -120,7 +120,11 @@ test("title_ok client mirror matches Python parity rules", () => {
   assert.equal(titleOk("  Cafe\u0301 planning  "), true);
   assert.deepEqual(titleValidation("  Cafe\u0301  ").title, "Caf\u00e9");
   assert.equal(titleOk("a".repeat(180)), true);
-  assert.equal(titleOk("a".repeat(181)), false);
+  for (let length = 181; length <= 200; length++) {
+    assert.equal(titleOk("a".repeat(length)), false, `expected ${length}-character title rejected`);
+    assert.equal(titleValidation("a".repeat(length)).reason, "length");
+  }
+  assert.equal(titleOk("  " + "a".repeat(180) + "  "), true, "trimmed boundary is 180");
   assert.equal(titleOk("😀".repeat(180)), true, "code point length, not UTF-16 units");
   assert.equal(titleOk("😀".repeat(181)), false);
   for (const bad of [

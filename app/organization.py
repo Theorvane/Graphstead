@@ -3,7 +3,7 @@ import json,re
 from datetime import datetime,timezone
 from uuid import UUID
 from fastapi import HTTPException
-from .store import db,graph
+from .store import REQUEUE_IF_UNCLAIMED, db,graph
 from .markdown import md
 from . import jev
 from neo4j import unit_of_work
@@ -25,7 +25,7 @@ def set_settings(enabled,expected):
     if not isinstance(enabled,bool):raise ValueError('enabled must be boolean')
     with db() as c:
         if not c.execute('UPDATE organization_settings SET enabled=%s,rev=rev+1 WHERE id=1 AND rev=%s RETURNING rev',(enabled,expected)).fetchone():raise HTTPException(409,'Organization settings changed')
-        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL')
+        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL' + REQUEUE_IF_UNCLAIMED)
     return settings()
 def manual_update(nid,body,scope=None):
     nid=str(UUID(nid));tags=labels(body.get('tags',[]));categories=labels(body.get('categories',[]));related=[str(UUID(x)) for x in body.get('related',[])]
@@ -49,7 +49,7 @@ def manual_update(nid,body,scope=None):
         if related and c.execute('SELECT count(*) AS n FROM notes WHERE id=ANY(%s::uuid[]) AND NOT deleted',(related,)).fetchone()['n']!=len(related):raise ValueError('Related note missing')
         c.execute('INSERT INTO manual_annotations(note_id,tags,categories,related,suppressions) VALUES(%s,%s,%s,%s::uuid[],%s::jsonb) ON CONFLICT(note_id) DO UPDATE SET tags=excluded.tags,categories=excluded.categories,related=excluded.related,suppressions=excluded.suppressions,rev=manual_annotations.rev+1,updated=now()',(nid,tags,categories,related,json.dumps(suppress)))
         # Related inference can be affected on peers too; all canonical bytes stay intact.
-        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL')
+        c.execute('INSERT INTO jobs(note_id,wanted) SELECT id,rev FROM notes ON CONFLICT(note_id) DO UPDATE SET wanted=excluded.wanted,attempts=0,next_try=now(),error=NULL' + REQUEUE_IF_UNCLAIMED)
     return annotations(nid,scope)
 def annotations(nid,allowed=None):
     from .read_service import read_note
