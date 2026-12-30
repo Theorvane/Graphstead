@@ -67,6 +67,17 @@ export function VoiceSettingsSection({
   const [clearRequested, setClearRequested] = useState(false);
   const mountedRef = useRef(true);
   const keyInputRef = useRef<HTMLInputElement | null>(null);
+  const keyNodeRef = useRef<HTMLInputElement | null>(null);
+
+  function wipeKeyInput(updateState = true) {
+    const node = keyInputRef.current ?? keyNodeRef.current;
+    if (node) {
+      try {
+        node.value = "";
+      } catch {}
+    }
+    if (updateState) setApiKey("");
+  }
 
   function applySaved(next: VoiceSettings) {
     setSaved(next);
@@ -74,7 +85,7 @@ export function VoiceSettingsSection({
     setBaseUrl(next.base_url);
     setModel(next.model);
     setLanguage(next.language);
-    setApiKey("");
+    wipeKeyInput(true);
     setClearRequested(false);
   }
 
@@ -82,15 +93,33 @@ export function VoiceSettingsSection({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (keyInputRef.current) keyInputRef.current.value = "";
+      const node = keyNodeRef.current ?? keyInputRef.current;
+      if (node) {
+        try {
+          node.value = "";
+        } catch {}
+      }
+      keyNodeRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    return () => {
+      const node = keyNodeRef.current ?? keyInputRef.current;
+      if (node) {
+        try {
+          node.value = "";
+        } catch {}
+      }
+      keyNodeRef.current = null;
+    };
+  }, [api, isOwner]);
 
   useEffect(() => {
     if (!isOwner) {
       setForbidden(true);
       setLoading(false);
-      setApiKey("");
+      wipeKeyInput(true);
       return;
     }
     let active = true;
@@ -172,6 +201,7 @@ export function VoiceSettingsSection({
           language,
           ...(apiKey ? { api_key: apiKey } : {}),
         };
+    wipeKeyInput(true);
     try {
       const next = await api("/settings/voice", {
         method: "PUT",
@@ -191,7 +221,7 @@ export function VoiceSettingsSection({
     } finally {
       if (mountedRef.current) {
         setBusy(false);
-        setApiKey("");
+        wipeKeyInput(true);
       }
     }
   }
@@ -302,6 +332,7 @@ export function VoiceSettingsSection({
             placeholder={t("voice.baseUrlPlaceholder")}
             onChange={(e) => {
               setBaseUrl(e.target.value);
+              wipeKeyInput(true);
               setFailed(false);
               setResult("");
             }}
@@ -351,7 +382,10 @@ export function VoiceSettingsSection({
           <div className="voice-key-row">
             <input
               id="voice-api-key"
-              ref={keyInputRef}
+              ref={(node) => {
+                keyInputRef.current = node;
+                if (node) keyNodeRef.current = node;
+              }}
               className="field"
               type="password"
               autoComplete="new-password"
@@ -389,7 +423,7 @@ export function VoiceSettingsSection({
               className="btn line"
               disabled={busy || clearRequested || !apiKey}
               onClick={() => {
-                setApiKey("");
+                wipeKeyInput(true);
                 setFailed(false);
                 setResult("");
                 keyInputRef.current?.focus();
@@ -409,7 +443,7 @@ export function VoiceSettingsSection({
                     applySaved(saved);
                   } else {
                     setClearRequested(true);
-                    setApiKey("");
+                    wipeKeyInput(true);
                   }
                   setFailed(false);
                   setResult("");

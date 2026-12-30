@@ -34,7 +34,7 @@ import type {
 } from "../contracts/wiki";
 import type { Update } from "../domain/editor-state";
 import { isComposing, errorMessage } from "./events";
-import React, { useEffect, useRef, useState, useReducer, useMemo } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState, useReducer, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Toggle from "@radix-ui/react-toggle-group";
@@ -495,6 +495,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [searchOpen, setSearchOpen] = useState(false),
     [agentSettingsVersion, setAgentSettingsVersion] = useState(0),
     [voiceSettingsVersion, setVoiceSettingsVersion] = useState(0),
+    [voiceInvalidationToken, setVoiceInvalidationToken] = useState(0),
     [settingsOpen, setSettingsOpen] = useState(false),
     [query, setQuery] = useState(""),
     [searchMode, setSearchMode] = useState<SearchMode>("hybrid"),
@@ -607,6 +608,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     dbReplacementPending = useRef(false),
     pendingDatabaseIds = useRef(new Set<string>()),
     source = useRef<HTMLTextAreaElement>(null),
+    pendingSourceSelectionRef = useRef<{
+      start: number;
+      end: number;
+      direction: "forward" | "backward" | "none";
+    } | null>(null),
     canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
     pendingToc = useRef<{
@@ -621,6 +627,27 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   shareOpenRef.current = shareOpen;
   state.current = { note, raw, dirty };
   modeRef.current = mode;
+  useLayoutEffect(() => {
+    const pending = pendingSourceSelectionRef.current;
+    if (!pending) return;
+    pendingSourceSelectionRef.current = null;
+    if (mode !== "source") return;
+    const textarea = source.current;
+    if (!textarea) return;
+    const max = textarea.value.length;
+    const start = Math.min(pending.start, max);
+    const end = Math.min(pending.end, max);
+    if (textarea.selectionStart !== start || textarea.selectionEnd !== end) {
+      try {
+        textarea.setSelectionRange(start, end, pending.direction);
+      } catch {
+        textarea.setSelectionRange(start, end);
+      }
+    }
+  }, [raw, mode]);
+  function invalidateVoiceSession() {
+    setVoiceInvalidationToken((value) => value + 1);
+  }
   function notify(text: string, action?: { label: string; run: () => void }) {
     setToast(text);
     setToastAction(action ?? null);
@@ -808,6 +835,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     previousView.current = "doc";
     setClosedPages(new Set());
     contextEpoch.current++;
+    invalidateVoiceSession();
     clearEpoch.current++;
     pendingDatabaseIds.current.clear();
     notesRefreshSeq.current++;
@@ -978,6 +1006,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setDbEntryView({});
       setCreateDbOpen(false);
       contextEpoch.current++;
+      invalidateVoiceSession();
       clearEpoch.current++;
       pendingDatabaseIds.current.clear();
       notesRefreshSeq.current++;
@@ -1499,6 +1528,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     )
       return false;
     const epoch = ++contextEpoch.current;
+    invalidateVoiceSession();
     // The row action now owns this note attempt, including any load error.
     if (rowPageOrigin) rowPageOrigin.epoch = epoch;
     try {
@@ -1708,6 +1738,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     if ((state.current.dirty || flushed !== previousRaw) && !confirm(t("dialogs.discardBeforeNew")))
       return false;
     contextEpoch.current++;
+    invalidateVoiceSession();
     setNote({ id: null, parent_id: parentId, title, rev: 0, indexed: 0 });
     setRawState("");
     setDirty(!!title);
@@ -3092,6 +3123,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const wsId = workspaceIdRef.current;
     const applyResponse = beginDbRequest(dbId, reload ? "reload" : "navigation", wsId ?? "");
     const epoch = reload ? contextEpoch.current : ++contextEpoch.current;
+    if (!reload) invalidateVoiceSession();
     const detail = await api<DatabaseDetail>(
       `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
     );
@@ -3213,6 +3245,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       return;
     }
     contextEpoch.current++;
+    invalidateVoiceSession();
     setSessionTabs(nextState);
     state.current = { note: null, raw: "", dirty: false };
     setNote(null);
@@ -3274,12 +3307,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     notify(t("agent.insertedToast"));
   }
 
-  function insertVoiceText(text: string): boolean {
+  function insertVoiceText(text: string, originEpoch: number): boolean {
     if (!text.trim()) return false;
-    const epoch = contextEpoch.current;
+    const epoch = originEpoch;
     const wsId = workspaceIdRef.current;
     const noteId = state.current.note?.id;
-    if (!wsId || !noteId || !canEditNoteRef.current || conflictRef.current || savingRef.current)
+    if (
+      epoch !== contextEpoch.current ||
+      !wsId ||
+      !noteId ||
+      !canEditNoteRef.current ||
+      conflictRef.current ||
+      savingRef.current
+    )
       return false;
     const noteWorkspace = state.current.note?.workspace_id;
     if (noteWorkspace && noteWorkspace !== wsId) return false;
@@ -3310,6 +3350,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           ? eol
           : eol + eol;
     const next = flushed + sep + text;
+    const selection =
+      modeRef.current === "source" && source.current
+        ? {
+            start: source.current.selectionStart,
+            end: source.current.selectionEnd,
+            direction: source.current.selectionDirection ?? "none",
+          }
+        : null;
+    if (selection) pendingSourceSelectionRef.current = selection;
     recordEdit(history.current, flushed);
     setRaw(next, { record: false });
     return true;
@@ -5983,6 +6032,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         disabled={voiceDisabled}
                         disabledReason={voiceDisabledReason}
                         refreshToken={voiceSettingsVersion}
+                        contextEpoch={contextEpoch.current}
+                        invalidationToken={voiceInvalidationToken}
                         onInsert={insertVoiceText}
                         onNotify={notify}
                       />

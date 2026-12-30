@@ -50,6 +50,9 @@ function createHarness({
     nextPostError: null,
     nextSaveError: null,
     postGate: null,
+    putGate: null,
+    putStarted: false,
+    noteGate: null,
     puts: [],
     transcribeGets: [],
     transcribePosts: [],
@@ -215,13 +218,18 @@ async function attachRoutes(page, h) {
       return route.fulfill({ json: h.voice });
     }
     if (api === "/settings/voice" && method === "PUT") {
+      if (h.role !== "owner") {
+        return route.fulfill({ status: 403, json: { detail: "forbidden" } });
+      }
+      if (h.putGate) {
+        h.putStarted = true;
+        await h.putGate;
+        h.putStarted = false;
+      }
       if (h.nextPutError) {
         const failure = h.nextPutError;
         h.nextPutError = null;
         return route.fulfill({ status: failure.status, json: { detail: failure.detail } });
-      }
-      if (h.role !== "owner") {
-        return route.fulfill({ status: 403, json: { detail: "forbidden" } });
       }
       const body = req.postDataJSON();
       h.puts.push(body);
@@ -404,6 +412,10 @@ async function attachRoutes(page, h) {
     if (noteMatch) {
       const noteId = decodeURIComponent(noteMatch[1]);
       if (method === "GET") {
+        if (h.noteGate && h.noteGate.noteId === noteId) {
+          h.noteGate.started = true;
+          await h.noteGate.promise;
+        }
         const note = h.notes.get(noteId);
         if (!note) return route.fulfill({ status: 404, json: { detail: "not_found" } });
         return route.fulfill({ json: note });
@@ -734,7 +746,7 @@ async function openNoteUrl(page, harness, noteId = "a") {
   await page.locator("#blocks, .source-live textarea").first().waitFor();
 }
 
-async function openSidebarNote(page, width, title) {
+async function triggerSidebarNote(page, width, title) {
   if (
     width === 390 &&
     !(await page
@@ -749,10 +761,34 @@ async function openSidebarNote(page, width, title) {
     .first();
   await row.waitFor();
   await row.click();
+  if (width === 390) {
+    await page.keyboard.press("Escape");
+    await page.locator(".drawer").waitFor({ state: "hidden" });
+  }
+}
+
+async function openSidebarNote(page, width, title) {
+  await triggerSidebarNote(page, width, title);
   await page.waitForFunction(
     (wanted) => document.querySelector("#note-title")?.value === wanted,
     title,
   );
+}
+
+async function waitForPreflightGet(h, noteId, previousCount) {
+  for (let i = 0; i < 150; i++) {
+    const last = h.transcribeGets[h.transcribeGets.length - 1];
+    if (h.transcribeGets.length > previousCount && last?.noteId === noteId) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`preflight GET for ${noteId} not observed`);
+}
+
+async function waitBlockedMessage(page, expected) {
+  await page.waitForFunction((text) => {
+    const root = document.querySelector(".voice-dictation");
+    return root?.dataset.voiceStatus === "blocked" && (root.innerText || "").includes(text);
+  }, normalizeText(expected));
 }
 
 async function runSettingsFlow(page, h, T, lang, width) {
@@ -967,6 +1003,15 @@ async function runDictationFlow(page, h, T, lang, width) {
   assert.ok((await page.evaluate(() => window.__voiceProbe.stoppedTracks)) >= 1);
   await sendRecorded(page, root, T, "a");
   assert.equal(await root.locator("[data-voice-transcript]").innerText(), h.transcript);
+  const previewAnnouncement = root.locator("[data-voice-preview-announcement]");
+  await previewAnnouncement.waitFor();
+  assert.equal(
+    normalizeText(await previewAnnouncement.innerText()),
+    normalizeText(T.voice.previewReady),
+  );
+  assert.equal(await previewAnnouncement.getAttribute("role"), "status");
+  assert.equal(await previewAnnouncement.getAttribute("aria-live"), "polite");
+  assert.equal((await previewAnnouncement.innerText()).includes(h.transcript), false);
   assert.ok(h.transcribeGets.length >= preflightCount + 1, "fresh preflight before send");
   const post = h.transcribePosts[h.transcribePosts.length - 1];
   assert.equal(post.noteId, "a");
@@ -1044,10 +1089,28 @@ async function runDictationFlow(page, h, T, lang, width) {
   h.transcript = `Second dictation ${lang} 日本語`;
   await recordAndStop(page, root, T);
   await sendRecorded(page, root, T, "a");
+  await page.evaluate(() => {
+    const el = document.querySelector("#m3-source");
+    el.focus();
+    el.setSelectionRange(2, 5);
+  });
   await root.getByRole("button", { name: T.voice.append, exact: true }).click();
   await page.waitForFunction(
     () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "idle",
   );
+  const selectionAfterAppend = await page.evaluate(() => {
+    const el = document.querySelector("#m3-source");
+    return {
+      start: el.selectionStart,
+      end: el.selectionEnd,
+      textareaFocused: document.activeElement === el,
+      rootFocused: Boolean(document.activeElement?.classList.contains("voice-dictation")),
+    };
+  });
+  assert.equal(selectionAfterAppend.start, 2);
+  assert.equal(selectionAfterAppend.end, 5);
+  assert.equal(selectionAfterAppend.textareaFocused, false);
+  assert.equal(selectionAfterAppend.rootFocused, true);
   const valueAfterSecond = await source.inputValue();
   assert.equal(valueAfterSecond, `${rawBeforeSecond}\n\n${h.transcript}`);
   await page.evaluate(() => document.querySelector(".voice-dictation")?.focus());
@@ -1191,6 +1254,58 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
     await page.evaluate(() => {
       window.__voiceProbe.mode = "real";
     });
+    // Synchronous MediaRecorder.start failure stops every track and allows retry.
+    const stoppedBeforeStartFailure = await page.evaluate(() => window.__voiceProbe.stoppedTracks);
+    await page.evaluate(() => {
+      window.__voiceProbe.mode = "stub";
+      window.MediaRecorder = class {
+        static isTypeSupported(mime) {
+          return mime === "audio/webm";
+        }
+        constructor(stream, options) {
+          this.stream = stream;
+          this.mimeType = options.mimeType;
+          this.state = "inactive";
+          this.ondataavailable = null;
+          this.onstop = null;
+          this.onerror = null;
+        }
+        start() {
+          throw new DOMException("Not supported", "NotSupportedError");
+        }
+        stop() {}
+      };
+    });
+    await root.locator(".voice-record-btn").click();
+    const startFailureAlert = root.locator(".voice-error[role='alert']");
+    await startFailureAlert.waitFor();
+    assert.equal(
+      normalizeText(await startFailureAlert.innerText()),
+      normalizeText(T.voice.unsupported),
+    );
+    assert.equal(
+      await startFailureAlert.getAttribute("data-voice-error-code"),
+      "voice_unsupported",
+    );
+    assert.ok(
+      (await page.evaluate(() => window.__voiceProbe.stoppedTracks)) > stoppedBeforeStartFailure,
+    );
+    await page.waitForFunction(
+      () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "idle",
+    );
+    await page.evaluate(() => {
+      window.MediaRecorder = window.__voiceProbe.originalMediaRecorder;
+      window.__voiceProbe.mode = "real";
+    });
+    await root.locator(".voice-record-btn").click();
+    await page.waitForFunction(
+      () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "recording",
+    );
+    assert.equal(await root.locator(".voice-error[role='alert']").count(), 0);
+    await root.getByRole("button", { name: T.voice.cancel, exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "idle",
+    );
     // Late permission grant after Cancel stops every track.
     await page.evaluate(() => {
       window.__voiceProbe.mode = "pending";
@@ -1276,6 +1391,120 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
         () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "recorded",
       );
     };
+    // Pending navigation invalidates the originating epoch before Append can commit.
+    h.transcript = "Pending navigation transcript";
+    await upload("pending-nav.webm", "audio/webm", validAudio);
+    await page.waitForFunction(
+      () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "recorded",
+    );
+    await sendRecorded(page, root, T, "a");
+    const savesBeforePendingNav = h.saves.length;
+    h.noteGate = { noteId: "b", started: false, promise: null };
+    h.noteGate.promise = new Promise((resolve) => {
+      h.releaseNoteGate = resolve;
+    });
+    await triggerSidebarNote(page, width, "Synthetic page B");
+    for (let i = 0; i < 150 && !h.noteGate?.started; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(h.noteGate.started, true);
+    assert.equal(await page.locator("#note-title").inputValue(), "Synthetic page A");
+    await root.getByRole("button", { name: T.voice.append, exact: true }).click();
+    const pendingAppendAlert = root.locator(".voice-error[role='alert']");
+    await pendingAppendAlert.waitFor();
+    assert.equal(
+      normalizeText(await pendingAppendAlert.innerText()),
+      normalizeText(T.voice.appendBlocked),
+    );
+    assert.equal(await root.locator("[data-voice-transcript]").innerText(), h.transcript);
+    assert.equal(
+      await page.evaluate(
+        (text) => document.querySelector("#blocks")?.innerText.includes(text) ?? false,
+        h.transcript,
+      ),
+      false,
+    );
+    assert.equal(h.saves.length, savesBeforePendingNav);
+    assert.equal(h.notes.get("a").body, h.initialBodyA);
+    h.releaseNoteGate();
+    h.noteGate = null;
+    await page.waitForFunction(
+      () => document.querySelector("#note-title")?.value === "Synthetic page B",
+    );
+    assert.equal(h.notes.get("b").body, h.initialBodyB);
+    assert.equal(
+      await page.evaluate(
+        (text) => document.querySelector("#blocks")?.innerText.includes(text) ?? false,
+        h.transcript,
+      ),
+      false,
+    );
+    await openSidebarNote(page, width, "Synthetic page A");
+    await page.waitForFunction(
+      () => document.querySelector(".voice-dictation")?.dataset.voiceStatus === "ready",
+    );
+    // Send is bound to the preflight config_version shown before the click.
+    const oldConfigVersion = h.lastConfigVersion;
+    h.transcript = "Config binding transcript";
+    await upload("config-binding.webm", "audio/webm", validAudio);
+    await page.waitForFunction(
+      () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "recorded",
+    );
+    const uploadReadyText = normalizeText(await root.locator(".voice-status").last().innerText());
+    assert.ok(uploadReadyText.includes("KB"));
+    assert.equal(/\b0(?:\.0)?\s*(?:s|초)\b/.test(uploadReadyText), false);
+    h.voice = {
+      ...h.voice,
+      base_url: "https://api2.invalid/v1",
+      model: "whisper-2",
+    };
+    const postsBeforeConfigChange = h.transcribePosts.length;
+    const [changedPreflight] = await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/notes/a/transcribe" &&
+          res.request().method() === "GET",
+      ),
+      root.getByRole("button", { name: T.voice.send, exact: true }).click(),
+    ]);
+    assert.equal(changedPreflight.status(), 200);
+    const configAlert = root.locator(".voice-error[role='alert']");
+    await configAlert.waitFor();
+    assert.equal(
+      normalizeText(await configAlert.innerText()),
+      normalizeText(T.voice.configChanged),
+    );
+    assert.equal(await configAlert.getAttribute("data-voice-error-code"), "voice_config_changed");
+    assert.equal(h.transcribePosts.length, postsBeforeConfigChange);
+    assert.equal(
+      await page.evaluate(() => document.querySelector(".voice-dictation")?.dataset.voicePhase),
+      "recorded",
+    );
+    assert.equal(
+      await root.getByRole("button", { name: T.voice.send, exact: true }).isDisabled(),
+      false,
+    );
+    const [confirmedPost] = await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/notes/a/transcribe" &&
+          res.request().method() === "POST",
+      ),
+      root.getByRole("button", { name: T.voice.send, exact: true }).click(),
+    ]);
+    assert.equal(confirmedPost.status(), 200);
+    assert.equal(h.transcribePosts.length, postsBeforeConfigChange + 1);
+    assert.notEqual(h.lastConfigVersion, oldConfigVersion);
+    assert.equal(
+      h.transcribePosts[h.transcribePosts.length - 1].headers["x-voice-config"],
+      h.lastConfigVersion,
+    );
+    await root.locator("[data-voice-transcript]").waitFor();
+    assert.equal(await root.locator("[data-voice-transcript]").innerText(), h.transcript);
+    await root.getByRole("button", { name: T.voice.cancel, exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "idle",
+    );
     const postErrors = [
       ["voice_consent_required", 403, T.voice.consentRequired],
       ["voice_config_changed", 409, T.voice.configChanged],
@@ -1325,6 +1554,36 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
         () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "idle",
       );
     }
+    // Unknown API detail is neither shown nor written to element attributes.
+    await ensureRecorded();
+    const unknownDetail = "synthetic-unknown-provider-detail-9f3a";
+    h.nextPostError = { status: 502, detail: unknownDetail };
+    const [unknownResponse] = await Promise.all([
+      page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/notes/a/transcribe" &&
+          res.request().method() === "POST",
+      ),
+      root.getByRole("button", { name: T.voice.send, exact: true }).click(),
+    ]);
+    assert.equal(unknownResponse.status(), 502);
+    const unknownAlert = root.locator(".voice-error[role='alert']");
+    await page.waitForFunction(
+      () =>
+        document
+          .querySelector(".voice-dictation .voice-error[role='alert']")
+          ?.getAttribute("data-voice-error-code") === "voice_failed",
+    );
+    assert.equal(await unknownAlert.getAttribute("data-voice-error-code"), "voice_failed");
+    assert.equal(normalizeText(await unknownAlert.innerText()), normalizeText(T.voice.failed));
+    assert.equal(
+      (await unknownAlert.evaluate((el) => el.outerHTML)).includes(unknownDetail),
+      false,
+    );
+    await root.getByRole("button", { name: T.voice.cancel, exact: true }).click();
+    await page.waitForFunction(
+      () => document.querySelector(".voice-dictation")?.dataset.voicePhase === "idle",
+    );
     // Upload validation errors.
     const expectAlert = async (expected) => {
       await page.waitForFunction(
@@ -1557,10 +1816,10 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
     });
     // Unconfigured and disabled preflight states are distinct.
     h.voice = { ...h.voice, enabled: true, api_key_readable: false };
+    const preflightBeforeUnconfigured = h.transcribeGets.length;
     await openSidebarNote(page, width, "Synthetic page B");
-    await page.waitForFunction(
-      () => document.querySelector(".voice-dictation")?.dataset.voiceStatus === "blocked",
-    );
+    await waitForPreflightGet(h, "b", preflightBeforeUnconfigured);
+    await waitBlockedMessage(page, T.voice.unconfigured);
     assert.ok(
       normalizeText(await page.locator(".voice-dictation").innerText()).includes(
         normalizeText(T.voice.unconfigured),
@@ -1573,10 +1832,10 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
       true,
     );
     h.voice = { ...h.voice, enabled: false };
+    const preflightBeforeDisabled = h.transcribeGets.length;
     await openSidebarNote(page, width, "Synthetic page A");
-    await page.waitForFunction(
-      () => document.querySelector(".voice-dictation")?.dataset.voiceStatus === "blocked",
-    );
+    await waitForPreflightGet(h, "a", preflightBeforeDisabled);
+    await waitBlockedMessage(page, T.voice.disabled);
     assert.ok(
       normalizeText(await page.locator(".voice-dictation").innerText()).includes(
         normalizeText(T.voice.disabled),
@@ -1593,16 +1852,21 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
       [403, "forbidden", T.voice.permissionDenied],
       [404, "not_found", T.voice.noteUnavailable],
       [409, "collaboration_required", T.voice.collaborationRequired],
+      [502, "synthetic-preflight-detail-77ab", T.voice.failed],
     ]) {
       h.nextPreflightError = { status, detail };
-      await openSidebarNote(
-        page,
-        width,
-        status === 403 || status === 409 ? "Synthetic page B" : "Synthetic page A",
-      );
+      const targetNote = status === 403 || status === 409 ? "b" : "a";
+      const targetTitle = targetNote === "b" ? "Synthetic page B" : "Synthetic page A";
+      const preflightBeforeError = h.transcribeGets.length;
+      await openSidebarNote(page, width, targetTitle);
+      await waitForPreflightGet(h, targetNote, preflightBeforeError);
       const alert = page.locator(".voice-dictation .voice-error[role='alert']");
       await alert.waitFor();
       assert.equal(normalizeText(await alert.innerText()), normalizeText(expected), detail);
+      if (status === 502) {
+        assert.equal(await alert.getAttribute("data-voice-error-code"), "voice_failed");
+        assert.equal((await alert.evaluate((el) => el.outerHTML)).includes(detail), false);
+      }
       assert.equal(
         await page.evaluate(
           () => document.querySelector(".voice-dictation .voice-record-btn")?.disabled,
@@ -1610,6 +1874,7 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
         true,
       );
     }
+    await openSidebarNote(page, width, "Synthetic page B");
     await openSidebarNote(page, width, "Synthetic page A");
     await page.waitForFunction(
       () => document.querySelector(".voice-dictation")?.dataset.voiceStatus === "ready",
@@ -1633,6 +1898,52 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
       assert.equal(normalizeText(await alert.innerText()), normalizeText(expected), code);
     }
     await closeSettings(page);
+    // Password input is wiped immediately on endpoint change, submit and unmount.
+    await openVoiceSettings(page, width, lang, T);
+    const wipeForm = page.locator(".voice-settings");
+    const keyLoc = wipeForm.locator("#voice-api-key");
+    await keyLoc.fill("synthetic-transient-key");
+    const retainedInput = await page.evaluateHandle(() => document.querySelector("#voice-api-key"));
+    const urlInput = wipeForm.getByRole("textbox", {
+      name: T.voice.baseUrlLabel,
+      exact: true,
+    });
+    const savedUrl = await urlInput.inputValue();
+    await urlInput.fill("https://changed.invalid/v1");
+    assert.equal(await retainedInput.evaluate((el) => el.value), "");
+    assert.equal(
+      await wipeForm.locator(".voice-key-badge").getAttribute("data-voice-key-state"),
+      T.voice.keySaved,
+    );
+    await urlInput.fill(savedUrl);
+    await keyLoc.fill("synthetic-held-put-key");
+    h.putGate = new Promise((resolve) => {
+      h.releasePut = resolve;
+    });
+    h.putStarted = false;
+    await wipeForm.locator('button[type="submit"]').click();
+    for (let i = 0; i < 150 && !h.putStarted; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(h.putStarted, true);
+    assert.equal(await retainedInput.evaluate((el) => el.value), "");
+    assert.equal(
+      await wipeForm.locator(".voice-key-badge").getAttribute("data-voice-key-state"),
+      T.voice.keySaved,
+    );
+    h.releasePut();
+    h.putGate = null;
+    await wipeForm.locator(".voice-success").waitFor();
+    await closeSettings(page);
+    await openVoiceSettings(page, width, lang, T);
+    const keyLoc2 = page.locator(".voice-settings #voice-api-key");
+    await keyLoc2.fill("synthetic-unsubmitted-key");
+    const retainedUnmounted = await page.evaluateHandle(() =>
+      document.querySelector("#voice-api-key"),
+    );
+    await page.keyboard.press("Escape");
+    await page.locator(".settings-dlg").waitFor({ state: "hidden" });
+    assert.equal(await retainedUnmounted.evaluate((el) => el.value), "");
     // Collaborator, read-only, and shared pages disable dictation.
     await openSidebarNote(page, width, "Collaborative page C");
     await page.waitForFunction(

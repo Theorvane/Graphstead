@@ -717,6 +717,7 @@ export const en: TranslationResources = {
     upload: "Upload audio file",
     recording: "Recording…",
     readyToSend: "Audio ready · {{seconds}}s · {{kb}} KB. Send it to the provider or cancel.",
+    readyToSendUpload: "Audio ready · {{kb}} KB. Send it to the provider or cancel.",
     transcriptReady:
       "Transcript preview. Append inserts it as a new paragraph and leaves existing text untouched.",
     appended: "Transcript appended.",
@@ -732,7 +733,9 @@ export const en: TranslationResources = {
     audioInvalid: "The audio clip is empty or invalid. Record or choose another clip.",
     formatInvalid: "Unsupported audio format. Use WebM/Opus, Ogg/Opus, MP4, or WAV.",
     busy: "The transcription service is busy. Wait a moment and try again.",
-    configChanged: "Voice settings changed. Check the transcript and try again.",
+    configChanged:
+      "Voice settings changed before audio was sent. Review the updated settings, then click Send audio again to confirm.",
+    previewReady: "Transcript preview ready.",
     consentRequired: "Explicit consent is required before sending audio.",
     endpointBlocked: "The configured provider endpoint is blocked by network safety rules.",
     providerFailed: "The transcription provider failed. Nothing was appended.",

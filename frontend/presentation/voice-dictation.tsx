@@ -36,6 +36,32 @@ const ERROR_KEYS: Record<string, string> = {
   voice_timeout: "voice.timeout",
   voice_failed: "voice.failed",
 };
+const KNOWN_ERROR_CODES = new Set([
+  ...Object.keys(ERROR_KEYS),
+  "voice_mic_denied",
+  "voice_unsupported",
+  "voice_append_blocked",
+]);
+
+function localErrorKey(code: string): string {
+  if (code === "voice_mic_denied") return "voice.micDenied";
+  if (code === "voice_unsupported") return "voice.unsupported";
+  if (code === "voice_append_blocked") return "voice.appendBlocked";
+  return ERROR_KEYS[code] || "voice.failed";
+}
+
+function safeErrorCode(err: unknown): string {
+  const code = errorCodeOf(err);
+  return KNOWN_ERROR_CODES.has(code) ? code : "voice_failed";
+}
+
+function errorCodeFromName(name: string): string {
+  if (name === "NotAllowedError" || name === "PermissionDeniedError" || name === "SecurityError") {
+    return "voice_mic_denied";
+  }
+  if (name === "NotSupportedError") return "voice_unsupported";
+  return "voice_failed";
+}
 
 function apiStatus(err: unknown): number {
   return err && typeof err === "object" && "status" in err
@@ -109,6 +135,8 @@ export function VoiceDictation({
   disabled = false,
   disabledReason,
   refreshToken = 0,
+  contextEpoch,
+  invalidationToken = 0,
   onInsert,
   onNotify,
 }: {
@@ -118,7 +146,9 @@ export function VoiceDictation({
   disabled?: boolean;
   disabledReason?: string;
   refreshToken?: number;
-  onInsert: (text: string) => boolean;
+  contextEpoch: number;
+  invalidationToken?: number;
+  onInsert: (text: string, originEpoch: number) => boolean;
   onNotify: (msg: string) => void;
 }) {
   const { t } = useTranslation();
@@ -154,6 +184,12 @@ export function VoiceDictation({
   const bytesRef = useRef(0);
   const baseMimeRef = useRef("audio/webm");
   const startedAtRef = useRef(0);
+  const originEpochRef = useRef(contextEpoch);
+  const lastInvalidationRef = useRef(invalidationToken);
+  const phaseRef = useRef(phase);
+  phaseRef.current = phase;
+  const preflightStatusRef = useRef(preflightStatus);
+  preflightStatusRef.current = preflightStatus;
 
   function clearTimers() {
     if (timerRef.current !== undefined) {
@@ -241,8 +277,9 @@ export function VoiceDictation({
     setDurationMs(0);
     setElapsedMs(0);
     setPhase("idle");
-    setErrorCode(code);
-    setError(t((ERROR_KEYS[code] || voiceErrorKey({ message: code })) as never));
+    const safeCode = KNOWN_ERROR_CODES.has(code) ? code : "voice_failed";
+    setErrorCode(safeCode);
+    setError(t(localErrorKey(safeCode) as never));
   }
 
   useEffect(() => {
@@ -252,6 +289,29 @@ export function VoiceDictation({
       teardown();
     };
   }, []);
+
+  useEffect(() => {
+    if (invalidationToken === lastInvalidationRef.current) return;
+    lastInvalidationRef.current = invalidationToken;
+    generationRef.current++;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    teardownRecorder();
+    setBlob(null);
+    setDurationMs(0);
+    setElapsedMs(0);
+    setError("");
+    setErrorCode("");
+    if (preflightStatusRef.current === "loading") {
+      setPreflightStatus("error");
+      setErrorCode("voice_failed");
+      setError(t("voice.failed"));
+    }
+    if (phaseRef.current !== "transcribed") {
+      setTranscript("");
+      setPhase("idle");
+    }
+  }, [invalidationToken]);
 
   useEffect(() => {
     teardown();
@@ -285,7 +345,7 @@ export function VoiceDictation({
         abortRef.current = null;
         setAvailability(null);
         setPreflightStatus("error");
-        setErrorCode(errorCodeOf(err));
+        setErrorCode(safeErrorCode(err));
         setError(t(voiceErrorKey(err) as never));
       });
     return () => {
@@ -317,7 +377,7 @@ export function VoiceDictation({
     setElapsedMs(0);
     setPhase("requesting");
     baseMimeRef.current = baseMime;
-    startedAtRef.current = Date.now();
+    startedAtRef.current = 0;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (
@@ -339,7 +399,12 @@ export function VoiceDictation({
       try {
         recorder = new MediaRecorder(stream, { mimeType: candidate });
       } catch {
-        stopStreamTracks();
+        generationRef.current++;
+        teardownRecorder();
+        setBlob(null);
+        setTranscript("");
+        setDurationMs(0);
+        setElapsedMs(0);
         setPhase("idle");
         setErrorCode("voice_unsupported");
         setError(t("voice.unsupported"));
@@ -393,7 +458,23 @@ export function VoiceDictation({
         setElapsedMs(duration);
         setPhase("recorded");
       };
-      recorder.start(250);
+      try {
+        recorder.start(250);
+      } catch (err) {
+        const name = err && typeof err === "object" && "name" in err ? String(err.name) : "";
+        const code = errorCodeFromName(name);
+        generationRef.current++;
+        teardownRecorder();
+        setBlob(null);
+        setTranscript("");
+        setDurationMs(0);
+        setElapsedMs(0);
+        setPhase("idle");
+        setErrorCode(code);
+        setError(t(localErrorKey(code) as never));
+        return;
+      }
+      startedAtRef.current = Date.now();
       setPhase("recording");
       setElapsedMs(0);
       timerRef.current = window.setInterval(() => {
@@ -407,19 +488,16 @@ export function VoiceDictation({
     } catch (err) {
       if (gen !== generationRef.current || !mountedRef.current) return;
       const name = err && typeof err === "object" && "name" in err ? String(err.name) : "";
+      const code = errorCodeFromName(name);
+      generationRef.current++;
+      teardownRecorder();
+      setBlob(null);
+      setTranscript("");
+      setDurationMs(0);
+      setElapsedMs(0);
       setPhase("idle");
-      setErrorCode(name || "voice_mic");
-      setError(
-        t(
-          (name === "NotAllowedError" ||
-          name === "PermissionDeniedError" ||
-          name === "SecurityError"
-            ? "voice.micDenied"
-            : name === "NotSupportedError"
-              ? "voice.unsupported"
-              : "voice.failed") as never,
-        ),
-      );
+      setErrorCode(code);
+      setError(t(localErrorKey(code) as never));
     }
   }
 
@@ -452,6 +530,7 @@ export function VoiceDictation({
     const note = noteId;
     const workspace = workspaceId;
     const audio = blob;
+    const expectedVersion = availability?.config_version || "";
     const gen = ++generationRef.current;
     const controller = new AbortController();
     abortRef.current = controller;
@@ -490,10 +569,18 @@ export function VoiceDictation({
         setError(t("voice.unconfigured"));
         return;
       }
+      if (fresh.config_version !== expectedVersion) {
+        abortRef.current = null;
+        setPreflightStatus("ready");
+        setPhase("recorded");
+        setErrorCode("voice_config_changed");
+        setError(t("voice.configChanged"));
+        return;
+      }
       setPreflightStatus("ready");
       const headers: Record<string, string> = {
         "X-Voice-Consent": "1",
-        "X-Voice-Config": fresh.config_version,
+        "X-Voice-Config": expectedVersion,
       };
       if (durationMs > 0) {
         headers["X-Voice-Duration-Ms"] = String(
@@ -527,7 +614,7 @@ export function VoiceDictation({
       abortRef.current = null;
       const code = errorCodeOf(err);
       const status = apiStatus(err);
-      setErrorCode(code);
+      setErrorCode(safeErrorCode(err));
       setError(t(voiceErrorKey(err) as never));
       if (status === 413 || status === 415 || (status === 400 && code === "voice_audio_invalid")) {
         setBlob(null);
@@ -583,7 +670,7 @@ export function VoiceDictation({
 
   function appendTranscript() {
     if (phase !== "transcribed" || !transcript.trim()) return;
-    const ok = onInsert(transcript);
+    const ok = onInsert(transcript, originEpochRef.current);
     if (!ok) {
       setErrorCode("voice_append_blocked");
       setError(t("voice.appendBlocked"));
@@ -603,6 +690,7 @@ export function VoiceDictation({
   const recorderMime = pickRecorderMime();
   const canRecord = ready && phase === "idle" && Boolean(recorderMime);
   const canUpload = ready && phase === "idle";
+  const displayErrorCode = KNOWN_ERROR_CODES.has(errorCode) ? errorCode : "voice_failed";
 
   return (
     <section
@@ -616,7 +704,7 @@ export function VoiceDictation({
     >
       <div className="voice-dictation-head">
         <b>{t("voice.label")}</b>
-        {(phase === "recording" || phase === "requesting") && (
+        {phase === "recording" && (
           <span className="voice-timer" role="timer" aria-label={t("voice.timerLabel")}>
             {formatDuration(elapsedMs)}
           </span>
@@ -664,10 +752,14 @@ export function VoiceDictation({
       )}
       {phase === "recorded" && blob && (
         <p className="voice-status" role="status">
-          {t("voice.readyToSend", {
-            seconds: durationMs > 0 ? (durationMs / 1000).toFixed(1) : "0",
-            kb: Math.max(1, Math.ceil(blob.size / 1024)),
-          })}
+          {durationMs > 0
+            ? t("voice.readyToSend", {
+                seconds: (durationMs / 1000).toFixed(1),
+                kb: Math.max(1, Math.ceil(blob.size / 1024)),
+              })
+            : t("voice.readyToSendUpload", {
+                kb: Math.max(1, Math.ceil(blob.size / 1024)),
+              })}
         </p>
       )}
       {phase === "sending" && (
@@ -677,6 +769,9 @@ export function VoiceDictation({
       )}
       {phase === "transcribed" && (
         <div className="voice-transcript">
+          <p className="vh" role="status" aria-live="polite" data-voice-preview-announcement="">
+            {t("voice.previewReady")}
+          </p>
           <p className="voice-transcript-note">{t("voice.transcriptReady")}</p>
           <p className="voice-transcript-text" data-voice-transcript="">
             {transcript}
@@ -684,7 +779,7 @@ export function VoiceDictation({
         </div>
       )}
       {error && (
-        <p className="voice-error" role="alert" data-voice-error-code={errorCode}>
+        <p className="voice-error" role="alert" data-voice-error-code={displayErrorCode}>
           {error}
         </p>
       )}

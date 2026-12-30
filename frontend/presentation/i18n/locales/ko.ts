@@ -706,6 +706,7 @@ export const ko = {
     upload: "음성 파일 업로드",
     recording: "녹음 중…",
     readyToSend: "오디오 준비됨 · {{seconds}}초 · {{kb}} KB. 공급자로 보내거나 취소하세요.",
+    readyToSendUpload: "오디오 준비됨 · {{kb}} KB. 공급자로 보내거나 취소하세요.",
     transcriptReady: "전사 미리보기. 추가를 누르면 새 문단으로 덧붙이며 기존 내용은 그대로 둡니다.",
     appended: "전사 내용을 추가했습니다.",
     appendBlocked: "문서가 변경되어 추가하지 못했습니다. 문서를 확인한 뒤 다시 시도하세요.",
@@ -721,7 +722,9 @@ export const ko = {
     formatInvalid:
       "지원하지 않는 오디오 형식입니다. WebM/Opus, Ogg/Opus, MP4 또는 WAV를 사용하세요.",
     busy: "전사 서비스가 바쁩니다. 잠시 후 다시 시도하세요.",
-    configChanged: "음성 설정이 변경되었습니다. 전사 내용을 확인한 뒤 다시 시도하세요.",
+    configChanged:
+      "오디오를 보내기 전에 음성 설정이 변경되었습니다. 업데이트된 설정을 확인한 뒤 음성 전송을 다시 눌러 확인하세요.",
+    previewReady: "전사 미리보기가 준비되었습니다.",
     consentRequired: "음성을 전송하기 전에 명시적 동의가 필요합니다.",
     endpointBlocked: "설정된 공급자 엔드포인트가 네트워크 안전 규칙에 의해 차단되었습니다.",
     providerFailed: "전사 공급자가 실패했습니다. 아무것도 추가되지 않았습니다.",
