@@ -907,6 +907,7 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
 .voice-dictation .voice-actions { padding-top: 0; }
 .voice-dictation .btn { min-height: 36px; }
 .voice-upload-btn { position: relative; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; min-width: 0; max-width: 100%; white-space: normal; }
+.voice-upload-btn.is-disabled { opacity: .55; cursor: default; }
 .voice-upload-btn:focus-within { outline: 2px solid var(--out); outline-offset: 2px; }
 @media (max-width: 520px) {
   .voice-grid { grid-template-columns: minmax(0, 1fr); }

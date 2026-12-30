@@ -67,10 +67,9 @@ export function VoiceSettingsSection({
   const [clearRequested, setClearRequested] = useState(false);
   const mountedRef = useRef(true);
   const keyInputRef = useRef<HTMLInputElement | null>(null);
-  const keyNodeRef = useRef<HTMLInputElement | null>(null);
 
   function wipeKeyInput(updateState = true) {
-    const node = keyInputRef.current ?? keyNodeRef.current;
+    const node = keyInputRef.current;
     if (node) {
       try {
         node.value = "";
@@ -93,25 +92,7 @@ export function VoiceSettingsSection({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      const node = keyNodeRef.current ?? keyInputRef.current;
-      if (node) {
-        try {
-          node.value = "";
-        } catch {}
-      }
-      keyNodeRef.current = null;
-    };
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      const node = keyNodeRef.current ?? keyInputRef.current;
-      if (node) {
-        try {
-          node.value = "";
-        } catch {}
-      }
-      keyNodeRef.current = null;
+      wipeKeyInput(false);
     };
   }, [api, isOwner]);
 
@@ -383,8 +364,7 @@ export function VoiceSettingsSection({
             <input
               id="voice-api-key"
               ref={(node) => {
-                keyInputRef.current = node;
-                if (node) keyNodeRef.current = node;
+                if (node) keyInputRef.current = node;
               }}
               className="field"
               type="password"

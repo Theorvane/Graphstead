@@ -735,6 +735,8 @@ export const en: TranslationResources = {
     busy: "The transcription service is busy. Wait a moment and try again.",
     configChanged:
       "Voice settings changed before audio was sent. Review the updated settings, then click Send audio again to confirm.",
+    configChangedAfterSend:
+      "Voice settings changed while sending. No transcript was returned, and the audio may already have reached the provider. Review the updated settings before sending again.",
     previewReady: "Transcript preview ready.",
     consentRequired: "Explicit consent is required before sending audio.",
     endpointBlocked: "The configured provider endpoint is blocked by network safety rules.",

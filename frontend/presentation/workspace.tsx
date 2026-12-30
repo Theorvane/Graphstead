@@ -496,6 +496,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [agentSettingsVersion, setAgentSettingsVersion] = useState(0),
     [voiceSettingsVersion, setVoiceSettingsVersion] = useState(0),
     [voiceInvalidationToken, setVoiceInvalidationToken] = useState(0),
+    [voiceNavigationPending, setVoiceNavigationPending] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
     [query, setQuery] = useState(""),
     [searchMode, setSearchMode] = useState<SearchMode>("hybrid"),
@@ -613,6 +614,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       end: number;
       direction: "forward" | "backward" | "none";
     } | null>(null),
+    navigationPendingEpochRef = useRef<number | null>(null),
     canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
     pendingToc = useRef<{
@@ -647,6 +649,21 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }, [raw, mode]);
   function invalidateVoiceSession() {
     setVoiceInvalidationToken((value) => value + 1);
+  }
+  function beginVoiceNavigation(epoch: number) {
+    invalidateVoiceSession();
+    navigationPendingEpochRef.current = epoch;
+    setVoiceNavigationPending(true);
+  }
+  function settleVoiceNavigation(epoch: number) {
+    if (epoch !== contextEpoch.current) return;
+    if (navigationPendingEpochRef.current !== epoch) return;
+    navigationPendingEpochRef.current = null;
+    setVoiceNavigationPending(false);
+  }
+  function clearVoiceNavigationPending() {
+    navigationPendingEpochRef.current = null;
+    setVoiceNavigationPending(false);
   }
   function notify(text: string, action?: { label: string; run: () => void }) {
     setToast(text);
@@ -836,6 +853,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setClosedPages(new Set());
     contextEpoch.current++;
     invalidateVoiceSession();
+    clearVoiceNavigationPending();
     clearEpoch.current++;
     pendingDatabaseIds.current.clear();
     notesRefreshSeq.current++;
@@ -1007,6 +1025,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setCreateDbOpen(false);
       contextEpoch.current++;
       invalidateVoiceSession();
+      clearVoiceNavigationPending();
       clearEpoch.current++;
       pendingDatabaseIds.current.clear();
       notesRefreshSeq.current++;
@@ -1528,7 +1547,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     )
       return false;
     const epoch = ++contextEpoch.current;
-    invalidateVoiceSession();
+    beginVoiceNavigation(epoch);
     // The row action now owns this note attempt, including any load error.
     if (rowPageOrigin) rowPageOrigin.epoch = epoch;
     try {
@@ -1539,7 +1558,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         api<Annotations>("/notes/" + id + "/annotations"),
       ]);
       if (epoch !== contextEpoch.current) return false;
-      if (rowPageOrigin && !isRowPageOriginCurrent(rowPageOrigin)) return false;
+      if (rowPageOrigin && !isRowPageOriginCurrent(rowPageOrigin)) {
+        settleVoiceNavigation(epoch);
+        return false;
+      }
       manualNavDone.current = true;
       clearHistoryUrl(n.id);
       setHistoryTarget(null);
@@ -1607,10 +1629,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           );
         });
       document.getElementById("main")?.focus();
+      settleVoiceNavigation(epoch);
       return true;
     } catch (error) {
-      if (epoch === contextEpoch.current && losesContext(error, id, state.current.note?.id))
-        clearContext();
+      if (epoch === contextEpoch.current) {
+        if (losesContext(error, id, state.current.note?.id)) clearContext();
+        else settleVoiceNavigation(epoch);
+      }
       throw error;
     }
   }
@@ -1739,6 +1764,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       return false;
     contextEpoch.current++;
     invalidateVoiceSession();
+    clearVoiceNavigationPending();
     setNote({ id: null, parent_id: parentId, title, rev: 0, indexed: 0 });
     setRawState("");
     setDirty(!!title);
@@ -3246,6 +3272,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     }
     contextEpoch.current++;
     invalidateVoiceSession();
+    clearVoiceNavigationPending();
     setSessionTabs(nextState);
     state.current = { note: null, raw: "", dirty: false };
     setNote(null);
@@ -6034,6 +6061,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         refreshToken={voiceSettingsVersion}
                         contextEpoch={contextEpoch.current}
                         invalidationToken={voiceInvalidationToken}
+                        navigationPending={voiceNavigationPending}
                         onInsert={insertVoiceText}
                         onNotify={notify}
                       />

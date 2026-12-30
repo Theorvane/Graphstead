@@ -137,6 +137,7 @@ export function VoiceDictation({
   refreshToken = 0,
   contextEpoch,
   invalidationToken = 0,
+  navigationPending = false,
   onInsert,
   onNotify,
 }: {
@@ -148,6 +149,7 @@ export function VoiceDictation({
   refreshToken?: number;
   contextEpoch: number;
   invalidationToken?: number;
+  navigationPending?: boolean;
   onInsert: (text: string, originEpoch: number) => boolean;
   onNotify: (msg: string) => void;
 }) {
@@ -184,7 +186,13 @@ export function VoiceDictation({
   const bytesRef = useRef(0);
   const baseMimeRef = useRef("audio/webm");
   const startedAtRef = useRef(0);
-  const originEpochRef = useRef(contextEpoch);
+  const contextEpochRef = useRef(contextEpoch);
+  contextEpochRef.current = contextEpoch;
+  const navigationPendingRef = useRef(navigationPending);
+  navigationPendingRef.current = navigationPending;
+  const availabilityEpochRef = useRef(contextEpoch);
+  const sessionEpochRef = useRef<number | null>(null);
+  const transcriptEpochRef = useRef<number | null>(null);
   const lastInvalidationRef = useRef(invalidationToken);
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
@@ -247,6 +255,8 @@ export function VoiceDictation({
     abortRef.current?.abort();
     abortRef.current = null;
     teardownRecorder();
+    sessionEpochRef.current = null;
+    transcriptEpochRef.current = null;
     setPhase("idle");
     setBlob(null);
     setTranscript("");
@@ -272,6 +282,8 @@ export function VoiceDictation({
     stopStreamTracks();
     chunksRef.current = [];
     bytesRef.current = 0;
+    sessionEpochRef.current = null;
+    transcriptEpochRef.current = null;
     setBlob(null);
     setTranscript("");
     setDurationMs(0);
@@ -280,6 +292,26 @@ export function VoiceDictation({
     const safeCode = KNOWN_ERROR_CODES.has(code) ? code : "voice_failed";
     setErrorCode(safeCode);
     setError(t(localErrorKey(safeCode) as never));
+  }
+
+  function runPreflight(note: string, gen: number, controller: AbortController) {
+    void api<VoiceAvailability>(`/notes/${encodeURIComponent(note)}/transcribe`, {
+      signal: controller.signal,
+    })
+      .then((next) => {
+        if (gen !== generationRef.current || !mountedRef.current) return;
+        abortRef.current = null;
+        setAvailability(next);
+        setPreflightStatus(next.enabled && next.ready ? "ready" : "blocked");
+      })
+      .catch((err: unknown) => {
+        if (gen !== generationRef.current || !mountedRef.current || isAbortError(err)) return;
+        abortRef.current = null;
+        setAvailability(null);
+        setPreflightStatus("error");
+        setErrorCode(safeErrorCode(err));
+        setError(t(voiceErrorKey(err) as never));
+      });
   }
 
   useEffect(() => {
@@ -307,7 +339,9 @@ export function VoiceDictation({
       setErrorCode("voice_failed");
       setError(t("voice.failed"));
     }
+    sessionEpochRef.current = null;
     if (phaseRef.current !== "transcribed") {
+      transcriptEpochRef.current = null;
       setTranscript("");
       setPhase("idle");
     }
@@ -315,6 +349,9 @@ export function VoiceDictation({
 
   useEffect(() => {
     teardown();
+    availabilityEpochRef.current = contextEpochRef.current;
+    sessionEpochRef.current = null;
+    transcriptEpochRef.current = null;
     setPhase("idle");
     setBlob(null);
     setTranscript("");
@@ -331,30 +368,32 @@ export function VoiceDictation({
     const controller = new AbortController();
     abortRef.current = controller;
     setPreflightStatus("loading");
-    void api<VoiceAvailability>(`/notes/${encodeURIComponent(noteId)}/transcribe`, {
-      signal: controller.signal,
-    })
-      .then((next) => {
-        if (gen !== generationRef.current || !mountedRef.current) return;
-        abortRef.current = null;
-        setAvailability(next);
-        setPreflightStatus(next.enabled && next.ready ? "ready" : "blocked");
-      })
-      .catch((err: unknown) => {
-        if (gen !== generationRef.current || !mountedRef.current || isAbortError(err)) return;
-        abortRef.current = null;
-        setAvailability(null);
-        setPreflightStatus("error");
-        setErrorCode(safeErrorCode(err));
-        setError(t(voiceErrorKey(err) as never));
-      });
+    runPreflight(noteId, gen, controller);
     return () => {
       controller.abort();
     };
   }, [api, noteId, workspaceId, disabled, refreshToken]);
 
+  useEffect(() => {
+    if (navigationPending) return;
+    if (availabilityEpochRef.current === contextEpoch) return;
+    availabilityEpochRef.current = contextEpoch;
+    if (disabled || !noteId || !workspaceId) return;
+    const gen = ++generationRef.current;
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    abortRef.current = controller;
+    setPreflightStatus("loading");
+    setError("");
+    setErrorCode("");
+    runPreflight(noteId, gen, controller);
+    return () => {
+      controller.abort();
+    };
+  }, [api, contextEpoch, disabled, navigationPending, noteId, workspaceId]);
+
   async function startRecording() {
-    if (disabledRef.current || !noteId || !workspaceId) return;
+    if (navigationPendingRef.current || disabledRef.current || !noteId || !workspaceId) return;
     if (preflightStatus !== "ready" || phase !== "idle" || !availability?.ready) return;
     const candidate = pickRecorderMime();
     if (!candidate) {
@@ -369,6 +408,8 @@ export function VoiceDictation({
       return;
     }
     const gen = ++generationRef.current;
+    transcriptEpochRef.current = null;
+    sessionEpochRef.current = contextEpochRef.current;
     setError("");
     setErrorCode("");
     setBlob(null);
@@ -401,6 +442,8 @@ export function VoiceDictation({
       } catch {
         generationRef.current++;
         teardownRecorder();
+        sessionEpochRef.current = null;
+        transcriptEpochRef.current = null;
         setBlob(null);
         setTranscript("");
         setDurationMs(0);
@@ -441,6 +484,8 @@ export function VoiceDictation({
         if (!total) {
           chunksRef.current = [];
           bytesRef.current = 0;
+          sessionEpochRef.current = null;
+          transcriptEpochRef.current = null;
           setBlob(null);
           setDurationMs(0);
           setElapsedMs(0);
@@ -465,6 +510,8 @@ export function VoiceDictation({
         const code = errorCodeFromName(name);
         generationRef.current++;
         teardownRecorder();
+        sessionEpochRef.current = null;
+        transcriptEpochRef.current = null;
         setBlob(null);
         setTranscript("");
         setDurationMs(0);
@@ -491,6 +538,8 @@ export function VoiceDictation({
       const code = errorCodeFromName(name);
       generationRef.current++;
       teardownRecorder();
+      sessionEpochRef.current = null;
+      transcriptEpochRef.current = null;
       setBlob(null);
       setTranscript("");
       setDurationMs(0);
@@ -512,6 +561,8 @@ export function VoiceDictation({
         stopStreamTracks();
         chunksRef.current = [];
         bytesRef.current = 0;
+        sessionEpochRef.current = null;
+        transcriptEpochRef.current = null;
         setBlob(null);
         setDurationMs(0);
         setElapsedMs(0);
@@ -526,11 +577,21 @@ export function VoiceDictation({
   }
 
   async function sendAudio() {
-    if (disabledRef.current || !blob || phase !== "recorded" || !noteId || !workspaceId) return;
+    if (
+      navigationPendingRef.current ||
+      disabledRef.current ||
+      !blob ||
+      phase !== "recorded" ||
+      !noteId ||
+      !workspaceId
+    )
+      return;
     const note = noteId;
     const workspace = workspaceId;
     const audio = blob;
+    const sessionEpoch = sessionEpochRef.current ?? contextEpochRef.current;
     const expectedVersion = availability?.config_version || "";
+    let posted = false;
     const gen = ++generationRef.current;
     const controller = new AbortController();
     abortRef.current = controller;
@@ -546,13 +607,17 @@ export function VoiceDictation({
         !mountedRef.current ||
         noteIdRef.current !== note ||
         workspaceIdRef.current !== workspace ||
-        disabledRef.current
+        disabledRef.current ||
+        navigationPendingRef.current ||
+        contextEpochRef.current !== sessionEpoch
       ) {
         return;
       }
       setAvailability(fresh);
       if (!fresh.enabled) {
         setPreflightStatus("blocked");
+        sessionEpochRef.current = null;
+        transcriptEpochRef.current = null;
         setBlob(null);
         setDurationMs(0);
         setPhase("idle");
@@ -562,6 +627,8 @@ export function VoiceDictation({
       }
       if (!fresh.ready || !fresh.config_version) {
         setPreflightStatus("blocked");
+        sessionEpochRef.current = null;
+        transcriptEpochRef.current = null;
         setBlob(null);
         setDurationMs(0);
         setPhase("idle");
@@ -587,6 +654,7 @@ export function VoiceDictation({
           Math.min(MAX_DURATION_MS, Math.max(1, Math.round(durationMs))),
         );
       }
+      posted = true;
       const res = await api<VoiceTranscript>(`/notes/${encodeURIComponent(note)}/transcribe`, {
         method: "POST",
         headers,
@@ -595,9 +663,17 @@ export function VoiceDictation({
       });
       if (gen !== generationRef.current || !mountedRef.current) return;
       abortRef.current = null;
-      if (noteIdRef.current !== note || workspaceIdRef.current !== workspace) return;
+      if (
+        noteIdRef.current !== note ||
+        workspaceIdRef.current !== workspace ||
+        navigationPendingRef.current ||
+        contextEpochRef.current !== sessionEpoch
+      )
+        return;
       const text = res && typeof res.text === "string" ? res.text : "";
       if (!text.trim()) {
+        sessionEpochRef.current = null;
+        transcriptEpochRef.current = null;
         setBlob(null);
         setDurationMs(0);
         setPhase("idle");
@@ -605,6 +681,8 @@ export function VoiceDictation({
         setError(t("voice.responseInvalid"));
         return;
       }
+      transcriptEpochRef.current = sessionEpoch;
+      sessionEpochRef.current = null;
       setBlob(null);
       setDurationMs(0);
       setTranscript(text);
@@ -615,8 +693,16 @@ export function VoiceDictation({
       const code = errorCodeOf(err);
       const status = apiStatus(err);
       setErrorCode(safeErrorCode(err));
-      setError(t(voiceErrorKey(err) as never));
+      setError(
+        t(
+          (code === "voice_config_changed" && posted
+            ? "voice.configChangedAfterSend"
+            : voiceErrorKey(err)) as never,
+        ),
+      );
       if (status === 413 || status === 415 || (status === 400 && code === "voice_audio_invalid")) {
+        sessionEpochRef.current = null;
+        transcriptEpochRef.current = null;
         setBlob(null);
         setDurationMs(0);
         setPhase("idle");
@@ -630,6 +716,8 @@ export function VoiceDictation({
       ) {
         setPreflightStatus("blocked");
         setAvailability(null);
+        sessionEpochRef.current = null;
+        transcriptEpochRef.current = null;
         setBlob(null);
         setDurationMs(0);
         setPhase("idle");
@@ -642,7 +730,7 @@ export function VoiceDictation({
   function onFileChange(event: React.ChangeEvent<HTMLInputElement>) {
     const file = event.target.files?.[0];
     event.target.value = "";
-    if (!file || phase !== "idle" || disabledRef.current) return;
+    if (!file || phase !== "idle" || disabledRef.current || navigationPendingRef.current) return;
     if (preflightStatus !== "ready" || !availability?.ready) return;
     const mime = normalizeMime(file.type);
     if (!mime) {
@@ -660,6 +748,8 @@ export function VoiceDictation({
       setError(t("voice.audioInvalid"));
       return;
     }
+    transcriptEpochRef.current = null;
+    sessionEpochRef.current = contextEpochRef.current;
     setBlob(file.slice(0, file.size, mime));
     setDurationMs(0);
     setTranscript("");
@@ -669,14 +759,17 @@ export function VoiceDictation({
   }
 
   function appendTranscript() {
-    if (phase !== "transcribed" || !transcript.trim()) return;
-    const ok = onInsert(transcript, originEpochRef.current);
+    const epoch = transcriptEpochRef.current;
+    if (phase !== "transcribed" || !transcript.trim() || epoch === null) return;
+    const ok = onInsert(transcript, epoch);
     if (!ok) {
       setErrorCode("voice_append_blocked");
       setError(t("voice.appendBlocked"));
       return;
     }
     onNotify(t("voice.appended"));
+    transcriptEpochRef.current = null;
+    sessionEpochRef.current = null;
     setTranscript("");
     setError("");
     setErrorCode("");
@@ -688,8 +781,8 @@ export function VoiceDictation({
   const ready =
     active && preflightStatus === "ready" && availability?.enabled === true && availability.ready;
   const recorderMime = pickRecorderMime();
-  const canRecord = ready && phase === "idle" && Boolean(recorderMime);
-  const canUpload = ready && phase === "idle";
+  const canRecord = ready && phase === "idle" && !navigationPending && Boolean(recorderMime);
+  const canUpload = ready && phase === "idle" && !navigationPending;
   const displayErrorCode = KNOWN_ERROR_CODES.has(errorCode) ? errorCode : "voice_failed";
 
   return (
@@ -795,8 +888,11 @@ export function VoiceDictation({
             >
               {t("voice.record")}
             </button>
-            {canUpload && (
-              <label className="btn line voice-upload-btn">
+            {ready && (
+              <label
+                className={"btn line voice-upload-btn" + (navigationPending ? " is-disabled" : "")}
+                aria-disabled={navigationPending || undefined}
+              >
                 <span>{t("voice.upload")}</span>
                 <input
                   ref={fileInputRef}
@@ -831,7 +927,7 @@ export function VoiceDictation({
             <button
               type="button"
               className="btn pri"
-              disabled={preflightStatus !== "ready"}
+              disabled={preflightStatus !== "ready" || navigationPending}
               onClick={() => void sendAudio()}
             >
               {t("voice.send")}
