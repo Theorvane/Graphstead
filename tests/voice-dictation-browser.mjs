@@ -475,6 +475,7 @@ async function attachRoutes(page, h) {
       });
     }
     const fixed = {
+      "/databases": [{ id: "db", workspace_id: h.wid, name: "Synthetic database" }],
       "/graph": { nodes: [], edges: [] },
       "/status": { jobs: [], indexed: 1, total: 1 },
       "/organization/settings": { enabled: false, rev: 1 },
@@ -1960,34 +1961,23 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
     await page.keyboard.press("Escape");
     await page.locator(".settings-dlg").waitFor({ state: "hidden" });
     assert.equal(await retainedUnmounted.evaluate((el) => el.value), "");
+    const waitForCapture = async () => {
+      await page.waitForFunction(() => {
+        const panel = document.querySelector(".voice-dictation");
+        return (
+          panel?.dataset.voicePhase === "idle" &&
+          panel.dataset.voiceStatus === "ready" &&
+          panel.querySelector(".voice-record-btn:enabled") &&
+          panel.querySelector("input[type=file]:enabled") !== null
+        );
+      });
+    };
     // Same-note reopen rebinds fresh sessions to the settled context epoch.
-    await page.waitForFunction(() => {
-      const root = document.querySelector(".voice-dictation");
-      const upload = root?.querySelector("input[type=file]");
-      const record = root?.querySelector(".voice-record-btn");
-      return (
-        root?.dataset.voiceStatus === "ready" &&
-        upload instanceof HTMLInputElement &&
-        !upload.disabled &&
-        record instanceof HTMLButtonElement &&
-        !record.disabled
-      );
-    });
+    await waitForCapture();
     const beforeSameReopen = h.transcribeGets.length;
     await triggerSidebarNote(page, width, "Synthetic page A");
     await waitForPreflightGet(h, "a", beforeSameReopen);
-    await page.waitForFunction(() => {
-      const root = document.querySelector(".voice-dictation");
-      const upload = root?.querySelector("input[type=file]");
-      const record = root?.querySelector(".voice-record-btn");
-      return (
-        root?.dataset.voiceStatus === "ready" &&
-        upload instanceof HTMLInputElement &&
-        !upload.disabled &&
-        record instanceof HTMLButtonElement &&
-        !record.disabled
-      );
-    });
+    await waitForCapture();
     assert.equal(await page.locator("#note-title").inputValue(), "Synthetic page A");
     h.transcript = "Same note reopened transcript";
     await upload("same-note.webm", "audio/webm", validAudio);
@@ -2033,19 +2023,7 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
     );
     assert.equal(await root.locator("[data-voice-transcript]").innerText(), h.transcript);
     await root.getByRole("button", { name: T.voice.cancel, exact: true }).click();
-    await page.waitForFunction(() => {
-      const root = document.querySelector(".voice-dictation");
-      const upload = root?.querySelector("input[type=file]");
-      const record = root?.querySelector(".voice-record-btn");
-      return (
-        root?.dataset.voicePhase === "idle" &&
-        root.dataset.voiceStatus === "ready" &&
-        upload instanceof HTMLInputElement &&
-        !upload.disabled &&
-        record instanceof HTMLButtonElement &&
-        !record.disabled
-      );
-    });
+    await waitForCapture();
     h.transcript = "Fresh after failed navigation";
     await upload("fresh-after-fail.webm", "audio/webm", validAudio);
     await page.waitForFunction(
@@ -2061,6 +2039,75 @@ async function runEdgeSuite(browser, { width, height, theme, lang }) {
     const savedAfterFailedNav = await saveCurrentNote(page, h, "a");
     assert.ok(savedAfterFailedNav.body.includes(h.transcript));
     assert.equal(savedAfterFailedNav.body.includes("Stale before failed navigation"), false);
+    // Hold exactly one request until the UI assertions finish.
+    const holdGet = async (url, navigate) => {
+      const gate = Promise.withResolvers();
+      await page.route(
+        url,
+        async (route) => {
+          const failure = await gate.promise;
+          if (failure) await route.fulfill({ status: 503, json: { detail: failure } });
+          else await route.fallback();
+        },
+        { times: 1 },
+      );
+      const [request] = await Promise.all([page.waitForRequest(url), navigate()]);
+      assert.equal(request.method(), "GET");
+      return async (failure) => {
+        gate.resolve(failure);
+        assert.equal((await request.response())?.status(), failure ? 503 : 200);
+      };
+    };
+    // Cancel dismisses the stale preview while A's availability recheck is still in flight.
+    for (const target of ["Synthetic page A", "Synthetic page B"]) {
+      await waitForCapture();
+      await ensureRecorded();
+      await sendRecorded(page, root, T, "a");
+      if (target === "Synthetic page B") {
+        h.nextNoteGetError = { noteId: "b", status: 503, detail: "synthetic_note_failure" };
+      }
+      const release = await holdGet("**/api/notes/a/transcribe", () =>
+        triggerSidebarNote(page, width, target),
+      );
+      assert.equal(await root.getAttribute("data-voice-status"), "loading");
+      await root.getByRole("button", { name: T.voice.cancel, exact: true }).click();
+      assert.equal(await root.getAttribute("data-voice-phase"), "idle");
+      await release();
+      await waitForCapture();
+      assert.equal(await page.locator("#note-title").inputValue(), "Synthetic page A");
+    }
+    // Database navigation owns the guard even when it supersedes a held note request.
+    for (const supersedeNote of [false, true]) {
+      await ensureRecorded();
+      const posts = h.transcribePosts.length;
+      const failNote = supersedeNote
+        ? await holdGet("**/api/notes/b", () => triggerSidebarNote(page, width, "Synthetic page B"))
+        : null;
+      const failDatabase = await holdGet("**/api/databases/db?*", async () => {
+        if (width === 390) await page.locator("[data-sidebar-toggle=true]:visible").first().click();
+        await page
+          .locator(".pinned-page:visible")
+          .filter({ hasText: "Synthetic database" })
+          .click();
+        if (width === 390) {
+          await page.keyboard.press("Escape");
+          await page.locator(".drawer").waitFor({ state: "hidden" });
+        }
+      });
+      if (failNote) await failNote("synthetic_note_failure");
+      await root.locator(".voice-record-btn:disabled").waitFor();
+      assert.equal(await page.locator("#note-title").inputValue(), "Synthetic page A");
+      assert.equal(await fileInput.isDisabled(), true);
+      await upload("pending-database.webm", "audio/webm", validAudio);
+      assert.equal(await root.getAttribute("data-voice-phase"), "idle");
+      assert.equal(await root.getByRole("button", { name: T.voice.send, exact: true }).count(), 0);
+      const beforeRecovery = h.transcribeGets.length;
+      await failDatabase("synthetic_database_failure");
+      await waitForPreflightGet(h, "a", beforeRecovery);
+      await waitForCapture();
+      assert.equal(await page.locator("#note-title").inputValue(), "Synthetic page A");
+      assert.equal(h.transcribePosts.length, posts);
+    }
     // Held B navigation blocks new capture/upload and invalidates pending Send audio.
     await page.waitForFunction(
       () => document.querySelector(".voice-dictation")?.dataset.voiceStatus === "ready",

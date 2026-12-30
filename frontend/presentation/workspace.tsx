@@ -3149,22 +3149,28 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const wsId = workspaceIdRef.current;
     const applyResponse = beginDbRequest(dbId, reload ? "reload" : "navigation", wsId ?? "");
     const epoch = reload ? contextEpoch.current : ++contextEpoch.current;
-    if (!reload) invalidateVoiceSession();
-    const detail = await api<DatabaseDetail>(
-      `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
-    );
-    if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return null;
-    if (reload && currentDb.current !== dbId) return null;
-    if (!applyResponse()) return null;
-    currentDb.current = dbId;
-    setActiveDatabase(detail);
-    setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));
-    if (!reload) {
-      setDbEntryView(options);
-      setView("database");
-      setDrawer(false);
+    if (!reload) beginVoiceNavigation(epoch);
+    try {
+      const detail = await api<DatabaseDetail>(
+        `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
+      );
+      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return null;
+      if (reload && currentDb.current !== dbId) return null;
+      if (!applyResponse()) return null;
+      currentDb.current = dbId;
+      setActiveDatabase(detail);
+      setDatabases((list) =>
+        list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)),
+      );
+      if (!reload) {
+        setDbEntryView(options);
+        setView("database");
+        setDrawer(false);
+      }
+      return detail;
+    } finally {
+      if (!reload) settleVoiceNavigation(epoch);
     }
-    return detail;
   }
 
   async function createNewDatabase(payload: {

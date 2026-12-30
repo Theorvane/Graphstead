@@ -251,10 +251,8 @@ export function VoiceDictation({
   }
 
   function cancelAll() {
-    generationRef.current++;
-    abortRef.current?.abort();
-    abortRef.current = null;
-    teardownRecorder();
+    // A completed preview owns no active request. Keep the settled note's recheck alive.
+    if (phase !== "transcribed") teardown();
     sessionEpochRef.current = null;
     transcriptEpochRef.current = null;
     setPhase("idle");
