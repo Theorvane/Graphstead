@@ -70,6 +70,12 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
         return nid
 
     def _to_v41(self, c):
+        # Drop v44 dependents before removing collections' composite key so the
+        # simulated v41 downgrade and v44 replay stay consistent.
+        c.execute('DROP TABLE IF EXISTS note_template_requests')
+        c.execute('DROP TABLE IF EXISTS note_template_collections')
+        c.execute('DROP TABLE IF EXISTS note_templates')
+        c.execute('DELETE FROM schema_migrations WHERE version=44')
         c.execute("DROP TRIGGER linked_collection_invalidation ON notes")
         c.execute("DROP FUNCTION invalidate_linked_collection_views()")
         c.execute("""
@@ -215,12 +221,13 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
     def test_latest_schema_shape_and_replay(self):
         with self.db() as c:
             versions = [r['version'] for r in c.execute('SELECT version FROM schema_migrations ORDER BY version')]
+            self.assertEqual(versions.count(44), 1)
             self.assertEqual(versions.count(43), 1)
             self.assertEqual(versions.count(42), 1)
             self.assertEqual(versions.count(41), 1)
             self.assertEqual(versions.count(40), 1)
             self.assertEqual(versions.count(33), 1)
-            self.assertEqual(versions[-4:], [40, 41, 42, 43])
+            self.assertEqual(versions[-5:], [40, 41, 42, 43, 44])
             self.assertEqual(
                 {r['relname'] for r in c.execute(
                     "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
@@ -282,8 +289,9 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             migrate(c)
             migrate(c)
             versions = {r['version'] for r in c.execute('SELECT version FROM schema_migrations')}
-            self.assertTrue({40, 41, 42, 43} <= versions, versions)
+            self.assertTrue({40, 41, 42, 43, 44} <= versions, versions)
             self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=42').fetchone()['n'], 1)
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=44').fetchone()['n'], 1)
 
     def test_v16_extraction_in_isolated_schema(self):
         schema = 'v16_' + uuid.uuid4().hex[:8]

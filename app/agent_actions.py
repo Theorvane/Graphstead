@@ -19,9 +19,11 @@ from psycopg.errors import LockNotAvailable, QueryCanceled
 
 from . import cover_store
 from .domain import cover_rules
-from . import chat_outbox, chat_store, collection_store, property_store, store
+from . import chat_outbox, chat_store, collection_store, note_template_store as template_store, property_store, store
 from .application import collection_commands as commands
+from .application import note_template_commands as template_commands
 from .domain import collection_rules as rules
+from .domain import note_template_rules as template_rules
 from .domain.titles import title_ok
 from .infra.storage import db
 from .workspace_migration import POLICY_LOCK
@@ -36,12 +38,18 @@ PROPOSAL_TTL = timedelta(minutes=15)
 UUID_RE = re.compile(r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$')
 STAMP_RE = re.compile(r'^[0-9a-f]{64}$')
 ISO_Z_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$')
-CREATE_KINDS = frozenset({'create_page', 'create_collection', 'create_collection_item'})
+CREATE_KINDS = frozenset({
+    'create_page', 'create_collection', 'create_collection_item',
+    'create_note_template', 'create_page_from_template',
+})
 PROPOSAL_KINDS = (
     'create_page', 'update_page', 'move_page', 'trash_page',
     'create_collection', 'add_collection_property', 'create_collection_item',
     'update_collection_item', 'delete_collection_item',
+    'create_note_template', 'update_note_template', 'delete_note_template',
+    'create_page_from_template',
 )
+RENDER_INSTANT_KEY = '_render_instant'
 ENVELOPE_KEYS = frozenset({
     'v', 'purpose', 'proposal_id', 'user_id', 'workspace_id', 'session_id',
     'turn_id', 'expected_session_rev', 'request_hash_hex', 'config_id',
@@ -464,6 +472,121 @@ def _base_preview(kind: str, workspace: dict) -> dict:
         'after': None,
         'warnings': [],
     }
+
+
+def _template_snapshot(c, wid, row):
+    detail = template_store._detail(c, wid, row)
+    collections, _unavailable = template_store._stored_collections(c, wid, str(row["id"]))
+    detail["collections"] = collections
+    return detail
+
+
+def _template_snapshot_fields(template_id, rev, fields, collections, *, issues=None):
+    return {
+        "id": template_id,
+        "rev": rev,
+        "name": fields["name"],
+        "description": fields["description"],
+        "title_pattern": fields["title_pattern"],
+        "body": fields["body"],
+        "icon": fields["icon"],
+        "cover": fields["cover"],
+        "properties": json.loads(_json_dump(fields["properties"])),
+        "collection_ids": list(fields["collection_ids"]),
+        "collections": json.loads(_json_dump(collections)),
+        "issues": list(issues or []),
+    }
+
+
+def _template_guard_fields(definitions, raw_fields):
+    fields = template_rules.validate_fields(raw_fields, definitions)
+    return fields
+
+
+def _template_collections(c, wid, fields):
+    return template_store._resolve_collections(c, wid, fields["collection_ids"])
+
+
+def _template_fields_from_agent_args(args, definitions):
+    description = "" if args["description"] is None else args["description"]
+    title_pattern = "" if args["title_pattern"] is None else args["title_pattern"]
+    body = "" if args["body"] is None else args["body"]
+    icon = "" if args["icon"] is None else args["icon"]
+    cover = "" if args["cover"] is None else args["cover"]
+    properties = template_commands.property_cells_to_map(args["properties"], definitions)
+    collection_ids = [] if args["collection_ids"] is None else args["collection_ids"]
+    return _template_guard_fields(definitions, {
+        "name": args["name"],
+        "description": description,
+        "title_pattern": title_pattern,
+        "body": body,
+        "icon": icon,
+        "cover": cover,
+        "properties": properties,
+        "collection_ids": collection_ids,
+    })
+
+
+def _template_note_source(c, scope, wid, source_note_id, expected_rev, name, definitions):
+    allowed = _local_readable_ids(scope, c)
+    if source_note_id not in allowed:
+        raise HTTPException(404, "Note not found or outside permitted scope")
+    note = c.execute(
+        """SELECT id, workspace_id, title, body, icon, cover, rev, deleted
+             FROM notes WHERE id=%s AND workspace_id=%s AND NOT deleted""",
+        (source_note_id, wid),
+    ).fetchone()
+    if not note:
+        raise HTTPException(404, "Note not found or outside permitted scope")
+    if int(note["rev"]) != expected_rev:
+        raise HTTPException(409, "proposal_stale")
+    np_row = c.execute(
+        "SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s",
+        (wid, source_note_id),
+    ).fetchone()
+    props = dict(np_row["properties"]) if np_row and isinstance(np_row["properties"], dict) else {}
+    properties_rev = int(np_row["rev"]) if np_row else 0
+    try:
+        properties = template_rules.validate_property_values(props, definitions)
+    except template_rules.NoteTemplateError:
+        raise ValueError("Invalid source properties") from None
+    memberships = [
+        str(r["collection_id"]) for r in c.execute(
+            """SELECT DISTINCT r.collection_id FROM collection_items r
+                 JOIN collections col ON col.id=r.collection_id AND col.workspace_id=r.workspace_id
+                WHERE r.workspace_id=%s AND r.note_id=%s ORDER BY r.collection_id""",
+            (wid, source_note_id),
+        ).fetchall()
+    ]
+    raw_cover = note["cover"] or ""
+    photo_excluded = bool(raw_cover and not template_rules.cover_rules.is_preset(raw_cover))
+    template_cover = raw_cover if (raw_cover == "" or template_rules.cover_rules.is_preset(raw_cover)) else ""
+    fields = _template_guard_fields(definitions, {
+        "name": name,
+        "description": "",
+        "title_pattern": template_rules.escape_title_literal(note["title"]),
+        "body": note["body"],
+        "icon": note["icon"] or "",
+        "cover": template_cover,
+        "properties": properties,
+        "collection_ids": memberships,
+    })
+    collections = _template_collections(c, wid, fields)
+    snapshot = {
+        "id": source_note_id,
+        "title": note["title"],
+        "rev": int(note["rev"]),
+        "body": note["body"],
+        "icon": note["icon"] or "",
+        "cover": raw_cover,
+        "properties": json.loads(_json_dump(properties)),
+        "properties_rev": properties_rev,
+        "collection_ids": memberships,
+    }
+    warnings = ["workspace_visibility"]
+    if photo_excluded:
+        warnings.append("excluded_photo")
+    return fields, collections, snapshot, properties_rev, memberships, warnings
 
 
 def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
@@ -1174,6 +1297,297 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         sources = {linked_nid} if linked_nid else set()
         return {'preview': preview, 'guard': guard, 'source_ids': sorted(sources)}
 
+    if kind == 'create_note_template':
+        _exact_keys(args, (
+            'name', 'description', 'title_pattern', 'body', 'icon', 'cover',
+            'properties', 'collection_ids', 'source_template_id',
+            'source_note_id', 'expected_rev',
+        ))
+        if any(key.startswith('_') for key in args):
+            raise ValueError('Invalid arguments')
+        definitions = template_store.load_definitions(c, wid)
+        name = template_rules.validate_name(args['name'])
+        source_template_id = _optional_uuid(args['source_template_id'], 'source_template_id')
+        source_note_id = _optional_uuid(args['source_note_id'], 'source_note_id')
+        if source_template_id is not None and source_note_id is not None:
+            raise ValueError('Only one source may be supplied')
+        expected_rev = args['expected_rev']
+        content_keys = ('description', 'title_pattern', 'body', 'icon', 'cover',
+                        'properties', 'collection_ids')
+        if source_template_id is not None or source_note_id is not None:
+            if type(expected_rev) is not int or expected_rev < 1 or expected_rev > MAX_SAFE_INT:
+                raise ValueError('Invalid expected_rev')
+            if any(args[key] is not None for key in content_keys):
+                raise ValueError('Content fields must be null when copying a source')
+        else:
+            if expected_rev is not None:
+                raise ValueError('expected_rev must be null without a source')
+            if any(args[key] is None for key in ('name',)):
+                raise ValueError('Invalid name')
+
+        preview = _base_preview(kind, workspace)
+        if source_template_id is not None:
+            row = c.execute(
+                'SELECT * FROM note_templates WHERE workspace_id=%s AND id=%s',
+                (wid, source_template_id),
+            ).fetchone()
+            if not row:
+                raise HTTPException(404, 'template_not_found')
+            if int(row['rev']) != expected_rev:
+                raise HTTPException(409, 'proposal_stale')
+            stored_props = row['properties'] if isinstance(row['properties'], dict) else {}
+            if not template_rules.property_values_valid(stored_props, definitions):
+                raise HTTPException(409, 'template_dependencies_changed')
+            collections, unavailable = template_store._stored_collections(c, wid, source_template_id)
+            if unavailable:
+                raise HTTPException(409, 'template_dependencies_changed')
+            fields = _template_guard_fields(definitions, {
+                **template_store._row_fields(row),
+                'name': name,
+                'collection_ids': [item['id'] for item in collections],
+            })
+            before = _template_snapshot(c, wid, row)
+            after = _template_snapshot_fields(
+                new_entity_id, 1, fields, collections, issues=[],
+            )
+            preview.update({
+                'target_id': new_entity_id,
+                'before': before,
+                'after': after,
+                'warnings': ['workspace_visibility'],
+            })
+            guard = {
+                'write_operation': 'duplicate',
+                'template_id': new_entity_id,
+                'source_template_id': source_template_id,
+                'source_rev': expected_rev,
+                'name': name,
+                'source_snapshot': before,
+                'fields': json.loads(_json_dump(fields)),
+                'collections': json.loads(_json_dump(collections)),
+            }
+            return {'preview': preview, 'guard': guard, 'source_ids': []}
+
+        if source_note_id is not None:
+            fields, collections, source_snapshot, properties_rev, memberships, warnings = (
+                _template_note_source(c, scope, wid, source_note_id, expected_rev, name, definitions)
+            )
+            after = _template_snapshot_fields(new_entity_id, 1, fields, collections, issues=[])
+            preview.update({
+                'target_id': new_entity_id,
+                'before': source_snapshot,
+                'after': after,
+                'warnings': warnings,
+            })
+            guard = {
+                'write_operation': 'create',
+                'template_id': new_entity_id,
+                'source_note_id': source_note_id,
+                'source_rev': expected_rev,
+                'source_properties_rev': properties_rev,
+                'source_memberships': memberships,
+                'source_snapshot': source_snapshot,
+                'fields': json.loads(_json_dump(fields)),
+                'collections': json.loads(_json_dump(collections)),
+            }
+            return {'preview': preview, 'guard': guard, 'source_ids': [source_note_id]}
+
+        fields = _template_fields_from_agent_args(args, definitions)
+        collections = _template_collections(c, wid, fields)
+        after = _template_snapshot_fields(new_entity_id, 1, fields, collections, issues=[])
+        preview.update({
+            'target_id': new_entity_id,
+            'before': None,
+            'after': after,
+            'warnings': ['workspace_visibility'],
+        })
+        guard = {
+            'write_operation': 'create',
+            'template_id': new_entity_id,
+            'fields': json.loads(_json_dump(fields)),
+            'collections': json.loads(_json_dump(collections)),
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': []}
+
+    if kind == 'update_note_template':
+        _exact_keys(args, (
+            'template_id', 'expected_rev', 'name', 'description', 'title_pattern',
+            'body', 'icon', 'cover', 'properties', 'collection_ids',
+        ))
+        if any(key.startswith('_') for key in args):
+            raise ValueError('Invalid arguments')
+        template_id = _canon_uuid(args['template_id'], 'template_id')
+        expected_rev = _strict_int(args['expected_rev'], minimum=1, maximum=MAX_SAFE_INT, label='expected_rev')
+        row = c.execute(
+            'SELECT * FROM note_templates WHERE workspace_id=%s AND id=%s',
+            (wid, template_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, 'template_not_found')
+        if int(row['rev']) != expected_rev:
+            raise HTTPException(409, 'proposal_stale')
+        _cols, unavailable = template_store._stored_collections(c, wid, template_id)
+        if unavailable:
+            raise HTTPException(409, 'template_dependencies_changed')
+        definitions = template_store.load_definitions(c, wid)
+        fields = _template_fields_from_agent_args(args, definitions)
+        collections = _template_collections(c, wid, fields)
+        before = _template_snapshot(c, wid, row)
+        after = _template_snapshot_fields(
+            template_id, expected_rev + 1, fields, collections, issues=[],
+        )
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': template_id,
+            'before': before,
+            'after': after,
+            'expected_rev': expected_rev,
+            'warnings': ['workspace_visibility', 'existing_pages_unchanged'],
+        })
+        guard = {
+            'write_operation': 'update',
+            'template_id': template_id,
+            'expected_rev': expected_rev,
+            'before': before,
+            'fields': json.loads(_json_dump(fields)),
+            'collections': json.loads(_json_dump(collections)),
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': []}
+
+    if kind == 'delete_note_template':
+        _exact_keys(args, ('template_id', 'expected_rev'))
+        if any(key.startswith('_') for key in args):
+            raise ValueError('Invalid arguments')
+        template_id = _canon_uuid(args['template_id'], 'template_id')
+        expected_rev = _strict_int(args['expected_rev'], minimum=1, maximum=MAX_SAFE_INT, label='expected_rev')
+        row = c.execute(
+            'SELECT * FROM note_templates WHERE workspace_id=%s AND id=%s',
+            (wid, template_id),
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, 'template_not_found')
+        if int(row['rev']) != expected_rev:
+            raise HTTPException(409, 'proposal_stale')
+        before = _template_snapshot(c, wid, row)
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': template_id,
+            'before': before,
+            'after': None,
+            'expected_rev': expected_rev,
+            'warnings': ['permanent_template_delete', 'existing_pages_unchanged'],
+        })
+        guard = {
+            'write_operation': 'delete',
+            'template_id': template_id,
+            'expected_rev': expected_rev,
+            'before': before,
+        }
+        return {'preview': preview, 'guard': guard, 'source_ids': []}
+
+    if kind == 'create_page_from_template':
+        _exact_keys(args, (
+            'template_id', 'expected_rev', 'parent_id', 'title', 'timezone',
+            RENDER_INSTANT_KEY,
+        ))
+        if any(key.startswith('_') and key != RENDER_INSTANT_KEY for key in args):
+            raise ValueError('Invalid arguments')
+        instant_text = args.get(RENDER_INSTANT_KEY)
+        if not isinstance(instant_text, str):
+            raise ValueError('Missing render instant')
+        instant = _parse_iso_z(instant_text)
+        template_id = _canon_uuid(args['template_id'], 'template_id')
+        expected_rev = _strict_int(args['expected_rev'], minimum=1, maximum=MAX_SAFE_INT, label='expected_rev')
+        parent_id = _optional_uuid(args['parent_id'], 'parent_id')
+        title_arg = args['title']
+        title = '' if title_arg is None else template_rules.validate_title_input(title_arg)
+        timezone_arg = args['timezone']
+        if timezone_arg is None:
+            timezone_name = template_rules.DEFAULT_TIMEZONE
+        else:
+            timezone_name = template_rules.validate_timezone(timezone_arg)
+        command = {
+            'template_id': template_id,
+            'expected_rev': expected_rev,
+            'parent_id': parent_id,
+            'title': title,
+            'timezone': timezone_name,
+            'request_id': None,
+            'fingerprint': None,
+            'note_id': new_entity_id,
+        }
+        try:
+            template_plan = template_store.plan_apply(c, scope, command, instant, lock=False)
+        except HTTPException as exc:
+            if exc.status_code == 422 and exc.detail == 'template_title_invalid':
+                raise ValueError('Invalid title') from None
+            raise
+        if not isinstance(template_plan, dict) or template_plan.get('replay') is not None:
+            raise HTTPException(409, 'proposal_stale')
+        template_fields = template_plan['template_fields']
+        template_before = _template_snapshot_fields(
+            template_id,
+            template_plan['template_rev'],
+            {
+                'name': template_fields['name'],
+                'description': template_fields['description'],
+                'title_pattern': template_fields['title_pattern'],
+                'body': template_fields['body'],
+                'icon': template_fields['icon'],
+                'cover': template_fields['cover'],
+                'properties': template_fields['properties'],
+                'collection_ids': template_fields['collection_ids'],
+            },
+            template_plan['collections'],
+            issues=[],
+        )
+        page_after = {
+            'title': template_plan['rendered_title'],
+            'icon': template_plan['icon'],
+            'cover': template_plan['cover'],
+            'rev': 1,
+            'parent_id': template_plan['parent_id'],
+            'body': template_plan['body'],
+            'byte_count': len(template_plan['body'].encode('utf-8')),
+            'properties': json.loads(_json_dump(template_plan['properties'])),
+            'collection_ids': [item['id'] for item in template_plan['collections']],
+            'template_id': template_id,
+            'template_rev': template_plan['template_rev'],
+        }
+        preview = _base_preview(kind, workspace)
+        preview.update({
+            'target_id': template_plan['note_id'],
+            'template': template_before,
+            'collections': template_plan['collections'],
+            'to_path': template_plan['parent_path'],
+            'expected_rev': template_plan['template_rev'],
+            'before': template_before,
+            'after': page_after,
+            'warnings': ['inherits_access'],
+        })
+        guard = {
+            'note_id': template_plan['note_id'],
+            'template_id': template_id,
+            'template_rev': template_plan['template_rev'],
+            'template_fields': json.loads(_json_dump(template_fields)),
+            'definitions': json.loads(_json_dump(template_plan['definitions'])),
+            'collections': json.loads(_json_dump(template_plan['collections'])),
+            'parent_id': template_plan['parent_id'],
+            'parent_path': json.loads(_json_dump(template_plan['parent_path'])),
+            'title_input': template_plan['title_input'],
+            'timezone': template_plan['timezone'],
+            'render_instant': _iso_z(instant),
+            'rendered_title': template_plan['rendered_title'],
+            'body': template_plan['body'],
+            'icon': template_plan['icon'],
+            'cover': template_plan['cover'],
+            'properties': json.loads(_json_dump(template_plan['properties'])),
+            'before': template_before,
+            'after': page_after,
+        }
+        source_ids = [entry['id'] for entry in (template_plan['parent_path'] or [])]
+        return {'preview': preview, 'guard': guard, 'source_ids': sorted(set(source_ids))}
+
     raise ValueError('Unknown action')
 
 
@@ -1351,6 +1765,12 @@ def _upload_spec(kind: str, plan: dict):
     if kind in ('create_collection_item', 'update_collection_item') and isinstance(plan.get('upload'), dict):
         up = plan['upload']
         return {'target_id': up['target_id'], 'rev': up['rev'], 'body': up['body']}
+    if kind == 'create_page_from_template':
+        return {
+            'target_id': guard['note_id'], 'rev': 1,
+            'title': guard['rendered_title'], 'body': guard['body'],
+            'parent_id': guard['parent_id'], 'icon': guard['icon'],
+        }
     return None
 
 
@@ -1792,6 +2212,38 @@ def register_agent_actions(app, current, write_guard):
                                        WHERE workspace_id=%s AND collection_id=%s AND id=%s FOR UPDATE""",
                                     (wid, args['collection_id'], args['item_id']),
                                 ).fetchone()
+                            elif kind == 'create_page_from_template':
+                                template_store.lock_apply_inputs(
+                                    c, scope, args['template_id'], args['parent_id'],
+                                )
+                            elif kind in ('update_note_template', 'delete_note_template'):
+                                c.execute(
+                                    'SELECT id FROM note_templates WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                    (wid, args['template_id']),
+                                ).fetchone()
+                            elif kind == 'create_note_template':
+                                if args.get('source_template_id'):
+                                    c.execute(
+                                        'SELECT id FROM note_templates WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                        (wid, args['source_template_id']),
+                                    ).fetchone()
+                                elif args.get('source_note_id'):
+                                    c.execute(
+                                        'SELECT id FROM notes WHERE workspace_id=%s AND id=%s FOR UPDATE',
+                                        (wid, args['source_note_id']),
+                                    ).fetchone()
+                                    c.execute(
+                                        'SELECT rev FROM note_properties WHERE workspace_id=%s AND note_id=%s FOR UPDATE',
+                                        (wid, args['source_note_id']),
+                                    ).fetchone()
+                            if kind in (
+                                'create_note_template', 'update_note_template',
+                                'delete_note_template', 'create_page_from_template',
+                            ):
+                                c.execute(
+                                    'SELECT id FROM property_definitions WHERE workspace_id=%s ORDER BY id FOR UPDATE',
+                                    (wid,),
+                                ).fetchall()
                             try:
                                 plan = prepare_action(c, scope, kind, args, env['new_entity_id'])
                             except ValueError:
@@ -2108,6 +2560,70 @@ def register_agent_actions(app, current, write_guard):
                                 ).fetchone()
                                 if not touched:
                                     raise HTTPException(409, 'proposal_stale')
+                            elif kind == 'create_note_template':
+                                receipt_fp = bytes.fromhex(env['preview_sha256'])
+                                operation = guard['write_operation']
+                                if operation == 'duplicate':
+                                    command = {
+                                        'request_id': pid,
+                                        'fingerprint': receipt_fp,
+                                        'template_id': guard['source_template_id'],
+                                        'new_template_id': guard['template_id'],
+                                        'expected_rev': guard['source_rev'],
+                                        'name': guard['name'],
+                                    }
+                                else:
+                                    command = {
+                                        'request_id': pid,
+                                        'fingerprint': receipt_fp,
+                                        'new_template_id': guard['template_id'],
+                                        'fields': guard['fields'],
+                                    }
+                                template_store.write_template(c, scope, operation, command)
+                            elif kind == 'update_note_template':
+                                command = {
+                                    'request_id': pid,
+                                    'fingerprint': bytes.fromhex(env['preview_sha256']),
+                                    'template_id': guard['template_id'],
+                                    'expected_rev': guard['expected_rev'],
+                                    'remove_unavailable': False,
+                                    'fields': guard['fields'],
+                                }
+                                template_store.write_template(c, scope, 'update', command)
+                            elif kind == 'delete_note_template':
+                                command = {
+                                    'request_id': pid,
+                                    'fingerprint': bytes.fromhex(env['preview_sha256']),
+                                    'template_id': guard['template_id'],
+                                    'expected_rev': guard['expected_rev'],
+                                }
+                                template_store.write_template(c, scope, 'delete', command)
+                            elif kind == 'create_page_from_template':
+                                if not uploaded_key or len(uploads) != 1:
+                                    raise HTTPException(503, 'action_unavailable')
+                                template_store.check_rate(c, scope)
+                                apply_plan = {
+                                    'note_id': guard['note_id'],
+                                    'template_id': guard['template_id'],
+                                    'template_rev': guard['template_rev'],
+                                    'template_fields': guard['template_fields'],
+                                    'definitions': guard['definitions'],
+                                    'collections': guard['collections'],
+                                    'parent_id': guard['parent_id'],
+                                    'parent_path': guard['parent_path'],
+                                    'title_input': guard['title_input'],
+                                    'timezone': guard['timezone'],
+                                    'rendered_title': guard['rendered_title'],
+                                    'body': guard['body'],
+                                    'icon': guard['icon'],
+                                    'cover': guard['cover'],
+                                    'properties': guard['properties'],
+                                    'request_id': pid,
+                                    'fingerprint': bytes.fromhex(env['preview_sha256']),
+                                }
+                                template_store.commit_apply(
+                                    c, scope, apply_plan, guard['note_id'], uploaded_key,
+                                )
                             else:
                                 raise HTTPException(503, 'action_unavailable')
                             terminal_update = c.execute(

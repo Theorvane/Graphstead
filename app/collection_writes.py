@@ -441,6 +441,17 @@ def delete_collection(scope, cid, body):
             raise HTTPException(409, 'collection_changed')
         if int(cur['content_rev']) != expected_content_rev:
             raise HTTPException(409, 'content_changed')
+        # Linked templates must invalidate before the collection row cascades
+        # its join rows; only this explicit delete invalidates templates.
+        c.execute(
+            '''UPDATE note_templates t SET rev=t.rev+1, updated=now()
+               WHERE t.workspace_id=%s AND EXISTS (
+                 SELECT 1 FROM note_template_collections l
+                  WHERE l.workspace_id=t.workspace_id AND l.template_id=t.id
+                    AND l.collection_id=%s
+               )''',
+            (scope.principal.workspace_id, cid),
+        )
         deleted = c.execute(
             'DELETE FROM collections WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING id',
             (cid, scope.principal.workspace_id, expected_rev),
@@ -1390,97 +1401,102 @@ def attach_notes(scope, cid, body):
             seen.add(nid)
             note_ids.append(nid)
     expected_rev = rules.require_rev(body, 'expected_collection_rev')
-    wid = scope.principal.workspace_id
     with mutation(scope, False) as c:
-        scope.can_create(c)
-        drow = c.execute(
-            'SELECT * FROM collections WHERE id=%s AND workspace_id=%s FOR UPDATE',
-            (cid, wid),
-        ).fetchone()
-        if not drow:
-            raise HTTPException(404, 'Collection not found')
-        if int(drow['rev']) != expected_rev:
-            raise HTTPException(409, 'collection_changed')
-        readable = collection_store.readable_note_ids(scope, c)
-        for nid in note_ids:
-            if nid not in readable:
-                raise HTTPException(404, 'Note not found')
-        notes = c.execute(
-            'SELECT id, title, icon, cover FROM notes WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[])',
-            (wid, note_ids),
-        ).fetchall()
-        note_map = {str(n['id']): n for n in notes}
-        if len(note_map) != len(note_ids):
+        return attach_notes_in_tx(c, scope, cid, note_ids, expected_rev)
+
+
+def attach_notes_in_tx(c, scope, cid, note_ids, expected_rev):
+    """Transaction-local attach behavior shared by the route and template apply."""
+    wid = scope.principal.workspace_id
+    scope.can_create(c)
+    drow = c.execute(
+        'SELECT * FROM collections WHERE id=%s AND workspace_id=%s FOR UPDATE',
+        (cid, wid),
+    ).fetchone()
+    if not drow:
+        raise HTTPException(404, 'Collection not found')
+    if int(drow['rev']) != expected_rev:
+        raise HTTPException(409, 'collection_changed')
+    readable = collection_store.readable_note_ids(scope, c)
+    for nid in note_ids:
+        if nid not in readable:
             raise HTTPException(404, 'Note not found')
-        for nid in note_ids:
-            if cover_rules.is_cover_handle(note_map[nid]['cover'] or ''):
-                _copy_cover(c, scope, wid, note_map[nid]['cover'], extra_note_id=nid)
-        existing_rows = c.execute(
-            'SELECT id, note_id FROM collection_items WHERE collection_id=%s AND workspace_id=%s AND note_id=ANY(%s::uuid[])',
-            (cid, wid, note_ids),
-        ).fetchall()
-        existing_by_note = {str(r['note_id']): str(r['id']) for r in existing_rows}
-        pos_row = c.execute(
-            'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM collection_items '
-            'WHERE collection_id=%s AND workspace_id=%s',
-            (cid, wid),
+    notes = c.execute(
+        'SELECT id, title, icon, cover FROM notes WHERE workspace_id=%s AND NOT deleted AND id=ANY(%s::uuid[])',
+        (wid, note_ids),
+    ).fetchall()
+    note_map = {str(n['id']): n for n in notes}
+    if len(note_map) != len(note_ids):
+        raise HTTPException(404, 'Note not found')
+    for nid in note_ids:
+        if cover_rules.is_cover_handle(note_map[nid]['cover'] or ''):
+            _copy_cover(c, scope, wid, note_map[nid]['cover'], extra_note_id=nid)
+    existing_rows = c.execute(
+        'SELECT id, note_id FROM collection_items WHERE collection_id=%s AND workspace_id=%s AND note_id=ANY(%s::uuid[])',
+        (cid, wid, note_ids),
+    ).fetchall()
+    existing_by_note = {str(r['note_id']): str(r['id']) for r in existing_rows}
+    pos_row = c.execute(
+        'SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM collection_items '
+        'WHERE collection_id=%s AND workspace_id=%s',
+        (cid, wid),
+    ).fetchone()
+    next_pos = int(pos_row['next_pos'])
+    attached_ids = []
+    already_attached = []
+    for nid in note_ids:
+        if nid in existing_by_note:
+            already_attached.append(nid)
+            continue
+        n = note_map[nid]
+        rid = str(uuid.uuid4())
+        inserted = c.execute(
+            """INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,icon,cover,values,position)
+               VALUES(%s,%s,%s,%s,%s,%s,%s,'{}'::jsonb,%s)
+               ON CONFLICT (collection_id, note_id) WHERE note_id IS NOT NULL DO NOTHING
+               RETURNING id""",
+            (rid, cid, wid, nid, n['title'], n['icon'], n['cover'], next_pos),
         ).fetchone()
-        next_pos = int(pos_row['next_pos'])
-        attached_ids = []
-        already_attached = []
-        for nid in note_ids:
-            if nid in existing_by_note:
-                already_attached.append(nid)
-                continue
-            n = note_map[nid]
-            rid = str(uuid.uuid4())
-            inserted = c.execute(
-                """INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,icon,cover,values,position)
-                   VALUES(%s,%s,%s,%s,%s,%s,%s,'{}'::jsonb,%s)
-                   ON CONFLICT (collection_id, note_id) WHERE note_id IS NOT NULL DO NOTHING
-                   RETURNING id""",
-                (rid, cid, wid, nid, n['title'], n['icon'], n['cover'], next_pos),
+        if inserted:
+            attached_ids.append(str(inserted['id']))
+            next_pos += 1
+        else:
+            existing = c.execute(
+                'SELECT id FROM collection_items WHERE collection_id=%s AND workspace_id=%s AND note_id=%s',
+                (cid, wid, nid),
             ).fetchone()
-            if inserted:
-                attached_ids.append(str(inserted['id']))
-                next_pos += 1
-            else:
-                existing = c.execute(
-                    'SELECT id FROM collection_items WHERE collection_id=%s AND workspace_id=%s AND note_id=%s',
-                    (cid, wid, nid),
-                ).fetchone()
-                if not existing:
-                    raise HTTPException(409, 'collection_changed')
-                existing_by_note[nid] = str(existing['id'])
-                already_attached.append(nid)
-        new_content_rev = int(drow['content_rev'])
-        if attached_ids:
-            touched = c.execute(
-                """UPDATE collections SET content_rev=content_rev+1, updated=now()
-                   WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING content_rev""",
-                (cid, wid, expected_rev),
-            ).fetchone()
-            if not touched:
+            if not existing:
                 raise HTTPException(409, 'collection_changed')
-            new_content_rev = int(touched['content_rev'])
-        props = property_store.canonical_properties(
-            c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
-        attached = []
-        if attached_ids:
-            eff_rows = c.execute(
-                collection_store.EFFECTIVE_ITEMS_CTE
-                + ' SELECT * FROM effective_rows WHERE id = ANY(%s::uuid[])',
-                (cid, wid, sorted(readable), attached_ids),
-            ).fetchall()
-            eff_map = {str(r['id']): r for r in eff_rows}
-            for item_id in attached_ids:
-                eff = eff_map.get(item_id)
-                if not eff:
-                    raise HTTPException(404, 'Note not found')
-                attached.append(rules.format_item(eff, props, readable))
-        return {
-            'attached': attached,
-            'already_attached': already_attached,
-            'collection_rev': int(drow['rev']),
-            'content_rev': new_content_rev,
-        }
+            existing_by_note[nid] = str(existing['id'])
+            already_attached.append(nid)
+    new_content_rev = int(drow['content_rev'])
+    if attached_ids:
+        touched = c.execute(
+            """UPDATE collections SET content_rev=content_rev+1, updated=now()
+               WHERE id=%s AND workspace_id=%s AND rev=%s RETURNING content_rev""",
+            (cid, wid, expected_rev),
+        ).fetchone()
+        if not touched:
+            raise HTTPException(409, 'collection_changed')
+        new_content_rev = int(touched['content_rev'])
+    props = property_store.canonical_properties(
+        c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
+    attached = []
+    if attached_ids:
+        eff_rows = c.execute(
+            collection_store.EFFECTIVE_ITEMS_CTE
+            + ' SELECT * FROM effective_rows WHERE id = ANY(%s::uuid[])',
+            (cid, wid, sorted(readable), attached_ids),
+        ).fetchall()
+        eff_map = {str(r['id']): r for r in eff_rows}
+        for item_id in attached_ids:
+            eff = eff_map.get(item_id)
+            if not eff:
+                raise HTTPException(404, 'Note not found')
+            attached.append(rules.format_item(eff, props, readable))
+    return {
+        'attached': attached,
+        'already_attached': already_attached,
+        'collection_rev': int(drow['rev']),
+        'content_rev': new_content_rev,
+    }

@@ -47,6 +47,13 @@ export const PAGE_ACTIONS = [
     aliases: ["복제", "duplicate", "clone", "copy"],
   },
   {
+    id: "page.saveAsTemplate",
+    icon: "source",
+    surfaces: ["header", "tree", "palette"],
+    danger: false,
+    aliases: ["템플릿", "template", "템플릿으로 저장", "save as template", "snapshot", "저장"],
+  },
+  {
     id: "page.move",
     icon: "folder",
     surfaces: ["header", "tree", "palette"],
@@ -104,6 +111,7 @@ export type PageActionLabelKey =
   | "pageActions.removeFavorite"
   | "pageActions.createSubpage"
   | "notion.duplicatePage"
+  | "noteTemplates.saveAsTemplate"
   | "pageActions.movePage"
   | "context.toc"
   | "history.trigger"
@@ -312,6 +320,33 @@ export function resolvePageActions(
             id: def.id,
             icon: def.icon,
             labelKey: "notion.duplicatePage",
+            danger: false,
+            aliases: def.aliases,
+            enabled,
+            reasonKey,
+          });
+        }
+        break;
+      case "page.saveAsTemplate":
+        if (!ctx.localWorkspace || !canEditRole) break;
+        if (permVerified && !ctx.canRead) break;
+        {
+          let enabled = !blockedByDirty && ctx.canRead;
+          let reasonKey: PageActionReasonKey | undefined;
+          if (permLoading) {
+            enabled = false;
+            reasonKey = "pageActions.permissionLoading";
+          } else if (permError) {
+            enabled = false;
+            reasonKey = "pageActions.permissionError";
+          } else if (blockedByDirty) {
+            enabled = false;
+            reasonKey = "pageActions.saveFirst";
+          }
+          out.push({
+            id: def.id,
+            icon: def.icon,
+            labelKey: "noteTemplates.saveAsTemplate",
             danger: false,
             aliases: def.aliases,
             enabled,

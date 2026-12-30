@@ -1511,9 +1511,11 @@ def _tool_system_prompt(scope_mode: str, lang: str, can_propose: bool = False) -
         )
         guide = (
             'Use get_workspace_info, list_notes, get_page_tree, read_note, search_notes, get_graph_neighbors, get_backlinks, '
-            'list_collections, get_collection_schema, query_collection_items, and extract_tasks to inspect the workspace. '
+            'list_collections, list_note_templates, get_note_template, get_collection_schema, query_collection_items, and extract_tasks to inspect the workspace. '
             'list_notes returns metadata only (no body): whenever the user asks for a note body, summary, or details, ALWAYS call read_note on the matching note UUID (or search_notes for content search) before answering or claiming a note body is empty or missing. '
-            'To propose a change, call exactly one proposal tool with explicit nulls for optional fields; after it succeeds, stop.'
+            'To propose a change, call exactly one proposal tool with explicit nulls for optional fields; after it succeeds, stop. '
+            'Template tools can create, update, delete or apply shared workspace note templates, or save a template from a readable note; '
+            'existing pages never change when a template is edited, and applying a template creates one new page only after human approval.'
         )
         return f'{common} {guide}'
     common = (
@@ -1528,7 +1530,8 @@ def _tool_system_prompt(scope_mode: str, lang: str, can_propose: bool = False) -
         guide = (
             'Use get_workspace_info for the active workspace name/counts, list_notes for inventory ("what notes exist?", metadata only), '
             'search_notes then read_note for title/content evidence (ALWAYS call read_note on matching UUIDs before claiming a note body is empty or missing), '
-            'get_graph_neighbors/get_backlinks for links, list_collections for collections, and extract_tasks for checklists.'
+            'get_graph_neighbors/get_backlinks for links, list_collections for collections, '
+            'list_note_templates/get_note_template for shared templates, and extract_tasks for checklists.'
         )
     elif scope_mode == 'graph':
         guide = 'You are restricted to the active seed note and its direct neighbors.'

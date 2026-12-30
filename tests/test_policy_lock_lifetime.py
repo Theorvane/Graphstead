@@ -1050,6 +1050,69 @@ class ProposalPolicyLockPostgresTests(fixture._KnowledgeDatabaseFixture):
             self.assertEqual(int(row['rev']), 2)
             self.assertEqual(row['body'], 'lock free body')
 
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1' and os.getenv('GRAPHSTEAD_TEST_REDIS') == '1', 'requires PostgreSQL and Redis')
+    def test_template_apply_proposal_upload_does_not_hold_policy_lock(self):
+        tid = str(self.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO note_templates(workspace_id,id,name,title_pattern,body,
+                                              icon,cover,properties,created_by)
+                   VALUES(%s,%s,'Lock Template','{{title}}','lock body','','','{}'::jsonb,%s)""",
+                (DEFAULT, tid, OWNER),
+            )
+        sid, ref, token = self._propose('create_page_from_template', dict(
+            template_id=tid, expected_rev=1, parent_id=None,
+            title='Lock Page', timezone='UTC',
+        ))
+        started = threading.Event()
+        release = threading.Event()
+        objects = self.objects
+
+        class StalledS3:
+            def put_object(inner, **kw):
+                started.set()
+                if not release.wait(10):
+                    raise AssertionError('upload release timeout')
+                objects[kw['Key']] = kw['Body']
+
+            def delete_object(inner, **kw):
+                objects.pop(kw['Key'], None)
+
+        result = []
+        errors = []
+
+        def approve():
+            try:
+                result.append(self.client.post(f'{self.base}/{sid}/proposals/{ref["proposal_id"]}', json={
+                    'decision': 'approve', 'turn_id': ref['turn_id'], 'review_token': token,
+                }))
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.object(store, 's3', return_value=StalledS3()):
+            thread = threading.Thread(target=approve)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(5), 'approval never reached S3 PUT')
+                self._assert_lock_free()
+            finally:
+                release.set()
+                thread.join(10)
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].status_code, 200, result[0].text)
+        with self.db() as c:
+            note = c.execute(
+                "SELECT title,body FROM notes WHERE workspace_id=%s AND title='Lock Page'", (DEFAULT,)
+            ).fetchone()
+            self.assertIsNotNone(note)
+            self.assertEqual(note['body'], 'lock body')
+            req = c.execute(
+                'SELECT result_id FROM note_template_requests WHERE request_id=%s',
+                (ref['proposal_id'],),
+            ).fetchone()
+            self.assertIsNotNone(req)
+
     def test_proposal_conflict_cleanup_does_not_hold_policy_lock(self):
         sid, ref, token = self._propose('update_page', dict(
             note_id=self.target_id, expected_rev=1, mode='replace',

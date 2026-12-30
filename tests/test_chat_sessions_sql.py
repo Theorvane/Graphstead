@@ -1703,3 +1703,49 @@ class ChatSQL(_KnowledgeDatabaseFixture):
         ))
         self.assertEqual(events3[-1]['type'], 'done')
         self.assertEqual(events3[-1]['result']['answer'], 'fallback ok')
+
+    def test_template_read_tool_step_and_membership_replay_without_note_sources(self):
+        from app import note_template_store
+        tid = str(uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO note_templates(workspace_id,id,name,title_pattern,body,
+                                              icon,cover,properties,created_by)
+                   VALUES(%s,%s,'Session Template','','','','','{}'::jsonb,%s)""",
+                (DEFAULT, tid, self.uid),
+            )
+        sid = self.create()
+        call = dict(tool_calls=[dict(
+            call_id='tpl-1', name='list_note_templates',
+            arguments=json.dumps(dict(offset=None, limit=None)),
+        )], assistant_message={'role': 'assistant'})
+        with patch.object(agent, '_completion_turn', side_effect=[call, dict(text='listed')]) as turn:
+            res = self.ask(sid, 1, 'list templates', lang='en')
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertEqual(body['answer'], 'listed')
+        step = next(step for step in body['steps'] if step['tool'] == 'list_note_templates')
+        self.assertEqual(step['kind'], 'list')
+        self.assertEqual(step['label'], 'List templates')
+        self.assertNotIn(tid, json.dumps(body))
+        self.assertNotIn(tid, store.get_session_meta(self.uid, DEFAULT, sid)[1])
+        # Chat replay validation still requires live membership even when the
+        # turn contains no note source IDs.
+        with self.db() as c:
+            c.execute('DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                      (DEFAULT, self.uid))
+        try:
+            scope = AccessScope(Principal(self.uid, DEFAULT))
+            with self.db() as c:
+                with self.assertRaises(HTTPException) as denied:
+                    agent._validate_turn_authorization(scope, c, {
+                        'scope': 'workspace', 'sources': [], 'anchor_note_id': None,
+                        'graph_seed_id': None, 'graph_frozen_ids': None,
+                        'desktop': False, 'config_id': None, 'citations': [],
+                        'suggested_links': [], 'tasks': [],
+                    })
+            self.assertIn(denied.exception.status_code, (403, 409))
+        finally:
+            with self.db() as c:
+                c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer') ON CONFLICT DO NOTHING",
+                          (DEFAULT, self.uid))

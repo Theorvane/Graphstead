@@ -1,0 +1,190 @@
+{
+  "render_cases": [
+    {
+      "name": "utc_date_and_time",
+      "pattern": "{{date}} {{time}}",
+      "title": "",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected": "2026-12-30 15:05"
+    },
+    {
+      "name": "seoul_rollover",
+      "pattern": "{{date}} {{time}}",
+      "title": "",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "Asia/Seoul",
+      "expected": "2026-12-31 00:05"
+    },
+    {
+      "name": "dst_spring_forward",
+      "pattern": "{{date}} {{time}}",
+      "title": "",
+      "instant": "2026-03-08T07:00:00Z",
+      "timezone": "America/New_York",
+      "expected": "2026-03-08 03:00"
+    },
+    {
+      "name": "dst_before_rollover",
+      "pattern": "{{date}} {{time}}",
+      "title": "",
+      "instant": "2026-03-08T06:59:30Z",
+      "timezone": "America/New_York",
+      "expected": "2026-03-08 01:59"
+    },
+    {
+      "name": "escaped_open_delimiter",
+      "pattern": "{{{{date}}}}",
+      "title": "",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected": "{{date}}"
+    },
+    {
+      "name": "escaped_both_delimiters",
+      "pattern": "{{{{title}}}} and {{{{time}}}}",
+      "title": "Ignored",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected": "{{title}} and {{time}}"
+    },
+    {
+      "name": "single_braces_are_literal",
+      "pattern": "a { b } c {{date}}",
+      "title": "",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected": "a { b } c 2026-12-30"
+    },
+    {
+      "name": "literal_replacement_dollars_and_braces",
+      "pattern": "{{title}} | {{date}}",
+      "title": "{{time}} $1 $& {{date}}",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected": "{{time}} $1 $& {{date}} | 2026-12-30"
+    },
+    {
+      "name": "blank_title_falls_back",
+      "pattern": "{{date}} {{title}}",
+      "title": "   ",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected": "2026-12-30 Untitled"
+    },
+    {
+      "name": "empty_pattern_falls_back",
+      "pattern": "",
+      "title": "Team",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected": "Untitled"
+    },
+    {
+      "name": "whitespace_literal_falls_back",
+      "pattern": "   ",
+      "title": "Team",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected": "Untitled"
+    },
+    {
+      "name": "title_180_code_points",
+      "pattern": "{{title}}",
+      "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "name": "title_181_input_rejected",
+      "pattern": "{{title}}",
+      "title": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected_error": "template_title_invalid"
+    },
+    {
+      "name": "unknown_token",
+      "pattern": "{{unknown}}",
+      "title": "",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected_error": "template_pattern_invalid"
+    },
+    {
+      "name": "unmatched_open",
+      "pattern": "{{date",
+      "title": "",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected_error": "template_pattern_invalid"
+    },
+    {
+      "name": "unmatched_close",
+      "pattern": "date}}",
+      "title": "",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected_error": "template_pattern_invalid"
+    },
+    {
+      "name": "invalid_path_slash",
+      "pattern": "{{title}}",
+      "title": "a/b",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected_error": "template_title_invalid"
+    },
+    {
+      "name": "invalid_path_leading_dot",
+      "pattern": "{{title}}",
+      "title": ".hidden",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected_error": "template_title_invalid"
+    },
+    {
+      "name": "invalid_double_wiki_brackets",
+      "pattern": "{{title}}",
+      "title": "x[[y]]",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "UTC",
+      "expected_error": "template_title_invalid"
+    },
+    {
+      "name": "invalid_timezone",
+      "pattern": "{{date}}",
+      "title": "",
+      "instant": "2026-12-30T15:05:00Z",
+      "timezone": "Mars/Olympus",
+      "expected_error": "template_timezone_invalid"
+    }
+  ],
+  "escape_cases": [
+    {
+      "title": "plain",
+      "escaped": "plain"
+    },
+    {
+      "title": "{{date}}",
+      "escaped": "{{{{date}}}}"
+    },
+    {
+      "title": "a }} b",
+      "escaped": "a }}}} b"
+    },
+    {
+      "title": "{{}}",
+      "escaped": "{{{{}}}}"
+    },
+    {
+      "title": "{{{ x }}}",
+      "escaped": "{{{{{ x }}}}}"
+    },
+    {
+      "title": "single { and }",
+      "escaped": "single { and }"
+    }
+  ]
+}

@@ -1363,3 +1363,7 @@ INSERT INTO schema_migrations(version) VALUES (41) ON CONFLICT DO NOTHING;
         from .cover_migrations import migrate_v43
         migrate_v43(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES (43)')
+    if 44 not in done:
+        from .note_template_migrations import migrate_v44
+        migrate_v44(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES (44)')
