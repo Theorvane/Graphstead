@@ -6890,6 +6890,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         navigationPending={voiceNavigationPending}
                         onInsert={insertVoiceText}
                         onNotify={notify}
+                        principalId={user?.id ?? null}
+                        meetingAccessDenied={!canEditNote || voiceIsShared || conflict}
                       />
                     )}
                     {mode === "source" ? (

@@ -511,7 +511,7 @@ export const ko = {
     tabPeople: "사람",
     tabAgent: "AI 에이전트",
     tabEmbedding: "임베딩",
-    tabVoice: "음성 받아쓰기",
+    tabVoice: "음성 및 회의 오디오",
     headWorkspace: "워크스페이스 일반",
     groupWorkspace: "워크스페이스",
     groupFeatures: "기능",
@@ -626,9 +626,9 @@ export const ko = {
     noLiveCallNote: "설정만 저장합니다. 이 화면에서는 외부 임베딩 요청을 보내지 않습니다.",
   },
   voice: {
-    heading: "음성 받아쓰기",
+    heading: "음성 및 회의 오디오",
     description:
-      "소유자가 관리하는 받아쓰기용 OpenAI 호환 전사 엔드포인트를 설정합니다. 기본은 꺼짐이며, 명시적으로 음성 전송을 누른 뒤에만 오디오를 보내고 이 앱은 오디오를 저장하지 않습니다.",
+      "빠른 음성 받아쓰기와 화자 구분이 포함된 Deepgram Nova-3 한국어 배치 회의 녹음을 한곳에서 설정합니다. 둘 다 기본은 꺼짐이며 키는 별도로 보관되고, 명시적 동의 후에만 오디오를 전송합니다.",
     loading: "음성 설정을 불러오는 중…",
     ownerOnly: "워크스페이스 소유자만 음성 설정을 보고 변경할 수 있습니다.",
     loadFailed: "음성 설정을 불러오지 못했습니다.",
@@ -689,7 +689,7 @@ export const ko = {
     saveFailed: "음성 설정을 저장하지 못했습니다.",
     noLiveCallNote:
       "설정만 저장합니다. 이 화면에서는 마이크 접근이나 공급자 요청을 보내지 않습니다.",
-    label: "음성 받아쓰기",
+    label: "음성 및 회의 오디오",
     checking: "받아쓰기 사용 가능 여부 확인 중…",
     requestingMic: "마이크 접근 요청 중…",
     disabled: "설정에서 음성 받아쓰기를 켜야 여기에서 사용할 수 있습니다.",
@@ -741,6 +741,244 @@ export const ko = {
     savingBlocked: "저장이 끝난 뒤 받아쓰기를 사용하세요.",
     saveFirst: "받아쓰기 전에 문서를 저장하세요.",
     timerLabel: "녹음 시간",
+  },
+  meeting: {
+    settingsHeading: "회의 녹음 및 화자 구분",
+    settingsDescription:
+      "회의 녹음용 Deepgram Nova-3 한국어 배치 전사를 설정합니다. 기본은 꺼짐이며, API 키는 받아쓰기와 별도로 저장되고 기능 간에 복사되지 않습니다.",
+    loading: "회의 설정을 불러오는 중…",
+    ownerOnly: "워크스페이스 소유자만 회의 설정을 보고 변경할 수 있습니다.",
+    loadFailed: "회의 설정을 불러오지 못했습니다.",
+    statusHeading: "회의 녹음 상태",
+    statusOff:
+      "회의 녹음은 기본적으로 꺼져 있습니다. 회의를 녹음하거나 업로드하려면 켜고 Deepgram API 키를 저장하세요.",
+    statusReady:
+      "회의 녹음을 사용할 수 있습니다. 오디오는 최대 24시간 동안 암호화된 임시 저장소에 보관되고, 전사가 확정되면 즉시 삭제되며 언제든 삭제할 수 있습니다.",
+    statusIncomplete:
+      "회의 녹음을 켜고 Deepgram API 키를 저장하세요. 녹음은 Deepgram Nova-3 한국어 배치 전사를 사용합니다.",
+    enabled: "회의 녹음 사용",
+    enabledDescription:
+      "기본은 꺼짐입니다. 켜면 문서 접근 권한이 있는 편집자가 참석자 및 공급자 동의 후 회의를 녹음하거나 업로드할 수 있습니다.",
+    providerLabel: "공급자",
+    providerValue: "Deepgram Nova-3 한국어 배치 (api.deepgram.com)",
+    languageLabel: "언어",
+    languageValue: "한국어",
+    keyLabel: "Deepgram API 키",
+    keyPlaceholderSaved:
+      "저장된 키는 숨겨져 있습니다. 유지하려면 비워 두고, 바꾸려면 새 키를 입력하세요.",
+    keyPlaceholderEmpty: "Deepgram API 키 입력",
+    keyHint: "받아쓰기와 별도로 암호화된 봉투로 저장됩니다. 저장된 키는 다시 표시되지 않습니다.",
+    keySaved: "저장됨",
+    keyReplace: "교체",
+    keyNotSet: "없음",
+    replaceKey: "키 교체",
+    clearKey: "입력 지우기",
+    removeStoredKey: "저장된 키 제거",
+    keepStoredKey: "저장된 키 유지",
+    removeStoredKeyHint: "저장된 키를 제거하면 저장 시 회의 녹음이 꺼집니다.",
+    clearReady: "저장하면 저장된 키가 제거됩니다.",
+    disabledClearHint: "저장된 키를 제거하려면 회의 녹음을 끄거나 새 키를 입력하세요.",
+    unreadableHint:
+      "저장된 회의 키를 읽을 수 없습니다. 새 키를 입력하거나 회의 녹음을 끄고 저장된 키를 제거하세요.",
+    needsRotation: "저장된 키는 이전 서버 키로 읽을 수 있으며 다음 저장 시 교체됩니다.",
+    keyInvalidError: "공백 없이 512자 이하의 출력 가능한 ASCII API 키를 입력하세요.",
+    keyRequiredError: "회의 녹음을 켜려면 Deepgram API 키가 필요합니다.",
+    credentialUnreadable:
+      "저장된 회의 API 키를 현재 서버 키로 복호화할 수 없습니다. 새 키를 입력하거나 회의 녹음을 끄고 저장된 키를 제거하세요. 기존 설정은 변경되지 않았습니다.",
+    encryptionKeyUnavailable:
+      "서버 암호화 키(GRAPHSTEAD_LLM_KEY)가 설정되지 않았습니다. 기존 회의 설정은 변경되지 않았습니다.",
+    save: "회의 설정 저장",
+    saving: "저장 중…",
+    saved: "회의 설정을 저장했습니다.",
+    removed: "저장된 회의 키를 제거하고 회의 설정을 초기화했습니다.",
+    saveFailed: "회의 설정을 저장하지 못했습니다.",
+    cancel: "취소",
+    deploymentDisabled:
+      "이 배포에서는 회의 녹음이 꺼져 있습니다. MEETING_RECORDING_ENABLED가 꺼져 있거나 기능을 사용할 수 없어 서버가 404를 반환했습니다.",
+    saveUncertain:
+      "저장 결과를 확인할 수 없습니다. 다시 시도하기 전에 설정을 새로고침하세요. 자동 재시도는 하지 않았습니다.",
+    noLiveCallNote:
+      "설정만 저장합니다. 이 화면에서는 마이크 접근, 업로드 또는 공급자 요청을 보내지 않습니다.",
+    modeTabLabel: "음성 및 회의 오디오 모드",
+    tabDictation: "빠른 받아쓰기",
+    tabMeeting: "회의 녹음",
+    checking: "회의 녹음 사용 가능 여부 확인 중…",
+    disabled: "현재 편집기 상태에서는 회의 녹음을 사용할 수 없습니다.",
+    deploymentDisabledEditor:
+      "이 배포에서는 회의 녹음이 꺼져 있습니다(MEETING_RECORDING_ENABLED 꺼짐 또는 경로 404).",
+    workspaceDisabled:
+      "회의 녹음은 기본적으로 꺼져 있습니다. 워크스페이스 소유자에게 설정 → 음성 및 회의 오디오에서 켜 달라고 요청하세요.",
+    unconfiguredEditor:
+      "회의 녹음이 켜져 있지만 아직 설정되지 않았습니다. 워크스페이스 소유자에게 Deepgram API 키 저장을 요청하세요.",
+    collaborative: "공동 편집 문서에서는 회의 녹음을 사용할 수 없습니다. 로컬 문서를 사용하세요.",
+    preflightError: "회의 녹음 사용 가능 여부를 확인하지 못했습니다.",
+    consentStep1:
+      "모든 참석자가 녹음과 화자 라벨링에 동의해야 합니다. 녹음하는 동안 오디오가 이 워크스페이스로 업로드됩니다. 모두 동의했는지 확인하세요.",
+    retentionDisclosure:
+      "원본 오디오는 암호화된 임시 저장소에 최대 {{hours}}시간 보관되고 자동으로 만료되며, 전사가 확정되면 즉시 삭제됩니다. 모든 단계에서 지금 삭제를 사용할 수 있습니다.",
+    limitsDisclosure:
+      "제한: {{minutes}}분 또는 {{mib}} MiB 중 먼저 도달하는 값. 오디오는 최대 {{partMib}} MiB 크기의 순서 있는 파트로 업로드됩니다.",
+    providerDisclosure:
+      "오디오는 {{provider}}({{recipient}})에서 처리됩니다. 녹음 또는 업로드가 끝난 뒤 별도의 확인을 완료하기 전에는 공급자에게 아무것도 전송되지 않습니다.",
+    diarizeLabel: "화자 구분(다이어리제이션)",
+    diarizeHint: "화자를 Speaker 1, Speaker 2처럼 라벨링합니다. 화자 귀속은 틀릴 수 있습니다.",
+    startRecording: "녹음 시작",
+    requestingMic: "마이크 접근 요청 중…",
+    recording: "녹음 중…",
+    stop: "중지",
+    uploadAudio: "오디오 파일 업로드",
+    unsupported:
+      "이 브라우저 또는 비보안 컨텍스트에서는 녹음을 지원하지 않습니다. MediaRecorder를 지원하는 HTTPS를 사용하거나 오디오 파일을 업로드하세요.",
+    micDenied:
+      "브라우저에서 마이크 접근이 거부되거나 차단되었습니다. 마이크 권한을 허용하고 다시 시도하세요.",
+    noAudio: "녹음된 오디오가 없습니다. 다시 녹음하거나 오디오 파일을 업로드하세요.",
+    bytesProgress: "업로드됨 {{uploaded}} / {{total}} 바이트",
+    backlogProgress: "업로드 대기열: {{parts}}개 파트 · {{bytes}} 바이트",
+    timerLabel: "녹음 시간",
+    uploading: "오디오 파트 업로드 중…",
+    finalizing: "녹음 봉인 중…",
+    sealedSummary:
+      "녹음이 봉인되었습니다({{bytes}} 바이트, {{duration}}). 전사로 보내기 전에 아래 공급자 동의를 확인하세요.",
+    consentStep2:
+      "이 봉인된 녹음을 전사를 위해 {{provider}}({{recipient}})로 보내는 데 동의합니다. 외부 전송으로 공급자 요금이 발생할 수 있습니다.",
+    consentStep2Bound: "매니페스트 {{manifest}} · 설정 v{{config}}에 연결됨.",
+    transcribe: "전사 보내기",
+    transcribing: "전사로 보내는 중…",
+    stateUploading: "업로드 중",
+    stateSealed: "봉인됨",
+    stateQueued: "대기 중",
+    stateProcessing: "전사 중",
+    stateReady: "전사 준비됨",
+    stateFailed: "전사 실패",
+    stateCancelled: "전사 취소됨",
+    stateExpired: "만료됨",
+    stateOutcomeUnknown: "전달 결과 불확실",
+    outcomeUnknownWarning:
+      "전사 공급자가 이미 이 오디오를 받았을 수 있으며 다시 시도하면 요금이 다시 청구될 수 있습니다. 자동 재시도는 꺼져 있습니다. 다시 시도하기 전에 명시적으로 확인하세요.",
+    retryConsentLabel:
+      "공급자가 이미 이 오디오를 받았을 수 있으며 명시적으로 다시 시도하기를 원합니다.",
+    retryTranscription: "전사 다시 시도",
+    failedMessage: "전사에 실패했습니다. 녹음은 문서에 추가되지 않았습니다.",
+    cancelledMessage: "전사가 취소되었습니다. 녹음 초안을 삭제하거나 새로 녹음하세요.",
+    expiredMessage: "녹음 또는 전사 초안이 만료되었습니다. 초안을 삭제하거나 새로 녹음하세요.",
+    draftExpiry: "전사 초안 만료 시각: {{when}}.",
+    transcriptHeading: "전사 미리보기",
+    speakerAttributionWarning:
+      "화자 귀속은 틀릴 수 있습니다. 문서에 추가하기 전에 전사와 라벨을 확인하세요.",
+    labelsHeading: "화자 라벨",
+    speakerFallback: "화자 {{number}}",
+    labelPlaceholder: "이름 또는 라벨",
+    saveLabels: "라벨 저장",
+    savingLabels: "라벨 저장 중…",
+    labelsSaved: "화자 라벨을 저장했습니다.",
+    labelInvalid: "라벨은 앞뒤 공백 없이 1~80자여야 하며 <, > 또는 제어 문자를 포함할 수 없습니다.",
+    revisionConflict:
+      "다른 기기나 탭에서 라벨이 변경되었습니다. 입력 중인 초안은 유지했습니다. 확인 후 다시 저장하세요.",
+    labelsUncertain:
+      "라벨 수정 결과를 확인할 수 없습니다. 다시 시도하기 전에 녹음 상태를 새로고침하세요.",
+    labelsReload: "라벨 새로고침",
+    transcriptEmpty: "전사된 발언이 없습니다.",
+    adoptHeading: "문서에 전사 추가",
+    appendToNote: "문서에 덧붙이기",
+    createNewNote: "새 문서 만들기",
+    adopting: "전사 추가 중…",
+    adoptedAppend: "전사를 이 문서에 덧붙였습니다.",
+    adoptedCreate: "전사를 새 문서로 추가했습니다.",
+    adoptBlockedDraft: "전사를 추가하기 전에 현재 편집기 변경 사항을 저장하거나 취소하세요.",
+    adoptBlockedRevision:
+      "문서를 불러온 뒤 내용이 변경되었습니다. 전사를 추가하기 전에 새로고침하세요.",
+    adoptBlockedEligibility:
+      "노트를 저장할 때 서버에서 비공개 상태가 유지되는지 확인할 수 없어 대화 내용을 노트에 추가할 수 없습니다.",
+    adoptBlockedPermission: "이 문서에 추가할 권한이 없습니다.",
+    adoptTooLarge: "문서가 256 KiB 크기 제한을 초과합니다.",
+    adoptUncertain:
+      "문서 추가 결과를 확인할 수 없습니다. 다시 시도하기 전에 문서를 새로고침해 확인하세요. 자동 재시도는 하지 않았습니다.",
+    adoptBlockedScope: "문서 추가가 끝나기 전에 페이지가 변경되었습니다.",
+    adoptFailed: "전사를 문서에 추가하지 못했습니다.",
+    deleteNow: "지금 삭제",
+    deleting: "삭제 중…",
+    deleted: "임시 오디오와 녹음 초안을 삭제했습니다.",
+    deleteFailed: "녹음을 삭제하지 못했습니다.",
+    deletePartial: "녹음 초안은 삭제했지만 임시 오디오 삭제를 확인하지 못했습니다.",
+    deleteUncertain:
+      "삭제 결과를 확인할 수 없습니다. 다시 시도하기 전에 녹음 상태를 새로고침하세요. 자동 재시도는 하지 않았습니다.",
+    refreshStatus: "상태 새로고침",
+    statusUncertain: "녹음 상태를 읽지 못했습니다.",
+    captureIncomplete:
+      "마지막 오디오가 녹음 한도를 초과해 녹음을 마무리하지 못했습니다. 미완성 초안을 삭제하고 다시 시도하세요.",
+    durationUnknown:
+      "파일의 재생 시간을 확인할 수 없습니다. 업로드를 마무리하기 전에 서버에서 확인합니다.",
+    dismissWarning:
+      "서버에서 삭제되었는지 확인할 수 없습니다. 이 탭에서 기록만 지우면 서버에 초안과 오디오가 남아 있어도 다시 열지 못할 수 있습니다.",
+    dismissReference: "이 탭에서 기록만 지우기",
+    dismissFailed: "이 탭에서 녹음 기록을 지우지 못했습니다.",
+    recoveryNotice:
+      "이 문서의 녹음 초안을 찾았습니다. 마이크는 꺼져 있으며 자동으로 다시 시작되지 않습니다. 업로드된 오디오가 유효하면 마무리하거나 지금 삭제할 수 있습니다.",
+    finalizeRecovery: "녹음 마무리",
+    stopReasonDuration: "{{minutes}}분 제한을 넘지 않도록 녹음을 미리 중지했습니다.",
+    stopReasonSize: "{{mib}} MiB 제한을 넘지 않도록 녹음을 미리 중지했습니다.",
+    stopReasonBackpressure:
+      "업로드가 지연되어 녹음을 중지했습니다. 이 탭을 열어 두거나 더 빠른 연결을 사용하세요.",
+    micEnded: "마이크 접근이 종료되어 녹음을 중지했습니다.",
+    partUncertain:
+      "오디오 파트 결과를 확인할 수 없습니다. 다시 시도하기 전에 녹음 상태를 새로고침하세요. 자동 재시도는 하지 않았습니다.",
+    createUncertain:
+      "녹음 초안 생성 결과를 확인할 수 없습니다. 다시 시도하기 전에 문서를 확인하세요. 자동 재시도는 하지 않았습니다.",
+    finalizeUncertain:
+      "녹음 마무리 결과를 확인할 수 없습니다. 다시 시도하기 전에 녹음 상태를 새로고침하세요. 자동 재시도는 하지 않았습니다.",
+    transcribeUncertain:
+      "전사 요청 결과를 확인할 수 없습니다. 다시 시도하기 전에 녹음 상태를 새로고침하세요. 자동 재시도는 하지 않았습니다.",
+    uploadRetry: "업로드 다시 시도",
+    fileUploadIncomplete:
+      "파일 업로드가 중단되었습니다. 파일을 다시 업로드하려면 먼저 미완성 초안을 삭제하세요.",
+    uploadFailed:
+      "일부 오디오 파트를 업로드하지 못했습니다. 이 탭에서 다시 시도하거나 초안을 삭제하세요.",
+    newNoteTitle: "회의 전사",
+    configInvalid: "회의 설정 항목을 확인하세요.",
+    keyInvalid: "공백 없이 512자 이하의 출력 가능한 ASCII API 키를 입력하세요.",
+    keyRequired: "회의 녹음을 켜려면 Deepgram API 키가 필요합니다.",
+    requestInvalid: "회의 요청이 올바르지 않습니다.",
+    formatInvalid:
+      "지원하지 않는 오디오 형식입니다. WebM/Opus, Ogg/Opus, MP4 또는 WAV를 사용하세요.",
+    consentRequired: "참석자 녹음에 대한 명시적 동의가 필요합니다.",
+    providerConsentRequired: "공급자 전송에 대한 명시적 동의가 필요합니다.",
+    partInvalid: "오디오 파트가 올바르지 않습니다.",
+    partTooLarge: "오디오 파트가 1 MiB 제한을 초과했습니다.",
+    tooLarge: "녹음이 40 MiB 제한을 초과했습니다.",
+    durationInvalid: "녹음 길이가 올바르지 않습니다.",
+    durationTooLong: "녹음이 120분 제한을 초과했습니다.",
+    durationUnverified: "오디오 길이를 확인할 수 없습니다.",
+    timeout: "회의 요청 시간이 초과되었습니다. 다시 시도하세요.",
+    notFound: "이 회의 녹음을 찾을 수 없거나 접근 범위 밖입니다.",
+    idempotencyConflict: "녹음 충돌을 해결할 수 없습니다. 다시 시작하세요.",
+    notUploading: "이 녹음은 더 이상 업로드를 받지 않습니다.",
+    notSealed: "녹음이 아직 봉인되지 않았습니다.",
+    notReady: "전사가 아직 준비되지 않았습니다.",
+    expired: "녹음 또는 전사 초안이 만료되었습니다.",
+    audioDeleted: "임시 오디오가 이미 삭제되었습니다.",
+    partsIncomplete: "일부 오디오 파트가 없습니다. 업로드를 다시 시도하거나 초안을 삭제하세요.",
+    partConflict: "오디오 파트가 이전 업로드와 충돌했습니다.",
+    recordingChanged: "업로드 중에 녹음이 변경되었습니다.",
+    integrityFailed: "녹음 무결성 검증에 실패했습니다.",
+    manifestMismatch: "녹음 매니페스트가 변경되었습니다. 새로고침 후 보내세요.",
+    configChanged: "보내기 전에 회의 설정이 변경되었습니다. 설정을 확인한 뒤 다시 시도하세요.",
+    retryConfirmationRequired:
+      "공급자가 이미 이 오디오를 받았을 수 있습니다. 명시적인 재시도 확인이 필요합니다.",
+    revisionConflictError: "녹음 버전이 변경되었습니다. 새로고침 후 다시 시도하세요.",
+    labelInvalidError: "화자 라벨이 올바르지 않습니다.",
+    draftExpired: "전사 초안이 만료되었습니다.",
+    storageFailed: "임시 오디오 저장에 실패했습니다. 다시 시도하세요.",
+    busy: "회의 서비스가 바쁩니다. 잠시 후 다시 시도하세요.",
+    permissionDenied: "이 문서에서 회의 녹음을 사용할 권한이 없습니다.",
+    providerFailed: "전사 공급자가 실패했습니다. 문서에 추가되지 않았습니다.",
+    responseInvalid: "공급자가 올바르지 않은 전사 결과를 반환했습니다. 문서에 추가되지 않았습니다.",
+    failed: "회의 녹음에 실패했습니다. 다시 시도하세요.",
+    endpointBlocked: "공급자 엔드포인트가 네트워크 안전 규칙에 의해 차단되었습니다.",
+    collaborationRequired:
+      "공동 편집 문서에서는 회의 녹음을 사용할 수 없습니다. 로컬 문서를 사용하세요.",
+    noteUnavailable: "이 문서에서는 회의 녹음을 사용할 수 없습니다.",
+    unconfigured:
+      "회의 녹음이 켜져 있지만 설정되지 않았습니다. 워크스페이스 소유자에게 키 저장을 요청하세요.",
   },
   adoption: {
     sectionTitle: "파생 채택 미리보기",

@@ -538,6 +538,7 @@ def _apply_settings_update(c, scope, existing, parsed):
 def _recording_public(row):
     return {
         'id': str(row['id']),
+        'workspace_id': str(row['workspace_id']),
         'note_id': str(row['note_id']),
         'state': row['state'],
         'format': row['format'],
@@ -1011,6 +1012,8 @@ def register_meetings_api(app, current, write_guard):
             return {
                 'ok': True,
                 'id': str(updated['id']),
+                'workspace_id': str(recording['workspace_id']),
+                'note_id': str(recording['note_id']),
                 'state': updated['state'],
                 'audio_deleted': True,
                 'audio_present': False,
@@ -1031,7 +1034,11 @@ def register_meetings_api(app, current, write_guard):
             ).fetchone()
             if not deleted:
                 _fail(404, 'Meeting not found or outside permitted scope')
-            return {'ok': True, 'id': str(deleted['id'])}
+            return {
+                'ok': True, 'id': str(deleted['id']),
+                'workspace_id': str(recording['workspace_id']),
+                'note_id': str(recording['note_id']),
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -1302,7 +1309,7 @@ def _media_duration_ms(fmt, chunks, size):
         value = first if identifier else first & (255 >> width)
         value = (value << (8 * (width - 1))) | int.from_bytes(read(width - 1))
         if not identifier and value == (1 << (7 * width)) - 1:
-            return size - position
+            return None
         return value
 
     if fmt == 'wav':
@@ -1386,32 +1393,155 @@ def _media_duration_ms(fmt, chunks, size):
             else:
                 read(stop - position, skip=True)
     elif fmt == 'webm':
-        if ebml_int(True) != 0x1a45dfa3:
+        # Chrome streams unknown-sized Segment/Cluster elements. Bound traversal
+        # by parent ends and a fixed element budget. Never scan packet bytes for IDs.
+        budget = 1_000_000
+
+        def element(parent):
+            nonlocal budget
+            budget -= 1
+            if budget < 0 or position >= parent:
+                raise ValueError
+            tag, length = ebml_int(True), ebml_int()
+            if length is None and tag not in (0x18538067, 0x1f43b675):
+                raise ValueError
+            stop = parent if length is None else position + length
+            if not position <= stop <= parent:
+                raise ValueError
+            return tag, stop, length is None
+
+        def unsigned(stop):
+            if not 1 <= stop - position <= 8:
+                raise ValueError
+            return int.from_bytes(read(stop - position))
+
+        tag, end, _ = element(size)
+        if tag != 0x1a45dfa3:
             raise ValueError
-        read(ebml_int(), skip=True)
-        if ebml_int(True) != 0x18538067:
-            raise ValueError
-        length = ebml_int()
-        end = position + length
-        if end > size:
+        webm = False
+        while position < end:
+            tag, stop, _ = element(end)
+            if tag == 0x4282:
+                if webm or read(stop - position) != b'webm':
+                    raise ValueError
+                webm = True
+            else:
+                read(stop - position, skip=True)
+        tag, end, _ = element(size)
+        if tag != 0x18538067 or end != size:
             raise ValueError
         info = False
-        scale = 1000000
-        duration = None
-        for _ in range(4096):
-            tag, length = ebml_int(True), ebml_int()
-            if position + length > end:
-                raise ValueError
-            if not info and tag == 0x1549a966:
-                info, end = True, position + length
-            elif info and tag == 0x2ad7b1 and 1 <= length <= 8:
-                scale = int.from_bytes(read(length))
-            elif info and tag == 0x4489 and length in (4, 8) and duration is None:
-                duration = struct.unpack('>f' if length == 4 else '>d', read(length))[0]
+        scale = duration = track = None
+        cluster_end = group_end = timestamp = None
+        streaming = have_block = group_block = False
+        last = -1
+        measured_ns = 0
+        while position < end:
+            if position == group_end:
+                if not group_block:
+                    raise ValueError
+                group_end = None
+            if position == cluster_end:
+                if not have_block:
+                    raise ValueError
+                cluster_end = None
+            tag, stop, unknown = element(group_end or cluster_end or end)
+            if tag == 0x1549a966 and cluster_end is None:
+                if info:
+                    raise ValueError
+                info = True
+                while position < stop:
+                    field, limit, _ = element(stop)
+                    if field == 0x2ad7b1:
+                        if scale is not None:
+                            raise ValueError
+                        scale = unsigned(limit)
+                        if not scale:
+                            raise ValueError
+                    elif field == 0x4489:
+                        width = limit - position
+                        if duration is not None or width not in (4, 8):
+                            raise ValueError
+                        duration = struct.unpack('>f' if width == 4 else '>d', read(width))[0]
+                    else:
+                        read(limit - position, skip=True)
+                scale = scale or 1000000
+                if duration is not None:
+                    if not math.isfinite(duration) or duration <= 0:
+                        raise ValueError
+                    return math.ceil(duration * scale / 1000000)
+            elif tag == 0x1654ae6b and cluster_end is None:
+                # Only the single unlaced Opus audio track emitted by MediaRecorder.
+                entry, limit, _ = element(stop)
+                if track is not None or entry != 0xae or limit != stop:
+                    raise ValueError
+                audio = opus = False
+                while position < stop:
+                    field, limit, _ = element(stop)
+                    if field == 0xd7:
+                        if track is not None:
+                            raise ValueError
+                        track = unsigned(limit)
+                    elif field == 0x83:
+                        audio = unsigned(limit) == 2
+                    elif field == 0x86:
+                        opus = read(limit - position) == b'A_OPUS'
+                    else:
+                        read(limit - position, skip=True)
+                if not track or not audio or not opus:
+                    raise ValueError
+            elif tag == 0x1f43b675:
+                if not webm or not info or not track or group_end is not None:
+                    raise ValueError
+                if cluster_end is not None and (not streaming or not have_block):
+                    raise ValueError
+                cluster_end, streaming = stop, unknown
+                timestamp, have_block = None, False
+            elif tag == 0xe7 and cluster_end is not None and group_end is None:
+                if timestamp is not None:
+                    raise ValueError
+                timestamp = unsigned(stop)
+            elif tag == 0xa0 and cluster_end is not None and group_end is None:
+                group_end, group_block = stop, False
+            elif tag in (0xa3, 0xa1):
+                if (timestamp is None or cluster_end is None
+                        or (tag == 0xa1) != (group_end is not None)
+                        or (group_end is not None and group_block)):
+                    raise ValueError
+                if ebml_int() != track or stop - position < 4:
+                    raise ValueError
+                relative, flags, toc = struct.unpack('>hBB', read(4))
+                ticks = timestamp + relative
+                if flags & (0x76 if tag == 0xa3 else 0xf7) or ticks < 0 or ticks <= last:
+                    raise ValueError
+                # RFC 6716 §3.1: include the final packet, not just its start.
+                config, code = toc >> 3, toc & 3
+                if config >= 16:
+                    frame_us = 2500 << (config & 3)
+                elif config >= 12:
+                    frame_us = 10000 << (config & 1)
+                else:
+                    frame_us = (10000, 20000, 40000, 60000)[config & 3]
+                if code == 3 and position == stop:
+                    raise ValueError
+                frames = (read(1)[0] & 63) if code == 3 else (1 if code == 0 else 2)
+                if not frames or frames * frame_us > 120000 or position >= stop:
+                    raise ValueError
+                last = ticks
+                measured_ns = max(measured_ns, ticks * scale + frames * frame_us * 1000)
+                if measured_ns > 2**63 - 1:
+                    raise ValueError
+                have_block = True
+                group_block = group_end is not None
+                read(stop - position, skip=True)
+            elif tag in (0xec, 0xbf) or (group_end is not None and tag in (0x9b, 0x75a2)):
+                read(stop - position, skip=True)
+            elif cluster_end is None and tag in (0x114d9b74, 0x1254c367):
+                read(stop - position, skip=True)
             else:
-                read(length, skip=True)
-            if position == end and info and duration is not None:
-                return math.ceil(duration * scale / 1000000)
+                raise ValueError
+        if have_block and (group_end is None or group_block) and measured_ns:
+            return (measured_ns + 999999) // 1000000
     raise ValueError
 
 
@@ -1751,6 +1881,8 @@ def _patch_labels(scope, mid, revision, labels):
         ).fetchone()
         return {
             'id': str(recording['id']),
+            'workspace_id': str(recording['workspace_id']),
+            'note_id': str(recording['note_id']),
             'revision': int(updated['revision']),
             'speaker_labels': updated['speaker_labels'],
         }

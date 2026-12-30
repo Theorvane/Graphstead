@@ -1496,6 +1496,8 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
             json={'revision': revision, 'labels': {'0': '민지'}},
         )
         self.assertEqual(renamed.status_code, 200, renamed.text)
+        self.assertEqual(renamed.json()['workspace_id'], str(DEFAULT))
+        self.assertEqual(renamed.json()['note_id'], str(self.nid))
         self.assertEqual(renamed.json()['revision'], revision + 1)
         self.assertEqual(renamed.json()['speaker_labels'], {'0': '민지', '1': 'Speaker 2'})
         stale = self.editor_client.patch(
@@ -2205,6 +2207,61 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertTrue(self.upload_part(rid, 0, body).json()['duplicate'])
         self.assertEqual(self.finalize(rid).status_code, 200)
 
+    def test_chrome_streaming_webm_duration(self):
+        # Chrome 159 fake-device capture through the second complete SimpleBlock.
+        prefix = bytes.fromhex(
+            '1a45dfa39f4286810142f7810142f2810442f381084282847765626d4287810442858102'
+            '1853806701ffffffffffffff1549a966992ad7b1830f42404d80864368726f6d65'
+            '5741864368726f6d651654ae6bbfaebdd7810173c5879fc48fbc0c237c83810286'
+            '86415f4f50555363a2934f707573486561640101000080bb0000000000e18db584'
+            '473b80009f8101626481201f43b67501ffffffffffffff'
+        )
+        blocks = bytes.fromhex('e78100 a38c81000080fb03fffefffefffe a38c81003c80fb03fffefffefffe')
+
+        def measure(data):
+            return meetings_api._media_duration_ms(
+                'webm', (data[i:i + 3] for i in range(0, len(data), 3)), len(data),
+            )
+
+        self.assertEqual(measure(prefix + blocks), 120)
+        custom = prefix.replace(bytes.fromhex('0f4240'), bytes.fromhex('1e8480'))
+        self.assertEqual(measure(custom + blocks), 180)
+        # A full-size stream is consumed one bounded chunk at a time.
+        size = 40 * 1024 * 1024
+        padding = size - len(prefix) - len(blocks) - 5
+        head = prefix + blocks + b'\xec' + (0x10000000 | padding).to_bytes(4)
+        def chunks():
+            yield head
+            for start in range(0, padding, 65536):
+                yield bytes(min(65536, padding - start))
+        self.assertEqual(meetings_api._media_duration_ms('webm', chunks(), size), 120)
+        group = bytes.fromhex('e78164 a091 a18c81fff600fb03fffefffefffe 9b813c')
+        self.assertEqual(measure(prefix + group), 150)
+        self.assertEqual(measure(prefix + blocks + prefix[-12:] + group), 150)
+        for invalid in (
+            b'garbage', prefix, prefix + blocks[:-1], prefix + group[:-2],
+            prefix + blocks + b'\x00', prefix + group.replace(b'\x64', b'\x01'),
+            prefix + bytes.fromhex('e788ffffffffffffffff') + blocks[3:],
+            prefix.replace(b'webm', b'fake') + blocks,
+            prefix + bytes.fromhex('e78100 a3ff'), prefix + blocks + bytes.fromhex('a080'),
+            prefix + blocks[:-2], self.audio_part(duration_ms=0),
+        ):
+            with self.assertRaises(ValueError):
+                measure(invalid)
+        self.enable_meetings()
+        for ticks, expected in ((7199940, 200), (7199941, 413)):
+            data = prefix + bytes.fromhex('e784') + struct.pack('>I', ticks) + blocks[3:17]
+            draft = self.create_ok()
+            rid = draft['id']
+            self.assertEqual(draft['workspace_id'], str(DEFAULT))
+            self.assertIsNone(draft['manifest_sha256'])
+            self.assertEqual(self.upload_part(rid, 0, data).status_code, 200)
+            self.assertIsNone(self.editor_client.get(f'/api/meetings/{rid}').json()['manifest_sha256'])
+            result = self.finalize(rid, duration_ms=1)
+            self.assertEqual(result.status_code, expected)
+            if expected == 200:
+                self.assertEqual(result.json()['duration_ms'], 7200000)
+
     def test_duration_probes_cross_part_headers_and_fail_closed(self):
         self.enable_meetings()
         def box(name, payload):
@@ -2352,6 +2409,8 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertIsNotNone(self.recording_row(rid)['sending_started_at'])
         deleted = self.editor_client.delete(f'/api/meetings/{rid}/audio')
         self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.json()['workspace_id'], str(DEFAULT))
+        self.assertEqual(deleted.json()['note_id'], str(self.nid))
         self.assertEqual(deleted.json()['state'], 'cancelled')
         self.assertFalse(deleted.json()['audio_present'])
         after_delete = self.recording_row(rid)
@@ -2379,6 +2438,9 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         object_keys = {part['object_key'] for part in self.part_rows(rid2)}
         deleted = self.editor_client.delete(f'/api/meetings/{rid2}')
         self.assertEqual(deleted.status_code, 200, deleted.text)
+        self.assertEqual(deleted.json(), {
+            'ok': True, 'id': rid2, 'workspace_id': str(DEFAULT), 'note_id': str(self.nid),
+        })
         self.assertIsNone(self.editor_client.get(f'/api/meetings/{rid2}').json().get('id'))
         self.assertIsNone(self.recording_row(rid2))
         self.assertEqual(self.part_rows(rid2), [])

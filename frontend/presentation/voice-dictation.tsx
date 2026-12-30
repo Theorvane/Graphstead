@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import type { VoiceAvailability, VoiceTranscript, WikiClient } from "../contracts/wiki";
+import type {
+  MeetingPreflight,
+  VoiceAvailability,
+  VoiceTranscript,
+  WikiClient,
+} from "../contracts/wiki";
+import { MeetingRecording } from "./meeting-recording";
 
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 const MAX_DURATION_MS = 120000;
@@ -128,6 +134,80 @@ function formatDuration(ms: number): string {
   return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function normalizeMeetingPreflight(value: unknown): MeetingPreflight | null {
+  if (!isRecord(value)) return null;
+  if (
+    typeof value.enabled !== "boolean" ||
+    typeof value.ready !== "boolean" ||
+    typeof value.provider !== "string" ||
+    typeof value.recipient !== "string" ||
+    typeof value.language !== "string" ||
+    typeof value.supports_diarization !== "boolean" ||
+    typeof value.diarization_default !== "boolean" ||
+    !Array.isArray(value.formats) ||
+    !finiteNumber(value.max_duration_ms) ||
+    !finiteNumber(value.max_bytes) ||
+    !finiteNumber(value.max_part_bytes) ||
+    !finiteNumber(value.max_parts) ||
+    !finiteNumber(value.audio_expiry_hours) ||
+    !finiteNumber(value.draft_expiry_days) ||
+    !finiteNumber(value.consent_version)
+  ) {
+    return null;
+  }
+  const formats = value.formats.filter(
+    (item): item is "webm" | "ogg" | "mp4" | "wav" =>
+      item === "webm" || item === "ogg" || item === "mp4" || item === "wav",
+  );
+  if (formats.length === 0) return null;
+  const limits = isRecord(value.limits) ? value.limits : {};
+  const maxDuration = finiteNumber(limits.max_duration_ms)
+    ? limits.max_duration_ms
+    : value.max_duration_ms;
+  const maxBytes = finiteNumber(limits.max_bytes) ? limits.max_bytes : value.max_bytes;
+  const partMax = finiteNumber(limits.part_max_bytes)
+    ? limits.part_max_bytes
+    : value.max_part_bytes;
+  const maxParts = finiteNumber(limits.max_parts) ? limits.max_parts : value.max_parts;
+  return {
+    enabled: value.enabled,
+    ready: value.ready,
+    config_version:
+      value.config_version === null || finiteNumber(value.config_version)
+        ? (value.config_version as number | null)
+        : null,
+    provider: value.provider,
+    language: value.language,
+    recipient: value.recipient,
+    supports_diarization: value.supports_diarization,
+    diarization_default: value.diarization_default,
+    formats,
+    max_duration_ms: value.max_duration_ms,
+    max_bytes: value.max_bytes,
+    max_part_bytes: value.max_part_bytes,
+    max_parts: value.max_parts,
+    limits: {
+      max_bytes: maxBytes,
+      max_duration_ms: maxDuration,
+      part_max_bytes: partMax,
+      max_parts: maxParts,
+    },
+    retention: typeof value.retention === "string" ? value.retention : "delete_on_commit",
+    audio_expiry_hours: value.audio_expiry_hours,
+    draft_expiry_days: value.draft_expiry_days,
+    consent_version: value.consent_version,
+    note_id: typeof value.note_id === "string" ? value.note_id : "",
+  };
+}
+
 export function VoiceDictation({
   api,
   noteId,
@@ -140,6 +220,8 @@ export function VoiceDictation({
   navigationPending = false,
   onInsert,
   onNotify,
+  principalId,
+  meetingAccessDenied,
 }: {
   api: WikiClient;
   noteId: string | null;
@@ -152,8 +234,17 @@ export function VoiceDictation({
   navigationPending?: boolean;
   onInsert: (text: string, originEpoch: number) => boolean;
   onNotify: (msg: string) => void;
+  principalId: string | null;
+  meetingAccessDenied: boolean;
 }) {
   const { t } = useTranslation();
+  const [audioMode, setAudioMode] = useState<"dictation" | "meeting">("dictation");
+  const [meetingPreflight, setMeetingPreflight] = useState<MeetingPreflight | null>(null);
+  const [meetingPreflightStatus, setMeetingPreflightStatus] = useState<
+    "idle" | "loading" | "ready" | "blocked" | "error"
+  >("idle");
+  const [meetingPreflightCode, setMeetingPreflightCode] = useState("");
+  const meetingPreflightGenRef = useRef(0);
   const [availability, setAvailability] = useState<VoiceAvailability | null>(null);
   const [preflightStatus, setPreflightStatus] = useState<
     "idle" | "loading" | "ready" | "blocked" | "error"
@@ -389,6 +480,71 @@ export function VoiceDictation({
       controller.abort();
     };
   }, [api, contextEpoch, disabled, navigationPending, noteId, workspaceId]);
+
+  useEffect(() => {
+    meetingPreflightGenRef.current++;
+    const gen = meetingPreflightGenRef.current;
+    const controller = new AbortController();
+    setMeetingPreflight(null);
+    setMeetingPreflightCode("");
+    if (disabled || !noteId || !workspaceId) {
+      setMeetingPreflightStatus(disabled ? "blocked" : "idle");
+      return () => {
+        controller.abort();
+        meetingPreflightGenRef.current++;
+      };
+    }
+    setMeetingPreflightStatus("loading");
+    void api<MeetingPreflight>(`/notes/${encodeURIComponent(noteId)}/meetings/preflight`, {
+      signal: controller.signal,
+    })
+      .then((raw) => {
+        if (gen !== meetingPreflightGenRef.current || !mountedRef.current) return;
+        const next = normalizeMeetingPreflight(raw);
+        if (!next || next.note_id !== noteId) {
+          setMeetingPreflightStatus("error");
+          setMeetingPreflightCode("preflight_error");
+          return;
+        }
+        setMeetingPreflight(next);
+        if (next.enabled && next.ready) {
+          setMeetingPreflightStatus("ready");
+        } else if (!next.enabled) {
+          setMeetingPreflightStatus("blocked");
+          setMeetingPreflightCode("meetings_disabled_workspace");
+        } else {
+          setMeetingPreflightStatus("blocked");
+          setMeetingPreflightCode("meetings_unconfigured");
+        }
+      })
+      .catch((err: unknown) => {
+        if (gen !== meetingPreflightGenRef.current || !mountedRef.current || isAbortError(err)) {
+          return;
+        }
+        const detail = errorCodeOf(err);
+        const status = apiStatus(err);
+        if (status === 404 && detail === "meetings_disabled") {
+          setMeetingPreflightStatus("blocked");
+          setMeetingPreflightCode("meetings_disabled");
+        } else if (status === 409 && detail === "collaboration_required") {
+          setMeetingPreflightStatus("blocked");
+          setMeetingPreflightCode("collaboration_required");
+        } else if (status === 403) {
+          setMeetingPreflightStatus("blocked");
+          setMeetingPreflightCode("forbidden");
+        } else if (status === 404) {
+          setMeetingPreflightStatus("error");
+          setMeetingPreflightCode("note_unavailable");
+        } else {
+          setMeetingPreflightStatus("error");
+          setMeetingPreflightCode("preflight_error");
+        }
+      });
+    return () => {
+      controller.abort();
+      meetingPreflightGenRef.current++;
+    };
+  }, [api, noteId, workspaceId, disabled, refreshToken, contextEpoch]);
 
   async function startRecording() {
     if (navigationPendingRef.current || disabledRef.current || !noteId || !workspaceId) return;
@@ -783,6 +939,7 @@ export function VoiceDictation({
   const canUpload = ready && phase === "idle" && !navigationPending;
   const displayErrorCode = KNOWN_ERROR_CODES.has(errorCode) ? errorCode : "voice_failed";
 
+  const quickBusy = phase === "requesting" || phase === "recording" || phase === "sending";
   return (
     <section
       ref={rootRef}
@@ -792,170 +949,216 @@ export function VoiceDictation({
       data-voice-phase={phase}
       data-voice-status={disabled ? "disabled" : preflightStatus}
       data-voice-disabled={disabled ? "true" : undefined}
+      data-audio-mode={audioMode}
     >
       <div className="voice-dictation-head">
         <b>{t("voice.label")}</b>
-        {phase === "recording" && (
+        {audioMode === "dictation" && phase === "recording" && (
           <span className="voice-timer" role="timer" aria-label={t("voice.timerLabel")}>
             {formatDuration(elapsedMs)}
           </span>
         )}
       </div>
-      {disabled && (
-        <p className="voice-status" role="status">
-          {disabledReason || t("voice.disabled")}
-        </p>
-      )}
-      {!disabled && !noteId && (
-        <p className="voice-status" role="status">
-          {t("voice.saveFirst")}
-        </p>
-      )}
-      {active && preflightStatus === "loading" && (
-        <p className="voice-status" role="status">
-          {t("voice.checking")}
-        </p>
-      )}
-      {active && preflightStatus === "blocked" && availability && (
-        <p className="voice-status" role="status">
-          {!availability.enabled ? t("voice.disabled") : t("voice.unconfigured")}
-        </p>
-      )}
-      {active && preflightStatus === "ready" && phase === "idle" && !recorderMime && (
-        <p className="voice-note is-warning" role="status">
-          {t("voice.unsupported")}
-        </p>
-      )}
-      {active && preflightStatus === "ready" && phase === "idle" && (
-        <p className="voice-consent" role="note">
-          {t("voice.consent")}
-        </p>
-      )}
-      {phase === "requesting" && (
-        <p className="voice-status" role="status">
-          {t("voice.requestingMic")}
-        </p>
-      )}
-      {phase === "recording" && (
-        <p className="voice-status" role="status">
-          {t("voice.recording")}
-        </p>
-      )}
-      {phase === "recorded" && blob && (
-        <p className="voice-status" role="status">
-          {durationMs > 0
-            ? t("voice.readyToSend", {
-                seconds: (durationMs / 1000).toFixed(1),
-                kb: Math.max(1, Math.ceil(blob.size / 1024)),
-              })
-            : t("voice.readyToSendUpload", {
-                kb: Math.max(1, Math.ceil(blob.size / 1024)),
-              })}
-        </p>
-      )}
-      {phase === "sending" && (
-        <p className="voice-status" role="status">
-          {t("voice.sending")}
-        </p>
-      )}
-      {phase === "transcribed" && (
-        <div className="voice-transcript">
-          <p className="vh" role="status" aria-live="polite" data-voice-preview-announcement="">
-            {t("voice.previewReady")}
-          </p>
-          <p className="voice-transcript-note">{t("voice.transcriptReady")}</p>
-          <p className="voice-transcript-text" data-voice-transcript="">
-            {transcript}
-          </p>
-        </div>
-      )}
-      {error && (
-        <p className="voice-error" role="alert" data-voice-error-code={displayErrorCode}>
-          {error}
-        </p>
-      )}
-      <div className="voice-actions">
-        {phase === "idle" && (
-          <>
-            <button
-              type="button"
-              className="btn pri voice-record-btn"
-              disabled={!canRecord}
-              aria-label={t("voice.record")}
-              onClick={() => void startRecording()}
-            >
-              {t("voice.record")}
-            </button>
-            {ready && (
-              <label
-                className={"btn line voice-upload-btn" + (navigationPending ? " is-disabled" : "")}
-                aria-disabled={navigationPending || undefined}
-              >
-                <span>{t("voice.upload")}</span>
-                <input
-                  ref={fileInputRef}
-                  className="vh"
-                  type="file"
-                  accept=".webm,.ogg,.mp4,.wav,audio/webm,audio/ogg,audio/mp4,audio/wav"
-                  aria-label={t("voice.upload")}
-                  disabled={!canUpload}
-                  onChange={onFileChange}
-                />
-              </label>
-            )}
-          </>
-        )}
-        {phase === "requesting" && (
-          <button type="button" className="btn line" onClick={cancelAll}>
-            {t("voice.cancel")}
-          </button>
-        )}
-        {phase === "recording" && (
-          <>
-            <button type="button" className="btn pri" onClick={() => stopRecorder()}>
-              {t("voice.stop")}
-            </button>
-            <button type="button" className="btn line" onClick={cancelAll}>
-              {t("voice.cancel")}
-            </button>
-          </>
-        )}
-        {phase === "recorded" && (
-          <>
-            <button
-              type="button"
-              className="btn pri"
-              disabled={preflightStatus !== "ready" || navigationPending}
-              onClick={() => void sendAudio()}
-            >
-              {t("voice.send")}
-            </button>
-            <button type="button" className="btn line" onClick={cancelAll}>
-              {t("voice.cancel")}
-            </button>
-          </>
-        )}
-        {phase === "sending" && (
-          <button type="button" className="btn line" onClick={cancelAll}>
-            {t("voice.cancel")}
-          </button>
-        )}
-        {phase === "transcribed" && (
-          <>
-            <button
-              type="button"
-              className="btn pri"
-              disabled={!transcript.trim()}
-              onClick={appendTranscript}
-            >
-              {t("voice.append")}
-            </button>
-            <button type="button" className="btn line" onClick={cancelAll}>
-              {t("voice.cancel")}
-            </button>
-          </>
-        )}
+      <div className="voice-mode-tabs" role="group" aria-label={t("meeting.modeTabLabel")}>
+        <button
+          type="button"
+          className="voice-mode-tab"
+          aria-pressed={audioMode === "dictation"}
+          data-audio-mode-tab="dictation"
+          onClick={() => setAudioMode("dictation")}
+        >
+          {t("meeting.tabDictation")}
+        </button>
+        <button
+          type="button"
+          className="voice-mode-tab"
+          aria-pressed={audioMode === "meeting"}
+          data-audio-mode-tab="meeting"
+          disabled={quickBusy}
+          onClick={() => setAudioMode("meeting")}
+        >
+          {t("meeting.tabMeeting")}
+        </button>
       </div>
+      {audioMode === "meeting" ? (
+        <MeetingRecording
+          api={api}
+          noteId={noteId}
+          workspaceId={workspaceId}
+          disabled={disabled}
+          disabledReason={disabledReason}
+          refreshToken={refreshToken}
+          contextEpoch={contextEpoch}
+          invalidationToken={invalidationToken}
+          navigationPending={navigationPending}
+          preflight={meetingPreflight}
+          preflightStatus={meetingPreflightStatus}
+          preflightCode={meetingPreflightCode}
+          principalId={principalId}
+          accessDenied={meetingAccessDenied}
+        />
+      ) : null}
+      {audioMode === "dictation" ? (
+        <>
+          {disabled && (
+            <p className="voice-status" role="status">
+              {disabledReason || t("voice.disabled")}
+            </p>
+          )}
+          {!disabled && !noteId && (
+            <p className="voice-status" role="status">
+              {t("voice.saveFirst")}
+            </p>
+          )}
+          {active && preflightStatus === "loading" && (
+            <p className="voice-status" role="status">
+              {t("voice.checking")}
+            </p>
+          )}
+          {active && preflightStatus === "blocked" && availability && (
+            <p className="voice-status" role="status">
+              {!availability.enabled ? t("voice.disabled") : t("voice.unconfigured")}
+            </p>
+          )}
+          {active && preflightStatus === "ready" && phase === "idle" && !recorderMime && (
+            <p className="voice-note is-warning" role="status">
+              {t("voice.unsupported")}
+            </p>
+          )}
+          {active && preflightStatus === "ready" && phase === "idle" && (
+            <p className="voice-consent" role="note">
+              {t("voice.consent")}
+            </p>
+          )}
+          {phase === "requesting" && (
+            <p className="voice-status" role="status">
+              {t("voice.requestingMic")}
+            </p>
+          )}
+          {phase === "recording" && (
+            <p className="voice-status" role="status">
+              {t("voice.recording")}
+            </p>
+          )}
+          {phase === "recorded" && blob && (
+            <p className="voice-status" role="status">
+              {durationMs > 0
+                ? t("voice.readyToSend", {
+                    seconds: (durationMs / 1000).toFixed(1),
+                    kb: Math.max(1, Math.ceil(blob.size / 1024)),
+                  })
+                : t("voice.readyToSendUpload", {
+                    kb: Math.max(1, Math.ceil(blob.size / 1024)),
+                  })}
+            </p>
+          )}
+          {phase === "sending" && (
+            <p className="voice-status" role="status">
+              {t("voice.sending")}
+            </p>
+          )}
+          {phase === "transcribed" && (
+            <div className="voice-transcript">
+              <p className="vh" role="status" aria-live="polite" data-voice-preview-announcement="">
+                {t("voice.previewReady")}
+              </p>
+              <p className="voice-transcript-note">{t("voice.transcriptReady")}</p>
+              <p className="voice-transcript-text" data-voice-transcript="">
+                {transcript}
+              </p>
+            </div>
+          )}
+          {error && (
+            <p className="voice-error" role="alert" data-voice-error-code={displayErrorCode}>
+              {error}
+            </p>
+          )}
+          <div className="voice-actions">
+            {phase === "idle" && (
+              <>
+                <button
+                  type="button"
+                  className="btn pri voice-record-btn"
+                  disabled={!canRecord}
+                  aria-label={t("voice.record")}
+                  onClick={() => void startRecording()}
+                >
+                  {t("voice.record")}
+                </button>
+                {ready && (
+                  <label
+                    className={
+                      "btn line voice-upload-btn" + (navigationPending ? " is-disabled" : "")
+                    }
+                    aria-disabled={navigationPending || undefined}
+                  >
+                    <span>{t("voice.upload")}</span>
+                    <input
+                      ref={fileInputRef}
+                      className="vh"
+                      type="file"
+                      accept=".webm,.ogg,.mp4,.wav,audio/webm,audio/ogg,audio/mp4,audio/wav"
+                      aria-label={t("voice.upload")}
+                      disabled={!canUpload}
+                      onChange={onFileChange}
+                    />
+                  </label>
+                )}
+              </>
+            )}
+            {phase === "requesting" && (
+              <button type="button" className="btn line" onClick={cancelAll}>
+                {t("voice.cancel")}
+              </button>
+            )}
+            {phase === "recording" && (
+              <>
+                <button type="button" className="btn pri" onClick={() => stopRecorder()}>
+                  {t("voice.stop")}
+                </button>
+                <button type="button" className="btn line" onClick={cancelAll}>
+                  {t("voice.cancel")}
+                </button>
+              </>
+            )}
+            {phase === "recorded" && (
+              <>
+                <button
+                  type="button"
+                  className="btn pri"
+                  disabled={preflightStatus !== "ready" || navigationPending}
+                  onClick={() => void sendAudio()}
+                >
+                  {t("voice.send")}
+                </button>
+                <button type="button" className="btn line" onClick={cancelAll}>
+                  {t("voice.cancel")}
+                </button>
+              </>
+            )}
+            {phase === "sending" && (
+              <button type="button" className="btn line" onClick={cancelAll}>
+                {t("voice.cancel")}
+              </button>
+            )}
+            {phase === "transcribed" && (
+              <>
+                <button
+                  type="button"
+                  className="btn pri"
+                  disabled={!transcript.trim()}
+                  onClick={appendTranscript}
+                >
+                  {t("voice.append")}
+                </button>
+                <button type="button" className="btn line" onClick={cancelAll}>
+                  {t("voice.cancel")}
+                </button>
+              </>
+            )}
+          </div>
+        </>
+      ) : null}
     </section>
   );
 }

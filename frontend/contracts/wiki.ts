@@ -788,6 +788,132 @@ export interface VoiceAvailability {
 export interface VoiceTranscript {
   text: string;
 }
+export interface MeetingSettings {
+  enabled: boolean;
+  provider: string;
+  language: string;
+  config_version: number | null;
+  api_key_present: boolean;
+  api_key_version: number | null;
+  api_key_readable: boolean;
+  needs_rotation: boolean;
+}
+export interface MeetingSettingsUpdate {
+  enabled: boolean;
+  api_key?: string;
+  clear_api_key?: boolean;
+}
+export type MeetingFormat = "webm" | "ogg" | "mp4" | "wav";
+export interface MeetingPreflight {
+  enabled: boolean;
+  ready: boolean;
+  config_version: number | null;
+  provider: string;
+  language: string;
+  recipient: string;
+  supports_diarization: boolean;
+  diarization_default: boolean;
+  formats: MeetingFormat[];
+  max_duration_ms: number;
+  max_bytes: number;
+  max_part_bytes: number;
+  max_parts: number;
+  limits: {
+    max_bytes: number;
+    max_duration_ms: number;
+    part_max_bytes: number;
+    max_parts: number;
+  };
+  retention: string;
+  audio_expiry_hours: number;
+  draft_expiry_days: number;
+  consent_version: number;
+  note_id: string;
+}
+export type MeetingState =
+  | "uploading"
+  | "sealed"
+  | "queued"
+  | "processing"
+  | "ready"
+  | "cancelled"
+  | "failed"
+  | "outcome_unknown"
+  | "expired";
+export interface MeetingRecording {
+  workspace_id: string;
+  id: string;
+  note_id: string;
+  state: MeetingState;
+  format: MeetingFormat;
+  diarize: boolean;
+  total_bytes: number;
+  duration_ms: number;
+  revision: number;
+  config_version: number;
+  consent_version: number;
+  manifest_sha256: string | null;
+  expires_at: string;
+  draft_expires_at: string;
+  error_code: string | null;
+  audio_present: boolean;
+}
+export interface MeetingTranscriptSegment {
+  speaker_id: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+export interface MeetingTranscript {
+  segments: MeetingTranscriptSegment[];
+  speaker_labels: Record<string, string>;
+  draft_expires_at: string;
+}
+export interface MeetingStatus extends MeetingRecording {
+  acknowledged_parts: number[];
+  acknowledged_ranges: number[][];
+  transcript: MeetingTranscript | null;
+}
+export interface MeetingPartAck {
+  ordinal: number;
+  bytes: number;
+  sha256: string;
+  acknowledged: boolean;
+  duplicate: boolean;
+}
+export interface MeetingCreateRequest {
+  format: MeetingFormat;
+  diarize: boolean;
+  participant_consent: true;
+  consent_version?: number;
+  idempotency_key?: string;
+}
+export interface MeetingTranscribeRequest {
+  manifest_sha256: string;
+  config_version: number;
+  provider_consent: true;
+  retry_uncertain?: boolean;
+}
+export interface MeetingLabelsUpdate {
+  revision: number;
+  labels: Record<string, string>;
+}
+export interface MeetingLabelsResult {
+  workspace_id: string;
+  note_id: string;
+  id: string;
+  revision: number;
+  speaker_labels: Record<string, string>;
+}
+export interface MeetingAudioDeleteResult {
+  ok: boolean;
+  workspace_id: string;
+  note_id: string;
+  id: string;
+  state: MeetingState;
+  audio_deleted: boolean;
+  audio_present: boolean;
+}
 export interface AwarenessSettings {
   opt_out: boolean;
   deployment_enabled: boolean;
@@ -974,6 +1100,50 @@ export interface WikiClient {
     path: `/notes/${string}/transcribe`,
     options: ClientOptions & { method: "POST"; body: Blob },
   ): Promise<VoiceTranscript>;
+  (
+    path: "/settings/meetings",
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<MeetingSettings>;
+  (
+    path: "/settings/meetings",
+    options: ClientOptions & { method: "PUT"; body: MeetingSettingsUpdate },
+  ): Promise<MeetingSettings>;
+  (
+    path: `/notes/${string}/meetings/preflight`,
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<MeetingPreflight>;
+  (
+    path: `/notes/${string}/meetings`,
+    options: ClientOptions & { method: "POST"; body: MeetingCreateRequest },
+  ): Promise<MeetingRecording>;
+  (
+    path: `/meetings/${string}/parts/${string}`,
+    options: ClientOptions & { method: "PUT"; body: Blob },
+  ): Promise<MeetingPartAck>;
+  (
+    path: `/meetings/${string}`,
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<MeetingStatus>;
+  (
+    path: `/meetings/${string}`,
+    options: ClientOptions & { method: "DELETE" },
+  ): Promise<{ ok: boolean; id: string; workspace_id: string; note_id: string }>;
+  (
+    path: `/meetings/${string}/finalize`,
+    options: ClientOptions & { method: "POST"; body: { duration_ms: number } },
+  ): Promise<MeetingRecording>;
+  (
+    path: `/meetings/${string}/transcribe`,
+    options: ClientOptions & { method: "POST"; body: MeetingTranscribeRequest },
+  ): Promise<MeetingRecording>;
+  (
+    path: `/meetings/${string}/labels`,
+    options: ClientOptions & { method: "PATCH"; body: MeetingLabelsUpdate },
+  ): Promise<MeetingLabelsResult>;
+  (
+    path: `/meetings/${string}/audio`,
+    options: ClientOptions & { method: "DELETE" },
+  ): Promise<MeetingAudioDeleteResult>;
   (
     path: "/session" | "/login" | "/signup" | "/setup/bootstrap" | "/setup/owner",
     options?: ClientOptions,
