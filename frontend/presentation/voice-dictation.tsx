@@ -1,0 +1,772 @@
+import React, { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import type { VoiceAvailability, VoiceTranscript, WikiClient } from "../contracts/wiki";
+
+const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
+const MAX_DURATION_MS = 120000;
+const AUDIO_TYPES = ["audio/webm", "audio/ogg", "audio/mp4", "audio/wav"];
+const RECORDER_MIMES = [
+  "audio/webm;codecs=opus",
+  "audio/webm",
+  "audio/ogg;codecs=opus",
+  "audio/ogg",
+  "audio/mp4",
+];
+
+const ERROR_KEYS: Record<string, string> = {
+  voice_configuration_invalid: "voice.configInvalid",
+  voice_base_url_invalid: "voice.baseUrlInvalid",
+  voice_model_invalid: "voice.modelInvalid",
+  voice_api_key_required: "voice.keyRequiredError",
+  voice_api_key_invalid: "voice.keyInvalidError",
+  voice_audio_invalid: "voice.audioInvalid",
+  voice_consent_required: "voice.consentRequired",
+  voice_disabled: "voice.disabled",
+  voice_unconfigured: "voice.unconfigured",
+  voice_config_changed: "voice.configChanged",
+  collaboration_required: "voice.collaborationRequired",
+  voice_too_large: "voice.tooLarge",
+  voice_format_invalid: "voice.formatInvalid",
+  voice_busy: "voice.busy",
+  voice_endpoint_blocked: "voice.endpointBlocked",
+  llm_credential_unreadable: "voice.credentialUnreadable",
+  llm_encryption_key_unavailable: "voice.encryptionKeyUnavailable",
+  voice_provider_failed: "voice.providerFailed",
+  voice_response_invalid: "voice.responseInvalid",
+  voice_timeout: "voice.timeout",
+  voice_failed: "voice.failed",
+};
+
+function apiStatus(err: unknown): number {
+  return err && typeof err === "object" && "status" in err
+    ? Number((err as { status?: unknown }).status) || 0
+    : 0;
+}
+
+function errorCodeOf(err: unknown): string {
+  const message = err instanceof Error ? err.message : "";
+  if (message) return message;
+  const status = apiStatus(err);
+  return status ? String(status) : "";
+}
+
+function isAbortError(err: unknown): boolean {
+  return Boolean(
+    err &&
+      typeof err === "object" &&
+      "name" in err &&
+      (err as { name?: unknown }).name === "AbortError",
+  );
+}
+
+function voiceErrorKey(err: unknown): string {
+  const code = errorCodeOf(err);
+  if (ERROR_KEYS[code]) return ERROR_KEYS[code];
+  const status = apiStatus(err);
+  if (status === 403) return "voice.permissionDenied";
+  if (status === 404) return "voice.noteUnavailable";
+  if (status === 413) return "voice.tooLarge";
+  if (status === 415) return "voice.formatInvalid";
+  if (status === 429) return "voice.busy";
+  if (status === 504) return "voice.timeout";
+  return "voice.failed";
+}
+
+function normalizeMime(value: string): string {
+  const base = value.split(";", 1)[0].trim().toLowerCase();
+  return AUDIO_TYPES.includes(base) ? base : "";
+}
+
+function pickRecorderMime(): string {
+  if (typeof window === "undefined" || !window.isSecureContext) return "";
+  if (
+    typeof MediaRecorder === "undefined" ||
+    typeof MediaRecorder.isTypeSupported !== "function" ||
+    !navigator.mediaDevices ||
+    typeof navigator.mediaDevices.getUserMedia !== "function"
+  ) {
+    return "";
+  }
+  for (const mime of RECORDER_MIMES) {
+    try {
+      if (MediaRecorder.isTypeSupported(mime)) return mime;
+    } catch {}
+  }
+  return "";
+}
+
+function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function VoiceDictation({
+  api,
+  noteId,
+  workspaceId,
+  disabled = false,
+  disabledReason,
+  refreshToken = 0,
+  onInsert,
+  onNotify,
+}: {
+  api: WikiClient;
+  noteId: string | null;
+  workspaceId: string | null;
+  disabled?: boolean;
+  disabledReason?: string;
+  refreshToken?: number;
+  onInsert: (text: string) => boolean;
+  onNotify: (msg: string) => void;
+}) {
+  const { t } = useTranslation();
+  const [availability, setAvailability] = useState<VoiceAvailability | null>(null);
+  const [preflightStatus, setPreflightStatus] = useState<
+    "idle" | "loading" | "ready" | "blocked" | "error"
+  >("idle");
+  const [phase, setPhase] = useState<
+    "idle" | "requesting" | "recording" | "recorded" | "sending" | "transcribed"
+  >("idle");
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const [durationMs, setDurationMs] = useState(0);
+  const [blob, setBlob] = useState<Blob | null>(null);
+  const [transcript, setTranscript] = useState("");
+  const [error, setError] = useState("");
+  const [errorCode, setErrorCode] = useState("");
+  const rootRef = useRef<HTMLElement | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef(true);
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
+  const noteIdRef = useRef(noteId);
+  noteIdRef.current = noteId;
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
+  const generationRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const timerRef = useRef<number | undefined>(undefined);
+  const autoStopRef = useRef<number | undefined>(undefined);
+  const chunksRef = useRef<Blob[]>([]);
+  const bytesRef = useRef(0);
+  const baseMimeRef = useRef("audio/webm");
+  const startedAtRef = useRef(0);
+
+  function clearTimers() {
+    if (timerRef.current !== undefined) {
+      window.clearInterval(timerRef.current);
+      timerRef.current = undefined;
+    }
+    if (autoStopRef.current !== undefined) {
+      window.clearTimeout(autoStopRef.current);
+      autoStopRef.current = undefined;
+    }
+  }
+
+  function stopStreamTracks() {
+    const stream = streamRef.current;
+    streamRef.current = null;
+    if (!stream) return;
+    for (const track of stream.getTracks()) {
+      try {
+        track.stop();
+      } catch {}
+    }
+  }
+
+  function detachRecorder(recorder: MediaRecorder | null) {
+    if (!recorder) return;
+    recorder.ondataavailable = null;
+    recorder.onstop = null;
+    recorder.onerror = null;
+  }
+
+  function teardownRecorder() {
+    clearTimers();
+    const recorder = recorderRef.current;
+    recorderRef.current = null;
+    detachRecorder(recorder);
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch {}
+    }
+    stopStreamTracks();
+    chunksRef.current = [];
+    bytesRef.current = 0;
+  }
+
+  function teardown() {
+    generationRef.current++;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    teardownRecorder();
+  }
+
+  function cancelAll() {
+    generationRef.current++;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    teardownRecorder();
+    setPhase("idle");
+    setBlob(null);
+    setTranscript("");
+    setDurationMs(0);
+    setElapsedMs(0);
+    setError("");
+    setErrorCode("");
+  }
+
+  function failRecording(code: string) {
+    generationRef.current++;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    const recorder = recorderRef.current;
+    recorderRef.current = null;
+    detachRecorder(recorder);
+    clearTimers();
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch {}
+    }
+    stopStreamTracks();
+    chunksRef.current = [];
+    bytesRef.current = 0;
+    setBlob(null);
+    setTranscript("");
+    setDurationMs(0);
+    setElapsedMs(0);
+    setPhase("idle");
+    setErrorCode(code);
+    setError(t((ERROR_KEYS[code] || voiceErrorKey({ message: code })) as never));
+  }
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      teardown();
+    };
+  }, []);
+
+  useEffect(() => {
+    teardown();
+    setPhase("idle");
+    setBlob(null);
+    setTranscript("");
+    setDurationMs(0);
+    setElapsedMs(0);
+    setError("");
+    setErrorCode("");
+    setAvailability(null);
+    if (disabled || !noteId || !workspaceId) {
+      setPreflightStatus(disabled ? "blocked" : "idle");
+      return;
+    }
+    const gen = ++generationRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setPreflightStatus("loading");
+    void api<VoiceAvailability>(`/notes/${encodeURIComponent(noteId)}/transcribe`, {
+      signal: controller.signal,
+    })
+      .then((next) => {
+        if (gen !== generationRef.current || !mountedRef.current) return;
+        abortRef.current = null;
+        setAvailability(next);
+        setPreflightStatus(next.enabled && next.ready ? "ready" : "blocked");
+      })
+      .catch((err: unknown) => {
+        if (gen !== generationRef.current || !mountedRef.current || isAbortError(err)) return;
+        abortRef.current = null;
+        setAvailability(null);
+        setPreflightStatus("error");
+        setErrorCode(errorCodeOf(err));
+        setError(t(voiceErrorKey(err) as never));
+      });
+    return () => {
+      controller.abort();
+    };
+  }, [api, noteId, workspaceId, disabled, refreshToken]);
+
+  async function startRecording() {
+    if (disabledRef.current || !noteId || !workspaceId) return;
+    if (preflightStatus !== "ready" || phase !== "idle" || !availability?.ready) return;
+    const candidate = pickRecorderMime();
+    if (!candidate) {
+      setErrorCode("voice_unsupported");
+      setError(t("voice.unsupported"));
+      return;
+    }
+    const baseMime = normalizeMime(candidate);
+    if (!baseMime) {
+      setErrorCode("voice_unsupported");
+      setError(t("voice.unsupported"));
+      return;
+    }
+    const gen = ++generationRef.current;
+    setError("");
+    setErrorCode("");
+    setBlob(null);
+    setTranscript("");
+    setDurationMs(0);
+    setElapsedMs(0);
+    setPhase("requesting");
+    baseMimeRef.current = baseMime;
+    startedAtRef.current = Date.now();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (
+        gen !== generationRef.current ||
+        !mountedRef.current ||
+        disabledRef.current ||
+        noteId !== noteIdRef.current ||
+        workspaceId !== workspaceIdRef.current
+      ) {
+        for (const track of stream.getTracks()) {
+          try {
+            track.stop();
+          } catch {}
+        }
+        return;
+      }
+      streamRef.current = stream;
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, { mimeType: candidate });
+      } catch {
+        stopStreamTracks();
+        setPhase("idle");
+        setErrorCode("voice_unsupported");
+        setError(t("voice.unsupported"));
+        return;
+      }
+      recorderRef.current = recorder;
+      chunksRef.current = [];
+      bytesRef.current = 0;
+      recorder.ondataavailable = (event: BlobEvent) => {
+        if (gen !== generationRef.current || !mountedRef.current) return;
+        const data = event.data;
+        if (!data || !data.size) return;
+        if (bytesRef.current + data.size > MAX_AUDIO_BYTES) {
+          failRecording("voice_too_large");
+          return;
+        }
+        chunksRef.current.push(data);
+        bytesRef.current += data.size;
+      };
+      recorder.onerror = () => {
+        if (gen === generationRef.current && mountedRef.current) failRecording("voice_failed");
+      };
+      recorder.onstop = () => {
+        if (gen !== generationRef.current || !mountedRef.current) return;
+        clearTimers();
+        if (recorderRef.current === recorder) recorderRef.current = null;
+        detachRecorder(recorder);
+        stopStreamTracks();
+        const total = chunksRef.current.reduce((sum, chunk) => sum + chunk.size, 0);
+        if (total > MAX_AUDIO_BYTES) {
+          failRecording("voice_too_large");
+          return;
+        }
+        if (!total) {
+          chunksRef.current = [];
+          bytesRef.current = 0;
+          setBlob(null);
+          setDurationMs(0);
+          setElapsedMs(0);
+          setPhase("idle");
+          setErrorCode("voice_audio_invalid");
+          setError(t("voice.audioInvalid"));
+          return;
+        }
+        const duration = Math.min(MAX_DURATION_MS, Math.max(1, Date.now() - startedAtRef.current));
+        const audio = new Blob(chunksRef.current, { type: baseMimeRef.current });
+        chunksRef.current = [];
+        bytesRef.current = 0;
+        setBlob(audio);
+        setDurationMs(duration);
+        setElapsedMs(duration);
+        setPhase("recorded");
+      };
+      recorder.start(250);
+      setPhase("recording");
+      setElapsedMs(0);
+      timerRef.current = window.setInterval(() => {
+        if (gen !== generationRef.current) return;
+        setElapsedMs(Math.min(MAX_DURATION_MS, Math.max(0, Date.now() - startedAtRef.current)));
+      }, 200);
+      autoStopRef.current = window.setTimeout(() => {
+        if (gen !== generationRef.current) return;
+        stopRecorder(gen);
+      }, MAX_DURATION_MS);
+    } catch (err) {
+      if (gen !== generationRef.current || !mountedRef.current) return;
+      const name = err && typeof err === "object" && "name" in err ? String(err.name) : "";
+      setPhase("idle");
+      setErrorCode(name || "voice_mic");
+      setError(
+        t(
+          (name === "NotAllowedError" ||
+          name === "PermissionDeniedError" ||
+          name === "SecurityError"
+            ? "voice.micDenied"
+            : name === "NotSupportedError"
+              ? "voice.unsupported"
+              : "voice.failed") as never,
+        ),
+      );
+    }
+  }
+
+  function stopRecorder(gen?: number) {
+    if (gen !== undefined && gen !== generationRef.current) return;
+    clearTimers();
+    const recorder = recorderRef.current;
+    if (recorder && recorder.state !== "inactive") {
+      try {
+        recorder.stop();
+      } catch {
+        stopStreamTracks();
+        chunksRef.current = [];
+        bytesRef.current = 0;
+        setBlob(null);
+        setDurationMs(0);
+        setElapsedMs(0);
+        setPhase("idle");
+        setErrorCode("voice_failed");
+        setError(t("voice.failed"));
+      }
+      return;
+    }
+    stopStreamTracks();
+    setPhase("idle");
+  }
+
+  async function sendAudio() {
+    if (disabledRef.current || !blob || phase !== "recorded" || !noteId || !workspaceId) return;
+    const note = noteId;
+    const workspace = workspaceId;
+    const audio = blob;
+    const gen = ++generationRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setPhase("sending");
+    setError("");
+    setErrorCode("");
+    try {
+      const fresh = await api<VoiceAvailability>(`/notes/${encodeURIComponent(note)}/transcribe`, {
+        signal: controller.signal,
+      });
+      if (
+        gen !== generationRef.current ||
+        !mountedRef.current ||
+        noteIdRef.current !== note ||
+        workspaceIdRef.current !== workspace ||
+        disabledRef.current
+      ) {
+        return;
+      }
+      setAvailability(fresh);
+      if (!fresh.enabled) {
+        setPreflightStatus("blocked");
+        setBlob(null);
+        setDurationMs(0);
+        setPhase("idle");
+        setErrorCode("voice_disabled");
+        setError(t("voice.disabled"));
+        return;
+      }
+      if (!fresh.ready || !fresh.config_version) {
+        setPreflightStatus("blocked");
+        setBlob(null);
+        setDurationMs(0);
+        setPhase("idle");
+        setErrorCode("voice_unconfigured");
+        setError(t("voice.unconfigured"));
+        return;
+      }
+      setPreflightStatus("ready");
+      const headers: Record<string, string> = {
+        "X-Voice-Consent": "1",
+        "X-Voice-Config": fresh.config_version,
+      };
+      if (durationMs > 0) {
+        headers["X-Voice-Duration-Ms"] = String(
+          Math.min(MAX_DURATION_MS, Math.max(1, Math.round(durationMs))),
+        );
+      }
+      const res = await api<VoiceTranscript>(`/notes/${encodeURIComponent(note)}/transcribe`, {
+        method: "POST",
+        headers,
+        body: audio,
+        signal: controller.signal,
+      });
+      if (gen !== generationRef.current || !mountedRef.current) return;
+      abortRef.current = null;
+      if (noteIdRef.current !== note || workspaceIdRef.current !== workspace) return;
+      const text = res && typeof res.text === "string" ? res.text : "";
+      if (!text.trim()) {
+        setBlob(null);
+        setDurationMs(0);
+        setPhase("idle");
+        setErrorCode("voice_response_invalid");
+        setError(t("voice.responseInvalid"));
+        return;
+      }
+      setBlob(null);
+      setDurationMs(0);
+      setTranscript(text);
+      setPhase("transcribed");
+    } catch (err) {
+      if (gen !== generationRef.current || !mountedRef.current || isAbortError(err)) return;
+      abortRef.current = null;
+      const code = errorCodeOf(err);
+      const status = apiStatus(err);
+      setErrorCode(code);
+      setError(t(voiceErrorKey(err) as never));
+      if (status === 413 || status === 415 || (status === 400 && code === "voice_audio_invalid")) {
+        setBlob(null);
+        setDurationMs(0);
+        setPhase("idle");
+        return;
+      }
+      if (
+        status === 409 &&
+        (code === "voice_disabled" ||
+          code === "voice_unconfigured" ||
+          code === "collaboration_required")
+      ) {
+        setPreflightStatus("blocked");
+        setAvailability(null);
+        setBlob(null);
+        setDurationMs(0);
+        setPhase("idle");
+        return;
+      }
+      setPhase("recorded");
+    }
+  }
+
+  function onFileChange(event: React.ChangeEvent<HTMLInputElement>) {
+    const file = event.target.files?.[0];
+    event.target.value = "";
+    if (!file || phase !== "idle" || disabledRef.current) return;
+    if (preflightStatus !== "ready" || !availability?.ready) return;
+    const mime = normalizeMime(file.type);
+    if (!mime) {
+      setErrorCode("voice_format_invalid");
+      setError(t("voice.formatInvalid"));
+      return;
+    }
+    if (file.size > MAX_AUDIO_BYTES) {
+      setErrorCode("voice_too_large");
+      setError(t("voice.tooLarge"));
+      return;
+    }
+    if (!file.size) {
+      setErrorCode("voice_audio_invalid");
+      setError(t("voice.audioInvalid"));
+      return;
+    }
+    setBlob(file.slice(0, file.size, mime));
+    setDurationMs(0);
+    setTranscript("");
+    setError("");
+    setErrorCode("");
+    setPhase("recorded");
+  }
+
+  function appendTranscript() {
+    if (phase !== "transcribed" || !transcript.trim()) return;
+    const ok = onInsert(transcript);
+    if (!ok) {
+      setErrorCode("voice_append_blocked");
+      setError(t("voice.appendBlocked"));
+      return;
+    }
+    onNotify(t("voice.appended"));
+    setTranscript("");
+    setError("");
+    setErrorCode("");
+    setPhase("idle");
+    rootRef.current?.focus({ preventScroll: true });
+  }
+
+  const active = !disabled && Boolean(noteId && workspaceId);
+  const ready =
+    active && preflightStatus === "ready" && availability?.enabled === true && availability.ready;
+  const recorderMime = pickRecorderMime();
+  const canRecord = ready && phase === "idle" && Boolean(recorderMime);
+  const canUpload = ready && phase === "idle";
+
+  return (
+    <section
+      ref={rootRef}
+      tabIndex={-1}
+      className="voice-dictation"
+      aria-label={t("voice.label")}
+      data-voice-phase={phase}
+      data-voice-status={disabled ? "disabled" : preflightStatus}
+      data-voice-disabled={disabled ? "true" : undefined}
+    >
+      <div className="voice-dictation-head">
+        <b>{t("voice.label")}</b>
+        {(phase === "recording" || phase === "requesting") && (
+          <span className="voice-timer" role="timer" aria-label={t("voice.timerLabel")}>
+            {formatDuration(elapsedMs)}
+          </span>
+        )}
+      </div>
+      {disabled && (
+        <p className="voice-status" role="status">
+          {disabledReason || t("voice.disabled")}
+        </p>
+      )}
+      {!disabled && !noteId && (
+        <p className="voice-status" role="status">
+          {t("voice.saveFirst")}
+        </p>
+      )}
+      {active && preflightStatus === "loading" && (
+        <p className="voice-status" role="status">
+          {t("voice.checking")}
+        </p>
+      )}
+      {active && preflightStatus === "blocked" && availability && (
+        <p className="voice-status" role="status">
+          {!availability.enabled ? t("voice.disabled") : t("voice.unconfigured")}
+        </p>
+      )}
+      {active && preflightStatus === "ready" && phase === "idle" && !recorderMime && (
+        <p className="voice-note is-warning" role="status">
+          {t("voice.unsupported")}
+        </p>
+      )}
+      {active && preflightStatus === "ready" && phase === "idle" && (
+        <p className="voice-consent" role="note">
+          {t("voice.consent")}
+        </p>
+      )}
+      {phase === "requesting" && (
+        <p className="voice-status" role="status">
+          {t("voice.requestingMic")}
+        </p>
+      )}
+      {phase === "recording" && (
+        <p className="voice-status" role="status">
+          {t("voice.recording")}
+        </p>
+      )}
+      {phase === "recorded" && blob && (
+        <p className="voice-status" role="status">
+          {t("voice.readyToSend", {
+            seconds: durationMs > 0 ? (durationMs / 1000).toFixed(1) : "0",
+            kb: Math.max(1, Math.ceil(blob.size / 1024)),
+          })}
+        </p>
+      )}
+      {phase === "sending" && (
+        <p className="voice-status" role="status">
+          {t("voice.sending")}
+        </p>
+      )}
+      {phase === "transcribed" && (
+        <div className="voice-transcript">
+          <p className="voice-transcript-note">{t("voice.transcriptReady")}</p>
+          <p className="voice-transcript-text" data-voice-transcript="">
+            {transcript}
+          </p>
+        </div>
+      )}
+      {error && (
+        <p className="voice-error" role="alert" data-voice-error-code={errorCode}>
+          {error}
+        </p>
+      )}
+      <div className="voice-actions">
+        {phase === "idle" && (
+          <>
+            <button
+              type="button"
+              className="btn pri voice-record-btn"
+              disabled={!canRecord}
+              aria-label={t("voice.record")}
+              onClick={() => void startRecording()}
+            >
+              {t("voice.record")}
+            </button>
+            {canUpload && (
+              <label className="btn line voice-upload-btn">
+                <span>{t("voice.upload")}</span>
+                <input
+                  ref={fileInputRef}
+                  className="vh"
+                  type="file"
+                  accept=".webm,.ogg,.mp4,.wav,audio/webm,audio/ogg,audio/mp4,audio/wav"
+                  aria-label={t("voice.upload")}
+                  disabled={!canUpload}
+                  onChange={onFileChange}
+                />
+              </label>
+            )}
+          </>
+        )}
+        {phase === "requesting" && (
+          <button type="button" className="btn line" onClick={cancelAll}>
+            {t("voice.cancel")}
+          </button>
+        )}
+        {phase === "recording" && (
+          <>
+            <button type="button" className="btn pri" onClick={() => stopRecorder()}>
+              {t("voice.stop")}
+            </button>
+            <button type="button" className="btn line" onClick={cancelAll}>
+              {t("voice.cancel")}
+            </button>
+          </>
+        )}
+        {phase === "recorded" && (
+          <>
+            <button
+              type="button"
+              className="btn pri"
+              disabled={preflightStatus !== "ready"}
+              onClick={() => void sendAudio()}
+            >
+              {t("voice.send")}
+            </button>
+            <button type="button" className="btn line" onClick={cancelAll}>
+              {t("voice.cancel")}
+            </button>
+          </>
+        )}
+        {phase === "sending" && (
+          <button type="button" className="btn line" onClick={cancelAll}>
+            {t("voice.cancel")}
+          </button>
+        )}
+        {phase === "transcribed" && (
+          <>
+            <button
+              type="button"
+              className="btn pri"
+              disabled={!transcript.trim()}
+              onClick={appendTranscript}
+            >
+              {t("voice.append")}
+            </button>
+            <button type="button" className="btn line" onClick={cancelAll}>
+              {t("voice.cancel")}
+            </button>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}

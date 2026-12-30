@@ -88,6 +88,8 @@ import { useNavigation } from "./use-navigation";
 import { NavigationSettingsSection } from "./navigation-settings";
 import { SettingsSearch } from "./settings-search";
 import { EmbeddingSettingsSection } from "./embedding-settings";
+import { VoiceSettingsSection } from "./voice-settings";
+import { VoiceDictation } from "./voice-dictation";
 import { AwarenessSettingsSection } from "./awareness-settings";
 import { MAX_PINNED_NOTES, RECENT_PREVIEW_COUNT } from "../domain/navigation";
 import {
@@ -492,6 +494,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [sheet, setSheet] = useState(false),
     [searchOpen, setSearchOpen] = useState(false),
     [agentSettingsVersion, setAgentSettingsVersion] = useState(0),
+    [voiceSettingsVersion, setVoiceSettingsVersion] = useState(0),
     [settingsOpen, setSettingsOpen] = useState(false),
     [query, setQuery] = useState(""),
     [searchMode, setSearchMode] = useState<SearchMode>("hybrid"),
@@ -2746,6 +2749,23 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         )
       : Boolean(note) && canEditWorkspace);
   canEditNoteRef.current = canEditNote;
+  const voiceIsShared = Boolean(
+    note?.id &&
+      (sharedNotes.some((item) => item.id === note.id) ||
+        (note.workspace_id && workspaceId && note.workspace_id !== workspaceId)),
+  );
+  const voiceDisabled = !note?.id || conflict || saving || !canEditNote || voiceIsShared;
+  const voiceDisabledReason = !note?.id
+    ? t("voice.saveFirst")
+    : conflict
+      ? t("voice.conflictBlocked")
+      : saving
+        ? t("voice.savingBlocked")
+        : voiceIsShared
+          ? t("voice.sharedBlocked")
+          : !canEditNote
+            ? t("voice.readOnlyBlocked")
+            : "";
   const rows = useMemo(() => pageRows(notes, filter, closedPages), [notes, filter, closedPages]);
   const ancestorNotes: NoteSummary[] = [],
     visitedParents = new Set<string>(note?.id ? [note.id] : []);
@@ -3252,6 +3272,47 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const sep = !current ? "" : current.endsWith(eol + eol) ? "" : eol + eol;
     setRaw(current + sep + md);
     notify(t("agent.insertedToast"));
+  }
+
+  function insertVoiceText(text: string): boolean {
+    if (!text.trim()) return false;
+    const epoch = contextEpoch.current;
+    const wsId = workspaceIdRef.current;
+    const noteId = state.current.note?.id;
+    if (!wsId || !noteId || !canEditNoteRef.current || conflictRef.current || savingRef.current)
+      return false;
+    const noteWorkspace = state.current.note?.workspace_id;
+    if (noteWorkspace && noteWorkspace !== wsId) return false;
+    if (sharedNotes.some((item) => item.id === noteId)) return false;
+    const previousRaw = state.current.raw;
+    let flushed = previousRaw;
+    try {
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    } catch {
+      return false;
+    }
+    if (
+      epoch !== contextEpoch.current ||
+      wsId !== workspaceIdRef.current ||
+      state.current.note?.id !== noteId ||
+      !canEditNoteRef.current ||
+      conflictRef.current ||
+      savingRef.current
+    ) {
+      return false;
+    }
+    const eol = MD.eol(flushed);
+    const sep = !flushed
+      ? ""
+      : flushed.endsWith(eol + eol)
+        ? ""
+        : flushed.endsWith(eol)
+          ? eol
+          : eol + eol;
+    const next = flushed + sep + text;
+    recordEdit(history.current, flushed);
+    setRaw(next, { record: false });
+    return true;
   }
 
   function navigateHistory(delta: -1 | 1) {
@@ -5913,6 +5974,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     data-full-width={fullWidth ? "true" : undefined}
                   >
                     {pageHeading()}
+                    {canEditWorkspace && (mode === "block" || mode === "source") && (
+                      <VoiceDictation
+                        key={`${workspaceId ?? ""}:${note.id ?? "new"}`}
+                        api={api}
+                        noteId={note.id}
+                        workspaceId={workspaceId}
+                        disabled={voiceDisabled}
+                        disabledReason={voiceDisabledReason}
+                        refreshToken={voiceSettingsVersion}
+                        onInsert={insertVoiceText}
+                        onNotify={notify}
+                      />
+                    )}
                     {mode === "source" ? (
                       sourceEditor
                     ) : (
@@ -6174,10 +6248,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 {t("settings.tabAgent")}
               </Tabs.Trigger>
               {settingsCapabilities.owner && (
-                <Tabs.Trigger value="embedding">
-                  <Icon name="remote" />
-                  {t("settings.tabEmbedding")}
-                </Tabs.Trigger>
+                <>
+                  <Tabs.Trigger value="embedding">
+                    <Icon name="remote" />
+                    {t("settings.tabEmbedding")}
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="voice">
+                    <Icon name="source" />
+                    {t("settings.tabVoice")}
+                  </Tabs.Trigger>
+                </>
               )}
               <Tabs.Trigger value="organization">
                 <Icon name="auto" />
@@ -6209,6 +6289,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     organization: t("settings.tabOrganization"),
                     agent: t("settings.tabAgent"),
                     embedding: t("settings.tabEmbedding"),
+                    voice: t("settings.tabVoice"),
                     mcp: t("settings.tabMcp"),
                     admin: t("settings.tabAdmin"),
                   }[settingsTab]
@@ -6569,6 +6650,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 api={api}
                 isOwner={settingsCapabilities.owner}
                 onNotify={notify}
+              />
+            </Tabs.Content>
+
+            <Tabs.Content value="voice" className="settings-tab-body">
+              <WorkspaceScopeBadge name={activeWorkspaceName} />
+              <VoiceSettingsSection
+                key={workspaceId ?? "none"}
+                api={api}
+                isOwner={settingsCapabilities.owner}
+                onNotify={notify}
+                onSaved={() => setVoiceSettingsVersion((v) => v + 1)}
               />
             </Tabs.Content>
 
