@@ -1,5 +1,6 @@
-/** Synthetic isolated browser checks for derived adoption preview and confirmation gating. */
+/** Synthetic isolated browser checks for explicit adoption declassification UI. */
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { existsSync, readFileSync } from "node:fs";
@@ -13,11 +14,19 @@ const { chromium } = process.env.GRAPHSTEAD_PLAYWRIGHT_MODULE
   ? await import(process.env.GRAPHSTEAD_PLAYWRIGHT_MODULE)
   : createRequire(import.meta.url)("playwright-core");
 
+const WID = "00000000-0000-4000-8000-0000000000a1";
+const WID2 = "00000000-0000-4000-8000-0000000000a2";
+const NOTE_A = "00000000-0000-4000-8000-0000000000b1";
+const NOTE_B = "00000000-0000-4000-8000-0000000000b2";
+const ARTIFACT_A = "00000000-0000-4000-8000-0000000000c1";
+const ARTIFACT_B = "00000000-0000-4000-8000-0000000000c2";
+
 const componentSource = readFileSync(
   new URL("../frontend/presentation/knowledge-adoption-preview.tsx", import.meta.url),
   "utf8",
 );
 assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(componentSource), false, "adoption preview uses design tokens");
+assert.equal(componentSource.includes("dangerouslySetInnerHTML"), false, "server text uses React text");
 const cssSource = readFileSync(
   new URL("../app/static/workspace-shell.css", import.meta.url),
   "utf8",
@@ -26,814 +35,1490 @@ const adoptionCss = cssSource.slice(cssSource.indexOf("/* Derived adoption previ
 assert.ok(adoptionCss.length > 0);
 assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(adoptionCss), false, "adoption CSS uses design tokens");
 
-const digest = "a".repeat(64);
 const bundle = await build({
   stdin: {
     resolveDir: fileURLToPath(new URL("../frontend/", import.meta.url)),
     loader: "tsx",
-    contents: `import React,{useState} from "react";
+    contents: `import React from "react";
 import {createRoot} from "react-dom/client";
 import {I18nextProvider} from "react-i18next";
 import {i18n} from "./presentation/i18n";
-import {KnowledgeAdoptionSection} from "./presentation/knowledge-section";
-
-const digest=${JSON.stringify(digest)};
-const baseProposal={
-  workspace_id:"workspace-fixture",
-  derived_artifact_id:"artifact-fixture",
-  derived_artifact_version:2,
-  derived_payload_sha256:"1".repeat(64),
-  generator_version:"derived-v1",
-  rule_version:"rules-v1",
-  schema_version:"schema-v1",
-  canonical_target_note_id:"target-fixture",
-  expected_target_revision:4,
-  expected_revision:4,
-  expected_target_body_sha256:"2".repeat(64),
-  expected_manual_annotations_rev:7,
-  mode:"append",
-  proposed_body_sha256:"3".repeat(64),
-  unified_diff:"--- canonical/target-fixture@r4\\n+++ proposed/target-fixture@after-r4\\n@@ -1,3 +1,4 @@\\n # Canonical\\n-Canonical removed line\\n+Derived proposal line\\n+Second derived line\\n Canonical tail",
-  diff_sha256:"4".repeat(64),
-  preserves_bom:true,
-  line_ending:"crlf",
-  ends_with_newline:true,
-  source_preconditions:[{note_id:"source-alpha",revision:2,body_sha256:"5".repeat(64)}],
-  required_access_version:9,
-  manual_annotations_untouched:true,
-  requires_human_confirmation:true,
-  automatic_write_allowed:false,
-  sharing_policy_gate_pending:true,
-  execution_status:"preview_only_disabled",
-  proposal_digest:"b".repeat(64),
-  confirmation_digest:digest
-};
-const basePreview={
-  proposal:baseProposal,
-  accessible_sources:[
-    {note_id:"source-alpha",title:"Accessible Source Alpha",revision:2,accessible:true},
-    {note_id:"source-hidden",title:"RESTRICTED SECRET TITLE",revision:3,accessible:false},
-    {note_id:"source-restricted",title:"RESTRICTED FLAG TITLE",revision:1,restricted:true},
-    {note_id:"source-restricted-accessible",title:"RESTRICTED ACCESSIBLE TITLE",revision:1,restricted:true,accessible:true}
-  ],
-  canonical_markdown:"# Canonical\\nCanonical tail",
-  proposed_markdown:"# Canonical\\nDerived proposal line\\nSecond derived line\\nCanonical tail",
-  target_title:"Canonical Target Page",
-  manual_annotations:{rev:7,tags:["manual-tag"],categories:["manual-category"],related:["manual-link"],suppressions:{}}
-};
-function withProposal(overrides,previewOverrides){
-  return {...basePreview,...(previewOverrides||{}),proposal:{...baseProposal,...overrides}};
-}
-function withoutProposalKey(key){
-  const proposal={...baseProposal};
-  delete proposal[key];
-  return {...basePreview,proposal};
-}
-function markdownRulePreview(){
-  const copy={...basePreview,proposal:{...baseProposal,unified_diff:"--- canonical/target-fixture@r4\\n+++ proposed/target-fixture@after-r4\\n@@ -1,2 +1,2 @@\\n----\\n++++\\n Canonical tail"}};
-  delete copy.canonical_markdown;
-  delete copy.proposed_markdown;
-  return copy;
-}
-const previews={
-  base:basePreview,
-  v3:withProposal({derived_artifact_version:3,expected_revision:5,confirmation_digest:"c".repeat(64),unified_diff:"--- canonical/target-fixture@r5\\n+++ proposed/target-fixture@after-r5\\n@@ -1,2 +1,3 @@\\n # Canonical\\n-v2 line\\n+v3 line\\n Canonical tail"},{canonical_markdown:"# Canonical\\nv2 line\\nCanonical tail",proposed_markdown:"# Canonical\\nv3 line\\nCanonical tail",target_title:"Canonical Target Page v3"}),
-  noteA:withProposal({derived_artifact_id:"artifact-a",canonical_target_note_id:"target-a",confirmation_digest:"d".repeat(64)},{target_title:"Note A Target"}),
-  noteB:withProposal({derived_artifact_id:"artifact-b",canonical_target_note_id:"target-b",confirmation_digest:"e".repeat(64)},{target_title:"Note B Target"}),
-  missingDigest:withoutProposalKey("confirmation_digest"),
-  missingRevision:withoutProposalKey("expected_revision"),
-  missingBoth:(()=>{const proposal={...baseProposal};delete proposal.confirmation_digest;delete proposal.expected_revision;return {...basePreview,proposal};})(),
-  markdownRule:markdownRulePreview()
-};
-const calls=[];
-const deferred=[];
-let nextError=null;
-let holdCount=0;
-const api=async(path,options)=>{
-  const method=options?.method||"GET";
-  calls.push({path,method,body:options?.body});
-  if(path==="/knowledge/adoptions/confirm"){
-    if(holdCount>0){
-      holdCount--;
-      return new Promise((resolve,reject)=>{
-        deferred.push({
-          resolve:(value={execution_status:"preview_only_disabled",proposal_digest:digest})=>resolve(value),
-          reject:(status,detail)=>reject(Object.assign(new Error(detail||"failure"),{status}))
-        });
-      });
-    }
-    if(nextError){
-      const failure=nextError;
-      nextError=null;
-      throw Object.assign(new Error(failure.detail),{status:failure.status});
-    }
-    return {execution_status:"preview_only_disabled",proposal_digest:digest};
-  }
-  throw new Error("Unexpected fixture request "+method+" "+path);
-};
-window.adoptionFixture={
-  calls,
-  deferred,
-  notifyCount:0,
-  setNextError:(failure)=>{nextError=failure},
-  holdNextConfirm:()=>{holdCount+=1},
-  resolveDeferred:(index,value)=>{deferred[index].resolve(value)},
-  rejectDeferred:(index,status,detail)=>{deferred[index].reject(status,detail)},
-  setMode:()=>{},
-  setPreviewKey:()=>{},
-  setStale:()=>{},
-  setCurrentRevision:()=>{}
-};
-function Bridge(){
-  const [mode,setMode]=useState("ready");
-  const [previewKey,setPreviewKey]=useState("base");
-  const [stale,setStale]=useState(false);
-  const [currentRevision,setCurrentRevision]=useState(undefined);
-  window.adoptionFixture.setMode=(next)=>setMode(next);
-  window.adoptionFixture.setPreviewKey=(next)=>setPreviewKey(next);
-  window.adoptionFixture.setStale=(next)=>setStale(Boolean(next));
-  window.adoptionFixture.setCurrentRevision=(next)=>setCurrentRevision(next);
-  if(mode==="none")return <KnowledgeAdoptionSection api={api} preview={null}/>;
-  if(mode==="disabled")return <KnowledgeAdoptionSection api={api} preview={null} unavailable/>;
-  return <KnowledgeAdoptionSection api={api} preview={previews[previewKey]||previews.base} stale={stale} currentRevision={currentRevision} onNotify={()=>{window.adoptionFixture.notifyCount+=1;}}/>;
-}
-document.documentElement.dataset.theme=localStorage.getItem("wiki-theme")||"light";
-createRoot(document.getElementById("root")).render(<I18nextProvider i18n={i18n}><Bridge/></I18nextProvider>);
+import {App} from "./presentation/workspace";
+import {createHttpClient} from "./adapters/web/http-client";
+const createClient=(callbacks)=>createHttpClient({fetch:window.fetch.bind(window),...callbacks});
+createRoot(document.getElementById("root")).render(<I18nextProvider i18n={i18n}><App createClient={createClient}/></I18nextProvider>);
 `,
   },
   bundle: true,
   write: false,
+  format: "esm",
   outdir: "/bundle",
   entryNames: "editor",
   loader: { ".woff2": "dataurl", ".woff": "dataurl", ".ttf": "dataurl" },
 });
-const assets = new Map(bundle.outputFiles.map((file) => [file.path.split("/").at(-1), file.contents]));
+const bundleJs = bundle.outputFiles[0].contents;
+
+const assets = new Map();
 for (const name of [
   "tokens.css",
   "themes.css",
   "components.css",
   "workspace.css",
+  "editor.css",
+  "integration.css",
   "workspace-shell.css",
+  "workspace-calm.css",
+  "workspace-patterns.css",
+  "design-system.css",
   "vendor/theorvane/src/styles.css",
   "vendor/theorvane/tokens/tokens.css",
   "vendor/theorvane/themes/theorvane.css",
+  "brand-mark-light.svg",
+  "brand-mark-dark.svg",
 ]) {
-  assets.set(name, readFileSync(join(root, "app/static", name)));
+  const file = join(root, "app/static", name);
+  if (existsSync(file)) assets.set(name, readFileSync(file));
 }
-const server = createServer((request, response) => {
-  const name = new URL(request.url, "http://127.0.0.1").pathname.slice(1);
-  if (!name) {
-    response.setHeader("Content-Type", "text/html; charset=utf-8");
-    response.end(
-      '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/tokens.css"><link rel="stylesheet" href="/themes.css"><link rel="stylesheet" href="/components.css"><link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/workspace-shell.css"><style>html,body{margin:0;background:var(--ground);color:var(--ink);font-family:var(--font)}#root{max-width:100%;padding:12px;box-sizing:border-box}</style><div id="root"></div><script src="/editor.js"></script>',
-    );
-  } else if (assets.has(name)) {
-    response.setHeader(
-      "Content-Type",
-      extname(name) === ".css" ? "text/css" : "text/javascript; charset=utf-8",
-    );
-    response.end(assets.get(name));
-  } else if (existsSync(join(root, "app/static", name))) {
-    response.end(readFileSync(join(root, "app/static", name)));
-  } else {
-    response.writeHead(404).end();
-  }
-});
-await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-const origin = `http://127.0.0.1:${server.address().port}`;
-const labels = {
-  en: {
-    heading: "Review derived adoption",
-    confirm: "Confirm and submit adoption",
-    stale: "This preview is stale",
-    staleError: "Refresh the preview",
-    forbidden: "You no longer have permission to confirm this proposal.",
-    disabled: "Derived adoption is off",
-    missing404: "returned 404",
-  },
-  ko: {
-    heading: "파생 채택 검토",
-    confirm: "확인 후 채택 제출",
-    stale: "이 미리보기는 오래되었습니다",
-    staleError: "새로고침하세요",
-    forbidden: "이 제안을 확인할 권한이 더 이상 없습니다.",
-    disabled: "파생 채택 꺼짐",
-    missing404: "404가 반환되었습니다",
-  },
-};
+const iconsJs = readFileSync(join(root, "app/static/design-icons.js"));
 
-function sweepText() {
-  const context = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
-  const pixel = (color) => {
-    context.clearRect(0, 0, 1, 1);
-    context.fillStyle = color;
-    context.fillRect(0, 0, 1, 1);
-    return [...context.getImageData(0, 0, 1, 1).data];
+function sha(value) {
+  return createHash("sha256").update(String(value)).digest("hex");
+}
+
+function noteSummary(note) {
+  return {
+    id: note.id,
+    workspace_id: note.workspace_id,
+    title: note.title,
+    rev: note.rev,
+    indexed: note.indexed,
+    updated: note.updated,
+    parent_id: note.parent_id ?? null,
+    restricted: false,
+    icon: "",
+    cover: "",
+    notebook: "Pages",
   };
-  const luminance = (rgb) =>
-    rgb
-      .slice(0, 3)
-      .map((value) => value / 255)
-      .map((value) =>
-        value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4,
-      )
-      .reduce((sum, value, index) => sum + value * [0.2126, 0.7152, 0.0722][index], 0);
-  const rows = [];
-  for (const element of document.querySelectorAll(".adoption-preview *")) {
-    if (
-      !element.checkVisibility({ opacityProperty: true, visibilityProperty: true }) ||
-      element.closest(":disabled,[aria-disabled=true],[data-disabled],.vh,svg")
-    )
-      continue;
-    const field = element.matches("input:not([type=checkbox],[type=file]),textarea");
-    if (
-      !field &&
-      !Array.from(element.childNodes).some(
-        (node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim(),
-      )
-    )
-      continue;
-    if (getComputedStyle(element).color === "rgba(0, 0, 0, 0)") continue;
-    let background = [0, 0, 0, 0];
-    for (let node = element; node && background[3] < 255; node = node.parentElement) {
-      background = pixel(getComputedStyle(node).backgroundColor);
-    }
-    if (background[3] < 255) background = pixel(getComputedStyle(document.body).backgroundColor);
-    const foreground = luminance(pixel(getComputedStyle(element).color));
-    const behind = luminance(background);
-    rows.push({
-      ratio: (Math.max(foreground, behind) + 0.05) / (Math.min(foreground, behind) + 0.05),
-      text: (element.textContent || "").trim().slice(0, 40),
+}
+
+function artifactRecord(id, version, kind, title, markdown) {
+  return {
+    id,
+    version,
+    kind,
+    status: "current",
+    rule_version: "local-excerpts-signals-v1",
+    schema_version: "derived-artifact-v1",
+    payload_sha256: sha(`payload:${id}:${version}`),
+    payload: {
+      title,
+      markdown,
+      signals: [],
+      interpretation: "Markdown excerpts/signals only; no entity/fact extraction",
+      untrusted_data: true,
+    },
+    untrusted_data: true,
+    dependency_graph: [{ id, version, dependencies: [] }],
+    sources: [
+      {
+        note_id: NOTE_A,
+        revision: 2,
+        content_sha256: sha("# Alpha\n\nBody"),
+        projection_sha256: sha("projection"),
+        sections: [],
+      },
+    ],
+  };
+}
+
+function createGate() {
+  let release;
+  const promise = new Promise((resolve) => {
+    release = resolve;
+  });
+  return { promise, release: () => release(), arrived: false };
+}
+
+function createState(config = {}) {
+  const noteA = {
+    id: NOTE_A,
+    workspace_id: WID,
+    title: "Alpha target",
+    body: "# Alpha\n\nBody",
+    rev: 2,
+    indexed: 2,
+    updated: "2026-01-01T00:00:00Z",
+  };
+  const noteB = {
+    id: NOTE_B,
+    workspace_id: WID,
+    title: "Beta target",
+    body: "# Beta\n\nBody",
+    rev: 3,
+    indexed: 3,
+    updated: "2026-01-02T00:00:00Z",
+  };
+  return {
+    session: {
+      csrf: "synthetic-csrf",
+      workspace_id: WID,
+      role: "owner",
+      user: { id: "user-owner", username: "owner@example.invalid", display_name: "Owner", is_admin: true },
+    },
+    workspaces: [
+      { id: WID, name: "Alpha workspace", role: "owner" },
+      { id: WID2, name: "Beta workspace", role: "owner" },
+    ],
+    notesByWorkspace: new Map([
+      [WID, [noteSummary(noteA), noteSummary(noteB)]],
+      [WID2, []],
+    ]),
+    noteDetails: new Map([
+      [NOTE_A, { ...noteA }],
+      [NOTE_B, { ...noteB }],
+    ]),
+    artifacts: [
+      artifactRecord(ARTIFACT_A, 2, "wiki", "Alpha summary artifact", "# Derived alpha"),
+      artifactRecord(ARTIFACT_B, 3, "summary", "Beta summary artifact", "# Derived beta"),
+    ],
+    jobs: [{ note_id: NOTE_A, wanted: 2, attempts: 0, error: null, next_try: "2026-01-01T00:00:00Z" }],
+    statusIndexed: 2,
+    requests: [],
+    previewProfile: config.previewProfile || "narrow",
+    searchMode: config.searchMode || "ok",
+    searchGate: null,
+    previewGate: null,
+    confirmGate: null,
+    confirmError: config.confirmError || null,
+    previewError: config.previewError || null,
+    currentProposal: null,
+    commits: [],
+  };
+}
+
+function narrowAudience() {
+  return {
+    source_common_readers: 2,
+    target_readers: 2,
+    added_readers: 0,
+    added_editors: 0,
+    added_link_scopes: [],
+    public_read: false,
+  };
+}
+
+function broadAudience() {
+  return {
+    source_common_readers: 1,
+    target_readers: 4,
+    added_readers: 3,
+    added_editors: 2,
+    added_link_scopes: [
+      {
+        kind: "share_link",
+        scope_type: "note",
+        access_mode: "public_read",
+        role: "viewer",
+        expires: null,
+      },
+      {
+        kind: "share_link",
+        scope_type: "workspace",
+        access_mode: "invite",
+        role: "editor",
+        expires: "2027-01-01T00:00:00+00:00",
+      },
+      {
+        kind: "mcp_delegation",
+        scope_type: "workspace",
+        role: "viewer",
+        scopes: ["read", "search"],
+        expires: null,
+      },
+    ],
+    public_read: true,
+  };
+}
+
+function proposalFor(state, requestBody) {
+  const target = state.noteDetails.get(requestBody.canonical_target_note_id);
+  if (!target) return null;
+  const profile = state.previewProfile;
+  const broad = profile === "broad";
+  const diff = broad ? broadAudience() : narrowAudience();
+  const identity = `${requestBody.derived_artifact_id}:${requestBody.derived_artifact_version}:${requestBody.canonical_target_note_id}:${target.rev}:${requestBody.mode}:${broad ? "broad" : "narrow"}`;
+  const proposal = {
+    workspace_id: state.session.workspace_id,
+    derived_artifact_id: requestBody.derived_artifact_id,
+    derived_artifact_version: requestBody.derived_artifact_version,
+    derived_payload_sha256: sha(`payload:${requestBody.derived_artifact_id}:${requestBody.derived_artifact_version}`),
+    generator_version: "derived-artifact-v1",
+    rule_version: "local-excerpts-signals-v1",
+    schema_version: "derived-artifact-v1",
+    canonical_target_note_id: requestBody.canonical_target_note_id,
+    expected_target_revision: target.rev,
+    expected_revision: target.rev,
+    expected_target_body_sha256: sha(target.body),
+    expected_manual_annotations_rev: 0,
+    mode: requestBody.mode,
+    proposed_body_sha256: sha(`proposed:${target.id}:${requestBody.mode}`),
+    unified_diff: `--- canonical/${target.id}@r${target.rev}\n+++ proposed/${target.id}@after-r${target.rev}\n@@ -1,2 +1,3 @@\n # Alpha\n-Body\n+Derived proposal line\n Body`,
+    diff_sha256: sha(`diff:${target.id}:${requestBody.mode}`),
+    preserves_bom: false,
+    line_ending: "lf",
+    ends_with_newline: true,
+    source_preconditions: [
+      { note_id: NOTE_A, revision: 2, body_sha256: sha("# Alpha\n\nBody") },
+    ],
+    required_access_version: 9,
+    manual_annotations_untouched: true,
+    requires_human_confirmation: true,
+    automatic_write_allowed: false,
+    sharing_policy_gate_pending: false,
+    execution_status: "confirmation_gated",
+    proposal_digest: sha(`proposal:${identity}`),
+    confirmation_digest: sha(`confirmation:${identity}`),
+    audience_diff_digest: sha(`audience:${identity}`),
+    declassification_required: broad,
+    audience_diff: diff,
+  };
+  if (typeof profile === "function") {
+    return profile(structuredClone(proposal), requestBody, state);
+  }
+  return proposal;
+}
+
+const PREVIEW_KEYS = [
+  "derived_artifact_id",
+  "derived_artifact_version",
+  "canonical_target_note_id",
+  "expected_revision",
+  "mode",
+];
+const CONFIRM_KEYS = [
+  "derived_artifact_id",
+  "derived_artifact_version",
+  "canonical_target_note_id",
+  "expected_revision",
+  "confirmation_digest",
+  "audience_diff_digest",
+  "mode",
+  "human_confirmed",
+  "auto_apply",
+  "modify_manual_annotations",
+  "declassification_confirmed",
+];
+
+function exactKeys(body, keys) {
+  return (
+    body &&
+    typeof body === "object" &&
+    !Array.isArray(body) &&
+    Object.keys(body).sort().join("|") === [...keys].sort().join("|")
+  );
+}
+
+function sendJson(res, status, payload, extraHeaders = {}) {
+  if (res.writableEnded) return;
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "cache-control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(JSON.stringify(payload));
+}
+
+async function readJson(req) {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  if (!chunks.length) return undefined;
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } catch {
+    return undefined;
+  }
+}
+
+let state = createState();
+
+async function waitUntil(predicate, label, timeout = 4000) {
+  const started = Date.now();
+  while (!predicate()) {
+    if (Date.now() - started > timeout) throw new Error(`Timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function workspaceFor(req) {
+  const header = req.headers["x-workspace-id"];
+  return typeof header === "string" && header ? header : state.session.workspace_id;
+}
+
+function recordRequest(req, url, body) {
+  const entry = {
+    method: req.method,
+    path: url.pathname,
+    search: url.search,
+    headers: req.headers,
+    body,
+  };
+  state.requests.push(entry);
+  return entry;
+}
+
+async function handleApi(req, res, url) {
+  const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readJson(req);
+  const entry = recordRequest(req, url, body);
+  const path = url.pathname.replace(/^\/api/, "") || "/";
+  const workspaceId = workspaceFor(req);
+  const notes = state.notesByWorkspace.get(workspaceId) || [];
+
+  if (path === "/session" && req.method === "GET") return sendJson(res, 200, state.session);
+  if (path === "/logout" && req.method === "POST") return sendJson(res, 200, { ok: true });
+  if (path === "/login" && req.method === "POST") {
+    state.session = { ...state.session, csrf: "synthetic-csrf-2" };
+    return sendJson(res, 200, {
+      csrf: state.session.csrf,
+      user: state.session.user,
+      workspace_id: state.session.workspace_id,
+      role: state.session.role,
     });
   }
-  rows.sort((a, b) => a.ratio - b.ratio);
-  return { count: rows.length, lowest: rows[0] || { ratio: 0, text: "" } };
+  if (path === "/setup/status") return sendJson(res, 200, { enabled: false, signup_enabled: false });
+  if (path === "/workspaces") return sendJson(res, 200, state.workspaces);
+  if (path === "/shared-notes") return sendJson(res, 200, []);
+  if (path === "/plugins/installed") return sendJson(res, 200, []);
+  if (path === "/organization/settings") return sendJson(res, 200, { enabled: false, rev: 1 });
+  if (path === "/jev/settings") {
+    return sendJson(res, 200, { enabled: false, configured: false, sources: [] });
+  }
+  if (path === "/workspace/me/navigation") {
+    return sendJson(res, 200, {
+      rev: 0,
+      updated_at: null,
+      pinned_note_ids: [],
+      recent_note_ids: [],
+      recent_enabled: true,
+      section_order: ["favorites", "recent", "shared", "databases", "pages"],
+      section_hidden: [],
+      section_collapsed: [],
+      landing_note_id: null,
+    });
+  }
+  if (path === "/agent/settings") {
+    return sendJson(res, 200, {
+      enabled: false,
+      provider_id: null,
+      config_id: null,
+      base_url: "",
+      model: "",
+      has_api_key: false,
+      reasoning_effort: null,
+      providers: [],
+    });
+  }
+  if (path === "/agent/models") return sendJson(res, 200, { config_id: null, groups: [] });
+  if (path === "/agent/desktop-status") {
+    return sendJson(res, 200, { running: true, connected: false, pending: false });
+  }
+  if (path === "/settings/awareness" && req.method === "GET") {
+    return sendJson(res, 200, { opt_out: false, deployment_enabled: false, scope: "editors_only" });
+  }
+  if (path === "/status") {
+    return sendJson(res, 200, {
+      total: 2,
+      indexed: state.statusIndexed,
+      jobs: state.jobs,
+      embedding: "Local MiniLM",
+      revision: "test-rev",
+    });
+  }
+  if (path === "/graph") {
+    return sendJson(res, 200, {
+      nodes: notes.map((note) => ({ id: note.id, title: note.title })),
+      edges: [],
+    });
+  }
+  if (path === "/databases") return sendJson(res, 200, []);
+  if (path === "/preview-blocks") return sendJson(res, 200, { html: ["<p>Synthetic body</p>"] });
+  if (path === "/notes" && req.method === "GET") return sendJson(res, 200, notes);
+  if (path.startsWith("/backlinks/")) return sendJson(res, 200, []);
+
+  const noteMatch = path.match(/^\/notes\/([^/]+)(\/[a-z]+)?$/);
+  if (noteMatch && req.method === "GET") {
+    const noteId = decodeURIComponent(noteMatch[1]);
+    const suffix = noteMatch[2] || "";
+    const note = state.noteDetails.get(noteId);
+    if (!note) return sendJson(res, 404, { detail: "Note not found" });
+    if (suffix === "") return sendJson(res, 200, note);
+    if (suffix === "/permissions") {
+      return sendJson(res, 200, {
+        id: noteId,
+        read: true,
+        write: true,
+        admin: true,
+        parent_id: null,
+        restricted: false,
+        grants: [],
+      });
+    }
+    if (suffix === "/annotations") {
+      return sendJson(res, 200, {
+        manual: { rev: 0, tags: [], categories: [], related: [], suppressions: {} },
+        related: [],
+        derived: null,
+      });
+    }
+  }
+  const versionsMatch = path.match(/^\/notes\/([^/]+)\/versions$/);
+  if (versionsMatch && req.method === "GET") {
+    const noteId = decodeURIComponent(versionsMatch[1]);
+    const note = state.noteDetails.get(noteId);
+    if (!note) return sendJson(res, 404, { detail: "Note not found" });
+    return sendJson(res, 200, {
+      id: noteId,
+      current_rev: note.rev,
+      items: [],
+      next_before_rev: null,
+      collaborative: false,
+    });
+  }
+
+  if (path === "/knowledge/artifacts" && req.method === "GET") {
+    if (state.searchMode === "404") return sendJson(res, 404, { detail: "Not found" });
+    if (state.searchMode === "error") return sendJson(res, 500, { detail: "Search failed" });
+    const query = url.searchParams.get("q") || "";
+    const needle = query.toLowerCase();
+    const matches = state.artifacts.filter((artifact) => {
+      if (!needle) return true;
+      return `${artifact.payload.title}\n${artifact.payload.markdown}`.toLowerCase().includes(needle);
+    });
+    if (state.searchGate) {
+      const gate = state.searchGate;
+      state.searchGate = null;
+      gate.arrived = true;
+      await gate.promise;
+    }
+    return sendJson(res, 200, matches);
+  }
+
+  if (path === "/knowledge/adoptions/preview" && req.method === "POST") {
+    if (!exactKeys(body, PREVIEW_KEYS)) {
+      return sendJson(res, 400, {
+        code: "invalid_adoption_request",
+        detail: "Exact adoption request fields required",
+      });
+    }
+    if (state.previewError) {
+      const failure = state.previewError;
+      state.previewError = null;
+      return sendJson(res, failure.status, {
+        code: failure.code || "preview_failed",
+        detail: failure.detail || "Preview failed",
+      });
+    }
+    const target = state.noteDetails.get(body.canonical_target_note_id);
+    if (!target) {
+      return sendJson(res, 403, {
+        code: "write_denied",
+        detail: "Live write permission on target note is required",
+      });
+    }
+    if (target.rev !== body.expected_revision) {
+      return sendJson(res, 409, {
+        code: "precondition_stale",
+        detail: "Target canonical revision changed; renewed preview required",
+      });
+    }
+    const proposal = proposalFor(state, body);
+    if (!proposal) {
+      return sendJson(res, 400, {
+        code: "invalid_adoption_request",
+        detail: "Invalid adoption preview",
+      });
+    }
+    if (state.previewGate) {
+      const gate = state.previewGate;
+      state.previewGate = null;
+      gate.arrived = true;
+      await gate.promise;
+    }
+    state.currentProposal = proposal;
+    return sendJson(res, 200, { proposal });
+  }
+
+  if (path === "/knowledge/adoptions/confirm" && req.method === "POST") {
+    if (!exactKeys(body, CONFIRM_KEYS)) {
+      return sendJson(res, 400, {
+        code: "invalid_adoption_request",
+        detail: "Exact adoption confirmation fields required",
+      });
+    }
+    if (body.human_confirmed !== true) {
+      return sendJson(res, 409, {
+        code: "human_confirmation_required",
+        detail: "Explicit human confirmation is required",
+      });
+    }
+    if (body.auto_apply !== false) {
+      return sendJson(res, 409, {
+        code: "automatic_write_forbidden",
+        detail: "Automatic canonical writes are strictly forbidden",
+      });
+    }
+    if (body.modify_manual_annotations !== false) {
+      return sendJson(res, 409, {
+        code: "manual_annotations_protected",
+        detail: "Derived adoption cannot modify manual annotations",
+      });
+    }
+    if (typeof body.declassification_confirmed !== "boolean") {
+      return sendJson(res, 400, {
+        code: "invalid_adoption_request",
+        detail: "Invalid declassification_confirmed",
+      });
+    }
+    if (state.confirmError) {
+      const failure = state.confirmError;
+      state.confirmError = null;
+      return sendJson(res, failure.status, {
+        code: failure.code,
+        detail: failure.detail,
+      });
+    }
+    const proposal = state.currentProposal;
+    if (
+      !proposal ||
+      proposal.confirmation_digest !== body.confirmation_digest ||
+      proposal.audience_diff_digest !== body.audience_diff_digest
+    ) {
+      return sendJson(res, 409, {
+        code: "confirmation_digest_mismatch",
+        detail: "Confirmation digest does not match reviewed proposal",
+      });
+    }
+    if (proposal.declassification_required && body.declassification_confirmed !== true) {
+      return sendJson(res, 409, {
+        code: "human_confirmation_required",
+        detail: "Explicit declassification confirmation is required",
+      });
+    }
+    if (!proposal.declassification_required && body.declassification_confirmed !== false) {
+      return sendJson(res, 409, {
+        code: "confirmation_digest_mismatch",
+        detail: "Declassification confirmation does not match the reviewed audience",
+      });
+    }
+    if (state.confirmGate) {
+      const gate = state.confirmGate;
+      state.confirmGate = null;
+      gate.arrived = true;
+      await gate.promise;
+    }
+    const target = state.noteDetails.get(body.canonical_target_note_id);
+    if (!target) {
+      return sendJson(res, 409, {
+        code: "precondition_stale",
+        detail: "Target canonical revision changed; renewed preview required",
+      });
+    }
+    const newRevision = target.rev + 1;
+    target.rev = newRevision;
+    target.body = target.body + "\n\nDerived proposal line";
+    target.indexed = newRevision;
+    target.updated = "2026-01-03T00:00:00Z";
+    const list = state.notesByWorkspace.get(target.workspace_id) || [];
+    const summary = list.find((item) => item.id === target.id);
+    if (summary) {
+      summary.rev = newRevision;
+      summary.indexed = newRevision;
+      summary.updated = target.updated;
+    }
+    state.jobs = [];
+    state.statusIndexed = newRevision;
+    const result = {
+      status: "committed",
+      execution_status: "committed",
+      proposal_digest: proposal.proposal_digest,
+      confirmation_digest: proposal.confirmation_digest,
+      audience_diff_digest: proposal.audience_diff_digest,
+      declassification_required: proposal.declassification_required,
+      declassification_confirmed: body.declassification_confirmed,
+      target_note_id: target.id,
+      derived_artifact_id: proposal.derived_artifact_id,
+      derived_artifact_version: proposal.derived_artifact_version,
+      mode: proposal.mode,
+      expected_revision: proposal.expected_revision,
+      revision: newRevision,
+    };
+    state.commits.push({ request: body, result });
+    return sendJson(res, 200, result);
+  }
+
+  if (req.method === "GET") return sendJson(res, 200, []);
+  return sendJson(res, 200, {});
 }
 
+const htmlCssFiles = [
+  "tokens.css",
+  "themes.css",
+  "components.css",
+  "workspace.css",
+  "editor.css",
+  "integration.css",
+  "workspace-shell.css",
+  "workspace-calm.css",
+  "workspace-patterns.css",
+  "design-system.css",
+].filter((name) => assets.has(name));
+const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="style-nonce" content="test-nonce"><title>Graphstead test</title>${htmlCssFiles
+  .map((name) => `<link rel="stylesheet" href="/static/${name}">`)
+  .join("")}<style>html,body{margin:0;background:var(--ground);color:var(--ink);font-family:var(--font)}#root{max-width:100%;}</style></head><body><div id="root"></div><script src="/static/design-icons.js"></script><script type="module" src="/static/editor.js"></script></body></html>`;
+
+const server = createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, "http://127.0.0.1");
+    const path = url.pathname;
+    if (req.method === "GET" && (path === "/" || path === "/index.html")) {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(html);
+      return;
+    }
+    if (path === "/static/editor.js") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+      res.end(bundleJs);
+      return;
+    }
+    if (path === "/static/design-icons.js") {
+      res.writeHead(200, { "content-type": "text/javascript; charset=utf-8" });
+      res.end(iconsJs);
+      return;
+    }
+    if (path === "/favicon.ico") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (path.startsWith("/static/")) {
+      const name = path.slice("/static/".length);
+      const data = assets.get(name);
+      if (data) {
+        res.writeHead(200, {
+          "content-type": extname(name) === ".css" ? "text/css; charset=utf-8" : "text/plain",
+        });
+        res.end(data);
+        return;
+      }
+    }
+    if (path.startsWith("/api/")) {
+      await handleApi(req, res, url);
+      return;
+    }
+    res.writeHead(404, { "content-type": "text/plain" });
+    res.end("not found");
+  } catch (error) {
+    if (!res.writableEnded) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(JSON.stringify({ detail: String(error) }));
+    }
+  }
+});
+
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+const origin = `http://127.0.0.1:${server.address().port}`;
 const browser = await chromium.launch({ channel: "chrome", headless: true });
 let failures = 0;
+
+async function newPage({
+  width = 1440,
+  height = 900,
+  theme = "light",
+  lang = "en",
+  allowHttpConsoleErrors = false,
+} = {}) {
+  const page = await browser.newPage({
+    locale: lang === "ko" ? "ko-KR" : "en-US",
+    viewport: { width, height },
+    colorScheme: theme,
+  });
+  page.setDefaultTimeout(5000);
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(`pageerror: ${error.message}`));
+  page.on("console", (message) => {
+    if (message.type() !== "error") return;
+    const text = message.text();
+    if (allowHttpConsoleErrors && text.startsWith("Failed to load resource:")) return;
+    errors.push(`console: ${text}`);
+  });
+  await page.addInitScript(
+    ({ theme, lang }) => {
+      localStorage.setItem("wiki-theme", theme);
+      localStorage.setItem("graphstead-lang", lang);
+    },
+    { theme, lang },
+  );
+  page.__errors = errors;
+  return page;
+}
+
+async function gotoApp(page, { workspace = WID, note = NOTE_A } = {}) {
+  await page.goto(`${origin}/?workspace=${workspace}&note=${note}`);
+  await page.locator("#note-title").waitFor();
+}
+
+async function openAdoptionPanel(page, width = 1440) {
+  const toggle = page.locator('[data-context-toggle="true"]');
+  if (width <= 699) {
+    const sheetVisible = await page.locator(".sheet").isVisible().catch(() => false);
+    if (!sheetVisible) {
+      if ((await toggle.getAttribute("aria-expanded")) !== "true") await toggle.click();
+      await page.locator(".sheet").waitFor();
+    }
+  } else if ((await toggle.getAttribute("aria-expanded")) !== "true") {
+    await toggle.click();
+  }
+  const scope = width <= 699 ? page.locator(".sheet") : page.locator("#context");
+  await scope.locator('[role="tab"]').filter({ hasText: "RAG" }).first().click();
+  const picker = scope.locator(".adoption-picker");
+  await picker.waitFor();
+  return { scope, picker };
+}
+
+async function waitPreviewSettled(page) {
+  await page.waitForFunction(() => {
+    const picker = document.querySelector("[data-adoption-picker]");
+    if (!picker) return false;
+    if (picker.getAttribute("data-adoption-preview-busy") !== "false") return false;
+    if (document.querySelector("[data-adoption-preview-error]")) return true;
+    const preview = document.querySelector(".adoption-preview");
+    return Boolean(preview);
+  });
+}
+
+async function preparePreview(
+  page,
+  width = 1440,
+  { artifactId = ARTIFACT_A, target = NOTE_A, mode = "append", query = "", checkboxes = false } = {},
+) {
+  const { picker } = await openAdoptionPanel(page, width);
+  await picker.locator('[data-adoption-query="true"]').fill(query);
+  await picker.locator('[data-adoption-search="true"]').click();
+  await page.waitForFunction(
+    () =>
+      document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+      "ready",
+  );
+  await picker.locator('[data-adoption-artifact="true"]').selectOption(artifactId);
+  await picker.locator('[data-adoption-target="true"]').selectOption(target);
+  await picker.locator('[data-adoption-mode="true"]').selectOption(mode);
+  await picker.locator('[data-adoption-load-preview="true"]').click();
+  await waitPreviewSettled(page);
+  if (checkboxes) {
+    await page.locator('.adoption-preview [data-adoption-checkbox="human"]').check();
+    const declassification = page.locator(
+      '.adoption-preview [data-adoption-checkbox="declassification"]',
+    );
+    if ((await declassification.count()) > 0) await declassification.check();
+  }
+  return { picker };
+}
+
+function previewRequests() {
+  return state.requests.filter((request) => request.path === "/api/knowledge/adoptions/preview");
+}
+function confirmRequests() {
+  return state.requests.filter((request) => request.path === "/api/knowledge/adoptions/confirm");
+}
+function searchRequests() {
+  return state.requests.filter((request) => request.path === "/api/knowledge/artifacts");
+}
+async function pickerDisabledCount(page) {
+  return page.locator('[data-adoption-picker-disabled="true"]').count();
+}
+
+async function runScenario(name, fn) {
+  try {
+    await fn();
+    console.log("PASS", name);
+  } catch (error) {
+    failures++;
+    console.error("FAIL", name, error.stack || error);
+  }
+}
+
+let activePage = null;
+
 try {
+  await runScenario("default-off 404 disabled state", async () => {
+    state = createState({ searchMode: "404" });
+    const page = (activePage = await newPage({ allowHttpConsoleErrors: true }));
+    try {
+      await gotoApp(page);
+      const { picker } = await openAdoptionPanel(page);
+      await picker.locator('[data-adoption-search="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+          "disabled",
+      );
+      assert.equal(await picker.locator('[data-adoption-picker-disabled="true"]').count(), 1);
+      assert.equal(await picker.locator('[data-adoption-search="true"]').count(), 0);
+      const preview = page.locator(".adoption-preview");
+      await preview.waitFor();
+      assert.equal(await preview.getAttribute("data-adoption-state"), "disabled");
+      assert.ok((await preview.innerText()).includes("Derived adoption is off"));
+      assert.equal(await page.locator(".adoption-submit").count(), 0);
+      await page.waitForTimeout(60);
+      assert.equal(previewRequests().length, 0);
+      assert.equal(confirmRequests().length, 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("preview 404 disables default-off adoption", async () => {
+    state = createState();
+    state.previewError = { status: 404, detail: "Adoption unavailable" };
+    const page = (activePage = await newPage({ allowHttpConsoleErrors: true }));
+    try {
+      await gotoApp(page);
+      await preparePreview(page);
+      const preview = page.locator(".adoption-preview");
+      assert.equal(await preview.getAttribute("data-adoption-state"), "disabled");
+      assert.equal(await preview.getAttribute("data-adoption-unavailable"), "true");
+      assert.ok((await preview.innerText()).includes("Derived adoption is off"));
+      assert.equal(await pickerDisabledCount(page), 1);
+      assert.equal(previewRequests().length, 1);
+      assert.equal(confirmRequests().length, 0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("artifact search narrow preview and confirm", async () => {
+    state = createState();
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      const { picker } = await openAdoptionPanel(page);
+      assert.equal(searchRequests().length, 0);
+      await picker.locator('[data-adoption-query="true"]').fill("Alpha");
+      await picker.locator('[data-adoption-search="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+          "ready",
+      );
+      assert.equal(searchRequests().length, 1);
+      assert.equal(searchRequests()[0].search, "?q=Alpha");
+      assert.equal(searchRequests()[0].headers["x-workspace-id"], WID);
+      assert.equal(await picker.locator('[data-adoption-artifact="true"] option').count(), 2);
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_A);
+      assert.equal(await picker.locator('[data-adoption-artifact-version="true"]').inputValue(), "2");
+      await picker.locator('[data-adoption-target="true"]').selectOption(NOTE_A);
+      await picker.locator('[data-adoption-mode="true"]').selectOption("append");
+      await picker.locator('[data-adoption-load-preview="true"]').click();
+      await waitPreviewSettled(page);
+      const preview = page.locator(".adoption-preview");
+      await preview.waitFor();
+      assert.equal(await preview.getAttribute("data-adoption-state"), "ready");
+      assert.equal(previewRequests().length, 1);
+      assert.deepEqual(previewRequests()[0].body, {
+        derived_artifact_id: ARTIFACT_A,
+        derived_artifact_version: 2,
+        canonical_target_note_id: NOTE_A,
+        expected_revision: 2,
+        mode: "append",
+      });
+      assert.equal(previewRequests()[0].headers["x-csrf"], "synthetic-csrf");
+      assert.equal(previewRequests()[0].headers["x-workspace-id"], WID);
+      assert.equal(
+        await preview.getAttribute("data-adoption-declassification-required"),
+        "false",
+      );
+      assert.equal(
+        await preview.locator('[data-adoption-checkbox="declassification"]').count(),
+        0,
+      );
+      assert.equal(
+        await preview.locator('[data-audience-count="source_common_readers"]').innerText(),
+        "2",
+      );
+      assert.equal(await preview.locator('[data-audience-count="target_readers"]').innerText(), "2");
+      assert.equal(await preview.locator('[data-audience-count="added_readers"]').innerText(), "0");
+      assert.equal(await preview.locator('[data-audience-count="added_editors"]').innerText(), "0");
+      assert.equal(await preview.locator('[data-adoption-public-read="false"]').count(), 1);
+      assert.ok((await preview.innerText()).includes("No declassification confirmation is required"));
+      const human = preview.locator('[data-adoption-checkbox="human"]');
+      const submit = preview.locator(".adoption-submit");
+      assert.equal(await human.isChecked(), false);
+      assert.equal(await submit.isDisabled(), true);
+      await human.check();
+      assert.equal(await submit.isDisabled(), false);
+      const confirmIndex = state.requests.length;
+      await submit.click();
+      await preview.locator(".adoption-success").waitFor();
+      assert.equal(confirmRequests().length, 1);
+      assert.deepEqual(confirmRequests()[0].body, {
+        derived_artifact_id: ARTIFACT_A,
+        derived_artifact_version: 2,
+        canonical_target_note_id: NOTE_A,
+        expected_revision: 2,
+        confirmation_digest: state.currentProposal.confirmation_digest,
+        audience_diff_digest: state.currentProposal.audience_diff_digest,
+        mode: "append",
+        human_confirmed: true,
+        auto_apply: false,
+        modify_manual_annotations: false,
+        declassification_confirmed: false,
+      });
+      assert.equal(confirmRequests()[0].headers["x-csrf"], "synthetic-csrf");
+      assert.equal(confirmRequests()[0].headers["x-workspace-id"], WID);
+      await waitUntil(
+        () => {
+          const after = state.requests.slice(confirmIndex);
+          return (
+            after.some((request) => request.method === "GET" && request.path === "/api/status") &&
+            after.some((request) => request.method === "GET" && request.path === `/api/notes/${NOTE_A}`) &&
+            after.some(
+              (request) =>
+                request.method === "GET" && request.path === `/api/notes/${NOTE_A}/versions`,
+            )
+          );
+        },
+        "post-confirm refresh requests",
+      );
+      await page.waitForFunction(
+        () =>
+          document.querySelector(".status")?.textContent?.includes("Revision 3") &&
+          document.querySelector(".status")?.textContent?.includes("Index up to date"),
+      );
+      assert.equal(await human.isChecked(), false);
+      assert.equal(await submit.isDisabled(), true);
+      await page.waitForTimeout(80);
+      assert.equal(confirmRequests().length, 1);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("replace_body preview request", async () => {
+    state = createState();
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, {
+        artifactId: ARTIFACT_B,
+        target: NOTE_B,
+        mode: "replace_body",
+      });
+      assert.deepEqual(previewRequests()[0].body, {
+        derived_artifact_id: ARTIFACT_B,
+        derived_artifact_version: 3,
+        canonical_target_note_id: NOTE_B,
+        expected_revision: 3,
+        mode: "replace_body",
+      });
+      const preview = page.locator(".adoption-preview");
+      assert.ok((await preview.innerText()).includes("mode replace_body"));
+      assert.ok((await preview.innerText()).includes("Beta target"));
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("broader audience declassification checkbox gates confirm", async () => {
+    state = createState({ previewProfile: "broad" });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440);
+      const preview = page.locator(".adoption-preview");
+      assert.equal(await preview.getAttribute("data-adoption-state"), "ready");
+      assert.equal(await preview.getAttribute("data-adoption-declassification-required"), "true");
+      const human = preview.locator('[data-adoption-checkbox="human"]');
+      const declassification = preview.locator(
+        '[data-adoption-checkbox="declassification"]',
+      );
+      const submit = preview.locator(".adoption-submit");
+      assert.equal(await declassification.count(), 1);
+      assert.equal(await declassification.isChecked(), false);
+      assert.equal(await human.isChecked(), false);
+      assert.equal(await submit.isDisabled(), true);
+      const text = await preview.innerText();
+      assert.ok(text.includes("Additional sharing requires explicit confirmation"));
+      assert.ok(text.includes("I authorize sharing this content with the additional readers shown above"));
+      assert.equal(
+        await preview.locator('[data-audience-count="source_common_readers"]').innerText(),
+        "1",
+      );
+      assert.equal(await preview.locator('[data-audience-count="target_readers"]').innerText(), "4");
+      assert.equal(await preview.locator('[data-audience-count="added_readers"]').innerText(), "3");
+      assert.equal(await preview.locator('[data-audience-count="added_editors"]').innerText(), "2");
+      assert.equal(
+        await preview.locator('[data-adoption-public-read="true"]').count(),
+        1,
+      );
+      const scopes = preview.locator("[data-adoption-scope-kind]");
+      assert.equal(await scopes.count(), 3);
+      assert.equal(await scopes.nth(0).getAttribute("data-adoption-scope-kind"), "share_link");
+      const scope0 = await scopes.nth(0).innerText();
+      assert.ok(scope0.includes("Share link"));
+      assert.ok(scope0.includes("This page"));
+      assert.ok(scope0.includes("Viewer"));
+      assert.ok(scope0.includes("Public read"));
+      assert.ok(scope0.includes("No expiry"));
+      const scope1 = await scopes.nth(1).innerText();
+      assert.ok(scope1.includes("Entire workspace"));
+      assert.ok(scope1.includes("Editor"));
+      assert.ok(scope1.includes("Invite"));
+      assert.ok(scope1.includes("Expires"));
+      assert.equal(await scopes.nth(2).getAttribute("data-adoption-scope-kind"), "mcp_delegation");
+      const scope2 = await scopes.nth(2).innerText();
+      assert.ok(scope2.includes("MCP delegation"));
+      assert.ok(scope2.includes("read, search"));
+      await human.check();
+      assert.equal(await submit.isDisabled(), true);
+      await preview.locator("form").evaluate((form) => form.requestSubmit());
+      await page.waitForTimeout(50);
+      assert.equal(confirmRequests().length, 0);
+      await human.uncheck();
+      await declassification.check();
+      assert.equal(await submit.isDisabled(), true);
+      await declassification.uncheck();
+      await human.check();
+      await declassification.check();
+      assert.equal(await submit.isDisabled(), false);
+      await submit.click();
+      await preview.locator(".adoption-success").waitFor();
+      assert.equal(confirmRequests().length, 1);
+      assert.deepEqual(confirmRequests()[0].body, {
+        derived_artifact_id: ARTIFACT_A,
+        derived_artifact_version: 2,
+        canonical_target_note_id: NOTE_A,
+        expected_revision: 2,
+        confirmation_digest: state.currentProposal.confirmation_digest,
+        audience_diff_digest: state.currentProposal.audience_diff_digest,
+        mode: "append",
+        human_confirmed: true,
+        auto_apply: false,
+        modify_manual_annotations: false,
+        declassification_confirmed: true,
+      });
+      assert.equal(await human.isChecked(), false);
+      assert.equal(await declassification.isChecked(), false);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("malformed preview policy fields fail closed", async () => {
+    state = createState();
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      const { picker } = await openAdoptionPanel(page);
+      await picker.locator('[data-adoption-query="true"]').fill("");
+      await picker.locator('[data-adoption-search="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+          "ready",
+      );
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_A);
+      await picker.locator('[data-adoption-target="true"]').selectOption(NOTE_A);
+      const variants = [
+        ["gate pending", (p) => { p.sharing_policy_gate_pending = true; }],
+        ["missing audience digest", (p) => { delete p.audience_diff_digest; }],
+        ["bad declassification type", (p) => { p.declassification_required = "true"; }],
+        ["bad audience diff", (p) => { p.audience_diff.added_link_scopes = null; }],
+        ["inconsistent declassification", (p) => { p.declassification_required = true; }],
+        ["negative count", (p) => { p.audience_diff.added_readers = -1; }],
+        ["bad digest format", (p) => { p.audience_diff_digest = "not-a-digest"; }],
+        ["wrong execution status", (p) => { p.execution_status = "preview_only_disabled"; }],
+        ["missing audience diff", (p) => { delete p.audience_diff; }],
+        ["malformed source preconditions", (p) => { p.source_preconditions = [{ note_id: NOTE_A }]; }],
+      ];
+      for (const [label, mutate] of variants) {
+        state.previewProfile = (base) => {
+          const copy = structuredClone(base);
+          mutate(copy);
+          return copy;
+        };
+        await picker.locator('[data-adoption-load-preview="true"]').click();
+        await waitPreviewSettled(page);
+        const preview = page.locator(".adoption-preview");
+        await preview.waitFor();
+        assert.equal(await preview.getAttribute("data-adoption-state"), "invalid", label);
+        assert.equal(await preview.getAttribute("data-adoption-invalid"), "true", label);
+        assert.equal(await preview.locator(".adoption-submit").count(), 0, label);
+        assert.equal(await preview.locator('input[type="checkbox"]').count(), 0, label);
+        const text = await preview.innerText();
+        assert.ok(text.includes("Preview cannot be confirmed"), label);
+        assert.ok(text.includes("malformed policy data"), label);
+        await page.waitForTimeout(30);
+        assert.equal(confirmRequests().length, 0, label);
+      }
+      assert.equal(previewRequests().length, variants.length);
+      assert.equal(confirmRequests().length, 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("reset checked proposal on artifact version target mode and note changes", async () => {
+    state = createState({ previewProfile: "broad" });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      let preview = page.locator(".adoption-preview");
+      assert.equal(await preview.locator('[data-adoption-checkbox="human"]').isChecked(), true);
+      assert.equal(
+        await preview.locator('[data-adoption-checkbox="declassification"]').isChecked(),
+        true,
+      );
+      let picker = page.locator("#context .adoption-picker");
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_B);
+      await page.waitForFunction(() => !document.querySelector(".adoption-preview"));
+      assert.equal(await picker.locator('[data-adoption-artifact-version="true"]').inputValue(), "3");
+      assert.equal(await picker.locator('[data-adoption-preview-error]').count(), 0);
+
+      await preparePreview(page, 1440, { checkboxes: true });
+      picker = page.locator("#context .adoption-picker");
+      await picker.locator('[data-adoption-artifact-version="true"]').fill("3");
+      await page.waitForFunction(() => !document.querySelector(".adoption-preview"));
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_A);
+      assert.equal(await picker.locator('[data-adoption-artifact-version="true"]').inputValue(), "2");
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+
+      await preparePreview(page, 1440, { checkboxes: true });
+      picker = page.locator("#context .adoption-picker");
+      await picker.locator('[data-adoption-target="true"]').selectOption(NOTE_B);
+      await page.waitForFunction(() => !document.querySelector(".adoption-preview"));
+      assert.equal(await picker.locator('[data-adoption-preview-error]').count(), 0);
+
+      await preparePreview(page, 1440, { checkboxes: true });
+      picker = page.locator("#context .adoption-picker");
+      await picker.locator('[data-adoption-mode="true"]').selectOption("replace_body");
+      await page.waitForFunction(() => !document.querySelector(".adoption-preview"));
+      assert.equal(await picker.locator('[data-adoption-preview-error]').count(), 0);
+
+      await preparePreview(page, 1440, { checkboxes: true });
+      await page.locator(`[role="treeitem"][data-note-id="${NOTE_B}"]`).click();
+      await page.waitForFunction(
+        () => document.querySelector("#note-title")?.value === "Beta target",
+      );
+      await openAdoptionPanel(page);
+      picker = page.locator("#context .adoption-picker");
+      assert.equal(await picker.locator('[data-adoption-artifact="true"]').inputValue(), "");
+      assert.equal(await picker.locator('[data-adoption-artifact-version="true"]').inputValue(), "");
+      assert.equal(await picker.locator('[data-adoption-target="true"]').inputValue(), "");
+      assert.equal(
+        await picker.getAttribute("data-adoption-search-state"),
+        "idle",
+      );
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+      assert.equal(await picker.locator('[data-adoption-preview-error]').count(), 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("reset checked proposal on workspace and session change", async () => {
+    state = createState({ previewProfile: "broad" });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      await page.locator(".ws-trigger").click();
+      await page.locator(".ws-menu .ws-item").filter({ hasText: "Beta workspace" }).click();
+      await page.waitForFunction(
+        () => document.querySelector(".ws-trigger-name")?.textContent === "Beta workspace",
+      );
+      await openAdoptionPanel(page);
+      let picker = page.locator("#context .adoption-picker");
+      assert.equal(await picker.locator('[data-adoption-artifact="true"]').inputValue(), "");
+      assert.equal(await picker.locator('[data-adoption-target="true"]').inputValue(), "");
+      assert.equal(await picker.getAttribute("data-adoption-search-state"), "idle");
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+      await page.locator(".ws-trigger").click();
+      await page.locator(".ws-menu .ws-item").filter({ hasText: "Alpha workspace" }).click();
+      await page.waitForFunction(
+        () => document.querySelector(".ws-trigger-name")?.textContent === "Alpha workspace",
+      );
+      await page.locator(`[role="treeitem"][data-note-id="${NOTE_A}"]`).click();
+      await page.locator("#note-title").waitFor();
+      await preparePreview(page, 1440, { checkboxes: true });
+      await page.locator(".account").click();
+      await page
+        .locator(".account-menu [role='menuitem']")
+        .filter({ hasText: "Sign out" })
+        .click();
+      await page.locator(".login-pane").waitFor();
+      await page.locator('input[name="username"]').fill("owner@example.invalid");
+      await page.locator('input[name="password"]').fill("synthetic-password-123");
+      await page.locator('button[type="submit"]').click();
+      await page.locator("#side").waitFor();
+      await page.waitForFunction(() => !document.querySelector(".login-pane"));
+      await openAdoptionPanel(page);
+      picker = page.locator("#context .adoption-picker");
+      assert.equal(await picker.locator('[data-adoption-artifact="true"]').inputValue(), "");
+      assert.equal(await picker.locator('[data-adoption-target="true"]').inputValue(), "");
+      assert.equal(await picker.getAttribute("data-adoption-search-state"), "idle");
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("403 409 400 confirm errors are sanitized with zero auto-retry", async () => {
+    const cases = [
+      {
+        name: "409 stale",
+        error: { status: 409, code: "precondition_stale", detail: "SECRET_DETAIL_STALE" },
+        expected: "The target revision or proposal digest changed. Refresh the preview before confirming.",
+        state: "stale",
+      },
+      {
+        name: "409 conflict",
+        error: { status: 409, code: "confirmation_digest_mismatch", detail: "SECRET_DETAIL_CONFLICT" },
+        expected: "The proposal could not be confirmed because its preconditions changed. Refresh the preview and try again.",
+        state: "stale",
+      },
+      {
+        name: "403 forbidden",
+        error: { status: 403, code: "write_denied", detail: "SECRET_DETAIL_FORBIDDEN" },
+        expected: "You no longer have permission to confirm this proposal.",
+        state: "forbidden",
+      },
+      {
+        name: "400 invalid",
+        error: { status: 400, code: "invalid_adoption_request", detail: "SECRET_DETAIL_INVALID" },
+        expected: "The confirmation request was rejected as invalid. Refresh the preview and try again.",
+        state: "invalid",
+      },
+    ];
+    for (const item of cases) {
+      state = createState({ previewProfile: "broad" });
+      const page = (activePage = await newPage({ allowHttpConsoleErrors: true }));
+      try {
+        await gotoApp(page);
+        await preparePreview(page, 1440, { checkboxes: true });
+        state.confirmError = { ...item.error };
+        const preview = page.locator(".adoption-preview");
+        const submit = preview.locator(".adoption-submit");
+        const human = preview.locator('[data-adoption-checkbox="human"]');
+        const declassification = preview.locator(
+          '[data-adoption-checkbox="declassification"]',
+        );
+        await submit.click();
+        await preview.locator(".adoption-error").waitFor();
+        assert.equal(confirmRequests().length, 1, item.name);
+        assert.equal(await preview.getAttribute("data-adoption-state"), item.state, item.name);
+        assert.equal(await preview.locator(".adoption-error").innerText(), item.expected, item.name);
+        assert.equal((await preview.innerText()).includes("SECRET_DETAIL"), false, item.name);
+        assert.equal(await human.isChecked(), false, item.name);
+        assert.equal(await declassification.isChecked(), false, item.name);
+        assert.equal(await submit.isDisabled(), true, item.name);
+        await page.waitForTimeout(120);
+        assert.equal(confirmRequests().length, 1, item.name);
+        assert.deepEqual(page.__errors, [], item.name);
+      } finally {
+        await page.close();
+      }
+    }
+  });
+
+  await runScenario("stale preview response ignored after selection change", async () => {
+    state = createState();
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      const { picker } = await openAdoptionPanel(page);
+      await picker.locator('[data-adoption-search="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+          "ready",
+      );
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_A);
+      await picker.locator('[data-adoption-target="true"]').selectOption(NOTE_A);
+      const gate = createGate();
+      state.previewGate = gate;
+      await picker.locator('[data-adoption-load-preview="true"]').click();
+      await waitUntil(() => gate.arrived, "held preview arrival");
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_B);
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+      await picker.locator('[data-adoption-load-preview="true"]').click();
+      await waitPreviewSettled(page);
+      const preview = page.locator(".adoption-preview");
+      const freshDigest = await preview.locator("[data-adoption-digest]").getAttribute("data-adoption-digest");
+      assert.ok(freshDigest);
+      assert.equal(previewRequests().length, 2);
+      gate.release();
+      await page.waitForTimeout(120);
+      assert.equal(
+        await preview.locator("[data-adoption-digest]").getAttribute("data-adoption-digest"),
+        freshDigest,
+      );
+      assert.equal(await preview.getAttribute("data-adoption-state"), "ready");
+      assert.equal(await preview.locator('[data-adoption-checkbox="human"]').isChecked(), false);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("stale search response ignored after workspace switch", async () => {
+    state = createState();
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      let { picker } = await openAdoptionPanel(page);
+      const gate = createGate();
+      state.searchGate = gate;
+      await picker.locator('[data-adoption-search="true"]').click();
+      await waitUntil(() => gate.arrived, "held search arrival");
+      await page.locator(".ws-trigger").click();
+      await page.locator(".ws-menu .ws-item").filter({ hasText: "Beta workspace" }).click();
+      await page.waitForFunction(
+        () => document.querySelector(".ws-trigger-name")?.textContent === "Beta workspace",
+      );
+      await openAdoptionPanel(page);
+      picker = page.locator("#context .adoption-picker");
+      gate.release();
+      await page.waitForTimeout(120);
+      assert.equal(await picker.getAttribute("data-adoption-search-state"), "idle");
+      assert.equal(await picker.locator('[data-adoption-artifact="true"] option').count(), 1);
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("stale confirm response ignored after note context switch", async () => {
+    state = createState({ previewProfile: "broad" });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      const preview = page.locator(".adoption-preview");
+      const gate = createGate();
+      state.confirmGate = gate;
+      await preview.locator(".adoption-submit").click();
+      await waitUntil(() => gate.arrived, "held confirm arrival");
+      await page.locator(`[role="treeitem"][data-note-id="${NOTE_B}"]`).click();
+      await page.waitForFunction(
+        () => document.querySelector("#note-title")?.value === "Beta target",
+      );
+      const statusBefore = state.requests.filter(
+        (request) => request.method === "GET" && request.path === "/api/status",
+      ).length;
+      const versionsBefore = state.requests.filter(
+        (request) => request.method === "GET" && request.path === `/api/notes/${NOTE_A}/versions`,
+      ).length;
+      gate.release();
+      await page.waitForTimeout(150);
+      assert.equal(confirmRequests().length, 1);
+      assert.equal(
+        state.requests.filter((request) => request.method === "GET" && request.path === "/api/status")
+          .length,
+        statusBefore,
+      );
+      assert.equal(
+        state.requests.filter(
+          (request) =>
+            request.method === "GET" && request.path === `/api/notes/${NOTE_A}/versions`,
+        ).length,
+        versionsBefore,
+      );
+      assert.equal(await page.locator(".adoption-preview .adoption-success").count(), 0);
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
   for (const [width, height] of [
     [1440, 900],
     [390, 844],
   ]) {
     for (const theme of ["light", "dark"]) {
       for (const lang of ["en", "ko"]) {
-        const page = await browser.newPage({
-          locale: lang === "ko" ? "ko-KR" : "en-US",
-          viewport: { width, height },
-          colorScheme: theme,
-        });
-        page.setDefaultTimeout(2500);
-        const errors = [];
-        page.on("pageerror", (error) => errors.push(error.message));
-        await page.addInitScript(
-          ({ theme, lang }) => {
-            localStorage.setItem("wiki-theme", theme);
-            localStorage.setItem("graphstead-lang", lang);
-          },
-          { theme, lang },
-        );
-        try {
-          await page.goto(origin + "/");
-          const preview = page.locator(".knowledge-section .adoption-preview");
-          const tag = `${width} ${height} ${theme} ${lang}`;
-          const twoFrames = () =>
-            page.evaluate(
-              () =>
-                new Promise((resolve) =>
-                  requestAnimationFrame(() => requestAnimationFrame(resolve)),
-                ),
-            );
-          const calls = () => page.evaluate(() => window.adoptionFixture.calls.length);
-          const deferredLength = () =>
-            page.evaluate(() => window.adoptionFixture.deferred.length);
-          async function waitReady() {
+        await runScenario(`layout ${width}x${height} ${theme} ${lang}`, async () => {
+          state = createState({ previewProfile: "broad" });
+          const page = (activePage = await newPage({ width, height, theme, lang }));
+          try {
+            await gotoApp(page);
+            await preparePreview(page, width);
+            const preview = page.locator(".adoption-preview");
             await preview.waitFor();
-            await page.waitForFunction(() => {
-              const root = document.querySelector(".knowledge-section .adoption-preview");
-              return Boolean(root) && root.getAttribute("data-adoption-state") !== "pending";
-            });
-          }
-          async function checkOverflow(label) {
-            assert.equal(
-              await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-              true,
-              `${tag} ${label} document horizontal overflow`,
+            const declassification = preview.locator(
+              '[data-adoption-checkbox="declassification"]',
             );
-            assert.equal(
-              await preview.evaluate((element) => element.scrollWidth <= element.clientWidth + 1),
-              true,
-              `${tag} ${label} preview horizontal overflow`,
-            );
-          }
-          async function setPreview(key, options = {}) {
-            await page.evaluate(() => window.adoptionFixture.setMode("none"));
-            await page.locator(".adoption-preview").waitFor({ state: "hidden" });
-            await page.evaluate((next) => window.adoptionFixture.setPreviewKey(next), key);
-            await page.evaluate(
-              (value) => window.adoptionFixture.setStale(value),
-              Boolean(options.stale),
-            );
-            await page.evaluate(
-              (value) => window.adoptionFixture.setCurrentRevision(value),
-              options.currentRevision,
-            );
-            if (options.error) {
-              await page.evaluate(
-                (failure) => window.adoptionFixture.setNextError(failure),
-                options.error,
-              );
-            }
-            await page.evaluate(() => window.adoptionFixture.setMode("ready"));
-            await waitReady();
-          }
-          async function waitEnabledSubmit() {
-            await page.waitForFunction(() => {
-              const button = document.querySelector(".adoption-submit");
-              return Boolean(button) && !button.disabled;
-            });
+            const expectedDeclassification =
+              lang === "ko"
+                ? "위에 표시된 추가 읽기 권한자와 이 내용을 공유하는 것을 승인합니다"
+                : "I authorize sharing this content with the additional readers shown above";
+            assert.ok((await declassification.locator("xpath=..").innerText()).includes(expectedDeclassification));
+            await declassification.check();
+            await preview.locator('[data-adoption-checkbox="human"]').check();
             await page.evaluate(() =>
-              Promise.all(document.getAnimations().map((animation) => animation.finished.catch(() => {}))),
+              Promise.all(
+                document.getAnimations().map((animation) => animation.finished.catch(() => {})),
+              ),
             );
+            const scope = width <= 699 ? page.locator(".sheet") : page.locator("#context");
+            const overflow = await page.evaluate(() => {
+              const widthOk = (element) =>
+                !element || element.scrollWidth <= element.clientWidth + 1;
+              const picker = document.querySelector(".adoption-picker");
+              const preview = document.querySelector(".adoption-preview");
+              const scope = preview?.closest(".sheet, #context") || null;
+              return {
+                document: document.documentElement.scrollWidth <= window.innerWidth + 1,
+                picker: widthOk(picker),
+                preview: widthOk(preview),
+                scope: widthOk(scope),
+              };
+            });
+            assert.deepEqual(overflow, { document: true, picker: true, preview: true, scope: true });
+            const withinViewport = await page.evaluate(() => {
+              const viewport = window.innerWidth;
+              const controls = [
+                ...document.querySelectorAll(
+                  ".adoption-picker input, .adoption-picker select, .adoption-picker button, .adoption-preview input, .adoption-preview button",
+                ),
+              ];
+              return controls.every((element) => {
+                const rect = element.getBoundingClientRect();
+                return rect.left >= -1 && rect.right <= viewport + 1 && rect.width > 0;
+              });
+            });
+            assert.equal(withinViewport, true);
+            assert.equal(await scope.count(), 1);
+            assert.deepEqual(page.__errors, []);
+          } finally {
+            await page.close();
           }
-          async function confirmOnce() {
-            const before = await calls();
-            await preview.locator(".adoption-check input").check();
-            await waitEnabledSubmit();
-            await preview.locator(".adoption-submit").click();
-            await page.waitForFunction(
-              (expected) => window.adoptionFixture.calls.length === expected,
-              before + 1,
-            );
-          }
-          async function holdAndConfirm() {
-            const before = await calls();
-            const deferredStart = await deferredLength();
-            await page.evaluate(() => window.adoptionFixture.holdNextConfirm());
-            await preview.locator(".adoption-check input").check();
-            await waitEnabledSubmit();
-            await preview.locator(".adoption-submit").click();
-            await page.waitForFunction(
-              ({ expectedCalls, expectedDeferred }) =>
-                window.adoptionFixture.calls.length === expectedCalls &&
-                window.adoptionFixture.deferred.length === expectedDeferred &&
-                document
-                  .querySelector(".knowledge-section .adoption-preview")
-                  ?.getAttribute("data-adoption-pending") === "true",
-              { expectedCalls: before + 1, expectedDeferred: deferredStart + 1 },
-            );
-            return { before, deferredStart };
-          }
-          await waitReady();
-          assert.deepEqual(await page.evaluate(() => window.adoptionFixture.calls), []);
-          await twoFrames();
-          assert.deepEqual(
-            await page.evaluate(() => window.adoptionFixture.calls),
-            [],
-            `${tag} mounts without auto-apply or preview requests`,
-          );
-          assert.equal(await preview.getAttribute("data-adoption-state"), "ready");
-          const text = await preview.innerText();
-          assert.ok(text.includes(labels[lang].heading), text);
-          assert.ok(text.includes(labels[lang].confirm), text);
-          // Source-inherited permission notice names only accessible, unrestricted sources.
-          assert.equal(
-            await preview.locator('[data-adoption-permissions="source-inherited"]').count(),
-            1,
-          );
-          assert.equal(await preview.locator(".adoption-source-list li").count(), 1);
-          assert.equal(
-            await preview.locator(".adoption-source-list li").innerText(),
-            "Accessible Source Alpha",
-          );
-          for (const hidden of [
-            "RESTRICTED SECRET TITLE",
-            "RESTRICTED FLAG TITLE",
-            "RESTRICTED ACCESSIBLE TITLE",
-            "source-hidden",
-            "source-restricted",
-            "source-restricted-accessible",
-          ]) {
-            assert.equal(text.includes(hidden), false, hidden);
-            assert.equal(
-              (await preview.locator(".adoption-permissions").innerHTML()).includes(hidden),
-              false,
-              hidden,
-            );
-          }
-          assert.equal(
-            await preview.locator('[data-source-id="source-restricted-accessible"]').count(),
-            0,
-          );
-          const permissionsText = await preview.locator(".adoption-permissions").innerText();
-          assert.equal(/[0-9]/.test(permissionsText), false, permissionsText);
-          // Canonical Markdown and derived proposal stay in separate columns.
-          const canonical = preview.locator('[data-adoption-column="canonical"]');
-          const derived = preview.locator('[data-adoption-column="derived"]');
-          assert.ok((await canonical.locator("pre").innerText()).includes("# Canonical"));
-          assert.equal(
-            (await canonical.locator("pre").innerText()).includes("Derived proposal line"),
-            false,
-          );
-          assert.ok((await derived.locator("pre").innerText()).includes("Derived proposal line"));
-          assert.equal(
-            await canonical.locator('[data-manual-annotations-untouched="true"]').count(),
-            1,
-          );
-          assert.ok((await canonical.innerText()).includes("manual-tag"));
-          assert.ok((await canonical.innerText()).includes("7"));
-          assert.ok(
-            (await preview.locator(".adoption-line.is-add").first().innerText()).includes("+"),
-          );
-          assert.ok((await preview.locator(".adoption-line.is-remove").count()) >= 1);
-
-          // Missing authoritative confirmation pair disables submit and sends zero POSTs.
-          for (const missingKey of ["missingDigest", "missingRevision", "missingBoth"]) {
-            await setPreview(missingKey, { currentRevision: 4 });
-            const beforeMissing = await calls();
-            assert.equal(
-              await preview.locator(".adoption-submit").isDisabled(),
-              true,
-              missingKey,
-            );
-            assert.equal(
-              await preview.locator(".adoption-check input").isDisabled(),
-              true,
-              missingKey,
-            );
-            assert.equal(await preview.locator(".adoption-error").count(), 1, missingKey);
-            await preview.locator("form").evaluate((form) => form.requestSubmit());
-            await twoFrames();
-            assert.equal(await calls(), beforeMissing, missingKey);
-          }
-
-          // Markdown horizontal rules and plus lines inside a hunk stay in both columns.
-          await setPreview("markdownRule", { currentRevision: 4 });
-          assert.equal(
-            await preview.locator('[data-adoption-column="canonical"] pre').innerText(),
-            "---",
-          );
-          assert.equal(
-            await preview.locator('[data-adoption-column="derived"] pre').innerText(),
-            "+++",
-          );
-          assert.equal(
-            await preview.locator(".adoption-line.is-remove code").first().innerText(),
-            "---",
-          );
-          assert.equal(
-            await preview.locator(".adoption-line.is-add code").first().innerText(),
-            "+++",
-          );
-
-          await setPreview("base", { currentRevision: 4 });
-          await checkOverflow("ready populated preview");
-          // Explicit checkbox + button gating; nothing auto-applies on open.
-          const checkbox = preview.locator(".adoption-check input");
-          const submit = preview.locator(".adoption-submit");
-          assert.equal(await checkbox.isChecked(), false);
-          assert.equal(await checkbox.isDisabled(), false);
-          assert.equal(await submit.isDisabled(), true);
-          await checkbox.check();
-          await waitEnabledSubmit();
-          assert.equal(await submit.isDisabled(), false);
-          assert.deepEqual(await page.evaluate(() => window.adoptionFixture.calls), []);
-          const aa = await page.evaluate(sweepText);
-          assert.ok(aa.count >= 10, `${tag} AA sample count ${aa.count}`);
-          assert.ok(aa.lowest.ratio >= 4.5, `${tag} AA ${JSON.stringify(aa)}`);
-          await submit.click();
-          await page.waitForFunction(() => window.adoptionFixture.calls.length === 1);
-          await preview.locator(".adoption-success").waitFor();
-          await page.waitForFunction(() => {
-            const button = document.querySelector(".adoption-submit");
-            return Boolean(button) && button.disabled;
-          });
-          const baseCalls = await page.evaluate(() => window.adoptionFixture.calls);
-          assert.deepEqual(baseCalls, [
-            {
-              path: "/knowledge/adoptions/confirm",
-              method: "POST",
-              body: {
-                derived_artifact_id: "artifact-fixture",
-                derived_artifact_version: 2,
-                canonical_target_note_id: "target-fixture",
-                expected_revision: 4,
-                confirmation_digest: digest,
-                mode: "append",
-                human_confirmed: true,
-                auto_apply: false,
-                modify_manual_annotations: false,
-              },
-            },
-          ]);
-          assert.equal(await checkbox.isChecked(), false);
-          assert.equal(await submit.isDisabled(), true);
-          await twoFrames();
-          assert.equal(await calls(), 1);
-
-          // Initial stale due to target revision mismatch disables confirmation.
-          await setPreview("base", { currentRevision: 5 });
-          assert.equal(await preview.getAttribute("data-adoption-stale"), "true");
-          assert.ok(
-            (await preview.locator(".adoption-banner.is-stale").innerText()).includes(
-              labels[lang].stale,
-            ),
-          );
-          assert.equal(await preview.locator(".adoption-check input").isDisabled(), true);
-          assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
-
-          // 409 precondition stale disables after response and shows conflict/stale copy.
-          await setPreview("base", {
-            currentRevision: 4,
-            error: { status: 409, detail: "precondition_stale" },
-          });
-          await confirmOnce();
-          await preview.locator(".adoption-error").waitFor();
-          await page.waitForFunction(
-            () => document.querySelector(".adoption-preview")?.getAttribute("data-adoption-stale") === "true",
-          );
-          assert.equal(await preview.getAttribute("data-adoption-stale"), "true");
-          assert.ok(
-            (await preview.locator(".adoption-banner.is-stale").innerText()).includes(
-              labels[lang].stale,
-            ),
-          );
-          assert.ok(
-            (await preview.locator(".adoption-error").innerText()).includes(
-              labels[lang].staleError,
-            ),
-          );
-          assert.equal(await preview.locator(".adoption-check input").isDisabled(), true);
-          assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
-
-          // 403 forbidden disables further confirmation with explicit permission copy.
-          const before403 = await calls();
-          await setPreview("base", {
-            currentRevision: 4,
-            error: { status: 403, detail: "write_denied" },
-          });
-          await confirmOnce();
-          await preview.locator(".adoption-error").waitFor();
-          await page.waitForFunction(
-            () => document.querySelector(".adoption-preview")?.getAttribute("data-adoption-state") === "forbidden",
-          );
-          assert.equal(await preview.getAttribute("data-adoption-state"), "forbidden");
-          assert.equal(
-            await preview.locator(".adoption-error").innerText(),
-            labels[lang].forbidden,
-          );
-          assert.equal(await preview.locator(".adoption-check input").isDisabled(), true);
-          assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
-          assert.equal(await calls(), before403 + 1);
-
-          // 404 unavailable renders the default-off disabled state with no follow-up spam.
-          await setPreview("base", {
-            currentRevision: 4,
-            error: { status: 404, detail: "Adoption unavailable" },
-          });
-          await confirmOnce();
-          await preview.locator(".adoption-banner.is-off").waitFor();
-          assert.equal(await preview.getAttribute("data-adoption-state"), "disabled");
-          assert.equal(await preview.getAttribute("data-adoption-unavailable"), "true");
-          assert.ok((await preview.innerText()).includes(labels[lang].missing404));
-          assert.equal(await preview.locator(".adoption-submit").count(), 0);
-          const after404 = await calls();
-          await twoFrames();
-          assert.equal(await calls(), after404);
-
-          // Late v2 completion cannot unlock or overwrite a pending v3 request.
-          await setPreview("base", { currentRevision: 4 });
-          const v2Hold = await holdAndConfirm();
-          const digestV3 = "c".repeat(64);
-          await page.evaluate(() => {
-            window.adoptionFixture.setCurrentRevision(5);
-            window.adoptionFixture.setPreviewKey("v3");
-          });
-          await page.waitForFunction(
-            (expected) =>
-              document.querySelector("[data-adoption-digest]")?.getAttribute("data-adoption-digest") ===
-              expected,
-            digestV3,
-          );
-          await page.waitForFunction(
-            () =>
-              document
-                .querySelector(".knowledge-section .adoption-preview")
-                ?.getAttribute("data-adoption-pending") === "false",
-          );
-          const v3Hold = await holdAndConfirm();
-          await page.evaluate(
-            (index) => window.adoptionFixture.rejectDeferred(index, 500, "synthetic_500"),
-            v2Hold.deferredStart,
-          );
-          await twoFrames();
-          assert.equal(await preview.getAttribute("data-adoption-pending"), "true");
-          assert.equal(await preview.getAttribute("data-adoption-state"), "pending");
-          assert.equal(await preview.getAttribute("data-adoption-stale"), "false");
-          assert.equal(await preview.locator(".adoption-error").count(), 0);
-          assert.equal(
-            await preview.locator("[data-adoption-digest]").getAttribute("data-adoption-digest"),
-            digestV3,
-          );
-          assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
-          assert.equal(await calls(), v3Hold.before + 1);
-          await page.evaluate(
-            (index) => window.adoptionFixture.resolveDeferred(index),
-            v3Hold.deferredStart,
-          );
-          await page.waitForFunction(
-            (expected) =>
-              window.adoptionFixture.calls.length === expected &&
-              document
-                .querySelector(".knowledge-section .adoption-preview")
-                ?.getAttribute("data-adoption-pending") === "false",
-            v3Hold.before + 1,
-          );
-          await preview.locator(".adoption-success").waitFor();
-          assert.equal(
-            await preview.locator("[data-adoption-digest]").getAttribute("data-adoption-digest"),
-            digestV3,
-          );
-          assert.equal(await calls(), v3Hold.before + 1);
-          assert.equal(await preview.locator(".adoption-check input").isChecked(), false);
-          assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
-
-          // Late note A success/403/409/404 must not alter note B status or errors.
-          for (const outcome of [
-            { name: "success" },
-            { name: "403", status: 403, detail: "write_denied" },
-            { name: "409", status: 409, detail: "precondition_stale" },
-            { name: "404", status: 404, detail: "Adoption unavailable" },
-          ]) {
-            await setPreview("noteA", { currentRevision: 4 });
-            const notifyBefore = await page.evaluate(() => window.adoptionFixture.notifyCount);
-            const hold = await holdAndConfirm();
-            await page.evaluate(() => window.adoptionFixture.setPreviewKey("noteB"));
-            const digestB = "e".repeat(64);
-            await page.waitForFunction(
-              (expected) =>
-                document
-                  .querySelector("[data-adoption-digest]")
-                  ?.getAttribute("data-adoption-digest") === expected,
-              digestB,
-            );
-            await page.waitForFunction(
-              () =>
-                document
-                  .querySelector(".knowledge-section .adoption-preview")
-                  ?.getAttribute("data-adoption-pending") === "false",
-            );
-            if (outcome.name === "success") {
-              await page.evaluate(
-                (index) => window.adoptionFixture.resolveDeferred(index),
-                hold.deferredStart,
-              );
-            } else {
-              await page.evaluate(
-                ({ index, status, detail }) =>
-                  window.adoptionFixture.rejectDeferred(index, status, detail),
-                { index: hold.deferredStart, status: outcome.status, detail: outcome.detail },
-              );
-            }
-            await twoFrames();
-            assert.equal(
-              await preview.getAttribute("data-adoption-state"),
-              "ready",
-              `${tag} noteB ${outcome.name}`,
-            );
-            assert.equal(await preview.getAttribute("data-adoption-pending"), "false");
-            assert.equal(await preview.getAttribute("data-adoption-stale"), "false");
-            assert.equal(await preview.getAttribute("data-adoption-unavailable"), "false");
-            assert.equal(await preview.locator(".adoption-success").count(), 0);
-            assert.equal(await preview.locator(".adoption-error").count(), 0);
-            assert.equal(await preview.locator(".adoption-banner.is-stale").count(), 0);
-            assert.equal(await preview.locator(".adoption-banner.is-off").count(), 0);
-            assert.equal(await preview.locator(".adoption-check input").isChecked(), false);
-            assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
-            assert.equal(
-              await preview.locator("[data-adoption-digest]").getAttribute("data-adoption-digest"),
-              digestB,
-            );
-            assert.equal(await calls(), hold.before + 1);
-            assert.equal(
-              await page.evaluate(() => window.adoptionFixture.notifyCount),
-              notifyBefore,
-            );
-          }
-
-          // Returning to the same pending proposal must not clear its in-flight guard.
-          for (const outcome of [
-            { name: "success" },
-            { name: "500", status: 500, detail: "synthetic_500" },
-          ]) {
-            await setPreview("noteA", { currentRevision: 4 });
-            const hold = await holdAndConfirm();
-            const digestA = "d".repeat(64);
-            const digestB = "e".repeat(64);
-            await page.evaluate(() => window.adoptionFixture.setPreviewKey("noteB"));
-            await page.waitForFunction(
-              (expected) =>
-                document
-                  .querySelector("[data-adoption-digest]")
-                  ?.getAttribute("data-adoption-digest") === expected,
-              digestB,
-            );
-            await page.waitForFunction(
-              () =>
-                document
-                  .querySelector(".knowledge-section .adoption-preview")
-                  ?.getAttribute("data-adoption-pending") === "false",
-            );
-            await page.evaluate(() => window.adoptionFixture.setPreviewKey("noteA"));
-            await page.waitForFunction(
-              (expected) =>
-                document
-                  .querySelector("[data-adoption-digest]")
-                  ?.getAttribute("data-adoption-digest") === expected,
-              digestA,
-            );
-            await page.waitForFunction(
-              () =>
-                document
-                  .querySelector(".knowledge-section .adoption-preview")
-                  ?.getAttribute("data-adoption-pending") === "true",
-            );
-            assert.equal(
-              await preview.getAttribute("data-adoption-state"),
-              "pending",
-              `${tag} A pending return ${outcome.name}`,
-            );
-            assert.equal(await preview.locator(".adoption-check input").isDisabled(), true);
-            assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
-            assert.equal(await calls(), hold.before + 1);
-            await preview.locator("form").evaluate((form) => form.requestSubmit());
-            await twoFrames();
-            assert.equal(
-              await calls(),
-              hold.before + 1,
-              `${tag} no duplicate POST A ${outcome.name}`,
-            );
-            assert.equal(await deferredLength(), hold.deferredStart + 1);
-            if (outcome.name === "success") {
-              await page.evaluate(
-                (index) => window.adoptionFixture.resolveDeferred(index),
-                hold.deferredStart,
-              );
-            } else {
-              await page.evaluate(
-                ({ index, status, detail }) =>
-                  window.adoptionFixture.rejectDeferred(index, status, detail),
-                { index: hold.deferredStart, status: outcome.status, detail: outcome.detail },
-              );
-            }
-            await page.waitForFunction(
-              () =>
-                document
-                  .querySelector(".knowledge-section .adoption-preview")
-                  ?.getAttribute("data-adoption-pending") === "false",
-            );
-            await twoFrames();
-            assert.equal(
-              await preview.getAttribute("data-adoption-state"),
-              "ready",
-              `${tag} A cleared ${outcome.name}`,
-            );
-            assert.equal(await preview.locator(".adoption-success").count(), 0);
-            assert.equal(await preview.locator(".adoption-error").count(), 0);
-            assert.equal(await preview.locator(".adoption-check input").isDisabled(), false);
-            assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
-            assert.equal(await calls(), hold.before + 1);
-            assert.equal(await deferredLength(), hold.deferredStart + 1);
-          }
-
-          // Populated ready-state overflow is checked before switching to disabled.
-          await setPreview("base", { currentRevision: 4 });
-          await checkOverflow("ready populated preview before disabled");
-          const beforeDisabled = await calls();
-          await page.evaluate(() => window.adoptionFixture.setMode("none"));
-          await page.locator(".adoption-preview").waitFor({ state: "hidden" });
-          assert.equal(await page.locator(".adoption-preview").count(), 0);
-          await page.evaluate(() => window.adoptionFixture.setMode("disabled"));
-          await preview.waitFor();
-          assert.equal(await preview.getAttribute("data-adoption-state"), "disabled");
-          assert.ok((await preview.innerText()).includes(labels[lang].disabled));
-          assert.equal(await calls(), beforeDisabled);
-
-          assert.deepEqual(errors, []);
-          console.log("PASS", width, height, theme, lang);
-        } catch (error) {
-          failures++;
-          console.error("FAIL", width, height, theme, lang, errors.slice(0, 2), error.stack);
-          process.exitCode = 1;
-        } finally {
-          await page.close();
-        }
+        });
       }
     }
   }
 } finally {
+  if (activePage) await activePage.close().catch(() => {});
   await browser.close();
   await new Promise((resolve) => server.close(resolve));
 }
 if (failures === 0) console.log("knowledge-adoption-browser: all cases passed");
+else process.exitCode = 1;

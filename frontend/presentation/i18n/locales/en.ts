@@ -757,15 +757,15 @@ export const en: TranslationResources = {
     sectionTitle: "Derived adoption preview",
     heading: "Review derived adoption",
     description:
-      "Derived knowledge inherits source document permissions and never broadens access. Nothing is applied until you review the diff and explicitly confirm.",
+      "Derived knowledge inherits source document permissions. Sharing with a broader audience requires an explicit declassification confirmation, and nothing is applied until you review the diff and confirm.",
     unavailableHeading: "Derived adoption is off",
     unavailableBody:
       "Derived adoption is disabled in this deployment. No preview, confirmation, or write request is sent.",
     unavailable404:
       "Derived adoption returned 404 because it is disabled in this deployment. Nothing was applied.",
-    permissionsLabel: "Source-inherited permissions",
+    permissionsLabel: "Audience impact",
     permissionsBody:
-      "Only people who can read every inherited source can see this derived proposal. Source access is checked live, and restricted sources are never named or counted here.",
+      "Only the live server audience review determines these counts and scope labels. Hidden readers, identities, and tokens are never shown.",
     inheritedSources: "Accessible inherited sources",
     noAccessibleSources: "No inherited source names are available to display.",
     restrictedHidden: "Restricted or inaccessible sources are not shown or counted.",
@@ -803,8 +803,9 @@ export const en: TranslationResources = {
     confirmButton: "Confirm and submit adoption",
     confirmPending: "Submitting confirmation…",
     confirmNote:
-      "Confirmation sends only this reviewed proposal digest and expected revision. It never applies on render or automatically.",
+      "Confirmation sends only this reviewed proposal digest, audience digest, expected revision, and explicit confirmations. It never applies on render or automatically and never retries automatically.",
     digestLabel: "Proposal digest",
+    audienceDigestLabel: "Audience diff digest",
     unsupported:
       "This proposal cannot be confirmed because it is missing a human confirmation requirement, a reviewed digest, or safe manual-annotation guarantees.",
     confirmedStatus: "Adoption confirmation submitted.",
@@ -814,7 +815,73 @@ export const en: TranslationResources = {
     confirmMissing: "This adoption preview is no longer available.",
     confirmConflict:
       "The proposal could not be confirmed because its preconditions changed. Refresh the preview and try again.",
+    confirmDeclassificationRequired:
+      "The required declassification confirmation no longer matches this proposal. Refresh the preview and try again.",
+    confirmInvalid:
+      "The confirmation request was rejected as invalid. Refresh the preview and try again.",
     confirmFailed: "Could not submit the adoption confirmation.",
+    audienceHeading: "Audience impact",
+    audienceBody:
+      "These counts and scope labels come from the live server audience review. Hidden readers, identities, and tokens are never shown.",
+    sourceCommonReaders: "Source common readers",
+    targetReaders: "Target readers",
+    addedReaders: "Added readers",
+    addedEditors: "Added editors",
+    addedLinkScopes: "Added link or token scopes",
+    noAddedLinkScopes: "No added link or token scopes.",
+    publicReadYes: "Includes a public read link.",
+    publicReadNo: "No public read link.",
+    scopeShareLink: "Share link",
+    scopeMcpDelegation: "MCP delegation",
+    scopeNote: "This page",
+    scopeWorkspace: "Entire workspace",
+    scopeNotes: "Selected pages",
+    accessModePublicRead: "Public read",
+    accessModeInvite: "Invite",
+    roleViewer: "Viewer",
+    roleEditor: "Editor",
+    scopeNoExpiry: "No expiry",
+    scopeExpires: "Expires {{date}}",
+    mcpScopeRead: "read",
+    mcpScopeSearch: "search",
+    mcpScopeLinks: "links",
+    declassificationHeading: "Additional sharing requires explicit confirmation",
+    declassificationWarning:
+      "This target page has a broader audience than the source pages. Review the added readers and scopes above, then explicitly authorize the additional sharing below.",
+    declassificationNotRequired:
+      "No readers, editors, or link scopes are added beyond the source audience. No declassification confirmation is required.",
+    declassificationCheckbox:
+      "I authorize sharing this content with the additional readers shown above",
+    invalidPolicyHeading: "Preview cannot be confirmed",
+    invalidPolicy:
+      "This preview is missing required server policy fields or returned malformed policy data. Confirmation is disabled.",
+    pickerSearchLabel: "Search derived artifacts",
+    pickerSearchPlaceholder: "Search by title or content",
+    pickerSearchButton: "Search artifacts",
+    pickerSearching: "Searching…",
+    pickerSearchError: "Could not search derived artifacts. Try again.",
+    pickerResultsLabel: "Artifact",
+    pickerSelectArtifact: "Select an artifact",
+    pickerNoResults: "No authorized derived artifacts matched.",
+    pickerVersionLabel: "Artifact version",
+    pickerVersionInvalid: "Enter a positive artifact version.",
+    pickerTargetLabel: "Writable saved target page",
+    pickerSelectTarget: "Select a target page",
+    pickerNoTargets: "No saved writable pages are available.",
+    pickerModeLabel: "Adoption mode",
+    modeAppend: "Append",
+    modeReplaceBody: "Replace body",
+    pickerPreviewButton: "Load preview",
+    pickerPreviewPending: "Loading preview…",
+    pickerEditRequired: "Workspace editor or owner role is required for adoption.",
+    pickerPermissionNote:
+      "The server rechecks live read access to every source and write access to the target before preview and commit.",
+    previewInvalid:
+      "The preview request was rejected as invalid. Check the selected artifact version and target, then try again.",
+    previewForbidden:
+      "You do not have live read access to every source or write access to the target. Nothing was previewed.",
+    previewStale: "The artifact, source, target, or policy changed. Load the preview again.",
+    previewFailed: "Could not load the adoption preview.",
   },
   awareness: {
     heading: "Awareness",

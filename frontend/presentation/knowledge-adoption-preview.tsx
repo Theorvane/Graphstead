@@ -1,12 +1,12 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
+  AdoptionAudienceDiff,
+  AdoptionAudienceScope,
   AdoptionConfirmRequest,
   AdoptionConfirmResult,
   AdoptionPreviewProposal,
   AdoptionPreviewResponse,
-  AdoptionPreviewSource,
-  ManualAnnotations,
   WikiClient,
 } from "../contracts/wiki";
 
@@ -23,12 +23,165 @@ export interface KnowledgeAdoptionPreviewProps {
   unavailable?: boolean;
   stale?: boolean;
   currentRevision?: number;
+  targetTitle?: string;
   onConfirm?: (
     request: AdoptionConfirmRequest,
   ) => Promise<AdoptionConfirmResult | void> | AdoptionConfirmResult | void;
   onConfirmed?: (result: AdoptionConfirmResult, request: AdoptionConfirmRequest) => void;
   onNotify?: (message: string) => void;
   onDismiss?: () => void;
+}
+
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+function isPositiveInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
+function isNonNegativeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function isSha256(value: unknown): value is string {
+  return typeof value === "string" && SHA256_RE.test(value);
+}
+
+function isExpiry(value: unknown): value is string | null {
+  if (value === null) return true;
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+function validateAudienceScope(value: unknown): AdoptionAudienceScope | null {
+  if (!isRecord(value)) return null;
+  if (!isExpiry(value.expires)) return null;
+  if (value.kind === "share_link") {
+    if (
+      (value.scope_type !== "note" && value.scope_type !== "workspace") ||
+      (value.access_mode !== "public_read" && value.access_mode !== "invite") ||
+      (value.role !== "viewer" && value.role !== "editor") ||
+      (value.access_mode === "public_read" && value.role !== "viewer")
+    ) {
+      return null;
+    }
+    return value as unknown as AdoptionAudienceScope;
+  }
+  if (value.kind === "mcp_delegation") {
+    if (
+      (value.scope_type !== "notes" && value.scope_type !== "workspace") ||
+      (value.role !== "viewer" && value.role !== "editor") ||
+      !Array.isArray(value.scopes) ||
+      value.scopes.length === 0 ||
+      !value.scopes.every((scope) => scope === "read" || scope === "search" || scope === "links") ||
+      new Set(value.scopes).size !== value.scopes.length
+    ) {
+      return null;
+    }
+    return value as unknown as AdoptionAudienceScope;
+  }
+  return null;
+}
+
+function validateAudienceDiff(value: unknown): AdoptionAudienceDiff | null {
+  if (!isRecord(value)) return null;
+  const sourceCommonReaders = value.source_common_readers;
+  const targetReaders = value.target_readers;
+  const addedReaders = value.added_readers;
+  const addedEditors = value.added_editors;
+  if (
+    !isNonNegativeInt(sourceCommonReaders) ||
+    !isNonNegativeInt(targetReaders) ||
+    !isNonNegativeInt(addedReaders) ||
+    !isNonNegativeInt(addedEditors) ||
+    typeof value.public_read !== "boolean" ||
+    !Array.isArray(value.added_link_scopes)
+  ) {
+    return null;
+  }
+  const scopes: AdoptionAudienceScope[] = [];
+  for (const item of value.added_link_scopes) {
+    const parsed = validateAudienceScope(item);
+    if (!parsed) return null;
+    scopes.push(parsed);
+  }
+  return {
+    source_common_readers: sourceCommonReaders,
+    target_readers: targetReaders,
+    added_readers: addedReaders,
+    added_editors: addedEditors,
+    added_link_scopes: scopes,
+    public_read: value.public_read,
+  };
+}
+
+function validateProposal(value: unknown): AdoptionPreviewProposal | null {
+  if (!isRecord(value)) return null;
+  if (
+    !isNonEmptyString(value.workspace_id) ||
+    !isNonEmptyString(value.derived_artifact_id) ||
+    !isPositiveInt(value.derived_artifact_version) ||
+    !isSha256(value.derived_payload_sha256) ||
+    !isNonEmptyString(value.generator_version) ||
+    !isNonEmptyString(value.rule_version) ||
+    !isNonEmptyString(value.schema_version) ||
+    !isNonEmptyString(value.canonical_target_note_id) ||
+    !isPositiveInt(value.expected_target_revision) ||
+    !isPositiveInt(value.expected_revision) ||
+    value.expected_target_revision !== value.expected_revision ||
+    !isSha256(value.expected_target_body_sha256) ||
+    !isNonNegativeInt(value.expected_manual_annotations_rev) ||
+    (value.mode !== "append" && value.mode !== "replace_body") ||
+    !isSha256(value.proposed_body_sha256) ||
+    typeof value.unified_diff !== "string" ||
+    !isSha256(value.diff_sha256) ||
+    typeof value.preserves_bom !== "boolean" ||
+    !isNonEmptyString(value.line_ending) ||
+    typeof value.ends_with_newline !== "boolean" ||
+    !Array.isArray(value.source_preconditions) ||
+    !isPositiveInt(value.required_access_version) ||
+    value.manual_annotations_untouched !== true ||
+    value.requires_human_confirmation !== true ||
+    value.automatic_write_allowed !== false ||
+    value.sharing_policy_gate_pending !== false ||
+    value.execution_status !== "confirmation_gated" ||
+    !isSha256(value.proposal_digest) ||
+    !isSha256(value.confirmation_digest) ||
+    !isSha256(value.audience_diff_digest) ||
+    typeof value.declassification_required !== "boolean"
+  ) {
+    return null;
+  }
+  const audienceDiff = validateAudienceDiff(value.audience_diff);
+  if (!audienceDiff) return null;
+  const computedDeclassification =
+    audienceDiff.added_readers > 0 ||
+    audienceDiff.added_editors > 0 ||
+    audienceDiff.added_link_scopes.length > 0;
+  if (
+    computedDeclassification !== value.declassification_required ||
+    audienceDiff.added_readers > audienceDiff.target_readers ||
+    audienceDiff.added_editors > audienceDiff.target_readers
+  ) {
+    return null;
+  }
+  for (const source of value.source_preconditions) {
+    if (
+      !isRecord(source) ||
+      !isNonEmptyString(source.note_id) ||
+      !isPositiveInt(source.revision) ||
+      !isSha256(source.body_sha256)
+    ) {
+      return null;
+    }
+  }
+  return value as unknown as AdoptionPreviewProposal;
 }
 
 function parseDiffRows(diff: string): DiffRow[] {
@@ -54,14 +207,6 @@ function parseDiffRows(diff: string): DiffRow[] {
   return rows;
 }
 
-function visibleSources(preview: AdoptionPreviewResponse | null): AdoptionPreviewSource[] {
-  if (!preview?.accessible_sources) return [];
-  return preview.accessible_sources.filter((source) => {
-    if (source.restricted === true || source.accessible !== true) return false;
-    return typeof source.title === "string" && source.title.trim().length > 0;
-  });
-}
-
 function errorStatus(err: unknown): number {
   return err && typeof err === "object" && "status" in err
     ? Number((err as { status?: unknown }).status) || 0
@@ -69,42 +214,21 @@ function errorStatus(err: unknown): number {
 }
 
 function errorCode(err: unknown): string {
+  if (err && typeof err === "object" && "code" in err) {
+    const code = (err as { code?: unknown }).code;
+    if (typeof code === "string") return code;
+  }
   return err instanceof Error ? err.message : "";
 }
 
-function digestFor(proposal: AdoptionPreviewProposal | null): string {
-  const value = proposal?.confirmation_digest;
-  return typeof value === "string" ? value.trim() : "";
-}
-
-function expectedRevisionFor(proposal: AdoptionPreviewProposal | null): number | null {
-  const value = proposal?.expected_revision;
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
-}
-
-function proposalKeyFor(proposal: AdoptionPreviewProposal | null): string {
-  if (!proposal) return "";
-  const digest = digestFor(proposal);
-  const revision = expectedRevisionFor(proposal);
-  if (!digest || revision === null) return "";
-  return [
-    proposal.canonical_target_note_id,
-    proposal.derived_artifact_id,
-    digest,
-    String(revision),
-  ].join(":");
-}
-
-function annotationValues(values: string[] | undefined): string {
-  return values && values.length ? values.join(", ") : "";
-}
-
-function manualAnnotationSummary(annotations: ManualAnnotations | undefined) {
-  if (!annotations) return null;
-  const tags = annotationValues(annotations.tags);
-  const categories = annotationValues(annotations.categories);
-  if (!tags && !categories) return null;
-  return { tags, categories };
+function formatExpiry(expires: string, language: string): string {
+  const ms = Date.parse(expires);
+  if (!Number.isFinite(ms)) return expires;
+  try {
+    return new Date(ms).toLocaleString(language);
+  } catch {
+    return expires;
+  }
 }
 
 export function KnowledgeAdoptionPreview({
@@ -113,38 +237,43 @@ export function KnowledgeAdoptionPreview({
   unavailable = false,
   stale = false,
   currentRevision,
+  targetTitle,
   onConfirm,
   onConfirmed,
   onNotify,
   onDismiss,
 }: KnowledgeAdoptionPreviewProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const ids = useId().replace(/:/g, "");
-  const [confirmed, setConfirmed] = useState(false);
+  const [humanConfirmed, setHumanConfirmed] = useState(false);
+  const [declassificationConfirmed, setDeclassificationConfirmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [success, setSuccess] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [serverUnavailable, setServerUnavailable] = useState(false);
   const [forbidden, setForbidden] = useState(false);
+  const [invalidRequest, setInvalidRequest] = useState(false);
   const [staleError, setStaleError] = useState(false);
   const [, setInFlightVersion] = useState(0);
   const requestSeqRef = useRef(0);
   const mountedRef = useRef(true);
   const inFlightKeysRef = useRef<Set<string>>(new Set());
 
-  const proposal = preview?.proposal ?? null;
-  const confirmationDigest = digestFor(proposal);
-  const expectedRevision = expectedRevisionFor(proposal);
-  const proposalKey = proposalKeyFor(proposal);
+  const rawProposal = preview && isRecord(preview) ? preview.proposal : null;
+  const proposal = validateProposal(rawProposal);
   const proposalIdentity = proposal
     ? [
         proposal.derived_artifact_id,
         proposal.derived_artifact_version,
         proposal.canonical_target_note_id,
-        confirmationDigest,
-        expectedRevision ?? "",
+        proposal.confirmation_digest,
+        proposal.expected_revision,
+        proposal.audience_diff_digest,
+        String(proposal.declassification_required),
+        proposal.mode,
       ].join(":")
     : "";
+  const proposalKey = proposalIdentity;
   const activeIdentityRef = useRef(proposalIdentity);
   const activeKeyRef = useRef(proposalKey);
   activeKeyRef.current = proposalKey;
@@ -163,12 +292,14 @@ export function KnowledgeAdoptionPreview({
   }, []);
 
   useEffect(() => {
-    setConfirmed(false);
+    setHumanConfirmed(false);
+    setDeclassificationConfirmed(false);
     setBusy(false);
     setSuccess(false);
     setErrorMessage("");
     setServerUnavailable(false);
     setForbidden(false);
+    setInvalidRequest(false);
     setStaleError(false);
   }, [proposalIdentity]);
 
@@ -181,7 +312,7 @@ export function KnowledgeAdoptionPreview({
         aria-labelledby={`${ids}-heading`}
         data-adoption-state="disabled"
         data-adoption-disabled="true"
-        data-adoption-unavailable={String(serverUnavailable)}
+        data-adoption-unavailable={String(serverUnavailable || unavailable)}
       >
         <div className="adoption-header">
           <h4 id={`${ids}-heading`}>{t("adoption.heading")}</h4>
@@ -195,38 +326,53 @@ export function KnowledgeAdoptionPreview({
     );
   }
 
-  if (!preview) return null;
-  if (!proposal) return null;
+  if (!proposal) {
+    return (
+      <section
+        className="adoption-preview"
+        aria-labelledby={`${ids}-heading`}
+        data-adoption-state="invalid"
+        data-adoption-disabled="true"
+        data-adoption-invalid="true"
+        data-adoption-declassification-required="false"
+      >
+        <div className="adoption-header">
+          <h4 id={`${ids}-heading`}>{t("adoption.heading")}</h4>
+          <p>{t("adoption.description")}</p>
+        </div>
+        <div className="adoption-banner is-stale" role="alert">
+          <b>{t("adoption.invalidPolicyHeading")}</b>
+          <p>{t("adoption.invalidPolicy")}</p>
+        </div>
+      </section>
+    );
+  }
 
+  const confirmationDigest = proposal.confirmation_digest;
+  const expectedRevision = proposal.expected_revision;
+  const declassificationRequired = proposal.declassification_required;
   const revisionMismatch =
     typeof currentRevision === "number" &&
     expectedRevision !== null &&
     currentRevision !== expectedRevision;
   const isStale = stale || staleError || revisionMismatch;
-  const safeProposal =
-    proposal.requires_human_confirmation === true &&
-    proposal.automatic_write_allowed === false &&
-    proposal.manual_annotations_untouched === true;
-  const missingRequirements = !confirmationDigest || expectedRevision === null || !safeProposal;
   const dispatchAvailable = Boolean(api || onConfirm);
-  const disabled = !dispatchAvailable || missingRequirements || forbidden;
+  const disabled = !dispatchAvailable || forbidden || invalidRequest;
   const inFlightForCurrent = proposalKey.length > 0 && inFlightKeysRef.current.has(proposalKey);
   const pending = busy || inFlightForCurrent;
   const canConfirm = Boolean(
     proposal &&
-      confirmationDigest &&
-      expectedRevision !== null &&
-      safeProposal &&
       dispatchAvailable &&
       proposalKey &&
       !pending &&
       !inFlightForCurrent &&
       !isStale &&
       !forbidden &&
-      confirmed,
+      !invalidRequest &&
+      humanConfirmed &&
+      (!declassificationRequired || declassificationConfirmed),
   );
 
-  const sources = visibleSources(preview);
   const diffRows = parseDiffRows(proposal.unified_diff);
   const removedLines = diffRows
     .filter((row) => row.kind === "remove")
@@ -236,17 +382,24 @@ export function KnowledgeAdoptionPreview({
     .filter((row) => row.kind === "add")
     .map((row) => row.text)
     .join("\n");
-  const canonicalText =
-    preview.canonical_markdown !== undefined ? preview.canonical_markdown : removedLines;
-  const proposedText =
-    preview.proposed_markdown !== undefined ? preview.proposed_markdown : addedLines;
-  const annotations = manualAnnotationSummary(preview.manual_annotations);
-  const state = pending ? "pending" : isStale ? "stale" : forbidden ? "forbidden" : "ready";
+  const canonicalText = removedLines;
+  const proposedText = addedLines;
+  const targetLabel = targetTitle || t("adoption.targetUntitled");
+  const state = pending
+    ? "pending"
+    : isStale
+      ? "stale"
+      : forbidden
+        ? "forbidden"
+        : invalidRequest
+          ? "invalid"
+          : "ready";
 
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!proposal || !canConfirm || expectedRevision === null) return;
+    if (!proposal || !canConfirm) return;
     if (!proposalKey || inFlightKeysRef.current.has(proposalKey)) return;
+    if (declassificationRequired && !declassificationConfirmed) return;
     inFlightKeysRef.current.add(proposalKey);
     const requestKey = proposalKey;
     const requestSeq = ++requestSeqRef.current;
@@ -262,12 +415,14 @@ export function KnowledgeAdoptionPreview({
       derived_artifact_id: proposal.derived_artifact_id,
       derived_artifact_version: proposal.derived_artifact_version,
       canonical_target_note_id: proposal.canonical_target_note_id,
-      expected_revision: expectedRevision,
-      confirmation_digest: confirmationDigest,
+      expected_revision: proposal.expected_revision,
+      confirmation_digest: proposal.confirmation_digest,
+      audience_diff_digest: proposal.audience_diff_digest,
       mode: proposal.mode,
       human_confirmed: true,
       auto_apply: false,
       modify_manual_annotations: false,
+      declassification_confirmed: declassificationRequired ? declassificationConfirmed : false,
     };
     try {
       let result: AdoptionConfirmResult = {};
@@ -280,12 +435,16 @@ export function KnowledgeAdoptionPreview({
         result = (await onConfirm(request)) ?? {};
       }
       if (!requestIsActive()) return;
-      setConfirmed(false);
+      setHumanConfirmed(false);
+      setDeclassificationConfirmed(false);
       setSuccess(true);
       onNotify?.(t("adoption.confirmedStatus"));
       onConfirmed?.(result, request);
     } catch (err) {
       if (!requestIsActive()) return;
+      setHumanConfirmed(false);
+      setDeclassificationConfirmed(false);
+      setSuccess(false);
       const status = errorStatus(err);
       const code = errorCode(err);
       if (status === 404 || code === "adoption_unavailable") {
@@ -303,8 +462,13 @@ export function KnowledgeAdoptionPreview({
         setErrorMessage(
           code === "confirmation_digest_mismatch"
             ? t("adoption.confirmConflict")
-            : t("adoption.confirmStale"),
+            : code === "human_confirmation_required"
+              ? t("adoption.confirmDeclassificationRequired")
+              : t("adoption.confirmStale"),
         );
+      } else if (status === 400 || code === "invalid_adoption_request") {
+        setInvalidRequest(true);
+        setErrorMessage(t("adoption.confirmInvalid"));
       } else {
         setErrorMessage(t("adoption.confirmFailed"));
       }
@@ -325,7 +489,10 @@ export function KnowledgeAdoptionPreview({
       data-adoption-disabled={String(disabled)}
       data-adoption-stale={String(isStale)}
       data-adoption-pending={String(pending)}
-      data-adoption-confirmed={String(confirmed)}
+      data-adoption-confirmed={String(humanConfirmed)}
+      data-adoption-declassification-required={String(declassificationRequired)}
+      data-adoption-declassification-confirmed={String(declassificationConfirmed)}
+      data-adoption-invalid={String(invalidRequest)}
       data-adoption-unavailable={String(serverUnavailable)}
     >
       <div className="adoption-header">
@@ -342,29 +509,114 @@ export function KnowledgeAdoptionPreview({
         className="adoption-notice adoption-permissions"
         role="note"
         aria-label={t("adoption.permissionsLabel")}
-        data-adoption-permissions="source-inherited"
+        data-adoption-permissions="audience-diff"
       >
-        <h5>{t("adoption.permissionsLabel")}</h5>
-        <p>{t("adoption.permissionsBody")}</p>
-        <b>{t("adoption.inheritedSources")}</b>
-        {sources.length > 0 ? (
-          <ul className="adoption-source-list" data-adoption-source-access="accessible">
-            {sources.map((source) => (
-              <li key={source.note_id} data-source-id={source.note_id}>
-                {source.title}
+        <h5>{t("adoption.audienceHeading")}</h5>
+        <p>{t("adoption.audienceBody")}</p>
+        <dl className="adoption-audience-grid">
+          <div>
+            <dt>{t("adoption.sourceCommonReaders")}</dt>
+            <dd data-audience-count="source_common_readers">
+              {proposal.audience_diff.source_common_readers}
+            </dd>
+          </div>
+          <div>
+            <dt>{t("adoption.targetReaders")}</dt>
+            <dd data-audience-count="target_readers">{proposal.audience_diff.target_readers}</dd>
+          </div>
+          <div>
+            <dt>{t("adoption.addedReaders")}</dt>
+            <dd data-audience-count="added_readers">{proposal.audience_diff.added_readers}</dd>
+          </div>
+          <div>
+            <dt>{t("adoption.addedEditors")}</dt>
+            <dd data-audience-count="added_editors">{proposal.audience_diff.added_editors}</dd>
+          </div>
+        </dl>
+        <p
+          className={
+            proposal.audience_diff.public_read
+              ? "adoption-muted adoption-public-read is-public"
+              : "adoption-muted adoption-public-read"
+          }
+          data-adoption-public-read={String(proposal.audience_diff.public_read)}
+        >
+          {proposal.audience_diff.public_read
+            ? t("adoption.publicReadYes")
+            : t("adoption.publicReadNo")}
+        </p>
+        <b>{t("adoption.addedLinkScopes")}</b>
+        {proposal.audience_diff.added_link_scopes.length > 0 ? (
+          <ul className="adoption-scope-list" data-adoption-scope-list="true">
+            {proposal.audience_diff.added_link_scopes.map((scope, index) => (
+              <li key={`${scope.kind}-${index}`} data-adoption-scope-kind={scope.kind}>
+                <b>
+                  {scope.kind === "share_link"
+                    ? t("adoption.scopeShareLink")
+                    : t("adoption.scopeMcpDelegation")}
+                </b>
+                <span>
+                  {scope.kind === "share_link"
+                    ? scope.scope_type === "note"
+                      ? t("adoption.scopeNote")
+                      : t("adoption.scopeWorkspace")
+                    : scope.scope_type === "notes"
+                      ? t("adoption.scopeNotes")
+                      : t("adoption.scopeWorkspace")}
+                  {" · "}
+                  {scope.role === "editor" ? t("adoption.roleEditor") : t("adoption.roleViewer")}
+                  {scope.kind === "share_link"
+                    ? ` · ${
+                        scope.access_mode === "public_read"
+                          ? t("adoption.accessModePublicRead")
+                          : t("adoption.accessModeInvite")
+                      }`
+                    : ` · ${scope.scopes
+                        .map((item) =>
+                          item === "read"
+                            ? t("adoption.mcpScopeRead")
+                            : item === "search"
+                              ? t("adoption.mcpScopeSearch")
+                              : t("adoption.mcpScopeLinks"),
+                        )
+                        .join(", ")}`}
+                </span>
+                <span data-adoption-scope-expiry="true">
+                  {scope.expires === null
+                    ? t("adoption.scopeNoExpiry")
+                    : t("adoption.scopeExpires", {
+                        date: formatExpiry(scope.expires, i18n.language),
+                      })}
+                </span>
               </li>
             ))}
           </ul>
         ) : (
-          <p className="adoption-muted">{t("adoption.noAccessibleSources")}</p>
+          <p className="adoption-muted" data-adoption-scope-list="empty">
+            {t("adoption.noAddedLinkScopes")}
+          </p>
         )}
-        <p className="adoption-muted">{t("adoption.restrictedHidden")}</p>
       </section>
+
+      {declassificationRequired ? (
+        <div
+          className="adoption-banner is-declassification"
+          role="note"
+          data-adoption-declassification-warning="true"
+        >
+          <b>{t("adoption.declassificationHeading")}</b>
+          <p>{t("adoption.declassificationWarning")}</p>
+        </div>
+      ) : (
+        <p className="adoption-muted" data-adoption-declassification-warning="false">
+          {t("adoption.declassificationNotRequired")}
+        </p>
+      )}
 
       {isStale && (
         <div className="adoption-banner is-stale" role="alert" data-adoption-stale-banner="true">
           <b>{t("adoption.staleBanner")}</b>
-          {revisionMismatch && expectedRevision !== null && typeof currentRevision === "number" && (
+          {revisionMismatch && typeof currentRevision === "number" && (
             <p>
               {t("adoption.staleTargetMismatch", {
                 expected: expectedRevision,
@@ -377,11 +629,11 @@ export function KnowledgeAdoptionPreview({
 
       <div className="adoption-target">
         <span>{t("adoption.targetHeading")}</span>
-        <b>{preview.target_title || t("adoption.targetUntitled")}</b>
+        <b>{targetLabel}</b>
         <small>
           {t("adoption.targetMeta", {
-            title: preview.target_title || t("adoption.targetUntitled"),
-            rev: expectedRevision ?? 0,
+            title: targetLabel,
+            rev: expectedRevision,
             mode: proposal.mode,
           })}
         </small>
@@ -405,20 +657,6 @@ export function KnowledgeAdoptionPreview({
             <div className="adoption-manual" role="note" data-manual-annotations-untouched="true">
               <b>{t("adoption.manualHeading")}</b>
               <p>{t("adoption.manualBody", { rev: proposal.expected_manual_annotations_rev })}</p>
-              {annotations && (
-                <ul>
-                  {annotations.tags && (
-                    <li>
-                      {t("adoption.manualTags")}: {annotations.tags}
-                    </li>
-                  )}
-                  {annotations.categories && (
-                    <li>
-                      {t("adoption.manualCategories")}: {annotations.categories}
-                    </li>
-                  )}
-                </ul>
-              )}
             </div>
           </section>
           <section
@@ -483,28 +721,47 @@ export function KnowledgeAdoptionPreview({
         <h5>{t("adoption.confirmHeading")}</h5>
         <p className="adoption-digest" data-adoption-digest={confirmationDigest}>
           <span>{t("adoption.digestLabel")}</span>
-          <code>{confirmationDigest || "—"}</code>
+          <code>{confirmationDigest}</code>
+        </p>
+        <p
+          className="adoption-digest"
+          data-adoption-audience-digest={proposal.audience_diff_digest}
+        >
+          <span>{t("adoption.audienceDigestLabel")}</span>
+          <code>{proposal.audience_diff_digest}</code>
         </p>
         <label className="adoption-check">
           <input
             type="checkbox"
-            checked={confirmed}
-            disabled={pending || disabled || isStale || missingRequirements}
+            data-adoption-checkbox="human"
+            checked={humanConfirmed}
+            disabled={pending || disabled || isStale}
             onChange={(event) => {
-              setConfirmed(event.target.checked);
+              setHumanConfirmed(event.target.checked);
               setSuccess(false);
               setErrorMessage("");
             }}
           />
           <span>{t("adoption.confirmCheckbox")}</span>
         </label>
-        <p className="adoption-muted">{t("adoption.confirmNote")}</p>
-        {missingRequirements && (
-          <p className="adoption-error" role="alert">
-            {t("adoption.unsupported")}
-          </p>
+        {declassificationRequired && (
+          <label className="adoption-check adoption-check-declassification">
+            <input
+              type="checkbox"
+              data-adoption-checkbox="declassification"
+              checked={declassificationConfirmed}
+              disabled={pending || disabled || isStale}
+              onChange={(event) => {
+                setDeclassificationConfirmed(event.target.checked);
+                setSuccess(false);
+                setErrorMessage("");
+              }}
+            />
+            <span>{t("adoption.declassificationCheckbox")}</span>
+          </label>
         )}
-        {errorMessage && !missingRequirements && (
+        <p className="adoption-muted">{t("adoption.confirmNote")}</p>
+        {errorMessage && (
           <p className="adoption-error" role="alert">
             {errorMessage}
           </p>

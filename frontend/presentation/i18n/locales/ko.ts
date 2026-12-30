@@ -746,15 +746,15 @@ export const ko = {
     sectionTitle: "파생 채택 미리보기",
     heading: "파생 채택 검토",
     description:
-      "파생 지식은 원본 문서의 권한을 상속하며 접근 권한을 넓히지 않습니다. 차이를 검토하고 명시적으로 확인하기 전까지는 아무것도 적용되지 않습니다.",
+      "파생 지식은 원본 문서의 권한을 상속합니다. 더 넓은 대상 독자와 공유하려면 명시적인 기밀 해제 확인이 필요하며, 차이를 검토하고 확인하기 전까지는 아무것도 적용되지 않습니다.",
     unavailableHeading: "파생 채택 꺼짐",
     unavailableBody:
       "이 배포에서는 파생 채택이 비활성화되어 있습니다. 미리보기, 확인 또는 쓰기 요청을 보내지 않습니다.",
     unavailable404:
       "이 배포에서 파생 채택이 비활성화되어 404가 반환되었습니다. 아무것도 적용되지 않았습니다.",
-    permissionsLabel: "원본 상속 권한",
+    permissionsLabel: "대상 독자 영향",
     permissionsBody:
-      "상속된 모든 원본을 읽을 수 있는 사람만 이 파생 제안을 볼 수 있습니다. 원본 접근은 실시간으로 확인되며, 제한된 원본은 여기에 이름이나 개수로 표시되지 않습니다.",
+      "이 수치와 범위 라벨은 실시간 서버 대상 독자 검토 결과로만 결정됩니다. 숨겨진 독자, 신원 또는 토큰은 표시되지 않습니다.",
     inheritedSources: "접근 가능한 상속 원본",
     noAccessibleSources: "표시할 수 있는 상속 원본 이름이 없습니다.",
     restrictedHidden: "제한되거나 접근할 수 없는 원본은 표시하거나 집계하지 않습니다.",
@@ -791,8 +791,9 @@ export const ko = {
     confirmButton: "확인 후 채택 제출",
     confirmPending: "확인 제출 중…",
     confirmNote:
-      "확인 시 검토된 제안 다이제스트와 예상 버전만 전송합니다. 렌더링 시나 자동으로 적용하지 않습니다.",
+      "확인 시 검토된 제안 다이제스트, 대상 독자 다이제스트, 예상 버전과 명시적 확인 값만 전송합니다. 렌더링 시나 자동으로 적용하지 않으며 자동으로 재시도하지 않습니다.",
     digestLabel: "제안 다이제스트",
+    audienceDigestLabel: "대상 독자 차이 다이제스트",
     unsupported:
       "사람 확인 요구 사항, 검토된 다이제스트 또는 안전한 수동 주석 보장이 없어 이 제안을 확인할 수 없습니다.",
     confirmedStatus: "채택 확인을 제출했습니다.",
@@ -802,7 +803,72 @@ export const ko = {
     confirmMissing: "이 채택 미리보기를 더 이상 사용할 수 없습니다.",
     confirmConflict:
       "사전 조건이 변경되어 제안을 확인할 수 없습니다. 미리보기를 새로고침한 뒤 다시 시도하세요.",
+    confirmDeclassificationRequired:
+      "필요한 기밀 해제 확인이 이 제안과 더 이상 일치하지 않습니다. 미리보기를 새로고침한 뒤 다시 시도하세요.",
+    confirmInvalid:
+      "확인 요청이 잘못되어 거부되었습니다. 미리보기를 새로고침한 뒤 다시 시도하세요.",
     confirmFailed: "채택 확인을 제출하지 못했습니다.",
+    audienceHeading: "대상 독자 영향",
+    audienceBody:
+      "이 수치와 범위 라벨은 실시간 서버 대상 독자 검토 결과로만 결정됩니다. 숨겨진 독자, 신원 또는 토큰은 표시되지 않습니다.",
+    sourceCommonReaders: "원본 공통 읽기 권한자",
+    targetReaders: "대상 읽기 권한자",
+    addedReaders: "추가된 읽기 권한자",
+    addedEditors: "추가된 편집 권한자",
+    addedLinkScopes: "추가된 링크 또는 토큰 범위",
+    noAddedLinkScopes: "추가된 링크 또는 토큰 범위가 없습니다.",
+    publicReadYes: "공개 읽기 링크가 포함되어 있습니다.",
+    publicReadNo: "공개 읽기 링크가 없습니다.",
+    scopeShareLink: "공유 링크",
+    scopeMcpDelegation: "MCP 위임",
+    scopeNote: "이 문서",
+    scopeWorkspace: "전체 워크스페이스",
+    scopeNotes: "선택한 문서",
+    accessModePublicRead: "공개 읽기",
+    accessModeInvite: "초대",
+    roleViewer: "보기 권한",
+    roleEditor: "편집 권한",
+    scopeNoExpiry: "만료 없음",
+    scopeExpires: "{{date}} 만료",
+    mcpScopeRead: "읽기",
+    mcpScopeSearch: "검색",
+    mcpScopeLinks: "링크",
+    declassificationHeading: "추가 공유에는 명시적 확인 필요",
+    declassificationWarning:
+      "이 대상 문서는 원본 문서보다 넓은 대상 독자를 가집니다. 위에 표시된 추가 읽기 권한자와 범위를 검토한 뒤, 아래에서 추가 공유를 명시적으로 승인하세요.",
+    declassificationNotRequired:
+      "원본 대상 독자 외에 추가되는 읽기 권한자, 편집 권한자 또는 링크 범위가 없습니다. 기밀 해제 확인이 필요하지 않습니다.",
+    declassificationCheckbox: "위에 표시된 추가 읽기 권한자와 이 내용을 공유하는 것을 승인합니다",
+    invalidPolicyHeading: "미리보기를 확인할 수 없음",
+    invalidPolicy:
+      "이 미리보기에 필수 서버 정책 필드가 없거나 정책 데이터가 잘못되었습니다. 확인이 비활성화됩니다.",
+    pickerSearchLabel: "파생 아티팩트 검색",
+    pickerSearchPlaceholder: "제목 또는 내용으로 검색",
+    pickerSearchButton: "아티팩트 검색",
+    pickerSearching: "검색 중…",
+    pickerSearchError: "파생 아티팩트를 검색하지 못했습니다. 다시 시도하세요.",
+    pickerResultsLabel: "아티팩트",
+    pickerSelectArtifact: "아티팩트 선택",
+    pickerNoResults: "일치하는 권한 있는 파생 아티팩트가 없습니다.",
+    pickerVersionLabel: "아티팩트 버전",
+    pickerVersionInvalid: "양의 아티팩트 버전을 입력하세요.",
+    pickerTargetLabel: "쓰기 가능한 저장된 대상 문서",
+    pickerSelectTarget: "대상 문서 선택",
+    pickerNoTargets: "쓰기 가능한 저장된 문서가 없습니다.",
+    pickerModeLabel: "채택 모드",
+    modeAppend: "덧붙이기",
+    modeReplaceBody: "본문 바꾸기",
+    pickerPreviewButton: "미리보기 불러오기",
+    pickerPreviewPending: "미리보기 불러오는 중…",
+    pickerEditRequired: "채택에는 워크스페이스 편집자 또는 소유자 권한이 필요합니다.",
+    pickerPermissionNote:
+      "미리보기와 커밋 전에 서버가 모든 원본의 실시간 읽기 권한과 대상 문서의 쓰기 권한을 다시 확인합니다.",
+    previewInvalid:
+      "미리보기 요청이 잘못되어 거부되었습니다. 선택한 아티팩트 버전과 대상을 확인한 뒤 다시 시도하세요.",
+    previewForbidden:
+      "모든 원본에 대한 실시간 읽기 권한 또는 대상에 대한 쓰기 권한이 없습니다. 미리보기 내용이 없습니다.",
+    previewStale: "아티팩트, 원본, 대상 또는 정책이 변경되었습니다. 미리보기를 다시 불러오세요.",
+    previewFailed: "채택 미리보기를 불러오지 못했습니다.",
   },
   awareness: {
     heading: "프레즌스",
