@@ -30,7 +30,7 @@ export interface KnowledgeAdoptionPreviewProps {
   targetTitle?: string;
   confirmPending?: boolean;
   confirmOutcome?: AdoptionConfirmOutcome | null;
-  onConfirm?: (request: AdoptionConfirmRequest, proposal: AdoptionPreviewProposal) => void;
+  onConfirm?: (request: AdoptionConfirmRequest) => void;
   onDismiss?: () => void;
 }
 
@@ -325,7 +325,7 @@ export function KnowledgeAdoptionPreview({
     typeof currentRevision === "number" &&
     expectedRevision !== null &&
     currentRevision !== expectedRevision;
-  const isStale = !success && !uncertain && (stale || staleError || revisionMismatch);
+  const isStale = !pending && !success && !uncertain && (stale || staleError || revisionMismatch);
   const dispatchAvailable = Boolean(onConfirm);
   const disabled =
     !dispatchAvailable || forbidden || invalidRequest || localDraftBlocked || retired;
@@ -384,8 +384,14 @@ export function KnowledgeAdoptionPreview({
     errorMessage = t("adoption.confirmUncertain");
   }
   const warningMessages: string[] = [];
-  if (outcome?.reconcile) warningMessages.push(t("adoption.reconcileWarning"));
-  if (outcome?.partialRefresh) warningMessages.push(t("adoption.partialRefreshWarning"));
+  if (outcome?.reconcile)
+    warningMessages.push(
+      t(uncertain ? "adoption.uncertainReconcile" : "adoption.reconcileWarning"),
+    );
+  if (outcome?.partialRefresh)
+    warningMessages.push(
+      t(uncertain ? "adoption.uncertainRefresh" : "adoption.partialRefreshWarning"),
+    );
 
   function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -404,7 +410,7 @@ export function KnowledgeAdoptionPreview({
       modify_manual_annotations: false,
       declassification_confirmed: declassificationRequired ? declassificationConfirmed : false,
     };
-    onConfirm(request, proposal);
+    onConfirm(request);
   }
 
   return (

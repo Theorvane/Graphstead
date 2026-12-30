@@ -822,8 +822,12 @@ export const en: TranslationResources = {
     confirmLocalDraft:
       "This note has unsaved local edits, an active composition, or a pending save. Save or discard your draft before confirming adoption, then load a new preview.",
     confirmUncertain:
-      "The confirmation response could not be verified. Adoption status is uncertain; the page was refreshed without resubmitting. Reload and check the target note before trying again.",
+      "The confirmation response could not be verified. Adoption status is uncertain. The request was not resubmitted. Reload and check the target note before trying again.",
     confirmFailed: "Could not submit the adoption confirmation.",
+    uncertainRefresh:
+      "Some page data could not be refreshed. Reload to check the note, history, and jobs.",
+    uncertainReconcile:
+      "Local changes or a newer revision were detected. Your draft was preserved.",
     partialRefreshWarning:
       "Adoption was confirmed, but some page data could not be refreshed. Reload to verify the latest note, history, and job state.",
     reconcileWarning:
