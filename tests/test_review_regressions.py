@@ -239,13 +239,22 @@ class ReviewRegressions(_KnowledgeDatabaseFixture):
 
     def test_database_pages_and_property_revision(self):
         did = str(uuid.uuid4())
+        n501, n502 = str(uuid.uuid4()), str(uuid.uuid4())
         with self.db() as c:
+            c.execute("INSERT INTO notes(id,workspace_id,title,body) VALUES(%s,%s,'Row 501','a'),(%s,%s,'Row 502','b')",
+                      (n501, DEFAULT, n502, DEFAULT))
             c.execute("INSERT INTO workspace_databases(id,workspace_id,name) VALUES(%s,%s,'Test')",(did,DEFAULT))
             c.execute("""INSERT INTO database_rows(id,database_id,workspace_id,position,title,note_id)
-                         SELECT gen_random_uuid(),%s,%s,i,'Row ' || i,%s FROM generate_series(1,501) i""",(did,DEFAULT,self.nid))
+                         SELECT gen_random_uuid(),%s,%s,i,'Row ' || i,
+                           CASE WHEN i=501 THEN %s::uuid WHEN i=502 THEN %s::uuid ELSE NULL END
+                         FROM generate_series(1,502) i""",(did,DEFAULT,n501,n502))
         page = self.routes['get_database'](did,2,self.owner)
-        self.assertEqual(page['database']['row_count'],501)
-        self.assertEqual([r['title'] for r in page['rows']], ['Row 501'])
+        self.assertEqual(page['database']['row_count'],502)
+        self.assertEqual([r['title'] for r in page['rows']], ['Row 501', 'Row 502'])
+        linked_ids = [r['note_id'] for r in page['rows']]
+        self.assertEqual(linked_ids, [n501, n502])
+        self.assertEqual(len(set(linked_ids)), 2)
+        self.assertEqual([r['position'] for r in page['rows']], [500, 501])
         with self.assertRaises(HTTPException):
             self.routes['open_or_create_row_page'](did,page['rows'][0]['id'],
                 {'expected_rev':1,'expected_db_rev':1},self.other)

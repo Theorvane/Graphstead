@@ -865,6 +865,42 @@ class PolicyLockLifetimePostgresTests(fixture._KnowledgeDatabaseFixture):
             job = c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (result['note_id'],)).fetchone()
             self.assertEqual(int(job['wanted']), 1)
 
+    def test_real_pg_update_row_linked_rename_does_not_hold_policy_lock_during_upload(self):
+        from app import databases_api
+        did, rid, nid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO notes(id,workspace_id,title,body,icon,cover) VALUES(%s,%s,'Row title','body bytes','','')",
+                (nid, DEFAULT),
+            )
+            c.execute(
+                "INSERT INTO workspace_databases(id,workspace_id,name,default_view) VALUES(%s,%s,'Rename DB','table')",
+                (did, DEFAULT),
+            )
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Row title','{}'::jsonb,0)""",
+                (rid, did, DEFAULT, nid),
+            )
+        routes = {r.name: r.endpoint for r in self.main.app.routes if hasattr(r, 'endpoint')}
+        with patch.object(databases_api, 'db', self.db):
+            result = self._assert_policy_lock_free_during_stalled_upload(
+                lambda: routes['update_row'](
+                    did, rid,
+                    {'title': 'Renamed Row', 'expected_rev': 1, 'expected_db_rev': 1,
+                     'expected_content_rev': 1, 'expected_note_rev': 1},
+                    {'scope': self.scope},
+                )
+            )
+        self.assertEqual(result['title'], 'Renamed Row')
+        with self.db() as c:
+            note = c.execute('SELECT title, body, rev FROM notes WHERE id=%s', (nid,)).fetchone()
+            self.assertEqual((note['title'], note['body'], int(note['rev'])), ('Renamed Row', 'body bytes', 2))
+            row = c.execute('SELECT title, rev FROM database_rows WHERE id=%s', (rid,)).fetchone()
+            self.assertEqual((row['title'], int(row['rev'])), ('Renamed Row', 2))
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM versions WHERE note_id=%s', (nid,)).fetchone()['n'], 1)
+            self.assertEqual(c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (nid,)).fetchone()['wanted'], 2)
+
     def test_real_pg_idle_in_transaction_session_timeout_applied(self):
         timeout_ms = storage.idle_in_tx_timeout_ms()
         self.assertEqual(timeout_ms, 60000)

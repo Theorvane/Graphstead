@@ -58,6 +58,8 @@ import { PluginMarketplacePanel } from "./plugin-marketplace";
 import { AgentPanel, AgentSettingsSection, useAgentChat } from "./agent-panel";
 import { useChatSessions } from "./use-chat-sessions";
 import { CreateDatabasePanel, DatabaseView, type RowPageOrigin } from "./database-view";
+import { NotePropertiesBar } from "./note-properties";
+import { subscribeWorkspaceSync } from "./database-model";
 import {
   BUILTIN_TEMPLATES,
   buildStructuredRagPrompt,
@@ -926,6 +928,25 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setNotesRefreshBusy(true);
     await readNotes().catch(() => {});
   }
+  const syncRefreshRef = useRef<() => void>(() => {});
+  syncRefreshRef.current = () => {
+    if (!workspaceIdRef.current) return;
+    void refreshNotes().catch(() => {});
+    void loadDatabases();
+  };
+  useEffect(() => {
+    if (!csrf) return;
+    const unsubscribe = subscribeWorkspaceSync((msg) => {
+      if (msg.workspaceId !== workspaceIdRef.current) return;
+      syncRefreshRef.current();
+    });
+    const onOnline = () => syncRefreshRef.current();
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("online", onOnline);
+      unsubscribe();
+    };
+  }, [csrf]);
   async function readNotes() {
     const seq = ++notesRefreshSeq.current;
     const wsId = workspaceIdRef.current;
@@ -5302,6 +5323,26 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               ))}
             </div>
           )}
+        {note?.id && workspaceId && (
+          <NotePropertiesBar
+            key={`${workspaceId}:${note.id}:${clearEpochNum}`}
+            api={api}
+            noteId={note.id}
+            workspaceId={workspaceId}
+            clearEpoch={clearEpochNum}
+            canEdit={canEditNote}
+            canEditWorkspace={canEditWorkspace}
+            databases={databases}
+            databasesHasMore={databaseCursor !== null}
+            onLoadMoreDatabases={() => {
+              if (databaseCursor) void loadDatabases(databaseCursor);
+            }}
+            refreshKey={databases.map((d) => `${d.id}:${d.rev}:${d.content_rev}`).join(",")}
+            onOpenDatabase={(dbId) => void safe(() => openDatabase(dbId, 1))()}
+            onNotify={notify}
+            onRefreshDatabases={() => loadDatabases()}
+          />
+        )}
       </header>
     );
   }

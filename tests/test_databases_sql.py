@@ -6,6 +6,7 @@ import uuid
 from unittest.mock import patch
 
 import psycopg
+from psycopg.rows import dict_row
 from fastapi import HTTPException, Response
 
 from app import databases_api, store, workspace_api
@@ -13,10 +14,17 @@ from app.access import AccessScope
 from app.domain.access import Principal
 from app.migrations import migrate
 from app.workspace_migration import DEFAULT, OWNER, POLICY_LOCK
-from test_knowledge_sql import _KnowledgeDatabaseFixture
+from test_knowledge_sql import _KnowledgeDatabaseFixture, SQLFixture
 
 
 class DatabaseSQLFixture(_KnowledgeDatabaseFixture):
+    def db(self):
+        return SQLFixture(psycopg.connect(
+            host=str(self.socket), port=15439, dbname='postgres',
+            options=f'-c search_path={self.schema},public -c lock_timeout=5000 -c statement_timeout=60000',
+            row_factory=dict_row,
+        ))
+
     def setUp(self):
         super().setUp()
         with patch.dict(os.environ, ORIGIN='https://example.invalid'):
@@ -59,7 +67,9 @@ class DatabaseSQLFixture(_KnowledgeDatabaseFixture):
         return self.routes['get_database'](did, page, who or self.owner)
 
     def add_row(self, did, body=None, who=None):
-        return self.routes['create_row'](did, body or {'title': 'Row', 'expected_db_rev': 1}, who or self.owner)
+        payload = dict(body) if isinstance(body, dict) else {'title': 'Row', 'expected_db_rev': 1}
+        payload.setdefault('create_page', False)
+        return self.routes['create_row'](did, payload, who or self.owner)
 
     def s3_tracker(self):
         objects = self.objects
@@ -99,7 +109,9 @@ class DatabaseMigration33Tests(DatabaseSQLFixture):
             # Simulate a seeded 32 database by removing 33's additive columns.
             c.execute('ALTER TABLE workspace_databases DROP COLUMN rev, DROP COLUMN content_rev, DROP COLUMN views, DROP COLUMN default_view_id')
             c.execute('ALTER TABLE database_rows DROP COLUMN rev')
-            c.execute('DELETE FROM schema_migrations WHERE version=33')
+            c.execute('DROP TABLE IF EXISTS note_properties, workspace_property_definitions')
+            c.execute('DROP INDEX IF EXISTS database_rows_db_note_uidx')
+            c.execute('DELETE FROM schema_migrations WHERE version IN (33, 40)')
             note_id = str(uuid.uuid4())
             c.execute(
                 """INSERT INTO notes(id,workspace_id,title,body) VALUES(%s,%s,'Linked','body')""",
@@ -141,6 +153,26 @@ class DatabaseMigration33Tests(DatabaseSQLFixture):
             migrate(c)
             migrate(c)
             self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=33').fetchone()['n'], 1)
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=40').fetchone()['n'], 1)
+            for idx_name in ('database_rows_db_note_uidx', 'database_rows_note_db_idx'):
+                idx = c.execute(
+                    """SELECT i.indisvalid, i.indisready FROM pg_index i
+                       JOIN pg_class c ON c.oid=i.indexrelid
+                       JOIN pg_namespace ns ON ns.oid=c.relnamespace
+                       WHERE ns.nspname=%s AND c.relname=%s""",
+                    (self.schema, idx_name),
+                ).fetchone()
+                self.assertIsNotNone(idx)
+                self.assertTrue(idx['indisvalid'])
+                self.assertTrue(idx['indisready'])
+            for con_name in ('database_rows_note_workspace_fkey', 'database_rows_database_workspace_fkey'):
+                con = c.execute(
+                    """SELECT convalidated FROM pg_constraint
+                       WHERE conrelid='database_rows'::regclass AND conname=%s""",
+                    (con_name,),
+                ).fetchone()
+                self.assertIsNotNone(con)
+                self.assertTrue(con['convalidated'])
             row = c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
             self.assertEqual((int(row['rev']), int(row['content_rev']), row['views'], row['default_view_id']), (1, 1, [], None))
             self.assertEqual(row['default_view'], 'board')
@@ -298,7 +330,7 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
                 c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'], before_notes + 3)
         before_objects = set(self.objects)
         unlinked = self.routes['create_database'](
-            {'name': 'Unlinked tasks', 'template': 'tasks'}, self.editor)
+            {'name': 'Unlinked tasks', 'template': 'tasks', 'create_pages': False}, self.editor)
         unlinked_page = self.get_page(unlinked['id'], self.editor)
         self.assertEqual(len(unlinked_page['rows']), 3)
         self.assertTrue(all(r['note_id'] is None for r in unlinked_page['rows']))
@@ -345,7 +377,7 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             did, {'expected_db_rev': 1, 'create_page': True}, self.editor)
         self.assertEqual(placeholder['title'], '제목 없음')
         self.assertIsNotNone(placeholder['note_id'])
-        legacy = self.add_row(did, {'title': 'x' * 190, 'expected_db_rev': 1})
+        legacy = self.add_row(did, {'title': 'x' * 190, 'expected_db_rev': 1, 'create_page': False})
         before_objects = set(self.objects)
         for bad in ('yes', 1, None):
             with self.subTest(create_page=bad), self.assertRaisesRegex(ValueError, 'create_page'):
@@ -361,7 +393,7 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             self.assertEqual(
                 c.execute('SELECT count(*) AS n FROM database_rows WHERE database_id=%s', (did,)).fetchone()['n'], 3)
         source = self.add_row(
-            did, {'title': 'Duplicate source', 'expected_db_rev': 1, 'values': {'note': 'copy'}})
+            did, {'title': 'Duplicate source', 'expected_db_rev': 1, 'values': {'note': 'copy'}, 'create_page': False})
         dup = self.routes['duplicate_row'](
             did, source['id'],
             {'expected_rev': 1, 'expected_db_rev': 1, 'create_page': True}, self.editor)
@@ -372,7 +404,7 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             self.assertEqual(note['title'], 'Duplicate source')
             self.assertIn('- **Note**: copy', note['body'])
         unlinked_dup = self.routes['duplicate_row'](
-            did, source['id'], {'expected_rev': 1, 'expected_db_rev': 1}, self.editor)
+            did, source['id'], {'expected_rev': 1, 'expected_db_rev': 1, 'create_page': False}, self.editor)
         self.assertIsNone(unlinked_dup['note_id'])
         before_objects = set(self.objects)
         with self.db() as c:
@@ -395,7 +427,7 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
     def test_p0_1_open_page_upload_outside_lock_cleanup_and_ambiguous_commit(self):
         db = self.create_db('Open', [{'id': 'status', 'name': 'Status', 'type': 'text'}])
         did = db['id']
-        row = self.add_row(did, {'title': 'Page row', 'expected_db_rev': 1, 'values': {'status': 'ready'}})
+        row = self.add_row(did, {'title': 'Page row', 'expected_db_rev': 1, 'values': {'status': 'ready'}, 'create_page': False})
         rid = row['id']
         in_upload, release = threading.Event(), threading.Event()
         stored = self.objects
@@ -441,7 +473,7 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             self.assertEqual(c.execute('SELECT rev FROM notes WHERE id=%s AND NOT deleted', (note_id,)).fetchone()['rev'], 1)
             self.assertEqual(c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (note_id,)).fetchone()['wanted'], 1)
         # Rollback cleanup when the row changes during the stalled upload.
-        row2 = self.add_row(did, {'title': 'Row two', 'expected_db_rev': 1})
+        row2 = self.add_row(did, {'title': 'Row two', 'expected_db_rev': 1, 'create_page': False})
         rid2 = row2['id']
         in_upload2, release2 = threading.Event(), threading.Event()
         keys2, deleted2 = [], []
@@ -784,11 +816,11 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
         ])
         did2 = db2['id']
         self.routes['update_database'](did2, {'views': views, 'default_view_id': 'main', 'expected_rev': 1}, self.editor)
-        r1 = self.routes['create_row'](did2, {'title': 'R1', 'expected_db_rev': 2,
+        r1 = self.routes['create_row'](did2, {'title': 'R1', 'expected_db_rev': 2, 'create_page': False,
             'values': {'status': 'Two', 'tags': ['RAG', 'Wiki'], 'count': 1, 'due': '2024-02-29'}}, self.editor)
-        r2 = self.routes['create_row'](did2, {'title': 'R2', 'expected_db_rev': 2,
+        r2 = self.routes['create_row'](did2, {'title': 'R2', 'expected_db_rev': 2, 'create_page': False,
             'values': {'status': 'One', 'tags': ['RAG'], 'count': 2}}, self.editor)
-        r3 = self.routes['create_row'](did2, {'title': 'R3', 'expected_db_rev': 2,
+        r3 = self.routes['create_row'](did2, {'title': 'R3', 'expected_db_rev': 2, 'create_page': False,
             'values': {'status': 'Two', 'tags': ['Wiki'], 'count': 3}}, self.editor)
         meta2 = self.db_meta(did2)
         self.assertEqual(int(meta2['rev']), 2)
@@ -931,7 +963,7 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
         did = db['id']
         row_ids = []
         with self.db() as c:
-            for idx, nid in enumerate((live, restricted, deleted, foreign_note)):
+            for idx, nid in enumerate((live, restricted, deleted)):
                 rid = str(uuid.uuid4())
                 row_ids.append(rid)
                 c.execute(
@@ -939,38 +971,50 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
                        VALUES(%s,%s,%s,%s,%s,'{}'::jsonb,%s)""",
                     (rid, did, DEFAULT, nid, f'Link {idx}', idx),
                 )
-            # Corrupt cross-workspace row attached to the same parent ID must not count or appear.
             foreign_row = str(uuid.uuid4())
-            c.execute(
-                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
-                   VALUES(%s,%s,%s,'Foreign row','{}'::jsonb,999)""",
-                (foreign_row, did, self.foreign_wid),
-            )
+        with self.db() as c:
+            # Workspace-bound foreign keys reject cross-workspace links outright.
+            with self.assertRaises(psycopg.Error), c.transaction():
+                c.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                       VALUES(%s,%s,%s,%s,'Foreign note link','{}'::jsonb,999)""",
+                    (str(uuid.uuid4()), did, DEFAULT, foreign_note),
+                )
+            with self.assertRaises(psycopg.Error), c.transaction():
+                c.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                       VALUES(%s,%s,%s,'Foreign row','{}'::jsonb,999)""",
+                    (foreign_row, did, self.foreign_wid),
+                )
         listed = self.routes['list_databases'](row=self.editor)
         entry = next(d for d in listed if d['id'] == did)
-        self.assertEqual(entry['row_count'], 4)
+        # Zero-leak ACL: unreadable/deleted linked notes are completely hidden from counts and rows.
+        self.assertEqual(entry['row_count'], 1)
         page = self.get_page(did, self.editor)
-        self.assertEqual(page['database']['row_count'], 4)
-        self.assertEqual([r['id'] for r in page['rows']], row_ids)
-        self.assertEqual([r['note_id'] for r in page['rows']], [live, None, None, None])
+        self.assertEqual(page['database']['row_count'], 1)
+        self.assertEqual([r['id'] for r in page['rows']], [row_ids[0]])
+        self.assertEqual([r['note_id'] for r in page['rows']], [live])
+        self.assertEqual(page['rows'][0]['position'], 0)
         query = self.routes['query_database'](did, {}, self.editor)
-        self.assertEqual(query['row_count'], 4)
-        self.assertEqual([r['note_id'] for r in query['rows']], [live, None, None, None])
-        # Cross-workspace mutation is invisible.
-        with self.assertRaises(HTTPException) as foreign_update:
+        self.assertEqual(query['row_count'], 1)
+        self.assertEqual([r['note_id'] for r in query['rows']], [live])
+        # Hidden row mutations are indistinguishable from missing rows.
+        with self.assertRaises(HTTPException) as hidden_update:
+            self.routes['update_row'](did, row_ids[1], {
+                'title': 'nope', 'expected_rev': 1, 'expected_db_rev': 1,
+            }, self.editor)
+        self.assertEqual(hidden_update.exception.status_code, 404)
+        with self.assertRaises(HTTPException) as missing_update:
             self.routes['update_row'](did, foreign_row, {
                 'title': 'nope', 'expected_rev': 1, 'expected_db_rev': 1,
             }, self.editor)
-        self.assertEqual(foreign_update.exception.status_code, 404)
-        with self.assertRaises(HTTPException) as foreign_page:
+        self.assertEqual(missing_update.exception.status_code, 404)
+        with self.assertRaises(HTTPException) as hidden_delete:
+            self.routes['delete_row'](did, row_ids[1], {'expected_rev': 1, 'expected_db_rev': 1}, self.editor)
+        self.assertEqual(hidden_delete.exception.status_code, 404)
+        with self.assertRaises(HTTPException) as hidden_page:
             self.routes['open_or_create_row_page'](did, row_ids[1], {'expected_rev': 1, 'expected_db_rev': 1}, self.editor)
-        self.assertEqual(foreign_page.exception.status_code, 409)
-        with self.db() as c:
-            self.assertEqual(str(c.execute('SELECT note_id FROM database_rows WHERE id=%s', (row_ids[1],)).fetchone()['note_id']), restricted)
-            self.assertEqual(str(c.execute('SELECT note_id FROM database_rows WHERE id=%s', (row_ids[3],)).fetchone()['note_id']), foreign_note)
-        # New row position ignores foreign-workspace rows.
-        created = self.add_row(did, {'title': 'New', 'expected_db_rev': 1}, self.editor)
-        self.assertEqual(created['position'], 4)
+        self.assertEqual(hidden_page.exception.status_code, 404)
         # Foreign workspace cannot read or mutate this database.
         with self.assertRaises(HTTPException) as foreign_get:
             self.routes['get_database'](did, 1, self.foreign)
@@ -981,9 +1025,15 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
         with self.assertRaises(HTTPException) as foreign_put:
             self.routes['update_database'](did, {'name': 'x', 'expected_rev': 1}, self.foreign)
         self.assertGreaterEqual(foreign_put.exception.status_code, 403)
+        # New row uses dense visible ordinal (only one visible row before it), despite hidden gaps.
+        created = self.add_row(did, {'title': 'New', 'expected_db_rev': 1}, self.editor)
+        self.assertEqual(created['position'], 1)
+        with self.db() as c:
+            stored = c.execute('SELECT position FROM database_rows WHERE id=%s', (created['id'],)).fetchone()
+            self.assertEqual(int(stored['position']), 3)
         # Viewer can read rows but cannot create.
         viewer_page = self.get_page(did, self.viewer)
-        self.assertEqual(viewer_page['database']['row_count'], 5)
+        self.assertEqual(viewer_page['database']['row_count'], 2)
         with self.assertRaises(HTTPException) as viewer_create:
             self.routes['create_row'](did, {'title': 'x', 'expected_db_rev': 1}, self.viewer)
         self.assertEqual(viewer_create.exception.status_code, 403)
@@ -1083,8 +1133,7 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
             with self.assertRaises(HTTPException) as err:
                 self.routes['open_or_create_row_page'](
                     did, rows[name], {'expected_rev': 1, 'expected_db_rev': 1}, self.editor)
-            self.assertEqual(err.exception.status_code, 409)
-            self.assertEqual(err.exception.detail, 'linked_page_unavailable')
+            self.assertEqual(err.exception.status_code, 404)
         # Existing readable link is returned without creating a note or uploading an object.
         existing = self.routes['open_or_create_row_page'](
             did, rows['live'], {'expected_rev': 1, 'expected_db_rev': 1}, self.viewer)
@@ -1127,26 +1176,32 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
     def test_duplicate_and_manual_reorder(self):
         db = self.create_db('Lifecycle', [{'id': 'note', 'name': 'Note', 'type': 'text'}])
         did = db['id']
-        a = self.routes['create_row'](did, {'title': 'A', 'expected_db_rev': 1, 'values': {'note': 'alpha'}}, self.editor)
-        b = self.routes['create_row'](did, {'title': 'B', 'expected_db_rev': 1}, self.editor)
-        c = self.routes['create_row'](did, {'title': 'C', 'expected_db_rev': 1}, self.editor)
+        a = self.routes['create_row'](did, {'title': 'A', 'expected_db_rev': 1, 'values': {'note': 'alpha'}, 'create_page': False}, self.editor)
+        b = self.routes['create_row'](did, {'title': 'B', 'expected_db_rev': 1, 'create_page': False}, self.editor)
+        c = self.routes['create_row'](did, {'title': 'C', 'expected_db_rev': 1, 'create_page': False}, self.editor)
         self.assertEqual([a['position'], b['position'], c['position']], [0, 1, 2])
         linked = self.make_note('Duplicate source page')
         with self.db() as c:
             c.execute('UPDATE database_rows SET note_id=%s WHERE id=%s', (linked, a['id']))
-        dup = self.routes['duplicate_row'](did, a['id'], {'expected_rev': 1, 'expected_db_rev': 1}, self.editor)
+            c.execute("INSERT INTO note_properties(workspace_id,note_id,properties,rev) VALUES(%s,%s,%s::jsonb,1)",
+                      (DEFAULT, linked, json.dumps({'note': 'alpha'})))
+        dup = self.routes['duplicate_row'](did, a['id'], {'expected_rev': 1, 'expected_db_rev': 1, 'create_page': False}, self.editor)
         self.assertNotEqual(dup['id'], a['id'])
         self.assertIsNone(dup['note_id'])
-        self.assertEqual((dup['title'], dup['values'], dup['position'], dup['rev']), ('A', {'note': 'alpha'}, 3, 1))
+        self.assertEqual((dup['title'], dup['values'], dup['position'], dup['rev']), ('Duplicate source page', {'note': 'alpha'}, 3, 1))
         with self.db() as c:
             self.assertEqual(c.execute('SELECT count(*) AS n FROM notes WHERE title=%s', ('Duplicate source page',)).fetchone()['n'], 1)
             self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (did,)).fetchone()['content_rev']), 5)
         # Source update invalidates a stale duplicate.
-        self.routes['update_row'](did, a['id'], {'title': 'A2', 'expected_rev': 1, 'expected_db_rev': 1}, self.editor)
+        self.routes['update_row'](did, a['id'], {
+            'title': 'A2', 'expected_rev': 1, 'expected_db_rev': 1,
+            'expected_content_rev': int(self.db_meta(did)['content_rev']),
+            'expected_note_rev': 1,
+        }, self.editor)
         with self.assertRaises(HTTPException) as stale:
-            self.routes['duplicate_row'](did, a['id'], {'expected_rev': 1, 'expected_db_rev': 1}, self.editor)
+            self.routes['duplicate_row'](did, a['id'], {'expected_rev': 1, 'expected_db_rev': 1, 'create_page': False}, self.editor)
         self.assertEqual(stale.exception.status_code, 409)
-        valid_dup = self.routes['duplicate_row'](did, a['id'], {'expected_rev': 2, 'expected_db_rev': 1}, self.editor)
+        valid_dup = self.routes['duplicate_row'](did, a['id'], {'expected_rev': 2, 'expected_db_rev': 1, 'create_page': False}, self.editor)
         self.assertEqual(valid_dup['title'], 'A2')
         # Manual reorder: C before B, only affected rows bump revs.
         order_db = self.create_db('Order')
@@ -1548,6 +1603,1857 @@ class DatabasePOLifecycleTests(DatabaseSQLFixture):
         self.assertEqual(stale_after_delete.exception.status_code, 409)
 
 
+class GlobalNotePropertiesTests(DatabaseSQLFixture):
+    def test_migration_40_dedup_option_merge_and_backfill(self):
+        nid = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute('DROP TABLE IF EXISTS note_properties, workspace_property_definitions')
+            c.execute('DROP INDEX IF EXISTS database_rows_db_note_uidx')
+            c.execute('DELETE FROM schema_migrations WHERE version=40')
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body)
+                   VALUES(%s,%s,'Legacy Linked Note','body')""",
+                (nid, DEFAULT),
+            )
+            db1 = str(uuid.uuid4())
+            db2 = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties,created,updated)
+                   VALUES(%s,%s,'DB1',%s::jsonb,'2025-01-01 00:00:00+00','2025-01-01 00:00:00+00')""",
+                (db1, DEFAULT, json.dumps([
+                    {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [{'value': 'Open', 'color': 'gray'}]},
+                ])),
+            )
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties,created,updated)
+                   VALUES(%s,%s,'DB2',%s::jsonb,'2025-01-02 00:00:00+00','2025-01-02 00:00:00+00')""",
+                (db2, DEFAULT, json.dumps([
+                    {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                        {'value': 'Open', 'color': 'gray'},
+                        {'value': 'Closed', 'color': 'green'},
+                    ]},
+                ])),
+            )
+            # Insert duplicate (db1, nid) links and distinct properties across db1 and db2.
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position,created,updated)
+                   VALUES(%s,%s,%s,%s,'First',%s::jsonb,0,'2025-01-01 00:00:00+00','2025-01-01 00:00:00+00')""",
+                (str(uuid.uuid4()), db1, DEFAULT, nid, json.dumps({'status': 'Open', 'a': '1'})),
+            )
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position,created,updated)
+                   VALUES(%s,%s,%s,%s,'Duplicate',%s::jsonb,1,'2025-01-02 00:00:00+00','2025-01-02 00:00:00+00')""",
+                (str(uuid.uuid4()), db1, DEFAULT, nid, json.dumps({'status': 'Closed'})),
+            )
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position,created,updated)
+                   VALUES(%s,%s,%s,%s,'Second DB',%s::jsonb,0,'2025-01-03 00:00:00+00','2025-01-03 00:00:00+00')""",
+                (str(uuid.uuid4()), db2, DEFAULT, nid, json.dumps({'b': '2'})),
+            )
+        with self.db() as c:
+            migrate(c)
+            migrate(c)
+            self.assertEqual(
+                c.execute('SELECT count(*) AS n FROM database_rows WHERE database_id=%s AND note_id=%s', (db1, nid)).fetchone()['n'],
+                1,
+            )
+            wpd = c.execute("SELECT options FROM workspace_property_definitions WHERE workspace_id=%s AND id='status'", (DEFAULT,)).fetchone()
+            self.assertEqual({o['value'] for o in wpd['options']}, {'Open', 'Closed'})
+            np_row = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, nid)).fetchone()
+            self.assertEqual(np_row['properties'], {'status': 'Closed', 'a': '1', 'b': '2'})
+            self.assertEqual(int(np_row['rev']), 1)
+
+    def test_attach_notes_dedup_acl_and_global_property_sync(self):
+        n1 = self.make_note('Shared Doc', body='hello')
+        restricted = self.make_note('Hidden Doc', restricted=True)
+        deleted = self.make_note('Deleted Doc', deleted=True)
+        foreign = self.make_note('Foreign Doc', workspace_id=self.foreign_wid)
+
+        db1 = self.create_db('Tasks A', [
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'Todo', 'color': 'gray'},
+                {'value': 'Done', 'color': 'green'},
+            ]},
+            {'id': 'owner', 'name': 'Owner', 'type': 'text'},
+        ])
+        db2 = self.create_db('Roadmap B', [
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'Todo', 'color': 'gray'},
+                {'value': 'Done', 'color': 'green'},
+                {'value': 'Shipped', 'color': 'purple'},
+            ]},
+        ])
+
+        # ACL checks on attach-notes.
+        db1_rev = int(self.db_meta(db1['id'])['rev'])
+        for bad in (restricted, deleted, foreign):
+            with self.subTest(bad=bad), self.assertRaises(HTTPException) as err:
+                self.routes['attach_notes_to_database'](
+                    db1['id'], {'note_ids': [bad], 'expected_db_rev': db1_rev}, self.editor)
+            self.assertEqual(err.exception.status_code, 404)
+
+        # Attach n1 to db1 and db2; re-attaching deduplicates idempotently.
+        db1_rev = int(self.db_meta(db1['id'])['rev'])
+        res1 = self.routes['attach_notes_to_database'](
+            db1['id'], {'note_ids': [n1, n1], 'expected_db_rev': db1_rev}, self.editor)
+        self.assertEqual(len(res1['attached']), 1)
+        self.assertEqual(res1['already_attached'], [])
+        res1_again = self.routes['attach_notes_to_database'](
+            db1['id'], {'note_ids': [n1], 'expected_db_rev': db1_rev}, self.editor)
+        self.assertEqual(res1_again['attached'], [])
+        self.assertEqual(res1_again['already_attached'], [n1])
+
+        db2_rev = int(self.db_meta(db2['id'])['rev'])
+        res2 = self.routes['attach_notes_to_database'](
+            db2['id'], {'note_ids': [n1], 'expected_db_rev': db2_rev}, self.editor)
+        self.assertEqual(len(res2['attached']), 1)
+
+        # Record notes.rev before editing global properties.
+        with self.db() as c:
+            note_rev_before = int(c.execute('SELECT rev FROM notes WHERE id=%s', (n1,)).fetchone()['rev'])
+
+        # Workspace property catalog create/list/update.
+        created_prop = self.routes['create_workspace_property'](
+            {'id': 'team', 'name': 'Team', 'type': 'text'}, self.editor)
+        self.assertEqual(created_prop['id'], 'team')
+        updated_prop = self.routes['update_workspace_property']('team', {'name': 'Squad', 'expected_rev': 1}, self.editor)
+        self.assertEqual(updated_prop['name'], 'Squad')
+        catalog = self.routes['list_workspace_properties'](row=self.viewer)
+        self.assertIn('team', {p['id'] for p in catalog})
+
+        # Edit properties from the note page; check notes.rev is untouched and both DBs reflect changes.
+        np_get = self.routes['get_note_properties'](n1, self.viewer)
+        self.assertEqual(np_get['properties_rev'], 0)
+        self.assertEqual({d['id'] for d in np_get['databases']}, {db1['id'], db2['id']})
+
+        np_put = self.routes['update_note_properties'](
+            n1, {'properties': {'status': 'Done', 'owner': 'Alice', 'team': 'Core'}, 'expected_rev': 0}, self.editor)
+        self.assertEqual(np_put['properties_rev'], 1)
+        self.assertEqual(np_put['properties'], {'status': 'Done', 'owner': 'Alice', 'team': 'Core'})
+
+        # Stale expected_rev must 409.
+        with self.assertRaises(HTTPException) as stale_np:
+            self.routes['update_note_properties'](
+                n1, {'properties': {'owner': 'Bob'}, 'expected_rev': 0}, self.editor)
+        self.assertEqual(stale_np.exception.status_code, 409)
+
+        with self.db() as c:
+            note_rev_after = int(c.execute('SELECT rev FROM notes WHERE id=%s', (n1,)).fetchone()['rev'])
+        self.assertEqual(note_rev_after, note_rev_before)
+
+        q1 = self.routes['query_database'](db1['id'], {}, self.viewer)
+        q2 = self.routes['query_database'](db2['id'], {}, self.viewer)
+        self.assertEqual(q1['rows'][0]['values'], {'status': 'Done', 'owner': 'Alice'})
+        self.assertEqual(q2['rows'][0]['values'], {'status': 'Done'})
+
+        # Live title/icon sync from notes into DB query.
+        with self.db() as c:
+            c.execute("UPDATE notes SET title='Renamed Live', icon='spark' WHERE id=%s", (n1,))
+        q1_renamed = self.routes['query_database'](db1['id'], {}, self.viewer)
+        self.assertEqual((q1_renamed['rows'][0]['title'], q1_renamed['rows'][0]['icon']), ('Renamed Live', 'spark'))
+
+        # Updating a collab-managed note title from DB row returns 409 collaboration_required.
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO collaboration_documents(note_id,workspace_id,epoch,seed_rev,checkpoint,
+                   checkpoint_hash,materialized_rev) VALUES(%s,%s,gen_random_uuid(),1,'','fixture',1)""",
+                (n1, DEFAULT),
+            )
+        db1_meta = self.db_meta(db1['id'])
+        with self.assertRaises(HTTPException) as collab_err:
+            self.routes['update_row'](
+                db1['id'], res1['attached'][0]['id'],
+                {'title': 'Blocked Rename', 'expected_rev': 1,
+                 'expected_db_rev': int(db1_meta['rev']),
+                 'expected_content_rev': int(db1_meta['content_rev']),
+                 'expected_note_rev': 1}, self.editor)
+        self.assertEqual((collab_err.exception.status_code, collab_err.exception.detail), (409, 'collaboration_required'))
+
+        # Revoking access removes the linked note from row_count, matched_count, group_totals, and rows.
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=true WHERE id=%s', (n1,))
+        q1_hidden = self.routes['query_database'](db1['id'], {'group_by': 'status'}, self.viewer)
+        self.assertEqual((q1_hidden['row_count'], q1_hidden['matched_count'], q1_hidden['rows']), (0, 0, []))
+        self.assertEqual(q1_hidden['group_totals'], [])
+        with self.db() as c:
+            c.execute('UPDATE notes SET restricted=false WHERE id=%s', (n1,))
+
+        # Detaching row from db1 and deleting db2 preserve both the note and its global note_properties.
+        db1_meta = self.db_meta(db1['id'])
+        self.routes['delete_row'](
+            db1['id'], res1['attached'][0]['id'],
+            {'expected_rev': 1, 'expected_db_rev': int(db1_meta['rev'])}, self.editor)
+        db2_meta = self.db_meta(db2['id'])
+        self.routes['delete_database'](
+            db2['id'], {'expected_rev': int(db2_meta['rev']), 'expected_content_rev': int(db2_meta['content_rev'])}, self.editor)
+        with self.db() as c:
+            still_note = c.execute('SELECT id, deleted FROM notes WHERE id=%s', (n1,)).fetchone()
+            self.assertIsNotNone(still_note)
+            self.assertFalse(still_note['deleted'])
+            still_props = c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, n1)).fetchone()
+            self.assertEqual(still_props['properties'], {'status': 'Done', 'owner': 'Alice', 'team': 'Core'})
+
+
+    def _reset_migration_40(self, c):
+        c.execute('DROP TABLE IF EXISTS note_properties, workspace_property_definitions')
+        c.execute('DROP INDEX IF EXISTS database_rows_db_note_uidx')
+        c.execute("DELETE FROM schema_migrations WHERE version=40")
+
+    def test_migration_40_validation_failures_are_atomic(self):
+        # Incompatible types across schemas.
+        db1, db2 = str(uuid.uuid4()), str(uuid.uuid4())
+        with self.db() as c:
+            self._reset_migration_40(c)
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'A',%s::jsonb),(%s,%s,'B',%s::jsonb)""",
+                (db1, DEFAULT, json.dumps([{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [{'value': 'A', 'color': 'gray'}]}]),
+                 db2, DEFAULT, json.dumps([{'id': 'status', 'name': 'Status', 'type': 'text'}])),
+            )
+        with self.assertRaises(Exception) as err:
+            with self.db() as c:
+                migrate(c)
+        self.assertIn('incompatible_types=1', str(err.exception))
+        with self.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=40").fetchone())
+            self.assertIsNone(c.execute("SELECT to_regclass('workspace_property_definitions') AS t").fetchone()['t'])
+
+    def test_migration_40_option_overflow_malformed_and_invalid_parents(self):
+        # Option union overflow fails without truncation.
+        db1, db2 = str(uuid.uuid4()), str(uuid.uuid4())
+        opts1 = [{'value': f'o{i}', 'color': 'gray'} for i in range(25)]
+        opts2 = [{'value': f'p{i}', 'color': 'blue'} for i in range(20)]
+        with self.db() as c:
+            self._reset_migration_40(c)
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'A',%s::jsonb),(%s,%s,'B',%s::jsonb)""",
+                (db1, DEFAULT, json.dumps([{'id': 'status', 'name': 'Status', 'type': 'select', 'options': opts1}]),
+                 db2, DEFAULT, json.dumps([{'id': 'status', 'name': 'Status', 'type': 'select', 'options': opts2}])),
+            )
+        with self.assertRaises(Exception) as err:
+            with self.db() as c:
+                migrate(c)
+        self.assertIn('option_overflows=1', str(err.exception))
+        # Malformed options fail cleanly.
+        with self.db() as c:
+            c.execute('DELETE FROM workspace_databases WHERE id IN (%s,%s)', (db1, db2))
+            db3 = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'Bad',%s::jsonb)""",
+                (db3, DEFAULT, json.dumps([{'id': 's', 'name': 'S', 'type': 'select', 'options': 'bad'}])),
+            )
+        with self.assertRaises(Exception) as bad_err:
+            with self.db() as c:
+                migrate(c)
+        self.assertIn('malformed_schemas=1', str(bad_err.exception))
+        # Invalid parent workspaces are rejected with aggregate diagnostics.
+        with self.db() as c:
+            c.execute('DELETE FROM workspace_databases WHERE id=%s', (db3,))
+            c.execute('ALTER TABLE database_rows DROP CONSTRAINT database_rows_note_workspace_fkey')
+            foreign_note = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body) VALUES(%s,%s,'Foreign note','body')""",
+                (foreign_note, self.foreign_wid),
+            )
+            local_db = str(uuid.uuid4())
+            c.execute("INSERT INTO workspace_databases(id,workspace_id,name) VALUES(%s,%s,'Local')", (local_db, DEFAULT))
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Bad link','{}'::jsonb,0)""",
+                (str(uuid.uuid4()), local_db, DEFAULT, foreign_note),
+            )
+        with self.assertRaises(Exception) as parent_err:
+            with self.db() as c:
+                migrate(c)
+        self.assertIn('invalid_note_parents=1', str(parent_err.exception))
+        with self.db() as c:
+            self.assertIsNone(c.execute("SELECT 1 FROM schema_migrations WHERE version=40").fetchone())
+
+    def test_migration_40_retry_preserves_catalog_values_and_timestamps(self):
+        nid = self.make_note('Retry note', body='body')
+        did = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'Retry DB',%s::jsonb)""",
+                (did, DEFAULT, json.dumps([
+                    {'id': 'status', 'name': 'DB Status', 'type': 'select', 'options': [
+                        {'value': 'Open', 'color': 'gray'}, {'value': 'Closed', 'color': 'green'}]},
+                ])),
+            )
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position,created,updated)
+                   VALUES(%s,%s,%s,%s,'Retry row',%s::jsonb,0,'2025-01-01','2025-01-01')""",
+                (str(uuid.uuid4()), did, DEFAULT, nid, json.dumps({'status': 'Closed', 'a': '1'})),
+            )
+            # Simulate partial retry state with existing global values and a trashed linked note.
+            c.execute("UPDATE notes SET deleted=true WHERE id=%s", (nid,))
+            c.execute(
+                """INSERT INTO workspace_property_definitions(workspace_id,id,name,type,options,rev,updated)
+                   VALUES(%s,'status','Global Status','select',%s::jsonb,3,'2025-01-01')""",
+                (DEFAULT, json.dumps([{'value': 'Global', 'color': 'red'}])),
+            )
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev,updated)
+                   VALUES(%s,%s,%s::jsonb,2,'2025-01-01')""",
+                (DEFAULT, nid, json.dumps({'status': 'Kept', 'extra': 'global'})),
+            )
+            c.execute("DROP TABLE IF EXISTS workspace_property_migration_state")
+            c.execute("DELETE FROM schema_migrations WHERE version=40")
+        with self.db() as c:
+            migrate(c)
+            wpd = c.execute("SELECT name, options, rev, updated FROM workspace_property_definitions WHERE workspace_id=%s AND id='status'", (DEFAULT,)).fetchone()
+            self.assertEqual(wpd['name'], 'Global Status')
+            self.assertEqual(int(wpd['rev']), 3)
+            self.assertEqual([o['value'] for o in wpd['options']], ['Global', 'Open', 'Closed'])
+            np_row = c.execute('SELECT properties, rev, updated FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, nid)).fetchone()
+            self.assertEqual(np_row['properties'], {'status': 'Kept', 'extra': 'global', 'a': '1'})
+            self.assertEqual(int(np_row['rev']), 2)
+            wpd_updated = wpd['updated']
+            np_updated = np_row['updated']
+        with self.db() as c:
+            migrate(c)
+            wpd2 = c.execute("SELECT updated FROM workspace_property_definitions WHERE workspace_id=%s AND id='status'", (DEFAULT,)).fetchone()
+            np2 = c.execute('SELECT updated FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, nid)).fetchone()
+            self.assertEqual(wpd2['updated'], wpd_updated)
+            self.assertEqual(np2['updated'], np_updated)
+
+    def test_catalog_conflicts_options_and_canonical_note_properties(self):
+        db1 = self.create_db('Catalog A', [{'id': 'status', 'name': 'State', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}])
+        db2 = self.create_db('Catalog B', [{'id': 'status', 'name': 'Phase', 'type': 'select', 'options': [
+            {'value': 'B', 'color': 'blue'}, {'value': 'C', 'color': 'green'}]}])
+        self.assertEqual([o['value'] for o in db2['properties'][0]['options']], ['A', 'B', 'C'])
+        page1 = self.get_page(db1['id'])
+        self.assertEqual([o['value'] for o in page1['database']['properties'][0]['options']], ['A', 'B', 'C'])
+        with self.assertRaises(HTTPException) as conflict:
+            self.create_db('Bad type reuse', [{'id': 'status', 'name': 'Status', 'type': 'text'}])
+        self.assertEqual((conflict.exception.status_code, conflict.exception.detail), (409, 'property_id_in_use'))
+        forty = [{'value': f'x{i}', 'color': 'gray'} for i in range(40)]
+        self.create_db('Forty', [{'id': 'many', 'name': 'Many', 'type': 'select', 'options': forty}])
+        with self.assertRaises(HTTPException) as overflow:
+            self.create_db('Overflow', [{'id': 'many', 'name': 'Many', 'type': 'select', 'options': [
+                {'value': 'new-option', 'color': 'blue'}]}])
+        self.assertEqual((overflow.exception.status_code, overflow.exception.detail), (409, 'option_limit_exceeded'))
+        # Global catalog validation, versioning and destructive removal gates.
+        with self.assertRaises(ValueError):
+            self.routes['update_workspace_property']('Bad-ID', {'name': 'X'}, self.owner)
+        color = self.routes['create_workspace_property']({'id': 'flag', 'name': 'Flag', 'type': 'checkbox'}, self.owner)
+        self.assertEqual(color['rev'], 1)
+        with self.assertRaises(ValueError):
+            self.routes['update_workspace_property']('flag', {'options': [{'value': 'X', 'color': 'gray'}], 'expected_rev': 1}, self.owner)
+        created = self.routes['create_workspace_property']({'id': 'state', 'name': 'State', 'type': 'select', 'options': [
+            {'value': 'One', 'color': 'gray'}]}, self.editor)
+        self.assertEqual(created['rev'], 1)
+        updated = self.routes['update_workspace_property']('state', {
+            'options': [{'value': 'One', 'color': 'gray'}, {'value': 'Two', 'color': 'blue'}],
+            'expected_rev': 1}, self.editor)
+        self.assertEqual(updated['rev'], 2)
+        with self.assertRaises(HTTPException) as stale_prop:
+            self.routes['update_workspace_property']('state', {
+                'name': 'Stale', 'expected_rev': 1}, self.editor)
+        self.assertEqual(stale_prop.exception.status_code, 409)
+        # DB schema revisions refresh when a shared option is added.
+        with self.db() as c:
+            db1_rev_before = int(c.execute('SELECT rev FROM workspace_databases WHERE id=%s', (db1['id'],)).fetchone()['rev'])
+        self.routes['update_workspace_property']('status', {
+            'options': [{'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'},
+                        {'value': 'C', 'color': 'green'}, {'value': 'D', 'color': 'orange'}],
+            'expected_rev': 2}, self.editor)
+        with self.db() as c:
+            self.assertEqual(int(c.execute('SELECT rev FROM workspace_databases WHERE id=%s', (db1['id'],)).fetchone()['rev']), db1_rev_before + 1)
+        with self.assertRaises(HTTPException) as editor_remove:
+            self.routes['update_workspace_property']('status', {
+                'options': [{'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'},
+                            {'value': 'C', 'color': 'green'}], 'expected_rev': 3}, self.editor)
+        self.assertEqual(editor_remove.exception.status_code, 403)
+        removed = self.routes['update_workspace_property']('status', {
+            'options': [{'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'},
+                        {'value': 'C', 'color': 'green'}], 'expected_rev': 3}, self.owner)
+        self.assertEqual(removed['rev'], 4)
+        n1 = self.make_note('Note props', body='body')
+        db1_rev = int(self.db_meta(db1['id'])['rev'])
+        self.routes['attach_notes_to_database'](db1['id'], {'note_ids': [n1], 'expected_db_rev': db1_rev}, self.editor)
+        with self.assertRaises(ValueError):
+            self.routes['update_note_properties'](n1, {'properties': {'status': 'A'}}, self.editor)
+        for bad in (None, True, -1, '0'):
+            with self.assertRaises(ValueError):
+                self.routes['update_note_properties'](n1, {'properties': {'status': 'A'}, 'expected_rev': bad}, self.editor)
+        np_get = self.routes['get_note_properties'](n1, self.viewer)
+        defs = {d['id']: d for d in np_get['definitions']}
+        self.assertEqual([o['value'] for o in defs['status']['options']], ['A', 'B', 'C'])
+        empty = self.routes['update_note_properties'](n1, {'properties': {'status': None}, 'expected_rev': 0}, self.editor)
+        self.assertEqual((empty['properties_rev'], empty['changed']), (0, False))
+        with self.db() as c:
+            self.assertIsNone(c.execute('SELECT 1 FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, n1)).fetchone())
+        put1 = self.routes['update_note_properties'](n1, {'properties': {'status': 'C'}, 'expected_rev': 0}, self.editor)
+        self.assertEqual((put1['properties_rev'], put1['changed']), (1, True))
+        noop = self.routes['update_note_properties'](n1, {'properties': {'status': 'C'}, 'expected_rev': 1}, self.editor)
+        self.assertEqual((noop['properties_rev'], noop['changed']), (1, False))
+        with self.assertRaises(ValueError):
+            self.routes['update_note_properties'](n1, {'properties': {'status': 'Unknown'}, 'expected_rev': 1}, self.editor)
+        with self.assertRaises(HTTPException) as used_remove:
+            self.routes['update_workspace_property']('status', {
+                'options': [{'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}],
+                'expected_rev': 4}, self.owner)
+        self.assertEqual((used_remove.exception.status_code, used_remove.exception.detail), (409, 'option_remap_required'))
+        # False (boolean) and 0 (number) are distinct JSON values.
+        self.routes['create_workspace_property']({'id': 'count', 'name': 'Count', 'type': 'number'}, self.owner)
+        n2 = self.make_note('Bool vs zero')
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, n2, json.dumps({'flag': 0, 'count': 0})),
+            )
+        changed = self.routes['update_note_properties'](n2, {'properties': {'flag': False}, 'expected_rev': 1}, self.editor)
+        self.assertEqual((changed['properties_rev'], changed['changed']), (2, True))
+        stored = self.routes['get_note_properties'](n2, self.viewer)['properties']
+        self.assertIs(stored['flag'], False)
+        self.assertEqual(stored['count'], 0)
+        with self.db() as c:
+            self.assertEqual(int(c.execute('SELECT rev FROM notes WHERE id=%s', (n2,)).fetchone()['rev']), 1)
+
+    def test_schema_transition_linked_notes_authorization_removal_and_cap(self):
+        props_a = [
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'One', 'color': 'gray'}, {'value': 'Two', 'color': 'blue'}, {'value': 'Three', 'color': 'green'}]},
+            {'id': 'tags', 'name': 'Tags', 'type': 'multi_select', 'options': [
+                {'value': 'RAG', 'color': 'blue'}, {'value': 'Wiki', 'color': 'purple'}]},
+            {'id': 'count', 'name': 'Count', 'type': 'number'},
+        ]
+        props_b = [
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'One', 'color': 'gray'}, {'value': 'Two', 'color': 'blue'}]},
+            {'id': 'count', 'name': 'Count', 'type': 'number'},
+        ]
+        db_a = self.create_db('Linked A', props_a)
+        db_b = self.create_db('Linked B', props_b)
+        n1 = self.make_note('Linked N1'); n2 = self.make_note('Linked N2', restricted=True); n3 = self.make_note('Linked N3')
+        def seed(did, nid, pos):
+            rid = str(uuid.uuid4())
+            with self.db() as c:
+                c.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                       VALUES(%s,%s,%s,%s,'seed','{}'::jsonb,%s)""",
+                    (rid, did, DEFAULT, nid, pos))
+                c.execute(
+                    """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                       VALUES(%s,%s,%s::jsonb,1)
+                       ON CONFLICT (workspace_id,note_id) DO NOTHING""",
+                    (DEFAULT, nid, json.dumps({'status': 'Two', 'tags': ['RAG'], 'count': 7})))
+        seed(db_a['id'], n1, 0); seed(db_b['id'], n1, 0)
+        seed(db_a['id'], n2, 1)
+        seed(db_b['id'], n3, 1)
+        # Hidden linked note blocks a DB-scoped remap from an editor without note write access.
+        meta_a = self.db_meta(db_a['id'])
+        remap_props = [
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'One', 'color': 'gray'}, {'value': 'Done', 'color': 'green'}]},
+            {'id': 'tags', 'name': 'Tags', 'type': 'multi_select', 'options': [
+                {'value': 'Wiki', 'color': 'purple'}]},
+            {'id': 'count', 'name': 'Count', 'type': 'number'},
+        ]
+        remaps = {'status': {'Two': 'Done', 'Three': None}, 'tags': {'RAG': 'Wiki'}}
+        with self.assertRaises(HTTPException) as denied:
+            self.routes['update_database'](db_a['id'], {
+                'properties': remap_props, 'option_remaps': remaps,
+                'expected_rev': int(meta_a['rev']),
+                'expected_content_rev': int(meta_a['content_rev']),
+            }, self.editor)
+        self.assertEqual((denied.exception.status_code, denied.exception.detail), (409, 'option_remap_required'))
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, n1)).fetchone()['properties']['status'], 'Two')
+            self.assertEqual(int(c.execute('SELECT rev FROM workspace_databases WHERE id=%s', (db_a['id'],)).fetchone()['rev']), int(meta_a['rev']))
+        # Owner can remap authorized linked notes in collection A only; peer B content changes once.
+        peer_before = self.db_meta(db_b['id'])
+        updated = self.routes['update_database'](db_a['id'], {
+            'properties': remap_props, 'option_remaps': remaps,
+            'expected_rev': int(meta_a['rev']),
+            'expected_content_rev': int(meta_a['content_rev']),
+        }, self.owner)
+        self.assertEqual((updated['rev'], updated['content_rev']), (int(meta_a['rev']) + 1, int(meta_a['content_rev']) + 1))
+        with self.db() as c:
+            np1 = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, n1)).fetchone()
+            np2 = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, n2)).fetchone()
+            np3 = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, n3)).fetchone()
+            self.assertEqual((np1['properties']['status'], np1['properties']['tags'], np1['properties']['count']), ('Done', ['Wiki'], 7))
+            self.assertEqual((np2['properties']['status'], np2['properties']['tags']), ('Done', ['Wiki']))
+            self.assertEqual(int(np1['rev']), 2)
+            self.assertEqual((np3['properties']['status'], np3['properties']['tags']), ('Two', ['RAG']))
+            self.assertEqual(int(np3['rev']), 1)
+            self.assertEqual(int(c.execute('SELECT rev FROM database_rows WHERE database_id=%s AND note_id=%s', (db_a['id'], n1)).fetchone()['rev']), 2)
+            self.assertEqual(int(c.execute('SELECT rev FROM database_rows WHERE database_id=%s AND note_id=%s', (db_b['id'], n1)).fetchone()['rev']), 1)
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db_b['id'],)).fetchone()['content_rev']), int(peer_before['content_rev']) + 1)
+        # Removing a column from A never deletes global properties/definitions; unlinked row keys are rewritten.
+        with self.db() as c:
+            c.execute("INSERT INTO workspace_databases(id,workspace_id,name) VALUES(%s,%s,'x') ON CONFLICT DO NOTHING", (db_a['id'], DEFAULT))
+        unlinked = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Unlinked',%s::jsonb,50)""",
+                (unlinked, db_a['id'], DEFAULT, json.dumps({'count': 3, 'status': 'One'})))
+        meta_a = self.db_meta(db_a['id'])
+        without_count = [p for p in remap_props if p['id'] != 'count']
+        cleaned = self.routes['update_database'](db_a['id'], {
+            'properties': without_count, 'expected_rev': int(meta_a['rev']),
+            'expected_content_rev': int(meta_a['content_rev']),
+        }, self.owner)
+        self.assertEqual(cleaned['content_rev'], int(meta_a['content_rev']) + 1)
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, n1)).fetchone()['properties']['count'], 7)
+            self.assertIsNotNone(c.execute("SELECT 1 FROM workspace_property_definitions WHERE workspace_id=%s AND id='count'", (DEFAULT,)).fetchone())
+            row = c.execute('SELECT values, rev FROM database_rows WHERE id=%s', (unlinked,)).fetchone()
+            self.assertNotIn('count', row['values'])
+            self.assertEqual(row['values']['status'], 'One')
+            self.assertEqual(int(row['rev']), 2)
+        # Combined 500 cap counts linked note_properties plus unlinked row rewrites.
+        cap_props = [{'id': 's', 'name': 'S', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}]
+        cap = self.create_db('Cap linked', cap_props)
+        cap_note = self.make_note('Cap linked note')
+        with self.db() as c:
+            c.execute("INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position) VALUES(%s,%s,%s,%s,'Cap','{}'::jsonb,0)",
+                      (str(uuid.uuid4()), cap['id'], DEFAULT, cap_note))
+            c.execute("INSERT INTO note_properties(workspace_id,note_id,properties,rev) VALUES(%s,%s,%s::jsonb,1)",
+                      (DEFAULT, cap_note, json.dumps({'s': 'A'})))
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   SELECT gen_random_uuid(),%s,%s,'U' || i,'{"s":"A"}'::jsonb,i FROM generate_series(1,500) i""",
+                (cap['id'], DEFAULT))
+        cap_meta = self.db_meta(cap['id'])
+        new_cap_props = [{'id': 's', 'name': 'S', 'type': 'select', 'options': [{'value': 'B', 'color': 'blue'}]}]
+        with self.assertRaises(HTTPException) as cap_err:
+            self.routes['update_database'](cap['id'], {
+                'properties': new_cap_props, 'option_remaps': {'s': {'A': 'B'}},
+                'expected_rev': int(cap_meta['rev']), 'expected_content_rev': int(cap_meta['content_rev']),
+            }, self.owner)
+        self.assertEqual(cap_err.exception.status_code, 409)
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, cap_note)).fetchone()['properties'], {'s': 'A'})
+            self.assertEqual(c.execute("SELECT count(*) AS n FROM database_rows WHERE database_id=%s AND values->>'s'='A'", (cap['id'],)).fetchone()['n'], 500)
+            self.assertEqual(int(c.execute('SELECT rev FROM workspace_databases WHERE id=%s', (cap['id'],)).fetchone()['rev']), int(cap_meta['rev']))
+            c.execute("DELETE FROM database_rows WHERE database_id=%s AND note_id IS NULL AND values->>'s'='A' AND id=(SELECT id FROM database_rows WHERE database_id=%s AND note_id IS NULL ORDER BY id LIMIT 1)", (cap['id'], cap['id']))
+        ok = self.routes['update_database'](cap['id'], {
+            'properties': new_cap_props, 'option_remaps': {'s': {'A': 'B'}},
+            'expected_rev': int(cap_meta['rev']), 'expected_content_rev': int(cap_meta['content_rev']),
+        }, self.owner)
+        self.assertEqual((ok['rev'], ok['content_rev']), (int(cap_meta['rev']) + 1, int(cap_meta['content_rev']) + 1))
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, cap_note)).fetchone()['properties'], {'s': 'B'})
+            self.assertEqual(c.execute("SELECT count(*) AS n FROM database_rows WHERE database_id=%s AND note_id IS NULL AND values->>'s'='B'", (cap['id'],)).fetchone()['n'], 499)
+
+    def test_visibility_moves_direct_share_denial_and_multi_select_empty_groups(self):
+        db = self.create_db('Visibility', [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}])
+        did = db['id']
+        hidden = self.make_note('Hidden row', restricted=True)
+        live1 = self.make_note('Live one')
+        live2 = self.make_note('Live two')
+        with self.db() as c:
+            rows = {}
+            for name, nid, pos, status in (('hidden', hidden, 0, 'A'), ('live1', live1, 1, 'A'), ('live2', live2, 2, 'B'), ('unlinked', None, 3, 'B')):
+                rid = str(uuid.uuid4())
+                rows[name] = rid
+                c.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                       VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s)""",
+                    (rid, did, DEFAULT, nid, name.title(), json.dumps({} if nid else {'status': status}), pos))
+                if nid:
+                    c.execute(
+                        """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                           VALUES(%s,%s,%s::jsonb,1) ON CONFLICT (workspace_id,note_id) DO NOTHING""",
+                        (DEFAULT, nid, json.dumps({'status': status})))
+        query = self.routes['query_database'](did, {'limit': 2}, self.editor)
+        self.assertEqual(query['row_count'], 3)
+        self.assertEqual([r['position'] for r in query['rows']], [0, 1])
+        page2 = self.routes['query_database'](did, {'limit': 2, 'page': 2}, self.editor)
+        self.assertEqual([r['position'] for r in page2['rows']], [2])
+        self.assertNotIn(rows['hidden'], [r['id'] for r in query['rows'] + page2['rows']])
+        self.assertEqual(query['rows'][0]['position'], 0)
+        self.assertEqual(self.get_page(did, self.editor)['rows'][0]['position'], 0)
+        grouped = self.routes['query_database'](did, {'group_by': 'status'}, self.editor)
+        self.assertEqual(grouped['group_totals'], [{'key': 'A', 'count': 1}, {'key': 'B', 'count': 2}])
+        self.assertEqual(self.routes['query_database'](did, {'q': 'Hidden'}, self.editor)['matched_count'], 0)
+        # Hidden IDs are indistinguishable from missing IDs on mutations and move anchors.
+        meta = self.db_meta(did)
+        for call in (
+            lambda: self.routes['update_row'](did, rows['hidden'], {'title': 'x', 'expected_rev': 1, 'expected_db_rev': int(meta['rev'])}, self.editor),
+            lambda: self.routes['delete_row'](did, rows['hidden'], {'expected_rev': 1, 'expected_db_rev': int(meta['rev'])}, self.editor),
+            lambda: self.routes['duplicate_row'](did, rows['hidden'], {'expected_rev': 1, 'expected_db_rev': int(meta['rev'])}, self.editor),
+            lambda: self.routes['open_or_create_row_page'](did, rows['hidden'], {'expected_rev': 1, 'expected_db_rev': int(meta['rev'])}, self.editor),
+        ):
+            with self.assertRaises(HTTPException) as err:
+                call()
+            self.assertEqual(err.exception.status_code, 404)
+        with self.assertRaises(HTTPException) as hidden_anchor:
+            self.routes['update_row'](did, rows['live2'], {
+                'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                'expected_content_rev': int(meta['content_rev']), 'before_row_id': rows['hidden'],
+            }, self.editor)
+        self.assertEqual(hidden_anchor.exception.status_code, 404)
+        with self.assertRaises(HTTPException) as missing_anchor:
+            self.routes['update_row'](did, rows['live2'], {
+                'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                'expected_content_rev': int(meta['content_rev']), 'before_row_id': str(uuid.uuid4()),
+            }, self.editor)
+        self.assertEqual(missing_anchor.exception.status_code, 404)
+        moved = self.routes['update_row'](did, rows['live2'], {
+            'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+            'expected_content_rev': int(meta['content_rev']), 'before_row_id': rows['live1'],
+        }, self.editor)
+        self.assertEqual(moved['position'], 0)
+        ordered = self.routes['query_database'](did, {}, self.editor)['rows']
+        self.assertEqual([r['id'] for r in ordered], [rows['live2'], rows['live1'], rows['unlinked']])
+        self.assertEqual([r['position'] for r in ordered], [0, 1, 2])
+        with self.db() as c:
+            self.assertEqual(int(c.execute('SELECT position FROM database_rows WHERE id=%s', (rows['hidden'],)).fetchone()['position']), 0)
+        # Direct viewer share lets an editor read but NOT edit a restricted linked note.
+        with self.db() as c:
+            c.execute("INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,'viewer',%s)",
+                      (hidden, self.editor_uid, OWNER))
+        shared = self.routes['query_database'](did, {'limit': 5}, self.editor)
+        self.assertEqual(shared['row_count'], 4)
+        self.assertIn('Hidden row', [r['title'] for r in shared['rows']])
+        meta = self.db_meta(did)
+        for call in (
+            lambda: self.routes['update_row'](did, rows['hidden'], {'values': {'status': 'A'}, 'expected_rev': 1, 'expected_db_rev': int(meta['rev'])}, self.editor),
+            lambda: self.routes['update_row'](did, rows['hidden'], {'icon': 'star', 'expected_rev': 1, 'expected_db_rev': int(meta['rev'])}, self.editor),
+            lambda: self.routes['update_note_properties'](hidden, {'properties': {'status': 'A'}, 'expected_rev': 0}, self.editor),
+        ):
+            with self.assertRaises(HTTPException) as denied:
+                call()
+            self.assertEqual(denied.exception.status_code, 404)
+        with self.db() as c:
+            self.assertEqual(int(c.execute('SELECT rev FROM notes WHERE id=%s', (hidden,)).fetchone()['rev']), 1)
+            self.assertIsNone(c.execute('SELECT 1 FROM note_properties WHERE workspace_id=%s AND note_id=%s AND rev > 1', (DEFAULT, hidden)).fetchone())
+        # Empty visible result returns an empty array for group_totals.
+        hidden_only_db = self.create_db('Hidden only', [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': []}])
+        hidden2 = self.make_note('Hidden only note', restricted=True)
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Hidden','{}'::jsonb,0)""",
+                (str(uuid.uuid4()), hidden_only_db['id'], DEFAULT, hidden2))
+        empty = self.routes['query_database'](hidden_only_db['id'], {'group_by': 'status'}, self.editor)
+        self.assertEqual((empty['row_count'], empty['matched_count'], empty['group_totals'], empty['rows']), (0, 0, [], []))
+
+    def test_canonical_rename_icon_cover_trigger_and_expected_revisions(self):
+        db1 = self.create_db('Rename A', [{'id': 'status', 'name': 'Status', 'type': 'text'}])
+        db2 = self.create_db('Rename B', [{'id': 'status', 'name': 'Status', 'type': 'text'}])
+        status_prop = self.routes['create_workspace_property']({'id': 'extra', 'name': 'Extra', 'type': 'text'}, self.owner)
+        nid = store.save('Old Name', '\ufeff# Caf\u00e9\r\nline\r\n', scope=self.scope)
+        other = store.save('Other note', 'other body', scope=self.scope)
+        with self.db() as c:
+            c.execute("UPDATE organization_settings SET enabled=true WHERE id=1")
+            rid = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Old Name','{}'::jsonb,0)""",
+                (rid, db1['id'], DEFAULT, nid))
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Old Name','{}'::jsonb,0)""",
+                (str(uuid.uuid4()), db2['id'], DEFAULT, nid))
+        meta = self.db_meta(db1['id']); peer = self.db_meta(db2['id'])
+        # Revision validations and canonical title checks happen before upload.
+        with self.assertRaises(ValueError):
+            self.routes['update_row'](db1['id'], rid, {
+                'title': 'New Name', 'expected_rev': 1, 'expected_db_rev': int(meta['rev'])}, self.editor)
+        for bad_title in ('', '   ', '.hidden', 'bad/title', 'x' * 181):
+            with self.assertRaises(ValueError):
+                self.routes['update_row'](db1['id'], rid, {
+                    'title': bad_title, 'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                    'expected_content_rev': int(meta['content_rev'])}, self.editor)
+        with self.assertRaises(HTTPException) as stale_note:
+            self.routes['update_row'](db1['id'], rid, {
+                'title': 'New Name', 'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                'expected_content_rev': int(meta['content_rev']), 'expected_note_rev': 9}, self.editor)
+        self.assertEqual(stale_note.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as stale_props:
+            self.routes['update_row'](db1['id'], rid, {
+                'title': 'New Name', 'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                'expected_content_rev': int(meta['content_rev']), 'expected_properties_rev': 9}, self.editor)
+        self.assertEqual(stale_props.exception.status_code, 409)
+        original_objects = set(self.objects)
+        renamed = self.routes['update_row'](db1['id'], rid, {
+            'title': 'New Name', 'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+            'expected_content_rev': int(meta['content_rev']),
+            'expected_note_rev': 1, 'expected_properties_rev': 0}, self.editor)
+        self.assertEqual((renamed['title'], renamed['note_rev']), ('New Name', 2))
+        with self.db() as c:
+            note = c.execute('SELECT title, body, rev, icon, cover, deleted FROM notes WHERE id=%s', (nid,)).fetchone()
+            self.assertEqual(note['title'], 'New Name')
+            self.assertEqual(note['body'], '\ufeff# Caf\u00e9\r\nline\r\n')
+            self.assertEqual(int(note['rev']), 2)
+            self.assertEqual(note['icon'], '')
+            self.assertEqual(note['cover'], '')
+            self.assertFalse(note['deleted'])
+            versions = c.execute('SELECT rev, object_key FROM versions WHERE note_id=%s ORDER BY rev', (nid,)).fetchall()
+            self.assertEqual([int(v['rev']) for v in versions], [1, 2])
+            self.assertEqual(self.objects[versions[1]['object_key']], '\ufeff# Caf\u00e9\r\nline\r\n'.encode())
+            meta_actor = c.execute('SELECT actor_id FROM version_metadata WHERE note_id=%s AND rev=2', (nid,)).fetchone()
+            self.assertEqual(str(meta_actor['actor_id']), self.editor_uid)
+            self.assertEqual(int(c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (nid,)).fetchone()['wanted']), 2)
+            self.assertEqual(int(c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (other,)).fetchone()['wanted']), 1)
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db1['id'],)).fetchone()['content_rev']), int(meta['content_rev']) + 1)
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db2['id'],)).fetchone()['content_rev']), int(peer['content_rev']) + 1)
+        # Collaboration-managed notes reject renames but allow icon/cover-only edits without rev change.
+        collab = store.save('Collab Note', 'collab body', scope=self.scope)
+        with self.db() as c:
+            crid = str(uuid.uuid4())
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Collab Note','{}'::jsonb,1)""",
+                (crid, db1['id'], DEFAULT, collab))
+            c.execute(
+                """INSERT INTO collaboration_documents(note_id,workspace_id,epoch,seed_rev,checkpoint,
+                   checkpoint_hash,materialized_rev) VALUES(%s,%s,gen_random_uuid(),1,'','fixture',1)""",
+                (collab, DEFAULT))
+        cmeta = self.db_meta(db1['id'])
+        with self.assertRaises(HTTPException) as collab_err:
+            self.routes['update_row'](db1['id'], crid, {
+                'title': 'Blocked', 'expected_rev': 1, 'expected_db_rev': int(cmeta['rev']),
+                'expected_content_rev': int(cmeta['content_rev']),
+                'expected_note_rev': 1}, self.editor)
+        self.assertEqual((collab_err.exception.status_code, collab_err.exception.detail), (409, 'collaboration_required'))
+        before_collab_objects = set(self.objects)
+        c_meta = self.db_meta(db1['id'])
+        c_updated = self.routes['update_row'](db1['id'], crid, {
+            'icon': 'e:spark', 'cover': 'gradient-ocean',
+            'expected_rev': 1, 'expected_db_rev': int(c_meta['rev']),
+            'expected_note_rev': 1, 'expected_icon': '', 'expected_cover': ''}, self.editor)
+        self.assertEqual((c_updated['icon'], c_updated['cover']), ('spark', 'gradient-ocean'))
+        with self.db() as c:
+            crow = c.execute('SELECT title, body, rev, icon, cover, deleted FROM notes WHERE id=%s', (collab,)).fetchone()
+            self.assertEqual((crow['title'], crow['body'], int(crow['rev'])), ('Collab Note', 'collab body', 1))
+            self.assertEqual((crow['icon'], crow['cover'], crow['deleted']), ('spark', 'gradient-ocean', False))
+        self.assertEqual(set(self.objects), before_collab_objects)
+        # Direct note updates invalidate linked DBs once; no-op updates do not bump.
+        with self.db() as c:
+            b1 = int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db1['id'],)).fetchone()['content_rev'])
+            b2 = int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db2['id'],)).fetchone()['content_rev'])
+            c.execute("UPDATE notes SET icon='manual' WHERE id=%s", (nid,))
+        with self.db() as c:
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db1['id'],)).fetchone()['content_rev']), b1 + 1)
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db2['id'],)).fetchone()['content_rev']), b2 + 1)
+            self.assertEqual(int(c.execute('SELECT rev FROM notes WHERE id=%s', (nid,)).fetchone()['rev']), 2)
+            c.execute("UPDATE notes SET icon=icon WHERE id=%s", (nid,))
+        with self.db() as c:
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db1['id'],)).fetchone()['content_rev']), b1 + 1)
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db2['id'],)).fetchone()['content_rev']), b2 + 1)
+
+    def test_attach_candidates_paging_acl_and_attach_validation(self):
+        db = self.create_db('Candidates', [{'id': 'p', 'name': 'P', 'type': 'text'}])
+        did = db['id']
+        ids = {}
+        for title in ('Alpha', 'Beta', 'Gamma', 'Delta'):
+            ids[title] = self.make_note(title)
+        secret = self.make_note('Secret', restricted=True)
+        gone = self.make_note('Gone', deleted=True)
+        foreign = self.make_note('Foreign', workspace_id=self.foreign_wid)
+        with self.db() as c:
+            c.execute("INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,'viewer',%s)",
+                      (foreign, self.editor_uid, OWNER))
+        db_rev = int(self.db_meta(did)['rev'])
+        attached = self.routes['attach_notes_to_database'](did, {'note_ids': [ids['Gamma'], ids['Beta'], ids['Gamma']], 'expected_db_rev': db_rev}, self.editor)
+        self.assertEqual([row['id'] for row in attached['attached']], [self.row_id_for(did, ids['Gamma']), self.row_id_for(did, ids['Beta'])])
+        first = self.routes['attach_candidates'](did, row=self.editor, q='a', cursor=None, limit=2)
+        self.assertEqual([i['title'] for i in first['items']], ['Alpha', 'Beta'])
+        self.assertTrue(first['items'][0]['already_linked'] is False)
+        self.assertTrue(first['items'][1]['already_linked'] is True)
+        self.assertEqual(set(first['items'][0]), {'id', 'title', 'icon', 'already_linked'})
+        self.assertTrue(first['has_more'])
+        second = self.routes['attach_candidates'](did, row=self.editor, q='a', cursor=first['next_cursor'], limit=2)
+        self.assertEqual([i['title'] for i in second['items']], ['Delta', 'Gamma'])
+        self.assertTrue(second['items'][1]['already_linked'])
+        self.assertFalse(second['has_more'])
+        self.assertIsNone(second['next_cursor'])
+        self.assertEqual([i['title'] for i in self.routes['attach_candidates'](did, row=self.editor, q='Bet', cursor=None, limit=50)['items']], ['Beta'])
+        self.assertEqual(self.routes['attach_candidates'](did, row=self.editor, q='Secret', cursor=None, limit=50)['items'], [])
+        seen = [i['id'] for i in first['items'] + second['items']]
+        self.assertNotIn(secret, seen); self.assertNotIn(gone, seen); self.assertNotIn(foreign, seen)
+        with self.assertRaises(ValueError):
+            self.routes['attach_candidates'](did, row=self.editor, q=None, cursor=None, limit=101)
+        with self.assertRaises(ValueError):
+            self.routes['attach_candidates'](did, row=self.editor, q=None, cursor='bad', limit=2)
+        # attach-notes validates string IDs before UUID normalization and is atomic on hidden notes.
+        with self.assertRaises(ValueError):
+            self.routes['attach_notes_to_database'](did, {'note_ids': [123], 'expected_db_rev': db_rev}, self.editor)
+        with self.assertRaises(HTTPException) as hidden_attach:
+            self.routes['attach_notes_to_database'](did, {'note_ids': [ids['Alpha'], secret], 'expected_db_rev': db_rev}, self.editor)
+        self.assertEqual(hidden_attach.exception.status_code, 404)
+        self.assertIsNone(self.row_id_for(did, ids['Alpha'], missing_ok=True))
+        again = self.routes['attach_notes_to_database'](did, {'note_ids': [ids['Delta'], ids['Beta']], 'expected_db_rev': db_rev}, self.editor)
+        self.assertEqual([r['note_id'] for r in again['attached']], [ids['Delta']])
+        self.assertEqual(again['already_attached'], [ids['Beta']])
+
+    def test_round3_attach_candidates_ids_selection_acl_and_already_linked(self):
+        db = self.create_db('Candidate IDs', [{'id': 'p', 'name': 'P', 'type': 'text'}])
+        did = db['id']
+        # More than 100 substring-collision titles would truncate the old q lookup.
+        many_ids = [self.make_note(f'A{i} Budget') for i in range(1, 101)]
+        exact = self.make_note('Budget')
+        selected = self.routes['attach_candidates'](
+            did, row=self.editor, ids=exact, cursor=None, limit=50)
+        self.assertEqual([item['id'] for item in selected['items']], [exact])
+        self.assertEqual(selected['next_cursor'], None)
+        self.assertFalse(selected['has_more'])
+        self.assertEqual(set(selected['items'][0]), {'id', 'title', 'icon', 'already_linked'})
+        hundred = self.routes['attach_candidates'](
+            did, row=self.editor, ids=','.join(many_ids), cursor=None, limit=50)
+        self.assertEqual({item['id'] for item in hundred['items']}, set(many_ids))
+        self.assertEqual(len(hundred['items']), 100)
+        self.assertEqual((hundred['next_cursor'], hundred['has_more']), (None, False))
+        with self.assertRaises(ValueError):
+            self.routes['attach_candidates'](
+                did, row=self.editor, ids=','.join(many_ids + [exact]), cursor=None, limit=50)
+        # Renamed notes return their refreshed title and canonicalized duplicate IDs once.
+        renamed = self.make_note('Candidate 001')
+        with self.db() as c:
+            c.execute("UPDATE notes SET title='Renamed', icon='spark' WHERE id=%s", (renamed,))
+        raw_dup = f'{uuid.UUID(renamed).hex.upper()},{renamed.upper()}'
+        refreshed = self.routes['attach_candidates'](
+            did, row=self.editor, ids=raw_dup, cursor=None, limit=50)
+        self.assertEqual(refreshed['items'], [{
+            'id': renamed, 'title': 'Renamed', 'icon': 'spark', 'already_linked': False,
+        }])
+        # Attach status reflects membership in this database only.
+        attached = self.make_note('Attached candidate')
+        unlinked = self.make_note('Unlinked candidate')
+        db_rev = int(self.db_meta(did)['rev'])
+        self.routes['attach_notes_to_database'](
+            did, {'note_ids': [attached], 'expected_db_rev': db_rev}, self.editor)
+        statuses = self.routes['attach_candidates'](
+            did, row=self.editor, ids=','.join([attached, unlinked]), cursor=None, limit=50)
+        by_id = {item['id']: item for item in statuses['items']}
+        self.assertTrue(by_id[attached]['already_linked'])
+        self.assertFalse(by_id[unlinked]['already_linked'])
+        # Revoked shares, deleted notes and foreign-workspace shares are omitted without leak.
+        shared = self.make_note('Shared candidate', restricted=True)
+        gone = self.make_note('Deleted candidate', deleted=True)
+        foreign = self.make_note('Foreign candidate', workspace_id=self.foreign_wid)
+        with self.db() as c:
+            c.execute("INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,'viewer',%s)",
+                      (shared, self.editor_uid, OWNER))
+            c.execute("INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,'viewer',%s)",
+                      (foreign, self.editor_uid, OWNER))
+        before_revoke = self.routes['attach_candidates'](
+            did, row=self.editor, ids=','.join([renamed, shared, gone, foreign]), cursor=None, limit=50)
+        self.assertEqual({item['id'] for item in before_revoke['items']}, {renamed, shared})
+        with self.db() as c:
+            c.execute('DELETE FROM note_shares WHERE note_id=%s AND user_id=%s', (shared, self.editor_uid))
+        after_revoke = self.routes['attach_candidates'](
+            did, row=self.editor, ids=','.join([renamed, shared, gone, foreign]), cursor=None, limit=50)
+        self.assertEqual([item['id'] for item in after_revoke['items']], [renamed])
+        # Invalid ids, empty ids and ids combined with cursor are rejected.
+        for bad in ('', 'not-a-uuid', ',', f'{renamed},not-a-uuid'):
+            with self.subTest(bad_ids=bad):
+                with self.assertRaises(ValueError):
+                    self.routes['attach_candidates'](
+                        did, row=self.editor, ids=bad, cursor=None, limit=50)
+        with self.assertRaises(ValueError):
+            self.routes['attach_candidates'](
+                did, row=self.editor, ids=renamed, cursor='bad', limit=50)
+        with self.assertRaises(ValueError):
+            self.routes['attach_candidates'](
+                did, row=self.editor, ids=renamed, cursor=None, limit=101)
+
+    def row_id_for(self, did, nid, missing_ok=False):
+        with self.db() as c:
+            row = c.execute('SELECT id FROM database_rows WHERE database_id=%s AND note_id=%s', (did, nid)).fetchone()
+        if row:
+            return str(row['id'])
+        if missing_ok:
+            return None
+        self.fail('row not found')
+
+    def test_duplicate_modes_acl_visibility_stale_upload_and_open_page_promotion(self):
+        db = self.create_db('Dup', [
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'One', 'color': 'gray'}, {'value': 'Two', 'color': 'blue'}]},
+            {'id': 'note', 'name': 'Note', 'type': 'text'},
+        ])
+        did = db['id']
+        self.routes['create_workspace_property']({'id': 'extra', 'name': 'Extra', 'type': 'text'}, self.owner)
+        src = self.make_note('Source Page', body='source body')
+        with self.db() as c:
+            c.execute("UPDATE notes SET icon='i:star', cover='gradient-ocean' WHERE id=%s", (src,))
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,3)""",
+                (DEFAULT, src, json.dumps({'status': 'Two', 'note': 'copy', 'extra': 'global'})))
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'row legacy',%s::jsonb,0)""",
+                (str(uuid.uuid4()), did, DEFAULT, src, json.dumps({'status': 'One', 'legacy': 'kept'})))
+        unlinked_dup = self.routes['duplicate_row'](did, self.row_id_for(did, src), {
+            'expected_rev': 1, 'expected_db_rev': int(self.db_meta(did)['rev']), 'create_page': False}, self.editor)
+        self.assertIsNone(unlinked_dup['note_id'])
+        self.assertEqual((unlinked_dup['title'], unlinked_dup['icon'], unlinked_dup['cover']), ('Source Page', 'i:star', 'gradient-ocean'))
+        self.assertEqual(unlinked_dup['values'], {'status': 'Two', 'note': 'copy'})
+        with self.db() as c:
+            stored = c.execute('SELECT values FROM database_rows WHERE id=%s', (unlinked_dup['id'],)).fetchone()
+            self.assertEqual(stored['values'], {'status': 'Two', 'note': 'copy'})
+        page_dup = self.routes['duplicate_row'](did, self.row_id_for(did, src), {
+            'expected_rev': 1, 'expected_db_rev': int(self.db_meta(did)['rev']), 'create_page': True}, self.editor)
+        self.assertIsNotNone(page_dup['note_id'])
+        self.assertEqual((page_dup['title'], page_dup['icon'], page_dup['cover'], page_dup['values']),
+                         ('Source Page', 'i:star', 'gradient-ocean', {'status': 'Two', 'note': 'copy'}))
+        page_row = next(r for r in self.get_page(did, self.editor)['rows'] if r['id'] == page_dup['id'])
+        self.assertEqual((page_row['title'], page_row['icon'], page_row['cover'], page_row['values']),
+                         (page_dup['title'], page_dup['icon'], page_dup['cover'], page_dup['values']))
+        with self.db() as c:
+            np_new = c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, page_dup['note_id'])).fetchone()
+            self.assertEqual(np_new['properties'], {'status': 'Two', 'note': 'copy'})
+            note_new = c.execute('SELECT title, icon, cover, body FROM notes WHERE id=%s', (page_dup['note_id'],)).fetchone()
+            self.assertEqual((note_new['title'], note_new['icon'], note_new['cover']), ('Source Page', 'i:star', 'gradient-ocean'))
+            self.assertIn('- **Status**: Two', note_new['body'])
+        # Restricted sources cannot be copied even when directly readable; hidden sources are 404.
+        with self.db() as c:
+            c.execute("UPDATE notes SET restricted=true WHERE id=%s", (src,))
+        with self.assertRaises(HTTPException) as restricted_err:
+            self.routes['duplicate_row'](did, self.row_id_for(did, src), {
+                'expected_rev': 1, 'expected_db_rev': int(self.db_meta(did)['rev']), 'create_page': True}, self.owner)
+        self.assertEqual(restricted_err.exception.status_code, 409)
+        with self.db() as c:
+            c.execute("INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,'viewer',%s)",
+                      (src, self.editor_uid, OWNER))
+        with self.assertRaises(HTTPException) as shared_copy:
+            self.routes['duplicate_row'](did, self.row_id_for(did, src), {
+                'expected_rev': 1, 'expected_db_rev': int(self.db_meta(did)['rev']), 'create_page': False}, self.editor)
+        self.assertEqual(shared_copy.exception.status_code, 409)
+        with self.db() as c:
+            c.execute("UPDATE notes SET restricted=false WHERE id=%s", (src,))
+        # Stale source change during upload rolls back and cleans the uploaded object.
+        in_upload = threading.Event()
+        release = threading.Event()
+        uploaded_keys = []
+        deleted_keys = []
+        objects = self.objects
+        class MutatingS3:
+            def put_object(inner, **kw):
+                uploaded_keys.append(kw['Key'])
+                objects[kw['Key']] = kw['Body']
+                with self.db() as c2:
+                    c2.execute("UPDATE notes SET title='Changed Source' WHERE id=%s", (src,))
+                in_upload.set()
+                release.set()
+            def delete_object(inner, **kw):
+                deleted_keys.append(kw['Key'])
+                objects.pop(kw['Key'], None)
+        with patch.object(store, 's3', return_value=MutatingS3()):
+            with self.assertRaises(HTTPException) as stale_dup:
+                self.routes['duplicate_row'](did, self.row_id_for(did, src), {
+                    'expected_rev': 1, 'expected_db_rev': int(self.db_meta(did)['rev']), 'create_page': True}, self.editor)
+        self.assertEqual(stale_dup.exception.status_code, 409)
+        self.assertEqual(deleted_keys, uploaded_keys)
+        self.assertNotIn(uploaded_keys[0], objects)
+        # Open-page promotes only schema-visible values into note_properties and preserves undeclared legacy data.
+        open_row = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Open Me',%s::jsonb,99)""",
+                (open_row, did, DEFAULT, json.dumps({'status': 'One', 'legacy': 'keep'})))
+            before_notes = c.execute('SELECT count(*) AS n FROM notes').fetchone()['n']
+        opened = self.routes['open_or_create_row_page'](did, open_row, {
+            'expected_rev': 1, 'expected_db_rev': int(self.db_meta(did)['rev'])}, self.editor)
+        with self.db() as c:
+            np_open = c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, opened['note_id'])).fetchone()
+            self.assertEqual(np_open['properties'], {'status': 'One'})
+            raw = c.execute('SELECT values, note_id FROM database_rows WHERE id=%s', (open_row,)).fetchone()
+            self.assertEqual(raw['values'], {'status': 'One', 'legacy': 'keep'})
+            self.assertEqual(str(raw['note_id']), opened['note_id'])
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'], before_notes + 1)
+
+    def test_soft_delete_restore_hard_purge_and_global_definition_retention(self):
+        props = [{'id': 'solo', 'name': 'Solo', 'type': 'select', 'options': [{'value': 'A', 'color': 'gray'}]}]
+        db = self.create_db('Soft delete', props)
+        did = db['id']
+        nid = self.make_note('Soft note')
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Soft note','{}'::jsonb,0)""",
+                (str(uuid.uuid4()), did, DEFAULT, nid))
+            c.execute("INSERT INTO note_properties(workspace_id,note_id,properties,rev) VALUES(%s,%s,%s::jsonb,1)",
+                      (DEFAULT, nid, json.dumps({'solo': 'A'})))
+            c.execute("UPDATE notes SET deleted=true WHERE id=%s", (nid,))
+        hidden = self.routes['query_database'](did, {}, self.editor)
+        self.assertEqual((hidden['row_count'], hidden['rows']), (0, []))
+        with self.db() as c:
+            self.assertIsNotNone(c.execute('SELECT 1 FROM database_rows WHERE database_id=%s AND note_id=%s', (did, nid)).fetchone())
+            self.assertEqual(c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, nid)).fetchone()['properties'], {'solo': 'A'})
+            c.execute("UPDATE notes SET deleted=false WHERE id=%s", (nid,))
+        restored = self.routes['query_database'](did, {}, self.editor)
+        self.assertEqual(restored['rows'][0]['values'], {'solo': 'A'})
+        # Hard purge deletes dependent links instead of exposing stale unlinked rows.
+        with self.db() as c:
+            c.execute('DELETE FROM notes WHERE id=%s', (nid,))
+            self.assertIsNone(c.execute('SELECT 1 FROM database_rows WHERE database_id=%s AND note_id=%s', (did, nid)).fetchone())
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM database_rows WHERE database_id=%s', (did,)).fetchone()['n'], 0)
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM note_properties WHERE note_id=%s', (nid,)).fetchone()['n'], 0)
+        # Deleting the database keeps the global definition and note properties for another note.
+        n2 = self.make_note('Other soft note')
+        with self.db() as c:
+            c.execute("INSERT INTO note_properties(workspace_id,note_id,properties,rev) VALUES(%s,%s,%s::jsonb,1)",
+                      (DEFAULT, n2, json.dumps({'solo': 'A'})))
+        meta = self.db_meta(did)
+        self.routes['delete_database'](did, {'expected_rev': int(meta['rev']), 'expected_content_rev': int(meta['content_rev'])}, self.owner)
+        with self.db() as c:
+            self.assertIsNotNone(c.execute("SELECT 1 FROM workspace_property_definitions WHERE workspace_id=%s AND id='solo'", (DEFAULT,)).fetchone())
+            self.assertEqual(c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, n2)).fetchone()['properties'], {'solo': 'A'})
+            self.assertIsNotNone(c.execute('SELECT 1 FROM notes WHERE id=%s AND NOT deleted', (n2,)).fetchone())
+
+
 if __name__ == '__main__':
     import unittest
     unittest.main()
+
+
+class GlobalNotePropertiesRound2Tests(DatabaseSQLFixture):
+    def _meta(self, did):
+        return self.db_meta(did)
+
+    def test_round2_schema_option_retention_and_no_hidden_oracle(self):
+        props = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}]
+        db = self.create_db('Retention', props)
+        did = db['id']
+        restricted = self.make_note('Restricted unrelated', restricted=True)
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, restricted, json.dumps({'status': 'B'})),
+            )
+        only_a = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}]}]
+        meta = self._meta(did)
+        first = self.routes['update_database'](did, {
+            'properties': only_a,
+            'option_remaps': {'status': {'B': 'A'}},
+            'expected_rev': int(meta['rev']),
+        }, self.editor)
+        self.assertEqual([o['value'] for o in first['properties'][0]['options']], ['A', 'B'])
+        with self.db() as c:
+            self.assertEqual(
+                c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, restricted)).fetchone()['properties'],
+                {'status': 'B'},
+            )
+            self.assertEqual(
+                [o['value'] for o in c.execute(
+                    "SELECT options FROM workspace_property_definitions WHERE workspace_id=%s AND id='status'", (DEFAULT,)
+                ).fetchone()['options']],
+                ['A', 'B'],
+            )
+        # Removing the hidden user produces the identical outcome (no hidden-use oracle).
+        with self.db() as c:
+            c.execute('DELETE FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, restricted))
+        meta = self._meta(did)
+        second = self.routes['update_database'](did, {
+            'properties': only_a,
+            'option_remaps': {'status': {'B': 'A'}},
+            'expected_rev': int(meta['rev']),
+        }, self.editor)
+        self.assertEqual(second['properties'], first['properties'])
+        # An unlinked row using B without any remap must be rejected, never silently left under A-only options.
+        unlinked = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Unlinked legacy',%s::jsonb,10)""",
+                (unlinked, did, DEFAULT, json.dumps({'status': 'B'})),
+            )
+        meta = self._meta(did)
+        with self.assertRaises(HTTPException) as err:
+            self.routes['update_database'](did, {
+                'properties': only_a,
+                'expected_rev': int(meta['rev']),
+            }, self.editor)
+        self.assertEqual((err.exception.status_code, err.exception.detail), (409, 'option_remap_required'))
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT values FROM database_rows WHERE id=%s', (unlinked,)).fetchone()['values'], {'status': 'B'})
+        # A supplied remap rewrites the unlinked row while the catalog retains the global option.
+        meta = self._meta(did)
+        remapped = self.routes['update_database'](did, {
+            'properties': only_a,
+            'option_remaps': {'status': {'B': 'A'}},
+            'expected_rev': int(meta['rev']),
+            'expected_content_rev': int(meta['content_rev']),
+        }, self.editor)
+        self.assertEqual([o['value'] for o in remapped['properties'][0]['options']], ['A', 'B'])
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT values FROM database_rows WHERE id=%s', (unlinked,)).fetchone()['values'], {'status': 'A'})
+        # An unlinked row using B in another database also cannot remove the global option.
+        other = self.create_db('Other holder', props)
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Other unlinked',%s::jsonb,0)""",
+                (str(uuid.uuid4()), other['id'], DEFAULT, json.dumps({'status': 'B'})),
+            )
+        meta = self._meta(did)
+        current_catalog = self.routes['list_workspace_properties'](row=self.owner)
+        res = self.routes['update_database'](did, {
+            'properties': only_a,
+            'expected_rev': int(meta['rev']),
+        }, self.editor)
+        self.assertEqual([o['value'] for o in res['properties'][0]['options']], ['A', 'B'])
+        with self.db() as c:
+            self.assertEqual(
+                [o['value'] for o in c.execute(
+                    "SELECT options FROM workspace_property_definitions WHERE workspace_id=%s AND id='status'", (DEFAULT,)
+                ).fetchone()['options']],
+                ['A', 'B'],
+            )
+        self.assertTrue(any(p['id'] == 'status' for p in current_catalog))
+
+    def test_round2_viewer_preflight_and_immutable_catalog_types(self):
+        props = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}]
+        plain = self.create_db('Viewer plain', props)
+        hidden_db = self.create_db('Viewer hidden', props)
+        hidden = self.make_note('Viewer hidden note', restricted=True)
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Hidden','{}'::jsonb,0)""",
+                (str(uuid.uuid4()), hidden_db['id'], DEFAULT, hidden),
+            )
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, hidden, json.dumps({'status': 'B'})),
+            )
+        text_props = [{'id': 'status', 'name': 'Status', 'type': 'text'}]
+        for db in (plain, hidden_db):
+            with self.subTest(did=db['id']):
+                meta = self._meta(db['id'])
+                with self.assertRaises(HTTPException) as err:
+                    self.routes['update_database'](db['id'], {
+                        'properties': text_props, 'expected_rev': int(meta['rev']),
+                    }, self.viewer)
+                self.assertEqual((err.exception.status_code, err.exception.detail), (403, 'Workspace write access required'))
+                with self.assertRaises(HTTPException) as opt_err:
+                    self.routes['update_database'](db['id'], {
+                        'properties': [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': []}],
+                        'expected_rev': int(meta['rev']),
+                    }, self.viewer)
+                self.assertEqual(opt_err.exception.status_code, 403)
+        # Immutable catalog type is enforced before any value-dependent probes.
+        meta = self._meta(hidden_db['id'])
+        with self.assertRaises(HTTPException) as type_err:
+            self.routes['update_database'](hidden_db['id'], {
+                'properties': text_props, 'expected_rev': int(meta['rev']),
+                'expected_content_rev': int(meta['content_rev']),
+            }, self.editor)
+        self.assertEqual((type_err.exception.status_code, type_err.exception.detail), (409, 'property_id_in_use'))
+        with self.db() as c:
+            self.assertEqual(
+                [o['value'] for o in c.execute(
+                    "SELECT options FROM workspace_property_definitions WHERE workspace_id=%s AND id='status'", (DEFAULT,)
+                ).fetchone()['options']],
+                ['A', 'B'],
+            )
+
+    def test_round2_catalog_revision_expected_properties_canonical(self):
+        db1 = self.create_db('Catalog rev A', [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}]}])
+        db2 = self.create_db('Catalog rev B', [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'B', 'color': 'blue'}]}])
+        catalog = {p['id']: p for p in self.routes['list_workspace_properties'](row=self.viewer)}
+        self.assertEqual(catalog['status']['rev'], 2)
+        self.assertEqual([o['value'] for o in catalog['status']['options']], ['A', 'B'])
+        # Definition CAS is mandatory.
+        for bad in ({}, {'expected_rev': True}, {'expected_rev': 0}, {'expected_rev': -1},
+                    {'expected_rev': '1'}, {'expected_rev': None}):
+            body = {'name': 'Status'}
+            body.update(bad)
+            with self.assertRaises(ValueError):
+                self.routes['update_workspace_property']('status', body, self.editor)
+        with self.assertRaises(HTTPException) as stale:
+            self.routes['update_workspace_property']('status', {'name': 'Stale', 'expected_rev': 1}, self.editor)
+        self.assertEqual(stale.exception.status_code, 409)
+        updated = self.routes['update_workspace_property']('status', {
+            'options': [{'value': 'B', 'color': 'blue'}, {'value': 'A', 'color': 'gray'}],
+            'expected_rev': 2}, self.editor)
+        self.assertEqual(updated['rev'], 3)
+        noop = self.routes['update_workspace_property']('status', {
+            'name': 'Status',
+            'options': [{'value': 'B', 'color': 'blue'}, {'value': 'A', 'color': 'gray'}],
+            'expected_rev': 3}, self.editor)
+        self.assertEqual(noop['rev'], 3)
+        # Sending back freshly returned canonical database.properties must not false-409.
+        page = self.get_page(db1['id'])
+        fresh_props = json.loads(json.dumps(page['database']['properties']))
+        self.assertEqual([o['value'] for o in fresh_props[0]['options']], ['B', 'A'])
+        meta = self._meta(db1['id'])
+        with self.db() as c:
+            self.assertEqual(int(c.execute('SELECT rev FROM workspace_databases WHERE id=%s', (db1['id'],)).fetchone()['rev']), int(meta['rev']))
+        new_props = fresh_props + [{'id': 'notes', 'name': 'Notes', 'type': 'text'}]
+        saved = self.routes['update_database'](db1['id'], {
+            'properties': new_props,
+            'expected_properties': fresh_props,
+            'expected_rev': int(meta['rev']),
+        }, self.editor)
+        self.assertEqual([p['id'] for p in saved['properties']], ['status', 'notes'])
+        self.assertEqual([o['value'] for o in saved['properties'][0]['options']], ['B', 'A'])
+        meta2 = self._meta(db1['id'])
+        with self.assertRaises(HTTPException) as stale_props:
+            self.routes['update_database'](db1['id'], {
+                'properties': new_props,
+                'expected_properties': fresh_props,
+                'expected_rev': int(meta2['rev']),
+            }, self.editor)
+        self.assertEqual((stale_props.exception.status_code, stale_props.exception.detail),
+                         (409, 'Properties changed. Reload before editing.'))
+        # Revision increments on every effective catalog change, including merges from a second DB.
+        self.routes['update_workspace_property']('status', {
+            'options': [{'value': 'B', 'color': 'blue'}, {'value': 'A', 'color': 'gray'},
+                        {'value': 'C', 'color': 'green'}],
+            'expected_rev': 3}, self.editor)
+        catalog = {p['id']: p for p in self.routes['list_workspace_properties'](row=self.viewer)}
+        self.assertEqual(catalog['status']['rev'], 4)
+        self.create_db('Catalog rev C', [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'D', 'color': 'orange'}]}])
+        catalog = {p['id']: p for p in self.routes['list_workspace_properties'](row=self.viewer)}
+        self.assertEqual(catalog['status']['rev'], 5)
+        self.assertEqual([o['value'] for o in catalog['status']['options']], ['B', 'A', 'C', 'D'])
+
+    def test_round2_linked_row_cas_combined_rename_metadata(self):
+        props = [{'id': 'note', 'name': 'Note', 'type': 'text'}]
+        db1 = self.create_db('Linked CAS A', props)
+        db2 = self.create_db('Linked CAS B', props)
+        nid = store.save('Old linked', 'body text', scope=self.scope)
+        rid = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Old linked','{}'::jsonb,0)""",
+                (rid, db1['id'], DEFAULT, nid),
+            )
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Old linked','{}'::jsonb,0)""",
+                (str(uuid.uuid4()), db2['id'], DEFAULT, nid),
+            )
+        def row_state():
+            return next(r for r in self.get_page(db1['id'], self.editor)['rows'] if r['id'] == rid)
+        r = row_state()
+        meta = self._meta(db1['id'])
+        # Linked values require expected_properties_rev.
+        for bad in ({}, {'expected_properties_rev': True}, {'expected_properties_rev': -1},
+                    {'expected_properties_rev': '0'}):
+            body = {'values': {'note': 'Stale'}, 'expected_rev': 1, 'expected_db_rev': int(meta['rev'])}
+            body.update(bad)
+            with self.assertRaises(ValueError):
+                self.routes['update_row'](db1['id'], rid, body, self.editor)
+        with self.assertRaises(HTTPException) as stale_prop:
+            self.routes['update_row'](db1['id'], rid, {
+                'values': {'note': 'Stale'}, 'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                'expected_properties_rev': 9}, self.editor)
+        self.assertEqual(stale_prop.exception.status_code, 409)
+        # Linked title rename requires expected_note_rev.
+        for bad in ({}, {'expected_note_rev': True}, {'expected_note_rev': 0}, {'expected_note_rev': '1'}):
+            body = {'title': 'New title', 'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                    'expected_content_rev': int(meta['content_rev'])}
+            body.update(bad)
+            with self.assertRaises(ValueError):
+                self.routes['update_row'](db1['id'], rid, body, self.editor)
+        # Linked metadata requires expected_icon/cover or note+content revision preconditions.
+        for bad in ({}, {'expected_note_rev': 1}):
+            body = {'icon': 'spark', 'expected_rev': 1, 'expected_db_rev': int(meta['rev'])}
+            body.update(bad)
+            with self.assertRaises(ValueError):
+                self.routes['update_row'](db1['id'], rid, body, self.editor)
+        with self.assertRaises(HTTPException) as stale_icon:
+            self.routes['update_row'](db1['id'], rid, {
+                'icon': 'spark', 'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                'expected_icon': 'stale', 'expected_cover': ''}, self.editor)
+        self.assertEqual(stale_icon.exception.status_code, 409)
+        # A direct note metadata change invalidates both metadata-precondition forms.
+        with self.db() as c:
+            c.execute("UPDATE notes SET icon='manual' WHERE id=%s", (nid,))
+        meta = self._meta(db1['id'])
+        with self.assertRaises(HTTPException) as stale_meta_values:
+            self.routes['update_row'](db1['id'], rid, {
+                'icon': 'spark', 'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                'expected_icon': '', 'expected_cover': ''}, self.editor)
+        self.assertEqual(stale_meta_values.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as stale_meta_revs:
+            self.routes['update_row'](db1['id'], rid, {
+                'icon': 'spark', 'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+                'expected_note_rev': 1, 'expected_content_rev': int(meta['content_rev']) - 1}, self.editor)
+        self.assertEqual(stale_meta_revs.exception.status_code, 409)
+        # Combined title rename + icon + cover applies all fields with one peer invalidation.
+        peer_before = self._meta(db2['id'])
+        meta = self._meta(db1['id'])
+        updated = self.routes['update_row'](db1['id'], rid, {
+            'title': 'Combined Rename', 'icon': 'e:spark', 'cover': 'gradient-ocean',
+            'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+            'expected_content_rev': int(meta['content_rev']),
+            'expected_note_rev': 1, 'expected_properties_rev': 0,
+            'expected_icon': 'manual', 'expected_cover': ''}, self.editor)
+        self.assertEqual((updated['title'], updated['icon'], updated['cover']), ('Combined Rename', 'spark', 'gradient-ocean'))
+        with self.db() as c:
+            note = c.execute('SELECT title, body, rev, icon, cover FROM notes WHERE id=%s', (nid,)).fetchone()
+            self.assertEqual((note['title'], note['body'], int(note['rev']), note['icon'], note['cover']),
+                             ('Combined Rename', 'body text', 2, 'spark', 'gradient-ocean'))
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db2['id'],)).fetchone()['content_rev']),
+                             int(peer_before['content_rev']) + 1)
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db1['id'],)).fetchone()['content_rev']),
+                             int(meta['content_rev']) + 1)
+        # Values update uses expected_properties_rev and advances the linked property revision.
+        r = row_state()
+        meta = self._meta(db1['id'])
+        val_updated = self.routes['update_row'](db1['id'], rid, {
+            'values': {'note': 'updated cell'},
+            'expected_rev': r['rev'], 'expected_db_rev': int(meta['rev']),
+            'expected_properties_rev': r['properties_rev']}, self.editor)
+        self.assertEqual(val_updated['values'], {'note': 'updated cell'})
+        self.assertEqual(val_updated['properties_rev'], r['properties_rev'] + 1)
+        # Metadata using the revision precondition pair also works.
+        r = row_state(); meta = self._meta(db1['id'])
+        meta_updated = self.routes['update_row'](db1['id'], rid, {
+            'icon': 'star',
+            'expected_rev': r['rev'], 'expected_db_rev': int(meta['rev']),
+            'expected_note_rev': r['note_rev'], 'expected_content_rev': int(meta['content_rev'])}, self.editor)
+        self.assertEqual(meta_updated['icon'], 'star')
+
+    def test_round2_unknown_orphans_not_registered_as_new_fields(self):
+        db = self.create_db('Orphans', [])
+        nid = self.make_note('Orphan linked note')
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Orphan row','{}'::jsonb,0)""",
+                (str(uuid.uuid4()), db['id'], DEFAULT, nid),
+            )
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, nid, json.dumps({'orphan': 'old'})),
+            )
+        meta = self._meta(db['id'])
+        with self.assertRaises(HTTPException) as err:
+            self.routes['update_database'](db['id'], {
+                'properties': [{'id': 'orphan', 'name': 'Orphan', 'type': 'text'}],
+                'expected_rev': int(meta['rev']),
+            }, self.editor)
+        self.assertEqual((err.exception.status_code, err.exception.detail), (409, 'property_id_in_use'))
+        with self.db() as c:
+            self.assertIsNone(c.execute(
+                "SELECT 1 FROM workspace_property_definitions WHERE workspace_id=%s AND id='orphan'", (DEFAULT,)
+            ).fetchone())
+            self.assertEqual(c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, nid)).fetchone()['properties'], {'orphan': 'old'})
+        with self.assertRaises(HTTPException) as create_err:
+            self.routes['create_workspace_property']({'id': 'orphan', 'name': 'Orphan', 'type': 'text'}, self.owner)
+        self.assertEqual((create_err.exception.status_code, create_err.exception.detail), (409, 'property_id_in_use'))
+        # Unlinked orphan keys reject fresh registration too.
+        unlinked_db = self.create_db('Orphan unlinked', [])
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Unlinked orphan',%s::jsonb,0)""",
+                (str(uuid.uuid4()), unlinked_db['id'], DEFAULT, json.dumps({'orphan2': 'old'})),
+            )
+        meta2 = self._meta(unlinked_db['id'])
+        with self.assertRaises(HTTPException) as err2:
+            self.routes['update_database'](unlinked_db['id'], {
+                'properties': [{'id': 'orphan2', 'name': 'Orphan2', 'type': 'text'}],
+                'expected_rev': int(meta2['rev']),
+            }, self.editor)
+        self.assertEqual((err2.exception.status_code, err2.exception.detail), (409, 'property_id_in_use'))
+        # Re-adding an existing global catalog definition to a DB remains allowed.
+        known = self.routes['create_workspace_property']({'id': 'known', 'name': 'Known', 'type': 'text'}, self.owner)
+        self.assertEqual(known['rev'], 1)
+        meta = self._meta(db['id'])
+        added = self.routes['update_database'](db['id'], {
+            'properties': [{'id': 'known', 'name': 'Known', 'type': 'text'}],
+            'expected_rev': int(meta['rev']),
+        }, self.editor)
+        self.assertIn('known', [p['id'] for p in added['properties']])
+        meta2 = self._meta(unlinked_db['id'])
+        added2 = self.routes['update_database'](unlinked_db['id'], {
+            'properties': [{'id': 'known', 'name': 'Known', 'type': 'text'}],
+            'expected_rev': int(meta2['rev']),
+        }, self.editor)
+        self.assertIn('known', [p['id'] for p in added2['properties']])
+
+    def _reset_40(self, c):
+        c.execute('DROP TABLE IF EXISTS note_properties, workspace_property_definitions')
+        c.execute('DROP INDEX IF EXISTS database_rows_db_note_uidx')
+        c.execute('DROP TABLE IF EXISTS workspace_property_migration_state')
+        c.execute('DELETE FROM schema_migrations WHERE version=40')
+
+    def test_round2_migration_40_partial_constraint_validation(self):
+        cases = [
+            ('note_single_column_set_null',
+             'ALTER TABLE database_rows ADD CONSTRAINT database_rows_note_workspace_fkey '
+             'FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE SET NULL'),
+            ('note_not_valid',
+             'ALTER TABLE database_rows ADD CONSTRAINT database_rows_note_workspace_fkey '
+             'FOREIGN KEY(workspace_id, note_id) REFERENCES notes(workspace_id, id) ON DELETE CASCADE NOT VALID'),
+            ('database_wrong_action',
+             'ALTER TABLE database_rows ADD CONSTRAINT database_rows_database_workspace_fkey '
+             'FOREIGN KEY(workspace_id, database_id) REFERENCES workspace_databases(workspace_id, id) ON DELETE SET NULL'),
+        ]
+        for label, ddl in cases:
+            with self.subTest(case=label):
+                with self.db() as c:
+                    self._reset_40(c)
+                    c.execute('ALTER TABLE database_rows DROP CONSTRAINT IF EXISTS database_rows_note_workspace_fkey')
+                    c.execute('ALTER TABLE database_rows DROP CONSTRAINT IF EXISTS database_rows_database_workspace_fkey')
+                    c.execute(ddl)
+                with self.assertRaises(Exception) as err:
+                    with self.db() as c:
+                        migrate(c)
+                self.assertIn('rejected invalid constraint', str(err.exception))
+                with self.db() as c:
+                    self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=40').fetchone())
+
+    def test_round2_migration_40_json_scalar_type_validation(self):
+        for label, prop in (
+            ('numeric_id', {'id': 1, 'name': 'X', 'type': 'text'}),
+            ('numeric_type', {'id': 'x', 'name': 'X', 'type': 1}),
+            ('numeric_option_color', {'id': 'x', 'name': 'X', 'type': 'select', 'options': [
+                {'value': 'A', 'color': 1}]}),
+            ('numeric_option_value', {'id': 'x', 'name': 'X', 'type': 'select', 'options': [
+                {'value': 1, 'color': 'gray'}]}),
+        ):
+            with self.subTest(case=label):
+                did = str(uuid.uuid4())
+                with self.db() as c:
+                    self._reset_40(c)
+                    c.execute(
+                        """INSERT INTO workspace_databases(id,workspace_id,name,properties)
+                           VALUES(%s,%s,'Bad scalar',%s::jsonb)""",
+                        (did, DEFAULT, json.dumps([prop])),
+                    )
+                with self.assertRaises(Exception) as err:
+                    with self.db() as c:
+                        migrate(c)
+                self.assertIn('malformed_schemas=1', str(err.exception))
+                with self.db() as c:
+                    self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=40').fetchone())
+                    self.assertIsNone(c.execute("SELECT to_regclass('workspace_property_definitions') AS t").fetchone()['t'])
+                    c.execute('DELETE FROM workspace_databases WHERE id=%s', (did,))
+
+    def test_round2_forced_replay_does_not_resurrect_cleared_values(self):
+        nid = self.make_note('Replay target')
+        did = str(uuid.uuid4())
+        with self.db() as c:
+            self._reset_40(c)
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'Replay DB',%s::jsonb)""",
+                (did, DEFAULT, json.dumps([{'id': 'x', 'name': 'X', 'type': 'text'}])),
+            )
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Replay row',%s::jsonb,0)""",
+                (str(uuid.uuid4()), did, DEFAULT, nid, json.dumps({'x': 'old'})),
+            )
+        with self.db() as c:
+            migrate(c)
+            migrate(c)  # normal stamped second migrate stays clean
+            np_row = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, nid)).fetchone()
+            self.assertEqual((np_row['properties'], int(np_row['rev'])), ({'x': 'old'}, 1))
+        cleared = self.routes['update_note_properties'](nid, {'properties': {'x': None}, 'expected_rev': 1}, self.editor)
+        self.assertEqual((cleared['properties'], cleared['properties_rev']), ({}, 2))
+        with self.db() as c:
+            c.execute('DELETE FROM schema_migrations WHERE version=40')
+        with self.assertRaises(Exception) as err:
+            with self.db() as c:
+                migrate(c)
+        self.assertIn('replay rejected', str(err.exception))
+        with self.db() as c:
+            self.assertIsNone(c.execute('SELECT 1 FROM schema_migrations WHERE version=40').fetchone())
+            np_row = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, nid)).fetchone()
+            self.assertEqual((np_row['properties'], int(np_row['rev'])), ({}, 2))
+
+    def test_round2_option_order_color_contract(self):
+        db = self.create_db('Order color', [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}])
+        did = db['id']
+        meta_before = self._meta(did)
+        reordered = self.routes['update_workspace_property']('status', {
+            'options': [{'value': 'B', 'color': 'green'}, {'value': 'A', 'color': 'gray'}],
+            'expected_rev': 1,
+        }, self.editor)
+        self.assertEqual(reordered['rev'], 2)
+        self.assertEqual(reordered['options'], [
+            {'value': 'B', 'color': 'green'}, {'value': 'A', 'color': 'gray'}])
+        meta_after = self._meta(did)
+        self.assertEqual(int(meta_after['rev']), int(meta_before['rev']) + 1)
+        page = self.get_page(did)
+        self.assertEqual(page['database']['properties'][0]['options'], [
+            {'value': 'B', 'color': 'green'}, {'value': 'A', 'color': 'gray'}])
+        # DB schema updates never silently reorder/recolor global options.
+        meta = self._meta(did)
+        with self.assertRaises(HTTPException) as color_err:
+            self.routes['update_database'](did, {
+                'properties': [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                    {'value': 'B', 'color': 'blue'}, {'value': 'A', 'color': 'gray'}]}],
+                'expected_rev': int(meta['rev']),
+            }, self.editor)
+        self.assertEqual((color_err.exception.status_code, color_err.exception.detail), (409, 'option_catalog_mismatch'))
+        with self.assertRaises(HTTPException) as order_err:
+            self.routes['update_database'](did, {
+                'properties': [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                    {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'green'}]}],
+                'expected_rev': int(meta['rev']),
+            }, self.editor)
+        self.assertEqual((order_err.exception.status_code, order_err.exception.detail), (409, 'option_catalog_mismatch'))
+        # Adding a new option through the DB schema is still supported and bumps catalog revision.
+        fresh = self.get_page(did)['database']['properties']
+        new_props = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': fresh[0]['options'] + [
+            {'value': 'C', 'color': 'orange'}]}]
+        saved = self.routes['update_database'](did, {
+            'properties': new_props,
+            'expected_properties': fresh,
+            'expected_rev': int(meta['rev']),
+        }, self.editor)
+        self.assertEqual([o['value'] for o in saved['properties'][0]['options']], ['B', 'A', 'C'])
+        self.assertEqual([o['color'] for o in saved['properties'][0]['options']], ['green', 'gray', 'orange'])
+        catalog = {p['id']: p for p in self.routes['list_workspace_properties'](row=self.viewer)}
+        self.assertEqual(catalog['status']['rev'], 3)
+
+    def test_round2_legacy_unfamiliar_values_preserved_or_removed(self):
+        props = [
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]},
+            {'id': 'tags', 'name': 'Tags', 'type': 'multi_select', 'options': [
+                {'value': 'Wiki', 'color': 'purple'}, {'value': 'RAG', 'color': 'blue'}]},
+        ]
+        db = self.create_db('Legacy values', props)
+        did = db['id']
+        n1 = self.make_note('Legacy linked 1')
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Legacy linked 1','{}'::jsonb,0)""",
+                (str(uuid.uuid4()), did, DEFAULT, n1),
+            )
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, n1, json.dumps({'status': 'Old', 'tags': ['OldTag', 'Wiki']})),
+            )
+        # Unchanged legacy values and explicit removals are allowed on note-property edits.
+        same = self.routes['update_note_properties'](n1, {
+            'properties': {'status': 'Old', 'tags': ['OldTag', 'Wiki']}, 'expected_rev': 1}, self.editor)
+        self.assertEqual((same['changed'], same['properties']), (False, {'status': 'Old', 'tags': ['OldTag', 'Wiki']}))
+        removed_tag = self.routes['update_note_properties'](n1, {
+            'properties': {'tags': ['Wiki']}, 'expected_rev': 1}, self.editor)
+        self.assertEqual((removed_tag['properties'], removed_tag['properties_rev']), ({'status': 'Old', 'tags': ['Wiki']}, 2))
+        removed_value = self.routes['update_note_properties'](n1, {
+            'properties': {'status': None}, 'expected_rev': 2}, self.editor)
+        self.assertEqual((removed_value['properties'], removed_value['properties_rev']), ({'tags': ['Wiki']}, 3))
+        # Newly introduced invalid options are still rejected.
+        n2 = self.make_note('Legacy linked 2')
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Legacy linked 2','{}'::jsonb,1)""",
+                (str(uuid.uuid4()), did, DEFAULT, n2),
+            )
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, n2, json.dumps({'status': 'Old', 'tags': ['OldTag', 'Wiki']})),
+            )
+        for bad in ({'status': 'NewBad'}, {'tags': ['OldTag', 'NewBad']}, {'tags': ['NewBad']}):
+            with self.assertRaises(ValueError):
+                self.routes['update_note_properties'](n2, {'properties': bad, 'expected_rev': 1}, self.editor)
+        # Legacy rows also allow unchanged legacy values and removals through row patches.
+        unlinked = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Legacy unlinked',%s::jsonb,2)""",
+                (unlinked, did, DEFAULT, json.dumps({'status': 'Old', 'tags': ['OldTag', 'Wiki'], 'legacy': 'keep'})),
+            )
+        meta = self._meta(did)
+        updated = self.routes['update_row'](did, unlinked, {
+            'values': {'status': 'Old', 'tags': ['Wiki']},
+            'expected_rev': 1, 'expected_db_rev': int(meta['rev']),
+        }, self.editor)
+        self.assertEqual(updated['values'], {'status': 'Old', 'tags': ['Wiki']})
+        with self.db() as c:
+            stored = c.execute('SELECT values FROM database_rows WHERE id=%s', (unlinked,)).fetchone()['values']
+            self.assertEqual(stored, {'status': 'Old', 'tags': ['Wiki'], 'legacy': 'keep'})
+        meta = self._meta(did)
+        with self.assertRaises(ValueError):
+            self.routes['update_row'](did, unlinked, {
+                'values': {'status': 'NewBad'}, 'expected_rev': 2, 'expected_db_rev': int(meta['rev']),
+            }, self.editor)
+        meta = self._meta(did)
+        cleared = self.routes['update_row'](did, unlinked, {
+            'values': {'status': None}, 'expected_rev': 2, 'expected_db_rev': int(meta['rev']),
+        }, self.editor)
+        self.assertEqual(cleared['values'], {'tags': ['Wiki']})
+        with self.db() as c:
+            stored = c.execute('SELECT values FROM database_rows WHERE id=%s', (unlinked,)).fetchone()['values']
+            self.assertEqual(stored, {'tags': ['Wiki'], 'legacy': 'keep'})
+
+    def test_round3_hidden_linked_option_remap_has_no_oracle(self):
+        props = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}]
+        only_a = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}]}]
+        outcomes = {}
+        for hidden_value in ('A', 'B'):
+            with self.subTest(hidden=hidden_value):
+                db = self.create_db('Hidden remap ' + hidden_value, props)
+                did = db['id']
+                hidden = self.make_note('Restricted linked ' + hidden_value, restricted=True)
+                with self.db() as c:
+                    c.execute(
+                        """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                           VALUES(%s,%s,%s,%s,'Hidden linked','{}'::jsonb,0)""",
+                        (str(uuid.uuid4()), did, DEFAULT, hidden),
+                    )
+                    c.execute(
+                        """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                           VALUES(%s,%s,%s::jsonb,1)""",
+                        (DEFAULT, hidden, json.dumps({'status': hidden_value})),
+                    )
+                meta = self._meta(did)
+                with self.assertRaises(HTTPException) as err:
+                    self.routes['update_database'](did, {
+                        'properties': only_a,
+                        'option_remaps': {'status': {'B': 'A'}},
+                        'expected_rev': int(meta['rev']),
+                        'expected_content_rev': int(meta['content_rev']),
+                    }, self.editor)
+                self.assertEqual((err.exception.status_code, err.exception.detail),
+                                 (409, 'option_remap_required'))
+                outcomes[hidden_value] = (err.exception.status_code, err.exception.detail)
+                with self.db() as c:
+                    np_row = c.execute(
+                        'SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s',
+                        (DEFAULT, hidden),
+                    ).fetchone()
+                    self.assertEqual((np_row['properties'], int(np_row['rev'])), ({'status': hidden_value}, 1))
+                    db_row = c.execute(
+                        'SELECT rev, content_rev FROM workspace_databases WHERE id=%s', (did,)
+                    ).fetchone()
+                    self.assertEqual((int(db_row['rev']), int(db_row['content_rev'])),
+                                     (int(meta['rev']), int(meta['content_rev'])))
+                    options = c.execute(
+                        "SELECT options FROM workspace_property_definitions WHERE workspace_id=%s AND id='status'",
+                        (DEFAULT,),
+                    ).fetchone()['options']
+                    self.assertEqual([o['value'] for o in options], ['A', 'B'])
+        self.assertEqual(outcomes['A'], outcomes['B'])
+
+    def test_round3_unlinked_orphan_checked_across_workspace_on_first_registration(self):
+        db1 = self.create_db('Orphan holder DB', [])
+        db2 = self.create_db('Empty registrar DB', [])
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'Unlinked orphan',%s::jsonb,0)""",
+                (str(uuid.uuid4()), db1['id'], DEFAULT, json.dumps({'old': 'orphan'})),
+            )
+        meta2 = self._meta(db2['id'])
+        with self.assertRaises(HTTPException) as first:
+            self.routes['update_database'](db2['id'], {
+                'properties': [{'id': 'old', 'name': 'Old', 'type': 'text'}],
+                'expected_rev': int(meta2['rev']),
+            }, self.editor)
+        self.assertEqual((first.exception.status_code, first.exception.detail),
+                         (409, 'property_id_in_use'))
+        with self.db() as c:
+            self.assertIsNone(c.execute(
+                "SELECT 1 FROM workspace_property_definitions WHERE workspace_id=%s AND id='old'", (DEFAULT,)
+            ).fetchone())
+            self.assertEqual(
+                int(c.execute('SELECT rev FROM workspace_databases WHERE id=%s', (db2['id'],)).fetchone()['rev']),
+                int(meta2['rev']),
+            )
+        meta1 = self._meta(db1['id'])
+        with self.assertRaises(HTTPException) as second:
+            self.routes['update_database'](db1['id'], {
+                'properties': [{'id': 'old', 'name': 'Old', 'type': 'text'}],
+                'expected_rev': int(meta1['rev']),
+            }, self.editor)
+        self.assertEqual((second.exception.status_code, second.exception.detail),
+                         (409, 'property_id_in_use'))
+        # A known global definition may still be re-added to any database.
+        self.routes['create_workspace_property']({'id': 'known', 'name': 'Known', 'type': 'text'}, self.owner)
+        meta2 = self._meta(db2['id'])
+        added = self.routes['update_database'](db2['id'], {
+            'properties': [{'id': 'known', 'name': 'Known', 'type': 'text'}],
+            'expected_rev': int(meta2['rev']),
+        }, self.editor)
+        self.assertEqual([p['id'] for p in added['properties']], ['known'])
+
+    def test_round3_linked_presence_preconditions_and_no_revision_churn(self):
+        props = [{'id': 'note', 'name': 'Note', 'type': 'text'}]
+        db = self.create_db('No revision churn', props)
+        did = db['id']
+        nid = store.save('Old linked', 'body text', scope=self.scope)
+        rid = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Old linked','{}'::jsonb,0)""",
+                (rid, did, DEFAULT, nid),
+            )
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, nid, json.dumps({'note': 'alpha'})),
+            )
+        def row_state():
+            return next(r for r in self.get_page(did, self.editor)['rows'] if r['id'] == rid)
+        r = row_state()
+        self.assertEqual((r['rev'], r['note_rev'], r['properties_rev']), (1, 1, 1))
+        meta = self._meta(did)
+        base = {'expected_rev': r['rev'], 'expected_db_rev': int(meta['rev'])}
+        # Mandatory preconditions are gated on field presence, even for unchanged values.
+        with self.assertRaises(ValueError):
+            self.routes['update_row'](did, rid, {'title': 'Old linked', **base}, self.editor)
+        with self.assertRaises(ValueError):
+            self.routes['update_row'](did, rid, {'icon': '', **base}, self.editor)
+        with self.assertRaises(ValueError):
+            self.routes['update_row'](did, rid, {'cover': '', **base}, self.editor)
+        with self.assertRaises(ValueError):
+            self.routes['update_row'](did, rid, {'values': {'note': 'alpha'}, **base}, self.editor)
+        # Stale tokens are still rejected for unchanged fields.
+        with self.assertRaises(HTTPException) as stale_title:
+            self.routes['update_row'](did, rid, {
+                'title': 'Old linked', **base,
+                'expected_content_rev': int(meta['content_rev']), 'expected_note_rev': 9,
+            }, self.editor)
+        self.assertEqual(stale_title.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as stale_icon:
+            self.routes['update_row'](did, rid, {
+                'icon': '', **base, 'expected_icon': 'stale',
+            }, self.editor)
+        self.assertEqual(stale_icon.exception.status_code, 409)
+        with self.assertRaises(HTTPException) as stale_values:
+            self.routes['update_row'](did, rid, {
+                'values': {'note': 'alpha'}, **base, 'expected_properties_rev': 9,
+            }, self.editor)
+        self.assertEqual(stale_values.exception.status_code, 409)
+        content_before = int(meta['content_rev'])
+        def assert_unchanged():
+            with self.db() as c:
+                stored = c.execute(
+                    'SELECT title, icon, cover, rev FROM database_rows WHERE id=%s', (rid,)
+                ).fetchone()
+                self.assertEqual((stored['title'], stored['icon'], stored['cover'], int(stored['rev'])),
+                                 ('Old linked', '', '', 1))
+                note = c.execute(
+                    'SELECT title, icon, cover, rev FROM notes WHERE id=%s', (nid,)
+                ).fetchone()
+                self.assertEqual((note['title'], note['icon'], note['cover'], int(note['rev'])),
+                                 ('Old linked', '', '', 1))
+                np_row = c.execute(
+                    'SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s',
+                    (DEFAULT, nid),
+                ).fetchone()
+                self.assertEqual((np_row['properties'], int(np_row['rev'])), ({'note': 'alpha'}, 1))
+                db_row = c.execute(
+                    'SELECT content_rev FROM workspace_databases WHERE id=%s', (did,)
+                ).fetchone()
+                self.assertEqual(int(db_row['content_rev']), content_before)
+        unchanged_title = self.routes['update_row'](did, rid, {
+            'title': 'Old linked', **base,
+            'expected_content_rev': content_before, 'expected_note_rev': 1,
+        }, self.editor)
+        self.assertEqual((unchanged_title['title'], unchanged_title['rev'], unchanged_title['note_rev']),
+                         ('Old linked', 1, 1))
+        assert_unchanged()
+        unchanged_icon = self.routes['update_row'](did, rid, {
+            'icon': '', **base, 'expected_icon': '', 'expected_cover': '',
+        }, self.editor)
+        self.assertEqual((unchanged_icon['icon'], unchanged_icon['rev']), ('', 1))
+        assert_unchanged()
+        unchanged_cover = self.routes['update_row'](did, rid, {
+            'cover': '', **base, 'expected_cover': '',
+        }, self.editor)
+        self.assertEqual((unchanged_cover['cover'], unchanged_cover['rev']), ('', 1))
+        assert_unchanged()
+        unchanged_meta = self.routes['update_row'](did, rid, {
+            'icon': '', 'cover': '', **base,
+            'expected_note_rev': 1, 'expected_content_rev': content_before,
+        }, self.editor)
+        self.assertEqual(unchanged_meta['rev'], 1)
+        assert_unchanged()
+        unchanged_values = self.routes['update_row'](did, rid, {
+            'values': {'note': 'alpha'}, **base, 'expected_properties_rev': 1,
+        }, self.editor)
+        self.assertEqual((unchanged_values['rev'], unchanged_values['properties_rev']), (1, 1))
+        assert_unchanged()
+        # Effectful changes still require preconditions and advance revisions once.
+        changed = self.routes['update_row'](did, rid, {
+            'title': 'New linked', **base,
+            'expected_content_rev': content_before, 'expected_note_rev': 1,
+        }, self.editor)
+        self.assertEqual((changed['title'], changed['rev'], changed['note_rev']), ('New linked', 2, 2))
+        with self.db() as c:
+            db_row = c.execute(
+                'SELECT content_rev FROM workspace_databases WHERE id=%s', (did,)
+            ).fetchone()
+            self.assertEqual(int(db_row['content_rev']), content_before + 1)
+
+    def test_round3_migration_40_validates_note_properties_fk(self):
+        base_ddl = """CREATE TABLE note_properties(
+          workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+          note_id uuid NOT NULL,
+          properties jsonb NOT NULL DEFAULT '{}'::jsonb,
+          rev bigint NOT NULL DEFAULT 1,
+          updated timestamptz NOT NULL DEFAULT now(),
+          PRIMARY KEY(workspace_id, note_id),
+          __FK__
+        )"""
+        cases = [
+            ('note_single_column_fk',
+             'CONSTRAINT note_properties_note_id_fkey FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE RESTRICT',
+             None),
+            ('note_composite_restrict',
+             'CONSTRAINT note_properties_workspace_id_note_id_fkey '
+             'FOREIGN KEY(workspace_id, note_id) REFERENCES notes(workspace_id, id) ON DELETE RESTRICT',
+             None),
+            ('note_composite_not_valid',
+             'CONSTRAINT note_properties_workspace_id_note_id_fkey '
+             'FOREIGN KEY(workspace_id, note_id) REFERENCES notes(workspace_id, id) ON DELETE CASCADE',
+             'ALTER TABLE note_properties DROP CONSTRAINT note_properties_workspace_id_note_id_fkey; '
+             'ALTER TABLE note_properties ADD CONSTRAINT note_properties_workspace_id_note_id_fkey '
+             'FOREIGN KEY(workspace_id, note_id) REFERENCES notes(workspace_id, id) '
+             'ON DELETE CASCADE NOT VALID'),
+            ('managed_name_on_workspace_id',
+             'CONSTRAINT note_properties_workspace_id_note_id_fkey '
+             'FOREIGN KEY(workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE',
+             None),
+            ('missing_composite_fk',
+             'CHECK(rev > 0)',
+             None),
+        ]
+        for label, fk, extra in cases:
+            with self.subTest(case=label):
+                with self.db() as c:
+                    self._reset_40(c)
+                    c.execute(base_ddl.replace('__FK__', fk))
+                    if extra:
+                        c.execute(extra)
+                with self.assertRaises(Exception) as err:
+                    with self.db() as c:
+                        migrate(c)
+                self.assertIn('rejected invalid constraint', str(err.exception))
+                with self.db() as c:
+                    self.assertIsNone(c.execute(
+                        'SELECT 1 FROM schema_migrations WHERE version=40'
+                    ).fetchone())
+                    self.assertIsNone(c.execute(
+                        "SELECT to_regclass('workspace_property_definitions') AS t"
+                    ).fetchone()['t'])

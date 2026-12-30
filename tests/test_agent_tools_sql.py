@@ -328,9 +328,14 @@ class ToolSQL(_KnowledgeDatabaseFixture):
             did = str(uuid4())
             foreign_did = str(uuid4())
             hidden_note = str(uuid4())
+            visible_note = str(uuid4())
             c.execute(
                 """INSERT INTO notes(id,workspace_id,title,body,restricted) VALUES(%s,%s,'Hidden','secret',true)""",
                 (hidden_note, DEFAULT),
+            )
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body) VALUES(%s,%s,'100%% done','visible')""",
+                (visible_note, DEFAULT),
             )
             for dbid, wid, name in ((did, DEFAULT, 'Local DB'), (foreign_did, self.wid, 'Foreign DB')):
                 c.execute(
@@ -342,15 +347,25 @@ class ToolSQL(_KnowledgeDatabaseFixture):
                 c.execute(
                     """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
                        VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s)""",
-                    (str(uuid4()), did, DEFAULT, hidden_note if idx == 0 else None, title,
+                    (str(uuid4()), did, DEFAULT, visible_note if idx == 0 else None, title,
                      json.dumps({'status': 'One', 'num': 0}), idx),
                 )
+            c.execute("INSERT INTO note_properties(workspace_id,note_id,properties,rev) VALUES(%s,%s,%s::jsonb,1)",
+                      (DEFAULT, visible_note, json.dumps({'status': 'One', 'num': 0})))
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Hidden row',%s::jsonb,2)""",
+                (str(uuid4()), did, DEFAULT, hidden_note, json.dumps({'status': 'One', 'num': 0})),
+            )
             c.execute(
                 """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
                    VALUES(%s,%s,%s,'Foreign row','{}'::jsonb,0)""",
                 (str(uuid4()), foreign_did, self.wid),
             )
         ctx = self.ctx(self.viewer)
+        listed = self.invoke(ctx, 'list_databases')
+        local_db = next(d for d in listed['databases'] if d['id'] == did)
+        self.assertEqual(local_db['row_count'], 3)
         schema = self.invoke(ctx, 'get_database_schema', database_id=did)
         self.assertEqual(schema['name'], 'Local DB')
         self.assertEqual(len(schema['schema_stamp']), 64)
@@ -370,6 +385,9 @@ class ToolSQL(_KnowledgeDatabaseFixture):
             self.assertIsInstance(row['rev'], int)
             self.assertEqual(len(row['row_stamp']), 64)
         self.assertNotIn(hidden_note, json.dumps(rows))
+        self.assertNotIn(visible_note, json.dumps(rows))
+        self.assertNotIn('Hidden row', json.dumps(rows))
+        self.assertIn(visible_note, ctx.sources)
         self.assertNotIn(hidden_note, json.dumps(ctx.steps))
         # literal wildcard search
         wild = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='%', q=None,
@@ -395,13 +413,19 @@ class ToolSQL(_KnowledgeDatabaseFixture):
                          filters=None, sorts=None, group_by=None, limit=2, offset=None)
         self.assertEqual(len(p1['rows']), 2)
         self.assertEqual(p1['next_offset'], 2)
-        # row stamp includes hidden note link internally and changes on value change
+        # linked visible row stamp changes on canonical property value change
         before = rows['rows'][0]['row_stamp']
         with self.db() as c:
-            c.execute("UPDATE database_rows SET values='{\"num\": 5}'::jsonb WHERE database_id=%s AND title='100%% done'", (did,))
-        after = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='100%', q=None,
-                            filters=None, sorts=None, group_by=None, limit=None, offset=None)['rows'][0]['row_stamp']
-        self.assertNotEqual(before, after)
+            c.execute(
+                """UPDATE note_properties SET properties='{"num": 5}'::jsonb, rev=rev+1, updated=now()
+                   WHERE workspace_id=%s AND note_id=%s""",
+                (DEFAULT, visible_note),
+            )
+        after_ctx = self.ctx(self.viewer)
+        after_rows = self.invoke(after_ctx, 'query_database_rows', database_id=did, query='100%', q=None,
+                                 filters=None, sorts=None, group_by=None, limit=None, offset=None)
+        self.assertNotEqual(before, after_rows['rows'][0]['row_stamp'])
+        self.assertEqual(after_rows['rows'][0]['values']['num'], 5)
         # membership loss blocks next read
         with self.db() as c:
             c.execute('DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s', (DEFAULT, self.uid))
@@ -845,3 +869,169 @@ class ToolSQL(_KnowledgeDatabaseFixture):
             agent._check_stream_frame(scope, marked)
         self.assertEqual((deleted.exception.status_code, deleted.exception.detail),
                          (404, 'Session not found'))
+
+    def test_round2_database_sources_cover_counts_groups_and_off_page_rows(self):
+        did = str(uuid4())
+        n1, n2, hidden = str(uuid4()), str(uuid4()), str(uuid4())
+        props = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}]
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body) VALUES
+                   (%s,%s,'Round2 one','a'),(%s,%s,'Round2 two','b'),(%s,%s,'Round2 hidden','c')""",
+                (n1, DEFAULT, n2, DEFAULT, hidden, DEFAULT),
+            )
+            c.execute('UPDATE notes SET restricted=true WHERE id=%s', (hidden,))
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'Source counts',%s::jsonb)""",
+                (did, DEFAULT, json.dumps(props)),
+            )
+            for pos, (nid, title, status) in enumerate((('x', 'Row one', 'A'), ('x', 'Row two', 'B'), (hidden, 'Hidden row', 'A'))):
+                note_id = n1 if pos == 0 else (n2 if pos == 1 else hidden)
+                c.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                       VALUES(%s,%s,%s,%s,%s,'{}'::jsonb,%s)""",
+                    (str(uuid4()), did, DEFAULT, note_id, title, pos),
+                )
+                c.execute(
+                    """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                       VALUES(%s,%s,%s::jsonb,1)
+                       ON CONFLICT (workspace_id,note_id) DO NOTHING""",
+                    (DEFAULT, note_id, json.dumps({'status': status})),
+                )
+        ctx = self.ctx(self.viewer)
+        listed = self.invoke(ctx, 'list_databases')
+        item = next(d for d in listed['databases'] if d['id'] == did)
+        self.assertEqual(item['row_count'], 2)
+        self.assertTrue({n1, n2} <= ctx.sources)
+        self.assertNotIn(hidden, ctx.sources)
+        public = json.dumps(listed)
+        for nid in (n1, n2, hidden):
+            self.assertNotIn(nid, public)
+        ctx2 = self.ctx(self.viewer)
+        queried = self.invoke(
+            ctx2, 'query_database_rows', database_id=did, query=None, q=None,
+            filters=None, sorts=None, group_by='status', limit=1, offset=0,
+        )
+        self.assertEqual(queried['row_count'], 2)
+        self.assertEqual(queried['matched_count'], 2)
+        self.assertEqual(queried['group_totals'], [{'key': 'A', 'count': 1}, {'key': 'B', 'count': 1}])
+        self.assertEqual(len(queried['rows']), 1)
+        self.assertTrue({n1, n2} <= ctx2.sources)
+        self.assertNotIn(hidden, ctx2.sources)
+        public = json.dumps(queried)
+        for nid in (n1, n2, hidden):
+            self.assertNotIn(nid, public)
+        # A filtered query still records every off-page row contributing to the exposed DB count.
+        ctx3 = self.ctx(self.viewer)
+        filtered = self.invoke(
+            ctx3, 'query_database_rows', database_id=did, query='Round2 one', q=None,
+            filters=None, sorts=[{'field': 'title', 'direction': 'asc'}], group_by=None,
+            limit=1, offset=0,
+        )
+        self.assertEqual(filtered['matched_count'], 1)
+        self.assertTrue({n1, n2} <= ctx3.sources)
+
+    def _hooked_tool_db(self, match, action):
+        class Hooked:
+            def __init__(self, inner):
+                self.inner = inner
+                self.fired = False
+
+            def execute(self, sql, args=None):
+                result = self.inner.execute(sql, args)
+                if not self.fired and match(sql):
+                    self.fired = True
+                    action()
+                return result
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+            def __enter__(self):
+                self.inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.inner.__exit__(*args)
+
+        holder = Hooked(self.db())
+        return holder, lambda: holder
+
+    def _database_snapshot_setup(self):
+        did = str(uuid4())
+        n1, n2 = str(uuid4()), str(uuid4())
+        props = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}]
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body) VALUES
+                   (%s,%s,'Snapshot one','a'),(%s,%s,'Snapshot two','b')""",
+                (n1, DEFAULT, n2, DEFAULT),
+            )
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'Snapshot DB',%s::jsonb)""",
+                (did, DEFAULT, json.dumps(props)),
+            )
+            row_id = str(uuid4())
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Snapshot one','{}'::jsonb,0)""",
+                (row_id, did, DEFAULT, n1),
+            )
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, n1, json.dumps({'status': 'A'})),
+            )
+        return did, n1, n2, row_id
+
+    def test_round3_concurrent_detach_during_list_keeps_consistent_sources(self):
+        did, n1, _n2, row_id = self._database_snapshot_setup()
+        def detach():
+            with self.db() as c2:
+                c2.execute('DELETE FROM database_rows WHERE id=%s', (row_id,))
+        holder, factory = self._hooked_tool_db(
+            lambda sql: 'FROM workspace_databases d' in sql and 'AS row_count' in sql,
+            detach,
+        )
+        ctx = self.ctx(self.viewer)
+        with patch.object(tools, 'db', factory):
+            listed = self.invoke(ctx, 'list_databases')
+        self.assertTrue(holder.fired)
+        item = next(d for d in listed['databases'] if d['id'] == did)
+        self.assertEqual(item['row_count'], 1)
+        self.assertIn(n1, ctx.sources)
+
+    def test_round3_concurrent_attach_during_query_keeps_counts_groups_and_sources(self):
+        did, n1, n2, _row_id = self._database_snapshot_setup()
+        def attach():
+            with self.db() as c2:
+                c2.execute(
+                    """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                       VALUES(%s,%s,%s::jsonb,1)""",
+                    (DEFAULT, n2, json.dumps({'status': 'B'})),
+                )
+                c2.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                       VALUES(%s,%s,%s,%s,'Snapshot two','{}'::jsonb,1)""",
+                    (str(uuid4()), did, DEFAULT, n2),
+                )
+        holder, factory = self._hooked_tool_db(
+            lambda sql: 'SELECT DISTINCT r.note_id FROM effective_rows' in sql,
+            attach,
+        )
+        ctx = self.ctx(self.viewer)
+        with patch.object(tools, 'db', factory):
+            queried = self.invoke(
+                ctx, 'query_database_rows', database_id=did, query=None, q=None,
+                filters=None, sorts=None, group_by='status', limit=1, offset=0,
+            )
+        self.assertTrue(holder.fired)
+        self.assertEqual(queried['row_count'], 1)
+        self.assertEqual(queried['matched_count'], 1)
+        self.assertEqual(queried['group_totals'], [{'key': 'A', 'count': 1}])
+        self.assertEqual(len(queried['rows']), 1)
+        self.assertEqual(ctx.sources, {n1})

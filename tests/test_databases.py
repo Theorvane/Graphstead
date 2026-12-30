@@ -45,11 +45,13 @@ class DatabaseValidationTests(unittest.TestCase):
         def run_create(body):
             with (
                 patch.object(databases_api, "mutation") as mutation,
+                patch.object(databases_api, "_sync_property_definitions"),
+                patch.object(databases_api, "_canonical_properties", side_effect=lambda c, wid, props, catalog=None: props),
                 patch.object(databases_api, "_format_db", side_effect=lambda rec, count, lang: {"row_count": count}),
                 patch.object(databases_api.store, "upload_note_object") as upload,
             ):
                 connection = mutation.return_value.__enter__.return_value
-                result = create({"name": "Seeded", "seed_samples": False, **body}, {"scope": scope})
+                result = create({"name": "Seeded", "seed_samples": False, "create_pages": False, **body}, {"scope": scope})
                 return result, connection.execute.call_args_list, upload
 
         result, calls, upload = run_create({})
@@ -152,10 +154,12 @@ class DatabaseValidationTests(unittest.TestCase):
         def run_create(body):
             with (
                 patch.object(databases_api, "mutation") as mutation,
+                patch.object(databases_api, "_sync_property_definitions"),
+                patch.object(databases_api, "_canonical_properties", side_effect=lambda c, wid, props, catalog=None: props),
                 patch.object(databases_api, "_format_db", side_effect=lambda rec, count, lang: {"row_count": count}),
             ):
                 connection = mutation.return_value.__enter__.return_value
-                result = create({"name": "Seeded", **body}, {"scope": scope})
+                result = create({"name": "Seeded", "create_pages": False, **body}, {"scope": scope})
                 return result, [call.args for call in connection.execute.call_args_list]
 
         for lang, catalog in (("ko", STARTER_TEMPLATES), ("en", STARTER_TEMPLATES_EN)):
@@ -322,6 +326,40 @@ class DatabaseValidationTests(unittest.TestCase):
                 validate_row_values(non_object, props)
         with self.assertRaises(ValueError):
             reject_nul({"x": ["a\x00b"]})
+
+
+    def test_legacy_unfamiliar_values_are_preserved_or_removed_only(self):
+        props = validate_properties([
+            {"id": "status", "name": "Status", "type": "select",
+             "options": [{"value": "A", "color": "gray"}]},
+            {"id": "tags", "name": "Tags", "type": "multi_select",
+             "options": [{"value": "Wiki", "color": "purple"}]},
+        ])
+        existing = {"status": "Old", "tags": ["OldTag", "Wiki"]}
+        # Unchanged legacy values and explicit removals are accepted with existing context.
+        self.assertEqual(
+            databases_api._validate_row_patch(
+                {"status": "Old", "tags": ["OldTag", "Wiki"]}, props, existing_values=existing),
+            {"status": "Old", "tags": ["OldTag", "Wiki"]},
+        )
+        self.assertEqual(
+            databases_api._validate_row_patch(
+                {"status": None, "tags": ["Wiki"]}, props, existing_values=existing),
+            {"status": None, "tags": ["Wiki"]},
+        )
+        self.assertEqual(
+            validate_row_values(existing, props, existing_values=existing), existing,
+        )
+        # Legacy values without existing context or newly introduced invalid options still fail.
+        for bad in ({"status": "NewBad"}, {"tags": ["OldTag", "NewBad"]}, {"tags": ["NewBad"]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                databases_api._validate_row_patch(bad, props, existing_values=existing)
+            with self.subTest(no_existing=bad), self.assertRaises(ValueError):
+                validate_row_values(bad, props)
+        with self.assertRaises(ValueError):
+            databases_api._validate_row_patch(existing, props)
+        with self.assertRaises(ValueError):
+            validate_row_values(existing, props)
 
 
 if __name__ == "__main__":

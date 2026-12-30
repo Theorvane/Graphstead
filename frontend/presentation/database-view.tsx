@@ -5,6 +5,9 @@ import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as Tabs from "@radix-ui/react-tabs";
 import * as Dialog from "@radix-ui/react-dialog";
 import type {
+  AttachCandidate,
+  AttachCandidatesResponse,
+  AttachNotesResponse,
   DatabaseDetail,
   DatabaseFilterClause,
   DatabaseFilterOp,
@@ -16,31 +19,44 @@ import type {
   DatabaseRow,
   DatabaseSelectOption,
   DatabaseSort,
+  DatabaseSummary,
   DatabaseView as DatabaseViewConfig,
   DatabaseViewKind,
   DatabaseViewType,
   WikiClient,
+  WorkspacePropertyDefinition,
 } from "../contracts/wiki";
 import { COVER_PRESETS, IconPickerMenu } from "./page-cover";
 import { errorMessage, isComposing } from "./events";
 import { databaseRequests } from "./database-requests";
 import {
   FILTER_OPS_BY_TYPE,
+  MAX_OPTION_VALUE,
+  MAX_PROPERTY_NAME,
+  MAX_SELECT_OPTIONS,
   addMonths,
   buildQueryPayload,
   calendarMonthCells,
   clampColumnWidth,
+  collisionFreePropertyId,
   defaultColumnWidth,
   fieldRefKey,
   freshViewId,
   isValidDateString,
+  isValidPropertyId,
   MAX_MULTI_SELECT,
   materializeViews,
+  newSyncSender,
+  ownValue,
   parseDateParts,
   parseFieldRefKey,
+  publishWorkspaceSync,
   serializeCellValue,
+  subscribeWorkspaceSync,
   titleValidation,
   todayLocalDate,
+  validatePropertyName,
+  validatePropertyOptionValue,
 } from "./database-model";
 
 function Icon({ name }: { name: string }) {
@@ -71,18 +87,57 @@ const NON_CONFLICT_409 = new Set([
   "schema_rewrite_too_large",
   "property_id_in_use",
   "option_remap_required",
+  "option_limit_exceeded",
   "type_change_requires_remap",
   "view_dependency",
+  "collaboration_required",
+  "restricted_source",
+  "option_catalog_mismatch",
 ]);
+const MAX_ATTACH_SELECTION = 100;
 
-type RowPreconditions = { expectedRev: number; expectedDbRev: number };
+type RowPreconditions = {
+  expectedRev: number;
+  expectedDbRev: number;
+  expectedNoteRev?: number;
+  expectedPropertiesRev?: number;
+  expectedContentRev?: number;
+  expectedIcon?: string;
+  expectedCover?: string;
+};
 type AcknowledgedCell = { rev: number; value: unknown };
+type RowRevisionTuple = {
+  rev: number;
+  noteRev?: number;
+  propertiesRev?: number;
+  contentRev?: number;
+};
+type RowAckNotification = { from: RowRevisionTuple; to: RowRevisionTuple };
+type RowAckToken = { from: RowRevisionTuple; to: RowRevisionTuple };
+function sameAckSnapshot(a: RowRevisionTuple, b: RowRevisionTuple): boolean {
+  return (
+    a.rev === b.rev && sameLinkedSnapshot(a, b) && (a.contentRev ?? null) === (b.contentRev ?? null)
+  );
+}
+function sameLinkedSnapshot(
+  a: { noteRev?: number; propertiesRev?: number },
+  b: { noteRev?: number; propertiesRev?: number },
+): boolean {
+  return (
+    (a.noteRev ?? null) === (b.noteRev ?? null) &&
+    (a.propertiesRev ?? null) === (b.propertiesRev ?? null)
+  );
+}
 type MutationResult = {
   ok: boolean;
   status?: number;
   message?: string;
+  code?: string;
   rowRev?: number;
   dbRev?: number;
+  noteRev?: number;
+  propertiesRev?: number;
+  contentRev?: number;
 };
 type SaveState = {
   pageRowId?: string;
@@ -90,6 +145,82 @@ type SaveState = {
   message?: string;
 };
 type CommitRegistry = { current: Map<string, () => Promise<boolean>> };
+type PropertySchemaSnapshot = {
+  properties: DatabaseProperty[];
+  rev: number;
+  content_rev: number;
+};
+type PropertyCatalogSnapshot = {
+  rev: number;
+  options: DatabaseSelectOption[];
+};
+type PropertySaveResult = MutationResult & { database?: DatabaseSummary };
+
+function clonePropertyList(props: DatabaseProperty[]): DatabaseProperty[] {
+  return props.map((prop) => ({
+    ...prop,
+    options: prop.options ? prop.options.map((option) => ({ ...option })) : undefined,
+  }));
+}
+function cloneSchemaSnapshot(snapshot: PropertySchemaSnapshot): PropertySchemaSnapshot {
+  return {
+    properties: clonePropertyList(snapshot.properties),
+    rev: snapshot.rev,
+    content_rev: snapshot.content_rev,
+  };
+}
+function optionsAreEqual(
+  a: DatabaseSelectOption[] | undefined,
+  b: DatabaseSelectOption[] | undefined,
+): boolean {
+  const left = a ?? [];
+  const right = b ?? [];
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    if (left[index].value !== right[index].value || left[index].color !== right[index].color) {
+      return false;
+    }
+  }
+  return true;
+}
+function schemaPropertiesAreEqual(a: DatabaseProperty[], b: DatabaseProperty[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let index = 0; index < a.length; index += 1) {
+    const left = a[index];
+    const right = b[index];
+    if (left.id !== right.id || left.name !== right.name || left.type !== right.type) return false;
+    if (!optionsAreEqual(left.options, right.options)) return false;
+  }
+  return true;
+}
+function schemaSnapshotsDiffer(
+  live: PropertySchemaSnapshot,
+  base: PropertySchemaSnapshot,
+): boolean {
+  if (live.rev < base.rev) return false;
+  if (live.rev > base.rev) return true;
+  if (live.content_rev < base.content_rev) return false;
+  if (live.content_rev > base.content_rev) return true;
+  return !schemaPropertiesAreEqual(live.properties, base.properties);
+}
+function ownRecordValue<T>(
+  record: Record<string, T> | null | undefined,
+  key: string,
+): T | undefined {
+  if (!record || !Object.hasOwn(record, key)) return undefined;
+  return record[key];
+}
+function mapWith<T>(prev: Map<string, T>, key: string, value: T): Map<string, T> {
+  const next = new Map(prev);
+  next.set(key, value);
+  return next;
+}
+function mapWithout<T>(prev: Map<string, T>, key: string): Map<string, T> {
+  if (!prev.has(key)) return prev;
+  const next = new Map(prev);
+  next.delete(key);
+  return next;
+}
 
 function errorStatus(error: unknown): number {
   return error && typeof error === "object" && "status" in error
@@ -169,13 +300,23 @@ function translateDbError(
         ? "database.errors.propertyIdInUse"
         : code === "option_remap_required"
           ? "database.errors.optionRemapRequired"
-          : code === "type_change_requires_remap"
-            ? "database.errors.typeChangeRequiresRemap"
-            : code === "view_dependency"
-              ? "database.errors.viewDependency"
-              : code === "linked_page_unavailable"
-                ? "database.linkedPageUnavailable"
-                : "";
+          : code === "option_limit_exceeded"
+            ? "database.errors.optionLimitExceeded"
+            : code === "type_change_requires_remap"
+              ? "database.errors.typeChangeRequiresRemap"
+              : code === "view_dependency"
+                ? "database.errors.viewDependency"
+                : code === "collaboration_required"
+                  ? "database.errors.collaborationRequired"
+                  : code === "restricted_source"
+                    ? "database.errors.restrictedSource"
+                    : code === "linked_page_unavailable"
+                      ? "database.linkedPageUnavailable"
+                      : code === "option_catalog_mismatch"
+                        ? "database.errors.optionCatalogMismatch"
+                        : code === "Property changed; reload before editing."
+                          ? "database.errors.propertyChanged"
+                          : "";
   return key ? t(key as never) : fallback(error);
 }
 
@@ -337,6 +478,7 @@ function CellEditor({
   pending,
   getOriginRev,
   getOriginDbRev,
+  getOriginPreconditions,
   onCommit,
   onQueueDelta,
   onRowAckSubscribe,
@@ -352,6 +494,11 @@ function CellEditor({
   pending: boolean;
   getOriginRev?: (rowId: string, displayedRev: number) => number;
   getOriginDbRev?: () => number;
+  getOriginPreconditions?: (
+    rowId: string,
+    displayedRev: number,
+    fallbackRow?: DatabaseRow,
+  ) => RowPreconditions;
   onCommit: (
     row: DatabaseRow,
     prop: DatabaseProperty,
@@ -359,16 +506,13 @@ function CellEditor({
     preconditions?: RowPreconditions,
   ) => Promise<MutationResult>;
   onQueueDelta?: (rowId: string, delta: 1 | -1) => void;
-  onRowAckSubscribe?: (
-    rowId: string,
-    listener: (fromRev: number, toRev: number) => void,
-  ) => () => void;
+  onRowAckSubscribe?: (rowId: string, listener: (ack: RowAckNotification) => void) => () => void;
   registry?: CommitRegistry;
   commitKey?: string;
 }) {
   const { t } = useTranslation();
   const activeAck = acknowledgedCell && acknowledgedCell.rev > row.rev ? acknowledgedCell : null;
-  const rawValue = activeAck ? activeAck.value : row.values[prop.id];
+  const rawValue = activeAck ? activeAck.value : ownValue(row.values, prop.id);
   const sourceRev = activeAck ? activeAck.rev : row.rev;
   const serverText = rawDisplay(prop, rawValue);
   const serverChecked = Boolean(rawValue);
@@ -402,21 +546,38 @@ function CellEditor({
 
   function captureOrigin() {
     if (draftOriginRef.current === null) {
-      draftOriginRef.current = {
+      draftOriginRef.current = getOriginPreconditions?.(row.id, row.rev, row) ?? {
         expectedRev: getOriginRev?.(row.id, row.rev) ?? row.rev,
         expectedDbRev: getOriginDbRev?.() ?? 1,
+        expectedNoteRev: row.note_rev,
+        expectedPropertiesRev: row.properties_rev,
       };
     }
   }
 
   useEffect(() => {
     if (!onRowAckSubscribe) return;
-    return onRowAckSubscribe(row.id, (fromRev, toRev) => {
+    return onRowAckSubscribe(row.id, (ack) => {
       if (conflictedRef.current) return;
       const cur = draftOriginRef.current;
-      if (cur && cur.expectedRev === fromRev) {
-        draftOriginRef.current = { expectedRev: toRev, expectedDbRev: cur.expectedDbRev };
+      if (!cur || cur.expectedRev !== ack.from.rev) return;
+      // Only advance the draft when the acknowledged write started from this
+      // draft's exact linked snapshot; otherwise retry must reconcile via 409.
+      if (
+        !sameLinkedSnapshot(
+          { noteRev: cur.expectedNoteRev, propertiesRev: cur.expectedPropertiesRev },
+          ack.from,
+        )
+      ) {
+        return;
       }
+      draftOriginRef.current = {
+        ...cur,
+        expectedRev: ack.to.rev,
+        expectedNoteRev: ack.to.noteRev ?? cur.expectedNoteRev,
+        expectedPropertiesRev: ack.to.propertiesRev ?? cur.expectedPropertiesRev,
+        expectedContentRev: ack.to.contentRev ?? cur.expectedContentRev,
+      };
     });
   }, [onRowAckSubscribe, row.id]);
 
@@ -477,7 +638,7 @@ function CellEditor({
     preconditions?: RowPreconditions,
   ): Promise<MutationResult> {
     if (!canEdit) return { ok: true };
-    const serialized = serializeCellValue(prop, raw);
+    const serialized = serializeCellValue(prop, raw, rawValue);
     if (!serialized.ok) {
       setStatus("rejected");
       setError(t(`database.cellErrors.${serialized.error}` as never));
@@ -495,9 +656,16 @@ function CellEditor({
         draftOriginRef.current = null;
         setDirty(false);
         setStatus("saved");
-      } else if (typeof result.rowRev === "number" && typeof result.dbRev === "number") {
+      } else if (typeof result.rowRev === "number") {
         // Advance a still-dirty draft strictly through its own acknowledged write.
-        draftOriginRef.current = { expectedRev: result.rowRev, expectedDbRev: result.dbRev };
+        draftOriginRef.current = {
+          expectedRev: result.rowRev,
+          expectedDbRev: result.dbRev ?? draftOriginRef.current?.expectedDbRev ?? row.rev,
+          expectedNoteRev: result.noteRev ?? draftOriginRef.current?.expectedNoteRev,
+          expectedPropertiesRev:
+            result.propertiesRev ?? draftOriginRef.current?.expectedPropertiesRev,
+          expectedContentRev: result.contentRev ?? draftOriginRef.current?.expectedContentRev,
+        };
       }
       return result;
     }
@@ -529,8 +697,14 @@ function CellEditor({
         if (!queuedRef.current.has) return true;
         nextRaw = queuedRef.current.raw;
         queuedRef.current = { has: false, raw: undefined };
-        if (typeof result.rowRev === "number" && typeof result.dbRev === "number") {
-          nextPre = { expectedRev: result.rowRev, expectedDbRev: result.dbRev };
+        if (typeof result.rowRev === "number") {
+          nextPre = {
+            expectedRev: result.rowRev,
+            expectedDbRev: result.dbRev ?? nextPre?.expectedDbRev ?? row.rev,
+            expectedNoteRev: result.noteRev ?? nextPre?.expectedNoteRev,
+            expectedPropertiesRev: result.propertiesRev ?? nextPre?.expectedPropertiesRev,
+            expectedContentRev: result.contentRev ?? nextPre?.expectedContentRev,
+          };
           draftOriginRef.current = nextPre;
         }
       }
@@ -599,7 +773,7 @@ function CellEditor({
         }}
       />
     );
-  } else if (prop.type === "select") {
+  } else if (prop.type === "select" && (prop.options || []).length > 0) {
     const options = prop.options || [];
     const known = options.some((o) => o.value === draft);
     control = (
@@ -628,9 +802,35 @@ function CellEditor({
       </select>
     );
   } else if (multiToggle) {
+    const legacySelected = selected.filter(
+      (value) => !multiOptions.some((opt) => opt.value === value),
+    );
     control = (
       <>
         <span className="db-pill-row db-multi-options" role="group" aria-label={prop.name}>
+          {legacySelected.map((val) => (
+            <label
+              key={`legacy:${val}`}
+              className="db-check-inline db-check-legacy"
+              data-legacy="true"
+            >
+              <input
+                type="checkbox"
+                checked
+                disabled={disabled}
+                onChange={() => {
+                  const next = selected.filter((v) => v !== val);
+                  captureOrigin();
+                  latestDraftRef.current = next;
+                  setSelected(next);
+                  setDirty(true);
+                  setStatus("idle");
+                  void commitValue(next);
+                }}
+              />
+              <span>{val}</span>
+            </label>
+          ))}
           {multiOptions.map((opt) => {
             const isSelected = selected.includes(opt.value);
             const atCap = !isSelected && selected.length >= MAX_MULTI_SELECT;
@@ -750,6 +950,7 @@ function TitleEditor({
   resetToken,
   getOriginRev,
   getOriginDbRev,
+  getOriginPreconditions,
   onCommit,
   onQueueDelta,
   onRowAckSubscribe,
@@ -764,16 +965,18 @@ function TitleEditor({
   resetToken: number;
   getOriginRev?: (rowId: string, displayedRev: number) => number;
   getOriginDbRev?: () => number;
+  getOriginPreconditions?: (
+    rowId: string,
+    displayedRev: number,
+    fallbackRow?: DatabaseRow,
+  ) => RowPreconditions;
   onCommit: (
     row: DatabaseRow,
     title: string,
     preconditions?: RowPreconditions,
   ) => Promise<MutationResult>;
   onQueueDelta?: (rowId: string, delta: 1 | -1) => void;
-  onRowAckSubscribe?: (
-    rowId: string,
-    listener: (fromRev: number, toRev: number) => void,
-  ) => () => void;
+  onRowAckSubscribe?: (rowId: string, listener: (ack: RowAckNotification) => void) => () => void;
   registry?: CommitRegistry;
   commitKey?: string;
   onDraftChange?: (value: string) => void;
@@ -794,21 +997,38 @@ function TitleEditor({
 
   function captureOrigin() {
     if (draftOriginRef.current === null) {
-      draftOriginRef.current = {
+      draftOriginRef.current = getOriginPreconditions?.(row.id, row.rev, row) ?? {
         expectedRev: getOriginRev?.(row.id, row.rev) ?? row.rev,
         expectedDbRev: getOriginDbRev?.() ?? 1,
+        expectedNoteRev: row.note_rev,
+        expectedPropertiesRev: row.properties_rev,
       };
     }
   }
 
   useEffect(() => {
     if (!onRowAckSubscribe) return;
-    return onRowAckSubscribe(row.id, (fromRev, toRev) => {
+    return onRowAckSubscribe(row.id, (ack) => {
       if (conflictedRef.current) return;
       const cur = draftOriginRef.current;
-      if (cur && cur.expectedRev === fromRev) {
-        draftOriginRef.current = { expectedRev: toRev, expectedDbRev: cur.expectedDbRev };
+      if (!cur || cur.expectedRev !== ack.from.rev) return;
+      // Only advance the draft when the acknowledged write started from this
+      // draft's exact linked snapshot; otherwise retry must reconcile via 409.
+      if (
+        !sameLinkedSnapshot(
+          { noteRev: cur.expectedNoteRev, propertiesRev: cur.expectedPropertiesRev },
+          ack.from,
+        )
+      ) {
+        return;
       }
+      draftOriginRef.current = {
+        ...cur,
+        expectedRev: ack.to.rev,
+        expectedNoteRev: ack.to.noteRev ?? cur.expectedNoteRev,
+        expectedPropertiesRev: ack.to.propertiesRev ?? cur.expectedPropertiesRev,
+        expectedContentRev: ack.to.contentRev ?? cur.expectedContentRev,
+      };
     });
   }, [onRowAckSubscribe, row.id]);
 
@@ -864,9 +1084,16 @@ function TitleEditor({
         draftOriginRef.current = null;
         setDirty(false);
         setStatus("saved");
-      } else if (typeof result.rowRev === "number" && typeof result.dbRev === "number") {
+      } else if (typeof result.rowRev === "number") {
         // Advance a still-dirty draft strictly through its own acknowledged write.
-        draftOriginRef.current = { expectedRev: result.rowRev, expectedDbRev: result.dbRev };
+        draftOriginRef.current = {
+          expectedRev: result.rowRev,
+          expectedDbRev: result.dbRev ?? draftOriginRef.current?.expectedDbRev ?? row.rev,
+          expectedNoteRev: result.noteRev ?? draftOriginRef.current?.expectedNoteRev,
+          expectedPropertiesRev:
+            result.propertiesRev ?? draftOriginRef.current?.expectedPropertiesRev,
+          expectedContentRev: result.contentRev ?? draftOriginRef.current?.expectedContentRev,
+        };
       }
       return result;
     }
@@ -902,8 +1129,14 @@ function TitleEditor({
         queuedDraftRef.current = null;
         nextTitle = queued;
         force = true;
-        if (typeof result.rowRev === "number" && typeof result.dbRev === "number") {
-          nextPre = { expectedRev: result.rowRev, expectedDbRev: result.dbRev };
+        if (typeof result.rowRev === "number") {
+          nextPre = {
+            expectedRev: result.rowRev,
+            expectedDbRev: result.dbRev ?? nextPre?.expectedDbRev ?? row.rev,
+            expectedNoteRev: result.noteRev ?? nextPre?.expectedNoteRev,
+            expectedPropertiesRev: result.propertiesRev ?? nextPre?.expectedPropertiesRev,
+            expectedContentRev: result.contentRev ?? nextPre?.expectedContentRev,
+          };
           draftOriginRef.current = nextPre;
         }
       }
@@ -1181,7 +1414,7 @@ function RowMenu({
               </Menu.Item>
               <Menu.Separator className="sep" />
               <Menu.Item className="it del" onSelect={onDelete}>
-                {t("database.deleteRow")}
+                {row.note_id ? t("database.detachRow") : t("database.deleteRow")}
               </Menu.Item>
             </>
           )}
@@ -1238,50 +1471,48 @@ function PropValueDisplay({ prop, value }: { prop: DatabaseProperty; value: unkn
 
 /* --------------------------- Property/option manager ------------------------ */
 
-function nextPropertyId(name: string, existing: DatabaseProperty[]): string {
-  const base =
-    name
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "") || "prop";
-  const safeBase = /^[a-z0-9]/.test(base) ? base : `p_${base}`;
-  let candidate = safeBase.slice(0, 40);
-  let suffix = 1;
-  while (existing.some((p) => p.id === candidate)) {
-    const tail = `_${suffix}`;
-    candidate = `${safeBase.slice(0, 40 - tail.length)}${tail}`;
-    suffix += 1;
-  }
-  return candidate;
-}
-
 function PropertyManagerDialog({
   open,
   onOpenChange,
   properties,
+  schemaRev,
+  schemaContentRev,
+  api,
   onSave,
+  onCatalogChanged,
+  onReloadSnapshot,
   onNotify,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   properties: DatabaseProperty[];
+  schemaRev: number;
+  schemaContentRev: number;
+  api: WikiClient;
   onSave: (
     nextProps: DatabaseProperty[],
-    optionRemaps?: Record<string, Record<string, string | null>>,
-  ) => Promise<MutationResult>;
+    optionRemaps: Record<string, Record<string, string | null>> | undefined,
+    base: PropertySchemaSnapshot,
+  ) => Promise<PropertySaveResult>;
+  onCatalogChanged?: () => Promise<PropertySchemaSnapshot | null> | PropertySchemaSnapshot | null;
+  onReloadSnapshot?: () => Promise<PropertySchemaSnapshot | null>;
   onNotify: (message: string) => void;
 }) {
   const { t } = useTranslation();
   const [draftProps, setDraftProps] = useState<DatabaseProperty[]>(() =>
-    properties.map((p) => ({ ...p, options: p.options ? [...p.options] : undefined })),
+    clonePropertyList(properties),
   );
-  const [propNames, setPropNames] = useState<Record<string, string>>({});
-  const [optionEdits, setOptionEdits] = useState<Record<string, string>>({});
-  const [optionColors, setOptionColors] = useState<Record<string, DatabaseOptionColor>>({});
-  const [optionNewValue, setOptionNewValue] = useState<Record<string, string>>({});
-  const [optionNewColor, setOptionNewColor] = useState<Record<string, DatabaseOptionColor>>({});
-  const [removeTarget, setRemoveTarget] = useState<Record<string, string>>({});
+  const draftPropsRef = useRef<DatabaseProperty[]>(draftProps);
+  const [propNames, setPropNames] = useState<Map<string, string>>(() => new Map());
+  const [optionEdits, setOptionEdits] = useState<Map<string, string>>(() => new Map());
+  const [optionColors, setOptionColors] = useState<Map<string, DatabaseOptionColor>>(
+    () => new Map(),
+  );
+  const [optionNewValue, setOptionNewValue] = useState<Map<string, string>>(() => new Map());
+  const [optionNewColor, setOptionNewColor] = useState<Map<string, DatabaseOptionColor>>(
+    () => new Map(),
+  );
+  const [removeTarget, setRemoveTarget] = useState<Map<string, string>>(() => new Map());
   const [removingOption, setRemovingOption] = useState<{ propId: string; value: string } | null>(
     null,
   );
@@ -1291,51 +1522,323 @@ function PropertyManagerDialog({
   const [newOptions, setNewOptions] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [schemaBlocked, setSchemaBlocked] = useState(false);
+  const [catalogConflict, setCatalogConflict] = useState<{ propId: string; name: string } | null>(
+    null,
+  );
+  const [schemaBase, setSchemaBase] = useState<PropertySchemaSnapshot | null>(null);
+  const schemaBaseRef = useRef<PropertySchemaSnapshot | null>(null);
+  const catalogBaseRef = useRef<Map<string, PropertyCatalogSnapshot>>(new Map());
+  const initialCatalogRef = useRef<Promise<void>>(Promise.resolve());
+  const liveSchemaRef = useRef<PropertySchemaSnapshot>({
+    properties,
+    rev: schemaRev,
+    content_rev: schemaContentRev,
+  });
+  liveSchemaRef.current = { properties, rev: schemaRev, content_rev: schemaContentRev };
+  const [globalDefs, setGlobalDefs] = useState<WorkspacePropertyDefinition[]>([]);
+  const globalDefsRef = useRef<WorkspacePropertyDefinition[]>([]);
   const nameIme = useIme();
   const optionIme = useIme();
 
+  function updateDraftProps(next: DatabaseProperty[]) {
+    draftPropsRef.current = next;
+    setDraftProps(next);
+  }
+  function pinSchema(next: PropertySchemaSnapshot) {
+    const cloned = cloneSchemaSnapshot(next);
+    schemaBaseRef.current = cloned;
+    setSchemaBase(cloned);
+  }
+  function pinCatalogFromProps(
+    props: DatabaseProperty[],
+    defs: WorkspacePropertyDefinition[],
+  ): void {
+    const next = new Map<string, PropertyCatalogSnapshot>();
+    for (const prop of props) {
+      if (prop.type !== "select" && prop.type !== "multi_select") continue;
+      const def = defs.find((item) => item.id === prop.id);
+      next.set(prop.id, {
+        rev: typeof def?.rev === "number" ? def.rev : 0,
+        options: clonePropertyList([prop])[0].options ?? [],
+      });
+    }
+    catalogBaseRef.current = next;
+  }
+
+  async function fetchGlobals(): Promise<WorkspacePropertyDefinition[]> {
+    try {
+      const fresh = await api<WorkspacePropertyDefinition[]>("/properties");
+      if (Array.isArray(fresh)) {
+        globalDefsRef.current = fresh;
+        setGlobalDefs(fresh);
+        return fresh;
+      }
+    } catch {}
+    return globalDefsRef.current;
+  }
+
+  async function refetchGlobals(): Promise<WorkspacePropertyDefinition[]> {
+    return fetchGlobals();
+  }
+
   useEffect(() => {
     if (!open) return;
-    const cloned = properties.map((p) => ({
-      ...p,
-      options: p.options ? [...p.options] : undefined,
-    }));
-    setDraftProps(cloned);
-    setPropNames(Object.fromEntries(cloned.map((p) => [p.id, p.name])));
+    const cloned = clonePropertyList(properties);
+    const base: PropertySchemaSnapshot = {
+      properties: clonePropertyList(properties),
+      rev: schemaRev,
+      content_rev: schemaContentRev,
+    };
+    updateDraftProps(cloned);
+    pinSchema(base);
+    setPropNames(new Map(cloned.map((p) => [p.id, p.name])));
+    setOptionEdits(new Map());
+    setOptionColors(new Map());
+    setOptionNewValue(new Map());
+    setOptionNewColor(new Map());
+    setRemoveTarget(new Map());
     setError(null);
+    setNotice(null);
+    setSchemaBlocked(false);
+    setCatalogConflict(null);
     setDeletingPropId(null);
     setRemovingOption(null);
-  }, [open, properties]);
+    setNewName("");
+    setNewOptions("");
+    initialCatalogRef.current = fetchGlobals().then((defs) => {
+      pinCatalogFromProps(draftPropsRef.current, defs);
+    });
+    // Pin schema, revisions and catalog definitions on open only; background
+    // refreshes must not silently replace the editable base.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, api]);
+
+  const schemaDiverged =
+    open && schemaBase !== null && schemaSnapshotsDiffer(liveSchemaRef.current, schemaBase);
+  const schemaConflictVisible = schemaDiverged || schemaBlocked;
+  const conflictVisible = schemaConflictVisible || catalogConflict !== null;
+  const conflictMessage = schemaConflictVisible
+    ? t("database.propertyConflictNotice")
+    : t("database.optionCatalogConflictNotice");
+
+  async function reloadManagerSnapshot(): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const fresh = onReloadSnapshot ? await onReloadSnapshot() : null;
+      const defs = await fetchGlobals();
+      const target = fresh ? cloneSchemaSnapshot(fresh) : schemaBaseRef.current;
+      if (target) {
+        pinSchema(target);
+        updateDraftProps(clonePropertyList(target.properties));
+        setPropNames(new Map(target.properties.map((p) => [p.id, p.name])));
+      }
+      pinCatalogFromProps(draftPropsRef.current, defs);
+      setOptionEdits(new Map());
+      setOptionColors(new Map());
+      setOptionNewValue(new Map());
+      setOptionNewColor(new Map());
+      setRemoveTarget(new Map());
+      setRemovingOption(null);
+      setDeletingPropId(null);
+      setNotice(null);
+      setSchemaBlocked(false);
+      setCatalogConflict(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveCatalogOptions(
+    prop: DatabaseProperty,
+    options: DatabaseSelectOption[],
+  ): Promise<WorkspacePropertyDefinition | null> {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await initialCatalogRef.current;
+      // Compare the pinned displayed option definition against the fresh catalog
+      // snapshot so stale full-list writes cannot overwrite peer color/order edits.
+      const defs = await fetchGlobals();
+      const freshDef = defs.find((d) => d.id === prop.id);
+      const pinned = catalogBaseRef.current.get(prop.id);
+      const freshOptions = freshDef?.options ?? [];
+      if (
+        !freshDef ||
+        typeof freshDef.rev !== "number" ||
+        !pinned ||
+        freshDef.rev !== pinned.rev ||
+        !optionsAreEqual(freshOptions, pinned.options)
+      ) {
+        setCatalogConflict({ propId: prop.id, name: prop.name });
+        return null;
+      }
+      const updated = await api<WorkspacePropertyDefinition>(
+        `/properties/${encodeURIComponent(prop.id)}`,
+        {
+          method: "PUT",
+          body: { options, expected_rev: pinned.rev },
+        },
+      );
+      if (updated && typeof updated.id === "string") {
+        const nextDefs = globalDefsRef.current.some((d) => d.id === updated.id)
+          ? globalDefsRef.current.map((d) => (d.id === updated.id ? updated : d))
+          : [...globalDefsRef.current, updated];
+        globalDefsRef.current = nextDefs;
+        setGlobalDefs(nextDefs);
+        const canonicalOptions = Array.isArray(updated.options) ? updated.options : options;
+        catalogBaseRef.current.set(prop.id, {
+          rev: typeof updated.rev === "number" ? updated.rev : pinned.rev + 1,
+          options: canonicalOptions.map((option) => ({ ...option })),
+        });
+        updateDraftProps(
+          draftPropsRef.current.map((p) =>
+            p.id === prop.id
+              ? {
+                  ...p,
+                  options: canonicalOptions.map((option) => ({ ...option })),
+                }
+              : p,
+          ),
+        );
+      }
+      if (onCatalogChanged) {
+        try {
+          const freshBase = await onCatalogChanged();
+          if (freshBase) {
+            pinSchema(freshBase);
+            updateDraftProps(clonePropertyList(freshBase.properties));
+            setPropNames(new Map(freshBase.properties.map((p) => [p.id, p.name])));
+          }
+        } catch {}
+      }
+      if (updated && Array.isArray(updated.options)) return updated;
+      return null;
+    } catch (err) {
+      if (errorStatus(err) === 409) {
+        setCatalogConflict({ propId: prop.id, name: prop.name });
+        await refetchGlobals();
+      }
+      setError(
+        translateDbError(
+          err,
+          (k) => t(k as never),
+          (e) => errorMessage(e, (k) => t(k)),
+        ),
+      );
+      return null;
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function save(
     nextProps: DatabaseProperty[],
     optionRemaps?: Record<string, Record<string, string | null>>,
   ): Promise<boolean> {
-    setBusy(true);
-    setError(null);
-    const result = await onSave(nextProps, optionRemaps);
-    setBusy(false);
-    if (!result.ok) {
-      setError(result.message || t("errors.requestFailed"));
+    const base = schemaBaseRef.current;
+    if (!base || schemaSnapshotsDiffer(liveSchemaRef.current, base)) {
+      setSchemaBlocked(true);
       return false;
     }
-    setDraftProps(
-      nextProps.map((p) => ({ ...p, options: p.options ? [...p.options] : undefined })),
-    );
-    onNotify(t("database.propertySavedToast"));
-    return true;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    setSchemaBlocked(false);
+    try {
+      const result = await onSave(nextProps, optionRemaps, base);
+      if (!result.ok) {
+        if (result.code === "property_id_in_use") await refetchGlobals();
+        setError(result.message || t("errors.requestFailed"));
+        return false;
+      }
+      let nextBase: PropertySchemaSnapshot | null = null;
+      if (result.database) {
+        nextBase = {
+          properties: result.database.properties ?? nextProps,
+          rev: result.database.rev,
+          content_rev: result.database.content_rev,
+        };
+      } else if (onReloadSnapshot) {
+        try {
+          nextBase = await onReloadSnapshot();
+        } catch {}
+      }
+      const canonicalProps = nextBase?.properties ?? nextProps;
+      if (nextBase) pinSchema(nextBase);
+      updateDraftProps(clonePropertyList(canonicalProps));
+      setPropNames(new Map(canonicalProps.map((p) => [p.id, p.name])));
+      const defs = await fetchGlobals();
+      // Re-pin only catalog definitions that match the canonical server schema.
+      const nextCatalog = new Map(catalogBaseRef.current);
+      for (const prop of canonicalProps) {
+        if (prop.type !== "select" && prop.type !== "multi_select") continue;
+        const def = defs.find((item) => item.id === prop.id);
+        if (
+          def &&
+          typeof def.rev === "number" &&
+          optionsAreEqual(def.options ?? [], prop.options ?? [])
+        ) {
+          nextCatalog.set(prop.id, {
+            rev: def.rev,
+            options: (prop.options ?? []).map((option) => ({ ...option })),
+          });
+        }
+      }
+      catalogBaseRef.current = nextCatalog;
+      setCatalogConflict(null);
+      const remapTargets = optionRemaps
+        ? Object.values(optionRemaps).flatMap((mapping) => Object.values(mapping))
+        : [];
+      const hasRemap = remapTargets.length > 0;
+      if (hasRemap) {
+        const noticeKey = remapTargets.some((target) => target === null)
+          ? "database.localOptionClearedNotice"
+          : "database.localOptionRemapNotice";
+        const noticeText = t(noticeKey);
+        setNotice(noticeText);
+        onNotify(noticeText);
+      } else {
+        onNotify(t("database.propertySavedToast"));
+      }
+      return true;
+    } finally {
+      setBusy(false);
+    }
   }
 
-  function parseOptionList(raw: string): DatabaseSelectOption[] {
+  function parseOptionList(
+    raw: string,
+  ): { ok: true; options: DatabaseSelectOption[] } | { ok: false; error: string } {
     const seen = new Set<string>();
     const out: DatabaseSelectOption[] = [];
     for (const part of raw.split(",")) {
       const value = part.trim();
-      if (!value || seen.has(value)) continue;
+      if (!value) continue;
+      if (!validatePropertyOptionValue(value)) {
+        return { ok: false, error: t("database.optionValueInvalid", { max: MAX_OPTION_VALUE }) };
+      }
+      if (seen.has(value)) {
+        return { ok: false, error: t("database.optionDuplicate") };
+      }
+      if (out.length >= MAX_SELECT_OPTIONS) {
+        return { ok: false, error: t("database.errors.optionLimitExceeded") };
+      }
       seen.add(value);
       out.push({ value, color: OPTION_COLORS[out.length % OPTION_COLORS.length] });
     }
-    return out;
+    return { ok: true, options: out };
+  }
+
+  async function addGlobalDefinition(def: WorkspacePropertyDefinition) {
+    if (busy || draftProps.some((p) => p.id === def.id)) return;
+    const local: DatabaseProperty = { id: def.id, name: def.name, type: def.type };
+    if (def.options) local.options = def.options.map((option) => ({ ...option }));
+    await save([...draftProps, local]);
   }
 
   async function addProperty(e: React.FormEvent) {
@@ -1346,10 +1849,23 @@ function PropertyManagerDialog({
       setError(t("database.propertyNameRequired"));
       return;
     }
-    const id = nextPropertyId(name, draftProps);
+    if (!validatePropertyName(name)) {
+      setError(t("database.propertyNameInvalid", { max: MAX_PROPERTY_NAME }));
+      return;
+    }
+    const existingIds = new Set<string>([
+      ...draftProps.map((p) => p.id),
+      ...globalDefsRef.current.map((d) => d.id),
+    ]);
+    const id = collisionFreePropertyId(name, existingIds).id;
     const prop: DatabaseProperty = { id, name, type: newType };
     if (newType === "select" || newType === "multi_select") {
-      prop.options = parseOptionList(newOptions);
+      const parsed = parseOptionList(newOptions);
+      if (!parsed.ok) {
+        setError(parsed.error);
+        return;
+      }
+      prop.options = parsed.options;
     }
     if (await save([...draftProps, prop])) {
       setNewName("");
@@ -1358,10 +1874,14 @@ function PropertyManagerDialog({
   }
 
   async function renameProperty(prop: DatabaseProperty) {
-    const raw = (propNames[prop.id] ?? prop.name).trim();
+    const raw = (propNames.get(prop.id) ?? prop.name).trim();
     if (!raw || raw === prop.name) return;
+    if (!validatePropertyName(raw)) {
+      setError(t("database.propertyNameInvalid", { max: MAX_PROPERTY_NAME }));
+      return;
+    }
     const next = draftProps.map((p) => (p.id === prop.id ? { ...p, name: raw } : p));
-    if (await save(next)) setPropNames((prev) => ({ ...prev, [prop.id]: raw }));
+    if (await save(next)) setPropNames((prev) => mapWith(prev, prop.id, raw));
   }
 
   async function moveProperty(index: number, delta: number) {
@@ -1384,48 +1904,78 @@ function PropertyManagerDialog({
     if (target < 0 || target >= options.length) return;
     const [item] = options.splice(index, 1);
     options.splice(target, 0, item);
-    const next = draftProps.map((p) => (p.id === prop.id ? { ...p, options } : p));
-    await save(next);
+    if (busy) return;
+    const updated = await saveCatalogOptions(prop, options);
+    if (!updated) return;
+    onNotify(t("database.propertySavedToast"));
   }
 
   async function applyOption(prop: DatabaseProperty, index: number) {
     const options = [...(prop.options || [])];
     const current = options[index];
     const editKey = `${prop.id}:${current.value}`;
-    const nextValue = (optionEdits[editKey] ?? current.value).trim();
-    const nextColor = optionColors[editKey] ?? current.color;
+    const nextValue = (optionEdits.get(editKey) ?? current.value).trim();
+    const nextColor = optionColors.get(editKey) ?? current.color;
     if (!nextValue) {
       setError(t("database.optionValueRequired"));
+      return;
+    }
+    if (!validatePropertyOptionValue(nextValue)) {
+      setError(t("database.optionValueInvalid", { max: MAX_OPTION_VALUE }));
       return;
     }
     if (nextValue !== current.value && options.some((o) => o.value === nextValue)) {
       setError(t("database.optionDuplicate"));
       return;
     }
-    options[index] = { value: nextValue, color: nextColor };
-    const next = draftProps.map((p) => (p.id === prop.id ? { ...p, options } : p));
-    const remaps =
-      nextValue !== current.value ? { [prop.id]: { [current.value]: nextValue } } : undefined;
+    if (nextValue === current.value && nextColor === current.color) {
+      setOptionColors((prev) => mapWithout(prev, editKey));
+      return;
+    }
+    if (busy) return;
+    setNotice(null);
+    if (nextValue === current.value) {
+      // Recolor existing catalog options through the versioned catalog endpoint.
+      const recolor = options.map((o, i) =>
+        i === index ? { value: o.value, color: nextColor } : o,
+      );
+      const updated = await saveCatalogOptions(prop, recolor);
+      if (!updated) return;
+      setOptionColors((prev) => mapWithout(prev, editKey));
+      onNotify(t("database.propertySavedToast"));
+      return;
+    }
+    // Renaming an option remaps stored values through the database schema update.
+    if (nextColor !== current.color) {
+      const recolor = options.map((o, i) =>
+        i === index ? { value: o.value, color: nextColor } : o,
+      );
+      const updated = await saveCatalogOptions(prop, recolor);
+      if (!updated) return;
+    }
+    const latestOptions = draftPropsRef.current.find((p) => p.id === prop.id)?.options ?? options;
+    const nextOptions = latestOptions.map((o, i) =>
+      i === index ? { value: nextValue, color: nextColor } : o,
+    );
+    const next = draftPropsRef.current.map((p) =>
+      p.id === prop.id ? { ...p, options: nextOptions } : p,
+    );
+    const remaps = { [prop.id]: { [current.value]: nextValue } };
     if (await save(next, remaps)) {
-      setOptionEdits((prev) => {
-        const copy = { ...prev };
-        delete copy[editKey];
-        delete copy[`${prop.id}:${nextValue}`];
-        return copy;
-      });
-      setOptionColors((prev) => {
-        const copy = { ...prev };
-        delete copy[editKey];
-        return copy;
-      });
+      setOptionEdits((prev) => mapWithout(mapWithout(prev, editKey), `${prop.id}:${nextValue}`));
+      setOptionColors((prev) => mapWithout(prev, editKey));
     }
   }
 
   async function addOption(prop: DatabaseProperty) {
     if (optionIme.composing.current || busy) return;
-    const value = (optionNewValue[prop.id] ?? "").trim();
+    const value = (optionNewValue.get(prop.id) ?? "").trim();
     if (!value) {
       setError(t("database.optionValueRequired"));
+      return;
+    }
+    if (!validatePropertyOptionValue(value)) {
+      setError(t("database.optionValueInvalid", { max: MAX_OPTION_VALUE }));
       return;
     }
     const options = [...(prop.options || [])];
@@ -1433,18 +1983,22 @@ function PropertyManagerDialog({
       setError(t("database.optionDuplicate"));
       return;
     }
-    options.push({ value, color: optionNewColor[prop.id] ?? "gray" });
-    const next = draftProps.map((p) => (p.id === prop.id ? { ...p, options } : p));
+    if (options.length >= MAX_SELECT_OPTIONS) {
+      setError(t("database.errors.optionLimitExceeded"));
+      return;
+    }
+    options.push({ value, color: optionNewColor.get(prop.id) ?? "gray" });
+    const next = draftPropsRef.current.map((p) => (p.id === prop.id ? { ...p, options } : p));
     if (await save(next)) {
-      setOptionNewValue((prev) => ({ ...prev, [prop.id]: "" }));
+      setOptionNewValue((prev) => mapWith(prev, prop.id, ""));
     }
   }
 
   async function confirmRemoveOption(prop: DatabaseProperty, value: string) {
     const options = [...(prop.options || [])].filter((o) => o.value !== value);
-    const target = removeTarget[`${prop.id}:${value}`] ?? "__clear__";
+    const target = removeTarget.get(`${prop.id}:${value}`) ?? "__clear__";
     const remapTarget = target === "__clear__" ? null : target;
-    const next = draftProps.map((p) => (p.id === prop.id ? { ...p, options } : p));
+    const next = draftPropsRef.current.map((p) => (p.id === prop.id ? { ...p, options } : p));
     if (await save(next, { [prop.id]: { [value]: remapTarget } })) {
       setRemovingOption(null);
     }
@@ -1464,10 +2018,28 @@ function PropertyManagerDialog({
               {error}
             </div>
           )}
+          {conflictVisible && (
+            <div className="db-prop-error db-prop-conflict" role="alert">
+              <span>{conflictMessage}</span>{" "}
+              <button
+                type="button"
+                className="btn line"
+                disabled={busy}
+                onClick={() => void reloadManagerSnapshot()}
+              >
+                {t("database.reload")}
+              </button>
+            </div>
+          )}
+          {notice && (
+            <div className="db-prop-notice" role="status" aria-live="polite">
+              {notice}
+            </div>
+          )}
           <div className="db-prop-list">
             {draftProps.map((prop, index) => {
               const typeLabel = t(`database.propTypes.${prop.type}`);
-              const renameValue = propNames[prop.id] ?? prop.name;
+              const renameValue = propNames.get(prop.id) ?? prop.name;
               return (
                 <section key={prop.id} className="db-prop-row" data-prop-id={prop.id}>
                   <div className="db-prop-row-head">
@@ -1478,7 +2050,7 @@ function PropertyManagerDialog({
                         aria-label={t("database.propertyNameLabel")}
                         value={renameValue}
                         onChange={(e) =>
-                          setPropNames((prev) => ({ ...prev, [prop.id]: e.target.value }))
+                          setPropNames((prev) => mapWith(prev, prop.id, e.target.value))
                         }
                         onCompositionStart={nameIme.onCompositionStart}
                         onCompositionEnd={nameIme.onCompositionEnd}
@@ -1568,8 +2140,8 @@ function PropertyManagerDialog({
                     <div className="db-option-manager">
                       {(prop.options || []).map((option, optIndex) => {
                         const editKey = `${prop.id}:${option.value}`;
-                        const editValue = optionEdits[editKey] ?? option.value;
-                        const editColor = optionColors[editKey] ?? option.color;
+                        const editValue = optionEdits.get(editKey) ?? option.value;
+                        const editColor = optionColors.get(editKey) ?? option.color;
                         const isRemoving =
                           removingOption?.propId === prop.id &&
                           removingOption.value === option.value;
@@ -1583,7 +2155,7 @@ function PropertyManagerDialog({
                               aria-label={t("database.optionValueLabel")}
                               value={editValue}
                               onChange={(e) =>
-                                setOptionEdits((prev) => ({ ...prev, [editKey]: e.target.value }))
+                                setOptionEdits((prev) => mapWith(prev, editKey, e.target.value))
                               }
                               onCompositionStart={optionIme.onCompositionStart}
                               onCompositionEnd={optionIme.onCompositionEnd}
@@ -1599,14 +2171,13 @@ function PropertyManagerDialog({
                               }}
                             />
                             <select
-                              className="field db-color-select"
+                              className="field db-option-color-select"
                               aria-label={t("database.optionColorLabel")}
                               value={editColor}
                               onChange={(e) =>
-                                setOptionColors((prev) => ({
-                                  ...prev,
-                                  [editKey]: e.target.value as DatabaseOptionColor,
-                                }))
+                                setOptionColors((prev) =>
+                                  mapWith(prev, editKey, e.target.value as DatabaseOptionColor),
+                                )
                               }
                             >
                               {OPTION_COLORS.map((color) => (
@@ -1661,12 +2232,11 @@ function PropertyManagerDialog({
                                   <select
                                     className="field"
                                     aria-label={t("database.removeOptionTarget")}
-                                    value={removeTarget[editKey] ?? "__clear__"}
+                                    value={removeTarget.get(editKey) ?? "__clear__"}
                                     onChange={(e) =>
-                                      setRemoveTarget((prev) => ({
-                                        ...prev,
-                                        [editKey]: e.target.value,
-                                      }))
+                                      setRemoveTarget((prev) =>
+                                        mapWith(prev, editKey, e.target.value),
+                                      )
                                     }
                                   >
                                     <option value="__clear__">{t("database.clearValue")}</option>
@@ -1704,9 +2274,9 @@ function PropertyManagerDialog({
                           className="field"
                           aria-label={t("database.optionAddPlaceholder")}
                           placeholder={t("database.optionAddPlaceholder")}
-                          value={optionNewValue[prop.id] ?? ""}
+                          value={optionNewValue.get(prop.id) ?? ""}
                           onChange={(e) =>
-                            setOptionNewValue((prev) => ({ ...prev, [prop.id]: e.target.value }))
+                            setOptionNewValue((prev) => mapWith(prev, prop.id, e.target.value))
                           }
                           onCompositionStart={optionIme.onCompositionStart}
                           onCompositionEnd={optionIme.onCompositionEnd}
@@ -1724,12 +2294,11 @@ function PropertyManagerDialog({
                         <select
                           className="field"
                           aria-label={t("database.optionColorLabel")}
-                          value={optionNewColor[prop.id] ?? "gray"}
+                          value={optionNewColor.get(prop.id) ?? "gray"}
                           onChange={(e) =>
-                            setOptionNewColor((prev) => ({
-                              ...prev,
-                              [prop.id]: e.target.value as DatabaseOptionColor,
-                            }))
+                            setOptionNewColor((prev) =>
+                              mapWith(prev, prop.id, e.target.value as DatabaseOptionColor),
+                            )
                           }
                         >
                           {OPTION_COLORS.map((color) => (
@@ -1753,12 +2322,36 @@ function PropertyManagerDialog({
               );
             })}
           </div>
+          {globalDefs.some((g) => !draftProps.some((p) => p.id === g.id)) && (
+            <div className="db-global-props">
+              <h3>{t("database.globalProperties")}</h3>
+              <p className="db-global-props-hint">{t("database.globalPropertiesHint")}</p>
+              <div className="db-global-props-list">
+                {globalDefs
+                  .filter((g) => !draftProps.some((p) => p.id === g.id))
+                  .map((def) => (
+                    <button
+                      key={def.id}
+                      type="button"
+                      className="btn line db-global-add"
+                      disabled={busy}
+                      aria-label={`${t("database.addGlobalProperty")}: ${def.name}`}
+                      onClick={() => void addGlobalDefinition(def)}
+                    >
+                      <span>{def.name}</span>
+                      <span className="np-type-badge">{t(`database.propTypes.${def.type}`)}</span>
+                    </button>
+                  ))}
+              </div>
+            </div>
+          )}
           <form className="db-add-prop-form" onSubmit={addProperty}>
             <h3>{t("database.addProperty")}</h3>
             <div className="db-add-prop-fields">
               <input
                 className="field"
                 aria-label={t("database.propertyNameLabel")}
+                maxLength={MAX_PROPERTY_NAME}
                 placeholder={t("database.propertyNamePlaceholder")}
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
@@ -1882,7 +2475,7 @@ export type RowPageOrigin = {
 
 type ConfirmRequest =
   | { kind: "deleteDatabase" }
-  | { kind: "deleteRow"; rowId: string }
+  | { kind: "deleteRow"; rowId: string; linked: boolean }
   | { kind: "deleteView"; viewId: string };
 
 type BoardColumn = {
@@ -1899,6 +2492,578 @@ type ViewDialogState =
   | { mode: "rename"; viewId: string; name: string }
   | { mode: "duplicate"; viewId: string; name: string }
   | null;
+
+function dedupeCandidates(items: AttachCandidate[]): AttachCandidate[] {
+  const seen = new Set<string>();
+  const out: AttachCandidate[] = [];
+  for (const item of items) {
+    if (!item || typeof item.id !== "string" || seen.has(item.id)) continue;
+    seen.add(item.id);
+    out.push(item);
+  }
+  return out;
+}
+
+function LinkDocumentsDialog({
+  open,
+  onOpenChange,
+  api,
+  databaseId,
+  onAttach,
+}: {
+  open: boolean;
+  onOpenChange: (next: boolean) => void;
+  api: WikiClient;
+  databaseId: string;
+  onAttach: (noteIds: string[]) => Promise<{
+    ok: boolean;
+    status?: number;
+    message?: string;
+    response?: AttachNotesResponse;
+  }>;
+}) {
+  const { t } = useTranslation();
+  const [searchInput, setSearchInput] = useState("");
+  const [query, setQuery] = useState("");
+  const [items, setItems] = useState<AttachCandidate[]>([]);
+  const [nextCursor, setNextCursor] = useState<string | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [selected, setSelected] = useState<Map<string, AttachCandidate>>(() => new Map());
+  const [capNotice, setCapNotice] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [composing, setComposing] = useState(false);
+  const composingRef = useRef(false);
+  const seqRef = useRef(0);
+  const sessionRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const selectedRef = useRef<Map<string, AttachCandidate>>(new Map());
+  const itemsRef = useRef<AttachCandidate[]>([]);
+  const queryRef = useRef(query);
+  const openRef = useRef(open);
+  const busyRef = useRef(busy);
+  const refreshCandidatesRef = useRef<() => Promise<void>>(async () => {});
+  selectedRef.current = selected;
+  queryRef.current = query;
+  openRef.current = open;
+  busyRef.current = busy;
+
+  function updateSelected(next: Map<string, AttachCandidate>) {
+    selectedRef.current = next;
+    setSelected(next);
+  }
+  function reconcileSelected(
+    prev: Map<string, AttachCandidate>,
+    incoming: AttachCandidate[],
+    removedIds?: Set<string>,
+  ): Map<string, AttachCandidate> {
+    let changed = false;
+    const next = new Map(prev);
+    for (const item of incoming) {
+      const current = next.get(item.id);
+      if (!current) continue;
+      if (item.already_linked) {
+        next.delete(item.id);
+        changed = true;
+      } else if (
+        current.title !== item.title ||
+        current.icon !== item.icon ||
+        current.already_linked !== item.already_linked
+      ) {
+        next.set(item.id, item);
+        changed = true;
+      }
+    }
+    if (removedIds) {
+      for (const id of removedIds) {
+        if (next.delete(id)) changed = true;
+      }
+    }
+    return changed ? next : prev;
+  }
+  function removeSelectedCandidate(id: string) {
+    const current = selectedRef.current;
+    if (!current.has(id)) return;
+    const next = new Map(current);
+    next.delete(id);
+    updateSelected(next);
+  }
+  function updateSelectedCandidate(id: string, item: AttachCandidate) {
+    const current = selectedRef.current;
+    if (!current.has(id)) return;
+    const next = new Map(current);
+    next.set(id, item);
+    updateSelected(next);
+  }
+  function clearCandidatesAndSelection() {
+    itemsRef.current = [];
+    setItems([]);
+    setNextCursor(null);
+    setHasMore(false);
+    updateSelected(new Map());
+  }
+  async function verifySelectedOutsideVisible(
+    visibleItems: AttachCandidate[],
+    controller: AbortController,
+    seq: number,
+  ): Promise<void> {
+    const visibleIds = new Set(visibleItems.map((item) => item.id));
+    const targetIds = [...selectedRef.current.keys()].filter((id) => !visibleIds.has(id));
+    for (let offset = 0; offset < targetIds.length; offset += MAX_ATTACH_SELECTION) {
+      if (controller.signal.aborted || seq !== seqRef.current || !openRef.current) return;
+      const chunk = targetIds.slice(offset, offset + MAX_ATTACH_SELECTION);
+      // Revalidate checked IDs directly in bounded batches instead of trusting
+      // a substring search page, preserving renamed/colliding valid selections.
+      const path = `/databases/${databaseId}/attach-candidates?ids=${chunk
+        .map((id) => encodeURIComponent(id))
+        .join(",")}`;
+      try {
+        const res = await api<AttachCandidatesResponse>(path, { signal: controller.signal });
+        if (controller.signal.aborted || seq !== seqRef.current || !openRef.current) return;
+        const returned = dedupeCandidates(Array.isArray(res?.items) ? res.items : []);
+        const byId = new Map(returned.map((item) => [item.id, item]));
+        for (const id of chunk) {
+          if (!selectedRef.current.has(id)) continue;
+          const match = byId.get(id);
+          if (!match || match.already_linked) {
+            removeSelectedCandidate(id);
+            continue;
+          }
+          const current = selectedRef.current.get(id);
+          if (
+            current &&
+            (match.title !== current.title ||
+              match.icon !== current.icon ||
+              match.already_linked !== current.already_linked)
+          ) {
+            updateSelectedCandidate(id, match);
+          }
+        }
+      } catch (err) {
+        if (controller.signal.aborted || seq !== seqRef.current) return;
+        if ((err as { name?: string })?.name === "AbortError") return;
+        const status = errorStatus(err);
+        if (status === 403 || status === 404) {
+          clearCandidatesAndSelection();
+          return;
+        }
+        // Recoverable errors keep the selection for retry.
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!open) {
+      sessionRef.current += 1;
+      abortRef.current?.abort();
+      loadMoreAbortRef.current?.abort();
+      seqRef.current += 1;
+      return;
+    }
+    sessionRef.current += 1;
+    seqRef.current += 1;
+    setSearchInput("");
+    setQuery("");
+    itemsRef.current = [];
+    setItems([]);
+    setNextCursor(null);
+    setHasMore(false);
+    setLoading(false);
+    setLoadingMore(false);
+    setLoadError(null);
+    updateSelected(new Map());
+    setCapNotice(null);
+    setError(null);
+    setBusy(false);
+    setComposing(false);
+    composingRef.current = false;
+  }, [open]);
+
+  useEffect(() => {
+    if (!open || composing) return;
+    const handle = window.setTimeout(() => {
+      setQuery(searchInput.trim());
+    }, 220);
+    return () => window.clearTimeout(handle);
+  }, [open, searchInput, composing]);
+
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    abortRef.current?.abort();
+    loadMoreAbortRef.current?.abort();
+    abortRef.current = controller;
+    const seq = ++seqRef.current;
+    setLoading(true);
+    setLoadingMore(false);
+    setLoadError(null);
+    const path = `/databases/${databaseId}/attach-candidates?q=${encodeURIComponent(query)}&limit=50`;
+    api<AttachCandidatesResponse>(path, { signal: controller.signal })
+      .then((res) => {
+        if (controller.signal.aborted || seq !== seqRef.current) return;
+        const incoming = dedupeCandidates(Array.isArray(res?.items) ? res.items : []);
+        itemsRef.current = incoming;
+        setItems(incoming);
+        setNextCursor(res?.next_cursor ?? null);
+        setHasMore(Boolean(res?.has_more));
+        updateSelected(reconcileSelected(selectedRef.current, incoming));
+        setLoading(false);
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted || seq !== seqRef.current) return;
+        if ((err as { name?: string })?.name === "AbortError") return;
+        const status = errorStatus(err);
+        if (status === 403 || status === 404) updateSelected(new Map());
+        setLoadError(errorMessage(err, (k) => t(k)) || t("database.linkDocumentsLoadFailed"));
+        itemsRef.current = [];
+        setItems([]);
+        setNextCursor(null);
+        setHasMore(false);
+        setLoading(false);
+      });
+    return () => {
+      controller.abort();
+      loadMoreAbortRef.current?.abort();
+    };
+  }, [open, query, databaseId, api, t]);
+
+  async function refreshCandidates() {
+    if (!openRef.current || composingRef.current || busyRef.current) return;
+    const seq = ++seqRef.current;
+    abortRef.current?.abort();
+    loadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setLoading(false);
+    setLoadingMore(false);
+    setLoadError(null);
+    const previousItems = itemsRef.current;
+    const targetCount = Math.max(50, previousItems.length);
+    const term = queryRef.current;
+    const fetched: AttachCandidate[] = [];
+    const seen = new Set<string>();
+    let cursor: string | null = null;
+    const apply = async (nextCursorValue: string | null, more: boolean): Promise<void> => {
+      itemsRef.current = fetched;
+      setItems(fetched);
+      setNextCursor(nextCursorValue);
+      setHasMore(more);
+      updateSelected(reconcileSelected(selectedRef.current, fetched));
+      await verifySelectedOutsideVisible(fetched, controller, seq);
+    };
+    try {
+      while (true) {
+        const path: string = `/databases/${databaseId}/attach-candidates?q=${encodeURIComponent(term)}&limit=50${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ""}`;
+        const res: AttachCandidatesResponse = await api<AttachCandidatesResponse>(path, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || seq !== seqRef.current || !openRef.current) return;
+        const pageItems = dedupeCandidates(Array.isArray(res?.items) ? res.items : []);
+        for (const item of pageItems) {
+          if (seen.has(item.id)) continue;
+          seen.add(item.id);
+          fetched.push(item);
+        }
+        const more = Boolean(res?.has_more) && typeof res?.next_cursor === "string";
+        if (!more) {
+          await apply(null, false);
+          return;
+        }
+        if (fetched.length >= targetCount) {
+          await apply(res?.next_cursor ?? null, true);
+          return;
+        }
+        cursor = res?.next_cursor ?? null;
+        if (!cursor) {
+          await apply(null, false);
+          return;
+        }
+      }
+    } catch (err) {
+      if (controller.signal.aborted || seq !== seqRef.current) return;
+      if ((err as { name?: string })?.name === "AbortError") return;
+      const status = errorStatus(err);
+      if (status === 403 || status === 404) {
+        clearCandidatesAndSelection();
+      }
+      setLoadError(errorMessage(err, (k) => t(k)) || t("database.linkDocumentsLoadFailed"));
+    }
+  }
+  refreshCandidatesRef.current = refreshCandidates;
+
+  useEffect(() => {
+    if (!open) return;
+    const onFocus = () => {
+      if (document.visibilityState === "hidden") return;
+      void refreshCandidatesRef.current();
+    };
+    const onOnline = () => void refreshCandidatesRef.current();
+    window.addEventListener("focus", onFocus);
+    window.addEventListener("online", onOnline);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      window.removeEventListener("online", onOnline);
+    };
+  }, [open]);
+
+  async function loadMore() {
+    if (!hasMore || !nextCursor || loadingMore || loading || busy) return;
+    const seq = seqRef.current;
+    loadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
+    setLoadingMore(true);
+    setLoadError(null);
+    try {
+      const res = await api<AttachCandidatesResponse>(
+        `/databases/${databaseId}/attach-candidates?q=${encodeURIComponent(query)}&limit=50&cursor=${encodeURIComponent(nextCursor)}`,
+        { signal: controller.signal },
+      );
+      if (controller.signal.aborted || seq !== seqRef.current) return;
+      const incoming = dedupeCandidates(Array.isArray(res?.items) ? res.items : []);
+      const prevItems = itemsRef.current;
+      const seen = new Set(prevItems.map((item) => item.id));
+      const merged = [...prevItems, ...incoming.filter((item) => !seen.has(item.id))];
+      itemsRef.current = merged;
+      setItems(merged);
+      setNextCursor(res?.next_cursor ?? null);
+      setHasMore(Boolean(res?.has_more));
+      updateSelected(reconcileSelected(selectedRef.current, incoming));
+    } catch (err) {
+      if (controller.signal.aborted || seq !== seqRef.current) return;
+      if ((err as { name?: string })?.name === "AbortError") return;
+      const status = errorStatus(err);
+      if (status === 403 || status === 404) {
+        // Permission loss invalidates the displayed page and any stale selections.
+        clearCandidatesAndSelection();
+      }
+      setLoadError(errorMessage(err, (k) => t(k)) || t("database.linkDocumentsLoadFailed"));
+    } finally {
+      if (seq === seqRef.current) setLoadingMore(false);
+    }
+  }
+
+  function toggleCandidate(candidate: AttachCandidate) {
+    if (candidate.already_linked || busy) return;
+    const current = selectedRef.current;
+    if (current.has(candidate.id)) {
+      const next = new Map(current);
+      next.delete(candidate.id);
+      updateSelected(next);
+      setCapNotice(null);
+      return;
+    }
+    if (current.size >= MAX_ATTACH_SELECTION) {
+      setCapNotice(t("database.linkDocumentsLimit", { max: MAX_ATTACH_SELECTION }));
+      return;
+    }
+    const next = new Map(current);
+    next.set(candidate.id, candidate);
+    updateSelected(next);
+    setCapNotice(null);
+    setError(null);
+  }
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (composingRef.current || busy) return;
+    if (selectedRef.current.size === 0) {
+      setError(t("database.linkDocumentsSelectHint"));
+      return;
+    }
+    const session = sessionRef.current;
+    setBusy(true);
+    setError(null);
+    setCapNotice(null);
+    const submitted = new Set(selectedRef.current.keys());
+    try {
+      const res = await onAttach([...submitted]);
+      if (session !== sessionRef.current || !openRef.current) return;
+      if (res.ok) {
+        const response = res.response;
+        const attachedIds = new Set(
+          (response?.attached ?? [])
+            .map((row) => row.note_id)
+            .filter((id): id is string => typeof id === "string" && id.length > 0),
+        );
+        const alreadyIds = new Set(response?.already_attached ?? []);
+        const completed = new Set<string>(response ? [...attachedIds, ...alreadyIds] : submitted);
+        for (const id of submitted) {
+          if (!response) completed.add(id);
+        }
+        const next = new Map(selectedRef.current);
+        for (const id of completed) next.delete(id);
+        updateSelected(next);
+        const nextItems = itemsRef.current.map((item) =>
+          completed.has(item.id) || attachedIds.has(item.id) || alreadyIds.has(item.id)
+            ? { ...item, already_linked: true }
+            : item,
+        );
+        itemsRef.current = nextItems;
+        setItems(nextItems);
+        if (next.size === 0) onOpenChange(false);
+      } else {
+        setError(res.message || t("errors.requestFailed"));
+      }
+    } catch (err) {
+      if (session !== sessionRef.current || !openRef.current) return;
+      setError(errorMessage(err, (k) => t(k)) || t("errors.requestFailed"));
+    } finally {
+      if (session === sessionRef.current) setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!busy) onOpenChange(next);
+      }}
+    >
+      <Dialog.Portal>
+        <Dialog.Overlay className="radix-overlay" />
+        <Dialog.Content
+          className="radix-content dlg db-link-docs-dlg"
+          onEscapeKeyDown={(e) => {
+            if (composingRef.current) e.preventDefault();
+          }}
+        >
+          <header className="share-modal-head">
+            <Dialog.Title>{t("database.linkDocumentsTitle")}</Dialog.Title>
+            <Dialog.Close asChild>
+              <button
+                type="button"
+                className="btn icon"
+                disabled={busy}
+                aria-label={t("common.close")}
+              >
+                <Icon name="x" />
+              </button>
+            </Dialog.Close>
+          </header>
+          <Dialog.Description className="share-sub">
+            {t("database.linkDocumentsDescription")}
+          </Dialog.Description>
+          <form className="db-link-docs-form" onSubmit={(e) => void handleSubmit(e)}>
+            <input
+              type="search"
+              className="field"
+              autoFocus
+              maxLength={240}
+              aria-label={t("database.linkDocumentsSearchPlaceholder")}
+              placeholder={t("database.linkDocumentsSearchPlaceholder")}
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              onCompositionStart={() => {
+                composingRef.current = true;
+                setComposing(true);
+              }}
+              onCompositionEnd={() => {
+                composingRef.current = false;
+                setComposing(false);
+              }}
+            />
+            <div
+              className="db-link-docs-list"
+              role="group"
+              aria-label={t("database.linkDocuments")}
+            >
+              {loading ? (
+                <p className="db-link-docs-empty" role="status" aria-live="polite">
+                  {t("database.linkDocumentsLoading")}
+                </p>
+              ) : items.length === 0 ? (
+                <p className="db-link-docs-empty">{t("database.linkDocumentsEmpty")}</p>
+              ) : (
+                items.map((candidate) => {
+                  const already = candidate.already_linked;
+                  const checked = already || selected.has(candidate.id);
+                  return (
+                    <label
+                      key={candidate.id}
+                      className={"db-link-docs-item" + (already ? " is-linked" : "")}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        disabled={already || busy}
+                        aria-label={candidate.title || t("editor.untitledPlaceholder")}
+                        onChange={() => toggleCandidate(candidate)}
+                      />
+                      <span className="db-link-docs-icon">
+                        <ContentIcon value={candidate.icon || "i:note"} fallback="note" />
+                      </span>
+                      <span className="db-link-docs-title">
+                        {candidate.title || t("editor.untitledPlaceholder")}
+                      </span>
+                      {already && (
+                        <span className="db-link-docs-badge">
+                          {t("database.linkDocumentsAlreadyLinked")}
+                        </span>
+                      )}
+                    </label>
+                  );
+                })
+              )}
+              {hasMore && nextCursor && !loading && (
+                <button
+                  type="button"
+                  className="btn line db-link-docs-more"
+                  disabled={loadingMore || busy}
+                  onClick={() => void loadMore()}
+                >
+                  {loadingMore
+                    ? t("database.linkDocumentsLoading")
+                    : t("database.linkDocumentsLoadMore")}
+                </button>
+              )}
+            </div>
+            <div className="db-link-docs-selection">
+              <span>
+                {t("database.linkDocumentsSelected", {
+                  count: selected.size,
+                  max: MAX_ATTACH_SELECTION,
+                })}
+              </span>
+            </div>
+            {capNotice && (
+              <div className="db-inline-error" role="alert" aria-live="assertive">
+                {capNotice}
+              </div>
+            )}
+            {loadError && (
+              <div className="db-inline-error" role="alert" aria-live="assertive">
+                {loadError}
+              </div>
+            )}
+            {error && (
+              <div className="db-inline-error" role="alert" aria-live="assertive">
+                {error}
+              </div>
+            )}
+            <div className="ws-create-actions">
+              <button
+                type="button"
+                className="btn line"
+                disabled={busy}
+                onClick={() => onOpenChange(false)}
+              >
+                {t("common.cancel")}
+              </button>
+              <button type="submit" className="btn pri" disabled={busy || selected.size === 0}>
+                {t("database.linkDocumentsSubmit", { count: selected.size })}
+              </button>
+            </div>
+          </form>
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
 
 export function DatabaseView({
   api,
@@ -1938,6 +3103,8 @@ export function DatabaseView({
   const { t } = useTranslation();
   const { database } = detail;
   const properties = database.properties;
+  const canonicalPropsRef = useRef<DatabaseProperty[]>(properties);
+  canonicalPropsRef.current = properties;
   const propMap = useMemo(() => new Map(properties.map((p) => [p.id, p])), [properties]);
 
   const [beginQueryRequest] = useState(databaseRequests);
@@ -1985,16 +3152,17 @@ export function DatabaseView({
     () => new Map(),
   );
   const rowQueuesRef = useRef<Map<string, Promise<MutationResult>>>(new Map());
-  const rowAckChainRef = useRef<Map<string, Map<number, number>>>(new Map());
-  const rowAckListenersRef = useRef<Map<string, Set<(fromRev: number, toRev: number) => void>>>(
-    new Map(),
-  );
+  const rowAckChainRef = useRef<Map<string, Map<number, RowAckNotification>>>(new Map());
+  const rowAckTokensRef = useRef<Map<string, Map<number, RowAckToken>>>(new Map());
+  const pendingRefreshRef = useRef(false);
+  const ownContentRevRef = useRef(0);
+  const rowAckListenersRef = useRef<Map<string, Set<(ack: RowAckNotification) => void>>>(new Map());
   const editorQueueCountRef = useRef<Map<string, number>>(new Map());
   const mainRowsRef = useRef<DatabaseRow[]>([]);
   const liveRowsRef = useRef<DatabaseRow[]>([]);
   const undatedRowsRef = useRef<DatabaseRow[]>([]);
   const subscribeRowAck = useCallback(
-    (rowId: string, listener: (fromRev: number, toRev: number) => void): (() => void) => {
+    (rowId: string, listener: (ack: RowAckNotification) => void): (() => void) => {
       let set = rowAckListenersRef.current.get(rowId);
       if (!set) {
         set = new Set();
@@ -2010,19 +3178,68 @@ export function DatabaseView({
     },
     [],
   );
-  function notifyRowAck(rowId: string, fromRev: number, toRev: number) {
+  function notifyRowAck(rowId: string, ack: RowAckNotification) {
     const set = rowAckListenersRef.current.get(rowId);
     if (!set) return;
-    for (const listener of set) listener(fromRev, toRev);
+    for (const listener of set) listener(ack);
+  }
+  function resolveRowAckSnapshot(rowId: string, start: RowRevisionTuple): RowRevisionTuple {
+    let current: RowRevisionTuple = { ...start };
+    const chain = rowAckChainRef.current.get(rowId);
+    if (chain) {
+      const seen = new Set<number>();
+      while (!seen.has(current.rev)) {
+        const edge = chain.get(current.rev);
+        if (!edge) break;
+        // Only follow a local acknowledgment whose input tuple matches the
+        // draft's snapshot, including its content revision. A draft captured
+        // after the operation's detail refresh may already carry the output
+        // content revision with the still-rendered input row tokens.
+        if (edge.from.rev !== current.rev || !sameLinkedSnapshot(current, edge.from)) break;
+        const inputMatches = sameAckSnapshot(current, edge.from);
+        const outputContentMatches =
+          edge.to.contentRev !== undefined && current.contentRev === edge.to.contentRev;
+        if (!inputMatches && !outputContentMatches) break;
+        seen.add(current.rev);
+        current = {
+          rev: edge.to.rev,
+          noteRev: edge.to.noteRev ?? current.noteRev,
+          propertiesRev: edge.to.propertiesRev ?? current.propertiesRev,
+          contentRev: edge.to.contentRev ?? current.contentRev,
+        };
+      }
+    }
+    const token = rowAckTokensRef.current.get(rowId)?.get(current.rev);
+    if (token) {
+      const linkedMatches = sameLinkedSnapshot(current, token.to);
+      const contentInputMatches = (current.contentRev ?? null) === (token.from.contentRev ?? null);
+      const contentOutputMatches =
+        token.to.contentRev !== undefined && current.contentRev === token.to.contentRev;
+      // Supplement only from the operation that produced this draft's revision
+      // and linked snapshot, never from a stale token after a newer render.
+      if (linkedMatches && (contentInputMatches || contentOutputMatches)) {
+        current = {
+          rev: current.rev,
+          noteRev: token.to.noteRev ?? current.noteRev,
+          propertiesRev: token.to.propertiesRev ?? current.propertiesRev,
+          contentRev: token.to.contentRev ?? current.contentRev,
+        };
+      }
+    }
+    return current;
   }
   function walkRowAckChain(rowId: string, baseRev: number): number {
     let rev = baseRev;
     const chain = rowAckChainRef.current.get(rowId);
     if (chain) {
       const seen = new Set<number>();
-      while (chain.has(rev) && !seen.has(rev)) {
+      while (!seen.has(rev)) {
+        const edge = chain.get(rev);
+        if (!edge) break;
+        // Without a draft snapshot only unlinked edges can be followed safely.
+        if (edge.from.noteRev !== undefined || edge.from.propertiesRev !== undefined) break;
         seen.add(rev);
-        rev = chain.get(rev)!;
+        rev = edge.to.rev;
       }
     }
     return rev;
@@ -2087,6 +3304,7 @@ export function DatabaseView({
   const [viewDialog, setViewDialog] = useState<ViewDialogState>(null);
   const [viewDialogError, setViewDialogError] = useState<string | null>(null);
   const [propManagerOpen, setPropManagerOpen] = useState(false);
+  const [linkDocsOpen, setLinkDocsOpen] = useState(false);
 
   const [calYear, setCalYear] = useState(() => parseDateParts(todayLocalDate())!.year);
   const [calMonth, setCalMonth] = useState(() => parseDateParts(todayLocalDate())!.month);
@@ -2105,10 +3323,30 @@ export function DatabaseView({
   });
   const pendingCommits = useRef<Map<string, () => Promise<boolean>>>(new Map());
   const inflightRef = useRef<Set<Promise<unknown>>>(new Set());
+  const syncSenderRef = useRef(newSyncSender());
+  const prevDetailIdsRef = useRef<Set<string>>(new Set(detail.rows.map((row) => row.id)));
+  const refreshFromSyncRef = useRef<() => void>(() => {});
 
-  function mergeRowSnapshot(row: DatabaseRow) {
+  function mergeRowSnapshot(row: DatabaseRow, authoritative = false) {
     const existing = latestRef.current.rows.get(row.id);
-    if (!existing || row.rev >= existing.rev) {
+    if (!existing) {
+      latestRef.current.rows.set(row.id, row);
+      return;
+    }
+    if (row.rev > existing.rev) {
+      latestRef.current.rows.set(row.id, row);
+      return;
+    }
+    if (row.rev < existing.rev) return;
+    const incomingNote = row.note_rev ?? 0;
+    const existingNote = existing.note_rev ?? 0;
+    const incomingProps = row.properties_rev ?? 0;
+    const existingProps = existing.properties_rev ?? 0;
+    if (incomingNote > existingNote || incomingProps > existingProps) {
+      latestRef.current.rows.set(row.id, row);
+      return;
+    }
+    if (authoritative && incomingNote >= existingNote && incomingProps >= existingProps) {
       latestRef.current.rows.set(row.id, row);
     }
   }
@@ -2214,6 +3452,7 @@ export function DatabaseView({
   }, [searchQ, activeViewId, activeView?.date_property_id, filterResetKey]);
 
   function applyFresh(fresh: DatabaseDetail) {
+    canonicalPropsRef.current = fresh.database.properties;
     latestRef.current.rev = Math.max(latestRef.current.rev, fresh.database.rev);
     latestRef.current.content_rev = Math.max(
       latestRef.current.content_rev,
@@ -2226,8 +3465,29 @@ export function DatabaseView({
         fresh.database.content_rev,
       );
     }
-    for (const row of fresh.rows) latestRef.current.rows.set(row.id, row);
+    const incoming = new Set<string>();
+    for (const row of fresh.rows) {
+      incoming.add(row.id);
+      mergeRowSnapshot(row, true);
+    }
+    for (const previousId of prevDetailIdsRef.current) {
+      if (incoming.has(previousId)) continue;
+      if (
+        rowQueuesRef.current.has(previousId) ||
+        (editorQueueCountRef.current.get(previousId) ?? 0) > 0
+      ) {
+        continue;
+      }
+      latestRef.current.rows.delete(previousId);
+      rowAckChainRef.current.delete(previousId);
+      rowAckTokensRef.current.delete(previousId);
+    }
+    prevDetailIdsRef.current = incoming;
   }
+  useEffect(() => {
+    applyFresh(detail);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [detail]);
 
   function dbErrorText(error: unknown): string {
     return translateDbError(
@@ -2277,25 +3537,39 @@ export function DatabaseView({
         const message = dbErrorText(error);
         setSaveState({ state: "rejected", message });
         if (isConflict(error)) handleConflict(error);
-        return { ok: false, status, message };
+        return { ok: false, status, message, code: rawError(error) };
       }
+      let refreshError: unknown = null;
       try {
         const fresh = await onReload(database.id, detail.page);
         if (!fresh) throw new Error(t("database.refreshFailedShort"));
         applyFresh(fresh);
+        ownContentRevRef.current = Math.max(ownContentRevRef.current, fresh.database.content_rev);
       } catch (error) {
-        const message = t("database.refreshFailed", { message: dbErrorText(error) });
+        refreshError = error;
+      }
+      publishWorkspaceSync(
+        { workspaceId, databaseId: database.id, kind: "row" },
+        syncSenderRef.current,
+      );
+      setQueryNonce((n) => n + 1);
+      if (refreshError !== null) {
+        const message = t("database.refreshFailed", { message: dbErrorText(refreshError) });
         setSaveState({ state: "refresh-failed", message });
-        return { ok: true, message };
+        return { ok: true, message, contentRev: latestRef.current.content_rev };
       }
       setSaveState({ state: "saved", message: t("common.saved") });
-      return { ok: true };
+      return { ok: true, contentRev: latestRef.current.content_rev };
     })();
     inflightRef.current.add(operation);
     try {
       return await operation;
     } finally {
       inflightRef.current.delete(operation);
+      if (inflightRef.current.size === 0 && pendingRefreshRef.current) {
+        pendingRefreshRef.current = false;
+        refreshFromSyncRef.current();
+      }
     }
   }
 
@@ -2308,6 +3582,43 @@ export function DatabaseView({
     );
   }
 
+  function captureOriginPreconditions(
+    rowId: string,
+    displayedRev: number,
+    fallbackRow?: DatabaseRow,
+  ): RowPreconditions {
+    const renderedRow =
+      fallbackRow ??
+      undatedRows.find((row) => row.id === rowId) ??
+      queryResult?.rows.find((row) => row.id === rowId) ??
+      detail.rows.find((row) => row.id === rowId);
+    const latest = latestRef.current.rows.get(rowId);
+    const baseRow = renderedRow ?? (latest && latest.rev === displayedRev ? latest : undefined);
+    const effectiveRenderedContentRev = queryResult
+      ? queryResult.content_rev
+      : detail.database.content_rev;
+    const renderedContentRev = Math.max(effectiveRenderedContentRev, ownContentRevRef.current);
+    // A supplied rendered row is authoritative when no local ack chain advanced.
+    // Background detail refreshes must never replace its CAS tokens. A local
+    // acknowledgment only advances the snapshot when its input tuple matches.
+    const resolved = resolveRowAckSnapshot(rowId, {
+      rev: displayedRev,
+      noteRev: baseRow?.note_rev,
+      propertiesRev: baseRow?.properties_rev,
+      contentRev: renderedContentRev,
+    });
+    const source = latest && latest.rev === resolved.rev ? latest : baseRow;
+    return {
+      expectedRev: resolved.rev,
+      expectedDbRev: detail.database.rev,
+      expectedNoteRev: resolved.noteRev ?? baseRow?.note_rev,
+      expectedPropertiesRev: resolved.propertiesRev ?? baseRow?.properties_rev,
+      expectedContentRev: resolved.contentRev ?? renderedContentRev,
+      expectedIcon: source?.icon ?? baseRow?.icon ?? "",
+      expectedCover: source?.cover ?? baseRow?.cover ?? "",
+    };
+  }
+
   function performRowPatch(
     rowId: string,
     patch: Record<string, unknown> & { values?: Record<string, unknown> },
@@ -2317,7 +3628,13 @@ export function DatabaseView({
     const originRow = resolveRow(rowId);
     const originRev = preconditions?.expectedRev ?? originRow?.rev ?? null;
     const originDbRev = preconditions?.expectedDbRev ?? latestRef.current.rev;
-    const originContentRev = latestRef.current.content_rev;
+    const originNoteRev = preconditions?.expectedNoteRev ?? originRow?.note_rev;
+    const originPropsRev = preconditions?.expectedPropertiesRev ?? originRow?.properties_rev;
+    const originContentRev = preconditions?.expectedContentRev ?? latestRef.current.content_rev;
+    const linkedNoteId = originRow?.note_id ?? null;
+    const touchesLinkedMeta =
+      patch.title !== undefined || patch.icon !== undefined || patch.cover !== undefined;
+    const refreshOrigin = { workspaceId, clearEpoch };
     const previous = rowQueuesRef.current.get(rowId);
     const run = (async (): Promise<MutationResult> => {
       const prior = previous ? await previous.catch(() => null) : null;
@@ -2327,20 +3644,36 @@ export function DatabaseView({
         return { ok: false, status: 404, message: t("database.errors.rowNotFound") };
       }
       // Advance queued edits strictly through successful same-row local
-      // acknowledgments, never through concurrently reloaded snapshots.
-      let expectedRev =
-        preconditions !== undefined
-          ? preconditions.expectedRev
-          : prior !== null
-            ? prior.ok && typeof prior.rowRev === "number"
-              ? prior.rowRev
-              : originRev
-            : canAdvance
-              ? (currentRow?.rev ?? originRev)
-              : originRev;
-      if (typeof expectedRev === "number") {
-        expectedRev = walkRowAckChain(rowId, expectedRev);
+      // acknowledgments whose input snapshot matches this draft's snapshot.
+      let startRev: number;
+      let startNoteRev = originNoteRev;
+      let startPropsRev = originPropsRev;
+      let startContentRev = originContentRev;
+      if (preconditions !== undefined) {
+        startRev = preconditions.expectedRev;
+      } else if (prior !== null) {
+        if (prior.ok && typeof prior.rowRev === "number") {
+          startRev = prior.rowRev;
+          startNoteRev = prior.noteRev ?? originNoteRev;
+          startPropsRev = prior.propertiesRev ?? originPropsRev;
+          startContentRev = prior.contentRev ?? originContentRev;
+        } else {
+          startRev = originRev ?? currentRow?.rev ?? 0;
+        }
+      } else if (canAdvance) {
+        startRev = currentRow?.rev ?? originRev ?? 0;
+        startNoteRev = currentRow?.note_rev ?? originNoteRev;
+        startPropsRev = currentRow?.properties_rev ?? originPropsRev;
+      } else {
+        startRev = originRev ?? currentRow?.rev ?? 0;
       }
+      const resolved = resolveRowAckSnapshot(rowId, {
+        rev: startRev,
+        noteRev: startNoteRev,
+        propertiesRev: startPropsRev,
+        contentRev: startContentRev,
+      });
+      const expectedRev = resolved.rev;
       const expectedDbRev =
         preconditions !== undefined
           ? preconditions.expectedDbRev
@@ -2349,30 +3682,59 @@ export function DatabaseView({
             : canAdvance
               ? latestRef.current.rev
               : originDbRev;
+      const expectedNoteRev = resolved.noteRev;
+      const expectedPropsRev = resolved.propertiesRev;
+      const expectedContentRev = resolved.contentRev;
       const body: Record<string, unknown> = {
         ...patch,
         expected_rev: expectedRev,
         expected_db_rev: expectedDbRev,
       };
+      if (typeof expectedNoteRev === "number") {
+        body.expected_note_rev = expectedNoteRev;
+      } else if (linkedNoteId && patch.title !== undefined) {
+        body.expected_note_rev = 1;
+      }
+      if (typeof expectedPropsRev === "number") {
+        body.expected_properties_rev = expectedPropsRev;
+      } else if (linkedNoteId && patch.values !== undefined) {
+        body.expected_properties_rev = 0;
+      }
       if (move) {
         body.before_row_id = move.beforeRowId;
-        body.expected_content_rev = canAdvance ? latestRef.current.content_rev : originContentRev;
+      }
+      if (move || (patch.title !== undefined && linkedNoteId)) {
+        body.expected_content_rev = expectedContentRev;
       }
       let ackRowRev: number | undefined;
+      let ackNoteRev: number | undefined;
+      let ackPropsRev: number | undefined;
+      const ackEdges: RowAckNotification[] = [];
+      const sentFrom: RowRevisionTuple = {
+        rev: expectedRev,
+        noteRev: expectedNoteRev,
+        propertiesRev: expectedPropsRev,
+        contentRev: expectedContentRev,
+      };
       const res = await runMutation(async () => {
         const updated = await api<DatabaseRow>(`/databases/${database.id}/rows/${rowId}`, {
           method: "PUT",
           body,
         });
         if (updated?.id) {
-          latestRef.current.rows.set(updated.id, updated);
+          mergeRowSnapshot(updated, true);
           ackRowRev = updated.rev;
+          ackNoteRev = updated.note_rev;
+          ackPropsRev = updated.properties_rev;
           const values = patch.values;
           if (values) {
             setAcknowledgedCells((prev) => {
               const next = new Map(prev);
               for (const propId of Object.keys(values)) {
-                next.set(`${rowId}:${propId}`, { rev: updated.rev, value: updated.values[propId] });
+                next.set(`${rowId}:${propId}`, {
+                  rev: updated.rev,
+                  value: ownValue(updated.values, propId),
+                });
               }
               return next;
             });
@@ -2383,15 +3745,54 @@ export function DatabaseView({
               chain = new Map();
               rowAckChainRef.current.set(rowId, chain);
             }
-            chain.set(expectedRev, updated.rev);
-            notifyRowAck(rowId, expectedRev, updated.rev);
+            const edge: RowAckNotification = {
+              from: sentFrom,
+              to: {
+                rev: updated.rev,
+                noteRev: updated.note_rev,
+                propertiesRev: updated.properties_rev,
+              },
+            };
+            chain.set(expectedRev, edge);
+            ackEdges.push(edge);
+            notifyRowAck(rowId, edge);
           }
         }
       });
+      if (res.ok && typeof ackRowRev === "number") {
+        let tokenMap = rowAckTokensRef.current.get(rowId);
+        if (!tokenMap) {
+          tokenMap = new Map();
+          rowAckTokensRef.current.set(rowId, tokenMap);
+        }
+        if (ackEdges.length > 0 && typeof res.contentRev === "number") {
+          ackEdges[0].to.contentRev = res.contentRev;
+        }
+        tokenMap.set(ackRowRev, {
+          from: sentFrom,
+          to: {
+            rev: ackRowRev,
+            noteRev: ackNoteRev,
+            propertiesRev: ackPropsRev,
+            contentRev: res.contentRev,
+          },
+        });
+      }
+      if (
+        res.ok &&
+        touchesLinkedMeta &&
+        (linkedNoteId || currentRow?.note_id) &&
+        isWorkspaceOriginCurrent(refreshOrigin)
+      ) {
+        void onRefreshNotes(refreshOrigin).catch(() => {});
+      }
       return {
         ...res,
         rowRev: ackRowRev,
-        dbRev: typeof expectedDbRev === "number" ? expectedDbRev : undefined,
+        dbRev: typeof expectedDbRev === "number" ? expectedDbRev : res.dbRev,
+        noteRev: ackNoteRev ?? res.noteRev,
+        propertiesRev: ackPropsRev ?? res.propertiesRev,
+        contentRev: res.contentRev ?? expectedContentRev,
       };
     })();
     rowQueuesRef.current.set(rowId, run);
@@ -2439,7 +3840,12 @@ export function DatabaseView({
 
   async function updateMetaValue(row: DatabaseRow, patch: { icon?: string; cover?: string }) {
     if (!canEdit) return;
-    await performRowPatch(row.id, patch);
+    const origin = captureOriginPreconditions(row.id, row.rev, row);
+    const baseline: Record<string, unknown> = { ...patch };
+    if (patch.icon !== undefined) baseline.expected_icon = origin.expectedIcon ?? row.icon ?? "";
+    if (patch.cover !== undefined)
+      baseline.expected_cover = origin.expectedCover ?? row.cover ?? "";
+    await performRowPatch(row.id, baseline, undefined, origin);
   }
 
   async function moveBoardRow(
@@ -2459,18 +3865,14 @@ export function DatabaseView({
     ) {
       return;
     }
-    const raw = displayed.values[boardGroupProp.id];
+    const raw = ownValue(displayed.values, boardGroupProp.id);
     if (boardGroupProp.type === "checkbox") {
       if (colKey === null ? typeof raw !== "boolean" : raw === colKey) return;
     } else if (colKey === null ? raw === undefined || raw === null || raw === "" : raw === colKey) {
       return;
     }
-    await updateCell(
-      row,
-      boardGroupProp,
-      colKey,
-      preconditions ?? { expectedRev: displayed.rev, expectedDbRev: database.rev },
-    );
+    const immediateOrigin = captureOriginPreconditions(row.id, displayed.rev, displayed);
+    await updateCell(row, boardGroupProp, colKey, preconditions ?? immediateOrigin);
   }
 
   async function addRow(
@@ -2506,6 +3908,46 @@ export function DatabaseView({
       }
     }
     return result;
+  }
+
+  async function attachNotes(
+    noteIds: string[],
+  ): Promise<MutationResult & { response?: AttachNotesResponse }> {
+    if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
+    const refreshOrigin = { workspaceId, clearEpoch };
+    let attachedRes: AttachNotesResponse | null = null;
+    const result = await runMutation(async () => {
+      attachedRes = await api<AttachNotesResponse>(`/databases/${database.id}/attach-notes`, {
+        method: "POST",
+        body: {
+          note_ids: noteIds,
+          expected_db_rev: latestRef.current.rev,
+        },
+      });
+      if (attachedRes) {
+        latestRef.current.rev = Math.max(latestRef.current.rev, attachedRes.db_rev);
+        latestRef.current.content_rev = Math.max(
+          latestRef.current.content_rev,
+          attachedRes.content_rev,
+        );
+        for (const row of attachedRes.attached) {
+          mergeRowSnapshot(row, true);
+        }
+      }
+    });
+    const response = attachedRes as AttachNotesResponse | null;
+    if (result.ok && response) {
+      const count = response.attached.length;
+      if (count > 0) {
+        onNotify(t("database.linkDocumentsSuccess", { count }));
+      } else {
+        onNotify(t("database.linkDocumentsAllAlready"));
+      }
+      if (isWorkspaceOriginCurrent(refreshOrigin)) {
+        void onRefreshNotes(refreshOrigin).catch(() => {});
+      }
+    }
+    return { ...result, response: response ?? undefined };
   }
 
   async function duplicateRow(row: DatabaseRow) {
@@ -2715,24 +4157,30 @@ export function DatabaseView({
 
   async function saveProperties(
     nextProps: DatabaseProperty[],
-    optionRemaps?: Record<string, Record<string, string | null>>,
-  ): Promise<MutationResult> {
+    optionRemaps: Record<string, Record<string, string | null>> | undefined,
+    base: PropertySchemaSnapshot,
+  ): Promise<PropertySaveResult> {
     if (!canEdit) return { ok: false, message: t("database.readOnlyNotice") };
     const body: Record<string, unknown> = {
       properties: nextProps,
-      expected_properties: database.properties,
-      expected_rev: latestRef.current.rev,
-      expected_content_rev: latestRef.current.content_rev,
+      expected_properties: base.properties,
+      expected_rev: base.rev,
+      expected_content_rev: base.content_rev,
       lang,
     };
     if (optionRemaps) body.option_remaps = optionRemaps;
+    let savedDatabase: DatabaseSummary | null = null;
     const result = await runMutation(async () => {
-      await api(`/databases/${database.id}`, { method: "PUT", body });
+      const saved = await api<DatabaseSummary>(`/databases/${database.id}`, {
+        method: "PUT",
+        body,
+      });
+      if (saved && typeof saved.id === "string") savedDatabase = saved;
     });
     if (result.ok) {
       setViewsDirty(false);
     }
-    return result;
+    return { ...result, database: savedDatabase ?? undefined };
   }
 
   function updateActiveView(updater: (view: DatabaseViewConfig) => DatabaseViewConfig) {
@@ -2746,6 +4194,45 @@ export function DatabaseView({
     setViews((prev) => prev.map((v) => (v.id === activeView.id ? updater(v) : v)));
     setViewsDirty(true);
   }
+
+  refreshFromSyncRef.current = () => {
+    if (document.visibilityState === "hidden") return;
+    if (inflightRef.current.size > 0) {
+      // Never drop a peer refresh signal that arrives during a local mutation.
+      pendingRefreshRef.current = true;
+      return;
+    }
+    pendingRefreshRef.current = false;
+    void (async () => {
+      try {
+        const fresh = await onReload(database.id, detail.page);
+        if (fresh) applyFresh(fresh);
+      } catch {}
+      setQueryNonce((n) => n + 1);
+    })();
+  };
+  useEffect(() => {
+    const trigger = () => {
+      if (document.visibilityState === "hidden") return;
+      refreshFromSyncRef.current();
+    };
+    const unsubscribe = subscribeWorkspaceSync((msg) => {
+      if (msg.sender === syncSenderRef.current) return;
+      if (msg.workspaceId !== workspaceId) return;
+      // Any peer database/note change in this workspace may affect shared linked
+      // rows in the open database, so refresh rather than filtering by database id.
+      trigger();
+    });
+    window.addEventListener("focus", trigger);
+    window.addEventListener("online", trigger);
+    document.addEventListener("visibilitychange", trigger);
+    return () => {
+      window.removeEventListener("focus", trigger);
+      window.removeEventListener("online", trigger);
+      document.removeEventListener("visibilitychange", trigger);
+      unsubscribe();
+    };
+  }, [workspaceId, database.id, clearEpoch]);
 
   /* ------------------------------ Query effect ----------------------------- */
 
@@ -2864,7 +4351,7 @@ export function DatabaseView({
           if (controller.signal.aborted) return;
           setUndatedRows(res.rows);
           setUndatedHasMore(res.has_more);
-          for (const row of res.rows) latestRef.current.rows.set(row.id, row);
+          for (const row of res.rows) mergeRowSnapshot(row);
           undatedRowsRef.current = res.rows;
           const mainRows = mainRowsRef.current;
           pruneAllRowAckChains(mainRows.length > 0 ? [...mainRows, ...res.rows] : res.rows);
@@ -3105,7 +4592,7 @@ export function DatabaseView({
   const titleErrorMessage = titleErrorFor(inspectorTitle);
 
   const getLinkStatus = (row: DatabaseRow): "available" | "unavailable" | "none" => {
-    const explicit = linkStatus[row.id];
+    const explicit = ownRecordValue(linkStatus, row.id);
     if (explicit) return explicit === "unavailable" ? explicit : "available";
     return row.note_id ? "available" : "none";
   };
@@ -3598,8 +5085,8 @@ export function DatabaseView({
     const totals: DatabaseGroupTotal[] = (queryResult?.group_totals ?? []).map((g) => ({ ...g }));
     // Keep paginated lane totals in step with moves overlaid on this query.
     for (const [index, row] of rowsForBoard.entries()) {
-      const before = snapshots[index].values[boardGroupProp.id] ?? null;
-      const after = row.values[boardGroupProp.id] ?? null;
+      const before = ownValue(snapshots[index].values, boardGroupProp.id) ?? null;
+      const after = ownValue(row.values, boardGroupProp.id) ?? null;
       if (before === after) continue;
       const source = totals.find((g) => g.key === before);
       const target = totals.find((g) => g.key === after);
@@ -3629,7 +5116,7 @@ export function DatabaseView({
       ];
       return columns.map((col) => {
         const items = rowsForBoard.filter((r) => {
-          const v = r.values[boardGroupProp.id];
+          const v = ownValue(r.values, boardGroupProp.id);
           return col.key === null ? typeof v !== "boolean" : v === col.key;
         });
         const total =
@@ -3640,7 +5127,7 @@ export function DatabaseView({
     const optionValues = new Set((boardGroupProp.options || []).map((o) => o.value));
     const unknownKeys = new Set<string>();
     for (const row of rowsForBoard) {
-      const v = row.values[boardGroupProp.id];
+      const v = ownValue(row.values, boardGroupProp.id);
       if (typeof v === "string" && v && !optionValues.has(v)) unknownKeys.add(v);
     }
     for (const total of totals) {
@@ -3653,7 +5140,7 @@ export function DatabaseView({
       label: o.value,
       color: o.color,
       unknown: false,
-      items: rowsForBoard.filter((r) => r.values[boardGroupProp.id] === o.value),
+      items: rowsForBoard.filter((r) => ownValue(r.values, boardGroupProp.id) === o.value),
       total: totals.find((g) => g.key === o.value)?.count ?? 0,
     }));
     columns.push({
@@ -3662,14 +5149,14 @@ export function DatabaseView({
       color: "gray",
       unknown: false,
       items: rowsForBoard.filter((r) => {
-        const v = r.values[boardGroupProp.id];
+        const v = ownValue(r.values, boardGroupProp.id);
         return v === undefined || v === null || v === "";
       }),
       total: totals.find((g) => g.key === null)?.count ?? 0,
     });
     if (unknownKeys.size > 0) {
       const unknownItems = rowsForBoard.filter((r) => {
-        const v = r.values[boardGroupProp.id];
+        const v = ownValue(r.values, boardGroupProp.id);
         return typeof v === "string" && unknownKeys.has(v);
       });
       const unknownTotal = totals
@@ -3691,7 +5178,7 @@ export function DatabaseView({
     const map = new Map<string, DatabaseRow[]>();
     if (!calendarDateProp) return { map, undated: liveRows };
     for (const row of liveRows) {
-      const raw = row.values[calendarDateProp.id];
+      const raw = ownValue(row.values, calendarDateProp.id);
       if (typeof raw === "string" && isValidDateString(raw)) {
         const list = map.get(raw) ?? [];
         list.push(row);
@@ -3739,7 +5226,7 @@ export function DatabaseView({
       onMove: (direction: "up" | "down") => void moveRow(row, direction),
       onDelete: () => {
         setConfirmError(null);
-        setConfirm({ kind: "deleteRow", rowId: row.id });
+        setConfirm({ kind: "deleteRow", rowId: row.id, linked: Boolean(row.note_id) });
       },
     };
   }
@@ -3982,7 +5469,7 @@ export function DatabaseView({
   function renderRowCardProps(row: DatabaseRow, labelled = false) {
     const entries = visibleProps.filter((p) => {
       if (labelled && p.type === "checkbox") return true;
-      const value = row.values[p.id];
+      const value = ownValue(row.values, p.id);
       if (value === undefined || value === null || value === "") return false;
       if (Array.isArray(value) && value.length === 0) return false;
       return true;
@@ -3993,7 +5480,7 @@ export function DatabaseView({
         labelled && boardGroupProp?.type === "checkbox" && p.id === boardGroupProp.id;
       if (labelled && p.type === "checkbox" && canEdit) {
         if (isGroupingCheckbox) {
-          const raw = row.values[p.id];
+          const raw = ownValue(row.values, p.id);
           const isUnset = raw === undefined || raw === null;
           const isChecked = raw === true;
           const busy = conflict !== null || pendingCells.has(`${row.id}:${p.id}`);
@@ -4042,7 +5529,8 @@ export function DatabaseView({
                 pending={pendingCells.has(`${row.id}:${p.id}`)}
                 acknowledgedCell={acknowledgedCells.get(`${row.id}:${p.id}`) ?? null}
                 getOriginRev={walkRowAckChain}
-                getOriginDbRev={() => database.rev}
+                getOriginDbRev={() => latestRef.current.rev}
+                getOriginPreconditions={captureOriginPreconditions}
                 onCommit={updateCell}
                 onQueueDelta={updateEditorQueueCount}
                 onRowAckSubscribe={subscribeRowAck}
@@ -4054,7 +5542,7 @@ export function DatabaseView({
       return (
         <span key={p.id} className="db-card-prop" data-prop={p.id}>
           {labelled && <span className="db-field-caption">{p.name}: </span>}
-          <PropValueDisplay prop={p} value={row.values[p.id]} />
+          <PropValueDisplay prop={p} value={ownValue(row.values, p.id)} />
         </span>
       );
     });
@@ -4246,6 +5734,7 @@ export function DatabaseView({
                   conflictRef.current = null;
                   setConflict(null);
                   rowAckChainRef.current.clear();
+                  rowAckTokensRef.current.clear();
                   viewsBaseRevRef.current = null;
                   setViewsDirty(false);
                   setResetToken((n) => n + 1);
@@ -4277,6 +5766,7 @@ export function DatabaseView({
                   conflictRef.current = null;
                   setConflict(null);
                   rowAckChainRef.current.clear();
+                  rowAckTokensRef.current.clear();
                   viewsBaseRevRef.current = null;
                   setViewsDirty(false);
                   setResetToken((n) => n + 1);
@@ -4422,6 +5912,13 @@ export function DatabaseView({
           </button>
           {canEdit && (
             <>
+              <button
+                type="button"
+                className="btn line db-link-docs-btn"
+                onClick={() => setLinkDocsOpen(true)}
+              >
+                {t("database.linkDocuments")}
+              </button>
               <button
                 type="button"
                 className="btn line db-manage-props-btn"
@@ -4765,7 +6262,7 @@ export function DatabaseView({
                     <col
                       key={pid}
                       style={{
-                        width: `${activeView?.widths[pid] ?? defaultColumnWidth(pid)}px`,
+                        width: `${ownRecordValue(activeView?.widths, pid) ?? defaultColumnWidth(pid)}px`,
                       }}
                     />
                   ))}
@@ -4790,7 +6287,9 @@ export function DatabaseView({
                           {p.name}
                           <ColumnResizer
                             propId={p.id}
-                            width={activeView?.widths[p.id] ?? defaultColumnWidth(p.id)}
+                            width={
+                              ownRecordValue(activeView?.widths, p.id) ?? defaultColumnWidth(p.id)
+                            }
                             label={p.name}
                             onResize={setColumnWidth}
                           />
@@ -4828,7 +6327,8 @@ export function DatabaseView({
                               hasConflict={conflict !== null}
                               resetToken={resetToken}
                               getOriginRev={walkRowAckChain}
-                              getOriginDbRev={() => database.rev}
+                              getOriginDbRev={() => latestRef.current.rev}
+                              getOriginPreconditions={captureOriginPreconditions}
                               onCommit={updateTitle}
                               onQueueDelta={updateEditorQueueCount}
                               onRowAckSubscribe={subscribeRowAck}
@@ -4850,13 +6350,14 @@ export function DatabaseView({
                               pending={pendingCells.has(`${row.id}:${p.id}`)}
                               acknowledgedCell={acknowledgedCells.get(`${row.id}:${p.id}`) ?? null}
                               getOriginRev={walkRowAckChain}
-                              getOriginDbRev={() => database.rev}
+                              getOriginDbRev={() => latestRef.current.rev}
+                              getOriginPreconditions={captureOriginPreconditions}
                               onCommit={updateCell}
                               onQueueDelta={updateEditorQueueCount}
                               onRowAckSubscribe={subscribeRowAck}
                             />
                           ) : (
-                            <PropValueDisplay prop={p} value={row.values[p.id]} />
+                            <PropValueDisplay prop={p} value={ownValue(row.values, p.id)} />
                           )}
                         </td>
                       ))}
@@ -4962,7 +6463,7 @@ export function DatabaseView({
                       </header>
                       <div className="db-board-cards">
                         {col.items.map((row) => {
-                          const groupRaw = row.values[boardGroupProp.id];
+                          const groupRaw = ownValue(row.values, boardGroupProp.id);
                           const currentLane =
                             boardGroupProp.type === "checkbox"
                               ? typeof groupRaw === "boolean"
@@ -5200,8 +6701,51 @@ export function DatabaseView({
         open={propManagerOpen}
         onOpenChange={setPropManagerOpen}
         properties={properties}
+        schemaRev={database.rev}
+        schemaContentRev={database.content_rev}
+        api={api}
         onSave={saveProperties}
+        onReloadSnapshot={async () => {
+          try {
+            const fresh = await onReload(database.id, detail.page);
+            if (fresh) {
+              canonicalPropsRef.current = fresh.database.properties;
+              applyFresh(fresh);
+              return {
+                properties: clonePropertyList(fresh.database.properties),
+                rev: fresh.database.rev,
+                content_rev: fresh.database.content_rev,
+              };
+            }
+          } catch {}
+          return null;
+        }}
+        onCatalogChanged={async () => {
+          try {
+            const fresh = await onReload(database.id, detail.page);
+            if (fresh) {
+              canonicalPropsRef.current = fresh.database.properties;
+              applyFresh(fresh);
+              setQueryNonce((n) => n + 1);
+              return {
+                properties: clonePropertyList(fresh.database.properties),
+                rev: fresh.database.rev,
+                content_rev: fresh.database.content_rev,
+              };
+            }
+          } catch {}
+          setQueryNonce((n) => n + 1);
+          return null;
+        }}
         onNotify={onNotify}
+      />
+
+      <LinkDocumentsDialog
+        open={linkDocsOpen}
+        onOpenChange={setLinkDocsOpen}
+        api={api}
+        databaseId={database.id}
+        onAttach={attachNotes}
       />
 
       {/* Confirmations */}
@@ -5211,21 +6755,27 @@ export function DatabaseView({
           confirm?.kind === "deleteDatabase"
             ? t("database.deleteDatabase")
             : confirm?.kind === "deleteRow"
-              ? t("database.deleteRow")
+              ? confirm.linked
+                ? t("database.detachRow")
+                : t("database.deleteRow")
               : t("database.deleteView")
         }
         body={
           confirm?.kind === "deleteDatabase"
             ? t("database.confirmDelete")
             : confirm?.kind === "deleteRow"
-              ? `${t("database.confirmDeleteRow")} ${t("database.deleteRowLinkedPageNote")}`
+              ? confirm.linked
+                ? `${t("database.confirmDetachRow")} ${t("database.detachRowNote")}`
+                : `${t("database.confirmDeleteRow")} ${t("database.deleteRowUnlinkedNote")}`
               : t("database.confirmDeleteView")
         }
         confirmLabel={
           confirm?.kind === "deleteDatabase"
             ? t("database.deleteDatabase")
             : confirm?.kind === "deleteRow"
-              ? t("database.deleteRow")
+              ? confirm.linked
+                ? t("database.detachRow")
+                : t("database.deleteRow")
               : t("database.deleteView")
         }
         error={confirmError}
@@ -5453,7 +7003,8 @@ export function DatabaseView({
                         hasConflict={conflict !== null}
                         resetToken={resetToken}
                         getOriginRev={walkRowAckChain}
-                        getOriginDbRev={() => database.rev}
+                        getOriginDbRev={() => latestRef.current.rev}
+                        getOriginPreconditions={captureOriginPreconditions}
                         onCommit={updateTitle}
                         onQueueDelta={updateEditorQueueCount}
                         onRowAckSubscribe={subscribeRowAck}
@@ -5481,7 +7032,8 @@ export function DatabaseView({
                             acknowledgedCells.get(`${effectiveInspectorRow.id}:${prop.id}`) ?? null
                           }
                           getOriginRev={walkRowAckChain}
-                          getOriginDbRev={() => database.rev}
+                          getOriginDbRev={() => latestRef.current.rev}
+                          getOriginPreconditions={captureOriginPreconditions}
                           onCommit={updateCell}
                           onQueueDelta={updateEditorQueueCount}
                           onRowAckSubscribe={subscribeRowAck}
@@ -5492,7 +7044,7 @@ export function DatabaseView({
                         <span className="db-inspector-value">
                           <PropValueDisplay
                             prop={prop}
-                            value={effectiveInspectorRow.values[prop.id]}
+                            value={ownValue(effectiveInspectorRow.values, prop.id)}
                           />
                         </span>
                       )}

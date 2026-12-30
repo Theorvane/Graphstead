@@ -32,6 +32,10 @@ function createFixture(options = {}) {
   const noteWrites = [];
   const nav = navigationFixture();
   const notes = new Map();
+  const globalProps = new Map();
+  const noteProps = new Map();
+  const propertyWrites = [];
+  const notePropertyWrites = [];
   const linkCounter = { n: 1 };
   notes.set("a", {
     id: "a",
@@ -51,6 +55,20 @@ function createFixture(options = {}) {
     indexed: 2,
     updated: "2026-01-01T00:00:00Z",
   });
+  if (options.manyNotes) {
+    for (let i = 1; i <= 130; i += 1) {
+      const id = `cand-${String(i).padStart(3, "0")}`;
+      notes.set(id, {
+        id,
+        workspace_id: "w",
+        title: `Candidate ${String(i).padStart(3, "0")}`,
+        body: `Candidate body ${i}`,
+        rev: 1,
+        indexed: 1,
+        updated: "2026-01-01T00:00:00Z",
+      });
+    }
+  }
 
   const templates = {
     en: {
@@ -199,6 +217,30 @@ function createFixture(options = {}) {
     }
   }
 
+  for (const db of dbs.values()) {
+    for (const prop of db.properties) {
+      const existing = globalProps.get(prop.id);
+      if (!existing) {
+        const entry = clone(prop);
+        entry.rev = 1;
+        if (entry.type !== "select" && entry.type !== "multi_select") delete entry.options;
+        globalProps.set(prop.id, entry);
+      } else if (
+        (existing.type === "select" || existing.type === "multi_select") &&
+        existing.type === prop.type &&
+        Array.isArray(prop.options)
+      ) {
+        const seen = new Set((existing.options || []).map((o) => o.value));
+        for (const opt of prop.options) {
+          if (!seen.has(opt.value)) {
+            seen.add(opt.value);
+            existing.options.push(clone(opt));
+          }
+        }
+      }
+    }
+  }
+
   const controls = { failNextRowPut: null, failNextCreate: null };
   const workspaceList = options.extraWorkspace
     ? [
@@ -229,6 +271,20 @@ function createFixture(options = {}) {
     const defaultId = `legacy-${db.default_view}`;
     return { views, defaultId };
   }
+  function canonicalProperties(props) {
+    return (props || []).map((prop) => {
+      const def = globalProps.get(prop.id);
+      if (!def) return clone(prop);
+      const out = { ...clone(prop), type: def.type };
+      if (def.type === "select" || def.type === "multi_select") {
+        out.options = clone(def.options || []);
+      } else {
+        delete out.options;
+      }
+      if (!out.name) out.name = def.name || out.id;
+      return out;
+    });
+  }
   function formatDb(db, lang) {
     const { views, defaultId } = formatViews(db, lang);
     const chosen = views.find((v) => v.id === defaultId);
@@ -238,7 +294,7 @@ function createFixture(options = {}) {
       name: db.name,
       icon: db.icon,
       description: db.description,
-      properties: clone(db.properties),
+      properties: canonicalProperties(db.properties),
       default_view: db.default_view,
       default_view_id: defaultId,
       default_view_kind: chosen?.kind || "table",
@@ -252,8 +308,11 @@ function createFixture(options = {}) {
   }
   function formatRow(row, db) {
     const values = {};
-    for (const p of db.properties) if (row.values[p.id] !== undefined) values[p.id] = clone(row.values[p.id]);
-    return {
+    const linked = Boolean(row.note_id && !row.restricted);
+    for (const p of db.properties) {
+      if (Object.prototype.hasOwnProperty.call(row.values, p.id)) values[p.id] = clone(row.values[p.id]);
+    }
+    const out = {
       id: row.id,
       database_id: db.id,
       note_id: row.restricted ? null : row.note_id,
@@ -266,8 +325,14 @@ function createFixture(options = {}) {
       created: row.created,
       updated: row.updated,
     };
+    if (linked) {
+      const note = notes.get(row.note_id);
+      if (note) out.note_rev = note.rev;
+      out.properties_rev = noteProps.get(row.note_id)?.rev ?? 0;
+    }
+    return out;
   }
-  function validateCell(prop, value) {
+  function validateCell(prop, value, existing) {
     if (prop.type === "checkbox") {
       if (typeof value !== "boolean") throw new Error("Checkbox requires a real boolean");
       return value;
@@ -280,9 +345,10 @@ function createFixture(options = {}) {
       if (!Array.isArray(value) || value.length > 20) throw new Error("Invalid multi_select value");
       const seen = new Set();
       const opts = new Set((prop.options || []).map((o) => o.value));
+      const existingValues = Array.isArray(existing) ? existing : [];
       for (const item of value) {
         if (typeof item !== "string" || !item || item !== item.trim() || item.length > 60 || seen.has(item)) throw new Error("Invalid multi_select item");
-        if (opts.size && !opts.has(item)) throw new Error("Unknown select option");
+        if (opts.size && !opts.has(item) && !existingValues.includes(item)) throw new Error("Unknown select option");
         seen.add(item);
       }
       return value;
@@ -302,18 +368,19 @@ function createFixture(options = {}) {
     if (prop.type === "select") {
       if (value.length > 60) throw new Error("Invalid select value");
       const opts = new Set((prop.options || []).map((o) => o.value));
-      if (opts.size && !opts.has(value)) throw new Error("Unknown select option");
+      if (opts.size && !opts.has(value) && existing !== value) throw new Error("Unknown select option");
       return value;
     }
     return value;
   }
-  function validateCellPatch(db, values) {
+  function validateCellPatch(db, values, existingValues = {}) {
     if (!values || typeof values !== "object" || Array.isArray(values)) throw new Error("Row values must be an object");
     const changes = {};
     for (const [key, value] of Object.entries(values)) {
       const prop = db.properties.find((p) => p.id === key);
       if (!prop) throw new Error(`Unknown property id: ${key}`);
-      changes[key] = value === null ? null : validateCell(prop, value);
+      const existing = Object.prototype.hasOwnProperty.call(existingValues, key) ? existingValues[key] : undefined;
+      changes[key] = value === null ? null : validateCell(prop, value, existing);
     }
     return changes;
   }
@@ -639,11 +706,118 @@ function createFixture(options = {}) {
 
     // Notes
     if (path === "/api/notes" && method === "GET") return route.fulfill({ json: [...notes.values()].map(summaryNote) });
-    const noteMatch = /^\/api\/notes\/([^/]+)(?:\/(annotations|permissions|versions))?$/.exec(path);
+    const noteMatch = /^\/api\/notes\/([^/]+)(?:\/(annotations|permissions|versions|properties))?$/.exec(path);
     if (noteMatch) {
       const noteId = decodeURIComponent(noteMatch[1]);
       const sub = noteMatch[2];
       const note = notes.get(noteId);
+      if (sub === "properties") {
+        if (!note) return fail(route, 404, "Note not found");
+        if (method === "GET") {
+          const entry = noteProps.get(noteId);
+          const linkedDatabases = [];
+          for (const db of dbs.values()) {
+            const row = db.rows.find((item) => item.note_id === noteId && !item.restricted);
+            if (!row) continue;
+            const props = db.properties.map((p) => {
+              const g = globalProps.get(p.id);
+              return g
+                ? {
+                    ...clone(g),
+                    ...(g.type === "select" || g.type === "multi_select"
+                      ? { options: clone(g.options || []) }
+                      : {}),
+                    name: g.name,
+                  }
+                : clone(p);
+            });
+            linkedDatabases.push({
+              id: db.id,
+              name: db.name,
+              icon: db.icon,
+              db_rev: db.rev,
+              content_rev: db.content_rev,
+              row_id: row.id,
+              row_rev: row.rev,
+              properties: props,
+            });
+          }
+          return route.fulfill({
+            json: {
+              note_id: noteId,
+              properties_rev: entry?.rev ?? 0,
+              properties: clone(entry?.properties ?? {}),
+              definitions: [...globalProps.values()]
+                .map(clone)
+                .sort((a, b) => a.name.localeCompare(b.name)),
+              databases: linkedDatabases,
+            },
+          });
+        }
+        if (method === "PUT") {
+          if (role === "viewer") return fail(route, 403, "Forbidden");
+          notePropertyWrites.push({ noteId, body });
+          if (!body || typeof body !== "object" || Array.isArray(body)) return fail(route, 400, "Invalid note properties payload");
+          if (Object.keys(body).some((k) => k !== "properties" && k !== "expected_rev")) return fail(route, 400, "Invalid note properties payload");
+          if (!body.properties || typeof body.properties !== "object" || Array.isArray(body.properties)) return fail(route, 400, "properties must be an object");
+          if (!Number.isInteger(body.expected_rev) || typeof body.expected_rev === "boolean" || body.expected_rev < 0) return fail(route, 400, "Invalid expected_rev");
+          const current = noteProps.get(noteId) || { rev: 0, properties: {} };
+          if (current.rev !== body.expected_rev) return fail(route, 409, "Properties changed; reload before editing.");
+          const nextPropsMap = clone(current.properties);
+          let changed = false;
+          for (const [key, raw] of Object.entries(body.properties)) {
+            const def = globalProps.get(key);
+            if (!def) return fail(route, 400, "Unknown property id");
+            if (raw === null || raw === undefined) {
+              if (Object.prototype.hasOwnProperty.call(nextPropsMap, key)) {
+                delete nextPropsMap[key];
+                changed = true;
+              }
+              continue;
+            }
+            let value;
+            try {
+              const existing = Object.prototype.hasOwnProperty.call(current.properties, key)
+                ? current.properties[key]
+                : undefined;
+              value = validateCell(def, raw, existing);
+            } catch (error) {
+              return fail(route, 400, error.message);
+            }
+            if (JSON.stringify(nextPropsMap[key]) !== JSON.stringify(value)) {
+              nextPropsMap[key] = value;
+              changed = true;
+            }
+          }
+          const nextRev = changed ? current.rev + 1 : current.rev;
+          noteProps.set(noteId, { rev: nextRev, properties: nextPropsMap });
+          if (changed) {
+            for (const db of dbs.values()) {
+              const propIds = new Set(db.properties.map((p) => p.id));
+              let any = false;
+              for (const row of db.rows) {
+                if (row.note_id !== noteId) continue;
+                any = true;
+                for (const [key, raw] of Object.entries(body.properties)) {
+                  if (!propIds.has(key)) continue;
+                  if (raw === null || raw === undefined) delete row.values[key];
+                  else row.values[key] = clone(nextPropsMap[key]);
+                }
+              }
+              if (any) db.content_rev += 1;
+            }
+          }
+          return route.fulfill({
+            json: {
+              note_id: noteId,
+              properties_rev: nextRev,
+              properties: clone(nextPropsMap),
+              changed,
+            },
+          });
+        }
+        return fail(route, 405, "Method not allowed");
+      }
       if (sub === "annotations") return route.fulfill({ json: { manual: { tags: [], categories: [], related: [] }, related: [], derived: null } });
       if (sub === "permissions") {
         return route.fulfill({ json: { id: noteId, read: true, write: role !== "viewer", admin: role === "owner", restricted: false, parent_id: null, grants: [] } });
@@ -665,6 +839,82 @@ function createFixture(options = {}) {
       const note = { id, workspace_id: "w", title: body.title || "Untitled", body: body.body || "", rev: 1, indexed: 0, updated: new Date().toISOString() };
       notes.set(id, note);
       return route.fulfill({ json: note });
+    }
+    if (path === "/api/properties" && method === "GET") {
+      return route.fulfill({
+        json: [...globalProps.values()].map(clone).sort((a, b) => a.name.localeCompare(b.name)),
+      });
+    }
+    if (path === "/api/properties" && method === "POST") {
+      if (role === "viewer") return fail(route, 403, "Forbidden");
+      propertyWrites.push({ method, path, body });
+      const keys = Object.keys(body || {});
+      if (keys.some((k) => !["id", "name", "type", "options"].includes(k))) return fail(route, 400, "Invalid property payload");
+      let validated;
+      try {
+        validated = validateProperties([body])[0];
+      } catch (error) {
+        if (/40/.test(error.message)) return fail(route, 409, "option_limit_exceeded");
+        return fail(route, 400, error.message);
+      }
+      if (globalProps.has(validated.id)) return fail(route, 409, "property_id_in_use");
+      const entry = { ...validated, rev: 1 };
+      if (!entry.options && (entry.type === "select" || entry.type === "multi_select")) entry.options = [];
+      if (entry.type !== "select" && entry.type !== "multi_select") delete entry.options;
+      globalProps.set(entry.id, entry);
+      return route.fulfill({ json: clone(entry) });
+    }
+    const propPathMatch = /^\/api\/properties\/([^/]+)$/.exec(path);
+    if (propPathMatch && method === "PUT") {
+      if (role === "viewer") return fail(route, 403, "Forbidden");
+      const propId = decodeURIComponent(propPathMatch[1]);
+      propertyWrites.push({ method, path, body });
+      const keys = Object.keys(body || {});
+      if (keys.some((k) => !["name", "options", "expected_rev"].includes(k))) return fail(route, 400, "Invalid property update payload");
+      if (!Number.isInteger(body.expected_rev) || typeof body.expected_rev === "boolean" || body.expected_rev < 1) return fail(route, 400, "Invalid expected_rev");
+      const current = globalProps.get(propId);
+      if (!current) return fail(route, 404, "Property not found");
+      if (current.rev !== body.expected_rev) return fail(route, 409, "Property changed; reload before editing.");
+      if (current.type !== "select" && current.type !== "multi_select" && body.options !== undefined && body.options !== null) return fail(route, 400, "Options are only supported for select fields");
+      const candidate = { id: propId, name: body.name ?? current.name, type: current.type };
+      if (current.type === "select" || current.type === "multi_select") candidate.options = body.options ?? current.options ?? [];
+      let validated;
+      try {
+        validated = validateProperties([candidate])[0];
+      } catch (error) {
+        return fail(route, 400, error.message);
+      }
+      const oldOptions = current.options || [];
+      const newOptions = validated.options || [];
+      const oldValues = new Set(oldOptions.map((o) => o.value));
+      const newValues = new Set(newOptions.map((o) => o.value));
+      const removed = [...oldValues].filter((v) => !newValues.has(v));
+      if (removed.length > 0) {
+        if (role !== "owner") return fail(route, 403, "Forbidden");
+        const usedInNotes = [...noteProps.values()].some((entry) =>
+          Object.entries(entry.properties || {}).some(([key, val]) => key === propId && (
+            (typeof val === "string" && removed.includes(val)) ||
+            (Array.isArray(val) && val.some((item) => removed.includes(item)))
+          )),
+        );
+        const usedInRows = [...dbs.values()].some((db) => db.rows.some((row) => {
+          const val = row.values?.[propId];
+          return (typeof val === "string" && removed.includes(val)) ||
+            (Array.isArray(val) && val.some((item) => removed.includes(item)));
+        }));
+        if (usedInNotes || usedInRows) return fail(route, 409, "option_remap_required");
+      }
+      const optionsChanged = JSON.stringify(newOptions) !== JSON.stringify(oldOptions);
+      if (validated.name === current.name && !optionsChanged) return route.fulfill({ json: clone(current) });
+      const updated = { ...current, name: validated.name, options: newOptions, rev: (current.rev || 1) + 1 };
+      if (updated.type !== "select" && updated.type !== "multi_select") delete updated.options;
+      globalProps.set(propId, updated);
+      if (optionsChanged) {
+        for (const db of dbs.values()) {
+          if (db.properties.some((p) => p.id === propId)) db.rev += 1;
+        }
+      }
+      return route.fulfill({ json: clone(updated) });
     }
     if (path === "/api/graph") return route.fulfill({ json: { nodes: [], edges: [] } });
 
@@ -728,6 +978,125 @@ function createFixture(options = {}) {
       const lang = (url.searchParams.get("lang") || body.lang) === "en" ? "en" : url.searchParams.get("lang") === "ko" || body.lang === "ko" ? "ko" : (options.lang || "ko");
       const db = dbs.get(dbId);
       if (!db) return fail(route, 404, "Database not found");
+      if (rest === "attach-candidates" && method === "GET") {
+        const idsRaw = url.searchParams.get("ids");
+        if (idsRaw !== null) {
+          if (url.searchParams.has("cursor")) return fail(route, 400, "Invalid cursor");
+          const ids = idsRaw.split(",");
+          if (ids.length < 1 || ids.length > 100 || ids.some((id) => !id)) {
+            return fail(route, 400, "ids must contain 1–100 IDs");
+          }
+          const items = [];
+          const seen = new Set();
+          for (const id of ids) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+            const note = notes.get(id);
+            if (!note || note.workspace_id !== "w") continue;
+            items.push({
+              id: note.id,
+              title: note.title,
+              icon: note.icon || "",
+              already_linked: db.rows.some((row) => row.note_id === note.id),
+            });
+          }
+          return route.fulfill({ json: { items, next_cursor: null, has_more: false } });
+        }
+        const q = (url.searchParams.get("q") || "").trim();
+        const cursorRaw = url.searchParams.get("cursor");
+        const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 50)));
+        if (!Number.isInteger(limit)) return fail(route, 400, "Invalid limit");
+        let all = [...notes.values()].filter((note) => note.workspace_id === "w");
+        if (q) all = all.filter((note) => String(note.title || "").toLowerCase().includes(q.toLowerCase()));
+        all.sort((a, b) => {
+          const ta = String(a.title || "");
+          const tb = String(b.title || "");
+          if (ta < tb) return -1;
+          if (ta > tb) return 1;
+          return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+        });
+        if (cursorRaw) {
+          let decoded;
+          try {
+            decoded = JSON.parse(Buffer.from(cursorRaw, "base64url").toString("utf8"));
+          } catch {
+            return fail(route, 400, "Invalid cursor");
+          }
+          if (!Array.isArray(decoded) || decoded.length !== 2 || typeof decoded[0] !== "string" || typeof decoded[1] !== "string") {
+            return fail(route, 400, "Invalid cursor");
+          }
+          const [ct, cid] = decoded;
+          all = all.filter((note) => {
+            const t = String(note.title || "");
+            return t > ct || (t === ct && note.id > cid);
+          });
+        }
+        const hasMore = all.length > limit;
+        const page = all.slice(0, limit);
+        const items = page.map((note) => ({
+          id: note.id,
+          title: note.title,
+          icon: note.icon || "",
+          already_linked: db.rows.some((row) => row.note_id === note.id),
+        }));
+        let next_cursor = null;
+        if (hasMore && page.length > 0) {
+          const last = page[page.length - 1];
+          next_cursor = Buffer.from(JSON.stringify([String(last.title || ""), last.id]), "utf8").toString("base64url");
+        }
+        return route.fulfill({ json: { items, next_cursor, has_more: hasMore } });
+      }
+      if (rest === "attach-notes" && method === "POST") {
+        if (role === "viewer") return fail(route, 403, "Forbidden");
+        mutations.push({ method, path, body });
+        if (!body || !Array.isArray(body.note_ids) || body.note_ids.length < 1 || body.note_ids.length > 100) return fail(route, 400, "note_ids must contain 1–100 IDs");
+        if (!Number.isInteger(body.expected_db_rev) || body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
+        const noteIds = [];
+        for (const id of body.note_ids) {
+          if (typeof id !== "string" || noteIds.includes(id)) return fail(route, 400, "Invalid note_ids");
+          noteIds.push(id);
+        }
+        for (const id of noteIds) if (!notes.has(id)) return fail(route, 404, "Note not found");
+        const attached = [];
+        const already_attached = [];
+        let nextPos = db.rows.reduce((max, row) => Math.max(max, row.position), -1) + 1;
+        for (const id of noteIds) {
+          const existing = db.rows.find((row) => row.note_id === id);
+          if (existing) {
+            already_attached.push(id);
+            continue;
+          }
+          const note = notes.get(id);
+          const attachedValues = {};
+          const npEntry = noteProps.get(id);
+          if (npEntry) {
+            for (const prop of db.properties) {
+              if (Object.prototype.hasOwnProperty.call(npEntry.properties, prop.id)) {
+                attachedValues[prop.id] = clone(npEntry.properties[prop.id]);
+              }
+            }
+          }
+          const row = {
+            id: `att-${Date.now()}-${db.rows.length}-${attached.length}`,
+            database_id: db.id,
+            note_id: id,
+            restricted: false,
+            title: note.title,
+            icon: note.icon || "",
+            cover: note.cover || "",
+            values: attachedValues,
+            position: nextPos,
+            rev: 1,
+            created: new Date().toISOString(),
+            updated: new Date().toISOString(),
+          };
+          nextPos += 1;
+          db.rows.push(row);
+          attached.push(formatRow(row, db));
+        }
+        if (attached.length > 0) db.content_rev += 1;
+        return route.fulfill({ json: { attached, already_attached, db_rev: db.rev, content_rev: db.content_rev } });
+      }
       if (!rest && method === "GET") {
         const page = Math.max(1, Number(url.searchParams.get("page") || 1));
         const rows = db.rows
@@ -747,7 +1116,8 @@ function createFixture(options = {}) {
         mutations.push({ method, path, body });
         if (body.expected_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
         if (body.expected_content_rev !== undefined && body.expected_content_rev !== db.content_rev) return fail(route, 409, "Database content changed; reload before editing.");
-        if (body.expected_properties !== undefined && JSON.stringify(body.expected_properties) !== JSON.stringify(db.properties)) return fail(route, 409, "Properties changed. Reload before editing.");
+        const canonicalCurrent = canonicalProperties(db.properties);
+        if (body.expected_properties !== undefined && JSON.stringify(body.expected_properties) !== JSON.stringify(canonicalCurrent)) return fail(route, 409, "Properties changed. Reload before editing.");
         const next = { ...db };
         let contentChanged = false;
         if (body.properties !== undefined) {
@@ -756,6 +1126,21 @@ function createFixture(options = {}) {
             nextProps = validateProperties(body.properties);
           } catch (error) {
             return fail(route, 400, error.message);
+          }
+          for (const prop of nextProps) {
+            const def = globalProps.get(prop.id);
+            if (!def || (def.type !== "select" && def.type !== "multi_select")) continue;
+            if (prop.type !== def.type) return fail(route, 409, "property_id_in_use");
+            const currentOpts = def.options || [];
+            const order = new Map(currentOpts.map((o, idx) => [o.value, idx]));
+            let lastIndex = -1;
+            for (const opt of prop.options || []) {
+              if (!order.has(opt.value)) continue;
+              const existing = currentOpts[order.get(opt.value)] || { color: "gray" };
+              if ((opt.color || "gray") !== (existing.color || "gray")) return fail(route, 409, "option_catalog_mismatch");
+              if (order.get(opt.value) < lastIndex) return fail(route, 409, "option_catalog_mismatch");
+              lastIndex = order.get(opt.value);
+            }
           }
           const oldProps = db.properties;
           const oldMap = new Map(oldProps.map((p) => [p.id, p]));
@@ -832,6 +1217,27 @@ function createFixture(options = {}) {
             contentChanged = true;
           }
           next.properties = nextProps;
+          for (const prop of nextProps) {
+            const existing = globalProps.get(prop.id);
+            if (!existing) {
+              const entry = clone(prop);
+              entry.rev = 1;
+              if (entry.type !== "select" && entry.type !== "multi_select") delete entry.options;
+              globalProps.set(entry.id, entry);
+            } else if (
+              (existing.type === "select" || existing.type === "multi_select") &&
+              existing.type === prop.type &&
+              Array.isArray(prop.options)
+            ) {
+              const seen = new Set((existing.options || []).map((o) => o.value));
+              for (const opt of prop.options) {
+                if (!seen.has(opt.value)) {
+                  seen.add(opt.value);
+                  existing.options.push(clone(opt));
+                }
+              }
+            }
+          }
           // Rewrite stored views' visible/width/filter property references.
           if (next.views.length) {
             next.views = next.views.map((view) => ({
@@ -963,17 +1369,64 @@ function createFixture(options = {}) {
             return fail(route, failure.status, failure.detail);
           }
           if (body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
+          if (body.expected_content_rev !== undefined && body.expected_content_rev !== db.content_rev) return fail(route, 409, "Database content changed; reload before editing.");
           const isMove = Object.prototype.hasOwnProperty.call(body, "before_row_id");
-          if (isMove && body.expected_content_rev !== db.content_rev) return fail(route, 409, "Database content changed; reload before editing.");
           if (isMove && body.expected_content_rev === undefined) return fail(route, 400, "expected_content_rev is required for moves");
           if (row.rev !== body.expected_rev) return fail(route, 409, "Row changed; reload before editing.");
+          if (body.expected_icon !== undefined && body.expected_icon !== (row.icon || "")) return fail(route, 409, "Row changed; reload before editing.");
+          if (body.expected_cover !== undefined && body.expected_cover !== (row.cover || "")) return fail(route, 409, "Row changed; reload before editing.");
+          const linkedNote = row.note_id && !row.restricted ? notes.get(row.note_id) : null;
+          if (linkedNote && row.note_id) {
+            if (body.expected_note_rev !== undefined && body.expected_note_rev !== linkedNote.rev) return fail(route, 409, "Row changed; reload before editing.");
+            if (body.expected_properties_rev !== undefined && body.expected_properties_rev !== (noteProps.get(row.note_id)?.rev ?? 0)) return fail(route, 409, "Row changed; reload before editing.");
+            if (body.values !== undefined && body.expected_properties_rev === undefined) return fail(route, 400, "expected_properties_rev is required for linked property updates");
+            if (body.title !== undefined && rowTitle(body.title, row.title) !== row.title) {
+              if (body.expected_content_rev === undefined) return fail(route, 400, "expected_content_rev is required for rewrites");
+              if (body.expected_note_rev === undefined) return fail(route, 400, "expected_note_rev is required for linked title updates");
+              if (linkedNote.collab) return fail(route, 409, "collaboration_required");
+            }
+            const iconChanged = body.icon !== undefined && (body.icon || "") !== (row.icon || "");
+            const coverChanged = body.cover !== undefined && (body.cover || "") !== (row.cover || "");
+            if (iconChanged || coverChanged) {
+              const hasMetaValues = (!iconChanged || body.expected_icon !== undefined) && (!coverChanged || body.expected_cover !== undefined) && (body.expected_icon !== undefined || body.expected_cover !== undefined);
+              const hasMetaRevs = body.expected_note_rev !== undefined && body.expected_content_rev !== undefined;
+              if (!(hasMetaValues || hasMetaRevs)) return fail(route, 400, "expected_icon/expected_cover or expected_note_rev with expected_content_rev is required for linked metadata updates");
+            }
+          }
           let nextTitle = row.title;
           let changes = {};
           try {
             if (body.title !== undefined) nextTitle = rowTitle(body.title, row.title);
-            if (body.values !== undefined) changes = validateCellPatch(db, body.values);
+            if (body.values !== undefined) {
+              const existingValues = linkedNote && row.note_id ? (noteProps.get(row.note_id)?.properties || row.values || {}) : (row.values || {});
+              changes = validateCellPatch(db, body.values, existingValues);
+            }
           } catch (error) {
             return fail(route, 400, error.message);
+          }
+          if (linkedNote && row.note_id) {
+            if (body.title !== undefined && nextTitle !== row.title) {
+              linkedNote.title = nextTitle;
+              linkedNote.rev = (linkedNote.rev || 1) + 1;
+            }
+            const before = noteProps.get(row.note_id)?.properties || clone(row.values || {});
+            const nextPropsMap = clone(before);
+            for (const [key, value] of Object.entries(changes)) {
+              if (value === null) delete nextPropsMap[key];
+              else nextPropsMap[key] = value;
+            }
+            if (JSON.stringify(nextPropsMap) !== JSON.stringify(before)) {
+              noteProps.set(row.note_id, { rev: (noteProps.get(row.note_id)?.rev ?? 0) + 1, properties: nextPropsMap });
+              for (const otherDb of dbs.values()) {
+                for (const otherRow of otherDb.rows) {
+                  if (otherRow.note_id === row.note_id && !otherRow.restricted) {
+                    otherRow.values = clone(nextPropsMap);
+                  }
+                }
+              }
+            }
+            if (body.icon !== undefined) linkedNote.icon = body.icon || "";
+            if (body.cover !== undefined) linkedNote.cover = body.cover || "";
           }
           row.title = nextTitle;
           if (body.icon !== undefined) row.icon = body.icon || "";
@@ -1021,6 +1474,7 @@ function createFixture(options = {}) {
           mutations.push({ method, path, body });
           if (body.expected_db_rev !== db.rev) return fail(route, 409, "Database changed; reload before editing.");
           if (row.rev !== body.expected_rev) return fail(route, 409, "Row changed; reload before editing.");
+          if (row.restricted) return fail(route, 409, "restricted_source");
           let title = row.title;
           if (body.create_page === true) {
             try {
@@ -1089,8 +1543,13 @@ function createFixture(options = {}) {
     dbs,
     notes,
     controls,
+    globalProps,
+    noteProps,
+    propertyWrites,
+    notePropertyWrites,
     serve,
     db: (id) => dbs.get(id),
+    canonicalProps: (dbId) => canonicalProperties(dbs.get(dbId).properties),
     row: (dbId, rowId) => dbs.get(dbId).rows.find((r) => r.id === rowId),
   };
 }
@@ -1133,6 +1592,14 @@ function makePageHelpers(page, fixture) {
 }
 
 const results = [];
+async function waitForCondition(predicate, message = "condition", timeout = 7000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.ok(await predicate(), message);
+}
 async function scenario(name, fn) {
   if (process.env.ONLY && !name.includes(process.env.ONLY)) return;
   try {
@@ -1170,7 +1637,7 @@ async function withPage(browser, options, fn) {
   page.on("console", (message) => {
     if (
       message.type() === "error" &&
-      !/Failed to load resource: the server responded with a status of (409|503)/.test(message.text())
+      !/Failed to load resource: the server responded with a status of (403|409|503)/.test(message.text())
     ) {
       consoleErrors.push(message.text());
     }
@@ -2660,18 +3127,39 @@ try {
       assert.ok(Number.isInteger(moveReq.body.expected_content_rev));
       assert.ok(Number.isInteger(moveReq.body.expected_rev));
       assert.ok(Number.isInteger(moveReq.body.expected_db_rev));
-      // Delete row with explicit confirmation noting linked page survives.
+      // Linked rows offer detach copy instead of permanent deletion.
+      const linkedCard = page.locator('.db-card[data-row-id="r1"]');
+      await linkedCard.locator(".db-row-menu-btn").click();
+      assert.ok(await page.locator(".db-row-menu").getByText("Remove from database", { exact: true }).isVisible());
+      await page.keyboard.press("Escape");
+      await page.locator(".db-row-menu").waitFor({ state: "hidden" });
+      // Unlinked row deletion is permanent and clearly distinguished from detaching a linked page.
       const reviewCard = page.locator('.db-card[data-row-id="r2"]');
       await reviewCard.locator(".db-row-menu-btn").click();
-      await page.locator(".db-row-menu").getByText("Delete row", { exact: true }).click();
+      await page.locator(".db-row-menu").getByText("Delete row permanently", { exact: true }).click();
       await l(".db-confirm-dlg").waitFor();
-      assert.ok((await l(".db-confirm-dlg").textContent()).includes("linked wiki page"));
+      assert.ok((await l(".db-confirm-dlg").textContent()).includes("unlinked row"));
       await l(".db-confirm-dlg [data-confirm-action]").click();
       await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 6);
       const delReq = fixture.mutations.find((m) => m.path.endsWith("/rows/r2") && m.method === "DELETE");
       assert.ok(delReq);
       assert.ok(Number.isInteger(delReq.body.expected_rev));
       assert.ok(Number.isInteger(delReq.body.expected_db_rev));
+      // Detaching a linked row uses distinct copy, removes the row, and keeps the wiki page.
+      const linkedCard2 = page.locator('.db-card[data-row-id="r1"]');
+      await linkedCard2.locator(".db-row-menu-btn").click();
+      await page.locator(".db-row-menu").getByText("Remove from database", { exact: true }).click();
+      await l(".db-confirm-dlg").waitFor();
+      const detachCopy = await l(".db-confirm-dlg").textContent();
+      assert.ok(detachCopy.includes("linked wiki page and its global properties are kept"));
+      await l(".db-confirm-dlg [data-confirm-action]").click();
+      await page.waitForFunction(() => document.querySelectorAll(".db-card").length === 5);
+      assert.equal(fixture.db("db1").rows.some((r) => r.id === "r1"), false, "linked row detached");
+      assert.equal(fixture.notes.has("n-linked"), true, "linked wiki page kept");
+      assert.ok(
+        fixture.mutations.some((m) => m.method === "DELETE" && m.path.endsWith("/rows/r1")),
+        "detach sent row DELETE only",
+      );
     });
   });
 
@@ -2970,7 +3458,9 @@ try {
       const optionInput = optionRow.locator("input").first();
       await optionInput.fill("Backlog");
       await optionRow.getByRole("button", { name: "Apply" }).click();
-      await page.waitForFunction(() => document.querySelector('.db-prop-row[data-prop-id="status"] .db-option-row input')?.value === "Backlog");
+      await page.waitForFunction(() =>
+        [...document.querySelectorAll('.db-prop-row[data-prop-id="status"] .db-option-row input')].some((el) => el.value === "Backlog"),
+      );
       await page.waitForTimeout(150);
       const remapReq = fixture.mutations.filter((m) => m.path === "/api/databases/db1" && m.method === "PUT").at(-1);
       assert.deepEqual(remapReq.body.option_remaps, { status: { Todo: "Backlog" } });
@@ -4675,7 +5165,7 @@ try {
       const putsBefore = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1")).length;
       const opensBefore = fixture.mutations.filter((m) => m.path.endsWith("/open-page")).length;
       await l(".db-inspector").getByText("Open linked page", { exact: true }).click();
-      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Kickoff page");
+      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Pending linked rename");
       const r1Puts = fixture.mutations.filter((m) => m.method === "PUT" && m.path.endsWith("/rows/r1"));
       assert.equal(r1Puts.length, putsBefore + 1, "Open flushed the pending title edit");
       assert.equal(r1Puts.at(-1).body.title, "Pending linked rename");
@@ -4732,6 +5222,8 @@ try {
         { value: "In progress, review", color: "blue" },
         ...Array.from({ length: 20 }, (_, i) => ({ value: `Tag ${i}`, color: "gray" })),
       ];
+      const globalTags = fixture.globalProps.get("tags");
+      if (globalTags) globalTags.options = clone(tagsProp.options);
       fixture.row("db1", "r1").values.tags = [
         "In progress, review",
         ...Array.from({ length: 19 }, (_, i) => `Tag ${i}`),
@@ -5054,7 +5546,7 @@ try {
         await tag(source, "Wiki").check();
         await held;
         try {
-          assert.deepEqual(puts[0], { values: { tags: ["RAG", "Wiki"] }, expected_rev: 1, expected_db_rev: 1 });
+          assert.deepEqual(puts[0], { values: { tags: ["RAG", "Wiki"] }, expected_rev: 1, expected_db_rev: 1, expected_note_rev: 2, expected_properties_rev: 0 });
           if (from === "table") {
             await table.locator(".db-row-open-btn").click();
           } else {
@@ -5097,7 +5589,7 @@ try {
           new URL(res.url()).pathname === rowPath && res.request().method() === "PUT");
         await tag(sibling, "RAG").uncheck();
         assert.equal((await saved).status(), outcome === "conflict" ? 409 : 200);
-        assert.deepEqual(puts[1], { values: { tags: ["Wiki"] }, expected_rev: 2, expected_db_rev: 1 });
+        assert.deepEqual(puts[1], { values: { tags: ["Wiki"] }, expected_rev: 2, expected_db_rev: 1, expected_note_rev: 2, expected_properties_rev: 1 });
         if (outcome === "conflict") await page.locator(".db-conflict-banner").waitFor();
         assert.deepEqual(fixture.row("db1", "r1").values.tags, outcome === "conflict" ? ["RAG"] : ["Wiki"]);
         assert.equal(puts.length, 2);
@@ -5157,7 +5649,7 @@ try {
           await table.locator('[data-prop="tags"][data-save-state="saved"]').waitFor();
           const tags = field === "Wiki" ? ["Wiki"] : [];
           assert.equal(puts().length, 3);
-          assert.deepEqual(puts()[2].body, { values: { tags }, expected_rev: 2, expected_db_rev: 1 });
+          assert.deepEqual(puts()[2].body, { values: { tags }, expected_rev: 2, expected_db_rev: 1, expected_note_rev: 2, expected_properties_rev: 1 });
           assert.deepEqual(row.values.tags, tags);
           assert.equal(row.values.done, field === "Done");
         });
@@ -5200,9 +5692,9 @@ try {
       assert.equal(await card.locator('[data-prop="tags"]').getByText("RAG", { exact: true }).isVisible(), true);
       const puts = fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
       assert.deepEqual(puts.map((m) => m.body), [
-        { values: { done: true }, expected_rev: 1, expected_db_rev: 1 },
-        { values: { done: false }, expected_rev: 2, expected_db_rev: 1 },
-        { values: { tags: ["RAG", "Wiki"] }, expected_rev: 3, expected_db_rev: 1 },
+        { values: { done: true }, expected_rev: 1, expected_db_rev: 1, expected_note_rev: 2, expected_properties_rev: 0 },
+        { values: { done: false }, expected_rev: 2, expected_db_rev: 1, expected_note_rev: 2, expected_properties_rev: 1 },
+        { values: { tags: ["RAG", "Wiki"] }, expected_rev: 3, expected_db_rev: 1, expected_note_rev: 2, expected_properties_rev: 2 },
       ]);
     });
   });
@@ -5255,6 +5747,8 @@ try {
                 { value: longTag, color: "green" },
                 ...Array.from({ length: 18 }, (_, i) => ({ value: `Tag ${i}`, color: "gray" })),
               ];
+              const globalTags = fixture.globalProps.get("tags");
+              if (globalTags) globalTags.options = clone(tagsProp.options);
               fixture.row("db1", "r1").values.tags = ["RAG", longTag];
               fixture.row("db1", "r4").values.tags = [
                 "RAG",
@@ -5609,7 +6103,8 @@ try {
                 .getByRole("button", { name: openLinked, exact: true })
                 .click();
               await page.waitForFunction(
-                () => document.querySelector("#note-title")?.value === "Kickoff page",
+                (expected) => document.querySelector("#note-title")?.value === expected,
+                renamed,
               );
               await page
                 .locator("#blocks .rich-segment [contenteditable='true']")
@@ -5644,7 +6139,8 @@ try {
               );
               await page.reload();
               await page.waitForFunction(
-                () => document.querySelector("#note-title")?.value === "Kickoff page",
+                (expected) => document.querySelector("#note-title")?.value === expected,
+                renamed,
               );
               await page
                 .locator("#blocks .rich-segment [contenteditable='true']")
@@ -6532,6 +7028,2472 @@ try {
         );
       });
     }
+  }
+
+  // Phase 2: NotePropertiesBar covers all seven property types, free-form values,
+  // IME-safe commits, additions, conflicts, discard, legacy selections and permission loss.
+  await scenario("note properties bar seven types freeform ime conflicts and permission loss", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture }) => {
+      const l = (selector) => page.locator(selector).first();
+      const waitFor = async (pred, msg, timeout = 6000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (pred()) return;
+          await page.waitForTimeout(20);
+        }
+        assert.ok(pred(), msg);
+      };
+      const edits = () => fixture.notePropertyWrites;
+      const lastEdit = () => edits().at(-1);
+      const setValue = async (selector, value) => {
+        const el = page.locator(selector).first();
+        await el.fill(value);
+        await el.press("Enter");
+      };
+      await l(".np-bar").waitFor();
+      // Attach the open note to Roadmap from the bar menu.
+      await l(".np-bar-head .np-action-btn").click();
+      await page.locator(".pop").getByText("Roadmap", { exact: true }).click();
+      await waitFor(() => fixture.db("db1").rows.some((r) => r.note_id === "a"), "note attached to roadmap");
+      await page.waitForFunction(() =>
+        Boolean(document.querySelector('.np-row[data-prop-id="note"]')),
+      );
+      for (const id of ["status", "due", "points", "done", "tags", "link", "note"]) {
+        assert.equal(await page.locator(`.np-row[data-prop-id="${id}"]`).count(), 1, `row ${id}`);
+      }
+
+      // text
+      await setValue('.np-row[data-prop-id="note"] input', "Hello world");
+      await waitFor(() => edits().length === 1, "text save");
+      assert.deepEqual(lastEdit().body, { properties: { note: "Hello world" }, expected_rev: 0 });
+      // checkbox true then false keeps booleans
+      await l('.np-row[data-prop-id="done"] input[type="checkbox"]').check();
+      await waitFor(() => edits().length === 2, "checkbox true");
+      assert.deepEqual(lastEdit().body, { properties: { done: true }, expected_rev: 1 });
+      await l('.np-row[data-prop-id="done"] input[type="checkbox"]').uncheck();
+      await waitFor(() => edits().length === 3, "checkbox false");
+      assert.deepEqual(lastEdit().body, { properties: { done: false }, expected_rev: 2 });
+      // number 0, invalid draft retained, then 12.5
+      await setValue('.np-row[data-prop-id="points"] input', "0");
+      await waitFor(() => edits().length === 4, "number zero");
+      assert.deepEqual(lastEdit().body, { properties: { points: 0 }, expected_rev: 3 });
+      await setValue('.np-row[data-prop-id="points"] input', "abc");
+      await l('.np-row[data-prop-id="points"] .np-row-error').waitFor();
+      assert.ok((await l('.np-row[data-prop-id="points"] .np-row-error').textContent()).includes("valid number"));
+      assert.equal(edits().length, 4, "invalid number does not save or clear");
+      assert.equal(await l('.np-row[data-prop-id="points"] input').inputValue(), "abc");
+      await setValue('.np-row[data-prop-id="points"] input', "12.5");
+      await waitFor(() => edits().length === 5, "number fixed");
+      assert.deepEqual(lastEdit().body, { properties: { points: 12.5 }, expected_rev: 4 });
+      // date invalid kept, valid saved, clear sends null
+      await setValue('.np-row[data-prop-id="due"] input', "2024-02-30");
+      await l('.np-row[data-prop-id="due"] .np-row-error').waitFor();
+      assert.equal(edits().length, 5, "invalid date kept as draft");
+      await setValue('.np-row[data-prop-id="due"] input', "2024-02-29");
+      await waitFor(() => edits().length === 6, "date save");
+      assert.deepEqual(lastEdit().body, { properties: { due: "2024-02-29" }, expected_rev: 5 });
+      await l('.np-row[data-prop-id="due"] .np-clear-btn').click();
+      await waitFor(() => edits().length === 7, "date clear");
+      assert.deepEqual(lastEdit().body, { properties: { due: null }, expected_rev: 6 });
+      // url rejects credentials, accepts http(s)
+      await setValue('.np-row[data-prop-id="link"] input', "https://u:p@example.invalid/x");
+      await l('.np-row[data-prop-id="link"] .np-row-error').waitFor();
+      assert.equal(edits().length, 7, "credential URL rejected locally");
+      await setValue('.np-row[data-prop-id="link"] input', "https://example.invalid/x");
+      await waitFor(() => edits().length === 8, "url save");
+      assert.deepEqual(lastEdit().body, {
+        properties: { link: "https://example.invalid/x" },
+        expected_rev: 7,
+      });
+      // select
+      await l('.np-row[data-prop-id="status"] select').selectOption("Done");
+      await waitFor(() => edits().length === 9, "select save");
+      assert.deepEqual(lastEdit().body, { properties: { status: "Done" }, expected_rev: 8 });
+      // configured multi select adds then removes; removal persists an array
+      await l('.np-row[data-prop-id="tags"] .np-chip-add').click();
+      await page.locator(".pop").getByText("RAG", { exact: true }).click();
+      await waitFor(() => edits().length === 10, "tag add");
+      assert.deepEqual(lastEdit().body, { properties: { tags: ["RAG"] }, expected_rev: 9 });
+      await l('.np-row[data-prop-id="tags"] .np-chip-add').click();
+      await page.locator(".pop").getByText("Wiki", { exact: true }).click();
+      await waitFor(() => edits().length === 11, "tag second add");
+      assert.deepEqual(lastEdit().body, { properties: { tags: ["RAG", "Wiki"] }, expected_rev: 10 });
+      await l('.np-row[data-prop-id="tags"] button[aria-label*="RAG"]').click();
+      await waitFor(() => edits().length === 12, "tag remove");
+      assert.deepEqual(lastEdit().body, { properties: { tags: ["Wiki"] }, expected_rev: 11 });
+
+      // New free-form select property (empty options list) and free-form multi property.
+      await page.locator(".np-bar-head").getByRole("button", { name: /Add property/ }).click();
+      await l(".np-add-prop-dlg").waitFor();
+      assert.ok(await l(".np-add-prop-dlg").evaluate((el) => el.classList.contains("dlg")));
+      assert.ok(await l(".np-add-prop-dlg [class*=share-sub]").isVisible());
+      await page.locator(".np-add-prop-dlg [role=tab]").getByText("New", { exact: true }).click();
+      await l('.np-add-prop-dlg input[aria-label="Property name"]').fill("Stage");
+      await l('.np-add-prop-dlg select[aria-label="Property type"]').selectOption("select");
+      await l(".np-add-prop-dlg").getByRole("button", { name: "Create & add" }).click();
+      await l(".np-add-prop-dlg").waitFor({ state: "hidden" });
+      await page.waitForFunction(() => Boolean(document.querySelector('.np-row[data-prop-id="stage"] input')));
+      assert.equal(await l('.np-row[data-prop-id="stage"] select').count(), 0, "empty options use free-form input");
+      await setValue('.np-row[data-prop-id="stage"] input', "Custom stage");
+      await waitFor(() => edits().length === 13, "freeform select save");
+      assert.deepEqual(lastEdit().body, {
+        properties: { stage: "Custom stage" },
+        expected_rev: 12,
+      });
+
+      await page.locator(".np-bar-head").getByRole("button", { name: /Add property/ }).click();
+      await l(".np-add-prop-dlg").waitFor();
+      await page.locator(".np-add-prop-dlg [role=tab]").getByText("New", { exact: true }).click();
+      await l('.np-add-prop-dlg input[aria-label="Property name"]').fill("Labels");
+      await l('.np-add-prop-dlg select[aria-label="Property type"]').selectOption("multi_select");
+      await l(".np-add-prop-dlg").getByRole("button", { name: "Create & add" }).click();
+      await l(".np-add-prop-dlg").waitFor({ state: "hidden" });
+      await page.waitForFunction(() => Boolean(document.querySelector('.np-row[data-prop-id="labels"]')));
+      const labelsCreated = fixture.propertyWrites.at(-1).body;
+      assert.equal(labelsCreated.id, "labels");
+      assert.deepEqual(labelsCreated.options, []);
+      await l('.np-row[data-prop-id="labels"] input').fill("alpha");
+      await l('.np-row[data-prop-id="labels"] input').press("Enter");
+      await waitFor(() => edits().length === 14, "freeform multi add");
+      assert.deepEqual(lastEdit().body, { properties: { labels: ["alpha"] }, expected_rev: 13 });
+      await l('.np-row[data-prop-id="labels"] input').fill("beta");
+      await l('.np-row[data-prop-id="labels"] .np-chip-add').click();
+      await waitFor(() => edits().length === 15, "freeform multi button add");
+      assert.deepEqual(lastEdit().body, {
+        properties: { labels: ["alpha", "beta"] },
+        expected_rev: 14,
+      });
+      await l('.np-row[data-prop-id="labels"] button[aria-label*="alpha"]').click();
+      await waitFor(() => edits().length === 16, "freeform multi remove");
+      assert.deepEqual(lastEdit().body, { properties: { labels: ["beta"] }, expected_rev: 15 });
+      await l('.np-row[data-prop-id="labels"] button[aria-label*="beta"]').click();
+      await waitFor(() => edits().length === 17, "freeform multi empty array");
+      assert.deepEqual(lastEdit().body, { properties: { labels: [] }, expected_rev: 16 });
+
+      // Pending option input is included when creating a configured option list.
+      await page.locator(".np-bar-head").getByRole("button", { name: /Add property/ }).click();
+      await l(".np-add-prop-dlg").waitFor();
+      await page.locator(".np-add-prop-dlg [role=tab]").getByText("New", { exact: true }).click();
+      await l('.np-add-prop-dlg input[aria-label="Property name"]').fill("Priority");
+      await l('.np-add-prop-dlg select[aria-label="Property type"]').selectOption("select");
+      await l(".np-add-prop-dlg .np-option-input-row input").fill("High");
+      await l(".np-add-prop-dlg").getByRole("button", { name: "Create & add" }).click();
+      await l(".np-add-prop-dlg").waitFor({ state: "hidden" });
+      const priorityCreated = fixture.propertyWrites.at(-1).body;
+      assert.equal(priorityCreated.id, "priority");
+      assert.deepEqual(priorityCreated.options, [{ value: "High", color: "gray" }]);
+
+      // Unfamiliar legacy select value stays selectable after a background focus refresh.
+      const currentNoteProps = fixture.noteProps.get("a");
+      fixture.noteProps.set("a", {
+        rev: currentNoteProps.rev + 1,
+        properties: { ...currentNoteProps.properties, status: "Legacy status" },
+      });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction(
+        () => document.querySelector('.np-row[data-prop-id="status"] select')?.value === "Legacy status",
+      );
+      await l('.np-row[data-prop-id="status"] select').selectOption("Done");
+      await waitFor(() => edits().length === 18, "legacy select change");
+      assert.equal(lastEdit().body.expected_rev, currentNoteProps.rev + 1);
+
+      // Korean IME: Enter during composition is ignored; blur defers commit until compositionend.
+      const noteInput = l('.np-row[data-prop-id="note"] input');
+      await noteInput.focus();
+      await noteInput.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+      await noteInput.fill("한글 초안");
+      await noteInput.press("Enter");
+      await page.waitForTimeout(120);
+      assert.equal(edits().length, 18, "Enter during composition does not save");
+      await noteInput.blur();
+      await page.waitForTimeout(80);
+      assert.equal(edits().length, 18, "blur during composition defers commit");
+      await noteInput.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+      await waitFor(() => edits().length === 19, "deferred commit after compositionend");
+      assert.deepEqual(lastEdit().body, { properties: { note: "한글 초안" }, expected_rev: lastEdit().body.expected_rev });
+
+      // Existing global property: adding focuses the editor without creating or claiming persistence.
+      const currentProps = fixture.noteProps.get("a");
+      fixture.globalProps.set("extra_global", {
+        id: "extra_global",
+        name: "Extra global",
+        type: "text",
+        rev: 1,
+      });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForTimeout(150);
+      const propertyCreatesBefore = fixture.propertyWrites.length;
+      await page.locator(".np-bar-head").getByRole("button", { name: /Add property/ }).click();
+      await l(".np-add-prop-dlg").waitFor();
+      await l(".np-existing-list").getByRole("button", { name: /Extra global/ }).click();
+      await l(".np-add-prop-dlg").waitFor({ state: "hidden" });
+      await page.waitForFunction(() => Boolean(document.querySelector('.np-row[data-prop-id="extra_global"]')));
+      assert.equal(fixture.propertyWrites.length, propertyCreatesBefore, "reuse does not create a property");
+      await page.waitForFunction(() =>
+        document.activeElement?.closest('.np-row[data-prop-id="extra_global"]') !== null,
+      );
+      assert.equal(
+        fixture.noteProps.get("a").properties.extra_global,
+        undefined,
+        "adding existing property alone does not persist a value",
+      );
+      await setValue('.np-row[data-prop-id="extra_global"] input', "Extra value");
+      await waitFor(() => edits().length === 20, "reused property value saves");
+      assert.deepEqual(lastEdit().body, {
+        properties: { extra_global: "Extra value" },
+        expected_rev: currentProps.rev,
+      });
+
+      // 409 conflict keeps local draft, shows server/local values, allows explicit retry or discard.
+      let beforeConflict = fixture.noteProps.get("a");
+      fixture.noteProps.set("a", {
+        rev: beforeConflict.rev + 1,
+        properties: { ...beforeConflict.properties, points: 99 },
+      });
+      const pointsInput = l('.np-row[data-prop-id="points"] input');
+      await pointsInput.fill("5");
+      await pointsInput.press("Enter");
+      await l(".np-conflict-panel").waitFor();
+      const conflictText = await l(".np-conflict-panel").textContent();
+      assert.ok(conflictText.includes("Server value") && conflictText.includes("99"));
+      assert.ok(conflictText.includes("Your value") && conflictText.includes("5"));
+      assert.equal(await pointsInput.inputValue(), "5", "draft kept during conflict");
+      assert.equal(fixture.notes.get("a").body, "# Fixture a\n\nOriginal note body.", "note body untouched");
+      assert.equal(
+        await l(".np-conflict-panel .btn.pri").textContent(),
+        "Retry save",
+      );
+      const writesBeforeRetry = edits().length;
+      await l(".np-conflict-panel .btn.pri").click();
+      await waitFor(() => edits().length === writesBeforeRetry + 1, "conflict retry save");
+      assert.equal(lastEdit().body.expected_rev, beforeConflict.rev + 1);
+      assert.deepEqual(lastEdit().body.properties, { points: 5 });
+      await l(".np-conflict-panel").waitFor({ state: "hidden" });
+      assert.equal(await pointsInput.inputValue(), "5");
+
+      // Explicit discard restores the latest server value.
+      beforeConflict = fixture.noteProps.get("a");
+      fixture.noteProps.set("a", {
+        rev: beforeConflict.rev + 1,
+        properties: { ...beforeConflict.properties, points: 7 },
+      });
+      await pointsInput.fill("8");
+      await pointsInput.press("Enter");
+      await l(".np-conflict-panel").waitFor();
+      await l(".np-conflict-panel .btn.line").click();
+      await l(".np-conflict-panel").waitFor({ state: "hidden" });
+      assert.equal(await pointsInput.inputValue(), "7");
+      assert.equal(fixture.noteProps.get("a").properties.points, 7);
+
+      // Permission loss on write clears protected data instead of leaving values on screen.
+      const origServe = fixture.serve;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        if (req.method() === "PUT" && new URL(req.url()).pathname === "/api/notes/a/properties") {
+          fixture.serve = origServe;
+          return route.fulfill({ status: 403, json: { detail: "Forbidden" } });
+        }
+        return origServe(route);
+      };
+      const noteInput2 = l('.np-row[data-prop-id="note"] input');
+      await noteInput2.fill("Forbidden change");
+      await noteInput2.press("Enter");
+      await l(".np-bar .db-inline-error").waitFor();
+      assert.ok((await l(".np-bar .db-inline-error").textContent()).includes("no longer have access"));
+      assert.equal(await page.locator(".np-row").count(), 0, "protected values removed");
+    });
+  });
+
+  // Phase 2: server-backed link dialog pagination, search, dedup, 100 cap, conflict preservation.
+  await scenario("link documents candidate paging search dedup cap conflict reconcile", async () => {
+    await withPage(
+      browser,
+      { width: 1440, lang: "en", theme: "light", fixtureOptions: { manyNotes: true } },
+      async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        const waitFor = async (pred, msg, timeout = 7000) => {
+          const deadline = Date.now() + timeout;
+          while (Date.now() < deadline) {
+            if (pred()) return;
+            await page.waitForTimeout(20);
+          }
+          assert.ok(pred(), msg);
+        };
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await page.locator(".db-link-docs-btn").click();
+        const dialog = page.locator(".db-link-docs-dlg");
+        await dialog.waitFor();
+        assert.ok(await dialog.evaluate((el) => el.classList.contains("dlg")));
+        const search = dialog.locator('input[type="search"]');
+        const items = dialog.locator(".db-link-docs-item");
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        assert.equal(await items.count(), 50, "first candidate page has 50 items");
+        assert.ok((await items.first().textContent()).includes("Candidate 001"));
+        await dialog.getByRole("button", { name: "Load more documents" }).click();
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 100);
+        await dialog.getByRole("button", { name: "Load more documents" }).click();
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 132);
+        const titles = await items.locator(".db-link-docs-title").allTextContents();
+        assert.equal(new Set(titles).size, titles.length, "candidate pages deduplicate by id");
+        assert.equal(await dialog.getByRole("button", { name: "Load more documents" }).count(), 0);
+
+        // Already-linked badge is server-backed and independent of the active query.
+        await search.fill("Kickoff");
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 1);
+        const kickoff = items.first();
+        assert.ok((await kickoff.textContent()).includes("Already linked"));
+        assert.equal(await kickoff.locator('input[type="checkbox"]').isChecked(), true);
+        assert.equal(await kickoff.locator('input[type="checkbox"]').isDisabled(), true);
+        await search.fill("");
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+
+        // Selection survives search changes and is deduplicated.
+        await items.filter({ hasText: "Candidate 001" }).locator('input[type="checkbox"]').check();
+        assert.ok((await dialog.locator(".db-link-docs-selection").textContent()).includes("1 of 100"));
+        // IME-safe search waits for compositionend before querying.
+        const candidateQueries = [];
+        const origServe = fixture.serve;
+        fixture.serve = async (route) => {
+          const url = new URL(route.request().url());
+          if (url.pathname === "/api/databases/db1/attach-candidates") {
+            candidateQueries.push(url.searchParams.get("q") || "");
+          }
+          return origServe(route);
+        };
+        await search.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true })));
+        await search.fill("Candidate 129");
+        await page.waitForTimeout(420);
+        assert.equal(candidateQueries.some((q) => q.includes("Candidate 129")), false, "no search while composing");
+        await search.evaluate((el) => el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true })));
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 1);
+        assert.ok(candidateQueries.some((q) => q === "Candidate 129"), "search query after compositionend");
+        assert.ok((await items.first().textContent()).includes("Candidate 129"));
+        await items.first().locator('input[type="checkbox"]').check();
+        assert.ok((await dialog.locator(".db-link-docs-selection").textContent()).includes("2 of 100"));
+        fixture.serve = origServe;
+        await search.fill("");
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        assert.equal(
+          await items.filter({ hasText: "Candidate 001" }).locator('input[type="checkbox"]').isChecked(),
+          true,
+          "selection preserved across search pages",
+        );
+
+        // 100-item selection cap with localized feedback.
+        const clickAllVisible = async () => {
+          await page.evaluate(() => {
+            for (const box of document.querySelectorAll(
+              '.db-link-docs-item input[type="checkbox"]:not(:disabled)',
+            )) {
+              if (!box.checked) box.click();
+            }
+          });
+        };
+        // Currently 2 selected (Candidate 001 and 129); fill the rest of page one.
+        await clickAllVisible();
+        await page.waitForFunction(
+          () => document.querySelector(".db-link-docs-selection")?.textContent?.includes("51 of 100"),
+        );
+        await dialog.getByRole("button", { name: "Load more documents" }).click();
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 100);
+        await clickAllVisible();
+        await page.waitForFunction(
+          () => document.querySelector(".db-link-docs-selection")?.textContent?.includes("100 of 100"),
+        );
+        await dialog.getByRole("button", { name: "Load more documents" }).click();
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 132);
+        const extra = items.filter({ hasText: "Candidate 101" }).locator('input[type="checkbox"]');
+        await extra.click();
+        await dialog.locator(".db-inline-error").waitFor();
+        assert.ok((await dialog.locator(".db-inline-error").textContent()).includes("at most 100"));
+        assert.equal(await extra.isChecked(), false, "101st candidate is not selected");
+        await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+        await dialog.waitFor({ state: "hidden" });
+
+        // Conflict preserves selection and origin, then retry succeeds with refreshed db rev.
+        await page.locator(".db-link-docs-btn").click();
+        await dialog.waitFor();
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        const cand1 = items.filter({ hasText: "Candidate 001" }).locator('input[type="checkbox"]');
+        await cand1.check();
+        fixture.db("db1").rev += 1;
+        const attachBefore = fixture.mutations.filter((m) => m.path.endsWith("/attach-notes")).length;
+        await dialog.locator('button[type="submit"]').click();
+        await waitFor(
+          () => fixture.mutations.filter((m) => m.path.endsWith("/attach-notes")).length === attachBefore + 1,
+          "stale attach sent",
+        );
+        await dialog.locator(".db-inline-error").waitFor();
+        assert.equal(await dialog.isVisible(), true, "dialog stays open on recoverable conflict");
+        assert.equal(await cand1.isChecked(), true, "selection preserved on conflict");
+        assert.equal(
+          fixture.mutations.filter((m) => m.path.endsWith("/attach-notes")).at(-1).body.expected_db_rev,
+          fixture.db("db1").rev - 1,
+          "first attach used stale rev",
+        );
+        await dialog.locator('button[type="submit"]').click();
+        await dialog.waitFor({ state: "hidden" });
+        const attachMutations = fixture.mutations.filter((m) => m.path.endsWith("/attach-notes"));
+        assert.equal(attachMutations.at(-1).body.expected_db_rev, fixture.db("db1").rev, "retry used refreshed rebuilt rev");
+        assert.ok(fixture.db("db1").rows.some((r) => r.note_id === "cand-001"), "candidate attached");
+
+        // already_attached reconciliation removes only completed selections.
+        await page.locator(".db-link-docs-btn").click();
+        await dialog.waitFor();
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        await search.fill("Candidate 002");
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 1);
+        await items.first().locator('input[type="checkbox"]').check();
+        await search.fill("Candidate 003");
+        await page.waitForFunction(
+          () =>
+            document.querySelectorAll(".db-link-docs-item").length === 1 &&
+            document.querySelector(".db-link-docs-item")?.textContent?.includes("Candidate 003"),
+        );
+        await items.first().locator('input[type="checkbox"]').check();
+        assert.ok((await dialog.locator(".db-link-docs-selection").textContent()).includes("2 of 100"));
+        // Simulate another window linking Candidate 002 before submit.
+        const nextPos = fixture.db("db1").rows.reduce((max, r) => Math.max(max, r.position), -1) + 1;
+        fixture.db("db1").rows.push({
+          id: "external-cand-002",
+          database_id: "db1",
+          note_id: "cand-002",
+          restricted: false,
+          title: "Candidate 002",
+          icon: "",
+          cover: "",
+          values: {},
+          position: nextPos,
+          rev: 1,
+          created: "2026-01-01T00:00:00Z",
+          updated: "2026-01-01T00:00:00Z",
+        });
+        const rowsBefore = fixture.db("db1").rows.length;
+        await dialog.locator('button[type="submit"]').click();
+        await dialog.waitFor({ state: "hidden" });
+        assert.equal(fixture.db("db1").rows.length, rowsBefore + 1, "only unattached candidate created a row");
+        assert.ok(fixture.db("db1").rows.some((r) => r.note_id === "cand-003"));
+        assert.equal(
+          fixture.db("db1").rows.filter((r) => r.note_id === "cand-002").length,
+          1,
+          "already attached candidate not duplicated",
+        );
+        await page.locator(".db-link-docs-btn").click();
+        await dialog.waitFor();
+        await search.fill("Candidate 002");
+        await page.waitForFunction(
+          () =>
+            document.querySelectorAll(".db-link-docs-item").length === 1 &&
+            document.querySelector(".db-link-docs-item")?.textContent?.includes("Already linked"),
+        );
+        await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      },
+    );
+  });
+
+  // Phase 2: property manager global reuse/collision/409, collaboration 409 non-reload,
+  // restricted duplicate and delete copy distinctions.
+  await scenario("database property manager globals collaboration restricted and delete copy", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      const waitFor = async (pred, msg, timeout = 6000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (pred()) return;
+          await page.waitForTimeout(20);
+        }
+        assert.ok(pred(), msg);
+      };
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      fixture.globalProps.set("extra_global", {
+        id: "extra_global",
+        name: "Extra Global",
+        type: "text",
+        rev: 1,
+      });
+      fixture.globalProps.set("owner", { id: "owner", name: "Owner", type: "text", rev: 1 });
+      const propertyGets = [];
+      const origServe = fixture.serve;
+      let failNextSchemaForId = false;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "GET" && url.pathname === "/api/properties") propertyGets.push(Date.now());
+        if (req.method() === "PUT" && url.pathname === "/api/databases/db1" && failNextSchemaForId) {
+          failNextSchemaForId = false;
+          return route.fulfill({ status: 409, json: { detail: "property_id_in_use" } });
+        }
+        return origServe(route);
+      };
+
+      await page.getByRole("button", { name: "Manage properties" }).click();
+      const manager = page.locator(".db-prop-manager");
+      await manager.waitFor();
+      assert.ok(await manager.evaluate((el) => el.classList.contains("dlg")));
+      // Existing global definition can be added directly without creating a new property.
+      const globalButton = manager.getByRole("button", { name: /Add global property: Extra Global/ });
+      await globalButton.waitFor();
+      const schemaPutsBefore = fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1").length;
+      await globalButton.click();
+      await waitFor(
+        () =>
+          fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1").length ===
+          schemaPutsBefore + 1,
+        "global property added to db schema",
+      );
+      const addGlobalBody = fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1").at(-1).body;
+      assert.ok(addGlobalBody.properties.some((p) => p.id === "extra_global"), "reuses global id");
+      await manager.locator('.db-prop-row[data-prop-id="extra_global"]').waitFor();
+
+      // New property that collides with a global name gets a suffixed unique ID.
+      await manager.locator('.db-add-prop-form input[aria-label="Property name"]').fill("Owner");
+      await manager.getByRole("button", { name: "Add property" }).click();
+      await waitFor(
+        () =>
+          fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1").length ===
+          schemaPutsBefore + 2,
+        "collision-safe property add",
+      );
+      const ownerBody = fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1").at(-1).body;
+      assert.ok(ownerBody.properties.some((p) => p.id === "owner_2" && p.name === "Owner"));
+      await manager.locator('.db-prop-row[data-prop-id="owner_2"]').waitFor();
+
+      // 409 property_id_in_use refetches the catalog and shows localized error text.
+      const getsBeforeConflict = propertyGets.length;
+      failNextSchemaForId = true;
+      await manager.locator('.db-add-prop-form input[aria-label="Property name"]').fill("Retry Field");
+      await manager.getByRole("button", { name: "Add property" }).click();
+      await manager.locator(".db-prop-error").waitFor();
+      assert.ok((await manager.locator(".db-prop-error").textContent()).includes("property ID is still used"));
+      await waitFor(() => propertyGets.length > getsBeforeConflict, "catalog refetched on 409");
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0, "non-reload 409 for property id");
+      await manager.getByRole("button", { name: "Add property" }).click();
+      await waitFor(
+        () =>
+          fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1").length ===
+          schemaPutsBefore + 3,
+        "property retry succeeds",
+      );
+      assert.ok(
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1").at(-1).body.properties.some((p) => p.id === "retry_field"),
+      );
+      await manager.getByRole("button", { name: "Close", exact: true }).click();
+      await manager.waitFor({ state: "hidden" });
+
+      // Managed collaboration title rename is a non-reload 409 with localized copy.
+      fixture.notes.get("n-linked").collab = true;
+      const detailGets = [];
+      const origServe2 = fixture.serve;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "GET" && url.pathname === "/api/databases/db1") detailGets.push(Date.now());
+        return origServe2(route);
+      };
+      const titleInput = page.locator('tr[data-row-id="r1"] input.db-cell-input.title');
+      await titleInput.fill("Collab rename");
+      await titleInput.press("Enter");
+      const collabRow = page.locator('tr[data-row-id="r1"] [data-save-state="rejected"]');
+      await collabRow.waitFor();
+      assert.ok((await collabRow.textContent()).includes("live collaboration"));
+      await page.waitForTimeout(200);
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0, "collaboration 409 does not reload banner");
+      assert.equal(detailGets.length, 0, "collaboration 409 does not reload detail");
+      assert.equal(fixture.row("db1", "r1").title, "Kickoff", "server title unchanged");
+
+      // Restricted linked duplicate returns a localized 409 without a reload banner or new row.
+      const rowsBefore = fixture.db("db1").rows.length;
+      await page.locator('tr[data-row-id="r5"] .db-row-menu-btn').click();
+      await page.locator(".db-row-menu").getByText("Duplicate row", { exact: true }).click();
+      await page.locator(".db-save-state.rejected").waitFor();
+      assert.ok((await page.locator(".db-save-state.rejected").textContent()).includes("restricted page"));
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0, "restricted source is non-reload");
+      assert.equal(fixture.db("db1").rows.length, rowsBefore, "restricted duplicate creates no row");
+
+      // Delete database copy explains retained pages/properties and removed unlinked rows.
+      await page.locator(".db-header-actions .btn.icon").click();
+      await page.locator(".pop").getByText("Delete database").click();
+      await l(".db-confirm-dlg").waitFor();
+      const deleteCopy = await l(".db-confirm-dlg").textContent();
+      assert.ok(deleteCopy.includes("Linked wiki pages and global properties are kept"));
+      assert.ok(deleteCopy.includes("unlinked rows are permanently removed"));
+      await l(".db-confirm-dlg").getByRole("button", { name: "Cancel" }).click();
+      fixture.serve = origServe;
+      fixture.notes.get("n-linked").collab = false;
+    });
+  });
+
+  // Phase 2: two windows share a workspace; database view refreshes across tabs and focus
+  // without wiping dirty Markdown or dirty cell drafts.
+  await scenario("open database cross-window refresh preserves dirty drafts", async () => {
+    const fixture = createFixture({ role: "owner", lang: "en" });
+    const context = await browser.newContext({
+      locale: "en-US",
+      viewport: { width: 1440, height: 900 },
+      colorScheme: "light",
+    });
+    const errors = [];
+    const setupPage = async (noteId) => {
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      page.on("pageerror", (error) => errors.push(error.message));
+      page.on("console", (message) => {
+        if (
+          message.type() === "error" &&
+          !/Failed to load resource: the server responded with a status of (403|409|503)/.test(message.text())
+        ) {
+          errors.push(message.text());
+        }
+      });
+      await page.addInitScript(() => {
+        localStorage.setItem("graphstead-lang", "en");
+        localStorage.setItem("wiki-theme", "light");
+      });
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.hostname !== "example.invalid") return route.abort();
+        return fixture.serve(route);
+      });
+      await page.goto(`https://example.invalid/?workspace=w&note=${noteId}`);
+      await page.locator("#note-title").waitFor();
+      return page;
+    };
+    const waitFor = async (pred, msg, timeout = 8000) => {
+      const deadline = Date.now() + timeout;
+      while (Date.now() < deadline) {
+        if (await pred()) return;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.ok(await pred(), msg);
+    };
+    try {
+      const docPage = await setupPage("n-linked");
+      const dbPage = await setupPage("a");
+      const dbHelpers = makePageHelpers(dbPage, fixture);
+      await dbHelpers.openDatabaseByName("Roadmap");
+      await dbPage.locator(".db-table tbody tr").first().waitFor();
+
+      // Dirty Markdown title draft on the document page is preserved across notes refresh.
+      const docTitle = docPage.locator("#note-title");
+      await docTitle.fill("Unsaved markdown draft");
+      // Second page edits an unlinked row, publishing a row sync and a notes refresh everywhere.
+      const r2Title = dbPage.locator('tr[data-row-id="r2"] input.db-cell-input.title');
+      await r2Title.fill("Review second window");
+      await r2Title.press("Enter");
+      await waitFor(() => fixture.row("db1", "r2").title === "Review second window", "row r2 saved");
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      assert.equal(await docTitle.inputValue(), "Unsaved markdown draft", "dirty Markdown title kept");
+      assert.equal(fixture.notes.get("n-linked").title, "Kickoff page");
+
+      // Editing a global property on the document page updates the already-open database tab.
+      await docPage.locator(".np-bar").waitFor();
+      const noteProp = docPage.locator('.np-row[data-prop-id="note"] input');
+      await noteProp.fill("Cross-window value");
+      await noteProp.press("Enter");
+      await waitFor(
+        () => fixture.noteProps.get("n-linked")?.properties.note === "Cross-window value",
+        "note property saved",
+      );
+      await waitFor(
+        async () =>
+          (await dbPage.locator('tr[data-row-id="r1"] input[aria-label="Note"]').inputValue()) ===
+          "Cross-window value",
+        "open database refreshed from peer tab",
+      );
+      assert.equal(await docTitle.inputValue(), "Unsaved markdown draft", "draft survives property sync");
+
+      // Linked title rename refreshes notes in both windows.
+      const r1Title = dbPage.locator('tr[data-row-id="r1"] input.db-cell-input.title');
+      await r1Title.fill("Kickoff renamed");
+      await r1Title.press("Enter");
+      await waitFor(() => fixture.notes.get("n-linked").title === "Kickoff renamed", "linked note renamed");
+      await waitFor(
+        async () => (await docPage.locator("#side .doc, #side .pinned-page").allTextContents()).some((text) => text.includes("Kickoff renamed")),
+        "sidebar refreshed after linked rename",
+      );
+      assert.equal(await docTitle.inputValue(), "Unsaved markdown draft", "draft survives linked rename refresh");
+
+      // Window-focus refresh of an open database keeps dirty cell drafts while pulling server state.
+      const noteCell = dbPage.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+      await noteCell.fill("Local dirty cell");
+      const target = fixture.row("db1", "r1");
+      target.values.note = "External focus value";
+      target.rev += 1;
+      fixture.db("db1").content_rev += 1;
+      const detailGets = [];
+      const origServe = fixture.serve;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "GET" && url.pathname === "/api/databases/db1") detailGets.push(Date.now());
+        return origServe(route);
+      };
+      await dbPage.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await waitFor(() => detailGets.length > 0, "focus triggers database refresh");
+      await dbPage.waitForTimeout(200);
+      assert.equal(await noteCell.inputValue(), "Local dirty cell", "dirty cell draft preserved on focus refresh");
+      fixture.serve = origServe;
+      assert.deepEqual(errors, [], "no page or console errors in either window");
+    } finally {
+      await context.close();
+    }
+  });
+
+  // Phase 2: stale GET/PUT responses from a previous note identity are ignored after switching notes.
+  await scenario("note properties stale response race across note switch", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture }) => {
+      const waitFor = async (pred, msg, timeout = 7000) => {
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+          if (await pred()) return;
+          await page.waitForTimeout(20);
+        }
+        assert.ok(await pred(), msg);
+      };
+      const origServe = fixture.serve;
+      // Use explicit deferred gates so the first GET is held until after the note switch.
+      const startGet = Promise.withResolvers();
+      const releaseGet = Promise.withResolvers();
+      const startPut = Promise.withResolvers();
+      const releasePut = Promise.withResolvers();
+      let realGetHeld = false;
+      let realPutHeld = false;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (!realGetHeld && req.method() === "GET" && url.pathname === "/api/notes/a/properties") {
+          realGetHeld = true;
+          startGet.resolve();
+          await releaseGet.promise;
+        }
+        if (!realPutHeld && req.method() === "PUT" && url.pathname === "/api/notes/a/properties") {
+          realPutHeld = true;
+          startPut.resolve();
+          await releasePut.promise;
+        }
+        return origServe(route);
+      };
+      // Reload the page so the held initial GET is the one the bar observes.
+      await page.reload();
+      await startGet.promise;
+      // Populate a's data before releasing the response; the page should already be on n-linked.
+      fixture.noteProps.set("a", { rev: 1, properties: { note: "SECRET_A" } });
+      const nLinkedEntry = fixture.noteProps.get("n-linked");
+      await page.locator("#side .doc, #side .pinned-page").filter({ hasText: "Kickoff page" }).first().click();
+      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Kickoff page");
+      await page.waitForFunction(() => {
+        const chip = document.querySelector(".np-db-chip");
+        return Boolean(chip && chip.textContent.includes("Roadmap"));
+      });
+      releaseGet.resolve();
+      await page.waitForTimeout(250);
+      assert.equal(await page.locator(".np-bar").textContent().then((text) => text.includes("SECRET_A")), false, "stale note data never renders");
+      assert.equal(await page.locator('.np-row[data-prop-id="note"] input').inputValue(), "", "next note renders its own values");
+      // Switch back to a, release the GET, then hold a PUT and switch away again.
+      await page.locator("#side .doc, #side .pinned-page").filter({ hasText: "Page a" }).first().click();
+      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Page a");
+      await page.waitForFunction(() => {
+        const input = document.querySelector('.np-row[data-prop-id="note"] input');
+        return Boolean(input && input.value === "SECRET_A");
+      });
+      const noteInput = page.locator('.np-row[data-prop-id="note"] input');
+      await noteInput.fill("A changed in flight");
+      await noteInput.press("Enter");
+      await startPut.promise;
+      await page.locator("#side .doc, #side .pinned-page").filter({ hasText: "Kickoff page" }).first().click();
+      await page.waitForFunction(() => document.querySelector("#note-title")?.value === "Kickoff page");
+      await page.waitForFunction(() => {
+        const chip = document.querySelector(".np-db-chip");
+        return Boolean(chip && chip.textContent.includes("Roadmap"));
+      });
+      releasePut.resolve();
+      await page.waitForTimeout(300);
+      assert.equal(await page.locator(".np-bar").textContent().then((text) => text.includes("A changed in flight")), false, "stale PUT response does not touch the next note");
+      assert.equal(fixture.noteProps.get("a").properties.note, "A changed in flight", "server accepted A's write");
+      assert.equal(nLinkedEntry?.properties?.note ?? undefined, fixture.noteProps.get("n-linked")?.properties?.note, "other note untouched");
+      assert.equal(await page.locator("#note-title").inputValue(), "Kickoff page");
+    });
+  });
+
+  // Phase 2: 1440/390 × light/dark × KO/EN bar and dialog matrix, chip flush/navigation,
+  // touch targets, dialog scrolling and zero horizontal overflow.
+  for (const width of [1440, 390]) {
+    for (const theme of ["light", "dark"]) {
+      for (const lang of ["ko", "en"]) {
+        await scenario(`note properties bar matrix ${width} ${theme} ${lang}`, async () => {
+          await withPage(
+            browser,
+            { width, lang, theme, fixtureOptions: { koProps: lang === "ko" } },
+            async ({ page, fixture }) => {
+              const l = (selector) => page.locator(selector).first();
+              const waitFor = async (pred, msg, timeout = 7000) => {
+                const deadline = Date.now() + timeout;
+                while (Date.now() < deadline) {
+                  if (await pred()) return;
+                  await page.waitForTimeout(20);
+                }
+                assert.ok(await pred(), msg);
+              };
+              await l(".np-bar").waitFor();
+              // Attach Roadmap through the bar menu (label text is the database name in both locales).
+              await l(".np-bar-head .np-action-btn").click();
+              await page.locator(".pop").getByText("Roadmap", { exact: true }).click();
+              await page.waitForFunction(() => Boolean(document.querySelector('.np-row[data-prop-id="note"]')));
+              const labelCollapse = await l(".np-collapse-btn").getAttribute("aria-label");
+              assert.ok(labelCollapse && labelCollapse.trim().length > 0);
+              const docTitle = await l('.np-row[data-prop-id="note"] input').getAttribute("aria-label");
+              assert.equal(docTitle, lang === "ko" ? "메모" : "Note");
+              // Multi select add via portal menu; add one tag so pill remove exists.
+              await l('.np-row[data-prop-id="tags"] .np-chip-add').click();
+              await page.locator(".pop").getByText("RAG", { exact: true }).click();
+              await page.waitForFunction(() => Boolean(document.querySelector('.np-pill-x')));
+              if (width === 390) {
+                // Portal menu items tested via Add database menu.
+                await l(".np-bar-head .np-action-btn").click();
+                const portalItems = page.locator(".pop .it");
+                await portalItems.first().waitFor();
+                const itemCount = await portalItems.count();
+                for (let i = 0; i < itemCount; i += 1) {
+                  const box = await portalItems.nth(i).boundingBox();
+                  assert.ok(box && box.height >= 44, `portal item ${i} height ${box?.height}`);
+                }
+                await page.keyboard.press("Escape");
+              }
+              // Date clear control exists after a value; then chip navigation flushes the pending text draft.
+              await l('.np-row[data-prop-id="due"] input').fill("2024-02-29");
+              await l('.np-row[data-prop-id="due"] input').press("Enter");
+              await page.waitForFunction(() => Boolean(document.querySelector('.np-row[data-prop-id="due"] .np-clear-btn')));
+              const noteInput = l('.np-row[data-prop-id="note"] input');
+              await noteInput.fill("Draft before nav");
+              const chip = l(".np-db-chip");
+              assert.equal(await chip.textContent().then((text) => text.includes("Roadmap")), true);
+              if (width === 390) {
+                const targets = [
+                  ".np-collapse-btn",
+                  ".np-db-chip",
+                  ".np-bar-head .np-action-btn",
+                  ".np-pill-x",
+                  ".np-chip-add",
+                  ".np-clear-btn",
+                  ".np-check-label",
+                ];
+                for (const selector of targets) {
+                  const el = page.locator(selector).first();
+                  if ((await el.count()) === 0) continue;
+                  const box = await el.boundingBox();
+                  assert.ok(
+                    box && box.width >= 44 && box.height >= 44,
+                    `${lang} ${theme} ${selector} target ${box?.width}x${box?.height}`,
+                  );
+                }
+                const inputs = await page.locator(".np-input").all();
+                for (const input of inputs) {
+                  const box = await input.boundingBox();
+                  assert.ok(box && box.height >= 44, `bar input height ${box?.height}`);
+                }
+              }
+              await chip.click();
+              await l(".db-shell").waitFor();
+              await waitFor(
+                () => fixture.noteProps.get("a")?.properties.note === "Draft before nav",
+                "pending draft flushed before chip navigation",
+              );
+              assert.equal(
+                await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+                true,
+                "no horizontal overflow after database navigation",
+              );
+
+              // Link documents dialog: .dlg class, description, mobile fit and 44px rows.
+              await l(".db-link-docs-btn").click();
+              const linkDialog = page.locator(".db-link-docs-dlg");
+              await linkDialog.waitFor();
+              assert.ok(await linkDialog.evaluate((el) => el.classList.contains("dlg")));
+              assert.ok((await linkDialog.locator(".share-sub").textContent()).trim().length > 0);
+              await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length > 0);
+              if (width === 390) {
+                const dialogBox = await linkDialog.boundingBox();
+                assert.ok(dialogBox && dialogBox.width <= 390 && dialogBox.height <= 844);
+                const rows = await page.locator(".db-link-docs-item").all();
+                for (const row of rows.slice(0, 3)) {
+                  const box = await row.boundingBox();
+                  assert.ok(box && box.height >= 44, `link row height ${box?.height}`);
+                }
+              }
+              await page.keyboard.press("Escape");
+              await linkDialog.waitFor({ state: "hidden" });
+
+              // Add-property dialog: real tabs, description and reachable submit with overflow.
+              const matrixHelpers = makePageHelpers(page, fixture);
+              await matrixHelpers.openSidebar();
+              await page
+                .locator("#side .doc:visible, #side .pinned-page:visible, .drawer .doc:visible, .drawer .pinned-page:visible")
+                .filter({ hasText: "Page a" })
+                .first()
+                .click();
+              await page.waitForFunction(() => Boolean(document.querySelector(".np-bar")));
+              await page.locator(".np-bar-head").getByRole("button", { name: lang === "ko" ? /속성 추가/ : /Add property/ }).click();
+              const addDialog = page.locator(".np-add-prop-dlg");
+              await addDialog.waitFor();
+              assert.ok(await addDialog.evaluate((el) => el.classList.contains("dlg")));
+              assert.ok((await addDialog.locator(".share-sub").textContent()).trim().length > 0);
+              assert.equal(await addDialog.locator('[role="tablist"]').count(), 1);
+              assert.equal(await addDialog.locator('[role="tab"]').count(), 2);
+              if (width === 390) {
+                const box = await addDialog.boundingBox();
+                assert.ok(box && box.width <= 390 && box.height <= 844);
+                const style = await addDialog.evaluate((el) => ({
+                  overflowY: getComputedStyle(el).overflowY,
+                  scrollable: el.scrollHeight >= el.clientHeight,
+                }));
+                assert.ok(style.overflowY === "auto" || style.overflowY === "scroll", "dialog scrolls");
+                const submit = addDialog.getByRole("button", { name: lang === "ko" ? "생성하고 추가" : "Create & add" });
+                await submit.scrollIntoViewIfNeeded();
+                const submitBox = await submit.boundingBox();
+                assert.ok(submitBox && submitBox.height >= 44);
+              }
+              assert.equal(
+                await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+                true,
+                "no horizontal overflow with dialog open",
+              );
+              await page.keyboard.press("Escape");
+              await addDialog.waitFor({ state: "hidden" });
+            },
+          );
+        });
+      }
+    }
+  }
+
+  // Round 2 P1 #3 / P2 #3: catalog option order/color route through versioned
+  // PUT /api/properties/{id}, schema saves send canonical expected_properties,
+  // and option_catalog_mismatch is localized without a raw code.
+  await scenario("round 2 option catalog reorder color and canonical schema preconditions", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await l(".db-manage-props-btn").first().click();
+      const manager = page.locator(".db-prop-manager");
+      await manager.waitFor();
+      const statusRow = manager.locator('.db-prop-row[data-prop-id="status"]');
+      await statusRow.locator(".db-option-row").first().waitFor();
+      const dbPutsBefore = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1").length;
+      const putsBefore = dbPutsBefore();
+      // Reorder: move Todo down past Doing. Must be a catalog PUT, not a DB schema PUT.
+      await statusRow
+        .locator(".db-option-row")
+        .first()
+        .getByRole("button", { name: "Move option down" })
+        .click();
+      await waitForCondition(() => fixture.globalProps.get("status")?.options?.[0]?.value === "Doing", "option reorder");
+      const reorderWrites = fixture.propertyWrites.filter((w) => w.method === "PUT");
+      const reorderReq = reorderWrites.at(-1);
+      assert.equal(reorderReq.path, "/api/properties/status");
+      assert.equal(reorderReq.body.expected_rev, 1);
+      assert.deepEqual(reorderReq.body.options.map((o) => o.value), ["Doing", "Todo", "Done"]);
+      assert.equal(dbPutsBefore(), putsBefore, "reorder does not go through database schema PUT");
+      // Recolor: Doing blue -> green through the versioned catalog endpoint.
+      await statusRow.locator(".db-option-color-select").first().selectOption("green");
+      await statusRow.locator(".db-option-row").first().getByRole("button", { name: "Apply" }).click();
+      await waitForCondition(() => {
+        const first = fixture.globalProps.get("status")?.options?.[0];
+        return first?.value === "Doing" && first?.color === "green";
+      }, "option recolor");
+      const recolorReq = fixture.propertyWrites.filter((w) => w.method === "PUT").at(-1);
+      assert.equal(recolorReq.path, "/api/properties/status");
+      assert.equal(recolorReq.body.expected_rev, 2);
+      assert.deepEqual(recolorReq.body.options, [
+        { value: "Doing", color: "green" },
+        { value: "Todo", color: "gray" },
+        { value: "Done", color: "green" },
+      ]);
+      assert.equal(dbPutsBefore(), putsBefore, "recolor does not go through database schema PUT");
+
+      // Subsequent schema edit sends the canonical catalog-resolved expected_properties.
+      const dbRevs = fixture.db("db1").rev;
+      const canonicalBeforeSchema = clone(fixture.canonicalProps("db1"));
+      await manager.locator('.db-add-prop-form input[aria-label="Property name"]').fill("Stage Note");
+      const putIndex = dbPutsBefore();
+      await manager.getByRole("button", { name: "Add property" }).click();
+      const deadline = Date.now() + 5000;
+      while (dbPutsBefore() <= putIndex && Date.now() < deadline) await page.waitForTimeout(20);
+      assert.ok(dbPutsBefore() > putIndex, "schema PUT sent");
+      await page.waitForFunction(() => {
+        const input = document.querySelector('.db-prop-manager .db-add-prop-form input[aria-label="Property name"]');
+        return Boolean(input && input.value === "");
+      });
+      const schemaReq = fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1").at(-1);
+      assert.equal(schemaReq.body.expected_rev, dbRevs);
+      assert.deepEqual(schemaReq.body.expected_properties, canonicalBeforeSchema);
+      assert.equal(
+        JSON.stringify(canonicalBeforeSchema.find((p) => p.id === "status").options),
+        JSON.stringify([
+          { value: "Doing", color: "green" },
+          { value: "Todo", color: "gray" },
+          { value: "Done", color: "green" },
+        ]),
+        "canonical expected_properties includes reordered recolored catalog options",
+      );
+      assert.ok(fixture.db("db1").properties.some((p) => p.name === "Stage Note"));
+
+      // Map option_catalog_mismatch cleanly to localized copy.
+      const origServe = fixture.serve;
+      let failOnce = true;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        if (failOnce && req.method() === "PUT" && new URL(req.url()).pathname === "/api/databases/db1") {
+          failOnce = false;
+          return route.fulfill({ status: 409, json: { detail: "option_catalog_mismatch" } });
+        }
+        return origServe(route);
+      };
+      await manager.locator('.db-add-prop-form input[aria-label="Property name"]').fill("Mismatch Field");
+      await page.waitForFunction(() => {
+        const btn = document.querySelector('.db-prop-manager .db-add-prop-form button[type="submit"]');
+        return Boolean(btn && !btn.disabled);
+      });
+      await manager.getByRole("button", { name: "Add property" }).click();
+      await manager.locator(".db-prop-error").waitFor();
+      const mismatchText = await manager.locator(".db-prop-error").textContent();
+      assert.ok(mismatchText.includes("option order or colors changed"), mismatchText);
+      assert.equal(mismatchText.includes("option_catalog_mismatch"), false, "no raw code");
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0, "catalog mismatch is a dialog-local error");
+      fixture.serve = origServe;
+    });
+  });
+
+  // Round 2 P1 #4: linked row writes require and thread CAS tokens and baseline metadata.
+  await scenario("round 2 linked row CAS tokens and metadata baselines", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const rowPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+      const contentBefore = fixture.db("db1").content_rev;
+      const titleInput = page.locator('tr[data-row-id="r1"] input.db-cell-input.title');
+      await titleInput.fill("Kickoff CAS");
+      await titleInput.press("Enter");
+      await waitForCondition(() => fixture.row("db1", "r1").title === "Kickoff CAS", "linked title saved");
+      const titleBody = rowPuts().at(-1).body;
+      assert.equal(titleBody.expected_rev, 1);
+      assert.equal(titleBody.expected_db_rev, 1);
+      assert.equal(titleBody.expected_note_rev, 2);
+      assert.equal(titleBody.expected_content_rev, contentBefore);
+      assert.equal(fixture.notes.get("n-linked").rev, 3);
+      // Wait for the follow-up refresh to expose the new note revision.
+      await waitForCondition(() => fixture.row("db1", "r1").rev === 2, "row rev 2");
+      await page.waitForTimeout(150);
+      const noteInput = page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+      await noteInput.fill("CAS value");
+      await noteInput.press("Enter");
+      await waitForCondition(() => fixture.row("db1", "r1").values.note === "CAS value", "linked value saved");
+      const valueBody = rowPuts().at(-1).body;
+      assert.deepEqual(valueBody.values, { note: "CAS value" });
+      assert.equal(valueBody.expected_rev, 2);
+      assert.equal(valueBody.expected_note_rev, 3);
+      assert.equal(valueBody.expected_properties_rev, 0);
+      assert.equal(typeof valueBody.expected_content_rev, "undefined");
+
+      // Linked cover edit carries the displayed baseline token.
+      await page.locator('tr[data-row-id="r1"] .db-row-open-btn').click();
+      const inspector = page.locator(".db-inspector");
+      await inspector.waitFor();
+      await inspector.locator('.cover-swatch[aria-label="gradient-ocean"]').click();
+      await waitForCondition(() => fixture.row("db1", "r1").cover === "gradient-ocean", "cover saved");
+      const coverBody = rowPuts().at(-1).body;
+      assert.equal(coverBody.cover, "gradient-ocean");
+      assert.equal(coverBody.expected_cover, "");
+      await page.waitForFunction(() =>
+        document.querySelector('.db-inspector .cover-swatch.active[aria-label="gradient-ocean"]'),
+      );
+      // Linked icon edit carries expected_icon baseline captured before the edit.
+      await inspector.locator(".db-inspector-icon").click();
+      await page.locator('.pop .emoji-cell[aria-label="star"]').click();
+      await waitForCondition(() => fixture.row("db1", "r1").icon === "i:star", "icon saved");
+      const iconBody = rowPuts().at(-1).body;
+      assert.equal(iconBody.icon, "i:star");
+      assert.equal(iconBody.expected_icon, "i:spark");
+    });
+  });
+
+  // Round 2 P1 #11: a dirty note draft is pinned to its starting revision across focus refreshes.
+  await scenario("round 2 dirty note draft focus refresh pins rev and conflicts", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture }) => {
+      const l = (selector) => page.locator(selector).first();
+      await l(".np-bar").waitFor();
+      fixture.noteProps.set("a", { rev: 0, properties: { note: "original", points: 1 } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction(() => {
+        const input = document.querySelector('.np-row[data-prop-id="note"] input');
+        return Boolean(input && input.value === "original");
+      });
+      const noteInput = l('.np-row[data-prop-id="note"] input');
+      await noteInput.fill("unsaved");
+      fixture.noteProps.set("a", { rev: 1, properties: { note: "remote", points: 42 } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction(() => {
+        const points = document.querySelector('.np-row[data-prop-id="points"] input');
+        const note = document.querySelector('.np-row[data-prop-id="note"] input');
+        return Boolean(points && points.value === "42" && note && note.value === "unsaved");
+      });
+      await noteInput.press("Enter");
+      await l(".np-conflict-panel").waitFor();
+      const writes = fixture.notePropertyWrites.filter((w) => w.noteId === "a");
+      assert.equal(writes.length, 1);
+      assert.deepEqual(writes[0].body, { properties: { note: "unsaved" }, expected_rev: 0 });
+      const text = await l(".np-conflict-panel").textContent();
+      assert.ok(text.includes("remote"), text);
+      assert.ok(text.includes("unsaved"), text);
+      assert.equal(await noteInput.inputValue(), "unsaved");
+      assert.equal(fixture.noteProps.get("a").properties.note, "remote");
+      assert.equal(fixture.noteProps.get("a").rev, 1);
+      await l(".np-conflict-panel .btn.pri").click();
+      await waitForCondition(() => fixture.noteProps.get("a").properties.note === "unsaved", "conflict retry saved");
+      assert.equal(fixture.noteProps.get("a").rev, 2);
+    });
+  });
+
+  // Round 2 P1 #11: a delayed rev 1 ack arriving after a rev 2 GET must be ignored.
+  await scenario("round 2 delayed rev 1 note ack ignored after rev 2 get", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture }) => {
+      const l = (selector) => page.locator(selector).first();
+      await l(".np-bar").waitFor();
+      fixture.noteProps.set("a", { rev: 0, properties: { note: "start", points: 1 } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction(() => {
+        const input = document.querySelector('.np-row[data-prop-id="note"] input');
+        return Boolean(input && input.value === "start");
+      });
+      const origServe = fixture.serve;
+      let held = false;
+      let releaseAck;
+      const ackHeld = Promise.withResolvers();
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (!held && req.method() === "PUT" && url.pathname === "/api/notes/a/properties") {
+          held = true;
+          const body = req.postDataJSON();
+          fixture.notePropertyWrites.push({ noteId: "a", body });
+          const current = fixture.noteProps.get("a");
+          const nextProps = { ...current.properties, ...body.properties };
+          fixture.noteProps.set("a", { rev: 1, properties: nextProps });
+          ackHeld.resolve();
+          await new Promise((resolve) => {
+            releaseAck = resolve;
+          });
+          return route.fulfill({
+            status: 200,
+            json: { note_id: "a", properties_rev: 1, properties: nextProps, changed: true },
+          });
+        }
+        return origServe(route);
+      };
+      const noteInput = l('.np-row[data-prop-id="note"] input');
+      await noteInput.fill("first");
+      await noteInput.press("Enter");
+      await ackHeld.promise;
+      fixture.noteProps.set("a", { rev: 2, properties: { note: "remote2", points: 9 } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction(() => {
+        const points = document.querySelector('.np-row[data-prop-id="points"] input');
+        return Boolean(points && points.value === "9");
+      });
+      assert.equal(await noteInput.inputValue(), "first", "dirty draft remains while ack is delayed");
+      releaseAck();
+      await page.waitForFunction(() => {
+        const note = document.querySelector('.np-row[data-prop-id="note"] input');
+        const points = document.querySelector('.np-row[data-prop-id="points"] input');
+        return Boolean(note && note.value === "remote2" && points && points.value === "9");
+      });
+      assert.equal(fixture.noteProps.get("a").rev, 2);
+      assert.equal(fixture.noteProps.get("a").properties.points, 9, "stale ack does not overwrite newer values");
+    });
+  });
+
+  // Round 2 P1 #12: in-flight revert original -> mid -> original ends at original.
+  await scenario("round 2 in-flight note revert is queued and ends at original", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture }) => {
+      const l = (selector) => page.locator(selector).first();
+      await l(".np-bar").waitFor();
+      fixture.noteProps.set("a", { rev: 0, properties: { note: "start" } });
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const noteInput = l('.np-row[data-prop-id="note"] input');
+      await page.waitForFunction(() => {
+        const input = document.querySelector('.np-row[data-prop-id="note"] input');
+        return Boolean(input && input.value === "start");
+      });
+      await noteInput.fill("original");
+      await noteInput.press("Enter");
+      await waitForCondition(() => fixture.noteProps.get("a")?.properties?.note === "original", "original saved");
+      const origServe = fixture.serve;
+      let heldMid = false;
+      let releaseMid;
+      const midHeld = Promise.withResolvers();
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (!heldMid && req.method() === "PUT" && url.pathname === "/api/notes/a/properties") {
+          heldMid = true;
+          midHeld.resolve();
+          await new Promise((resolve) => {
+            releaseMid = resolve;
+          });
+        }
+        return origServe(route);
+      };
+      await noteInput.fill("mid");
+      await noteInput.press("Enter");
+      await midHeld.promise;
+      await noteInput.fill("original");
+      await noteInput.press("Enter");
+      assert.equal(await noteInput.inputValue(), "original");
+      releaseMid();
+      await waitForCondition(() => fixture.noteProps.get("a")?.rev === 3, "revert acked");
+      assert.equal(fixture.noteProps.get("a").properties.note, "original");
+      const writes = fixture.notePropertyWrites.filter((w) => w.noteId === "a");
+      assert.equal(writes.length, 3);
+      assert.deepEqual(writes.map((w) => w.body), [
+        { properties: { note: "original" }, expected_rev: 0 },
+        { properties: { note: "mid" }, expected_rev: 1 },
+        { properties: { note: "original" }, expected_rev: 2 },
+      ]);
+      assert.equal(await noteInput.inputValue(), "original");
+      // Same revert, but Enter is pressed only after the held mid ack settles.
+      fixture.serve = origServe;
+      let heldSecond = false;
+      let releaseSecond;
+      const secondHeld = Promise.withResolvers();
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (!heldSecond && req.method() === "PUT" && url.pathname === "/api/notes/a/properties") {
+          heldSecond = true;
+          secondHeld.resolve();
+          await new Promise((resolve) => {
+            releaseSecond = resolve;
+          });
+        }
+        return origServe(route);
+      };
+      await noteInput.fill("mid2");
+      await noteInput.press("Enter");
+      await secondHeld.promise;
+      await noteInput.fill("original");
+      releaseSecond();
+      await waitForCondition(() => fixture.noteProps.get("a")?.rev === 4, "second mid acked");
+      assert.equal(fixture.noteProps.get("a").properties.note, "mid2");
+      assert.equal(await noteInput.inputValue(), "original", "draft survives own ack");
+      await noteInput.press("Enter");
+      await waitForCondition(() => fixture.noteProps.get("a")?.rev === 5, "late revert acked");
+      assert.equal(fixture.noteProps.get("a").properties.note, "original");
+      const allWrites = fixture.notePropertyWrites.filter((w) => w.noteId === "a");
+      assert.deepEqual(allWrites.slice(-2).map((w) => w.body), [
+        { properties: { note: "mid2" }, expected_rev: 3 },
+        { properties: { note: "original" }, expected_rev: 4 },
+      ]);
+      assert.equal(await noteInput.inputValue(), "original");
+      fixture.serve = origServe;
+    });
+  });
+
+  // Round 2 P2 #4 / #5: empty select options use text entry, legacy multi values stay
+  // visible/removable, and a legal "constructor" checkbox id is prototype-safe.
+  await scenario("round 2 database free select legacy tags and constructor checkbox", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { openDatabaseByName } = helpers;
+      fixture.db("db1").properties.push(
+        { id: "free_kind", name: "Free Kind", type: "select", options: [] },
+        { id: "constructor", name: "Constructor", type: "checkbox" },
+      );
+      const r2 = fixture.row("db1", "r2");
+      r2.values.free_kind = "Legacy";
+      r2.values.tags = ["OldTag", "Wiki"];
+      await openDatabaseByName("Roadmap");
+      await page.locator('tr[data-row-id="r2"]').waitFor();
+      const row = page.locator('tr[data-row-id="r2"]');
+      const tagPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r2");
+      const legacy = row.locator(".db-check-legacy");
+      await legacy.waitFor();
+      assert.ok((await legacy.textContent()).includes("OldTag"));
+      assert.equal(await legacy.locator('input[type="checkbox"]').isChecked(), true);
+      await row.getByRole("checkbox", { name: "RAG", exact: true }).check();
+      await waitForCondition(() => fixture.row("db1", "r2").values.tags.includes("RAG"), "tag added");
+      assert.deepEqual(tagPuts().at(-1).body.values.tags, ["OldTag", "Wiki", "RAG"]);
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('tr[data-row-id="r2"] [data-prop="tags"]')
+            ?.getAttribute("data-save-state") === "saved",
+      );
+      await legacy.locator('input[type="checkbox"]').click();
+      await waitForCondition(() => !fixture.row("db1", "r2").values.tags.includes("OldTag"), "legacy tag removed");
+      assert.deepEqual(tagPuts().at(-1).body.values.tags, ["Wiki", "RAG"]);
+      assert.equal(await row.locator(".db-check-legacy").count(), 0);
+
+      assert.equal(await row.locator('select[aria-label="Free Kind"]').count(), 0);
+      const freeInput = row.locator('input[aria-label="Free Kind"]');
+      assert.equal(await freeInput.count(), 1);
+      await freeInput.fill("Custom");
+      await freeInput.press("Enter");
+      await waitForCondition(() => fixture.row("db1", "r2").values.free_kind === "Custom", "free select saved");
+      assert.deepEqual(tagPuts().at(-1).body.values, { free_kind: "Custom" });
+
+      const ctor = row.locator('input[type="checkbox"][aria-label="Constructor"]');
+      await ctor.waitFor();
+      assert.equal(await ctor.isChecked(), false, "absent constructor key renders unchecked");
+      assert.equal(await ctor.getAttribute("data-unset"), "true");
+      assert.equal(await ctor.evaluate((el) => el.indeterminate), true);
+      await ctor.check();
+      await waitForCondition(() => fixture.row("db1", "r2").values.constructor === true, "constructor checkbox saved");
+      assert.equal(await ctor.isChecked(), true);
+      assert.equal(await ctor.getAttribute("data-unset"), "false");
+      assert.equal(await ctor.evaluate((el) => el.indeterminate), false);
+    });
+  });
+
+  // Round 2 P2 #6: a candidate removed from the server disappears immediately on focus,
+  // even while checked.
+  await scenario("round 2 link candidate revoked on focus disappears when checked", async () => {
+    await withPage(
+      browser,
+      { width: 1440, lang: "en", theme: "light", fixtureOptions: { manyNotes: true } },
+      async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await page.locator(".db-link-docs-btn").click();
+        const dialog = page.locator(".db-link-docs-dlg");
+        await dialog.waitFor();
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        const cand = dialog.locator(".db-link-docs-item").filter({ hasText: "Candidate 001" });
+        await cand.locator('input[type="checkbox"]').check();
+        assert.ok((await dialog.locator(".db-link-docs-selection").textContent()).includes("1 of 100"));
+        fixture.notes.delete("cand-001");
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await page.waitForFunction(() => {
+          const text = document.querySelector(".db-link-docs-dlg")?.textContent || "";
+          return !text.includes("Candidate 001") && text.includes("0 of 100");
+        });
+        assert.equal(
+          await dialog.locator(".db-link-docs-item").filter({ hasText: "Candidate 001" }).count(),
+          0,
+          "revoked candidate removed from list and selection",
+        );
+        assert.equal(await dialog.locator(".db-link-docs-item").count(), 50);
+      },
+    );
+  });
+
+  // Round 2 P2 #7: peer db2 message refreshes open db1; signal during mutation retries
+  // after settle; online refreshes; dirty drafts survive.
+  await scenario("round 2 cross-db sync pending refresh during mutation and online", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      const db2 = fixture.db("db2");
+      db2.rows.push({
+        id: "shared-row",
+        database_id: "db2",
+        note_id: "n-linked",
+        restricted: false,
+        title: "Kickoff",
+        icon: "i:spark",
+        cover: "",
+        values: { status: "Todo", note: "Alpha" },
+        position: -1,
+        rev: 1,
+        created: "2026-01-01T00:00:00Z",
+        updated: "2026-01-01T00:00:00Z",
+      });
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const r1Note = page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+      await r1Note.waitFor();
+      const setSharedValue = (value) => {
+        fixture.noteProps.set("n-linked", { rev: 1, properties: { status: "Todo", note: value } });
+        for (const db of fixture.dbs.values()) {
+          for (const row of db.rows) {
+            if (row.note_id === "n-linked" && !row.restricted) {
+              row.values = { ...row.values, note: value };
+            }
+          }
+        }
+      };
+      const postPeerRow = async (databaseId) => {
+        await page.evaluate((dbId) => {
+          const channel = new BroadcastChannel("graphstead-workspace-sync");
+          channel.postMessage({
+            workspaceId: "w",
+            databaseId: dbId,
+            noteId: "n-linked",
+            kind: "row",
+            sender: "peer-test",
+            tabId: "peer-tab",
+            ts: Date.now(),
+          });
+          channel.close();
+        }, databaseId);
+      };
+      setSharedValue("Peer DB2 value");
+      await postPeerRow("db2");
+      await page.waitForFunction(() => {
+        const input = document.querySelector('tr[data-row-id="r1"] input[aria-label="Note"]');
+        return Boolean(input && input.value === "Peer DB2 value");
+      });
+
+      const origServe = fixture.serve;
+      const held = Promise.withResolvers();
+      let releasePut;
+      let holdPut = true;
+      let released = false;
+      let detailGetsAfter = 0;
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "GET" && url.pathname === "/api/databases/db1" && released) {
+          detailGetsAfter += 1;
+        }
+        if (holdPut && req.method() === "PUT" && url.pathname === "/api/databases/db1/rows/r2") {
+          holdPut = false;
+          held.resolve();
+          await new Promise((resolve) => {
+            releasePut = resolve;
+          });
+        }
+        return origServe(route);
+      };
+      const r2Title = page.locator('tr[data-row-id="r2"] input.db-cell-input.title');
+      await r2Title.fill("Held row");
+      await r2Title.press("Enter");
+      await held.promise;
+      const r3Note = page.locator('tr[data-row-id="r3"] input[aria-label="Note"]');
+      await r3Note.fill("Local draft kept");
+      setSharedValue("During mutation");
+      await postPeerRow("db2");
+      await page.waitForTimeout(80);
+      released = true;
+      releasePut();
+      await page.waitForFunction(() => {
+        const input = document.querySelector('tr[data-row-id="r1"] input[aria-label="Note"]');
+        return Boolean(input && input.value === "During mutation");
+      });
+      const deadline = Date.now() + 5000;
+      while (detailGetsAfter < 2 && Date.now() < deadline) await page.waitForTimeout(20);
+      assert.ok(detailGetsAfter >= 2, `pending refresh ran after mutation settle (${detailGetsAfter} detail GETs)`);
+      assert.equal(await r3Note.inputValue(), "Local draft kept", "dirty draft preserved across retry refresh");
+      // Online listener also refreshes the open database.
+      const beforeOnline = detailGetsAfter;
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      const onlineDeadline = Date.now() + 5000;
+      while (detailGetsAfter <= beforeOnline && Date.now() < onlineDeadline) await page.waitForTimeout(20);
+      assert.ok(detailGetsAfter > beforeOnline, "online event triggers database refresh");
+      fixture.serve = origServe;
+    });
+  });
+
+  // Round 2 P2 #8: 390px Korean cancel buttons in both dialogs are at least 44x44.
+  await scenario("round 2 mobile korean cancel buttons at least 44x44", async () => {
+    await withPage(browser, { width: 390, lang: "ko", theme: "light" }, async ({ page, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await l(".db-link-docs-btn").click();
+      const linkDialog = page.locator(".db-link-docs-dlg");
+      await linkDialog.waitFor();
+      const linkCancel = linkDialog.locator(".ws-create-actions .btn").first();
+      assert.ok((await linkCancel.textContent()).includes("취소"));
+      const linkBox = await linkCancel.boundingBox();
+      assert.ok(linkBox && linkBox.width >= 44 && linkBox.height >= 44, `link cancel ${linkBox?.width}x${linkBox?.height}`);
+      await page.keyboard.press("Escape");
+      await linkDialog.waitFor({ state: "hidden" });
+      await helpers.openSidebar();
+      await page
+        .locator("#side .doc:visible, #side .pinned-page:visible, .drawer .doc:visible, .drawer .pinned-page:visible")
+        .filter({ hasText: "Page a" })
+        .first()
+        .click();
+      await l(".np-bar").waitFor();
+      await page.locator(".np-bar-head").getByRole("button", { name: /속성 추가/ }).click();
+      const addDialog = page.locator(".np-add-prop-dlg");
+      await addDialog.waitFor();
+      await addDialog.locator('[role="tab"]').getByText("새 속성", { exact: true }).click();
+      const addCancel = addDialog.locator(".ws-create-actions .btn").first();
+      assert.ok((await addCancel.textContent()).includes("취소"));
+      const addBox = await addCancel.boundingBox();
+      assert.ok(addBox && addBox.width >= 44 && addBox.height >= 44, `add cancel ${addBox?.width}x${addBox?.height}`);
+      assert.equal(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        true,
+        "no horizontal overflow",
+      );
+    });
+  });
+
+  // Round 3 P1 #1: an open property manager pins schema revision, content revision
+  // and editable copy; a background refresh with a peer column blocks blind save.
+  await scenario("round 3 property manager pinned schema blocks stale replacement", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const schemaPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1");
+      await l(".db-manage-props-btn").first().click();
+      const manager = page.locator(".db-prop-manager");
+      await manager.waitFor();
+      await manager.locator('.db-prop-row[data-prop-id="status"]').waitFor();
+
+      // Peer adds a column with an unlinked value and bumps the database revision.
+      const db = fixture.db("db1");
+      db.properties.push({ id: "peer", name: "peer", type: "text" });
+      db.rev += 1;
+      fixture.row("db1", "r2").values.peer = "important";
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      const conflict = manager.locator(".db-prop-conflict");
+      await conflict.waitFor();
+      assert.ok((await conflict.textContent()).includes("Properties changed elsewhere"));
+
+      const putsBefore = schemaPuts().length;
+      await manager.locator('.db-add-prop-form input[aria-label="Property name"]').fill("My field");
+      await manager.getByRole("button", { name: "Add property" }).click();
+      await page.waitForTimeout(150);
+      assert.equal(schemaPuts().length, putsBefore, "stale full replacement blocked");
+      assert.ok(fixture.db("db1").properties.some((p) => p.id === "peer"), "peer column retained");
+      assert.equal(fixture.row("db1", "r2").values.peer, "important", "peer value retained");
+
+      // Explicit Reload reconciles the editable copy with the peer schema.
+      await conflict.getByRole("button", { name: "Reload" }).click();
+      await manager.locator('.db-prop-row[data-prop-id="peer"]').waitFor();
+      await conflict.waitFor({ state: "hidden" });
+      await manager.getByRole("button", { name: "Add property" }).click();
+      await waitForCondition(() => schemaPuts().length === putsBefore + 1, "schema PUT sent after reload");
+      const put = schemaPuts().at(-1);
+      assert.ok(put.body.expected_properties.some((p) => p.id === "peer"), "reconciled expectations include peer");
+      assert.ok(put.body.properties.some((p) => p.id === "peer"), "replacement preserves peer");
+      assert.ok(put.body.properties.some((p) => p.name === "My field"), "new field added");
+      assert.ok(fixture.db("db1").properties.some((p) => p.id === "peer"), "peer column still stored");
+      assert.equal(fixture.row("db1", "r2").values.peer, "important", "peer unlinked value preserved");
+    });
+  });
+
+  // Round 3 P1 #2 (cell): held query refresh after detail completes must capture
+  // expected_properties_rev from the rendered row snapshot, then use fresh displayed rev.
+  await scenario("round 3 linked cell uses rendered snapshot tokens across held refresh", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const noteInput = page.locator('tr[data-row-id="r1"] input[aria-label="Note"]');
+      await noteInput.waitFor();
+      assert.equal(await noteInput.inputValue(), "Alpha");
+
+      fixture.noteProps.set("n-linked", { rev: 1, properties: { note: "Peer", status: "Todo" } });
+      fixture.row("db1", "r1").values.note = "Peer";
+
+      const origServe = fixture.serve;
+      let detailGets = 0;
+      let heldQueries = 0;
+      let finishedQueries = 0;
+      let releaseQueries;
+      const releaseGate = new Promise((resolve) => {
+        releaseQueries = resolve;
+      });
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "GET" && url.pathname === "/api/databases/db1") detailGets += 1;
+        if (req.method() === "POST" && url.pathname === "/api/databases/db1/query") {
+          heldQueries += 1;
+          await releaseGate;
+          const response = await origServe(route);
+          finishedQueries += 1;
+          return response;
+        }
+        return origServe(route);
+      };
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await waitForCondition(
+        () => detailGets >= 1 && heldQueries >= 1,
+        "detail completed while query held",
+      );
+      await page.waitForTimeout(120);
+      const rowPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+      await noteInput.fill("mine");
+      await noteInput.press("Enter");
+      await waitForCondition(() => rowPuts().length === 1, "row PUT sent");
+      const stalePut = rowPuts()[0].body;
+      assert.equal(stalePut.expected_rev, 1);
+      assert.equal(stalePut.expected_properties_rev, 0, "rendered snapshot properties rev, not background detail rev 1");
+      assert.equal(stalePut.expected_note_rev, 2);
+      assert.equal(fixture.row("db1", "r1").values.note, "Peer", "peer value not overwritten");
+      await l(".db-conflict-banner").waitFor();
+
+      const heldAtRelease = heldQueries;
+      releaseQueries();
+      await waitForCondition(() => finishedQueries >= heldAtRelease, "held queries released");
+      await page.waitForTimeout(120);
+      fixture.serve = origServe;
+      await l(".db-conflict-banner .btn.pri").click();
+      await l(".db-conflict-banner").waitFor({ state: "hidden" });
+      await waitForCondition(async () => (await noteInput.inputValue()) === "Peer", "fresh peer value rendered");
+
+      await noteInput.fill("fresh");
+      await noteInput.press("Enter");
+      await waitForCondition(() => fixture.row("db1", "r1").values.note === "fresh", "fresh edit saved");
+      const freshPut = rowPuts().at(-1).body;
+      assert.equal(freshPut.expected_rev, 1);
+      assert.equal(freshPut.expected_properties_rev, 1, "fresh displayed properties rev used");
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0, "no spurious 409 after refresh");
+    });
+  });
+
+  // Round 3 P1 #2 (title): held query refresh must not read background note/content revs.
+  await scenario("round 3 linked title uses rendered snapshot tokens across held refresh", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const titleInput = page.locator('tr[data-row-id="r1"] input.db-cell-input.title');
+      await titleInput.waitFor();
+      assert.equal(await titleInput.inputValue(), "Kickoff");
+
+      const note = fixture.notes.get("n-linked");
+      note.title = "Kickoff peer";
+      note.rev = 3;
+      const r1 = fixture.row("db1", "r1");
+      r1.title = "Kickoff peer";
+      fixture.db("db1").content_rev += 1;
+
+      const origServe = fixture.serve;
+      let detailGets = 0;
+      let heldQueries = 0;
+      let finishedQueries = 0;
+      let releaseQueries;
+      const releaseGate = new Promise((resolve) => {
+        releaseQueries = resolve;
+      });
+      fixture.serve = async (route) => {
+        const req = route.request();
+        const url = new URL(req.url());
+        if (req.method() === "GET" && url.pathname === "/api/databases/db1") detailGets += 1;
+        if (req.method() === "POST" && url.pathname === "/api/databases/db1/query") {
+          heldQueries += 1;
+          await releaseGate;
+          const response = await origServe(route);
+          finishedQueries += 1;
+          return response;
+        }
+        return origServe(route);
+      };
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await waitForCondition(
+        () => detailGets >= 1 && heldQueries >= 1,
+        "detail completed while query held for title",
+      );
+      await page.waitForTimeout(120);
+      const rowPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+      await titleInput.fill("Title mine");
+      await titleInput.press("Enter");
+      await waitForCondition(() => rowPuts().length === 1, "title PUT sent");
+      const stalePut = rowPuts()[0].body;
+      assert.equal(stalePut.expected_rev, 1);
+      assert.equal(stalePut.expected_note_rev, 2, "rendered snapshot note rev, not background rev 3");
+      assert.equal(stalePut.expected_content_rev, 1, "rendered snapshot content rev, not background rev 2");
+      assert.equal(fixture.notes.get("n-linked").title, "Kickoff peer", "peer title not overwritten");
+      assert.equal(fixture.row("db1", "r1").title, "Kickoff peer", "peer row title not overwritten");
+      await l(".db-conflict-banner").waitFor();
+
+      const heldAtRelease = heldQueries;
+      releaseQueries();
+      await waitForCondition(() => finishedQueries >= heldAtRelease, "held title queries released");
+      await page.waitForTimeout(120);
+      fixture.serve = origServe;
+      await l(".db-conflict-banner .btn.pri").click();
+      await l(".db-conflict-banner").waitFor({ state: "hidden" });
+      await waitForCondition(async () => (await titleInput.inputValue()) === "Kickoff peer", "fresh peer title rendered");
+
+      await titleInput.fill("Title fresh");
+      await titleInput.press("Enter");
+      await waitForCondition(() => fixture.row("db1", "r1").title === "Title fresh", "fresh title saved");
+      const freshPut = rowPuts().at(-1).body;
+      assert.equal(freshPut.expected_rev, 1);
+      assert.equal(freshPut.expected_note_rev, 3, "fresh displayed note rev used");
+      assert.equal(freshPut.expected_content_rev, 2, "fresh displayed content rev used");
+      assert.equal(fixture.notes.get("n-linked").title, "Title fresh");
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0, "no spurious 409 after refresh");
+    });
+  });
+
+  // Round 3 P1 #5: option manager pins displayed option definitions and detects
+  // peer catalog color changes before sending a versioned option PUT.
+  await scenario("round 3 option manager detects peer catalog color change", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await l(".db-manage-props-btn").first().click();
+      const manager = page.locator(".db-prop-manager");
+      await manager.waitFor();
+      const statusRow = manager.locator('.db-prop-row[data-prop-id="status"]');
+      await statusRow.locator(".db-option-row").first().waitFor();
+      const catalogPuts = () =>
+        fixture.propertyWrites.filter((w) => w.method === "PUT" && w.path === "/api/properties/status");
+
+      const def = fixture.globalProps.get("status");
+      def.options = def.options.map((option) =>
+        option.value === "Done" ? { ...option, color: "purple" } : option,
+      );
+      def.rev = 2;
+      const putsBefore = catalogPuts().length;
+      await statusRow.locator(".db-option-row").first().getByRole("button", { name: "Move option down" }).click();
+      const conflict = manager.locator(".db-prop-conflict");
+      await conflict.waitFor();
+      assert.ok((await conflict.textContent()).includes("Select options changed elsewhere"));
+      await page.waitForTimeout(120);
+      assert.equal(catalogPuts().length, putsBefore, "stale full option list not sent");
+      assert.equal(fixture.globalProps.get("status").options.find((o) => o.value === "Done").color, "purple");
+      assert.deepEqual(
+        fixture.globalProps.get("status").options.map((o) => o.value),
+        ["Todo", "Doing", "Done"],
+      );
+      // Explicit reload adopts the peer catalog revision and purple color.
+      await conflict.getByRole("button", { name: "Reload" }).click();
+      await conflict.waitFor({ state: "hidden" });
+      await manager.locator('.db-prop-row[data-prop-id="status"] .db-option-color-select').nth(2).waitFor();
+      assert.equal(
+        await manager.locator('.db-prop-row[data-prop-id="status"] .db-option-color-select').nth(2).inputValue(),
+        "purple",
+      );
+    });
+  });
+
+  // Round 3 P2 #4: off-search checked selections revalidate on online/focus, and
+  // load-more permission loss clears stale candidates and selections.
+  await scenario("round 3 link candidate off-search revalidation and load more permission loss", async () => {
+    await withPage(
+      browser,
+      { width: 1440, lang: "en", theme: "light", fixtureOptions: { manyNotes: true } },
+      async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await page.locator(".db-link-docs-btn").click();
+        const dialog = page.locator(".db-link-docs-dlg");
+        await dialog.waitFor();
+        const items = dialog.locator(".db-link-docs-item");
+        const search = dialog.locator('input[type="search"]');
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        await items.filter({ hasText: "Candidate 001" }).locator('input[type="checkbox"]').check();
+        assert.ok((await dialog.locator(".db-link-docs-selection").textContent()).includes("1 of 100"));
+        await search.fill("Candidate 123");
+        await page.waitForFunction(
+          () =>
+            document.querySelectorAll(".db-link-docs-item").length === 1 &&
+            document.querySelector(".db-link-docs-item")?.textContent?.includes("Candidate 123"),
+        );
+        fixture.notes.delete("cand-001");
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+        await waitForCondition(
+          async () => (await dialog.locator(".db-link-docs-selection").textContent()).includes("0 of 100"),
+          "revoked off-search selection removed on online",
+        );
+
+        await search.fill("");
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        await items.first().locator('input[type="checkbox"]').check();
+        assert.ok((await dialog.locator(".db-link-docs-selection").textContent()).includes("1 of 100"));
+        const origServe = fixture.serve;
+        let nextLoadMoreStatus = 409;
+        let cursorRequests = 0;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (
+            req.method() === "GET" &&
+            url.pathname === "/api/databases/db1/attach-candidates" &&
+            url.searchParams.has("cursor") &&
+            nextLoadMoreStatus
+          ) {
+            cursorRequests += 1;
+            const status = nextLoadMoreStatus;
+            nextLoadMoreStatus = 0;
+            return route.fulfill({
+              status,
+              json: { detail: status === 403 ? "Forbidden" : "Conflict" },
+            });
+          }
+          return origServe(route);
+        };
+        await dialog.getByRole("button", { name: "Load more documents" }).click();
+        await dialog.locator(".db-inline-error").waitFor();
+        assert.equal(cursorRequests, 1);
+        assert.equal(await items.count(), 50, "409 keeps loaded candidates");
+        assert.ok(
+          (await dialog.locator(".db-link-docs-selection").textContent()).includes("1 of 100"),
+          "recoverable 409 keeps selection",
+        );
+        nextLoadMoreStatus = 403;
+        await dialog.getByRole("button", { name: "Load more documents" }).click();
+        await waitForCondition(async () => (await items.count()) === 0, "403 clears stale candidate list");
+        await waitForCondition(
+          async () => (await dialog.locator(".db-link-docs-selection").textContent()).includes("0 of 100"),
+          "403 clears selections",
+        );
+        assert.equal(cursorRequests, 2);
+        fixture.serve = origServe;
+      },
+    );
+  });
+
+  // Round 3 P2 #5: legal select ID "constructor" uses own-key option state and
+  // explicit default gray color for new options; column width state is own-key safe.
+  await scenario("round 3 constructor select option draft and default color", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      fixture.globalProps.set("constructor", {
+        id: "constructor",
+        name: "Constructor Select",
+        type: "select",
+        options: [{ value: "A", color: "blue" }],
+        rev: 1,
+      });
+      fixture.db("db1").properties.push({
+        id: "constructor",
+        name: "Constructor Select",
+        type: "select",
+        options: [{ value: "A", color: "blue" }],
+      });
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      await page.locator('.db-table th[data-prop="constructor"]').waitFor();
+      const colWidth = await page.evaluate(() => {
+        const headers = [...document.querySelectorAll(".db-table thead th")];
+        const index = headers.findIndex((th) => th.getAttribute("data-prop") === "constructor");
+        const cols = [...document.querySelectorAll(".db-table colgroup col")];
+        return index >= 0 ? cols[index]?.style.width : "";
+      });
+      assert.equal(colWidth, "160px", "constructor column uses own-key width fallback");
+      await l(".db-manage-props-btn").first().click();
+      const manager = page.locator(".db-prop-manager");
+      await manager.waitFor();
+      const row = manager.locator('.db-prop-row[data-prop-id="constructor"]');
+      await row.waitFor();
+      const addButton = row.getByRole("button", { name: "Add option" });
+      await addButton.click();
+      await manager.locator(".db-prop-error").waitFor();
+      assert.ok((await manager.locator(".db-prop-error").textContent()).includes("Option value is required"));
+      await row.locator(".db-option-add input").fill("Z");
+      const schemaPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1");
+      const putsBefore = schemaPuts().length;
+      await addButton.click();
+      await waitForCondition(() => schemaPuts().length === putsBefore + 1, "constructor option saved");
+      const body = schemaPuts().at(-1).body;
+      const saved = body.properties.find((p) => p.id === "constructor");
+      assert.deepEqual(saved.options, [
+        { value: "A", color: "blue" },
+        { value: "Z", color: "gray" },
+      ]);
+      assert.equal(
+        fixture.globalProps.get("constructor").options.at(-1).color,
+        "gray",
+        "explicit gray color stored",
+      );
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0);
+    });
+  });
+
+  // Round 3 P2 #6: a successful DB-scoped remap displays the server canonical
+  // option list and a localized notice in both English and Korean.
+  for (const lang of ["en", "ko"]) {
+    await scenario(`round 3 option remap canonical list and ${lang} notice`, async () => {
+      await withPage(browser, { width: 1440, lang, theme: "light" }, async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await l(".db-manage-props-btn").first().click();
+        const manager = page.locator(".db-prop-manager");
+        await manager.waitFor();
+        const statusRow = manager.locator('.db-prop-row[data-prop-id="status"]');
+        await statusRow.locator(".db-option-row").first().waitFor();
+        const firstRow = statusRow.locator(".db-option-row").first();
+        await firstRow.locator("input").first().fill("Backlog");
+        await firstRow.getByRole("button", { name: lang === "ko" ? "적용" : "Apply" }).click();
+        await waitForCondition(() => fixture.row("db1", "r1").values.status === "Backlog", "remap saved");
+        await page.waitForFunction(() => {
+          const values = [...document.querySelectorAll('.db-prop-row[data-prop-id="status"] .db-option-row input')].map(
+            (el) => el.value,
+          );
+          return JSON.stringify(values) === JSON.stringify(["Todo", "Doing", "Done", "Backlog"]);
+        });
+        const values = await statusRow
+          .locator(".db-option-row input")
+          .evaluateAll((els) => els.map((el) => el.value));
+        assert.deepEqual(values, ["Todo", "Doing", "Done", "Backlog"]);
+        const notice = manager.locator(".db-prop-notice");
+        await notice.waitFor();
+        const text = await notice.textContent();
+        if (lang === "en") {
+          assert.ok(text.includes("global source option is preserved"), text);
+        } else {
+          assert.ok(text.includes("전역 원본 선택지는 유지됩니다"), text);
+        }
+        assert.equal(fixture.globalProps.get("status").options[0].value, "Todo", "global source option preserved");
+      });
+    });
+  }
+
+  // Round 4 P1 (cell): a failed linked Note draft must not advance through a
+  // sibling acknowledgment that started from a newer linked properties snapshot.
+  await scenario("round 4 failed linked note draft does not advance over peer property edit", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const row = page.locator('tr[data-row-id="r1"]');
+      const noteInput = row.locator('input[aria-label="Note"]');
+      await noteInput.waitFor();
+      assert.equal(await noteInput.inputValue(), "Alpha");
+      const rowPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+      fixture.controls.failNextRowPut = { status: 503, detail: "Temporary write failure" };
+      await noteInput.fill("mine");
+      await noteInput.press("Tab");
+      const retry = row.locator('.db-cell-editor[data-prop="note"] .db-cell-retry');
+      await retry.waitFor();
+      assert.equal(rowPuts().length, 1);
+      const failedPut = rowPuts()[0].body;
+      assert.equal(failedPut.expected_rev, 1);
+      assert.equal(failedPut.expected_note_rev, 2);
+      assert.equal(failedPut.expected_properties_rev, 0);
+      assert.equal(await noteInput.inputValue(), "mine", "failed draft retained");
+
+      const linkedRow = fixture.row("db1", "r1");
+      const peerProps = { ...clone(linkedRow.values), note: "Peer!" };
+      fixture.noteProps.set("n-linked", { rev: 1, properties: clone(peerProps) });
+      linkedRow.values = clone(peerProps);
+
+      const reload = page.waitForResponse((res) =>
+        new URL(res.url()).pathname === "/api/databases/db1" && res.request().method() === "GET");
+      const refreshedQuery = page.waitForResponse((res) =>
+        new URL(res.url()).pathname === "/api/databases/db1/query" && res.request().method() === "POST");
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await reload;
+      await refreshedQuery;
+      await page.waitForTimeout(80);
+      assert.equal(linkedRow.rev, 1, "peer property edit does not advance physical row rev");
+      assert.equal(await noteInput.inputValue(), "mine", "draft survives refresh");
+
+      const done = row.locator('input[type="checkbox"][aria-label="Done"]');
+      await done.check();
+      await waitForCondition(() => rowPuts().length === 2 && linkedRow.rev === 2, "sibling done saved");
+      const siblingPut = rowPuts()[1].body;
+      assert.deepEqual(siblingPut.values, { done: true });
+      assert.equal(siblingPut.expected_rev, 1);
+      assert.equal(siblingPut.expected_properties_rev, 1, "sibling saves from newer linked properties_rev");
+      await row.locator('.db-cell-editor[data-prop="done"][data-save-state="saved"]').waitFor();
+      assert.equal(await noteInput.inputValue(), "mine", "rejected draft retained after sibling save");
+
+      const retryResponse = page.waitForResponse((res) =>
+        new URL(res.url()).pathname === "/api/databases/db1/rows/r1" && res.request().method() === "PUT");
+      await retry.click();
+      assert.equal((await retryResponse).status(), 409);
+      const retryBody = rowPuts()[2].body;
+      assert.equal(retryBody.expected_rev, 1, "original stale row rev");
+      assert.equal(retryBody.expected_properties_rev, 0, "original stale properties rev");
+      assert.equal(retryBody.expected_note_rev, 2, "original stale note rev");
+      assert.equal(linkedRow.values.note, "Peer!", "peer property preserved");
+      await l(".db-conflict-banner").waitFor();
+    });
+  });
+
+  // Round 4 P1 (title): a failed linked title draft must not advance through a
+  // sibling acknowledgment that started from a newer linked note snapshot.
+  await scenario("round 4 failed linked title draft does not advance over peer title edit", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const row = page.locator('tr[data-row-id="r1"]');
+      const titleInput = row.locator("input.db-cell-input.title");
+      await titleInput.waitFor();
+      assert.equal(await titleInput.inputValue(), "Kickoff");
+      const rowPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+      fixture.controls.failNextRowPut = { status: 503, detail: "Temporary write failure" };
+      await titleInput.fill("Title mine");
+      await titleInput.press("Tab");
+      const retry = row.locator(".db-title-editor .db-cell-retry");
+      await retry.waitFor();
+      assert.equal(rowPuts().length, 1);
+      const failedPut = rowPuts()[0].body;
+      assert.equal(failedPut.expected_rev, 1);
+      assert.equal(failedPut.expected_note_rev, 2);
+      assert.equal(failedPut.expected_content_rev, 1);
+
+      const note = fixture.notes.get("n-linked");
+      note.title = "Peer!";
+      note.rev = 3;
+      const linkedRow = fixture.row("db1", "r1");
+      linkedRow.title = "Peer!";
+      fixture.db("db1").content_rev += 1;
+
+      const reload = page.waitForResponse((res) =>
+        new URL(res.url()).pathname === "/api/databases/db1" && res.request().method() === "GET");
+      const refreshedQuery = page.waitForResponse((res) =>
+        new URL(res.url()).pathname === "/api/databases/db1/query" && res.request().method() === "POST");
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await reload;
+      await refreshedQuery;
+      await page.waitForTimeout(80);
+      assert.equal(linkedRow.rev, 1, "peer title edit does not advance physical row rev");
+      assert.equal(await titleInput.inputValue(), "Title mine", "draft survives refresh");
+
+      const done = row.locator('input[type="checkbox"][aria-label="Done"]');
+      await done.check();
+      await waitForCondition(() => rowPuts().length === 2 && linkedRow.rev === 2, "sibling done saved");
+      const siblingPut = rowPuts()[1].body;
+      assert.deepEqual(siblingPut.values, { done: true });
+      assert.equal(siblingPut.expected_rev, 1);
+      assert.equal(siblingPut.expected_note_rev, 3, "sibling saves from newer linked note_rev");
+      await row.locator('.db-cell-editor[data-prop="done"][data-save-state="saved"]').waitFor();
+      assert.equal(await titleInput.inputValue(), "Title mine", "rejected title draft retained");
+
+      const retryResponse = page.waitForResponse((res) =>
+        new URL(res.url()).pathname === "/api/databases/db1/rows/r1" && res.request().method() === "PUT");
+      await retry.click();
+      assert.equal((await retryResponse).status(), 409);
+      const retryBody = rowPuts()[2].body;
+      assert.equal(retryBody.expected_rev, 1, "original stale row rev");
+      assert.equal(retryBody.expected_note_rev, 2, "original stale note rev");
+      assert.equal(retryBody.expected_content_rev, 1, "original stale content rev");
+      assert.equal(note.title, "Peer!", "peer title preserved");
+      assert.equal(linkedRow.title, "Peer!", "peer row title preserved");
+      await l(".db-conflict-banner").waitFor();
+    });
+  });
+
+  // Round 4 P1 control: a same-origin sibling write that started from the same
+  // linked snapshot still advances a rejected draft cleanly.
+  for (const field of ["note", "title"]) {
+    await scenario(`round 4 same-origin sibling write advances rejected linked ${field} draft`, async () => {
+      await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        const row = page.locator('tr[data-row-id="r1"]');
+        const input =
+          field === "note"
+            ? row.locator('input[aria-label="Note"]')
+            : row.locator("input.db-cell-input.title");
+        await input.waitFor();
+        const rowPuts = () =>
+          fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+        fixture.controls.failNextRowPut = { status: 503, detail: "Temporary write failure" };
+        await input.fill(field === "note" ? "mine" : "Title mine");
+        await input.press("Tab");
+        const retry =
+          field === "note"
+            ? row.locator('.db-cell-editor[data-prop="note"] .db-cell-retry')
+            : row.locator(".db-title-editor .db-cell-retry");
+        await retry.waitFor();
+        assert.equal(rowPuts().length, 1);
+
+        const done = row.locator('input[type="checkbox"][aria-label="Done"]');
+        await done.check();
+        await waitForCondition(() => rowPuts().length === 2 && fixture.row("db1", "r1").rev === 2, "sibling done saved");
+        const siblingPut = rowPuts()[1].body;
+        assert.deepEqual(siblingPut.values, { done: true });
+        assert.equal(siblingPut.expected_rev, 1);
+        assert.equal(siblingPut.expected_properties_rev, 0, "same-origin sibling starts from draft snapshot");
+        await row.locator('.db-cell-editor[data-prop="done"][data-save-state="saved"]').waitFor();
+
+        const retryResponse = page.waitForResponse((res) =>
+          new URL(res.url()).pathname === "/api/databases/db1/rows/r1" && res.request().method() === "PUT");
+        await retry.click();
+        assert.equal((await retryResponse).status(), 200);
+        const retryBody = rowPuts()[2].body;
+        assert.equal(retryBody.expected_rev, 2, "sibling ack advanced row rev");
+        assert.equal(retryBody.expected_properties_rev, 1, "sibling ack advanced properties rev");
+        if (field === "note") {
+          assert.equal(retryBody.expected_note_rev, 2);
+          assert.equal(fixture.row("db1", "r1").values.note, "mine");
+        } else {
+          assert.equal(retryBody.expected_note_rev, 2);
+          assert.equal(retryBody.expected_content_rev, 2, "sibling ack refreshed content rev");
+          assert.equal(fixture.notes.get("n-linked").title, "Title mine");
+        }
+        assert.equal(fixture.row("db1", "r1").values.done, true, "sibling field preserved");
+        assert.equal(await page.locator(".db-conflict-banner").count(), 0, "no false conflict");
+      });
+    });
+  }
+
+  // Round 4 P2: a fresh linked Note edit after a local save uses the newly
+  // displayed properties revision instead of the prior operation's cached token.
+  await scenario("round 4 fresh linked note edit after local save uses refreshed properties rev", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const row = page.locator('tr[data-row-id="r1"]');
+      const done = row.locator('input[type="checkbox"][aria-label="Done"]');
+      const noteInput = row.locator('input[aria-label="Note"]');
+      await noteInput.waitFor();
+      assert.equal(await noteInput.inputValue(), "Alpha");
+      const linkedRow = fixture.row("db1", "r1");
+      assert.equal(linkedRow.rev, 1);
+      const rowPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+
+      const donePut = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/databases/db1/rows/r1" &&
+          res.request().method() === "PUT",
+      );
+      await done.check();
+      assert.equal((await donePut).status(), 200, "Done PUT returns 200");
+      await waitForCondition(() => linkedRow.rev === 2 && linkedRow.values.done === true, "Done saved rev 2");
+      await row.locator('.db-cell-editor[data-prop="done"][data-save-state="saved"]').waitFor();
+
+      const currentNoteProps = fixture.noteProps.get("n-linked");
+      const peerProps = { ...clone(currentNoteProps.properties), note: "Peer!" };
+      fixture.noteProps.set("n-linked", { rev: currentNoteProps.rev + 1, properties: clone(peerProps) });
+      linkedRow.values = clone(peerProps);
+      assert.equal(linkedRow.rev, 2, "remote note change keeps physical row rev 2");
+
+      const queryResponse = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/databases/db1/query" &&
+          res.request().method() === "POST",
+      );
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await queryResponse;
+      await page.waitForFunction(
+        () =>
+          document.querySelector('tr[data-row-id="r1"] input[aria-label="Note"]')?.value === "Peer!",
+      );
+
+      const editPut = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/databases/db1/rows/r1" &&
+          res.request().method() === "PUT",
+      );
+      await noteInput.fill("newer");
+      await noteInput.press("Enter");
+      assert.equal((await editPut).status(), 200, "fresh note edit returns 200");
+      const body = rowPuts().at(-1).body;
+      assert.equal(body.expected_rev, 2, "fresh note edit uses row rev 2");
+      assert.equal(body.expected_db_rev, 1, "fresh note edit uses db rev 1");
+      assert.equal(body.expected_note_rev, 2, "fresh note edit uses displayed note rev");
+      assert.equal(body.expected_properties_rev, 2, "fresh note edit uses refreshed properties rev");
+      assert.equal(linkedRow.values.note, "newer");
+      assert.equal(await done.isChecked(), true, "Done remains checked");
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0, "no conflict banner");
+      assert.equal(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        true,
+        "no horizontal overflow",
+      );
+    });
+  });
+
+  // Round 4 P2: a fresh linked Title edit after a local save uses the newly
+  // displayed note and content revisions instead of the cached prior token.
+  await scenario("round 4 fresh linked title edit after local save uses refreshed note and content rev", async () => {
+    await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, fixture, helpers }) => {
+      const { l, openDatabaseByName } = helpers;
+      await openDatabaseByName("Roadmap");
+      await l(".db-table tbody tr").first().waitFor();
+      const row = page.locator('tr[data-row-id="r1"]');
+      const done = row.locator('input[type="checkbox"][aria-label="Done"]');
+      const titleInput = row.locator("input.db-cell-input.title");
+      await titleInput.waitFor();
+      assert.equal(await titleInput.inputValue(), "Kickoff");
+      const linkedRow = fixture.row("db1", "r1");
+      assert.equal(linkedRow.rev, 1);
+      const rowPuts = () =>
+        fixture.mutations.filter((m) => m.method === "PUT" && m.path === "/api/databases/db1/rows/r1");
+
+      const donePut = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/databases/db1/rows/r1" &&
+          res.request().method() === "PUT",
+      );
+      await done.check();
+      assert.equal((await donePut).status(), 200, "Done PUT returns 200");
+      await waitForCondition(() => linkedRow.rev === 2 && linkedRow.values.done === true, "Done saved rev 2");
+      await row.locator('.db-cell-editor[data-prop="done"][data-save-state="saved"]').waitFor();
+
+      const note = fixture.notes.get("n-linked");
+      note.title = "Peer!";
+      note.rev = 3;
+      linkedRow.title = "Peer!";
+      fixture.db("db1").content_rev += 1;
+      assert.equal(linkedRow.rev, 2, "remote title change keeps physical row rev 2");
+
+      const queryResponse = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/databases/db1/query" &&
+          res.request().method() === "POST",
+      );
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await queryResponse;
+      await page.waitForFunction(
+        () =>
+          document.querySelector('tr[data-row-id="r1"] input.db-cell-input.title')?.value === "Peer!",
+      );
+
+      const editPut = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/databases/db1/rows/r1" &&
+          res.request().method() === "PUT",
+      );
+      await titleInput.fill("newer");
+      await titleInput.press("Enter");
+      assert.equal((await editPut).status(), 200, "fresh title edit returns 200");
+      const body = rowPuts().at(-1).body;
+      assert.equal(body.expected_rev, 2, "fresh title edit uses row rev 2");
+      assert.equal(body.expected_db_rev, 1, "fresh title edit uses db rev 1");
+      assert.equal(body.expected_note_rev, 3, "fresh title edit uses refreshed note rev");
+      assert.equal(body.expected_properties_rev, 1, "fresh title edit uses displayed properties rev");
+      assert.equal(body.expected_content_rev, 3, "fresh title edit uses refreshed content rev");
+      assert.equal(note.title, "newer");
+      assert.equal(linkedRow.title, "newer");
+      assert.equal(await done.isChecked(), true, "Done remains checked");
+      assert.equal(await page.locator(".db-conflict-banner").count(), 0, "no conflict banner");
+      assert.equal(
+        await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),
+        true,
+        "no horizontal overflow",
+      );
+    });
+  });
+
+  // Round 4 P2 #2 (renamed): off-search revalidation uses direct IDs, so a
+  // renamed checked candidate stays selected with its refreshed title.
+  await scenario("round 4 off-search checked candidate renamed on server stays selected", async () => {
+    await withPage(
+      browser,
+      { width: 1440, lang: "en", theme: "light", fixtureOptions: { manyNotes: true } },
+      async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await page.locator(".db-link-docs-btn").click();
+        const dialog = page.locator(".db-link-docs-dlg");
+        await dialog.waitFor();
+        const items = dialog.locator(".db-link-docs-item");
+        const search = dialog.locator('input[type="search"]');
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        await items.filter({ hasText: "Candidate 001" }).locator('input[type="checkbox"]').check();
+        await search.fill("Candidate 123");
+        await page.waitForFunction(
+          () =>
+            document.querySelectorAll(".db-link-docs-item").length === 1 &&
+            document.querySelector(".db-link-docs-item")?.textContent?.includes("Candidate 123"),
+        );
+        await items.filter({ hasText: "Candidate 123" }).locator('input[type="checkbox"]').check();
+        assert.ok((await dialog.locator(".db-link-docs-selection").textContent()).includes("2 of 100"));
+
+        const attachRequests = [];
+        const origServe = fixture.serve;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (req.method() === "GET" && url.pathname === "/api/databases/db1/attach-candidates") {
+            attachRequests.push(url.searchParams);
+          }
+          return origServe(route);
+        };
+        fixture.notes.get("cand-001").title = "Renamed";
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await waitForCondition(
+          () => attachRequests.some((params) => params.get("ids") === "cand-001"),
+          "off-search direct id revalidation sent",
+        );
+        await page.waitForTimeout(80);
+        assert.ok(
+          (await dialog.locator(".db-link-docs-selection").textContent()).includes("2 of 100"),
+          "renamed selection preserved",
+        );
+        assert.ok(
+          attachRequests.every((params) => !params.get("q") || params.get("q") === "Candidate 123"),
+          "off-search lookup did not fall back to title substring query",
+        );
+        await search.fill("Renamed");
+        await page.waitForFunction(
+          () =>
+            document.querySelectorAll(".db-link-docs-item").length === 1 &&
+            document.querySelector(".db-link-docs-item")?.textContent?.includes("Renamed"),
+        );
+        assert.equal(
+          await items.first().locator('input[type="checkbox"]').isChecked(),
+          true,
+          "renamed selection checkbox stays checked",
+        );
+        fixture.serve = origServe;
+      },
+    );
+  });
+
+  // Round 4 P2 #2 (colliding titles): the 101st substring match stays selected
+  // on focus/online because revalidation requests its exact ID.
+  await scenario("round 4 off-search checked candidate survives 100 substring collisions", async () => {
+    await withPage(
+      browser,
+      { width: 1440, lang: "en", theme: "light", fixtureOptions: { manyNotes: true } },
+      async ({ page, fixture, helpers }) => {
+        for (let i = 1; i <= 100; i += 1) {
+          const id = `budget-${i}`;
+          fixture.notes.set(id, {
+            id,
+            workspace_id: "w",
+            title: `A${i} Budget`,
+            body: "",
+            rev: 1,
+            indexed: 1,
+            updated: "2026-01-01T00:00:00Z",
+          });
+        }
+        fixture.notes.set("budget-exact", {
+          id: "budget-exact",
+          workspace_id: "w",
+          title: "Budget",
+          body: "",
+          rev: 1,
+          indexed: 1,
+          updated: "2026-01-01T00:00:00Z",
+        });
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await page.locator(".db-link-docs-btn").click();
+        const dialog = page.locator(".db-link-docs-dlg");
+        await dialog.waitFor();
+        const items = dialog.locator(".db-link-docs-item");
+        const search = dialog.locator('input[type="search"]');
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 50);
+        const budgetResponse = page.waitForResponse((res) => {
+          const url = new URL(res.url());
+          return (
+            url.pathname === "/api/databases/db1/attach-candidates" &&
+            url.searchParams.get("q") === "Budget"
+          );
+        });
+        await search.fill("Budget");
+        await budgetResponse;
+        await page.waitForFunction(
+          () =>
+            document.querySelectorAll(".db-link-docs-item").length === 50 &&
+            document.querySelector(".db-link-docs-item")?.textContent?.includes("Budget"),
+        );
+        await dialog.getByRole("button", { name: "Load more documents" }).click();
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 100);
+        const moreButton = dialog.getByRole("button", { name: "Load more documents" });
+        await waitForCondition(async () => (await moreButton.count()) === 1 && (await moreButton.isEnabled()), "load more ready");
+        await moreButton.click();
+        await page.waitForFunction(() => document.querySelectorAll(".db-link-docs-item").length === 101);
+        const budgetItem = items.filter({ hasText: /^Budget$/ });
+        await budgetItem.locator('input[type="checkbox"]').check();
+        assert.ok((await dialog.locator(".db-link-docs-selection").textContent()).includes("1 of 100"));
+
+        await search.fill("Candidate 123");
+        await page.waitForFunction(
+          () =>
+            document.querySelectorAll(".db-link-docs-item").length === 1 &&
+            document.querySelector(".db-link-docs-item")?.textContent?.includes("Candidate 123"),
+        );
+        const attachRequests = [];
+        const origServe = fixture.serve;
+        fixture.serve = async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (req.method() === "GET" && url.pathname === "/api/databases/db1/attach-candidates") {
+            attachRequests.push(url.searchParams);
+          }
+          return origServe(route);
+        };
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await waitForCondition(
+          () => attachRequests.some((params) => params.get("ids") === "budget-exact"),
+          "colliding off-search id revalidation sent",
+        );
+        await page.waitForTimeout(60);
+        assert.ok(
+          (await dialog.locator(".db-link-docs-selection").textContent()).includes("1 of 100"),
+          "colliding selection preserved on focus",
+        );
+        const afterFocus = attachRequests.length;
+        await page.evaluate(() => window.dispatchEvent(new Event("online")));
+        await waitForCondition(
+          () => attachRequests.slice(afterFocus).some((params) => params.get("ids") === "budget-exact"),
+          "colliding off-search id revalidation sent on online",
+        );
+        await page.waitForTimeout(60);
+        assert.ok(
+          (await dialog.locator(".db-link-docs-selection").textContent()).includes("1 of 100"),
+          "colliding selection preserved on online",
+        );
+        assert.ok(
+          attachRequests.every((params) => !params.get("q") || params.get("q") === "Candidate 123"),
+          "no Budget substring revalidation query sent",
+        );
+        fixture.serve = origServe;
+      },
+    );
+  });
+
+  // Round 4 P3: clearing a removed option's values reports a clear, not a rename.
+  for (const lang of ["en", "ko"]) {
+    await scenario(`round 4 clearing option values shows clear notice ${lang}`, async () => {
+      await withPage(browser, { width: 1440, lang, theme: "light" }, async ({ page, fixture, helpers }) => {
+        const { l, openDatabaseByName } = helpers;
+        await openDatabaseByName("Roadmap");
+        await l(".db-table tbody tr").first().waitFor();
+        await l(".db-manage-props-btn").first().click();
+        const manager = page.locator(".db-prop-manager");
+        await manager.waitFor();
+        const statusRow = manager.locator('.db-prop-row[data-prop-id="status"]');
+        await statusRow.locator(".db-option-row").first().waitFor();
+        await statusRow
+          .locator(".db-option-row")
+          .first()
+          .getByRole("button", { name: lang === "ko" ? "선택지 제거" : "Remove option" })
+          .click();
+        const removePanel = statusRow.locator(".db-option-remove");
+        await removePanel.waitFor();
+        assert.equal(await removePanel.locator("select").inputValue(), "__clear__");
+        await removePanel.locator("button.btn.danger").click();
+        await waitForCondition(() => fixture.row("db1", "r1").values.status === undefined, "option value cleared");
+        const notice = manager.locator(".db-prop-notice");
+        await notice.waitFor();
+        const text = await notice.textContent();
+        if (lang === "en") {
+          assert.ok(text.includes("Option values cleared in this database"), text);
+          assert.ok(text.includes("global source option is preserved"), text);
+          assert.ok(!text.includes("Option renamed"), text);
+        } else {
+          assert.ok(text.includes("이 데이터베이스에서 해당 옵션 값을 지웠습니다"), text);
+          assert.ok(text.includes("전역 원본 옵션은 유지됩니다"), text);
+          assert.ok(!text.includes("이름을 바꿨습니다"), text);
+        }
+        assert.ok(
+          fixture.globalProps.get("status").options.some((o) => o.value === "Todo"),
+          "global source option preserved",
+        );
+      });
+    });
   }
 
   if (process.env.SCREENSHOT_PREFIX) {

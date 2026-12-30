@@ -670,8 +670,57 @@ export interface DatabaseRow {
   values: Record<string, unknown>;
   position: number;
   rev: number;
+  note_rev?: number;
+  properties_rev?: number;
   created: string;
   updated: string;
+}
+export interface WorkspacePropertyDefinition {
+  id: string;
+  name: string;
+  type: DatabasePropertyType;
+  options?: DatabaseSelectOption[];
+  rev?: number;
+}
+export interface NoteLinkedDatabase {
+  id: string;
+  name: string;
+  icon: string;
+  db_rev: number;
+  content_rev: number;
+  row_id: string;
+  row_rev: number;
+  properties: DatabaseProperty[];
+}
+export interface NotePropertiesResponse {
+  note_id: string;
+  properties_rev: number;
+  properties: Record<string, unknown>;
+  definitions: WorkspacePropertyDefinition[];
+  databases: NoteLinkedDatabase[];
+}
+export interface AttachNotesResponse {
+  attached: DatabaseRow[];
+  already_attached: string[];
+  db_rev: number;
+  content_rev: number;
+}
+export interface NotePropertiesUpdateResponse {
+  note_id: string;
+  properties_rev: number;
+  properties: Record<string, unknown>;
+  changed: boolean;
+}
+export interface AttachCandidate {
+  id: string;
+  title: string;
+  icon: string;
+  already_linked: boolean;
+}
+export interface AttachCandidatesResponse {
+  items: AttachCandidate[];
+  next_cursor: string | null;
+  has_more: boolean;
 }
 export interface DatabaseDetail {
   page: number;

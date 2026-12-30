@@ -9,6 +9,7 @@ import re
 import secrets
 import unicodedata
 from datetime import datetime, timedelta, timezone
+import uuid
 from uuid import UUID
 
 from cryptography.fernet import InvalidToken
@@ -168,26 +169,12 @@ def _exact_keys(args, keys):
         raise ValueError('Invalid arguments')
 
 
-def _schema_stamp(row) -> str:
-    props = row['properties'] if isinstance(row['properties'], list) else []
-    views = row.get('views') if hasattr(row, 'get') else row['views']
-    return _sha256_json([
-        str(row['workspace_id']), str(row['id']), row['name'], row['icon'],
-        row['description'], row['default_view'], props,
-        int(row.get('rev') or 1), int(row.get('content_rev') or 1),
-        views if isinstance(views, list) else [],
-        row.get('default_view_id'), _iso_z(row['updated']),
-    ])
+def _schema_stamp(row, properties=None) -> str:
+    return databases_api.effective_schema_stamp(row, properties)
 
 
-def _row_stamp(row) -> str:
-    values = row['values'] if isinstance(row['values'], dict) else {}
-    return _sha256_json([
-        str(row['workspace_id']), str(row['database_id']), str(row['id']),
-        row['title'], row['icon'], row['cover'], values, int(row['position']),
-        int(row.get('rev') or 1),
-        str(row['note_id']) if row['note_id'] else None, _iso_z(row['updated']),
-    ])
+def _row_stamp(row, properties=None) -> str:
+    return databases_api.effective_row_stamp(row, properties)
 
 
 def _normalize_property(raw) -> dict:
@@ -288,9 +275,6 @@ def _merge_row_cells(properties: list[dict], cells, *, create: bool, old_values=
         if old_values is not None and not isinstance(old_values, dict):
             raise ValueError('Unmappable row values')
         merged = dict(old_values or {})
-        for key in merged:
-            if key not in prop_map:
-                raise ValueError('Unmappable row values')
     seen = set()
     for cell in cells:
         if not isinstance(cell, dict) or set(cell.keys()) != {'property_id', 'value'}:
@@ -305,7 +289,8 @@ def _merge_row_cells(properties: list[dict], cells, *, create: bool, old_values=
                 raise ValueError('Null cell not allowed on create')
             merged.pop(pid, None)
             continue
-        merged[pid] = databases_api.validate_cell_value(prop_map[pid], value)
+        existing = merged[pid] if (not create and pid in merged) else databases_api._UNSET
+        merged[pid] = databases_api.validate_cell_value(prop_map[pid], value, existing=existing)
     if create:
         clean = databases_api.validate_row_values(merged, properties)
         if _canonical_json(clean) != _canonical_json(merged):
@@ -316,10 +301,8 @@ def _merge_row_cells(properties: list[dict], cells, *, create: bool, old_values=
 
 def _row_snapshot(row, properties) -> dict:
     prop_map, ordered = _property_map(properties)
-    values = row['values'] if isinstance(row['values'], dict) else {}
-    for key in values:
-        if key not in prop_map:
-            raise ValueError('Unmappable row values')
+    raw_values = row['values'] if isinstance(row['values'], dict) else {}
+    values = {k: v for k, v in raw_values.items() if k in prop_map}
     cells = []
     for prop in ordered:
         if prop['id'] in values:
@@ -332,13 +315,28 @@ def _row_snapshot(row, properties) -> dict:
                 'type': prop['type'],
                 'value': value,
             })
+    position = row.get('visible_position') if hasattr(row, 'get') else None
+    if position is None:
+        position = row['position']
     return {
         'title': row['title'],
         'icon': row['icon'],
         'cover': row['cover'],
-        'position': int(row['position']),
+        'position': int(position),
         'cells': cells,
     }
+
+
+def _row_page_id(row_id: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, 'graphstead:database-row-page:' + row_id))
+
+
+def _visible_row_count(c, database_id: str, wid: str, readable) -> int:
+    row = c.execute(
+        databases_api._EFFECTIVE_ROWS_CTE + 'SELECT count(*) AS n FROM effective_rows',
+        (database_id, wid, sorted({str(x) for x in readable})),
+    ).fetchone()
+    return int(row['n'])
 
 
 def _db_snapshot(row) -> dict:
@@ -793,6 +791,9 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         if not isinstance(default_view, str) or default_view not in databases_api.VIEW_TYPES:
             raise ValueError('Invalid default_view')
         properties = _normalize_properties_list(args['properties'])
+        databases_api._property_definition_compat(c, wid, properties)
+        for prop in properties:
+            databases_api._assert_fresh_property_allowed(c, wid, prop['id'])
         preview = _base_preview(kind, workspace)
         preview.update({
             'target_id': new_entity_id,
@@ -823,25 +824,23 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             raise ValueError('Invalid expected_schema')
         prop = _normalize_property(args['property'])
         drow = c.execute(
-            """SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            '''SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s''',
             (database_id, wid),
         ).fetchone()
         if not drow:
             raise HTTPException(404, 'Database not found')
-        stamp = _schema_stamp(drow)
+        old_props = drow['properties'] if isinstance(drow['properties'], list) else []
+        display_props = databases_api._canonical_properties(c, wid, old_props)
+        stamp = _schema_stamp(drow, display_props)
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
-        old_props = drow['properties'] if isinstance(drow['properties'], list) else []
         if len(old_props) >= MAX_PROPERTIES:
             raise ValueError('Database already has the maximum number of properties')
         if any(isinstance(item, dict) and item.get('id') == prop['id'] for item in old_props):
             raise ValueError('Duplicate property id')
-        if c.execute(
-            'SELECT 1 FROM database_rows WHERE database_id=%s AND workspace_id=%s AND values ? %s LIMIT 1',
-            (database_id, wid, prop['id']),
-        ).fetchone():
-            raise ValueError('Property id is still used by existing rows')
+        databases_api._assert_fresh_property_allowed(c, wid, prop['id'], database_id=database_id)
         new_props = list(old_props) + [prop]
+        databases_api._property_definition_compat(c, wid, new_props)
         preview = _base_preview(kind, workspace)
         preview.update({
             'target_id': database_id,
@@ -861,33 +860,53 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         return {'preview': preview, 'guard': guard, 'source_ids': []}
 
     if kind == 'create_database_row':
-        _exact_keys(args, ('database_id', 'expected_schema', 'title', 'icon', 'cover', 'values'))
+        required_keys = {'database_id', 'expected_schema', 'title', 'icon', 'cover', 'values'}
+        extra = set(args.keys()) - required_keys - {'create_page'}
+        if extra or not required_keys.issubset(set(args.keys())):
+            raise ValueError('Invalid arguments')
+        create_page = args.get('create_page', True)
+        if type(create_page) is not bool:
+            raise ValueError('create_page must be a boolean')
         database_id = _canon_uuid(args['database_id'], 'database_id')
         expected_schema = args['expected_schema']
         if not isinstance(expected_schema, str) or not STAMP_RE.fullmatch(expected_schema):
             raise ValueError('Invalid expected_schema')
-        title = _check_label(args['title'], minimum=1, maximum=200, label='title').strip()
-        if not 1 <= len(title) <= 200:
-            raise ValueError('Invalid title')
-        icon = '' if args['icon'] is None else _check_label(args['icon'], minimum=0, maximum=16, label='icon')
-        cover = '' if args['cover'] is None else _check_label(args['cover'], minimum=0, maximum=64, label='cover')
+        title = title_ok(args['title'])
+        raw_icon = '' if args['icon'] is None else databases_api._strict_icon(args['icon'])
+        raw_cover = '' if args['cover'] is None else databases_api._strict_cover(args['cover'])
+        if create_page:
+            icon = databases_api._normalize_note_icon(raw_icon)
+            cover = databases_api._normalize_note_cover(raw_cover)
+        else:
+            icon = raw_icon
+            cover = raw_cover
         drow = c.execute(
-            """SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            '''SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s''',
             (database_id, wid),
         ).fetchone()
         if not drow:
             raise HTTPException(404, 'Database not found')
-        stamp = _schema_stamp(drow)
+        props = databases_api._canonical_properties(c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
+        stamp = _schema_stamp(drow, props)
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
-        props = drow['properties'] if isinstance(drow['properties'], list) else []
         values = _merge_row_cells(props, args['values'], create=True)
         pos_row = c.execute(
-            """SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM database_rows
-               WHERE database_id=%s AND workspace_id=%s""",
+            '''SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM database_rows
+               WHERE database_id=%s AND workspace_id=%s''',
             (database_id, wid),
         ).fetchone()
         position = int(pos_row['next_pos'])
+        visible = _local_readable_ids(scope, c)
+        visible_position = _visible_row_count(c, database_id, wid, visible)
+        note_id = _row_page_id(new_entity_id) if create_page else None
+        if note_id == new_entity_id:
+            raise ValueError('Invalid row page identity')
+        summary_body = None
+        if create_page:
+            summary_body = databases_api._summary_body(
+                drow['name'], databases_api._visible_values(values, props), props,
+            )
         new_row = {
             'id': new_entity_id,
             'title': title,
@@ -895,12 +914,14 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             'cover': cover,
             'values': values,
             'position': position,
+            'visible_position': visible_position,
         }
         preview = _base_preview(kind, workspace)
         preview.update({
             'target_id': new_entity_id,
             'database': {'id': database_id, 'name': drow['name']},
             'after': _row_snapshot(new_row, props),
+            'warnings': ['creates_linked_page'] if create_page else [],
         })
         guard = {
             'database_id': database_id,
@@ -908,13 +929,19 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             'content_rev': int(drow['content_rev']),
             'schema_stamp': stamp,
             'row_id': new_entity_id,
+            'create_page': create_page,
+            'note_id': note_id,
+            'summary_body': summary_body,
             'title': title,
             'icon': icon,
             'cover': cover,
             'values': values,
             'position': position,
         }
-        return {'preview': preview, 'guard': guard, 'source_ids': []}
+        plan = {'preview': preview, 'guard': guard, 'source_ids': []}
+        if create_page:
+            plan['upload'] = {'target_id': note_id, 'rev': 1, 'body': summary_body}
+        return plan
 
     if kind == 'update_database_row':
         _exact_keys(args, (
@@ -930,53 +957,105 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         if not isinstance(expected_row, str) or not STAMP_RE.fullmatch(expected_row):
             raise ValueError('Invalid expected_row')
         drow = c.execute(
-            """SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            '''SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s''',
             (database_id, wid),
         ).fetchone()
         if not drow:
             raise HTTPException(404, 'Database not found')
-        stamp = _schema_stamp(drow)
+        props = databases_api._canonical_properties(c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
+        stamp = _schema_stamp(drow, props)
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
-        rrow = c.execute(
-            """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, rev, updated
-               FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s""",
-            (row_id, database_id, wid),
-        ).fetchone()
-        if not rrow:
+        readable = _local_readable_ids(scope, c)
+        eff = databases_api._load_effective_row(c, wid, database_id, row_id, readable)
+        if not eff:
             raise HTTPException(404, 'Row not found')
-        current_row_stamp = _row_stamp(rrow)
+        current_row_stamp = _row_stamp(eff, props)
         if not hmac.compare_digest(current_row_stamp, expected_row):
             raise HTTPException(409, 'proposal_stale')
-        props = drow['properties'] if isinstance(drow['properties'], list) else []
-        before_snapshot = _row_snapshot(rrow, props)
-        old_values = rrow['values'] if isinstance(rrow['values'], dict) else {}
-        title = rrow['title'] if args['title'] is None else _check_label(args['title'], minimum=1, maximum=200, label='title').strip()
-        if not 1 <= len(title) <= 200:
-            raise ValueError('Invalid title')
+        linked_nid = str(eff['note_id']) if eff.get('note_id') else None
+        lnote = None
+        if linked_nid:
+            lnote = c.execute(
+                '''SELECT id, title, body, icon, cover, rev FROM notes
+                   WHERE id=%s AND workspace_id=%s AND NOT deleted''',
+                (linked_nid, wid),
+            ).fetchone()
+            if not lnote:
+                raise HTTPException(404, 'Row not found')
+        visible_old = databases_api._visible_values(
+            eff['values'] if isinstance(eff['values'], dict) else {}, props,
+        )
+        edits = args['title'] is not None or args['icon'] is not None or args['cover'] is not None or bool(args['values'])
+        if linked_nid and edits:
+            scope.require(linked_nid, 'write', c)
+        before_snapshot = _row_snapshot({**dict(eff), 'values': eff['values']}, props)
+        old_title = eff['title']
+        old_icon = eff['icon'] or ''
+        old_cover = eff['cover'] or ''
+        if args['title'] is None:
+            title = old_title
+        elif linked_nid:
+            title = title_ok(args['title'])
+        else:
+            title = _check_label(args['title'], minimum=1, maximum=200, label='title').strip()
+            if not 1 <= len(title) <= 200:
+                raise ValueError('Invalid title')
         if args['icon'] is None:
-            icon = rrow['icon']
+            icon = old_icon
+        elif linked_nid:
+            icon = databases_api._normalize_note_icon(args['icon'])
         else:
             icon = _check_label(args['icon'], minimum=0, maximum=16, label='icon')
         if args['cover'] is None:
-            cover = rrow['cover']
+            cover = old_cover
+        elif linked_nid:
+            cover = databases_api._normalize_note_cover(args['cover'])
         else:
             cover = _check_label(args['cover'], minimum=0, maximum=64, label='cover')
-        new_values = _merge_row_cells(props, args['values'], create=False, old_values=old_values)
-        if (title == rrow['title'] and icon == rrow['icon'] and cover == rrow['cover']
-                and _canonical_json(new_values) == _canonical_json(old_values)):
+        physical_old = eff['values'] if isinstance(eff.get('values'), dict) else {}
+        value_changes = {}
+        if linked_nid:
+            new_values = _merge_row_cells(props, args['values'], create=False, old_values=visible_old)
+        else:
+            merged_physical = _merge_row_cells(props, args['values'], create=False, old_values=physical_old)
+            new_values = databases_api._visible_values(merged_physical, props)
+            for cell in args['values']:
+                pid = cell['property_id']
+                value_changes[pid] = merged_physical.get(pid) if pid in merged_physical else None
+        title_changed = bool(linked_nid and title != lnote['title'])
+        icon_changed = bool(linked_nid and icon != (lnote['icon'] or ''))
+        cover_changed = bool(linked_nid and cover != (lnote['cover'] or ''))
+        values_changed = _canonical_json(new_values) != _canonical_json(visible_old)
+        if (title == old_title and icon == old_icon and cover == old_cover
+                and _canonical_json(new_values) == _canonical_json(visible_old)):
             raise ValueError('No-op update')
+        if title_changed and c.execute(
+            'SELECT 1 FROM collaboration_documents WHERE note_id=%s', (linked_nid,),
+        ).fetchone():
+            raise HTTPException(409, 'collaboration_required')
+        note_changes = {}
+        if linked_nid and values_changed:
+            for prop in props:
+                pid = prop['id']
+                old_has = pid in visible_old
+                new_has = pid in new_values
+                if old_has != new_has or (
+                    old_has and new_has and _canonical_json(visible_old[pid]) != _canonical_json(new_values[pid])
+                ):
+                    note_changes[pid] = new_values.get(pid) if new_has else None
         new_row = {
             'id': row_id,
             'title': title,
             'icon': icon,
             'cover': cover,
             'values': new_values,
-            'position': int(rrow['position']),
+            'position': int(eff['position']),
+            'visible_position': int(eff['visible_position']) if eff.get('visible_position') is not None else None,
         }
         warnings = []
-        if rrow['note_id'] is not None:
-            warnings.append('linked_page_unchanged')
+        if linked_nid and (title_changed or icon_changed or cover_changed or values_changed):
+            warnings.append('updates_linked_page')
         preview = _base_preview(kind, workspace)
         preview.update({
             'target_id': row_id,
@@ -992,19 +1071,37 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             'row_id': row_id,
             'db_rev': int(drow['rev']),
             'content_rev': int(drow['content_rev']),
-            'row_rev': int(rrow['rev']),
-            'old_title': rrow['title'],
-            'old_icon': rrow['icon'],
-            'old_cover': rrow['cover'],
-            'old_values': old_values,
-            'old_position': int(rrow['position']),
-            'old_note_id': str(rrow['note_id']) if rrow['note_id'] else None,
+            'row_rev': int(eff['rev']),
+            'old_title': old_title,
+            'old_icon': old_icon,
+            'old_cover': old_cover,
+            'old_values': visible_old,
+            'old_position': int(eff['position']),
+            'old_note_id': linked_nid,
+            'linked_note_rev': int(lnote['rev']) if lnote else None,
+            'linked_body_sha256': (
+                hashlib.sha256(lnote['body'].encode('utf-8')).hexdigest() if lnote else None
+            ),
             'title': title,
             'icon': icon,
             'cover': cover,
             'values': new_values,
+            'value_changes': value_changes,
+            'note_changes': note_changes,
+            'title_changed': title_changed,
+            'icon_changed': icon_changed,
+            'cover_changed': cover_changed,
+            'values_changed': values_changed,
         }
-        return {'preview': preview, 'guard': guard, 'source_ids': []}
+        sources = {linked_nid} if linked_nid else set()
+        plan = {'preview': preview, 'guard': guard, 'source_ids': sorted(sources)}
+        if linked_nid and title_changed:
+            plan['upload'] = {
+                'target_id': linked_nid,
+                'rev': int(lnote['rev']) + 1,
+                'body': lnote['body'],
+            }
+        return plan
 
     if kind == 'delete_database_row':
         _exact_keys(args, ('database_id', 'expected_schema', 'row_id', 'expected_row'))
@@ -1017,34 +1114,38 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
         if not isinstance(expected_row, str) or not STAMP_RE.fullmatch(expected_row):
             raise ValueError('Invalid expected_row')
         drow = c.execute(
-            """SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
+            '''SELECT * FROM workspace_databases WHERE id=%s AND workspace_id=%s''',
             (database_id, wid),
         ).fetchone()
         if not drow:
             raise HTTPException(404, 'Database not found')
-        stamp = _schema_stamp(drow)
+        props = databases_api._canonical_properties(c, wid, drow['properties'] if isinstance(drow['properties'], list) else [])
+        stamp = _schema_stamp(drow, props)
         if not hmac.compare_digest(stamp, expected_schema):
             raise HTTPException(409, 'proposal_stale')
-        rrow = c.execute(
-            """SELECT id, database_id, workspace_id, note_id, title, icon, cover, values, position, rev, updated
-               FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s""",
-            (row_id, database_id, wid),
-        ).fetchone()
-        if not rrow:
+        readable = _local_readable_ids(scope, c)
+        eff = databases_api._load_effective_row(c, wid, database_id, row_id, readable)
+        if not eff:
             raise HTTPException(404, 'Row not found')
-        current_row_stamp = _row_stamp(rrow)
+        current_row_stamp = _row_stamp(eff, props)
         if not hmac.compare_digest(current_row_stamp, expected_row):
             raise HTTPException(409, 'proposal_stale')
-        props = drow['properties'] if isinstance(drow['properties'], list) else []
-        before_snapshot = _row_snapshot(rrow, props)
+        linked_nid = str(eff['note_id']) if eff.get('note_id') else None
+        before_snapshot = _row_snapshot({**dict(eff), 'values': eff['values']}, props)
+        warnings = ['permanent_row_delete']
+        if linked_nid:
+            warnings.append('linked_page_unchanged')
         preview = _base_preview(kind, workspace)
         preview.update({
             'target_id': row_id,
             'database': {'id': database_id, 'name': drow['name']},
             'before': before_snapshot,
             'after': None,
-            'warnings': ['permanent_row_delete', 'linked_page_unchanged'],
+            'warnings': warnings,
         })
+        visible_values = databases_api._visible_values(
+            eff['values'] if isinstance(eff['values'], dict) else {}, props,
+        )
         guard = {
             'database_id': database_id,
             'schema_stamp': stamp,
@@ -1052,15 +1153,16 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             'row_id': row_id,
             'db_rev': int(drow['rev']),
             'content_rev': int(drow['content_rev']),
-            'row_rev': int(rrow['rev']),
-            'old_title': rrow['title'],
-            'old_icon': rrow['icon'],
-            'old_cover': rrow['cover'],
-            'old_values': rrow['values'] if isinstance(rrow['values'], dict) else {},
-            'old_position': int(rrow['position']),
-            'old_note_id': str(rrow['note_id']) if rrow['note_id'] else None,
+            'row_rev': int(eff['rev']),
+            'old_title': eff['title'],
+            'old_icon': eff['icon'] or '',
+            'old_cover': eff['cover'] or '',
+            'old_values': visible_values,
+            'old_position': int(eff['position']),
+            'old_note_id': linked_nid,
         }
-        return {'preview': preview, 'guard': guard, 'source_ids': []}
+        sources = {linked_nid} if linked_nid else set()
+        return {'preview': preview, 'guard': guard, 'source_ids': sorted(sources)}
 
     raise ValueError('Unknown action')
 
@@ -1236,6 +1338,9 @@ def _upload_spec(kind: str, plan: dict):
             'target_id': guard['note_id'], 'rev': guard['expected_rev'] + 1,
             'title': guard['title'], 'body': guard['body'],
         }
+    if kind in ('create_database_row', 'update_database_row') and isinstance(plan.get('upload'), dict):
+        up = plan['upload']
+        return {'target_id': up['target_id'], 'rev': up['rev'], 'body': up['body']}
     return None
 
 
@@ -1771,39 +1876,47 @@ def register_agent_actions(app, current, write_guard):
                                 except (TypeError, ValueError):
                                     raise HTTPException(409, 'proposal_stale') from None
                                 created_db = c.execute(
-                                    """INSERT INTO workspace_databases(
+                                    '''INSERT INTO workspace_databases(
                                          id, workspace_id, name, icon, description, properties,
                                          default_view, created_by)
-                                       VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s) RETURNING id""",
+                                       VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s) RETURNING id''',
                                     (guard['new_database_id'], wid, guard['name'], guard['icon'],
                                      guard['description'], props_json, guard['default_view'], uid),
                                 ).fetchone()
                                 if not created_db:
                                     raise HTTPException(409, 'proposal_stale')
+                                databases_api._sync_property_definitions(
+                                    c, wid, guard['properties'], database_id=guard['new_database_id'],
+                                )
                             elif kind == 'add_database_property':
                                 new_props = guard['new_properties']
                                 old_props = guard['old_properties']
                                 added_id = guard.get('property', {}).get('id') if isinstance(guard.get('property'), dict) else None
-                                if added_id and c.execute(
-                                    'SELECT 1 FROM database_rows WHERE database_id=%s AND workspace_id=%s AND values ? %s LIMIT 1',
-                                    (guard['database_id'], wid, added_id),
-                                ).fetchone():
-                                    raise HTTPException(409, 'proposal_stale')
+                                if added_id:
+                                    try:
+                                        databases_api._assert_fresh_property_allowed(
+                                            c, wid, added_id, database_id=guard['database_id'],
+                                        )
+                                    except HTTPException:
+                                        raise HTTPException(409, 'proposal_stale') from None
                                 try:
                                     new_props_json = _json_dump(new_props)
                                     old_props_json = _json_dump(old_props)
                                 except (TypeError, ValueError):
                                     raise HTTPException(409, 'proposal_stale') from None
                                 updated_db = c.execute(
-                                    """UPDATE workspace_databases
+                                    '''UPDATE workspace_databases
                                        SET properties=%s::jsonb, rev=rev+1, updated=now()
                                        WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
-                                         AND properties=%s::jsonb RETURNING id""",
+                                         AND properties=%s::jsonb RETURNING id''',
                                     (new_props_json, wid, guard['database_id'], guard['db_rev'],
                                      guard['content_rev'], old_props_json),
                                 ).fetchone()
                                 if not updated_db:
                                     raise HTTPException(409, 'proposal_stale')
+                                databases_api._sync_property_definitions(
+                                    c, wid, new_props, previous_props=old_props, database_id=guard['database_id'],
+                                )
                             elif kind == 'create_database_row':
                                 pos_row = c.execute(
                                     """SELECT COALESCE(MAX(position), -1) + 1 AS next_pos
@@ -1812,19 +1925,58 @@ def register_agent_actions(app, current, write_guard):
                                 ).fetchone()
                                 if int(pos_row['next_pos']) != guard['position']:
                                     raise HTTPException(409, 'proposal_stale')
-                                try:
-                                    vals_json = _json_dump(guard['values'])
-                                except (TypeError, ValueError):
-                                    raise HTTPException(409, 'proposal_stale') from None
-                                created_row = c.execute(
-                                    """INSERT INTO database_rows(
-                                         id, database_id, workspace_id, title, icon, cover, values, position, rev)
-                                       VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s,1) RETURNING id""",
-                                    (guard['row_id'], guard['database_id'], wid, guard['title'],
-                                     guard['icon'], guard['cover'], vals_json, guard['position']),
-                                ).fetchone()
-                                if not created_row:
-                                    raise HTTPException(409, 'proposal_stale')
+                                create_page = bool(guard.get('create_page', False))
+                                if create_page:
+                                    page_id = guard.get('note_id')
+                                    if (not isinstance(page_id, str) or page_id == guard['row_id']
+                                            or not uploaded_key or len(uploads) != 1):
+                                        raise HTTPException(409, 'proposal_stale')
+                                    if c.execute(
+                                        'SELECT 1 FROM notes WHERE id=%s LIMIT 1',
+                                        (page_id,),
+                                    ).fetchone():
+                                        raise HTTPException(409, 'proposal_stale')
+                                    try:
+                                        store.commit_uploaded_note(
+                                            guard['title'], guard['summary_body'], uploaded_key,
+                                            connection=c, new_note_id=page_id, acquire_lock=False,
+                                            stamp_scope=False, scope=scope,
+                                        )
+                                    except RuntimeError as exc:
+                                        if str(exc) == 'collaboration_required':
+                                            raise HTTPException(409, 'collaboration_required') from None
+                                        raise HTTPException(409, 'proposal_stale') from None
+                                    except LookupError:
+                                        raise HTTPException(404, 'Note not found or outside permitted scope') from None
+                                    if guard.get('icon') or guard.get('cover'):
+                                        databases_api._apply_note_metadata(
+                                            c, wid, page_id, guard['icon'], guard['cover'],
+                                        )
+                                    created_row = c.execute(
+                                        """INSERT INTO database_rows(
+                                             id, database_id, workspace_id, note_id, title, icon, cover, values, position, rev)
+                                           VALUES(%s,%s,%s,%s,%s,%s,%s,'{}'::jsonb,%s,1) RETURNING id""",
+                                        (guard['row_id'], guard['database_id'], wid, page_id, guard['title'],
+                                         guard['icon'], guard['cover'], guard['position']),
+                                    ).fetchone()
+                                    if not created_row:
+                                        raise HTTPException(409, 'proposal_stale')
+                                    if guard.get('values'):
+                                        databases_api._upsert_note_properties(c, wid, page_id, guard['values'])
+                                else:
+                                    try:
+                                        vals_json = _json_dump(guard['values'])
+                                    except (TypeError, ValueError):
+                                        raise HTTPException(409, 'proposal_stale') from None
+                                    created_row = c.execute(
+                                        """INSERT INTO database_rows(
+                                             id, database_id, workspace_id, title, icon, cover, values, position, rev)
+                                           VALUES(%s,%s,%s,%s,%s,%s,%s::jsonb,%s,1) RETURNING id""",
+                                        (guard['row_id'], guard['database_id'], wid, guard['title'],
+                                         guard['icon'], guard['cover'], vals_json, guard['position']),
+                                    ).fetchone()
+                                    if not created_row:
+                                        raise HTTPException(409, 'proposal_stale')
                                 touched = c.execute(
                                     """UPDATE workspace_databases
                                        SET content_rev=content_rev+1, updated=now()
@@ -1835,26 +1987,85 @@ def register_agent_actions(app, current, write_guard):
                                 if not touched:
                                     raise HTTPException(409, 'proposal_stale')
                             elif kind == 'update_database_row':
-                                try:
-                                    vals_json = _json_dump(guard['values'])
-                                except (TypeError, ValueError):
-                                    raise HTTPException(409, 'proposal_stale') from None
+                                c.execute("SELECT set_config('graphstead.skip_note_db_bump','on',true)")
+                                linked_nid = guard.get('old_note_id')
+                                if linked_nid:
+                                    lnote = c.execute(
+                                        '''SELECT id, body, rev FROM notes
+                                           WHERE id=%s AND workspace_id=%s AND deleted=false FOR UPDATE''',
+                                        (linked_nid, wid),
+                                    ).fetchone()
+                                    if not lnote:
+                                        raise HTTPException(404, 'Row not found')
+                                    if locked_spec is not None:
+                                        try:
+                                            store.commit_uploaded_note(
+                                                guard['title'], locked_spec['body'], uploaded_key,
+                                                connection=c, note_id=linked_nid,
+                                                expected=guard['linked_note_rev'], deleted=False,
+                                                scope=scope, acquire_lock=False, verify_scope=True,
+                                                stamp_scope=False,
+                                            )
+                                        except RuntimeError as exc:
+                                            if str(exc) == 'collaboration_required':
+                                                raise HTTPException(409, 'collaboration_required') from None
+                                            raise HTTPException(409, 'proposal_stale') from None
+                                        except LookupError:
+                                            raise HTTPException(404, 'Row not found') from None
+                                        except ValueError:
+                                            raise HTTPException(409, 'proposal_stale') from None
+                                    if guard.get('icon_changed') or guard.get('cover_changed'):
+                                        c.execute(
+                                            'UPDATE notes SET icon=%s, cover=%s WHERE id=%s AND workspace_id=%s',
+                                            (guard['icon'], guard['cover'], linked_nid, wid),
+                                        )
+                                    props_changed = False
+                                    if guard.get('note_changes'):
+                                        _p, _r, props_changed = databases_api._upsert_note_properties(
+                                            c, wid, linked_nid, guard['note_changes'],
+                                        )
+                                    if (locked_spec is not None or guard.get('icon_changed')
+                                            or guard.get('cover_changed') or props_changed):
+                                        databases_api._bump_linked_db_content_revs(
+                                            c, wid, linked_nid, exclude_db_id=guard['database_id'],
+                                        )
+                                    raw_row = c.execute(
+                                        'SELECT values FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s',
+                                        (guard['row_id'], guard['database_id'], wid),
+                                    ).fetchone()
+                                    row_values = raw_row['values'] if raw_row else {}
+                                    vals_json = _json_dump(row_values if isinstance(row_values, dict) else {})
+                                else:
+                                    raw_row = c.execute(
+                                        'SELECT values FROM database_rows WHERE id=%s AND database_id=%s AND workspace_id=%s FOR UPDATE',
+                                        (guard['row_id'], guard['database_id'], wid),
+                                    ).fetchone()
+                                    row_values = dict(raw_row['values']) if raw_row and isinstance(raw_row['values'], dict) else {}
+                                    for change_pid, value in (guard.get('value_changes') or {}).items():
+                                        if value is None:
+                                            row_values.pop(change_pid, None)
+                                        else:
+                                            row_values[change_pid] = value
+                                    try:
+                                        vals_json = _json_dump(row_values)
+                                    except (TypeError, ValueError):
+                                        raise HTTPException(409, 'proposal_stale') from None
                                 updated_row = c.execute(
-                                    """UPDATE database_rows
+                                    '''UPDATE database_rows
                                        SET title=%s, icon=%s, cover=%s, values=%s::jsonb,
                                            rev=rev+1, updated=now()
                                        WHERE id=%s AND database_id=%s AND workspace_id=%s AND rev=%s
-                                       RETURNING id""",
+                                       RETURNING id''',
                                     (guard['title'], guard['icon'], guard['cover'], vals_json,
                                      guard['row_id'], guard['database_id'], wid, guard['row_rev']),
                                 ).fetchone()
                                 if not updated_row:
                                     raise HTTPException(409, 'proposal_stale')
                                 touched = c.execute(
-                                    """UPDATE workspace_databases
+                                    '''UPDATE workspace_databases
                                        SET content_rev=content_rev+1, updated=now()
                                        WHERE workspace_id=%s AND id=%s AND rev=%s AND content_rev=%s
-                                       RETURNING id""",
+                                       RETURNING id''',
                                     (wid, guard['database_id'], guard['db_rev'], guard['content_rev']),
                                 ).fetchone()
                                 if not touched:

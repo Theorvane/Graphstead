@@ -236,7 +236,17 @@ export type CellSerializeResult = { ok: true; value: unknown } | { ok: false; er
 export const MAX_MULTI_SELECT = 20;
 const CONTROL_RE = /[\p{Cc}\p{Cf}]/u;
 
-export function serializeCellValue(prop: DatabaseProperty, raw: unknown): CellSerializeResult {
+/** Prototype-safe own-property read for row values keyed by legal property IDs. */
+export function ownValue(record: Record<string, unknown> | null | undefined, key: string): unknown {
+  if (!record || !Object.prototype.hasOwnProperty.call(record, key)) return undefined;
+  return record[key];
+}
+
+export function serializeCellValue(
+  prop: DatabaseProperty,
+  raw: unknown,
+  existing?: unknown,
+): CellSerializeResult {
   if (prop.type === "multi_select") {
     let items: string[];
     if (raw === null || raw === undefined) items = [];
@@ -254,7 +264,13 @@ export function serializeCellValue(prop: DatabaseProperty, raw: unknown): CellSe
     }
     if (cleaned.length > MAX_MULTI_SELECT) return { ok: false, error: "invalid_list" };
     const optionValues = (prop.options || []).map((o) => o.value);
-    if (optionValues.length > 0 && cleaned.some((v) => !optionValues.includes(v))) {
+    const existingValues = Array.isArray(existing)
+      ? existing.filter((v): v is string => typeof v === "string")
+      : [];
+    if (
+      optionValues.length > 0 &&
+      cleaned.some((v) => !optionValues.includes(v) && !existingValues.includes(v))
+    ) {
       return { ok: false, error: "unknown_option" };
     }
     return { ok: true, value: cleaned };
@@ -301,7 +317,11 @@ export function serializeCellValue(prop: DatabaseProperty, raw: unknown): CellSe
     if (CONTROL_RE.test(value)) return { ok: false, error: "invalid_option" };
     if (value.length > 60) return { ok: false, error: "invalid_option" };
     const optionValues = (prop.options || []).map((o) => o.value);
-    if (optionValues.length > 0 && !optionValues.includes(value)) {
+    if (
+      optionValues.length > 0 &&
+      !optionValues.includes(value) &&
+      !(typeof existing === "string" && existing === value)
+    ) {
       return { ok: false, error: "unknown_option" };
     }
     return { ok: true, value };
@@ -313,8 +333,9 @@ export function serializeCellValue(prop: DatabaseProperty, raw: unknown): CellSe
 export function buildCellPatch(
   prop: DatabaseProperty,
   raw: unknown,
+  existing?: unknown,
 ): { ok: true; patch: Record<string, unknown> } | { ok: false; error: string } {
-  const result = serializeCellValue(prop, raw);
+  const result = serializeCellValue(prop, raw, existing);
   if (!result.ok) return result;
   return { ok: true, patch: { [prop.id]: result.value } };
 }
@@ -413,3 +434,185 @@ export const FILTER_OPS_BY_TYPE: Record<string, DatabaseFilterOp[]> = {
   created: ["equals", "not_equals", "gt", "gte", "lt", "lte", "between"],
   updated: ["equals", "not_equals", "gt", "gte", "lt", "lte", "between"],
 };
+
+/* --------------------------- Property catalog helpers ----------------------- */
+
+export const MAX_PROPERTY_NAME = 60;
+export const MAX_SELECT_OPTIONS = 40;
+export const MAX_OPTION_VALUE = 60;
+export const MAX_PROPERTY_ID = 48;
+export const PROPERTY_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+export function isValidPropertyId(id: unknown): id is string {
+  return typeof id === "string" && PROPERTY_ID_RE.test(id);
+}
+
+/** Deterministic ASCII property ID base; non-Latin names get a stable prop_<hash> fallback. */
+export function propertyIdBase(name: string): string {
+  const ascii = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 40)
+    .replace(/^_+|_+$/g, "");
+  if (ascii && /^[a-z0-9]/.test(ascii)) return ascii;
+  let hash = 0;
+  for (let i = 0; i < name.length; i += 1) {
+    hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  }
+  return `prop_${hash.toString(36).padStart(1, "0").slice(0, 10)}`.slice(0, MAX_PROPERTY_ID);
+}
+
+/** Collision-aware property ID against a workspace catalog (suffixes _2, _3, ...). */
+export function collisionFreePropertyId(
+  nameOrBase: string,
+  existing: Iterable<string>,
+): { id: string; base: string; collided: boolean } {
+  const base = isValidPropertyId(nameOrBase) ? nameOrBase : propertyIdBase(nameOrBase);
+  const taken = existing instanceof Set ? existing : new Set(existing);
+  if (!taken.has(base)) return { id: base, base, collided: false };
+  for (let n = 2; n <= 100000; n += 1) {
+    const tail = `_${n}`;
+    const candidate = `${base.slice(0, MAX_PROPERTY_ID - tail.length).replace(/[_-]+$/g, "")}${tail}`;
+    if (isValidPropertyId(candidate) && !taken.has(candidate)) {
+      return { id: candidate, base, collided: true };
+    }
+  }
+  return { id: base, base, collided: true };
+}
+
+export function validatePropertyName(raw: string): boolean {
+  const trimmed = raw.trim();
+  const length = [...trimmed].length;
+  return length >= 1 && length <= MAX_PROPERTY_NAME && !CONTROL_RE.test(trimmed);
+}
+
+export function validatePropertyOptionValue(raw: string): boolean {
+  if (raw !== raw.trim()) return false;
+  const length = [...raw].length;
+  return length >= 1 && length <= MAX_OPTION_VALUE && !raw.includes("\0") && !CONTROL_RE.test(raw);
+}
+
+export function isSafeHttpUrl(raw: string): boolean {
+  const value = raw.trim();
+  if (!value) return true;
+  if (/\s/.test(value) || /[\u0000-\u001f\u007f]/.test(value)) return false;
+  const authority = value.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/, 1)[0] ?? "";
+  if (authority.includes("@")) return false;
+  try {
+    const parsed = new URL(value);
+    return (
+      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      Boolean(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+/* ------------------------ Cross-tab workspace sync --------------------------- */
+
+export const WORKSPACE_SYNC_CHANNEL = "graphstead-workspace-sync";
+export const WORKSPACE_SYNC_STORAGE_KEY = "graphstead:workspace-sync";
+export type WorkspaceSyncKind = "row" | "schema" | "properties" | "catalog" | "notes" | "databases";
+
+export interface WorkspaceSyncMessage {
+  workspaceId: string;
+  databaseId?: string | null;
+  noteId?: string | null;
+  kind: WorkspaceSyncKind;
+  sender: string;
+  tabId?: string;
+  ts: number;
+}
+
+const WORKSPACE_SYNC_TAB_ID = newSyncSender();
+
+export function newSyncSender(): string {
+  const bytes = new Uint8Array(6);
+  if (typeof globalThis.crypto?.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+    return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return `s-${Date.now().toString(36)}-${Math.floor(Math.random() * 1e9).toString(36)}`;
+}
+
+export function publishWorkspaceSync(
+  message: {
+    workspaceId: string;
+    databaseId?: string | null;
+    noteId?: string | null;
+    kind: WorkspaceSyncKind;
+  },
+  sender: string = newSyncSender(),
+): void {
+  if (typeof window === "undefined") return;
+  const full: WorkspaceSyncMessage = {
+    ...message,
+    sender,
+    tabId: WORKSPACE_SYNC_TAB_ID,
+    ts: Date.now(),
+  };
+  try {
+    if (typeof BroadcastChannel !== "undefined") {
+      const channel = new BroadcastChannel(WORKSPACE_SYNC_CHANNEL);
+      channel.postMessage(full);
+      channel.close();
+    }
+  } catch {}
+  try {
+    const storage = window.localStorage;
+    storage.setItem(WORKSPACE_SYNC_STORAGE_KEY, JSON.stringify(full));
+    storage.removeItem(WORKSPACE_SYNC_STORAGE_KEY);
+  } catch {}
+}
+
+export function subscribeWorkspaceSync(
+  handler: (message: WorkspaceSyncMessage) => void,
+): () => void {
+  if (typeof window === "undefined") return () => {};
+  let channel: BroadcastChannel | null = null;
+  const onMessage = (event: MessageEvent) => {
+    const data = event.data as Partial<WorkspaceSyncMessage> | null;
+    if (data?.tabId === WORKSPACE_SYNC_TAB_ID) return;
+    if (
+      data &&
+      typeof data.workspaceId === "string" &&
+      typeof data.sender === "string" &&
+      typeof data.kind === "string"
+    ) {
+      handler(data as WorkspaceSyncMessage);
+    }
+  };
+  try {
+    if (typeof BroadcastChannel !== "undefined") {
+      channel = new BroadcastChannel(WORKSPACE_SYNC_CHANNEL);
+      channel.onmessage = onMessage;
+    }
+  } catch {}
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== WORKSPACE_SYNC_STORAGE_KEY || !event.newValue) return;
+    try {
+      const data = JSON.parse(event.newValue) as Partial<WorkspaceSyncMessage>;
+      if (data?.tabId === WORKSPACE_SYNC_TAB_ID) return;
+      if (
+        data &&
+        typeof data.workspaceId === "string" &&
+        typeof data.sender === "string" &&
+        typeof data.kind === "string"
+      ) {
+        handler(data as WorkspaceSyncMessage);
+      }
+    } catch {}
+  };
+  window.addEventListener("storage", onStorage);
+  return () => {
+    window.removeEventListener("storage", onStorage);
+    try {
+      channel?.close();
+    } catch {}
+  };
+}

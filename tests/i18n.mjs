@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -105,4 +106,111 @@ test("known presentation error codes translate cleanly through errorMessage", ()
     errorMessage(thrown, (key) => (key === "errors.citationAnchorTooLong" ? ko.errors.citationAnchorTooLong : "")),
     ko.errors.citationAnchorTooLong,
   );
+});
+
+test("global property and database view copy is complete in both locales", () => {
+  const noteKeys = [
+    "loading",
+    "noAccess",
+    "conflictHeading",
+    "conflictNotice",
+    "serverValue",
+    "localValue",
+    "retrySave",
+    "discardLocal",
+    "invalidValue",
+    "invalidOption",
+    "maxMulti",
+    "unknownOption",
+    "invalidDate",
+    "invalidText",
+    "freeformPlaceholder",
+    "removeValue",
+    "addValue",
+    "addPropertyDescription",
+    "addPropertyModeLabel",
+    "idSuggestion",
+    "invalidId",
+    "idInUseReuse",
+    "idInUseConflict",
+    "idInUseRefetched",
+    "reuseExisting",
+    "duplicateOption",
+    "optionsLabel",
+    "loadMoreDatabases",
+  ];
+  for (const key of noteKeys) {
+    assert.ok(en.noteProperties[key]?.trim(), `en.noteProperties.${key}`);
+    assert.ok(ko.noteProperties[key]?.trim(), `ko.noteProperties.${key}`);
+    assert.ok(en.noteProperties[key].includes("{{") === ko.noteProperties[key].includes("{{"));
+  }
+  const databaseKeys = [
+    "detachRow",
+    "confirmDetachRow",
+    "detachRowNote",
+    "deleteRow",
+    "confirmDeleteRow",
+    "deleteRowUnlinkedNote",
+    "linkDocumentsLoading",
+    "linkDocumentsLoadMore",
+    "linkDocumentsSelected",
+    "linkDocumentsLimit",
+    "linkDocumentsLoadFailed",
+    "globalProperties",
+    "globalPropertiesHint",
+    "addGlobalProperty",
+    "optionValueInvalid",
+    "propertyNameInvalid",
+    "confirmDelete",
+  ];
+  for (const key of databaseKeys) {
+    assert.ok(en.database[key]?.trim(), `en.database.${key}`);
+    assert.ok(ko.database[key]?.trim(), `ko.database.${key}`);
+  }
+  for (const key of [
+    "optionLimitExceeded",
+    "collaborationRequired",
+    "restrictedSource",
+    "propertyIdInUse",
+    "optionRemapRequired",
+    "optionCatalogMismatch",
+    "propertyChanged",
+  ]) {
+    assert.ok(en.database.errors[key]?.trim(), `en.database.errors.${key}`);
+    assert.ok(ko.database.errors[key]?.trim(), `ko.database.errors.${key}`);
+  }
+  assert.notEqual(en.database.detachRow, en.database.deleteRow);
+  assert.notEqual(ko.database.detachRow, ko.database.deleteRow);
+  assert.match(en.database.confirmDelete, /Linked wiki pages and global properties are kept/);
+  assert.match(ko.database.confirmDelete, /전역 속성은 유지/);
+  assert.match(en.database.confirmDelete, /unlinked rows are permanently removed/i);
+  assert.match(en.database.linkDocumentsLimit, /\{\{max\}\}/);
+  assert.match(ko.noteProperties.maxMulti, /\{\{max\}\}/);
+});
+
+test("agent linked-page proposal warnings and stale proposals are mapped in both locales", () => {
+  for (const key of [
+    "warningLinkedPageUnchanged",
+    "warningCreatesLinkedPage",
+    "warningUpdatesLinkedPage",
+    "proposalWarningUnknown",
+    "stale",
+  ]) {
+    assert.ok(en.agent[key]?.trim(), `en.agent.${key}`);
+    assert.ok(ko.agent[key]?.trim(), `ko.agent.${key}`);
+  }
+  assert.notEqual(en.agent.warningCreatesLinkedPage, en.agent.warningUpdatesLinkedPage);
+  assert.notEqual(ko.agent.warningCreatesLinkedPage, ko.agent.warningUpdatesLinkedPage);
+  const panel = readFileSync(
+    resolve(root, "frontend/presentation/agent-panel.tsx"),
+    "utf8",
+  );
+  for (const pair of [
+    ['creates_linked_page: "agent.warningCreatesLinkedPage"'],
+    ['updates_linked_page: "agent.warningUpdatesLinkedPage"'],
+    ['linked_page_unchanged: "agent.warningLinkedPageUnchanged"'],
+  ]) {
+    assert.ok(panel.includes(pair[0]), `agent-panel warning map ${pair[0]}`);
+  }
+  assert.ok(panel.includes('message === "proposal_stale"'), "proposal_stale maps to stale error");
 });

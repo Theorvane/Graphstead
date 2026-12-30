@@ -7,7 +7,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from cryptography.fernet import Fernet
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi.testclient import TestClient
 
 from app import (
@@ -495,6 +495,7 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
         # create row with values preserving false and zero
         ref = self.propose(sid, 'create_database_row', dict(
             database_id=db_id, expected_schema=stamp, title=' Row 1 ', icon=None, cover=None,
+            create_page=False,
             values=[
                 {'property_id': 'count', 'value': 0},
                 {'property_id': 'flag', 'value': False},
@@ -540,25 +541,69 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
             self.assertEqual((int(dbrow['rev']), int(dbrow['content_rev'])), (2, 3))
             stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
             row_stamp = agent_actions._row_stamp(r)
-        # delete row leaves linked page and other rows
+        # linked row edits use the authorized effective row and canonical note writes
         linked = self.insert_note('Linked page', 'keep me')
         with self.db() as c:
-            r = c.execute('SELECT * FROM database_rows WHERE id=%s', (row_id,)).fetchone()
             c.execute("UPDATE database_rows SET note_id=%s, updated=now() WHERE id=%s", (linked, row_id))
-            r = c.execute('SELECT * FROM database_rows WHERE id=%s', (row_id,)).fetchone()
+            c.execute("INSERT INTO note_properties(workspace_id,note_id,properties,rev) VALUES(%s,%s,%s::jsonb,1)",
+                      (DEFAULT, linked, json.dumps({'note': 'kept'})))
+        with self.db() as c:
+            scope = AccessScope(Principal(self.owner_id, DEFAULT))
+            readable = databases_api._readable_note_ids(scope, c)
+            eff = databases_api._load_effective_row(c, DEFAULT, db_id, row_id, readable)
+            drow = c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            props = databases_api._canonical_properties(c, DEFAULT, drow['properties'])
+            stamp = agent_actions._schema_stamp(drow, props)
+            row_stamp = agent_actions._row_stamp(eff, props)
+        ref = self.propose(sid, 'update_database_row', dict(
+            database_id=db_id, expected_schema=stamp, row_id=row_id, expected_row=row_stamp,
+            title='Linked page renamed', icon=None, cover=None,
+            values=[{'property_id': 'note', 'value': 'updated note'}],
+        ))
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        self.assertIn('updates_linked_page', detail['preview']['warnings'])
+        self.assertNotIn('linked_page_unchanged', detail['preview']['warnings'])
+        self.assertEqual(detail['preview']['after']['title'], 'Linked page renamed')
+        res = self.approve(sid, ref, detail['review_token'])
+        self.assertEqual(res.status_code, 200, res.text)
+        with self.db() as c:
+            note = c.execute('SELECT title, body, rev, icon, cover FROM notes WHERE id=%s', (linked,)).fetchone()
+            self.assertEqual((note['title'], note['body'], int(note['rev'])), ('Linked page renamed', 'keep me', 2))
+            self.assertEqual(note['icon'], '')
+            ver = c.execute('SELECT object_key, deleted FROM versions WHERE note_id=%s AND rev=2', (linked,)).fetchone()
+            self.assertEqual(self.objects[ver['object_key']], b'keep me')
+            meta = c.execute('SELECT actor_id FROM version_metadata WHERE note_id=%s AND rev=2', (linked,)).fetchone()
+            self.assertEqual(str(meta['actor_id']), self.owner_id)
+            np_row = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, linked)).fetchone()
+            self.assertEqual(np_row['properties'], {'note': 'updated note'})
+            self.assertEqual(int(np_row['rev']), 2)
+            self.assertEqual(c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (linked,)).fetchone()['wanted'], 2)
+            scope = AccessScope(Principal(self.owner_id, DEFAULT))
+            readable = databases_api._readable_note_ids(scope, c)
+            eff2 = databases_api._load_effective_row(c, DEFAULT, db_id, row_id, readable)
+            drow = c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            props = databases_api._canonical_properties(c, DEFAULT, drow['properties'])
             before_delete = c.execute('SELECT content_rev, updated FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
-            row_stamp = agent_actions._row_stamp(r)
-            stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
+            row_stamp = agent_actions._row_stamp(eff2, props)
+            stamp = agent_actions._schema_stamp(drow, props)
+        # delete row detaches and preserves the linked page
         ref = self.propose(sid, 'delete_database_row', dict(
             database_id=db_id, expected_schema=stamp, row_id=row_id, expected_row=row_stamp,
         ))
         detail = self.fetch_preview(sid, ref['proposal_id'])
         self.assertIn('permanent_row_delete', detail['preview']['warnings'])
+        self.assertIn('linked_page_unchanged', detail['preview']['warnings'])
         res = self.approve(sid, ref, detail['review_token'])
         self.assertEqual(res.status_code, 200, res.text)
         self.assertEqual(self.count('database_rows', 'id=%s', (row_id,)), 0)
         with self.db() as c:
-            self.assertIsNotNone(c.execute('SELECT id FROM notes WHERE id=%s AND NOT deleted', (linked,)).fetchone())
+            still = c.execute('SELECT id, title FROM notes WHERE id=%s AND NOT deleted', (linked,)).fetchone()
+            self.assertIsNotNone(still)
+            self.assertEqual(still['title'], 'Linked page renamed')
+            self.assertEqual(
+                c.execute('SELECT properties FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, linked)).fetchone()['properties'],
+                {'note': 'updated note'},
+            )
             after_delete = c.execute('SELECT content_rev, updated FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
             self.assertEqual(int(after_delete['content_rev']), int(before_delete['content_rev']) + 1)
             self.assertGreaterEqual(after_delete['updated'], before_delete['updated'])
@@ -1208,6 +1253,7 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
             stamp = agent_actions._schema_stamp(c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone())
         ref = self.propose(sid, 'create_database_row', dict(
             database_id=db_id, expected_schema=stamp, title='Big Row', icon=None, cover=None,
+            create_page=False,
             values=[{'property_id': 'big', 'value': big}],
         ))
         detail = self.fetch_preview(sid, ref['proposal_id'])
@@ -1316,3 +1362,231 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
             asyncio.run(run())
         self.assertEqual(self.count('notes', "title='Async Page'"), 1)
         self.assertEqual(len(self.objects), 1)
+
+    def _schema_and_row(self, did, rid, scope):
+        with self.db() as c:
+            drow = c.execute('SELECT * FROM workspace_databases WHERE id=%s', (did,)).fetchone()
+            props = databases_api._canonical_properties(c, DEFAULT, drow['properties'])
+            stamp = agent_actions._schema_stamp(drow, props)
+            readable = databases_api._readable_note_ids(scope, c)
+            eff = databases_api._load_effective_row(c, DEFAULT, did, rid, readable)
+            row_stamp = agent_actions._row_stamp(eff, props)
+        return stamp, row_stamp
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_round2_agent_dense_positions_and_page_effect_warnings(self):
+        props = [{'id': 'note', 'name': 'Note', 'type': 'text'}]
+        db_id = self.insert_database('Round2 positions', props)
+        hidden = self.insert_note('Round2 hidden', restricted=True)
+        hidden_row = self.insert_row(db_id, 'Hidden row', values={}, position=0, note_id=hidden)
+        visible_note = self.insert_note('Round2 visible linked')
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, visible_note, json.dumps({'note': 'old'})),
+            )
+        visible_row = self.insert_row(db_id, 'Visible row', values={}, position=1, note_id=visible_note)
+        self.set_identity(self.editor_id, DEFAULT)
+        scope = AccessScope(Principal(self.editor_id, DEFAULT))
+        sid = self.create_session()
+        stamp, row_stamp = self._schema_and_row(db_id, visible_row, scope)
+        # Direct guard keeps physical ordering while preview exposes dense visible_position.
+        with self.db() as c:
+            plan = agent_actions.prepare_action(c, scope, 'update_database_row', dict(
+                database_id=db_id, expected_schema=stamp, row_id=visible_row, expected_row=row_stamp,
+                title='Visible updated', icon=None, cover=None, values=[],
+            ), None)
+        self.assertEqual(plan['preview']['before']['position'], 0)
+        self.assertEqual(plan['preview']['after']['position'], 0)
+        self.assertEqual(plan['guard']['old_position'], 1)
+        ref = self.propose(sid, 'update_database_row', dict(
+            database_id=db_id, expected_schema=stamp, row_id=visible_row, expected_row=row_stamp,
+            title='Visible updated', icon=None, cover=None, values=[],
+        ))
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        self.assertEqual(detail['preview']['before']['position'], 0)
+        self.assertEqual(detail['preview']['after']['position'], 0)
+        self.assertNotIn('creates_linked_page', detail['preview']['warnings'])
+        self.assertIn('updates_linked_page', detail['preview']['warnings'])
+        # Delete preview also uses dense position.
+        stamp, row_stamp = self._schema_and_row(db_id, visible_row, scope)
+        ref_del = self.propose(sid, 'delete_database_row', dict(
+            database_id=db_id, expected_schema=stamp, row_id=visible_row, expected_row=row_stamp,
+        ))
+        detail_del = self.fetch_preview(sid, ref_del['proposal_id'])
+        self.assertEqual(detail_del['preview']['before']['position'], 0)
+        self.assertIn('linked_page_unchanged', detail_del['preview']['warnings'])
+        # Create preview matches web default create_page=True, includes warning and dense position.
+        stamp, _row_stamp = self._schema_and_row(db_id, visible_row, scope)
+        with self.db() as c:
+            drow = c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            props_now = databases_api._canonical_properties(c, DEFAULT, drow['properties'])
+            stamp = agent_actions._schema_stamp(drow, props_now)
+        ref_create = self.propose(sid, 'create_database_row', dict(
+            database_id=db_id, expected_schema=stamp, title='Created with page', icon='e:spark', cover='gradient-ocean',
+            values=[{'property_id': 'note', 'value': 'hello'}], create_page=True,
+        ))
+        detail_create = self.fetch_preview(sid, ref_create['proposal_id'])
+        self.assertEqual(detail_create['preview']['after']['position'], 1)
+        self.assertIn('creates_linked_page', detail_create['preview']['warnings'])
+        self.assertEqual(detail_create['preview']['after']['icon'], 'spark')
+        self.assertNotIn('note_id', json.dumps(detail_create))
+        res = self.approve(sid, ref_create, detail_create['review_token'])
+        self.assertEqual(res.status_code, 200, res.text)
+        with self.db() as c:
+            row = c.execute("SELECT * FROM database_rows WHERE database_id=%s AND title='Created with page'", (db_id,)).fetchone()
+            self.assertIsNotNone(row['note_id'])
+            self.assertNotEqual(str(row['note_id']), str(row['id']))
+            note = c.execute('SELECT title, body, icon, cover, rev FROM notes WHERE id=%s', (row['note_id'],)).fetchone()
+            self.assertEqual((note['title'], note['icon'], note['cover'], int(note['rev'])),
+                             ('Created with page', 'spark', 'gradient-ocean', 1))
+            self.assertIn('hello', note['body'])
+            self.assertEqual(row['values'], {})
+            np_row = c.execute('SELECT properties, rev FROM note_properties WHERE workspace_id=%s AND note_id=%s', (DEFAULT, row['note_id'])).fetchone()
+            self.assertEqual(np_row['properties'], {'note': 'hello'})
+        # Explicit create_page=False keeps the unlinked row path and emits no page warning.
+        with self.db() as c:
+            drow = c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            props_now = databases_api._canonical_properties(c, DEFAULT, drow['properties'])
+            stamp = agent_actions._schema_stamp(drow, props_now)
+        ref_plain = self.propose(sid, 'create_database_row', dict(
+            database_id=db_id, expected_schema=stamp, title='Created plain', icon=None, cover=None,
+            values=[{'property_id': 'note', 'value': 'plain'}], create_page=False,
+        ))
+        detail_plain = self.fetch_preview(sid, ref_plain['proposal_id'])
+        self.assertNotIn('creates_linked_page', detail_plain['preview']['warnings'])
+        res = self.approve(sid, ref_plain, detail_plain['review_token'])
+        self.assertEqual(res.status_code, 200, res.text)
+        with self.db() as c:
+            row = c.execute("SELECT * FROM database_rows WHERE database_id=%s AND title='Created plain'", (db_id,)).fetchone()
+            self.assertIsNone(row['note_id'])
+            self.assertEqual(row['values'], {'note': 'plain'})
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_round2_agent_create_row_preallocates_and_rejects_stale_changes(self):
+        props = [{'id': 'note', 'name': 'Note', 'type': 'text'}]
+        db_id = self.insert_database('Round2 stale page', props)
+        self.set_identity(self.editor_id, DEFAULT)
+        scope = AccessScope(Principal(self.editor_id, DEFAULT))
+        new_row_id = str(uuid4())
+        with self.db() as c:
+            drow = c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            props_now = databases_api._canonical_properties(c, DEFAULT, drow['properties'])
+            stamp = agent_actions._schema_stamp(drow, props_now)
+            args = dict(
+                database_id=db_id, expected_schema=stamp, title='Stable page row',
+                icon=None, cover=None, values=[{'property_id': 'note', 'value': 'stable'}],
+            )
+            plan1 = agent_actions.prepare_action(c, scope, 'create_database_row', args, new_row_id)
+            plan2 = agent_actions.prepare_action(c, scope, 'create_database_row', args, new_row_id)
+        self.assertTrue(plan1['guard']['create_page'])
+        self.assertIsNotNone(plan1['guard']['note_id'])
+        self.assertNotEqual(plan1['guard']['note_id'], new_row_id)
+        self.assertEqual(plan1['guard']['note_id'], plan2['guard']['note_id'])
+        self.assertEqual(plan1['upload'], plan2['upload'])
+        self.assertEqual(plan1['upload']['target_id'], plan1['guard']['note_id'])
+        # Stale pre-change proposal is rejected at approval without leaving page/row/upload.
+        sid = self.create_session()
+        ref = self.propose(sid, 'create_database_row', args)
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        self.assertIn('creates_linked_page', detail['preview']['warnings'])
+        self.insert_row(db_id, 'Concurrent row', values={}, position=10)
+        objects_before = dict(self.objects)
+        res = self.approve(sid, ref, detail['review_token'])
+        self.assertEqual(res.status_code, 409, res.text)
+        self.assertEqual(self.count('notes', "title='Stable page row'"), 0)
+        self.assertEqual(self.count('database_rows', "title='Stable page row'"), 0)
+        self.assertEqual(self.objects, objects_before)
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_round2_agent_combined_rename_metadata_keeps_both(self):
+        props = [{'id': 'note', 'name': 'Note', 'type': 'text'}]
+        db1 = self.insert_database('Round2 combined A', props)
+        db2 = self.insert_database('Round2 combined B', props)
+        linked = self.insert_note('Old agent linked', 'keep body')
+        rid = self.insert_row(db1, 'Old agent linked', values={}, position=0, note_id=linked)
+        self.insert_row(db2, 'Old agent linked', values={}, position=0, note_id=linked)
+        self.set_identity(self.owner_id, DEFAULT)
+        owner_scope = AccessScope(Principal(self.owner_id, DEFAULT))
+        sid = self.create_session()
+        with self.db() as c:
+            peer_before = int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db2,)).fetchone()['content_rev'])
+        stamp, row_stamp = self._schema_and_row(db1, rid, owner_scope)
+        ref = self.propose(sid, 'update_database_row', dict(
+            database_id=db1, expected_schema=stamp, row_id=rid, expected_row=row_stamp,
+            title='Agent Combined Rename', icon='e:spark', cover='gradient-ocean', values=[],
+        ))
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        self.assertEqual(detail['preview']['after']['title'], 'Agent Combined Rename')
+        self.assertEqual(detail['preview']['after']['icon'], 'spark')
+        self.assertEqual(detail['preview']['after']['cover'], 'gradient-ocean')
+        self.assertIn('updates_linked_page', detail['preview']['warnings'])
+        res = self.approve(sid, ref, detail['review_token'])
+        self.assertEqual(res.status_code, 200, res.text)
+        with self.db() as c:
+            note = c.execute('SELECT title, body, rev, icon, cover FROM notes WHERE id=%s', (linked,)).fetchone()
+            self.assertEqual((note['title'], note['body'], int(note['rev']), note['icon'], note['cover']),
+                             ('Agent Combined Rename', 'keep body', 2, 'spark', 'gradient-ocean'))
+            self.assertEqual(int(c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (db2,)).fetchone()['content_rev']),
+                             peer_before + 1)
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_round2_agent_title_edit_preserves_unlinked_undeclared_values(self):
+        props = [{'id': 'note', 'name': 'Note', 'type': 'text'}]
+        db_id = self.insert_database('Round2 undeclared unlinked', props)
+        rid = self.insert_row(db_id, 'Original title', values={'note': 'kept', 'legacy': 'keep'}, position=0)
+        self.set_identity(self.owner_id, DEFAULT)
+        owner_scope = AccessScope(Principal(self.owner_id, DEFAULT))
+        sid = self.create_session()
+        stamp, row_stamp = self._schema_and_row(db_id, rid, owner_scope)
+        ref = self.propose(sid, 'update_database_row', dict(
+            database_id=db_id, expected_schema=stamp, row_id=rid, expected_row=row_stamp,
+            title='Renamed title', icon=None, cover=None, values=[],
+        ))
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        self.assertEqual([cell['property_id'] for cell in detail['preview']['after']['cells']], ['note'])
+        self.assertNotIn('"legacy"', json.dumps(detail))
+        res = self.approve(sid, ref, detail['review_token'])
+        self.assertEqual(res.status_code, 200, res.text)
+        with self.db() as c:
+            row = c.execute('SELECT title, values FROM database_rows WHERE id=%s', (rid,)).fetchone()
+            self.assertEqual(row['title'], 'Renamed title')
+            self.assertEqual(row['values'], {'note': 'kept', 'legacy': 'keep'})
+        # A later cell edit also preserves the undeclared key.
+        stamp, row_stamp = self._schema_and_row(db_id, rid, owner_scope)
+        ref2 = self.propose(sid, 'update_database_row', dict(
+            database_id=db_id, expected_schema=stamp, row_id=rid, expected_row=row_stamp,
+            title=None, icon=None, cover=None, values=[{'property_id': 'note', 'value': 'changed'}],
+        ))
+        detail2 = self.fetch_preview(sid, ref2['proposal_id'])
+        res = self.approve(sid, ref2, detail2['review_token'])
+        self.assertEqual(res.status_code, 200, res.text)
+        with self.db() as c:
+            row = c.execute('SELECT values FROM database_rows WHERE id=%s', (rid,)).fetchone()
+            self.assertEqual(row['values'], {'note': 'changed', 'legacy': 'keep'})
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_round2_agent_add_property_rejects_orphan_links(self):
+        props = []
+        db_id = self.insert_database('Round2 orphan agent', props)
+        linked = self.insert_note('Round2 agent orphan note')
+        self.insert_row(db_id, 'Orphan row', values={}, position=0, note_id=linked)
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, linked, json.dumps({'orphan_agent': 'old'})),
+            )
+        self.set_identity(self.owner_id, DEFAULT)
+        owner_scope = AccessScope(Principal(self.owner_id, DEFAULT))
+        with self.db() as c:
+            drow = c.execute('SELECT * FROM workspace_databases WHERE id=%s', (db_id,)).fetchone()
+            props_now = databases_api._canonical_properties(c, DEFAULT, drow['properties'])
+            stamp = agent_actions._schema_stamp(drow, props_now)
+            with self.assertRaises(HTTPException) as err:
+                agent_actions.prepare_action(c, owner_scope, 'add_database_property', dict(
+                    database_id=db_id, expected_schema=stamp,
+                    property={'id': 'orphan_agent', 'name': 'Orphan', 'type': 'text', 'options': None},
+                ), None)
+        self.assertEqual((err.exception.status_code, err.exception.detail), (409, 'property_id_in_use'))

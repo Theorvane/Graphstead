@@ -484,8 +484,9 @@ TOOL_DEFS = [
                     ],
                 },
                 'values': {'type': 'array', 'items': _CELL_SCHEMA, 'minItems': 0, 'maxItems': 30},
+                'create_page': {'type': 'boolean'},
             },
-            'required': ['database_id', 'expected_schema', 'title', 'icon', 'cover', 'values'],
+            'required': ['database_id', 'expected_schema', 'title', 'icon', 'cover', 'values', 'create_page'],
             'additionalProperties': False,
         },
     },
@@ -798,30 +799,12 @@ def _iso_stamp(value) -> str:
     return parsed.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
-def _schema_stamp(row) -> str:
-    props = row['properties'] if isinstance(row['properties'], list) else []
-    views = row.get('views') if hasattr(row, 'get') else row['views']
-    payload = [
-        str(row['workspace_id']), str(row['id']), row['name'], row['icon'],
-        row['description'], row['default_view'], props,
-        int(row.get('rev') or 1), int(row.get('content_rev') or 1),
-        views if isinstance(views, list) else [],
-        row.get('default_view_id'), _iso_stamp(row['updated']),
-    ]
-    import hashlib
-    return hashlib.sha256(_canonical_json(payload).encode('utf-8')).hexdigest()
+def _schema_stamp(row, properties=None) -> str:
+    return databases_api.effective_schema_stamp(row, properties)
 
 
-def _row_stamp(row) -> str:
-    values = row['values'] if isinstance(row['values'], dict) else {}
-    payload = [
-        str(row['workspace_id']), str(row['database_id']), str(row['id']),
-        row['title'], row['icon'], row['cover'], values, int(row['position']),
-        int(row.get('rev') or 1),
-        str(row['note_id']) if row['note_id'] else None, _iso_stamp(row['updated']),
-    ]
-    import hashlib
-    return hashlib.sha256(_canonical_json(payload).encode('utf-8')).hexdigest()
+def _row_stamp(row, properties=None) -> str:
+    return databases_api.effective_row_stamp(row, properties)
 
 
 class ToolContext:
@@ -1213,7 +1196,7 @@ class ToolContext:
                 self._record_step(name, 'error', 'invalid_arguments')
                 return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
             for req in spec['parameters']['required']:
-                if req not in args:
+                if req not in args and not (name == 'create_database_row' and req == 'create_page'):
                     self._record_step(name, 'error', 'invalid_arguments')
                     return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
 
@@ -1680,16 +1663,34 @@ class ToolContext:
 
         if name == 'list_databases':
             with db() as c:
-                self._current_bounds(c)
+                c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+                allowed_ids = self._current_bounds(c)
                 rows = c.execute(
                     """SELECT d.id, d.name, d.description, d.default_view, d.default_view_id,
                               d.views, d.rev, d.content_rev,
-                              (SELECT count(*) FROM database_rows r WHERE r.database_id=d.id AND r.workspace_id=d.workspace_id) AS row_count
+                              (SELECT count(*) FROM database_rows r
+                               LEFT JOIN notes n ON n.id=r.note_id AND n.workspace_id=r.workspace_id AND NOT n.deleted
+                               WHERE r.database_id=d.id AND r.workspace_id=d.workspace_id
+                                 AND (r.note_id IS NULL OR (n.id IS NOT NULL AND r.note_id=ANY(%s::uuid[])))) AS row_count
                        FROM workspace_databases d
                        WHERE d.workspace_id=%s
                        ORDER BY d.updated DESC, d.id LIMIT 30""",
-                    (self.scope.principal.workspace_id,),
+                    (allowed_ids, self.scope.principal.workspace_id),
                 ).fetchall()
+                db_ids = [str(r['id']) for r in rows]
+                db_source_map = {}
+                if db_ids:
+                    linked = c.execute(
+                        """SELECT DISTINCT r.database_id, r.note_id
+                           FROM database_rows r
+                           JOIN notes n ON n.id=r.note_id AND n.workspace_id=r.workspace_id AND NOT n.deleted
+                           WHERE r.workspace_id=%s AND r.database_id=ANY(%s::uuid[])
+                             AND r.note_id IS NOT NULL AND r.note_id=ANY(%s::uuid[])
+                           ORDER BY r.database_id, r.note_id""",
+                        (self.scope.principal.workspace_id, db_ids, allowed_ids),
+                    ).fetchall()
+                    for linked_row in linked:
+                        db_source_map.setdefault(str(linked_row['database_id']), set()).add(str(linked_row['note_id']))
             dbs = []
             for r in rows:
                 _views, default_view_id = databases_api._effective_views(r)
@@ -1709,7 +1710,10 @@ class ToolContext:
             if data is None:
                 self._record_step(name, 'error', 'result_too_large')
                 return {'error': 'result_too_large'}
-            count = len(data.get('databases') or [])
+            returned_dbs = data.get('databases') or []
+            for db_item in returned_dbs:
+                self.sources.update(db_source_map.get(str(db_item.get('id')), set()))
+            count = len(returned_dbs)
             partial = bool(data.get('truncated'))
             if partial:
                 self.source_truncated = True
@@ -1930,8 +1934,10 @@ class ToolContext:
                 if not row:
                     self._record_step(name, 'error', 'unavailable')
                     return {'error': 'unavailable'}
-                props = row['properties'] if isinstance(row['properties'], list) else []
-                stamp = _schema_stamp(row)
+                props = databases_api._canonical_properties(
+                    c, wid, row['properties'] if isinstance(row['properties'], list) else [],
+                )
+                stamp = _schema_stamp(row, props)
                 views, default_view_id = databases_api._effective_views(row)
                 kind = databases_api.effective_default_kind(row)
             data = {
@@ -1994,7 +2000,8 @@ class ToolContext:
             if group_by is not None and not isinstance(group_by, str):
                 raise ValueError('Invalid group_by')
             with db() as c:
-                self._current_bounds(c)
+                c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+                allowed_ids = self._current_bounds(c)
                 wid = self.scope.principal.workspace_id
                 drow = c.execute(
                     """SELECT id, workspace_id, name, description, icon, default_view,
@@ -2005,30 +2012,41 @@ class ToolContext:
                 if not drow:
                     self._record_step(name, 'error', 'unavailable')
                     return {'error': 'unavailable'}
-                stamp = _schema_stamp(drow)
+                props = databases_api._canonical_properties(
+                    c, wid, drow['properties'] if isinstance(drow['properties'], list) else [],
+                )
+                dcopy = dict(drow)
+                dcopy['properties'] = props
+                stamp = _schema_stamp(dcopy, props)
                 result = databases_api.run_database_query(
-                    c, self.scope, drow,
+                    c, self.scope, dcopy,
                     q=term, filters=filters, sorts=sorts, group_by=group_by,
                     limit=limit, offset=offset, lang=self.lang,
+                    allowed_note_ids=allowed_ids, collect_sources=True,
                 )
+            self.sources.update(result.get('source_note_ids') or [])
             rows = result['rows']
             more = result['has_more']
             if more and offset + len(rows) > 10000:
                 self._record_step(name, 'error', 'limit_exceeded')
                 return {'error': 'limit_exceeded'}
             props = result['properties']
+            linked_sources = []
             items = []
             for row in rows:
+                if row.get('note_id'):
+                    linked_sources.append(str(row['note_id']))
                 items.append({
                     'row_id': str(row['id']),
                     'title': row['title'],
                     'icon': row['icon'],
                     'cover': row['cover'],
                     'values': databases_api._visible_values(row['values'], props),
-                    'position': int(row['position']),
+                    'position': int(row.get('visible_position') if row.get('visible_position') is not None else row['position']),
                     'rev': int(row['rev']),
-                    'row_stamp': _row_stamp(row),
+                    'row_stamp': _row_stamp(row, props),
                 })
+            self.sources.update(linked_sources)
             base = {
                 'database_id': did,
                 'schema_stamp': stamp,

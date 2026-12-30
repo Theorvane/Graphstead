@@ -54,6 +54,8 @@ const PROPOSAL_WARNINGS: Record<string, string> = {
   clears_body: "agent.warningClearsBody",
   permanent_row_delete: "agent.permanentRowDelete",
   linked_page_unchanged: "agent.warningLinkedPageUnchanged",
+  creates_linked_page: "agent.warningCreatesLinkedPage",
+  updates_linked_page: "agent.warningUpdatesLinkedPage",
 };
 const DATABASE_VIEW_KEYS: Record<string, string> = {
   table: "database.viewTable",

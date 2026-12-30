@@ -77,7 +77,7 @@ class MCPPostgres(_KnowledgeDatabaseFixture):
 
     def snapshot(self):
         with self.db() as c:
-            return {table: c.execute('SELECT row_to_json(t) AS row FROM '+table+' t ORDER BY row_to_json(t)::text').fetchall() for table in ('notes', 'versions', 'jobs', 'workspace_databases', 'database_rows', 'mcp_tokens')}
+            return {table: c.execute('SELECT row_to_json(t) AS row FROM '+table+' t ORDER BY row_to_json(t)::text').fetchall() for table in ('notes', 'versions', 'jobs', 'workspace_databases', 'database_rows', 'mcp_tokens', 'workspace_property_definitions', 'note_properties')}
 
     def test_note_and_workspace_scope_live_permissions_and_no_mutation(self):
         before = self.snapshot()
@@ -101,6 +101,48 @@ class MCPPostgres(_KnowledgeDatabaseFixture):
         with self.db() as c:
             c.execute("INSERT INTO workspace_members VALUES(%s,%s,'owner')", (DEFAULT, OWNER))
         self.assertIsNone(surface.token_row({'authorization': 'Bearer '+self.secret}))
+
+    def test_list_databases_counts_only_readable_linked_rows_and_canonical_options(self):
+        did = str(uuid.uuid4())
+        live, restricted, deleted = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        viewer = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute("INSERT INTO app_users(id,username) VALUES(%s,'dbviewer')", (viewer,))
+            c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer')", (DEFAULT, viewer))
+            c.execute("UPDATE mcp_tokens SET scope_type='workspace', issuer_id=%s WHERE id=%s", (viewer, self.tid))
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body,restricted,deleted)
+                   VALUES(%s,%s,'Live','a',false,false),(%s,%s,'Restricted','b',true,false),(%s,%s,'Deleted','c',false,true)""",
+                (live, DEFAULT, restricted, DEFAULT, deleted, DEFAULT),
+            )
+            c.execute(
+                """INSERT INTO workspace_databases(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'Scoped DB',%s::jsonb)""",
+                (did, DEFAULT, json.dumps([{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                    {'value': 'A', 'color': 'gray'}]}])),
+            )
+            c.execute(
+                """INSERT INTO workspace_property_definitions(workspace_id,id,name,type,options)
+                   VALUES(%s,'status','Status','select',%s::jsonb)""",
+                (DEFAULT, json.dumps([{'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}])),
+            )
+            for nid in (live, restricted, deleted):
+                c.execute(
+                    """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                       VALUES(%s,%s,%s,%s,'linked','{}'::jsonb,0)""",
+                    (str(uuid.uuid4()), did, DEFAULT, nid),
+                )
+            c.execute(
+                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                   VALUES(%s,%s,%s,'unlinked','{}'::jsonb,1)""",
+                (str(uuid.uuid4()), did, DEFAULT),
+            )
+        before = self.snapshot()
+        data = self.tool_data(surface.list_databases)
+        entry = next(d for d in data if d['id'] == did)
+        self.assertEqual(entry['row_count'], 2)
+        self.assertEqual([o['value'] for o in entry['properties'][0]['options']], ['A', 'B'])
+        self.assertEqual(self.snapshot(), before)
 
     def test_readable_same_workspace_note_requires_token_allowlist(self):
         excluded = str(uuid.uuid4())

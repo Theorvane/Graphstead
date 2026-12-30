@@ -10,21 +10,31 @@ import {
   builtinFieldRef,
   calendarMonthCells,
   clampColumnWidth,
+  collisionFreePropertyId,
   daysInMonth,
   fieldRefKey,
   formatDate,
   isLeapYear,
+  isSafeHttpUrl,
   isValidDateString,
+  isValidPropertyId,
   isValidViewId,
   MAX_MULTI_SELECT,
+  MAX_OPTION_VALUE,
+  MAX_PROPERTY_NAME,
+  MAX_SELECT_OPTIONS,
   materializeViews,
+  ownValue,
   parseDateParts,
   parseFieldRefKey,
   propertyFieldRef,
+  propertyIdBase,
   serializeCellValue,
   titleOk,
   titleValidation,
   todayLocalDate,
+  validatePropertyName,
+  validatePropertyOptionValue,
   weekdayOfDate,
 } from "../frontend/presentation/database-model.ts";
 
@@ -287,6 +297,40 @@ test("multi_select preserves configured comma values losslessly and caps at 20 i
   assert.equal(serializeCellValue(free, ["line\nbreak"]).ok, false);
 });
 
+test("own-key access and legacy option preservation are prototype-safe", () => {
+  assert.equal(ownValue({}, "constructor"), undefined);
+  assert.equal(ownValue({ constructor: true }, "constructor"), true);
+  assert.equal(ownValue(undefined, "constructor"), undefined);
+  const checkbox = { id: "constructor", name: "Constructor", type: "checkbox" };
+  assert.equal(serializeCellValue(checkbox, false).ok, true);
+  const select = {
+    id: "status",
+    name: "Status",
+    type: "select",
+    options: [{ value: "Todo", color: "gray" }],
+  };
+  assert.equal(serializeCellValue(select, "Legacy", "Legacy").ok, true);
+  assert.equal(serializeCellValue(select, "Legacy").ok, false);
+  const multi = {
+    id: "tags",
+    name: "Tags",
+    type: "multi_select",
+    options: [
+      { value: "RAG", color: "blue" },
+      { value: "Wiki", color: "purple" },
+    ],
+  };
+  assert.deepEqual(serializeCellValue(multi, ["OldTag", "RAG"], ["OldTag", "Wiki"]), {
+    ok: true,
+    value: ["OldTag", "RAG"],
+  });
+  assert.equal(serializeCellValue(multi, ["OldTag", "RAG"]).ok, false);
+  assert.deepEqual(buildCellPatch(multi, ["OldTag", "Wiki"], ["OldTag"]), {
+    ok: true,
+    patch: { tags: ["OldTag", "Wiki"] },
+  });
+});
+
 test("query payload builder emits structured field refs and bounded clauses", () => {
   const fields = [
     { kind: "property", id: "status" },
@@ -358,4 +402,71 @@ test("column width clamping respects backend bounds", () => {
   assert.equal(clampColumnWidth("status", 20), 96);
   assert.equal(clampColumnWidth("status", 2000), 640);
   assert.equal(clampColumnWidth("status", 220.4), 220);
+});
+
+test("shared property catalog helpers are collision-aware, deterministic and safe for legal IDs", () => {
+  assert.equal(propertyIdBase("Owner Name"), "owner_name");
+  assert.equal(propertyIdBase("  Project / Status!  "), "project_status");
+  const korean = propertyIdBase("프로젝트 상태");
+  assert.match(korean, /^prop_[a-z0-9]+$/);
+  assert.equal(propertyIdBase("프로젝트 상태"), korean);
+  assert.notEqual(propertyIdBase("담당자"), korean);
+  for (const id of [propertyIdBase("!!!"), korean, "constructor"]) {
+    assert.equal(isValidPropertyId(id), true, id);
+  }
+  assert.equal(isValidPropertyId("Upper"), false);
+  assert.equal(isValidPropertyId("-dash"), false);
+  assert.equal(isValidPropertyId("a".repeat(49)), false);
+  assert.equal(isValidPropertyId("a".repeat(48)), true);
+
+  assert.deepEqual(collisionFreePropertyId("Owner", []), {
+    id: "owner",
+    base: "owner",
+    collided: false,
+  });
+  assert.equal(collisionFreePropertyId("Owner", ["owner"]).id, "owner_2");
+  assert.equal(collisionFreePropertyId("Owner", ["owner", "owner_2"]).id, "owner_3");
+  assert.equal(collisionFreePropertyId("Owner", ["constructor"]).id, "owner");
+  const longBase = "a".repeat(48);
+  const suffixed = collisionFreePropertyId(longBase, [longBase]);
+  assert.equal(suffixed.collided, true);
+  assert.ok(suffixed.id.length <= 48);
+  assert.equal(isValidPropertyId(suffixed.id), true);
+  assert.equal(MAX_SELECT_OPTIONS, 40);
+  assert.equal(MAX_PROPERTY_NAME, 60);
+  assert.equal(MAX_OPTION_VALUE, 60);
+});
+
+test("property name, option and URL validation enforces catalog bounds", () => {
+  assert.equal(validatePropertyName(" Owner "), true);
+  assert.equal(validatePropertyName("a".repeat(60)), true);
+  assert.equal(validatePropertyName("a".repeat(61)), false);
+  assert.equal(validatePropertyName("😀".repeat(60)), true);
+  assert.equal(validatePropertyName("😀".repeat(61)), false);
+  assert.equal(validatePropertyName(""), false);
+  assert.equal(validatePropertyName("   "), false);
+  assert.equal(validatePropertyName("bad\u0000name"), false);
+  assert.equal(validatePropertyName("bad\u0007name"), false);
+
+  assert.equal(validatePropertyOptionValue("Done"), true);
+  assert.equal(validatePropertyOptionValue("x".repeat(60)), true);
+  assert.equal(validatePropertyOptionValue("x".repeat(61)), false);
+  assert.equal(validatePropertyOptionValue(" spaced "), false);
+  assert.equal(validatePropertyOptionValue("line\nbreak"), false);
+  assert.equal(validatePropertyOptionValue(""), false);
+
+  assert.equal(isSafeHttpUrl("https://example.invalid/a?b=1"), true);
+  assert.equal(isSafeHttpUrl("http://localhost:8080/x"), true);
+  assert.equal(isSafeHttpUrl(""), true);
+  for (const bad of [
+    "ftp://example.invalid",
+    "javascript:alert(1)",
+    "https://user:pass@example.invalid",
+    "https://user@example.invalid",
+    "https://example.invalid/a b",
+    "https://example.invalid/a\nb",
+    "not a url",
+  ]) {
+    assert.equal(isSafeHttpUrl(bad), false, bad);
+  }
 });
