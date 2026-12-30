@@ -838,6 +838,15 @@ export const en: TranslationResources = {
     saved: "Awareness settings saved.",
     saveFailed: "Could not save awareness settings.",
     footnote: "Saved to your account.",
+    presence: {
+      regionLabel: "Live editors",
+      unnamedParticipant: "Editor",
+      statusConnecting: "Presence connecting",
+      statusLive: "Presence live",
+      statusDisconnected: "Presence disconnected",
+      statusOptOut: "Presence hidden (opted out)",
+      statusOff: "Presence off",
+    },
   },
   dialogs: {
     discardBeforeNavigate: "Discard unsaved edits and navigate away?",

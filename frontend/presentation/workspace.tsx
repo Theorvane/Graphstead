@@ -91,6 +91,8 @@ import { EmbeddingSettingsSection } from "./embedding-settings";
 import { VoiceSettingsSection } from "./voice-settings";
 import { VoiceDictation } from "./voice-dictation";
 import { AwarenessSettingsSection } from "./awareness-settings";
+import { AwarenessOverlay } from "./awareness-overlay";
+import { useAwareness, useAwarenessSettings } from "./use-awareness";
 import { MAX_PINNED_NOTES, RECENT_PREVIEW_COUNT } from "../domain/navigation";
 import {
   closeOtherSessionTabs,
@@ -334,6 +336,16 @@ function readShareTokenFromLocation(): string | null {
   } catch {
     return null;
   }
+}
+function chosenAwarenessDisplayName(user: UserProfile | null): string | null {
+  const displayName = typeof user?.display_name === "string" ? user.display_name.trim() : "";
+  if (!displayName) return null;
+  const username = typeof user?.username === "string" ? user.username.trim().toLowerCase() : "";
+  if (!username) return displayName;
+  const localPart = username.includes("@") ? username.slice(0, username.indexOf("@")).trim() : "";
+  const normalized = displayName.toLowerCase();
+  if (normalized === username || (localPart !== "" && normalized === localPart)) return null;
+  return displayName;
 }
 function scrollToHeadingInBlocks(target: { index?: number; text?: string; anchor?: string }) {
   const headingsEl = [
@@ -688,6 +700,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     api,
     authenticated: Boolean(csrf),
     userId: user?.id ?? "",
+    workspaceId,
+  });
+  const awarenessSettings = useAwarenessSettings({
+    api,
+    authenticated: Boolean(csrf),
+    sessionIdentity: user?.id ?? "",
     workspaceId,
   });
   const agentSurfaceOpen =
@@ -2806,6 +2824,37 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         )
       : Boolean(note) && canEditWorkspace);
   canEditNoteRef.current = canEditNote;
+  const awarenessNoteId =
+    note?.id && (!note.workspace_id || note.workspace_id === workspaceId) ? note.id : null;
+  const awareness = useAwareness({
+    api,
+    authenticated: Boolean(csrf),
+    sessionIdentity: user?.id ?? "",
+    workspaceId,
+    noteId: awarenessNoteId,
+    role: workspaceRole,
+    writable: canEditNote,
+    displayName: chosenAwarenessDisplayName(user),
+    allowInsecureLoopback:
+      location.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname),
+    settings: awarenessSettings.settings,
+    reloadSettings: awarenessSettings.refresh,
+  });
+  const awarenessPresenceLabels = {
+    regionLabel: t("awareness.presence.regionLabel"),
+    unnamedParticipant: t("awareness.presence.unnamedParticipant"),
+    status: {
+      disabled:
+        awarenessSettings.settings?.deployment_enabled === true &&
+        awarenessSettings.settings?.opt_out === true
+          ? t("awareness.presence.statusOptOut")
+          : t("awareness.presence.statusOff"),
+      connecting: t("awareness.presence.statusConnecting"),
+      live: t("awareness.presence.statusLive"),
+      disconnected: t("awareness.presence.statusDisconnected"),
+    },
+  };
   const voiceIsShared = Boolean(
     note?.id &&
       (sharedNotes.some((item) => item.id === note.id) ||
@@ -6091,6 +6140,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       onOpen={safe(openNote)}
                       onAddSubpage={() => note.id && createSubpage(note.id)}
                     />
+                    <AwarenessOverlay
+                      status={awareness.status}
+                      participants={awareness.participants}
+                      labels={awarenessPresenceLabels}
+                    />
                   </div>
                 </div>
               )}
@@ -6435,7 +6489,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   </Button>
                 </div>
               </div>
-              <AwarenessSettingsSection api={api} onNotify={notify} />
+              <AwarenessSettingsSection
+                api={api}
+                onNotify={notify}
+                settings={awarenessSettings.settings}
+                loading={!awarenessSettings.loaded && !awarenessSettings.failed}
+                onBeginSave={awarenessSettings.beginSave}
+                onSaved={awarenessSettings.applySaved}
+                onReconcile={awarenessSettings.reconcile}
+              />
             </Tabs.Content>
 
             <Tabs.Content value="workspace" className="settings-tab-body">

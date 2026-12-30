@@ -827,6 +827,15 @@ export const ko = {
     saved: "프레즌스 설정을 저장했습니다.",
     saveFailed: "프레즌스 설정을 저장하지 못했습니다.",
     footnote: "내 계정에 저장됩니다.",
+    presence: {
+      regionLabel: "실시간 편집자",
+      unnamedParticipant: "편집자",
+      statusConnecting: "프레즌스 연결 중",
+      statusLive: "프레즌스 연결됨",
+      statusDisconnected: "프레즌스 연결 끊김",
+      statusOptOut: "프레즌스 숨김(내 설정에서 끔)",
+      statusOff: "프레즌스 꺼짐",
+    },
   },
   dialogs: {
     discardBeforeNavigate: "저장하지 않은 편집을 버리고 이동할까요?",
