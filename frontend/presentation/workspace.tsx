@@ -3047,6 +3047,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           'input,textarea,select,[contenteditable=""],[contenteditable="true"],[role="textbox"],.cm-editor,.ProseMirror',
         ),
       );
+      if (templateManagerOpen || saveTemplateDialog || templateTitlePrompt) {
+        const keyName = e.key.toLowerCase();
+        if (
+          mod &&
+          (keyName === "s" ||
+            keyName === "k" ||
+            keyName === "p" ||
+            keyName === "o" ||
+            keyName === "g" ||
+            keyName === "j")
+        ) {
+          e.preventDefault();
+        }
+        if (mod && keyName === "z" && !inEditable) e.preventDefault();
+        return;
+      }
       if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
         const isDesktopMac =
           /Mac/i.test(navigator.platform || "") &&
@@ -3188,6 +3204,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     wikiLinkOpen,
     workspaceRole,
     visibleNotes,
+    templateManagerOpen,
+    saveTemplateDialog,
+    templateTitlePrompt,
   ]);
   function clearHistoryUrl(noteId?: string, clearWorkspaceLink = false) {
     const params = new URLSearchParams(location.search);
@@ -8508,6 +8527,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         propertiesClient={propertiesClient}
         collectionsClient={collectionsClient}
         api={api}
+        notes={notes}
         workspaceKey={templateWorkspaceKey}
         canManage={canEditWorkspace}
         initialTemplateId={templateManagerInitialId}
@@ -8525,6 +8545,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         client={noteTemplatesClient}
         propertiesClient={propertiesClient}
         collectionsClient={collectionsClient}
+        api={api}
         workspaceKey={templateWorkspaceKey}
         canManage={canEditWorkspace}
         seedCollections={saveTemplateDialog?.seedCollections}

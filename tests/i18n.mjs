@@ -236,15 +236,27 @@ test("note templates copy, retired daily keys and Korean composition guards are 
     assert.ok(en.noteTemplates.errors[key]?.trim(), `en errors.${key}`);
     assert.ok(ko.noteTemplates.errors[key]?.trim(), `ko errors.${key}`);
   }
-  for (const key of [
+  assert.equal(en.noteTemplates.titlePatternLabel, "Default title");
+  assert.equal(ko.noteTemplates.titlePatternLabel, "기본 제목");
+  assert.equal(en.noteTemplates.bodyLabel, "Body");
+  assert.equal(ko.noteTemplates.bodyLabel, "본문");
+  assert.ok(en.noteTemplates.titlePatternPlaceholder?.trim());
+  assert.ok(ko.noteTemplates.titlePatternPlaceholder?.trim());
+  assert.ok(en.noteTemplates.titlePreviewTokenTip?.trim());
+  assert.ok(ko.noteTemplates.titlePreviewTokenTip?.trim());
+  assert.ok(en.noteTemplates.titleSample?.trim());
+  assert.ok(ko.noteTemplates.titleSample?.trim());
+  assert.ok(en.noteTemplates.discardAndContinue?.trim());
+  assert.ok(ko.noteTemplates.discardAndContinue?.trim());
+  for (const removed of [
     "titlePatternHelp",
     "titlePatternTokensLabel",
     "titlePatternEscapesLabel",
     "titlePatternExampleLabel",
-    "titlePreviewTokenTip",
+    "bodyPlaceholder",
   ]) {
-    assert.ok(en.noteTemplates[key]?.trim(), `en noteTemplates.${key}`);
-    assert.ok(ko.noteTemplates[key]?.trim(), `ko noteTemplates.${key}`);
+    assert.equal(removed in en.noteTemplates, false, `retired en noteTemplates.${removed}`);
+    assert.equal(removed in ko.noteTemplates, false, `retired ko noteTemplates.${removed}`);
   }
   for (const token of ["{{date}}", "{{time}}", "{{title}}"]) {
     for (const locale of [en, ko]) {

@@ -15,7 +15,7 @@ import {
   type TemplateWriteReceipt,
 } from "../../contracts/note-templates";
 import type { PropertiesPort, PropertyDefinition } from "../../contracts/properties";
-import type { WikiClient } from "../../contracts/wiki";
+import type { NoteSummary, WikiClient } from "../../contracts/wiki";
 import { COVER_PRESETS, isCoverHandle } from "../../domain/cover";
 import {
   DEFAULT_TITLE_FALLBACK,
@@ -43,7 +43,7 @@ import { ContentIcon } from "../content-icon";
 import { isComposing } from "../events";
 import { Icon } from "../icon";
 import { PropertyField } from "../properties/property-field";
-import { useIme } from "../properties/use-ime-commit";
+import { Blocks as ContinuousBlocks, type TemplateBlocksHandle } from "../continuous-blocks";
 
 type CoverPresetLabelKey =
   | "gradient-slate"
@@ -81,6 +81,91 @@ function useTranslate(): Translate {
     [t],
   );
 }
+
+function blockEmbeddedLinks(event: React.SyntheticEvent) {
+  const target = event.target as Element | null;
+  if (target?.closest?.("a")) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}
+
+function useDialogComposition(open: boolean) {
+  const composingRef = useRef(false);
+  const settlingRef = useRef(false);
+  useEffect(() => {
+    if (!open) {
+      composingRef.current = false;
+      settlingRef.current = false;
+      return;
+    }
+    const start = () => {
+      composingRef.current = true;
+      settlingRef.current = false;
+    };
+    const end = () => {
+      composingRef.current = false;
+      settlingRef.current = true;
+      queueMicrotask(() => {
+        settlingRef.current = false;
+      });
+    };
+    document.addEventListener("compositionstart", start, true);
+    document.addEventListener("compositionend", end, true);
+    return () => {
+      document.removeEventListener("compositionstart", start, true);
+      document.removeEventListener("compositionend", end, true);
+      composingRef.current = false;
+      settlingRef.current = false;
+    };
+  }, [open]);
+  return { composingRef, settlingRef };
+}
+
+async function waitForCompositionIdle(
+  composingRef: { current: boolean },
+  settlingRef: { current: boolean },
+): Promise<boolean> {
+  if (composingRef.current) return false;
+  if (!settlingRef.current) return true;
+  await Promise.resolve();
+  return !composingRef.current && !settlingRef.current;
+}
+
+function scheduleWhenCompositionIdle(
+  composingRef: { current: boolean },
+  settlingRef: { current: boolean },
+  callback: () => void,
+) {
+  if (composingRef.current) return;
+  const run = () => {
+    if (composingRef.current || settlingRef.current) return;
+    callback();
+  };
+  if (settlingRef.current) {
+    queueMicrotask(run);
+    return;
+  }
+  run();
+}
+
+function resolveTitleSample(pattern: string, tr: Translate): string {
+  if (!pattern) return "";
+  try {
+    scanTitlePattern(pattern);
+    return previewTitleForInstant(
+      pattern,
+      tr("noteTemplates.titleSample"),
+      new Date(),
+      resolvedBrowserTimeZone(),
+    ).title;
+  } catch {
+    return "";
+  }
+}
+
+type PendingDestination =
+  { kind: "close" } | { kind: "cancel" } | { kind: "new" } | { kind: "row"; id: string };
 
 function visibleFocusTarget(element: HTMLElement | null): HTMLElement | null {
   return element && element.isConnected && element.getClientRects().length > 0 ? element : null;
@@ -220,10 +305,16 @@ interface CollectionsState {
 
 function TemplateFieldsEditor({
   fields,
-  onFieldsChange,
-  bodyTouched,
-  onBodyTouchedChange,
-  originalBody,
+  onPatch,
+  bodyMode,
+  onBodyChange,
+  bodyPreview,
+  documentKey,
+  blocksRef,
+  slashHostRef,
+  api,
+  notes,
+  composingRef,
   definitions,
   definitionsLoading,
   definitionsError,
@@ -236,10 +327,16 @@ function TemplateFieldsEditor({
   showCoverPhotoNotice,
 }: {
   fields: NoteTemplateFields;
-  onFieldsChange: (next: NoteTemplateFields) => void;
-  bodyTouched: boolean;
-  onBodyTouchedChange: (touched: boolean) => void;
-  originalBody: string;
+  onPatch: (patchValue: Partial<NoteTemplateFields>) => void;
+  bodyMode: "edit" | "view" | "preview";
+  onBodyChange?: (body: string) => void;
+  bodyPreview?: { loading: boolean; html: string | null; error: string | null };
+  documentKey: string;
+  blocksRef?: React.Ref<TemplateBlocksHandle>;
+  slashHostRef?: React.RefObject<HTMLElement | null>;
+  api: WikiClient;
+  notes: NoteSummary[];
+  composingRef: { current: boolean };
   definitions: PropertyDefinition[];
   definitionsLoading: boolean;
   definitionsError: string | null;
@@ -252,8 +349,9 @@ function TemplateFieldsEditor({
   showCoverPhotoNotice?: boolean;
 }) {
   const tr = useTranslate();
-  const ime = useIme();
   const baseId = useId();
+  const fallbackBlocksRef = useRef<TemplateBlocksHandle>(null);
+  const resolvedBlocksRef = blocksRef ?? fallbackBlocksRef;
   const [collectionQuery, setCollectionQuery] = useState("");
   const [collections, setCollections] = useState<CollectionsState>({
     items: [],
@@ -342,7 +440,7 @@ function TemplateFieldsEditor({
     return () => abortRef.current?.abort();
   }, []);
 
-  const currentBody = bodyTouched ? fields.body : originalBody;
+  const currentBody = fields.body;
   const bodyBytes = useMemo(() => bodyByteLength(currentBody), [currentBody]);
   const collectionNameById = useMemo(() => {
     const map = new Map<string, string>();
@@ -364,7 +462,7 @@ function TemplateFieldsEditor({
   }, [collectionQuery, collections.items, selectedCollectionSet]);
 
   function patch(patchValue: Partial<NoteTemplateFields>) {
-    onFieldsChange({ ...fields, ...patchValue, properties: { ...fields.properties } });
+    onPatch(patchValue);
   }
 
   function toggleCollection(id: string) {
@@ -383,7 +481,7 @@ function TemplateFieldsEditor({
     const nextErrors = { ...propertyErrors };
     delete nextErrors[id];
     setPropertyErrors(nextErrors);
-    onFieldsChange({ ...fields, properties: next });
+    patch({ properties: next });
   }
 
   function removeProperty(id: string) {
@@ -392,7 +490,7 @@ function TemplateFieldsEditor({
     const nextErrors = { ...propertyErrors };
     delete nextErrors[id];
     setPropertyErrors(nextErrors);
-    onFieldsChange({ ...fields, properties: next });
+    patch({ properties: next });
   }
 
   const propertyIds = useMemo(() => Object.keys(fields.properties), [fields.properties]);
@@ -401,9 +499,16 @@ function TemplateFieldsEditor({
     [definitions],
   );
   const addableDefinitions = definitions.filter((def) => !(def.id in fields.properties));
+  const bodyHintId = `${baseId}-body-hint`;
+  const bodyErrorId = `${baseId}-body-error`;
+  const bodyDismissComposition = (event: React.KeyboardEvent) => {
+    if (event.key === "Enter" && (isComposing(event) || composingRef.current)) {
+      event.preventDefault();
+    }
+  };
 
   return (
-    <div className="nt-form" onSubmit={(e) => e.preventDefault()}>
+    <div className="nt-form">
       <label className="nt-field">
         <span>{tr("noteTemplates.nameLabel")}</span>
         <input
@@ -417,13 +522,7 @@ function TemplateFieldsEditor({
           placeholder={tr("noteTemplates.namePlaceholder")}
           value={fields.name}
           onChange={(e) => patch({ name: e.target.value })}
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (isComposing(e) || ime.composing.current)) {
-              e.preventDefault();
-            }
-          }}
+          onKeyDown={bodyDismissComposition}
         />
         <span className="nt-hint">
           {fields.name.length}/{MAX_TEMPLATE_NAME}
@@ -446,13 +545,7 @@ function TemplateFieldsEditor({
           placeholder={tr("noteTemplates.descriptionPlaceholder")}
           value={fields.description}
           onChange={(e) => patch({ description: e.target.value })}
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (isComposing(e) || ime.composing.current)) {
-              e.preventDefault();
-            }
-          }}
+          onKeyDown={bodyDismissComposition}
         />
         <span className="nt-hint">
           {fields.description.length}/{MAX_TEMPLATE_DESCRIPTION}
@@ -467,7 +560,7 @@ function TemplateFieldsEditor({
       <label className="nt-field">
         <span>{tr("noteTemplates.titlePatternLabel")}</span>
         <input
-          className="field nt-input nt-code-input"
+          className="field nt-input"
           data-nt-field="title_pattern"
           readOnly={readOnly}
           aria-label={tr("noteTemplates.titlePatternLabel")}
@@ -475,32 +568,8 @@ function TemplateFieldsEditor({
           placeholder={tr("noteTemplates.titlePatternPlaceholder")}
           value={fields.title_pattern}
           onChange={(e) => patch({ title_pattern: e.target.value })}
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && (isComposing(e) || ime.composing.current)) {
-              e.preventDefault();
-            }
-          }}
+          onKeyDown={bodyDismissComposition}
         />
-        <span className="nt-hint">{tr("noteTemplates.titlePatternHelp")}</span>
-        <span className="nt-token-help">
-          {tr("noteTemplates.titlePatternTokensLabel")}{" "}
-          <code className="nt-token">{"{{date}}"}</code>{" "}
-          <code className="nt-token">{"{{time}}"}</code>{" "}
-          <code className="nt-token">{"{{title}}"}</code>
-        </span>
-        <span className="nt-token-help">
-          {tr("noteTemplates.titlePatternEscapesLabel")} <code className="nt-token">{"{{{{"}</code>{" "}
-          → <code className="nt-token">{"{{"}</code> <code className="nt-token">{"}}}}"}</code> →{" "}
-          <code className="nt-token">{"}}"}</code>
-        </span>
-        {fields.title_pattern && !fieldErrors.title_pattern && (
-          <span className="nt-hint">
-            {tr("noteTemplates.titlePatternExampleLabel")}{" "}
-            <code className="nt-token">{fields.title_pattern}</code>
-          </span>
-        )}
         {fieldErrors.title_pattern && (
           <span className="nt-field-error" role="alert">
             {fieldErrors.title_pattern}
@@ -508,34 +577,88 @@ function TemplateFieldsEditor({
         )}
       </label>
 
-      <label className="nt-field">
-        <span>{tr("noteTemplates.bodyLabel")}</span>
-        <textarea
-          className="field nt-textarea nt-body-input"
-          data-nt-field="body"
-          rows={8}
-          readOnly={readOnly}
-          aria-label={tr("noteTemplates.bodyLabel")}
-          aria-invalid={fieldErrors.body ? true : undefined}
-          placeholder={tr("noteTemplates.bodyPlaceholder")}
-          value={currentBody}
-          onChange={(e) => {
-            onBodyTouchedChange(true);
-            patch({ body: e.target.value });
-          }}
-          onCompositionStart={ime.onCompositionStart}
-          onCompositionEnd={ime.onCompositionEnd}
-        />
-        <span className="nt-hint" data-nt-body-bytes={bodyBytes}>
+      <div
+        className="nt-field nt-body-field"
+        data-nt-field="body"
+        role="group"
+        aria-labelledby={`${baseId}-body-label`}
+        aria-describedby={fieldErrors.body ? `${bodyHintId} ${bodyErrorId}` : bodyHintId}
+        aria-invalid={fieldErrors.body ? true : undefined}
+      >
+        <span id={`${baseId}-body-label`}>{tr("noteTemplates.bodyLabel")}</span>
+        {bodyMode === "edit" && (
+          <div className="nt-body-slot" data-readonly={readOnly ? "true" : undefined}>
+            <ContinuousBlocks
+              key={documentKey}
+              documentKey={documentKey}
+              raw={currentBody}
+              setRaw={(next) => {
+                onBodyChange?.(next);
+              }}
+              api={api}
+              readOnly={readOnly}
+              notes={notes}
+              embeddedRef={resolvedBlocksRef}
+              slashHostRef={slashHostRef}
+            />
+          </div>
+        )}
+        {bodyMode === "view" && (
+          <div className="nt-body-slot nt-body-slot-readonly" data-readonly="true">
+            <ContinuousBlocks
+              key={documentKey}
+              documentKey={documentKey}
+              raw={currentBody}
+              setRaw={() => {}}
+              api={api}
+              readOnly
+              notes={notes}
+              embeddedRef={resolvedBlocksRef}
+            />
+          </div>
+        )}
+        {bodyMode === "preview" && (
+          <div className="nt-body-preview" aria-busy={bodyPreview?.loading || undefined}>
+            {bodyPreview?.loading && (
+              <p className="nt-hint" role="status">
+                {tr("noteTemplates.previewLoading")}
+              </p>
+            )}
+            {bodyPreview?.error && (
+              <div className="nt-inline-error" role="alert">
+                <span>{bodyPreview.error}</span>
+              </div>
+            )}
+            {bodyPreview?.html !== null &&
+              bodyPreview?.html !== undefined &&
+              bodyPreview.html.trim() === "" && (
+                <p className="nt-hint">{tr("noteTemplates.previewEmpty")}</p>
+              )}
+            {bodyPreview?.html !== null && bodyPreview?.html !== undefined && (
+              <div
+                className="nt-preview-rendered m3-preview"
+                onClickCapture={blockEmbeddedLinks}
+                onAuxClickCapture={blockEmbeddedLinks}
+                dangerouslySetInnerHTML={{ __html: bodyPreview.html }}
+              />
+            )}
+            {bodyPreview?.error && (
+              <pre className="nt-source" dir="ltr">
+                <bdi>{fields.body}</bdi>
+              </pre>
+            )}
+          </div>
+        )}
+        <span className="nt-hint" id={bodyHintId} data-nt-body-bytes={bodyBytes}>
           {tr("noteTemplates.bodyBytes", { count: bodyBytes })}
           {bodyBytes > MAX_TEMPLATE_BODY_BYTES ? ` · ${tr("noteTemplates.tooLargeBody")}` : ""}
         </span>
         {fieldErrors.body && (
-          <span className="nt-field-error" role="alert">
+          <span className="nt-field-error" id={bodyErrorId} role="alert">
             {fieldErrors.body}
           </span>
         )}
-      </label>
+      </div>
 
       <div className="nt-field-row">
         <label className="nt-field">
@@ -553,13 +676,7 @@ function TemplateFieldsEditor({
               placeholder={tr("noteTemplates.iconPlaceholder")}
               value={fields.icon}
               onChange={(e) => patch({ icon: e.target.value })}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && (isComposing(e) || ime.composing.current)) {
-                  e.preventDefault();
-                }
-              }}
+              onKeyDown={bodyDismissComposition}
             />
           </span>
           <span className="nt-hint">
@@ -786,8 +903,6 @@ function TemplateFieldsEditor({
               placeholder={tr("noteTemplates.collectionsSearch")}
               value={collectionQuery}
               onChange={(e) => setCollectionQuery(e.target.value)}
-              onCompositionStart={ime.onCompositionStart}
-              onCompositionEnd={ime.onCompositionEnd}
             />
             {collections.loading && collections.items.length === 0 && (
               <p className="nt-hint" role="status">
@@ -880,6 +995,7 @@ export function TemplateManager({
   propertiesClient,
   collectionsClient,
   api,
+  notes,
   workspaceKey,
   canManage,
   initialTemplateId,
@@ -894,6 +1010,7 @@ export function TemplateManager({
   propertiesClient: PropertiesPort;
   collectionsClient: CollectionsPort;
   api: WikiClient;
+  notes: NoteSummary[];
   workspaceKey: string;
   canManage: boolean;
   initialTemplateId?: string | null;
@@ -904,7 +1021,7 @@ export function TemplateManager({
 }) {
   const tr = useTranslate();
   const baseId = useId();
-  const ime = useIme();
+  const { composingRef, settlingRef } = useDialogComposition(open);
   const [listState, setListState] = useState<
     | { state: "idle" | "loading" }
     | { state: "error" }
@@ -925,14 +1042,20 @@ export function TemplateManager({
   openRef.current = open;
   const returnFocusRef = useRef<HTMLElement | null>(returnFocus ?? null);
   returnFocusRef.current = returnFocus ?? null;
+  const blocksRef = useRef<TemplateBlocksHandle>(null);
+  const viewBlocksRef = useRef<TemplateBlocksHandle>(null);
+  const slashHostRef = useRef<HTMLDivElement>(null);
+  const sessionSeqRef = useRef(0);
+  const [sessionCounter, setSessionCounter] = useState(0);
+  const fieldsRef = useRef<NoteTemplateFields>(newEmptyFields());
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<NoteTemplateDetail | null>(null);
   const [detailState, setDetailState] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [mode, setMode] = useState<FormMode>("view");
-  const [fields, setFields] = useState<NoteTemplateFields>(() => newEmptyFields());
-  const [baselineKey, setBaselineKey] = useState<string>(() => fieldsKey(newEmptyFields()));
-  const [bodyTouched, setBodyTouched] = useState(false);
+  const [fields, setFieldsState] = useState<NoteTemplateFields>(() => newEmptyFields());
+  const [baselineKey, setBaselineKeyState] = useState<string>(() => fieldsKey(newEmptyFields()));
+  const baselineKeyRef = useRef(baselineKey);
   const [formErrors, setFormErrors] = useState<Partial<Record<string, string>>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -944,6 +1067,7 @@ export function TemplateManager({
   const [duplicateOpen, setDuplicateOpen] = useState(false);
   const [duplicateName, setDuplicateName] = useState("");
   const [closeConfirm, setCloseConfirm] = useState(false);
+  const [pendingDestination, setPendingDestination] = useState<PendingDestination | null>(null);
   const [pane, setPane] = useState<"list" | "detail">("list");
   const [definitions, setDefinitions] = useState<PropertyDefinition[]>([]);
   const [definitionsLoading, setDefinitionsLoading] = useState(false);
@@ -953,29 +1077,107 @@ export function TemplateManager({
     loading: boolean;
     html: string | null;
     error: string | null;
-  }>({ loading: false, html: null, error: null });
+    titleSample: string;
+    source: string;
+  }>({ loading: false, html: null, error: null, titleSample: "", source: "" });
   const [repairRemoveUnavailable, setRepairRemoveUnavailable] = useState(false);
   const initialTemplateIdRef = useRef(initialTemplateId ?? null);
   initialTemplateIdRef.current = initialTemplateId ?? null;
   const baselineBodyRef = useRef("");
-  const dirty = useMemo(() => {
-    if (mode === "view") return false;
-    const effective = bodyTouched ? fields : { ...fields, body: baselineBodyRef.current };
-    return fieldsKey(effective) !== baselineKey;
-  }, [baselineKey, bodyTouched, fields, mode]);
-  const dirtyRef = useRef(dirty);
-  dirtyRef.current = dirty;
+  const lastEditorFocusRef = useRef<HTMLElement | null>(null);
 
-  const effectiveFields = useMemo(
-    () =>
-      bodyTouched
-        ? fields
-        : {
-            ...fields,
-            body: mode === "view" ? fields.body : baselineBodyRef.current,
-          },
-    [bodyTouched, fields, mode],
-  );
+  const advanceSession = useCallback(() => {
+    const next = sessionSeqRef.current + 1;
+    sessionSeqRef.current = next;
+    setSessionCounter(next);
+    return next;
+  }, []);
+
+  function setFieldsSync(next: NoteTemplateFields) {
+    fieldsRef.current = next;
+    setFieldsState(next);
+  }
+
+  function setBaselineKeySync(next: string) {
+    baselineKeyRef.current = next;
+    setBaselineKeyState(next);
+  }
+
+  function resetPreviewState() {
+    previewAbortRef.current?.abort();
+    previewAbortRef.current = null;
+    previewSeqRef.current += 1;
+    setPreviewOpen(false);
+    setPreviewState({ loading: false, html: null, error: null, titleSample: "", source: "" });
+  }
+
+  function invalidatePreview() {
+    resetPreviewState();
+  }
+
+  function patchFields(partial: Partial<NoteTemplateFields>) {
+    const prev = fieldsRef.current;
+    const next: NoteTemplateFields = {
+      ...prev,
+      ...partial,
+      properties: partial.properties ? { ...partial.properties } : { ...prev.properties },
+      collection_ids: partial.collection_ids
+        ? [...partial.collection_ids]
+        : [...prev.collection_ids],
+    };
+    fieldsRef.current = next;
+    setFieldsState(next);
+    setFormError(null);
+    setAmbiguousError(false);
+    invalidatePreview();
+  }
+
+  function updateBody(body: string) {
+    if (fieldsRef.current.body === body) return;
+    fieldsRef.current = { ...fieldsRef.current, body };
+    setFieldsState((current) => ({ ...current, body }));
+    setFormError(null);
+    setAmbiguousError(false);
+    invalidatePreview();
+  }
+
+  function readFieldsSnapshot(): NoteTemplateFields | null {
+    if (composingRef.current || settlingRef.current) return null;
+    const previous = fieldsRef.current;
+    let body = previous.body;
+    if (mode === "new" || mode === "edit") {
+      const handle = blocksRef.current;
+      if (handle) {
+        const snap = handle.snapshot();
+        if ("blocked" in snap) return null;
+        body = snap.touched ? snap.body : baselineBodyRef.current;
+      } else {
+        body = baselineBodyRef.current;
+      }
+    }
+    return { ...previous, body };
+  }
+
+  function takeSnapshotSync(): NoteTemplateFields | null {
+    if (composingRef.current || settlingRef.current) return null;
+    return readFieldsSnapshot();
+  }
+
+  async function captureSnapshot(session: number): Promise<NoteTemplateFields | null> {
+    if (composingRef.current) return null;
+    let snapshot = takeSnapshotSync();
+    if (snapshot) return snapshot;
+    if (composingRef.current) return null;
+    await Promise.resolve();
+    if (composingRef.current || settlingRef.current) return null;
+    if (session !== sessionSeqRef.current) return null;
+    snapshot = readFieldsSnapshot();
+    return snapshot;
+  }
+
+  const documentKey = `template/${workspaceKey}/${
+    mode === "new" ? "new" : (selectedId ?? "detail")
+  }/${detail?.rev ?? 0}/${mode}/${sessionCounter}`;
 
   const canManageEffective =
     canManage && listState.state === "ready" ? listState.data.can_manage : false;
@@ -1033,6 +1235,14 @@ export function TemplateManager({
       detailAbortRef.current?.abort();
       const ctrl = new AbortController();
       detailAbortRef.current = ctrl;
+      const sessionAtStart = resetForm ? advanceSession() : sessionSeqRef.current;
+      if (resetForm) {
+        previewAbortRef.current?.abort();
+        previewAbortRef.current = null;
+        previewSeqRef.current += 1;
+        setPreviewOpen(false);
+        setPreviewState({ loading: false, html: null, error: null, titleSample: "", source: "" });
+      }
       setDetailState("loading");
       setFormError(null);
       setFormErrors({});
@@ -1043,6 +1253,7 @@ export function TemplateManager({
         if (ctrl.signal.aborted || !aliveRef.current || workspaceKeyRef.current !== keyAtStart) {
           return;
         }
+        if (seq !== detailSeqRef.current || sessionAtStart !== sessionSeqRef.current) return;
         if (!fresh || fresh.id !== id) {
           setDetail(null);
           setDetailState("error");
@@ -1054,28 +1265,27 @@ export function TemplateManager({
         setPane("detail");
         if (resetForm) {
           const next = detailToFields(fresh);
-          setFields(next);
+          fieldsRef.current = next;
+          setFieldsState(next);
           baselineBodyRef.current = fresh.body;
-          setBodyTouched(false);
-          setBaselineKey(fieldsKey({ ...next, body: fresh.body }));
+          baselineKeyRef.current = fieldsKey(next);
+          setBaselineKeyState(baselineKeyRef.current);
           setMode("view");
           setDeleteConfirm(false);
           setDuplicateOpen(false);
+          setCloseConfirm(false);
+          setPendingDestination(null);
           setRepairRemoveUnavailable(false);
-          setPreviewOpen(false);
-          setPreviewState({ loading: false, html: null, error: null });
-        }
-        if (seq === detailSeqRef.current) {
-          detailSeqRef.current = seq;
         }
       } catch (error) {
         if (ctrl.signal.aborted || !aliveRef.current || workspaceKeyRef.current !== keyAtStart) {
           return;
         }
+        if (seq !== detailSeqRef.current || sessionAtStart !== sessionSeqRef.current) return;
         setDetailState("error");
       }
     },
-    [client, workspaceKey],
+    [client, workspaceKey, advanceSession],
   );
 
   useEffect(() => {
@@ -1090,6 +1300,7 @@ export function TemplateManager({
     if (!open) {
       abortAll();
       setCloseConfirm(false);
+      setPendingDestination(null);
       setBusy(false);
       busyRef.current = false;
       if (wasOpenRef.current) {
@@ -1100,17 +1311,28 @@ export function TemplateManager({
     }
     wasOpenRef.current = true;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
+    lastEditorFocusRef.current = null;
+    advanceSession();
     setSelectedId(null);
     setDetail(null);
     setDetailState("idle");
     setMode("view");
     setPane("list");
+    const empty = newEmptyFields();
+    fieldsRef.current = empty;
+    setFieldsState(empty);
+    baselineBodyRef.current = "";
+    baselineKeyRef.current = fieldsKey(empty);
+    setBaselineKeyState(baselineKeyRef.current);
     setFormError(null);
     setFormErrors({});
     setStaleState(null);
     setDeleteConfirm(false);
     setDuplicateOpen(false);
     setCloseConfirm(false);
+    setPendingDestination(null);
+    setPreviewOpen(false);
+    setPreviewState({ loading: false, html: null, error: null, titleSample: "", source: "" });
     pendingRequestRef.current = null;
     void loadList();
     setDefinitionsLoading(true);
@@ -1129,33 +1351,37 @@ export function TemplateManager({
         if (!aliveRef.current || workspaceKeyRef.current !== workspaceKey) return;
         setDefinitionsLoading(false);
       });
-  }, [open, workspaceKey, loadList, propertiesClient, abortAll, tr]);
+  }, [open, workspaceKey, loadList, propertiesClient, abortAll, tr, advanceSession]);
 
   useEffect(() => {
     abortAll();
+    advanceSession();
     setListState({ state: "idle" });
     setDetail(null);
     setDetailState("idle");
     setSelectedId(null);
     setMode("view");
-    setFields(newEmptyFields());
+    const empty = newEmptyFields();
+    fieldsRef.current = empty;
+    setFieldsState(empty);
     baselineBodyRef.current = "";
-    setBodyTouched(false);
-    setBaselineKey(fieldsKey(newEmptyFields()));
+    baselineKeyRef.current = fieldsKey(empty);
+    setBaselineKeyState(baselineKeyRef.current);
     setFormErrors({});
     setFormError(null);
     setStaleState(null);
     setDeleteConfirm(false);
     setDuplicateOpen(false);
     setCloseConfirm(false);
+    setPendingDestination(null);
     setPane("list");
     setDefinitions([]);
     setDefinitionsError(null);
     setPreviewOpen(false);
-    setPreviewState({ loading: false, html: null, error: null });
+    setPreviewState({ loading: false, html: null, error: null, titleSample: "", source: "" });
     setRepairRemoveUnavailable(false);
     pendingRequestRef.current = null;
-  }, [workspaceKey, abortAll]);
+  }, [workspaceKey, abortAll, advanceSession]);
 
   useEffect(() => {
     if (!open || !refreshToken) return;
@@ -1164,53 +1390,134 @@ export function TemplateManager({
   }, [open, refreshToken, loadList, loadDetail, selectedId, mode]);
 
   function resetToNewForm() {
+    detailAbortRef.current?.abort();
+    detailAbortRef.current = null;
+    detailSeqRef.current += 1;
+    resetPreviewState();
+    advanceSession();
     const next = newEmptyFields();
-    setFields(next);
+    fieldsRef.current = next;
+    setFieldsState(next);
     baselineBodyRef.current = "";
-    setBodyTouched(false);
-    setBaselineKey(fieldsKey(next));
+    baselineKeyRef.current = fieldsKey(next);
+    setBaselineKeyState(baselineKeyRef.current);
     setFormErrors({});
     setFormError(null);
     setStaleState(null);
     setAmbiguousError(false);
     setDeleteConfirm(false);
     setDuplicateOpen(false);
+    setCloseConfirm(false);
+    setPendingDestination(null);
     setRepairRemoveUnavailable(false);
-    setPreviewOpen(false);
-    setPreviewState({ loading: false, html: null, error: null });
+    pendingRequestRef.current = null;
     setMode("new");
     setPane("detail");
   }
 
   function startEdit() {
     if (!detail || !canManageEffective) return;
+    resetPreviewState();
+    advanceSession();
     const next = detailToFields(detail);
-    setFields(next);
+    fieldsRef.current = next;
+    setFieldsState(next);
     baselineBodyRef.current = detail.body;
-    setBodyTouched(false);
-    setBaselineKey(fieldsKey(next));
+    baselineKeyRef.current = fieldsKey(next);
+    setBaselineKeyState(baselineKeyRef.current);
     setFormErrors({});
     setFormError(null);
     setStaleState(null);
     setAmbiguousError(false);
     setRepairRemoveUnavailable(false);
-    setPreviewOpen(false);
-    setPreviewState({ loading: false, html: null, error: null });
+    setCloseConfirm(false);
+    setPendingDestination(null);
     setMode("edit");
   }
 
-  function canCloseNow(): boolean {
-    if (dirtyRef.current) {
-      setCloseConfirm(true);
-      return false;
+  function cancelEditing() {
+    resetPreviewState();
+    pendingRequestRef.current = null;
+    advanceSession();
+    setCloseConfirm(false);
+    setPendingDestination(null);
+    setFormErrors({});
+    setFormError(null);
+    setStaleState(null);
+    setAmbiguousError(false);
+    setRepairRemoveUnavailable(false);
+    if (detail) {
+      const next = detailToFields(detail);
+      fieldsRef.current = next;
+      setFieldsState(next);
+      baselineBodyRef.current = detail.body;
+      baselineKeyRef.current = fieldsKey(next);
+      setBaselineKeyState(baselineKeyRef.current);
+      setMode("view");
+      setPane("detail");
+    } else {
+      const empty = newEmptyFields();
+      fieldsRef.current = empty;
+      setFieldsState(empty);
+      baselineBodyRef.current = "";
+      baselineKeyRef.current = fieldsKey(empty);
+      setBaselineKeyState(baselineKeyRef.current);
+      setMode("view");
+      setPane("list");
     }
-    return true;
+  }
+
+  function executeDestination(destination: PendingDestination) {
+    setCloseConfirm(false);
+    setPendingDestination(null);
+    if (destination.kind === "close") {
+      pendingRequestRef.current = null;
+      onOpenChange(false);
+      return;
+    }
+    if (destination.kind === "cancel") {
+      cancelEditing();
+      return;
+    }
+    if (destination.kind === "new") {
+      resetToNewForm();
+      return;
+    }
+    setSelectedId(destination.id);
+    setPane("detail");
+    setMode("view");
+    void loadDetail(destination.id, true);
+  }
+
+  function decideDestination(destination: PendingDestination, snapshot: NoteTemplateFields) {
+    if (!openRef.current) return;
+    if (mode !== "view" && fieldsKey(snapshot) !== baselineKeyRef.current) {
+      setPendingDestination(destination);
+      setCloseConfirm(true);
+      return;
+    }
+    executeDestination(destination);
+  }
+
+  function guardDestination(destination: PendingDestination) {
+    const session = sessionSeqRef.current;
+    if (composingRef.current) return;
+    const decide = () => {
+      if (!openRef.current || session !== sessionSeqRef.current) return;
+      const snapshot = readFieldsSnapshot();
+      if (!snapshot) return;
+      if (!openRef.current || session !== sessionSeqRef.current) return;
+      decideDestination(destination, snapshot);
+    };
+    if (settlingRef.current) {
+      queueMicrotask(decide);
+      return;
+    }
+    decide();
   }
 
   function requestClose() {
-    if (!canCloseNow()) return;
-    pendingRequestRef.current = null;
-    onOpenChange(false);
+    guardDestination({ kind: "close" });
   }
 
   function handleOpenChange(next: boolean) {
@@ -1218,35 +1525,69 @@ export function TemplateManager({
       onOpenChange(true);
       return;
     }
-    if (!canCloseNow()) return;
-    pendingRequestRef.current = null;
-    onOpenChange(false);
+    guardDestination({ kind: "close" });
+  }
+
+  function keepEditing() {
+    setCloseConfirm(false);
+    setPendingDestination(null);
+    if (mode === "new" || mode === "edit") setPane("detail");
+    const restore = () => {
+      const last = lastEditorFocusRef.current;
+      const dialog = document.querySelector<HTMLElement>(".nt-dialog");
+      const editor =
+        dialog?.querySelector<HTMLElement>(
+          '.nt-editor [data-nt-field="body"] .milkdown [contenteditable="true"]',
+        ) ??
+        dialog?.querySelector<HTMLElement>(".nt-editor [data-nt-field=body] .milkdown .editor");
+      const target =
+        last &&
+        last.isConnected &&
+        last.getClientRects().length > 0 &&
+        last !== dialog &&
+        !last.closest(".nt-close-confirm")
+          ? last
+          : editor;
+      target?.focus?.();
+    };
+    restore();
+    window.requestAnimationFrame(restore);
   }
 
   function handleEscapeKeyDown(e: KeyboardEvent) {
-    if (isComposing(e as never) || ime.composing.current) {
+    if (e.defaultPrevented) return;
+    if (isComposing(e as never) || composingRef.current) {
       e.preventDefault();
+      return;
+    }
+    if (settlingRef.current) {
+      e.preventDefault();
+      const session = sessionSeqRef.current;
+      queueMicrotask(() => {
+        if (!openRef.current || session !== sessionSeqRef.current) return;
+        const snapshot = readFieldsSnapshot();
+        if (!snapshot) return;
+        decideDestination({ kind: "close" }, snapshot);
+      });
       return;
     }
     if (closeConfirm) {
       e.preventDefault();
       setCloseConfirm(false);
+      setPendingDestination(null);
       return;
     }
-    if (dirtyRef.current) {
+    if (mode === "view") return;
+    const snapshot = readFieldsSnapshot();
+    if (!snapshot) {
       e.preventDefault();
+      return;
+    }
+    if (fieldsKey(snapshot) !== baselineKeyRef.current) {
+      e.preventDefault();
+      setPendingDestination({ kind: "close" });
       setCloseConfirm(true);
     }
-  }
-
-  function updateFields(next: NoteTemplateFields) {
-    setFields(next);
-    setFormError(null);
-    setAmbiguousError(false);
-  }
-
-  function collectClientFields(): NoteTemplateFields {
-    return validateTemplateFields(effectiveFields, definitions);
   }
 
   function handleValidationError(error: unknown) {
@@ -1272,9 +1613,17 @@ export function TemplateManager({
       return;
     }
     if (mode !== "new" && mode !== "edit") return;
+    const session = sessionSeqRef.current;
+    if (composingRef.current) return;
+    let snapshot = takeSnapshotSync();
+    if (!snapshot) snapshot = await captureSnapshot(session);
+    if (!snapshot) return;
+    if (busyRef.current || session !== sessionSeqRef.current) return;
+    if (composingRef.current || settlingRef.current) return;
+    if (mode !== "new" && mode !== "edit") return;
     let canonical: NoteTemplateFields;
     try {
-      canonical = collectClientFields();
+      canonical = validateTemplateFields(snapshot, definitions);
     } catch (error) {
       setFormError(templateErrorText(error, tr));
       return;
@@ -1358,6 +1707,8 @@ export function TemplateManager({
 
   async function duplicateTemplate() {
     if (!detail || !canManageEffective || busyRef.current) return;
+    if (!(await waitForCompositionIdle(composingRef, settlingRef))) return;
+    if (!detail || !canManageEffective || busyRef.current) return;
     const name = duplicateName.trim();
     if (!name) {
       setFormError(tr("noteTemplates.nameRequired"));
@@ -1400,6 +1751,8 @@ export function TemplateManager({
 
   async function deleteTemplate() {
     if (!detail || !canManageEffective || busyRef.current) return;
+    if (!(await waitForCompositionIdle(composingRef, settlingRef))) return;
+    if (!detail || !canManageEffective || busyRef.current) return;
     const key = buildIntentKey("delete", `${detail.id}:${detail.rev}`);
     const pending =
       pendingRequestRef.current && pendingRequestRef.current.key === key
@@ -1435,28 +1788,61 @@ export function TemplateManager({
   }
 
   async function renderPreview() {
-    const body = mode === "view" ? (detail?.body ?? "") : effectiveFields.body;
+    if (mode !== "view" && composingRef.current) return;
+    const session = sessionSeqRef.current;
+    let snapshot: NoteTemplateFields | null =
+      mode === "view" ? fieldsRef.current : takeSnapshotSync();
+    if (!snapshot && mode !== "view") snapshot = await captureSnapshot(session);
+    if (!snapshot) return;
+    if (session !== sessionSeqRef.current || composingRef.current || settlingRef.current) return;
+    const body = mode === "view" ? (detail?.body ?? "") : snapshot.body;
+    const pattern = mode === "view" ? (detail?.title_pattern ?? "") : snapshot.title_pattern;
+    const titleSample = resolveTitleSample(pattern, tr);
     const seq = ++previewSeqRef.current;
     previewAbortRef.current?.abort();
     const ctrl = new AbortController();
     previewAbortRef.current = ctrl;
     setPreviewOpen(true);
-    setPreviewState({ loading: true, html: null, error: null });
+    setPreviewState({ loading: true, html: null, error: null, titleSample, source: body });
     try {
       const res = await api<{ html: string }>("/preview", {
         method: "POST",
         body: { body },
         signal: ctrl.signal,
       });
-      if (ctrl.signal.aborted || !aliveRef.current || seq !== previewSeqRef.current) return;
+      if (
+        ctrl.signal.aborted ||
+        !aliveRef.current ||
+        seq !== previewSeqRef.current ||
+        session !== sessionSeqRef.current
+      )
+        return;
       if (!res || typeof res.html !== "string") {
-        setPreviewState({ loading: false, html: null, error: tr("noteTemplates.previewFailed") });
+        setPreviewState({
+          loading: false,
+          html: null,
+          error: tr("noteTemplates.previewFailed"),
+          titleSample,
+          source: body,
+        });
         return;
       }
-      setPreviewState({ loading: false, html: res.html, error: null });
+      setPreviewState({ loading: false, html: res.html, error: null, titleSample, source: body });
     } catch {
-      if (ctrl.signal.aborted || !aliveRef.current || seq !== previewSeqRef.current) return;
-      setPreviewState({ loading: false, html: null, error: tr("noteTemplates.previewFailed") });
+      if (
+        ctrl.signal.aborted ||
+        !aliveRef.current ||
+        seq !== previewSeqRef.current ||
+        session !== sessionSeqRef.current
+      )
+        return;
+      setPreviewState({
+        loading: false,
+        html: null,
+        error: tr("noteTemplates.previewFailed"),
+        titleSample,
+        source: body,
+      });
     }
   }
 
@@ -1469,21 +1855,6 @@ export function TemplateManager({
 
   const listTemplates = listState.state === "ready" ? listState.data.templates : [];
   const canOpenDetail = Boolean(selectedId && detailState === "ready" && detail);
-  const titlePatternExample = useMemo(() => {
-    if (!fields.title_pattern) return "";
-    try {
-      scanTitlePattern(fields.title_pattern);
-      const parts = previewTitleForInstant(
-        fields.title_pattern,
-        "Title",
-        new Date("2026-12-30T15:05:00Z"),
-        resolvedBrowserTimeZone(),
-      );
-      return parts.title;
-    } catch {
-      return "";
-    }
-  }, [fields.title_pattern]);
   const hasUnavailable = Boolean(detail?.issues?.includes("collections_unavailable"));
   const hasInvalidProperties = Boolean(detail?.issues?.includes("properties_invalid"));
   const previewPanel = previewOpen ? (
@@ -1499,6 +1870,11 @@ export function TemplateManager({
           <Icon name="x" />
         </button>
       </div>
+      {previewState.titleSample && (
+        <p className="nt-hint nt-preview-title-sample">
+          {tr("noteTemplates.titlePreviewSample", { title: previewState.titleSample })}
+        </p>
+      )}
       {previewState.loading && (
         <p className="nt-hint" role="status">
           {tr("noteTemplates.previewLoading")}
@@ -1515,12 +1891,14 @@ export function TemplateManager({
       {previewState.html !== null && (
         <div
           className="nt-preview-rendered m3-preview"
+          onClickCapture={blockEmbeddedLinks}
+          onAuxClickCapture={blockEmbeddedLinks}
           dangerouslySetInnerHTML={{ __html: previewState.html }}
         />
       )}
       {previewState.error && (
         <pre className="nt-source" dir="ltr">
-          <bdi>{mode === "view" ? (detail?.body ?? "") : effectiveFields.body}</bdi>
+          <bdi>{previewState.source}</bdi>
         </pre>
       )}
     </section>
@@ -1533,13 +1911,24 @@ export function TemplateManager({
         <Dialog.Content
           className="nt-dialog"
           data-pane={pane}
+          data-mode={mode}
           aria-labelledby={`${baseId}-title`}
           aria-describedby={`${baseId}-description`}
           onEscapeKeyDown={handleEscapeKeyDown}
+          onFocusCapture={(e) => {
+            const target = e.target as HTMLElement | null;
+            if (
+              target &&
+              !target.closest(".nt-close-confirm") &&
+              !target.closest(".nt-dialog-close")
+            ) {
+              lastEditorFocusRef.current = target;
+            }
+          }}
           onKeyDown={(e) => {
             if (
               (e.key === "Enter" || e.key === "Escape") &&
-              (isComposing(e) || ime.composing.current)
+              (isComposing(e) || composingRef.current)
             ) {
               e.preventDefault();
               e.stopPropagation();
@@ -1586,7 +1975,7 @@ export function TemplateManager({
                   <button
                     type="button"
                     className="btn pri nt-new-btn"
-                    onClick={resetToNewForm}
+                    onClick={() => guardDestination({ kind: "new" })}
                     disabled={busy}
                   >
                     <Icon name="plus" /> {tr("noteTemplates.newTemplate")}
@@ -1626,16 +2015,7 @@ export function TemplateManager({
                           "nt-template-listitem" + (summary.id === selectedId ? " is-active" : "")
                         }
                         aria-current={summary.id === selectedId ? "true" : undefined}
-                        onClick={() => {
-                          if (dirtyRef.current && summary.id !== selectedId) {
-                            requestClose();
-                            return;
-                          }
-                          setSelectedId(summary.id);
-                          setPane("detail");
-                          setMode("view");
-                          void loadDetail(summary.id, true);
-                        }}
+                        onClick={() => guardDestination({ kind: "row", id: summary.id })}
                       >
                         <span className="nt-list-icon">
                           <ContentIcon value={summary.icon} fallback="note" />
@@ -1651,7 +2031,9 @@ export function TemplateManager({
               )}
             </aside>
             <section
-              className="nt-pane nt-detail-pane"
+              className={
+                "nt-pane nt-detail-pane" + (mode === "new" || mode === "edit" ? " is-editing" : "")
+              }
               aria-label={tr("noteTemplates.detailHeading")}
             >
               <button type="button" className="btn line nt-back" onClick={() => setPane("list")}>
@@ -1737,11 +2119,7 @@ export function TemplateManager({
                     <div>
                       <dt>{tr("noteTemplates.titlePatternLabel")}</dt>
                       <dd>
-                        {detail.title_pattern ? (
-                          <code className="nt-token">{detail.title_pattern}</code>
-                        ) : (
-                          tr("noteTemplates.noValue")
-                        )}
+                        {detail.title_pattern ? detail.title_pattern : tr("noteTemplates.noValue")}
                       </dd>
                     </div>
                     <div>
@@ -1766,10 +2144,25 @@ export function TemplateManager({
                     </div>
                   </dl>
                   <div className="nt-detail-body">
-                    <h3>{tr("noteTemplates.bodyLabel")}</h3>
-                    <pre className="nt-source" dir="ltr">
-                      <bdi>{detail.body}</bdi>
-                    </pre>
+                    <h3 id={`${baseId}-view-body-label`}>{tr("noteTemplates.bodyLabel")}</h3>
+                    <div
+                      className="nt-body-slot nt-body-slot-readonly"
+                      data-readonly="true"
+                      data-nt-field="body"
+                      role="group"
+                      aria-labelledby={`${baseId}-view-body-label`}
+                    >
+                      <ContinuousBlocks
+                        key={documentKey}
+                        documentKey={documentKey}
+                        raw={detail.body}
+                        setRaw={() => {}}
+                        api={api}
+                        readOnly
+                        notes={notes}
+                        embeddedRef={viewBlocksRef}
+                      />
+                    </div>
                   </div>
                   <div className="nt-detail-actions">
                     <button
@@ -1830,11 +2223,9 @@ export function TemplateManager({
                           aria-label={tr("noteTemplates.duplicateNameLabel")}
                           value={duplicateName}
                           onChange={(e) => setDuplicateName(e.target.value)}
-                          onCompositionStart={ime.onCompositionStart}
-                          onCompositionEnd={ime.onCompositionEnd}
                           onKeyDown={(e) => {
                             if (e.key === "Enter") {
-                              if (isComposing(e) || ime.composing.current) e.preventDefault();
+                              if (isComposing(e) || composingRef.current) e.preventDefault();
                               else {
                                 e.preventDefault();
                                 void duplicateTemplate();
@@ -1902,133 +2293,115 @@ export function TemplateManager({
                 </div>
               )}
               {(mode === "new" || mode === "edit") && (
-                <form
-                  className="nt-editor"
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (ime.composing.current) return;
-                    void saveForm();
-                  }}
-                >
-                  <div className="nt-editor-head">
-                    <h2>
-                      {mode === "new"
-                        ? tr("noteTemplates.newTemplate")
-                        : tr("noteTemplates.editTemplate")}
-                    </h2>
-                    {mode === "edit" && hasInvalidProperties && (
-                      <p className="nt-warning" role="note">
-                        <Icon name="warn" />{" "}
-                        <span>{tr("noteTemplates.propertiesInvalidHint")}</span>
-                      </p>
-                    )}
-                    {mode === "edit" && hasUnavailable && (
-                      <p className="nt-warning" role="note">
-                        <Icon name="warn" />{" "}
-                        <span>{tr("noteTemplates.collectionsUnavailableWarning")}</span>
-                      </p>
-                    )}
-                    {mode === "edit" && repairRemoveUnavailable && hasUnavailable && (
-                      <p className="nt-hint">{tr("noteTemplates.fixedRemoveUnavailable")}</p>
-                    )}
-                  </div>
-                  <TemplateFieldsEditor
-                    fields={fields}
-                    onFieldsChange={updateFields}
-                    bodyTouched={bodyTouched}
-                    onBodyTouchedChange={setBodyTouched}
-                    originalBody={baselineBodyRef.current}
-                    definitions={definitions}
-                    definitionsLoading={definitionsLoading}
-                    definitionsError={definitionsError}
-                    collectionsClient={collectionsClient}
-                    workspaceKey={workspaceKey}
-                    readOnly={!canManageEffective}
-                    fieldErrors={formErrors}
-                  />
-                  {staleState && (
-                    <div className="nt-stale-panel" role="alert">
-                      <strong>{tr("noteTemplates.staleTitle")}</strong>
-                      <p>{tr("noteTemplates.staleDescription")}</p>
-                      <div className="nt-confirm-actions">
-                        <button
-                          type="button"
-                          className="btn line nt-reload-btn"
-                          disabled={busy}
-                          onClick={() => {
-                            if (selectedId) void loadDetail(selectedId, true);
-                          }}
-                        >
-                          {tr("noteTemplates.reloadTemplate")}
-                        </button>
-                        <button
-                          type="button"
-                          className="btn pri nt-save-as-new-btn"
-                          disabled={busy || !canCreateRoot}
-                          onClick={() => {
-                            const keep = cloneFields(fields);
-                            baselineBodyRef.current = "";
-                            setBodyTouched(true);
-                            setFields(keep);
-                            baselineBodyRef.current = keep.body;
-                            setBaselineKey(fieldsKey(keep));
-                            setStaleState(null);
-                            setFormError(null);
-                            setMode("new");
-                            pendingRequestRef.current = null;
-                          }}
-                        >
-                          {tr("noteTemplates.saveAsNew")}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {formError && (
-                    <div className="nt-inline-error nt-form-error" role="alert">
-                      <span>{formError}</span>
-                      {ambiguousError && (
-                        <span className="nt-hint">{tr("noteTemplates.ambiguousRetryHint")}</span>
+                <section className="nt-editor">
+                  <div className="nt-editor-scroll">
+                    <div className="nt-editor-head">
+                      <h2>
+                        {mode === "new"
+                          ? tr("noteTemplates.newTemplate")
+                          : tr("noteTemplates.editTemplate")}
+                      </h2>
+                      {mode === "edit" && hasInvalidProperties && (
+                        <p className="nt-warning" role="note">
+                          <Icon name="warn" />{" "}
+                          <span>{tr("noteTemplates.propertiesInvalidHint")}</span>
+                        </p>
+                      )}
+                      {mode === "edit" && hasUnavailable && (
+                        <p className="nt-warning" role="note">
+                          <Icon name="warn" />{" "}
+                          <span>{tr("noteTemplates.collectionsUnavailableWarning")}</span>
+                        </p>
+                      )}
+                      {mode === "edit" && repairRemoveUnavailable && hasUnavailable && (
+                        <p className="nt-hint">{tr("noteTemplates.fixedRemoveUnavailable")}</p>
                       )}
                     </div>
-                  )}
-                  {hasUnavailable && canManageEffective && (
-                    <p className="nt-hint">{tr("noteTemplates.collectionsUnavailableWarning")}</p>
-                  )}
-                  {titlePatternExample && (
-                    <p className="nt-hint">
-                      {tr("noteTemplates.titlePreviewSample", { title: titlePatternExample })}
-                    </p>
-                  )}
-                  {previewPanel}
+                    <TemplateFieldsEditor
+                      fields={fields}
+                      onPatch={patchFields}
+                      bodyMode="edit"
+                      onBodyChange={updateBody}
+                      documentKey={documentKey}
+                      blocksRef={blocksRef}
+                      slashHostRef={slashHostRef}
+                      api={api}
+                      notes={notes}
+                      composingRef={composingRef}
+                      definitions={definitions}
+                      definitionsLoading={definitionsLoading}
+                      definitionsError={definitionsError}
+                      collectionsClient={collectionsClient}
+                      workspaceKey={workspaceKey}
+                      readOnly={!canManageEffective || busy}
+                      fieldErrors={formErrors}
+                    />
+                    {staleState && (
+                      <div className="nt-stale-panel" role="alert">
+                        <strong>{tr("noteTemplates.staleTitle")}</strong>
+                        <p>{tr("noteTemplates.staleDescription")}</p>
+                        <div className="nt-confirm-actions">
+                          <button
+                            type="button"
+                            className="btn line nt-reload-btn"
+                            disabled={busy}
+                            onClick={() => {
+                              if (selectedId) void loadDetail(selectedId, true);
+                            }}
+                          >
+                            {tr("noteTemplates.reloadTemplate")}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn pri nt-save-as-new-btn"
+                            disabled={busy || !canCreateRoot}
+                            onClick={() => {
+                              scheduleWhenCompositionIdle(composingRef, settlingRef, () => {
+                                const snapshot = readFieldsSnapshot();
+                                if (!snapshot) return;
+                                const keep = cloneFields(snapshot);
+                                pendingRequestRef.current = null;
+                                resetPreviewState();
+                                advanceSession();
+                                fieldsRef.current = keep;
+                                setFieldsState(keep);
+                                baselineBodyRef.current = keep.body;
+                                baselineKeyRef.current = fieldsKey(newEmptyFields());
+                                setBaselineKeyState(baselineKeyRef.current);
+                                setFormErrors({});
+                                setStaleState(null);
+                                setFormError(null);
+                                setAmbiguousError(false);
+                                setCloseConfirm(false);
+                                setPendingDestination(null);
+                                setMode("new");
+                              });
+                            }}
+                          >
+                            {tr("noteTemplates.saveAsNew")}
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {formError && (
+                      <div className="nt-inline-error nt-form-error" role="alert">
+                        <span>{formError}</span>
+                        {ambiguousError && (
+                          <span className="nt-hint">{tr("noteTemplates.ambiguousRetryHint")}</span>
+                        )}
+                      </div>
+                    )}
+                    {hasUnavailable && canManageEffective && (
+                      <p className="nt-hint">{tr("noteTemplates.collectionsUnavailableWarning")}</p>
+                    )}
+                    {previewPanel}
+                  </div>
                   <div className="nt-form-actions">
                     <button
                       type="button"
                       className="btn line nt-cancel-btn"
                       disabled={busy}
-                      onClick={() => {
-                        if (mode === "new") {
-                          if (canCloseNow()) {
-                            setMode("view");
-                            setFormError(null);
-                            setStaleState(null);
-                            if (detail) {
-                              const next = detailToFields(detail);
-                              setFields(next);
-                              baselineBodyRef.current = detail.body;
-                              setBodyTouched(false);
-                              setBaselineKey(fieldsKey(next));
-                            } else {
-                              setFields(newEmptyFields());
-                              baselineBodyRef.current = "";
-                              setBodyTouched(false);
-                              setBaselineKey(fieldsKey(newEmptyFields()));
-                              setPane("list");
-                            }
-                          }
-                        } else {
-                          if (canCloseNow()) startEdit();
-                        }
-                      }}
+                      onClick={() => guardDestination({ kind: "cancel" })}
                     >
                       {tr("noteTemplates.cancel")}
                     </button>
@@ -2053,16 +2426,20 @@ export function TemplateManager({
                       </button>
                     )}
                     <button
-                      type="submit"
+                      type="button"
                       className="btn pri nt-save-btn"
                       disabled={busy || !canManageEffective}
+                      onClick={() => void saveForm()}
                     >
                       {busy ? tr("noteTemplates.saveBusy") : tr("noteTemplates.save")}
                     </button>
                   </div>
-                </form>
+                </section>
               )}
               {mode === "view" && previewPanel}
+              <div className="nt-slash-host-wrap rich-segment">
+                <div ref={slashHostRef} className="milkdown nt-slash-host" />
+              </div>
             </section>
           </div>
           {closeConfirm && (
@@ -2073,19 +2450,22 @@ export function TemplateManager({
             >
               <p>{tr("noteTemplates.discardConfirm")}</p>
               <div className="nt-confirm-actions">
-                <button type="button" className="btn line" onClick={() => setCloseConfirm(false)}>
+                <button type="button" className="btn line" onClick={keepEditing}>
                   {tr("noteTemplates.keepEditing")}
                 </button>
                 <button
                   type="button"
                   className="btn danger nt-discard-close"
                   onClick={() => {
+                    const destination = pendingDestination ?? { kind: "close" as const };
                     setCloseConfirm(false);
-                    pendingRequestRef.current = null;
-                    onOpenChange(false);
+                    setPendingDestination(null);
+                    executeDestination(destination);
                   }}
                 >
-                  {tr("noteTemplates.discardAndClose")}
+                  {pendingDestination && pendingDestination.kind !== "close"
+                    ? tr("noteTemplates.discardAndContinue")
+                    : tr("noteTemplates.discardAndClose")}
                 </button>
               </div>
             </div>
@@ -2105,6 +2485,7 @@ export function SaveTemplateDialog({
   client,
   propertiesClient,
   collectionsClient,
+  api,
   workspaceKey,
   canManage,
   seedCollections,
@@ -2118,6 +2499,7 @@ export function SaveTemplateDialog({
   client: NoteTemplatesPort;
   propertiesClient: PropertiesPort;
   collectionsClient: CollectionsPort;
+  api: WikiClient;
   workspaceKey: string;
   canManage: boolean;
   seedCollections?: ReadonlyMap<string, string>;
@@ -2127,17 +2509,23 @@ export function SaveTemplateDialog({
 }) {
   const tr = useTranslate();
   const baseId = useId();
-  const ime = useIme();
+  const { composingRef, settlingRef } = useDialogComposition(open);
   const [fields, setFields] = useState<NoteTemplateFields>(() => newEmptyFields());
   const [baselineKey, setBaselineKey] = useState("");
   const [originalBody, setOriginalBody] = useState("");
-  const [bodyTouched, setBodyTouched] = useState(false);
   const [formErrors, setFormErrors] = useState<Partial<Record<string, string>>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [ambiguous, setAmbiguous] = useState(false);
   const [busy, setBusy] = useState(false);
   const busyRef = useRef(false);
   const pendingRef = useRef<PendingRequestState | null>(null);
+  const bodyPreviewAbortRef = useRef<AbortController | null>(null);
+  const bodyPreviewSeqRef = useRef(0);
+  const [bodyPreview, setBodyPreview] = useState<{
+    loading: boolean;
+    html: string | null;
+    error: string | null;
+  }>({ loading: false, html: null, error: null });
   const [disclosureAck, setDisclosureAck] = useState(false);
   const [photoAck, setPhotoAck] = useState(false);
   const [definitions, setDefinitions] = useState<PropertyDefinition[]>([]);
@@ -2155,6 +2543,7 @@ export function SaveTemplateDialog({
     aliveRef.current = true;
     return () => {
       aliveRef.current = false;
+      bodyPreviewAbortRef.current?.abort();
     };
   }, []);
 
@@ -2164,7 +2553,6 @@ export function SaveTemplateDialog({
     const next = cloneFields(draft.fields);
     setFields(next);
     setOriginalBody(draft.fields.body);
-    setBodyTouched(false);
     setBaselineKey(fieldsKey(next));
     setFormErrors({});
     setFormError(null);
@@ -2193,6 +2581,44 @@ export function SaveTemplateDialog({
   }, [open, draft, propertiesClient, workspaceKey, tr]);
 
   useEffect(() => {
+    bodyPreviewAbortRef.current?.abort();
+    bodyPreviewAbortRef.current = null;
+    bodyPreviewSeqRef.current += 1;
+    if (!open || !draft) {
+      setBodyPreview({ loading: false, html: null, error: null });
+      return;
+    }
+    const seq = bodyPreviewSeqRef.current;
+    const ctrl = new AbortController();
+    bodyPreviewAbortRef.current = ctrl;
+    setBodyPreview({ loading: true, html: null, error: null });
+    void api<{ html: string }>("/preview", {
+      method: "POST",
+      body: { body: draft.fields.body },
+      signal: ctrl.signal,
+    })
+      .then((res) => {
+        if (ctrl.signal.aborted || !aliveRef.current || seq !== bodyPreviewSeqRef.current) return;
+        if (!res || typeof res.html !== "string") {
+          setBodyPreview({
+            loading: false,
+            html: null,
+            error: tr("noteTemplates.previewFailed"),
+          });
+          return;
+        }
+        setBodyPreview({ loading: false, html: res.html, error: null });
+      })
+      .catch(() => {
+        if (ctrl.signal.aborted || !aliveRef.current || seq !== bodyPreviewSeqRef.current) return;
+        setBodyPreview({ loading: false, html: null, error: tr("noteTemplates.previewFailed") });
+      });
+    return () => {
+      ctrl.abort();
+    };
+  }, [open, draft, api, tr]);
+
+  useEffect(() => {
     if (open) {
       wasOpenRef.current = true;
       return;
@@ -2206,35 +2632,50 @@ export function SaveTemplateDialog({
     }
   }, [open]);
 
-  const effectiveFields = useMemo(
-    () => (bodyTouched ? fields : { ...fields, body: originalBody }),
-    [bodyTouched, fields, originalBody],
-  );
-  const dirty = fieldsKey(effectiveFields) !== baselineKey;
+  const dirty = fieldsKey(fields) !== baselineKey;
 
   function handleOpenChange(next: boolean) {
-    if (next) onOpenChange(true);
-    else {
+    if (next) {
+      onOpenChange(true);
+      return;
+    }
+    scheduleWhenCompositionIdle(composingRef, settlingRef, () => {
+      if (!open) return;
       pendingRef.current = null;
       onOpenChange(false);
-    }
+    });
+  }
+
+  function patchSaveFields(partial: Partial<NoteTemplateFields>) {
+    setFields((prev) => ({
+      ...prev,
+      ...partial,
+      properties: partial.properties ? { ...partial.properties } : { ...prev.properties },
+      collection_ids: partial.collection_ids
+        ? [...partial.collection_ids]
+        : [...prev.collection_ids],
+    }));
+    setFormError(null);
+    setAmbiguous(false);
   }
 
   async function save() {
+    if (!draft || busyRef.current) return;
+    if (!(await waitForCompositionIdle(composingRef, settlingRef))) return;
     if (!draft || busyRef.current) return;
     if (!canManage) {
       setFormError(tr("noteTemplates.errors.template_forbidden"));
       return;
     }
     const coverOmitted = draft.coverOmitted;
-    const requiresPhotoAck = coverOmitted && effectiveFields.cover === "";
+    const requiresPhotoAck = coverOmitted && fields.cover === "";
     if (!disclosureAck || (requiresPhotoAck && !photoAck)) {
       setFormError(tr("noteTemplates.saveAsRequireAck"));
       return;
     }
     let canonical: NoteTemplateFields;
     try {
-      canonical = validateTemplateFields(effectiveFields, definitions);
+      canonical = validateTemplateFields({ ...fields, body: originalBody }, definitions);
     } catch (error) {
       setFormError(templateErrorText(error, tr));
       return;
@@ -2279,7 +2720,7 @@ export function SaveTemplateDialog({
     }
   }
 
-  const requiresPhotoAck = Boolean(draft?.coverOmitted && effectiveFields.cover === "");
+  const requiresPhotoAck = Boolean(draft?.coverOmitted && fields.cover === "");
 
   return (
     <Dialog.Root open={open} onOpenChange={handleOpenChange}>
@@ -2291,12 +2732,13 @@ export function SaveTemplateDialog({
           aria-labelledby={`${baseId}-title`}
           aria-describedby={`${baseId}-description`}
           onEscapeKeyDown={(e) => {
-            if (isComposing(e as never) || ime.composing.current) e.preventDefault();
+            if (e.defaultPrevented) return;
+            if (isComposing(e as never) || composingRef.current) e.preventDefault();
           }}
           onKeyDown={(e) => {
             if (
               (e.key === "Enter" || e.key === "Escape") &&
-              (isComposing(e) || ime.composing.current)
+              (isComposing(e) || composingRef.current)
             ) {
               e.preventDefault();
               e.stopPropagation();
@@ -2330,10 +2772,12 @@ export function SaveTemplateDialog({
               type="button"
               className="btn icon nt-dialog-close"
               aria-label={tr("noteTemplates.close")}
-              onClick={() => {
-                pendingRef.current = null;
-                onOpenChange(false);
-              }}
+              onClick={() =>
+                scheduleWhenCompositionIdle(composingRef, settlingRef, () => {
+                  pendingRef.current = null;
+                  onOpenChange(false);
+                })
+              }
               disabled={busy}
             >
               <Icon name="x" />
@@ -2372,14 +2816,13 @@ export function SaveTemplateDialog({
               )}
               <TemplateFieldsEditor
                 fields={fields}
-                onFieldsChange={(next) => {
-                  setFields(next);
-                  setFormError(null);
-                  setAmbiguous(false);
-                }}
-                bodyTouched={bodyTouched}
-                onBodyTouchedChange={setBodyTouched}
-                originalBody={originalBody}
+                onPatch={patchSaveFields}
+                bodyMode="preview"
+                bodyPreview={bodyPreview}
+                documentKey={`template-saveas/${workspaceKey}/${draft?.sourceId ?? "draft"}`}
+                api={api}
+                notes={[]}
+                composingRef={composingRef}
                 definitions={definitions}
                 definitionsLoading={definitionsLoading}
                 definitionsError={definitionsError}
@@ -2406,10 +2849,12 @@ export function SaveTemplateDialog({
               type="button"
               className="btn line nt-cancel-btn"
               disabled={busy}
-              onClick={() => {
-                pendingRef.current = null;
-                onOpenChange(false);
-              }}
+              onClick={() =>
+                scheduleWhenCompositionIdle(composingRef, settlingRef, () => {
+                  pendingRef.current = null;
+                  onOpenChange(false);
+                })
+              }
             >
               {tr("noteTemplates.cancel")}
             </button>
@@ -2456,7 +2901,7 @@ export function TemplateTitleDialog({
 }) {
   const tr = useTranslate();
   const baseId = useId();
-  const ime = useIme();
+  const { composingRef, settlingRef } = useDialogComposition(open);
   const [title, setTitle] = useState("");
   const timezone = useMemo(() => resolvedBrowserTimeZone(), []);
   const preview = useMemo(() => {
@@ -2482,8 +2927,23 @@ export function TemplateTitleDialog({
     setTitle("");
   }, [open]);
 
+  function closeDialog() {
+    scheduleWhenCompositionIdle(composingRef, settlingRef, () => {
+      if (busy) return;
+      onOpenChange(false);
+    });
+  }
+
+  function handleOpenChange(next: boolean) {
+    if (next) {
+      onOpenChange(true);
+      return;
+    }
+    closeDialog();
+  }
+
   return (
-    <Dialog.Root open={open} onOpenChange={onOpenChange}>
+    <Dialog.Root open={open} onOpenChange={handleOpenChange}>
       <Dialog.Portal>
         <Dialog.Overlay className="nt-overlay" />
         <Dialog.Content
@@ -2492,12 +2952,13 @@ export function TemplateTitleDialog({
           aria-labelledby={`${baseId}-title`}
           aria-describedby={`${baseId}-description`}
           onEscapeKeyDown={(e) => {
-            if (isComposing(e as never) || ime.composing.current) e.preventDefault();
+            if (e.defaultPrevented) return;
+            if (isComposing(e as never) || composingRef.current) e.preventDefault();
           }}
           onKeyDown={(e) => {
             if (
               (e.key === "Enter" || e.key === "Escape") &&
-              (isComposing(e) || ime.composing.current)
+              (isComposing(e) || composingRef.current)
             ) {
               e.preventDefault();
               e.stopPropagation();
@@ -2527,7 +2988,7 @@ export function TemplateTitleDialog({
               type="button"
               className="btn icon nt-dialog-close"
               aria-label={tr("noteTemplates.close")}
-              onClick={() => onOpenChange(false)}
+              onClick={closeDialog}
               disabled={busy}
             >
               <Icon name="x" />
@@ -2537,7 +2998,7 @@ export function TemplateTitleDialog({
             className="nt-title-form"
             onSubmit={(e) => {
               e.preventDefault();
-              if (busy || ime.composing.current) return;
+              if (busy || composingRef.current) return;
               onApply(title, timezone);
             }}
           >
@@ -2551,10 +3012,8 @@ export function TemplateTitleDialog({
                 value={title}
                 readOnly={busy}
                 onChange={(e) => setTitle(e.target.value)}
-                onCompositionStart={ime.onCompositionStart}
-                onCompositionEnd={ime.onCompositionEnd}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && (isComposing(e) || ime.composing.current)) {
+                  if (e.key === "Enter" && (isComposing(e) || composingRef.current)) {
                     e.preventDefault();
                   }
                 }}
@@ -2579,7 +3038,7 @@ export function TemplateTitleDialog({
               <button
                 type="button"
                 className="btn line nt-cancel-btn"
-                onClick={() => onOpenChange(false)}
+                onClick={closeDialog}
                 disabled={busy}
               >
                 {tr("noteTemplates.cancel")}
@@ -2589,7 +3048,11 @@ export function TemplateTitleDialog({
                   type="button"
                   className="btn line nt-retry-btn"
                   disabled={busy}
-                  onClick={onRetry}
+                  onClick={() =>
+                    scheduleWhenCompositionIdle(composingRef, settlingRef, () => {
+                      if (!busy) onRetry();
+                    })
+                  }
                 >
                   {tr("noteTemplates.retryApply")}
                 </button>

@@ -74,6 +74,121 @@ function fingerprintOf(method, path, target, body) {
   return canonicalJson({ method, path, target, body: cleaned });
 }
 
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+function renderPreviewInline(value) {
+  const pattern = /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g;
+  const text = String(value);
+  let html = "";
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    html += escapeHtml(text.slice(last, match.index));
+    const target = match[1];
+    const label = match[2] || target;
+    const href = target.startsWith("id:")
+      ? `/?workspace=w&note=${encodeURIComponent(target.slice(3))}`
+      : `/?title=${encodeURIComponent(target)}`;
+    html += `<a href="${escapeHtml(href)}">${escapeHtml(label)}</a>`;
+    last = match.index + match[0].length;
+  }
+  html += escapeHtml(text.slice(last));
+  return html;
+}
+
+function renderPreviewHtml(value) {
+  const source = String(value ?? "").replace(/^\ufeff/, "");
+  const lines = source.split(/\r\n?|\n/);
+  const html = [];
+  let paragraph = [];
+  let listItems = [];
+  let listTag = "";
+  let inCode = false;
+  let codeLines = [];
+
+  const flushParagraph = () => {
+    if (!paragraph.length) return;
+    html.push(`<p>${paragraph.map(renderPreviewInline).join("<br>")}</p>`);
+    paragraph = [];
+  };
+  const flushList = () => {
+    if (!listItems.length) return;
+    html.push(
+      `<${listTag}>${listItems.map((item) => `<li>${renderPreviewInline(item)}</li>`).join("")}</${listTag}>`,
+    );
+    listItems = [];
+    listTag = "";
+  };
+  const flushBlocks = () => {
+    flushParagraph();
+    flushList();
+  };
+
+  for (const line of lines) {
+    if (inCode) {
+      if (/^\s*```/.test(line)) {
+        html.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+        inCode = false;
+        codeLines = [];
+      } else {
+        codeLines.push(line);
+      }
+      continue;
+    }
+    if (/^\s*```/.test(line)) {
+      flushBlocks();
+      inCode = true;
+      codeLines = [];
+      continue;
+    }
+    if (!line.trim()) {
+      flushBlocks();
+      continue;
+    }
+    const heading = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (heading) {
+      flushBlocks();
+      const level = heading[1].length;
+      html.push(`<h${level}>${renderPreviewInline(heading[2].trim())}</h${level}>`);
+      continue;
+    }
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      flushBlocks();
+      html.push("<hr>");
+      continue;
+    }
+    const quote = /^\s*>\s?(.*)$/.exec(line);
+    if (quote) {
+      flushBlocks();
+      html.push(`<blockquote><p>${renderPreviewInline(quote[1])}</p></blockquote>`);
+      continue;
+    }
+    const list = /^\s*([-*+]|\d+\.)\s+(.*)$/.exec(line);
+    if (list) {
+      flushParagraph();
+      const nextTag = /^\d/.test(list[1]) ? "ol" : "ul";
+      if (listTag && listTag !== nextTag) flushList();
+      listTag = nextTag;
+      let item = list[2];
+      const task = /^\[([ xX]?)\]\s+(.*)$/.exec(item);
+      if (task) item = `${task[1].trim() ? "☑" : "☐"} ${task[2]}`;
+      listItems.push(item);
+      continue;
+    }
+    flushList();
+    paragraph.push(line.trim());
+  }
+  if (inCode) html.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+  flushBlocks();
+  return html.join("");
+}
+
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 function parsePattern(pattern) {
@@ -150,6 +265,7 @@ function createTemplatesFixture(base, options = {}) {
   const templateWrites = [];
   const applyWrites = [];
   const previewRequests = [];
+  const previewBlockRequests = [];
   const templates = new Map();
   const receipts = new Map();
   const appliedNotes = [];
@@ -332,12 +448,26 @@ function createTemplatesFixture(base, options = {}) {
     }
     if (path === "/api/preview" && method === "POST") {
       previewRequests.push(clone(body));
-      const source = String(body?.body ?? "");
-      const escaped = source
-        .replaceAll("&", "&amp;")
-        .replaceAll("<", "&lt;")
-        .replaceAll(">", "&gt;");
-      return route.fulfill({ json: { html: `<pre><code>${escaped}</code></pre>` } });
+      return route.fulfill({ json: { html: renderPreviewHtml(body?.body ?? "") } });
+    }
+    if (path === "/api/preview-blocks" && method === "POST") {
+      previewBlockRequests.push(clone(body));
+      const blocks = Array.isArray(body?.blocks) ? body.blocks : [];
+      const html = blocks.map((block) => {
+        const source = String(block ?? "");
+        const escaped = source
+          .replaceAll("&", "&amp;")
+          .replaceAll("<", "&lt;")
+          .replaceAll(">", "&gt;");
+        if (source.includes("[[")) {
+          const titleMatch = /\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/.exec(source);
+          const title = titleMatch?.[2] || titleMatch?.[1] || "linked";
+          return `<p><a href="/?title=${encodeURIComponent(title)}">${escaped}</a></p>`;
+        }
+        if (source.includes("[!")) return `<div class="callout"><p>${escaped}</p></div>`;
+        return `<pre>${escaped}</pre>`;
+      });
+      return route.fulfill({ json: { html } });
     }
     if (path === "/api/plugins/installed" && options.plugins) {
       return route.fulfill({ json: clone(options.plugins) });
@@ -547,6 +677,7 @@ function createTemplatesFixture(base, options = {}) {
     templateWrites,
     applyWrites,
     previewRequests,
+    previewBlockRequests,
     appliedNotes,
     heldReleasers,
     listeners,
@@ -811,6 +942,161 @@ async function assertPreviewAboveActions(page, width, label) {
   }
 }
 
+const slashMenuOpen = '.nt-dialog .milkdown-slash-menu[data-show="true"]';
+
+async function editorLocator(page) {
+  return page.locator('.nt-editor [data-nt-field="body"] .milkdown .editor').first();
+}
+
+async function waitSlashMenu(page) {
+  await page.locator(`${slashMenuOpen} .block-command-option`).first().waitFor({ state: "visible" });
+}
+
+async function clickSlashItem(page, pattern) {
+  const option = page
+    .locator(`${slashMenuOpen} .block-command-option`)
+    .filter({ hasText: pattern })
+    .first();
+  await option.waitFor({ state: "visible" });
+  await option.click();
+  await page.locator(slashMenuOpen).waitFor({ state: "hidden" }).catch(() => {});
+}
+
+async function openSlash(page, pattern = null) {
+  const editor = await editorLocator(page);
+  const focused = await page.evaluate(() =>
+    Boolean(document.activeElement?.closest('.nt-editor [data-nt-field="body"] .milkdown .editor')),
+  );
+  if (!focused) await editor.click();
+  if (pattern) await page.keyboard.type(pattern);
+  else await page.keyboard.type("/");
+  await waitSlashMenu(page);
+}
+
+async function captureWorkspaceFlusher(page) {
+  await waitForCondition(
+    () =>
+      page.evaluate(
+        () =>
+          typeof window.wikiFlushBlock === "function" &&
+          Boolean(document.getElementById("blocks")) &&
+          document.querySelectorAll("#blocks").length === 1,
+      ),
+    "workspace flusher and single #blocks ready",
+  );
+  await page.evaluate(() => {
+    window.__ntFlusher = window.wikiFlushBlock;
+    window.__ntWorkspaceBlock = document.getElementById("blocks");
+  });
+}
+
+async function assertWorkspaceFlusherIntact(page, label) {
+  const state = await page.evaluate(() => ({
+    sameFlusher: window.wikiFlushBlock === window.__ntFlusher,
+    sameBlock: document.getElementById("blocks") === window.__ntWorkspaceBlock,
+    blocks: document.querySelectorAll("#blocks").length,
+    dialogBlocks: document.querySelectorAll(".nt-dialog #blocks").length,
+    workspaceConnected: Boolean(window.__ntWorkspaceBlock?.isConnected),
+  }));
+  assert.equal(state.sameFlusher, true, `${label}: workspace wikiFlushBlock identity preserved`);
+  assert.equal(state.sameBlock, true, `${label}: workspace #blocks identity preserved`);
+  assert.equal(state.blocks, 1, `${label}: exactly one #blocks in the document`);
+  assert.equal(state.dialogBlocks, 0, `${label}: embedded dialog must not render #blocks`);
+  assert.equal(state.workspaceConnected, true, `${label}: workspace canvas remains mounted`);
+}
+
+async function assertManagerLayout(page, width, label) {
+  const result = await page.evaluate(() => {
+    const dialog = document.querySelector(".nt-dialog");
+    const scroll = document.querySelector(".nt-editor-scroll");
+    const actions = document.querySelector(".nt-editor .nt-form-actions");
+    const slot = document.querySelector(".nt-dialog .nt-body-slot");
+    const rect = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { top: r.top, left: r.left, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+    };
+    return {
+      innerWidth,
+      innerHeight,
+      docWidth: document.documentElement.scrollWidth,
+      dialog: rect(dialog),
+      scroll: scroll
+        ? {
+            rect: rect(scroll),
+            scrollWidth: scroll.scrollWidth,
+            clientWidth: scroll.clientWidth,
+            scrollHeight: scroll.scrollHeight,
+            clientHeight: scroll.clientHeight,
+          }
+        : null,
+      actions: rect(actions),
+      slot: rect(slot),
+    };
+  });
+  assert.ok(result.dialog, `${label}: dialog present`);
+  assert.ok(result.dialog.left >= -1 && result.dialog.top >= -1, `${label}: dialog inside viewport top-left`);
+  assert.ok(
+    result.dialog.right <= result.innerWidth + 1 && result.dialog.bottom <= result.innerHeight + 1,
+    `${label}: dialog inside viewport bottom-right`,
+  );
+  assert.ok(result.docWidth <= result.innerWidth + 1, `${label}: no document horizontal overflow`);
+  assert.ok(result.scroll && result.scroll.rect.height > 0, `${label}: editor scroll region visible`);
+  assert.ok(
+    result.scroll.scrollWidth <= result.scroll.clientWidth + 1,
+    `${label}: editor scroll region has no horizontal overflow`,
+  );
+  assert.ok(result.actions && result.actions.height >= 43.5, `${label}: footer actions visible`);
+  assert.ok(
+    result.actions.bottom <= result.dialog.bottom + 1 &&
+      result.actions.top >= result.dialog.top - 1,
+    `${label}: footer actions docked inside dialog`,
+  );
+  assert.ok(result.slot && result.slot.height >= (width === 390 ? 208 : 278), `${label}: canvas min height`);
+}
+
+async function assertSlashMenuInBoundary(page, label) {
+  const result = await page.evaluate(() => {
+    const menu = document.querySelector(".nt-dialog .milkdown-slash-menu[data-show='true']");
+    const boundary = document.querySelector(".nt-editor-scroll");
+    if (!menu || !boundary) return null;
+    const mr = menu.getBoundingClientRect();
+    const br = boundary.getBoundingClientRect();
+    const options = [...menu.querySelectorAll(".block-command-option")].filter(
+      (node) => node.getClientRects().length > 0,
+    );
+    const hits = options.map((option) => {
+      const r = option.getBoundingClientRect();
+      const x = Math.max(0, Math.min(innerWidth - 1, r.left + r.width / 2));
+      const y = Math.max(0, Math.min(innerHeight - 1, r.top + r.height / 2));
+      const hit = document.elementFromPoint(x, y);
+      return {
+        text: option.textContent?.trim() || "",
+        clickable: Boolean(hit && menu.contains(hit)),
+        inside: r.top >= br.top - 1 && r.bottom <= br.bottom + 1 && r.left >= br.left - 1 && r.right <= br.right + 1,
+      };
+    });
+    return {
+      menu: { top: mr.top, left: mr.left, right: mr.right, bottom: mr.bottom },
+      boundary: { top: br.top, left: br.left, right: br.right, bottom: br.bottom },
+      hits,
+    };
+  });
+  assert.ok(result, `${label}: slash menu and scroll boundary present`);
+  assert.ok(
+    result.menu.top >= result.boundary.top - 1 &&
+      result.menu.bottom <= result.boundary.bottom + 1 &&
+      result.menu.left >= result.boundary.left - 1 &&
+      result.menu.right <= result.boundary.right + 1,
+    `${label}: slash menu stays within the scrolling detail region ${JSON.stringify(result.menu)} vs ${JSON.stringify(result.boundary)}`,
+  );
+  assert.ok(result.hits.length > 0, `${label}: slash options rendered`);
+  assert.ok(
+    result.hits.some((hit) => hit.clickable && hit.inside),
+    `${label}: at least one visible slash option is hit-testable inside the boundary`,
+  );
+}
+
 const label = (lang, key) => {
   const map = {
     en: {
@@ -832,6 +1118,7 @@ const label = (lang, key) => {
       existing: "Existing pages stay unchanged.",
       discard: "Discard changes and close",
       keepEditing: "Keep editing",
+      discardContinue: "Discard changes and continue",
       reload: "Reload template",
       saveAsNew: "Save as new template",
       copy: "copy",
@@ -842,6 +1129,14 @@ const label = (lang, key) => {
       viewerBrowse: "Browse templates",
       viewerNote: "Viewers can browse templates",
       pageMenu: "Page menu",
+      heading1: "Heading 1",
+      taskList: "Task list",
+      table: "Table",
+      quote: "Quote",
+      code: "Code block",
+      divider: "Divider",
+      bulletList: "Bullet list",
+      orderedList: "Ordered list",
     },
     ko: {
       menu: "템플릿에서 새 페이지",
@@ -862,6 +1157,7 @@ const label = (lang, key) => {
       existing: "기존 페이지는 변경되지 않습니다.",
       discard: "변경 사항을 버리고 닫기",
       keepEditing: "계속 편집",
+      discardContinue: "변경 사항을 버리고 계속",
       reload: "템플릿 다시 불러오기",
       saveAsNew: "새 템플릿으로 저장",
       copy: "복사본",
@@ -872,6 +1168,14 @@ const label = (lang, key) => {
       viewerBrowse: "템플릿 둘러보기",
       viewerNote: "뷰어는 템플릿을 둘러볼 수 있지만",
       pageMenu: "문서 메뉴",
+      heading1: "제목 1",
+      taskList: "할 일 목록",
+      table: "표",
+      quote: "인용",
+      code: "코드 블록",
+      divider: "구분선",
+      bulletList: "글머리 목록",
+      orderedList: "번호 목록",
     },
   };
   return map[lang][key];
@@ -1099,8 +1403,30 @@ async function main() {
       ]) {
         await withPage(
           browser,
-          { width, lang, theme },
-          async ({ page, templates }) => {
+          {
+            width,
+            lang,
+            theme,
+            templateOptions: {
+              afterCreate: (templates) => {
+                templates.addTemplate("tpl-long", {
+                  name: "Long template",
+                  description: "Tall body for scroll checks",
+                  title_pattern: "",
+                  body: Array.from(
+                    { length: 40 },
+                    (_, index) => `Paragraph ${String(index + 1).padStart(2, "0")} scroll target text.`,
+                  ).join("\n\n"),
+                  icon: "",
+                  cover: "",
+                  properties: {},
+                  collection_ids: [],
+                });
+              },
+            },
+          },
+          async ({ page, templates, base }) => {
+            await captureWorkspaceFlusher(page);
             const trigger = await openTemplateMenu(page, width);
             await page.locator(".nt-menu-manage").click();
             await page.locator(".nt-dialog").waitFor();
@@ -1115,8 +1441,6 @@ async function main() {
             await page.locator('[data-nt-field="name"]').fill("Template New");
             await page.locator('[data-nt-field="description"]').fill("Description text");
             await page.locator('[data-nt-field="title_pattern"]').fill("{{date}} {{title}}");
-            const bodyText = "## Section\r\n\r\n- [ ] task\n";
-            await page.locator('[data-nt-field="body"]').fill(bodyText);
             await page.locator('[data-nt-field="icon"]').fill("i:spark");
             await page.locator(".nt-cover-option").filter({ hasText: /Ocean|오션|바다/i }).first().click().catch(async () => {
               await page.locator(".nt-cover-option").nth(3).click();
@@ -1124,10 +1448,83 @@ async function main() {
             await page.locator(".nt-add-property").click();
             await page.locator(".nt-property-menu-item").filter({ hasText: /Done|완료/ }).first().click();
             await page.locator(".nt-collection-option").filter({ hasText: "Roadmap" }).click();
-            await page.locator(".nt-preview-btn").click();
+            await assertWorkspaceFlusherIntact(page, `manager dialog ${lang} ${theme}`);
+            await assertManagerLayout(page, width, `manager create ${lang} ${theme}`);
+
+            const editor = await editorLocator(page);
+            await editor.waitFor();
+            await editor.click();
+            await page.keyboard.type("/");
+            await waitSlashMenu(page);
+            await assertSlashMenuInBoundary(page, `slash menu initial ${lang} ${theme}`);
+            if (width === 390) {
+              await assertTouchTargets(
+                page,
+                ".nt-dialog",
+                [".block-command-option"],
+                `slash options touch ${lang} ${theme}`,
+              );
+            }
+            for (const key of [
+              "bulletList",
+              "orderedList",
+              "taskList",
+              "quote",
+              "code",
+              "table",
+              "divider",
+            ]) {
+              assert.ok(
+                (await page
+                  .locator(`${slashMenuOpen} .block-command-option`)
+                  .filter({ hasText: label(lang, key) })
+                  .count()) >= 1,
+                `${label(lang, key)} slash option available for ${lang}`,
+              );
+            }
+            await clickSlashItem(page, new RegExp(label(lang, "heading1")));
+            await page.keyboard.type("Section");
+            await page.keyboard.press("Enter");
+            await openSlash(page);
+            await clickSlashItem(page, new RegExp(label(lang, "taskList")));
+            await page.keyboard.type("task one");
+            await page.keyboard.press("Enter");
+            await page.keyboard.press("Enter");
+            // Slash menu screenshot with canvas visible.
+            await openSlash(page);
+            await assertSlashMenuInBoundary(page, `slash menu built body ${lang} ${theme}`);
+            if (lang === "en" && theme === "light" && width === 1440) {
+              await page.screenshot({
+                path: `${outputDir}/desktop-light-manager-slash-menu.png`,
+              });
+            }
+            if (lang === "ko" && theme === "dark" && width === 390) {
+              await page.screenshot({
+                path: `${outputDir}/mobile-390-ko-dark-manager-slash-menu.png`,
+              });
+            }
+            await clickSlashItem(page, new RegExp(label(lang, "table")));
+            await page.waitForFunction(() =>
+              [...document.querySelectorAll('.nt-editor [data-nt-field="body"] .milkdown-table-block table')].some(
+                (table) => table.getClientRects().length > 0,
+              ),
+            );
+            // Type final suffix immediately before Preview.
+            await page.keyboard.type(" preview-fresh");
+            const previewBefore = templates.previewRequests.length;
+            await page.locator(".nt-preview-btn").first().click();
             await page.locator(".nt-preview-rendered").waitFor();
-            assert.equal(templates.previewRequests.length >= 1, true);
-            assert.ok((await page.locator(".nt-preview-rendered").innerText()).includes("Section"));
+            assert.equal(templates.previewRequests.length, previewBefore + 1);
+            assert.ok(templates.previewRequests.at(-1).body.includes("preview-fresh"));
+            assert.equal(templates.previewRequests.at(-1).body.includes("## Section") || templates.previewRequests.at(-1).body.includes("# Section") || templates.previewRequests.at(-1).body.includes("Section"), true);
+            assert.equal(templates.templateWrites.length, 0, "preview must not write template");
+            // Type final suffix immediately before Save.
+            await editor.click();
+            await page.keyboard.press("End");
+            await page.keyboard.type(" save-fresh");
+            await page.locator(".nt-preview-btn").first().click();
+            await page.locator(".nt-preview-rendered").waitFor();
+            assert.ok(templates.previewRequests.at(-1).body.includes("save-fresh"));
             await assertCoverLabelsVisible(page, `manager editor covers ${lang} ${theme}`, lang);
             if (lang === "en" && theme === "light" && width === 1440) {
               await page.screenshot({
@@ -1146,7 +1543,6 @@ async function main() {
                 ".nt-dialog-close",
                 ".nt-back",
                 ".nt-input",
-                ".nt-textarea",
                 ".nt-cover-option",
                 ".nt-property-row .field",
                 ".nt-remove-property",
@@ -1154,6 +1550,9 @@ async function main() {
                 ".nt-preview-btn",
                 ".nt-save-btn",
               ], `manager editor touch ${lang}`);
+              await assertTouchTargets(page, ".nt-editor", [
+                ".nt-form-actions .btn",
+              ], `manager footer touch ${lang}`);
               const removeBox = await page
                 .locator(".nt-property-row:not(.nt-property-invalid) .nt-remove-property")
                 .first()
@@ -1177,11 +1576,20 @@ async function main() {
                 ".nt-save-btn",
               ], `manager editor desktop ${lang}`);
             }
+            // Return to top so the editor canvas is visible in the screenshot.
+            await page.locator(".nt-editor-scroll").evaluate((el) => {
+              el.scrollTop = 0;
+            });
+            await assertManagerLayout(page, width, `manager editor ${lang} ${theme}`);
             if ((lang === "en" && theme === "light") || (lang === "ko" && theme === "dark" && width === 390)) {
               await page.screenshot({
                 path: `${outputDir}/${width === 390 ? "mobile-390-ko" : "desktop"}-${theme}-manager-editor.png`,
               });
             }
+            // Type final unique suffix immediately before Save.
+            await editor.click();
+            await page.keyboard.press("End");
+            await page.keyboard.type(" save-final");
             templates.controls.holdNextCreate = true;
             const createPromise = page.locator(".nt-save-btn").click();
             await waitForCondition(() => templates.heldReleasers.create.length === 1, "create held");
@@ -1189,7 +1597,11 @@ async function main() {
             for (const release of templates.heldReleasers.create.splice(0)) release();
             await createPromise;
             await page.locator(".nt-detail-view").waitFor();
-            const created = templates.templateWrites.find((w) => w.method === "POST" && w.path === "/api/note-templates");
+            const createdWrites = templates.templateWrites.filter(
+              (w) => w.method === "POST" && w.path === "/api/note-templates",
+            );
+            assert.equal(createdWrites.length, 1);
+            const created = createdWrites.at(-1);
             assert.ok(created);
             assert.equal(created.body.name, "Template New");
             assert.equal(created.body.description, "Description text");
@@ -1199,14 +1611,67 @@ async function main() {
             assert.deepEqual(created.body.collection_ids, [COLLECTION_C1_ID]);
             assert.match(created.body.request_id, UUID_RE);
             assert.ok(created.body.cover);
-            assert.equal(created.body.body.includes("\n"), true);
-            const createdId = templates.templateWrites.filter((w) => w.method === "POST").length;
-            void createdId;
-            // Edit existing Standup
+            assert.ok(created.body.body.includes("Section"));
+            assert.ok(created.body.body.includes("task one"));
+            assert.ok(created.body.body.includes("preview-fresh"));
+            assert.ok(created.body.body.includes("save-fresh"));
+            assert.ok(created.body.body.includes("save-final"));
+            assert.equal(/\|.*\|/.test(created.body.body), true, "table persists as Markdown");
+            assert.equal(base.noteWrites.length, 0, "template create must not write notes");
+            // Edit existing Standup (metadata only retains exact body bytes)
             if (width === 390) await page.locator(".nt-back").click();
             await page.locator(".nt-template-listitem").filter({ hasText: "Standup" }).click();
             await page.locator(".nt-detail-view").waitFor();
+            await assertWorkspaceFlusherIntact(page, `view detail ${lang} ${theme}`);
             assert.ok((await page.locator(".nt-detail-view").innerText()).includes("Team sync"));
+            await page.locator(".nt-edit-btn").click();
+            await page.locator(".nt-form").waitFor();
+            await page.locator('[data-nt-field="name"]').fill("Standup Updated");
+            // Type final unique suffix immediately before a dirty close attempt.
+            await page.locator(".nt-dialog-close").click();
+            await page.locator(".nt-close-confirm").waitFor();
+            assert.ok(
+              (await page.locator(".nt-close-confirm").innerText()).includes(
+                label(lang, "keepEditing"),
+              ),
+            );
+            await page
+              .locator(".nt-close-confirm button")
+              .filter({ hasText: label(lang, "keepEditing") })
+              .click();
+            assert.equal(await page.locator(".nt-close-confirm").isVisible(), false);
+            await editor.click();
+            await page.keyboard.press("End");
+            await page.keyboard.type(" dirty-close-suffix");
+            await page.locator(".nt-dialog-close").click();
+            await page.locator(".nt-close-confirm").waitFor();
+            if ((lang === "en" && theme === "dark") || (lang === "ko" && theme === "light" && width === 390)) {
+              await page.screenshot({
+                path: `${outputDir}/${width === 390 ? "mobile-390-ko" : "desktop"}-${theme}-manager-dirty.png`,
+              });
+            }
+            // Keep editing preserves the buffer and restores focus.
+            await page
+              .locator(".nt-close-confirm button")
+              .filter({ hasText: label(lang, "keepEditing") })
+              .click();
+            await waitForCondition(
+              () =>
+                editor.textContent().then((text) => (text || "").includes("dirty-close-suffix")),
+              "keep editing preserves body buffer",
+            );
+            await page.locator(".nt-dialog-close").click();
+            await page.locator(".nt-close-confirm").waitFor();
+            await page.locator(".nt-discard-close").click();
+            await page.locator(".nt-dialog").waitFor({ state: "hidden" });
+            await assertWorkspaceFlusherIntact(page, `after dirty discard ${lang} ${theme}`);
+            // Reopen clean and save metadata-only update
+            await openTemplateMenu(page, width);
+            await page.locator(".nt-menu-manage").click();
+            await page.locator(".nt-dialog").waitFor();
+            await page.locator(".nt-template-listitem").first().waitFor();
+            await page.locator(".nt-template-listitem").filter({ hasText: "Standup" }).click();
+            await page.locator(".nt-detail-view").waitFor();
             await page.locator(".nt-edit-btn").click();
             await page.locator(".nt-form").waitFor();
             await page.locator('[data-nt-field="name"]').fill("Standup Updated");
@@ -1217,8 +1682,9 @@ async function main() {
             assert.ok(updateWrite);
             assert.equal(updateWrite.body.name, "Standup Updated");
             assert.equal(updateWrite.body.expected_rev, 1);
+            assert.equal(updateWrite.body.body, "## Agenda\r\n");
             assert.match(updateWrite.body.request_id, UUID_RE);
-            // Duplicate
+            // Duplicate after save
             await page.locator(".nt-duplicate-btn").click();
             const dupInput = page.locator(".nt-confirm-panel .nt-input");
             await dupInput.fill("Standup Copy");
@@ -1249,7 +1715,6 @@ async function main() {
             await page.locator(".nt-detail-view").waitFor();
             await page.locator(".nt-edit-btn").click();
             await page.locator('[data-nt-field="name"]').fill("Dirty draft");
-            // On mobile return to list pane is impossible while editing; close directly.
             await page.locator(".nt-dialog-close").click();
             await page.locator(".nt-close-confirm").waitFor();
             await page.locator(".nt-close-confirm button").filter({ hasText: label(lang, "keepEditing") }).click();
@@ -1264,6 +1729,9 @@ async function main() {
             await page.locator(".nt-discard-close").click();
             await page.locator(".nt-dialog").waitFor({ state: "hidden" });
             assert.equal(await page.locator(".nt-form").count(), 0);
+            await assertWorkspaceFlusherIntact(page, `after dialog ${lang} ${theme}`);
+            assert.equal(base.noteWrites.length, 0, "template manager must never write notes");
+            assert.equal(templates.previewRequests.every((req) => typeof req.body === "string"), true);
             assert.ok(trigger);
           },
         );
@@ -1281,6 +1749,11 @@ async function main() {
           await page.locator(".nt-detail-view").waitFor();
           await page.locator(".nt-edit-btn").click();
           await page.locator('[data-nt-field="description"]').fill("Unsaved draft");
+          const editor = await editorLocator(page);
+          await editor.waitFor();
+          await editor.click();
+          await page.keyboard.press("End");
+          await page.keyboard.type(" body draft");
           templates.controls.failNextUpdate = { status: 409, detail: "template_changed" };
           await page.locator(".nt-save-btn").click();
           await page.locator(".nt-stale-panel").waitFor();
@@ -1290,6 +1763,55 @@ async function main() {
           await page.locator(".nt-reload-btn").click();
           await page.locator(".nt-detail-view").waitFor();
           assert.equal(await page.locator(".nt-stale-panel").count(), 0);
+          assert.equal(
+            (await page.locator(".nt-detail-view").innerText()).includes("body draft"),
+            false,
+            "Reload discards local body edits and seeds accepted server response",
+          );
+          // Second 409: Save as new clones the snapshot, preserves bytes and stays dirty until created.
+          await page.locator(".nt-edit-btn").click();
+          await page.locator(".nt-form").waitFor();
+          await page.locator('[data-nt-field="name"]').fill("Standup Draft New");
+          const editor2 = await editorLocator(page);
+          await editor2.waitFor();
+          await editor2.click();
+          await page.keyboard.press("End");
+          await page.keyboard.type(" keep-new-suffix");
+          templates.controls.failNextUpdate = { status: 409, detail: "template_changed" };
+          await page.locator(".nt-save-btn").click();
+          await page.locator(".nt-stale-panel").waitFor();
+          const failedPut = templates.templateWrites.filter((w) => w.method === "PUT").at(-1);
+          assert.ok(failedPut);
+          await page.locator(".nt-save-as-new-btn").click();
+          await page.locator(".nt-form").waitFor();
+          assert.equal(await page.locator('[data-nt-field="name"]').inputValue(), "Standup Draft New");
+          await waitForCondition(
+            () => editor2.textContent().then((text) => (text || "").includes("keep-new-suffix")),
+            "Save as new clones snapshot body bytes",
+          );
+          await page.locator(".nt-dialog-close").click();
+          await page.locator(".nt-close-confirm").waitFor();
+          assert.ok(
+            (await page.locator(".nt-close-confirm").innerText()).includes("Discard changes"),
+            "cloned draft remains dirty until created",
+          );
+          await page
+            .locator(".nt-close-confirm button")
+            .filter({ hasText: "Keep editing" })
+            .click();
+          await page.locator(".nt-save-btn").click();
+          await waitForCondition(
+            () => templates.templateWrites.some((w) => w.method === "POST" && w.body.name === "Standup Draft New"),
+            "save-as-new create posted",
+          );
+          await page.locator(".nt-detail-view").waitFor();
+          const savedNew = templates.templateWrites
+            .filter((w) => w.method === "POST" && w.body.name === "Standup Draft New")
+            .at(-1);
+          assert.ok(savedNew);
+          assert.ok(savedNew.body.body.includes("keep-new-suffix"));
+          assert.equal(savedNew.body.body.startsWith("## Agenda"), true);
+          assert.notEqual(savedNew.body.request_id, failedPut.body.request_id);
           // Repair properties_invalid template
           if (await page.locator(".nt-back").isVisible()) await page.locator(".nt-back").click();
           await page.locator(".nt-template-listitem").filter({ hasText: "Repair me" }).click();
@@ -1348,9 +1870,819 @@ async function main() {
             await page.locator(".nt-preview-btn").click();
             await page.locator(".nt-preview-rendered").waitFor();
             assert.ok(templates.previewRequests.length >= 1);
-            assert.ok((await page.locator(".nt-preview-rendered").innerText()).includes("# Quick"));
+            const previewHeading = page.locator(".nt-preview-rendered h1");
+            await previewHeading.waitFor();
+            assert.equal((await previewHeading.innerText()).trim(), "Quick");
+            assert.equal(
+              await page.locator(".nt-preview-rendered pre code").count(),
+              0,
+              "preview renders Markdown structure rather than escaped source",
+            );
             assert.deepEqual(externalRequests, []);
             await assertNoHorizontalOverflow(page, `manager preview ${lang} ${theme}`);
+          },
+        );
+      }
+    });
+
+    await scenario("template editor slash escape picker composition and scrolled menu", async () => {
+      await withPage(
+        browser,
+        { width: 1440, lang: "en", theme: "light" },
+        async ({ page, templates, base }) => {
+          await captureWorkspaceFlusher(page);
+          await openTemplateMenu(page, 1440);
+          await page.locator(".nt-menu-manage").click();
+          await page.locator(".nt-dialog").waitFor();
+          await page.locator(".nt-template-listitem").first().waitFor();
+          await page.locator(".nt-new-btn").click();
+          await page.locator(".nt-form").waitFor();
+          await page.locator('[data-nt-field="name"]').fill("Editor interactions");
+          const editor = await editorLocator(page);
+          await editor.waitFor();
+
+          // Slash Escape closes only the slash menu; the next Escape obeys dirty rules.
+          await openSlash(page);
+          assert.ok(await page.locator(slashMenuOpen).isVisible());
+          await page.keyboard.press("Escape");
+          await page.locator(slashMenuOpen).waitFor({ state: "hidden" });
+          assert.equal(await page.locator(".nt-close-confirm").count(), 0);
+          assert.equal(await page.locator(".nt-dialog").isVisible(), true);
+          await waitForCondition(
+            () => editor.textContent().then((text) => (text || "").includes("/")),
+            "literal slash remains after closing slash menu",
+          );
+          await page.keyboard.press("Escape");
+          await page.locator(".nt-close-confirm").waitFor();
+          assert.equal(await page.locator(".nt-close-confirm").isVisible(), true);
+          await page
+            .locator(".nt-close-confirm button")
+            .filter({ hasText: "Keep editing" })
+            .click();
+          await page.locator(".nt-close-confirm").waitFor({ state: "hidden" });
+          await waitForCondition(
+            () =>
+              page.evaluate(() =>
+                Boolean(
+                  document.activeElement?.closest(
+                    '.nt-editor [data-nt-field="body"] .milkdown .editor',
+                  ),
+                ),
+              ),
+            "focus returns to editor after keeping dirty draft",
+          );
+
+          // Clear and exercise nested document-link picker.
+          await editor.click();
+          await page.keyboard.press("ControlOrMeta+A");
+          await page.keyboard.press("Backspace");
+          await openSlash(page, "/link");
+          await page
+            .locator(`${slashMenuOpen} .block-command-option`)
+            .filter({ hasText: "Link to document" })
+            .first()
+            .waitFor();
+          await page.keyboard.press("Enter");
+          await page.locator(".doc-link-dialog").waitFor();
+          assert.equal(
+            await page.locator(".doc-link-dialog .move-panel input").evaluate(
+              (el) => el === document.activeElement,
+            ),
+            true,
+            "picker search autofocuses",
+          );
+          assert.equal(await page.locator(".nt-embedded-overlay").count(), 1);
+          assert.equal(await page.locator(".nt-embedded-content").count(), 1);
+          const layers = await page.evaluate(() => ({
+            overlay: Number(
+              getComputedStyle(document.querySelector(".nt-embedded-overlay")).zIndex,
+            ),
+            content: Number(
+              getComputedStyle(document.querySelector(".doc-link-dialog")).zIndex,
+            ),
+          }));
+          assert.ok(layers.overlay >= 130, `embedded overlay z ${layers.overlay}`);
+          assert.ok(layers.content >= 131, `embedded content z ${layers.content}`);
+          assert.ok(
+            (await page.locator(".doc-link-dialog .move-target").count()) >= 2,
+            "template picker keeps notes available (template key namespaced)",
+          );
+          const urlBefore = page.url();
+          await page.keyboard.press("Tab");
+          assert.equal(
+            await page.evaluate(() =>
+              Boolean(document.activeElement?.classList.contains("move-target")),
+            ),
+            true,
+            "Tab moves into picker targets",
+          );
+          await page.keyboard.press("Shift+Tab");
+          const pickerInput = page.locator(".doc-link-dialog .move-panel input");
+          await pickerInput.fill("Kickoff");
+          await waitForCondition(
+            () => page.locator(".doc-link-dialog .move-target").count().then((count) => count === 1),
+            "picker search filters notes",
+          );
+          await pickerInput.evaluate((el) =>
+            el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "ㅋ" })),
+          );
+          await page.keyboard.press("Escape");
+          await page.waitForTimeout(80);
+          assert.equal(
+            await page.locator(".doc-link-dialog").isVisible(),
+            true,
+            "picker does not dismiss while composing",
+          );
+          await pickerInput.evaluate((el) =>
+            el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "ㅋ" })),
+          );
+          await page.keyboard.press("Escape");
+          await page.locator(".doc-link-dialog").waitFor({ state: "hidden" });
+          await waitForCondition(
+            () =>
+              page.evaluate(() =>
+                Boolean(
+                  document.activeElement?.closest(
+                    '.nt-editor [data-nt-field="body"] .milkdown .editor',
+                  ),
+                ),
+              ),
+            "picker cancel restores editor focus",
+          );
+          assert.equal(page.url(), urlBefore, "picker cancel leaves URL unchanged");
+
+          // Reopen and select a document link.
+          await openSlash(page, "/link");
+          await page.keyboard.press("Enter");
+          await page.locator(".doc-link-dialog").waitFor();
+          await pickerInput.fill("Kickoff");
+          await waitForCondition(
+            () => page.locator(".doc-link-dialog .move-target").count().then((count) => count === 1),
+            "picker search filters target again",
+          );
+          await page
+            .locator(".doc-link-dialog .move-target")
+            .filter({ hasText: "Kickoff page" })
+            .click();
+          await page.locator(".doc-link-dialog").waitFor({ state: "detached" });
+          await waitForCondition(
+            () =>
+              page.evaluate(() =>
+                Boolean(
+                  document.activeElement?.closest(
+                    '.nt-editor [data-nt-field="body"] .milkdown .editor',
+                  ),
+                ),
+              ),
+            "picker selection restores editor focus",
+          );
+          assert.equal(page.url(), urlBefore, "picker selection leaves URL unchanged");
+
+          // Preview contains the canonical link; anchors in embedded preview never navigate.
+          await page.locator(".nt-editor .nt-preview-btn").click();
+          await page.locator(".nt-editor .nt-preview .nt-preview-rendered").waitFor();
+          const linkPreviewBody = templates.previewRequests.at(-1).body;
+          assert.ok(
+            linkPreviewBody.includes("[[id:n-linked|Kickoff page]]"),
+            `preview carries canonical link: ${linkPreviewBody}`,
+          );
+          const previewAnchor = page.locator(".nt-editor .nt-preview .nt-preview-rendered a").first();
+          await previewAnchor.waitFor();
+          await previewAnchor.click();
+          assert.equal(page.url(), urlBefore, "plain preview anchor click blocked");
+          await previewAnchor.click({ modifiers: ["Meta"] });
+          assert.equal(page.url(), urlBefore, "modified preview anchor click blocked");
+          assert.equal(await page.locator(".nt-dialog").isVisible(), true);
+
+          // Korean IME composition: Enter/Escape do not submit/close; compositionend + immediate Save commits once.
+          await page.locator('[data-nt-field="name"]').fill("Korean composition template");
+          await editor.click();
+          await page.keyboard.press("Enter");
+          const cdp = await page.context().newCDPSession(page);
+          await cdp.send("Input.imeSetComposition", {
+            text: "ㅎ",
+            selectionStart: 1,
+            selectionEnd: 1,
+          });
+          await cdp.send("Input.imeSetComposition", {
+            text: "하",
+            selectionStart: 1,
+            selectionEnd: 1,
+          });
+          await cdp.send("Input.imeSetComposition", {
+            text: "한",
+            selectionStart: 1,
+            selectionEnd: 1,
+          });
+          await editor.evaluate((node) => {
+            for (const key of ["Enter", "Escape"]) {
+              node.dispatchEvent(
+                new KeyboardEvent("keydown", {
+                  key,
+                  bubbles: true,
+                  cancelable: true,
+                  isComposing: true,
+                  keyCode: 229,
+                }),
+              );
+            }
+          });
+          await page.waitForTimeout(80);
+          assert.equal(templates.templateWrites.length, 0, "no early write during composition");
+          assert.equal(await page.locator(".nt-close-confirm").count(), 0, "no close during composition");
+          assert.equal(await page.locator(".nt-dialog").isVisible(), true);
+          const writesBeforeCommit = templates.templateWrites.length;
+          await cdp.send("Input.insertText", { text: "한" });
+          await page.locator(".nt-save-btn").click();
+          await waitForCondition(
+            () => templates.templateWrites.length === writesBeforeCommit + 1,
+            "save after composition commits once",
+          );
+          await page.locator(".nt-detail-view").waitFor();
+          const created = templates.templateWrites.filter(
+            (w) => w.method === "POST" && w.path === "/api/note-templates",
+          ).at(-1);
+          assert.ok(created);
+          assert.equal(created.body.name, "Korean composition template");
+          assert.ok(created.body.body.includes("한"), `body has Korean text: ${created.body.body}`);
+          assert.ok(
+            created.body.body.includes("[[id:n-linked|Kickoff page]]"),
+            `body has canonical link: ${created.body.body}`,
+          );
+          assert.equal(
+            templates.templateWrites.filter((w) => w.method === "POST").length,
+            1,
+            "only one create write",
+          );
+          assert.equal(base.noteWrites.length, 0, "no unintended note writes");
+
+          // Read-only detail blocks also keep anchors from navigating.
+          const viewAnchor = page
+            .locator('.nt-detail-view [data-nt-field="body"] .raw-preview a')
+            .first();
+          await viewAnchor.waitFor();
+          await viewAnchor.click();
+          assert.equal(page.url(), urlBefore, "view anchor click blocked");
+          await viewAnchor.click({ modifiers: ["Control"] });
+          assert.equal(page.url(), urlBefore, "modified view anchor click blocked");
+          assert.ok(
+            templates.previewBlockRequests.length >= 1,
+            "preview-blocks endpoint was exercised",
+          );
+          await assertWorkspaceFlusherIntact(page, "composition/editor dialog");
+          await page.locator(".nt-dialog-close").click();
+          await page.locator(".nt-dialog").waitFor({ state: "hidden" });
+          await assertWorkspaceFlusherIntact(page, "after composition dialog");
+        },
+      );
+    });
+
+    await scenario("template editor synthetic composition click guard and scrolled popup", async () => {
+      for (const width of [1440, 390]) {
+        const height = width === 390 ? 844 : 900;
+        const scrollBy = width === 390 ? 900 : 700;
+        const sizeLabel = `${width}x${height}`;
+        await withPage(
+          browser,
+          {
+            width,
+            height,
+            lang: "en",
+            theme: "light",
+            templateOptions: {
+              afterCreate: (templates) => {
+                templates.addTemplate("tpl-long", {
+                  name: "Long template",
+                  description: "Tall body for scroll checks",
+                  title_pattern: "",
+                  body: Array.from(
+                    { length: 40 },
+                    (_, index) => `Paragraph ${String(index + 1).padStart(2, "0")}`,
+                  ).join("\n\n"),
+                  icon: "",
+                  cover: "",
+                  properties: {},
+                  collection_ids: [],
+                });
+              },
+            },
+          },
+          async ({ page, templates, base }) => {
+            await captureWorkspaceFlusher(page);
+            await openTemplateMenu(page, width);
+            await page.locator(".nt-menu-manage").click();
+            await page.locator(".nt-dialog").waitFor();
+            await page.locator(".nt-template-listitem").first().waitFor();
+            await page.locator(".nt-new-btn").click();
+            await page.locator(".nt-form").waitFor();
+            await page.locator('[data-nt-field="name"]').fill("Guard template");
+            const editor = await editorLocator(page);
+            await editor.waitFor();
+            await editor.click();
+            await page.keyboard.type("guard");
+            await editor.evaluate((node) =>
+              node.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "ㄱ" })),
+            );
+            await editor.evaluate((node) => {
+              for (const key of ["Enter", "Escape"]) {
+                node.dispatchEvent(
+                  new KeyboardEvent("keydown", {
+                    key,
+                    bubbles: true,
+                    cancelable: true,
+                    isComposing: true,
+                    keyCode: 229,
+                  }),
+                );
+              }
+            });
+            await page.locator(".nt-save-btn").click();
+            await page.waitForTimeout(100);
+            assert.equal(templates.templateWrites.length, 0, "Save click ignored while composing");
+            assert.equal(await page.locator(".nt-dialog").isVisible(), true);
+            await editor.evaluate((node) =>
+              node.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "ㄱ" })),
+            );
+            await page.locator(".nt-save-btn").click();
+            await waitForCondition(
+              () => templates.templateWrites.length === 1,
+              "immediate Save after compositionend commits",
+            );
+            await page.locator(".nt-detail-view").waitFor();
+            const created = templates.templateWrites.at(-1);
+            assert.equal(created.body.body, "guard");
+            assert.equal(base.noteWrites.length, 0);
+
+            // Long template: scroll to bottom, open slash menu, verify positioning and hit testing.
+            if (width === 390) {
+              await page.locator(".nt-back").click();
+            }
+            await page.locator(".nt-template-listitem").filter({ hasText: "Long template" }).click();
+            await page.locator(".nt-detail-view").waitFor();
+            await page.locator(".nt-edit-btn").click();
+            await page.locator(".nt-editor-scroll").waitFor();
+            await page.locator(".nt-editor-scroll").evaluate((el) => {
+              el.scrollTop = el.scrollHeight;
+            });
+            await page.waitForTimeout(80);
+            const paragraphs = page.locator(
+              '.nt-editor [data-nt-field="body"] .milkdown .editor p',
+            );
+            const count = await paragraphs.count();
+            assert.ok(count >= 40, `long template paragraphs ${count}`);
+            assert.equal((await paragraphs.first().innerText()).trim(), "Paragraph 01");
+            assert.equal((await paragraphs.last().innerText()).trim(), "Paragraph 40");
+            await paragraphs.last().click();
+            await page.keyboard.press("End");
+            await page.keyboard.press("Enter");
+            await page.keyboard.type("/");
+            await waitSlashMenu(page);
+            await assertSlashMenuInBoundary(page, `scrolled slash menu near bottom ${sizeLabel}`);
+            await page.locator(".nt-editor-scroll").evaluate((el, amount) => {
+              el.scrollTop = Math.max(0, el.scrollTop - amount);
+            }, scrollBy);
+            await page.waitForTimeout(550);
+            const scrollState = await page.evaluate(() => {
+              const menu = document.querySelector(".nt-dialog .milkdown-slash-menu");
+              const shownMenu = document.querySelector(
+                ".nt-dialog .milkdown-slash-menu[data-show='true']",
+              );
+              const actions = document.querySelector(".nt-editor .nt-form-actions");
+              const buttons = [
+                ["Cancel", document.querySelector(".nt-editor .nt-form-actions .nt-cancel-btn")],
+                ["Preview", document.querySelector(".nt-editor .nt-form-actions .nt-preview-btn")],
+                ["Save", document.querySelector(".nt-editor .nt-form-actions .nt-save-btn")],
+              ];
+              const hits = buttons.map(([name, button]) => {
+                if (!button) return { name, ok: false, hitSlashOption: false, hit: "missing" };
+                const rect = button.getBoundingClientRect();
+                const hit = document.elementFromPoint(
+                  rect.left + rect.width / 2,
+                  rect.top + rect.height / 2,
+                );
+                return {
+                  name,
+                  ok: Boolean(hit && (hit === button || button.contains(hit))),
+                  hitSlashOption: Boolean(
+                    hit?.closest?.(".block-command-option, .milkdown-slash-menu"),
+                  ),
+                  hit: hit?.className || hit?.tagName || "",
+                };
+              });
+              const actionsRect = actions ? actions.getBoundingClientRect() : null;
+              const menuRect = shownMenu ? shownMenu.getBoundingClientRect() : null;
+              const menuCoversFooter = Boolean(
+                menuRect &&
+                  actionsRect &&
+                  menuRect.left < actionsRect.right &&
+                  menuRect.right > actionsRect.left &&
+                  menuRect.top < actionsRect.bottom &&
+                  menuRect.bottom > actionsRect.top,
+              );
+              return {
+                menuShown: Boolean(shownMenu),
+                menuDisplay: menu ? getComputedStyle(menu).display : null,
+                menuCoversFooter,
+                hits,
+              };
+            });
+            for (const hit of scrollState.hits) {
+              assert.equal(
+                hit.hitSlashOption,
+                false,
+                `${sizeLabel}: ${hit.name} center never hits a slash option`,
+              );
+              assert.equal(
+                hit.ok,
+                true,
+                `${sizeLabel}: ${hit.name} center hits footer button, got ${hit.hit}`,
+              );
+            }
+            assert.equal(
+              scrollState.menuCoversFooter,
+              false,
+              `${sizeLabel}: slash menu never covers footer`,
+            );
+            assert.equal(
+              scrollState.menuShown,
+              false,
+              `${sizeLabel}: slash popup dismissed when caret exits scroller`,
+            );
+            assert.equal(
+              scrollState.menuDisplay === "none" || scrollState.menuDisplay === null,
+              true,
+              `${sizeLabel}: dismissed slash menu is hidden`,
+            );
+            await waitForCondition(
+              () => editor.textContent().then((text) => (text || "").includes("/")),
+              "literal slash remains after scroll dismissal",
+            );
+            await assertWorkspaceFlusherIntact(page, "scrolled popup dialog");
+
+            // Scrolling the caret back into view keeps normal slash usage working.
+            await page.locator(".nt-editor-scroll").evaluate((el) => {
+              el.scrollTop = el.scrollHeight;
+            });
+            await page.waitForTimeout(120);
+            await paragraphs.last().click();
+            await page.mouse.move(5, 5);
+            await page.keyboard.press("End");
+            await page.keyboard.press("Backspace");
+            await page.keyboard.type("/");
+            await waitSlashMenu(page);
+            await assertSlashMenuInBoundary(page, `slash menu reopened after scroll back ${sizeLabel}`);
+            const quoteIndex = Number(
+              await page
+                .locator(`${slashMenuOpen} .block-command-option`)
+                .filter({ hasText: /Quote/ })
+                .first()
+                .getAttribute("data-index"),
+            );
+            assert.ok(Number.isInteger(quoteIndex) && quoteIndex >= 0);
+            for (let step = 0; step < quoteIndex; step += 1) {
+              await page.keyboard.press("ArrowDown");
+            }
+            await page.keyboard.press("Enter");
+            await page.locator('.nt-editor [data-nt-field="body"] blockquote').waitFor();
+            await assertNoHorizontalOverflow(page, `scrolled editor ${sizeLabel}`);
+          },
+        );
+      }
+    });
+
+    await scenario("template editor preserves lossless mixed raw empty and simple docs", async () => {
+      const bytesBody = "\ufeff# Cafe\u0301\r\n\r\nBody text\r\n\r\n";
+      const mixedBody =
+        "\ufeff---\r\nkind: synthetic\r\n---\r\n\r\n# Title\r\n\r\n[[id:n-linked|Kickoff page]]\r\n\r\n> [!NOTE]\r\n> Raw callout\r\n";
+      const simpleBody = "Simple line\n";
+      await withPage(
+        browser,
+        {
+          width: 1440,
+          lang: "en",
+          theme: "light",
+          templateOptions: {
+            afterCreate: (templates) => {
+              templates.addTemplate("tpl-bytes", {
+                name: "Lossless bytes",
+                description: "",
+                title_pattern: "{{date}} {{title}}",
+                body: bytesBody,
+                icon: "",
+                cover: "",
+                properties: { done: false },
+                collection_ids: [],
+              });
+              templates.addTemplate("tpl-mixed", {
+                name: "Mixed raw",
+                description: "",
+                title_pattern: "",
+                body: mixedBody,
+                icon: "",
+                cover: "",
+                properties: {},
+                collection_ids: [],
+              });
+              templates.addTemplate("tpl-empty", {
+                name: "Empty template",
+                description: "",
+                title_pattern: "",
+                body: "",
+                icon: "",
+                cover: "",
+                properties: {},
+                collection_ids: [],
+              });
+              templates.addTemplate("tpl-simple", {
+                name: "Simple template",
+                description: "",
+                title_pattern: "",
+                body: simpleBody,
+                icon: "",
+                cover: "",
+                properties: {},
+                collection_ids: [],
+              });
+            },
+          },
+        },
+        async ({ page, templates, base }) => {
+          await captureWorkspaceFlusher(page);
+          await openTemplateMenu(page, 1440);
+          await page.locator(".nt-menu-manage").click();
+          await page.locator(".nt-dialog").waitFor();
+          await page.locator(".nt-template-listitem").first().waitFor();
+
+          // Lossless template: focus + preview do not dirty; metadata-only edit preserves exact bytes.
+          await page.locator(".nt-template-listitem").filter({ hasText: "Lossless bytes" }).click();
+          await page.locator(".nt-detail-view").waitFor();
+          assert.ok((await page.locator(".nt-summary").innerText()).includes("{{date}} {{title}}"));
+          await page.locator(".nt-edit-btn").click();
+          await page.locator(".nt-form").waitFor();
+          const editor = await editorLocator(page);
+          await editor.waitFor();
+          await editor.click();
+          await page.locator(".nt-editor .nt-preview-btn").click();
+          await page.locator(".nt-editor .nt-preview .nt-preview-rendered").waitFor();
+          assert.equal(templates.previewRequests.at(-1).body, bytesBody);
+          await page.locator(".nt-editor .nt-cancel-btn").click();
+          await page.locator(".nt-detail-view").waitFor();
+          assert.equal(await page.locator(".nt-close-confirm").count(), 0);
+          assert.equal(await page.locator(".nt-editor .nt-preview").count(), 0);
+          await page.locator(".nt-edit-btn").click();
+          await page.locator(".nt-form").waitFor();
+          await page.locator('[data-nt-field="name"]').fill("Lossless bytes updated");
+          await page.locator(".nt-cover-option").nth(2).click();
+          const checkbox = page.locator('.nt-property-row input[type="checkbox"]').first();
+          await checkbox.waitFor();
+          await checkbox.check();
+          assert.equal(await page.locator('[data-nt-field="title_pattern"]').inputValue(), "{{date}} {{title}}");
+          await page.locator(".nt-save-btn").click();
+          await page.locator(".nt-detail-view").waitFor();
+          const bytesPut = templates.templateWrites.filter((w) => w.method === "PUT").at(-1);
+          assert.ok(bytesPut);
+          assert.equal(bytesPut.body.name, "Lossless bytes updated");
+          assert.equal(bytesPut.body.title_pattern, "{{date}} {{title}}");
+          assert.equal(bytesPut.body.properties.done, true);
+          assert.equal(bytesPut.body.body, bytesBody);
+          assert.equal(
+            Buffer.from(bytesPut.body.body, "utf8").equals(Buffer.from(bytesBody, "utf8")),
+            true,
+            "PUT preserves BOM, CRLF, NFD and terminal blanks byte-for-byte",
+          );
+
+          // Mixed raw template preserves all slices and exercises preview-blocks.
+          if (await page.locator(".nt-back").isVisible().catch(() => false)) {
+            await page.locator(".nt-back").click().catch(() => {});
+          }
+          await page.locator(".nt-template-listitem").filter({ hasText: "Mixed raw" }).click();
+          await page.locator(".nt-detail-view").waitFor();
+          await page.locator(".nt-edit-btn").click();
+          await page.locator(".nt-form").waitFor();
+          const rawBoxes = page.locator('.nt-editor [data-nt-field="body"] .raw-segment textarea');
+          await rawBoxes.first().waitFor();
+          assert.ok((await rawBoxes.count()) >= 2, "mixed unsupported slices use editable raw textareas");
+          assert.equal(
+            await page
+              .locator('.nt-editor [data-nt-field="body"] .rich-segment [contenteditable="true"]')
+              .count() >= 1,
+            true,
+            "mixed rich slices remain live blocks",
+          );
+          await waitForCondition(
+            () =>
+              Promise.resolve(
+                templates.previewBlockRequests.length >= 1 &&
+                  templates.previewBlockRequests
+                    .flatMap((req) => req.blocks || [])
+                    .some((block) => String(block).includes("[[id:n-linked|Kickoff page]]")),
+              ),
+            "preview-blocks called for raw wikilink slice",
+          );
+          await page.locator('[data-nt-field="name"]').fill("Mixed raw updated");
+          const putsBefore = templates.templateWrites.filter((w) => w.method === "PUT").length;
+          const lastRaw = rawBoxes.last();
+          await lastRaw.evaluate((el) =>
+            el.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "ㄱ" })),
+          );
+          await page.locator(".nt-save-btn").click();
+          await page.waitForTimeout(80);
+          assert.equal(
+            templates.templateWrites.filter((w) => w.method === "PUT").length,
+            putsBefore,
+            "raw input composition blocks save",
+          );
+          assert.equal(await page.locator(".nt-dialog").isVisible(), true);
+          await lastRaw.evaluate((el) =>
+            el.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "ㄱ" })),
+          );
+          await page.locator(".nt-save-btn").click();
+          await page.locator(".nt-detail-view").waitFor();
+          const mixedPut = templates.templateWrites.filter((w) => w.method === "PUT").at(-1);
+          assert.ok(mixedPut);
+          assert.equal(mixedPut.body.body, mixedBody);
+          assert.equal(
+            Buffer.from(mixedPut.body.body, "utf8").equals(Buffer.from(mixedBody, "utf8")),
+            true,
+            "mixed raw preservation keeps exact bytes",
+          );
+
+          // Empty template insertion contributes zero bytes.
+          if (await page.locator(".nt-back").isVisible().catch(() => false)) {
+            await page.locator(".nt-back").click().catch(() => {});
+          }
+          await page.locator(".nt-template-listitem").filter({ hasText: "Empty template" }).click();
+          await page.locator(".nt-detail-view").waitFor();
+          await page.locator(".nt-edit-btn").click();
+          await page.locator(".nt-form").waitFor();
+          await page.locator(".nt-editor .nt-preview-btn").click();
+          await page
+            .locator(".nt-editor .nt-preview .nt-hint")
+            .filter({ hasText: "Nothing to preview yet." })
+            .waitFor();
+          assert.equal(templates.previewRequests.at(-1).body, "");
+          await page.locator('[data-nt-field="name"]').fill("Empty updated");
+          await page.locator(".nt-save-btn").click();
+          await page.locator(".nt-detail-view").waitFor();
+          const emptyPut = templates.templateWrites.filter((w) => w.method === "PUT").at(-1);
+          assert.equal(emptyPut.body.body, "");
+
+          // Simple template keeps its trailing newline.
+          if (await page.locator(".nt-back").isVisible().catch(() => false)) {
+            await page.locator(".nt-back").click().catch(() => {});
+          }
+          await page.locator(".nt-template-listitem").filter({ hasText: "Simple template" }).click();
+          await page.locator(".nt-detail-view").waitFor();
+          await page.locator(".nt-edit-btn").click();
+          await page.locator(".nt-form").waitFor();
+          await page.locator('[data-nt-field="name"]').fill("Simple updated");
+          await page.locator(".nt-save-btn").click();
+          await page.locator(".nt-detail-view").waitFor();
+          const simplePut = templates.templateWrites.filter((w) => w.method === "PUT").at(-1);
+          assert.equal(simplePut.body.body, simpleBody);
+          assert.equal(base.noteWrites.length, 0);
+          await assertWorkspaceFlusherIntact(page, "lossless docs dialog");
+        },
+      );
+    });
+
+    await scenario("template editor dirty destinations repeated new and mobile back", async () => {
+      for (const [lang, width, theme] of [
+        ["en", 1440, "light"],
+        ["ko", 390, "dark"],
+      ]) {
+        await withPage(
+          browser,
+          { width, lang, theme },
+          async ({ page, templates, base }) => {
+            await captureWorkspaceFlusher(page);
+            await openTemplateMenu(page, width);
+            await page.locator(".nt-menu-manage").click();
+            await page.locator(".nt-dialog").waitFor();
+            await page.locator(".nt-template-listitem").first().waitFor();
+            const clickNew = async () => {
+              if (width === 390 && !(await page.locator(".nt-new-btn").isVisible().catch(() => false))) {
+                await page.locator(".nt-back").click();
+              }
+              await page.locator(".nt-new-btn").click();
+            };
+            await clickNew();
+            await page.locator(".nt-form").waitFor();
+            await page.locator('[data-nt-field="name"]').fill("Draft One");
+            const editor = await editorLocator(page);
+            await editor.waitFor();
+            await editor.click();
+            await page.keyboard.type("alpha");
+
+            // New while dirty asks before discarding and keeps the draft on Keep editing.
+            await clickNew();
+            await page.locator(".nt-close-confirm").waitFor();
+            assert.ok(
+              (await page.locator(".nt-close-confirm").innerText()).includes(
+                label(lang, "discardContinue"),
+              ),
+              "new transition uses discard-and-continue copy",
+            );
+            await page
+              .locator(".nt-close-confirm button")
+              .filter({ hasText: label(lang, "keepEditing") })
+              .click();
+            assert.equal(await page.locator(".nt-close-confirm").count(), 0);
+            assert.equal(await page.locator('[data-nt-field="name"]').inputValue(), "Draft One");
+            await waitForCondition(
+              () => editor.textContent().then((text) => (text || "").includes("alpha")),
+              "keep editing preserves new draft buffer",
+            );
+            // Repeated New after discarding reseeds a blank form.
+            await clickNew();
+            await page.locator(".nt-close-confirm").waitFor();
+            await page.locator(".nt-discard-close").click();
+            await page.locator(".nt-close-confirm").waitFor({ state: "hidden" });
+            assert.equal(await page.locator('[data-nt-field="name"]').inputValue(), "");
+            await waitForCondition(
+              () => editor.textContent().then((text) => !(text || "").trim()),
+              "repeated New clears previous session body",
+            );
+            await page.locator('[data-nt-field="name"]').fill("Draft Two");
+            await editor.click();
+            await page.keyboard.type("beta");
+
+            // Back only hides the mobile detail pane without prompting or unmounting the draft.
+            if (width === 390) {
+              await page.locator(".nt-back").click();
+              await page.locator(".nt-list-pane").waitFor();
+              assert.equal(await page.locator(".nt-close-confirm").count(), 0);
+              assert.equal(await page.locator(".nt-form").count(), 1);
+              assert.equal(await page.locator(".nt-form").isVisible(), false);
+            }
+            // Different row while dirty uses the same guard and restores the draft pane on Keep editing.
+            await page.locator(".nt-template-listitem").filter({ hasText: "Standup" }).click();
+            await page.locator(".nt-close-confirm").waitFor();
+            assert.ok((await page.locator(".nt-close-confirm").innerText()).includes(label(lang, "discardContinue")));
+            await page
+              .locator(".nt-close-confirm button")
+              .filter({ hasText: label(lang, "keepEditing") })
+              .click();
+            await page.waitForTimeout(100);
+            assert.equal(await page.locator(".nt-form").isVisible(), true, "keep editing returns to draft pane");
+            assert.equal(await page.locator('[data-nt-field="name"]').inputValue(), "Draft Two");
+            await waitForCondition(
+              () => editor.textContent().then((text) => (text || "").includes("beta")),
+              "switch-row guard preserves buffer",
+            );
+            // Discard and actually switch to the other row.
+            if (width === 390) await page.locator(".nt-back").click();
+            await page.locator(".nt-template-listitem").filter({ hasText: "Standup" }).click();
+            await page.locator(".nt-close-confirm").waitFor();
+            await page.locator(".nt-discard-close").click();
+            await page.locator(".nt-detail-view").waitFor();
+            assert.ok((await page.locator(".nt-detail-view").innerText()).includes("Standup"));
+
+            // Cancel from edit dirty routes through guard, then returns to view without calling startEdit.
+            await page.locator(".nt-edit-btn").click();
+            await page.locator(".nt-form").waitFor();
+            await page.locator('[data-nt-field="name"]').fill("Cancel dirty");
+            await page.locator(".nt-cancel-btn").click();
+            await page.locator(".nt-close-confirm").waitFor();
+            await page
+              .locator(".nt-close-confirm button")
+              .filter({ hasText: label(lang, "keepEditing") })
+              .click();
+            assert.equal(await page.locator(".nt-form").isVisible(), true);
+            await page.locator(".nt-cancel-btn").click();
+            await page.locator(".nt-close-confirm").waitFor();
+            await page.locator(".nt-discard-close").click();
+            await page.locator(".nt-detail-view").waitFor();
+            assert.equal(await page.locator(".nt-form").count(), 0);
+            assert.ok((await page.locator(".nt-detail-title h2").innerText()).includes("Standup"));
+            assert.equal(
+              templates.templateWrites.filter((w) => w.method === "PUT").length,
+              0,
+              "cancel discard never writes",
+            );
+
+            // Same-row click while dirty is guarded and reloads persisted detail after discard.
+            if (width === 390) await page.locator(".nt-back").click();
+            await page.locator(".nt-template-listitem").filter({ hasText: "Standup" }).click();
+            await page.locator(".nt-detail-view").waitFor();
+            await page.locator(".nt-edit-btn").click();
+            await page.locator(".nt-form").waitFor();
+            await page.locator('[data-nt-field="name"]').fill("Same row dirty");
+            if (width === 390) await page.locator(".nt-back").click();
+            await page.locator(".nt-template-listitem").filter({ hasText: "Standup" }).click();
+            await page.locator(".nt-close-confirm").waitFor();
+            await page.locator(".nt-discard-close").click();
+            await page.locator(".nt-detail-view").waitFor();
+            assert.ok((await page.locator(".nt-detail-title h2").innerText()).includes("Standup"));
+            assert.equal(
+              templates.templateWrites.filter((w) => w.method === "PUT").length,
+              0,
+              "same-row discard reloads persisted detail without writes",
+            );
+            await assertWorkspaceFlusherIntact(page, `dirty destinations ${lang}`);
+            await page.locator(".nt-dialog-close").click();
+            await page.locator(".nt-dialog").waitFor({ state: "hidden" });
+            assert.equal(base.noteWrites.length, 0);
           },
         );
       }
@@ -1386,8 +2718,32 @@ async function main() {
             await actionsDialog.locator(".page-actions-item").filter({ hasText: label(lang, "saveAs") }).first().click();
             await page.locator(".nt-saveas-dialog").waitFor();
             await page.locator('.nt-saveas-dialog [data-nt-field="name"]').waitFor();
+            await page
+              .locator('.nt-saveas-dialog [data-nt-field="body"] .nt-body-preview .nt-preview-rendered')
+              .waitFor();
             assert.equal(await page.locator('.nt-saveas-dialog [data-nt-field="name"]').inputValue(), "Kickoff page");
+            assert.equal(await page.locator('.nt-saveas-dialog [data-nt-field="title_pattern"]').inputValue(), "Kickoff page");
             assert.equal(await page.locator('.nt-saveas-dialog [data-nt-field="icon"]').inputValue(), "i:spark");
+            assert.equal(await page.locator(".nt-saveas-dialog .nt-token-help").count(), 0);
+            const saveAsPreview = page.locator(
+              '.nt-saveas-dialog [data-nt-field="body"] .nt-body-preview .nt-preview-rendered',
+            );
+            const saveAsHeading = saveAsPreview.locator("h2");
+            await saveAsHeading.filter({ hasText: "Roadmap" }).waitFor();
+            assert.equal((await saveAsHeading.innerText()).trim(), "Roadmap");
+            assert.ok(
+              (await saveAsPreview.locator("p").innerText()).includes("Linked page body."),
+            );
+            assert.equal(
+              await saveAsPreview.locator("pre code").count(),
+              0,
+              "save-as preview shows rendered headings and paragraphs",
+            );
+            assert.equal(
+              templates.previewRequests.at(-1).body,
+              base.notes.get("n-linked").body,
+              "save-as preview posts the original Markdown bytes",
+            );
             assert.ok(
               (await page.locator(".nt-saveas-dialog .nt-disclosure").innerText()).toLowerCase().includes(
                 lang === "en" ? "workspace" : "워크스페이스",
@@ -1425,6 +2781,11 @@ async function main() {
             assert.deepEqual(body.properties.tags, ["RAG"]);
             assert.deepEqual(body.collection_ids, [COLLECTION_C1_ID]);
             assert.equal(body.body, base.notes.get("n-linked").body);
+            assert.equal(
+              templates.previewRequests.some((req) => req.body === base.notes.get("n-linked").body),
+              true,
+              "save-as preview renders the captured original bytes",
+            );
             assert.equal("annotations" in body, false);
             assert.equal("access" in body, false);
             assert.equal("source_id" in body, false);
@@ -1461,11 +2822,24 @@ async function main() {
             .click();
           await page.locator(".nt-saveas-dialog").waitFor();
           await page.locator('.nt-saveas-dialog [data-nt-field="name"]').waitFor();
+          await page
+            .locator('.nt-saveas-dialog [data-nt-field="body"] .nt-body-preview .nt-preview-rendered')
+            .waitFor();
           assert.equal(await page.locator('.nt-saveas-dialog [data-nt-field="name"]').inputValue(), "{{date}} note }}");
           assert.equal(
-            await page.locator(".nt-saveas-dialog .nt-token").filter({ hasText: "{{{{date}}}}" }).count() >= 1 ||
-              (await page.locator(".nt-saveas-dialog").innerText()).includes("{{{{date}}}}"),
-            true,
+            await page.locator('.nt-saveas-dialog [data-nt-field="title_pattern"]').inputValue(),
+            "{{{{date}}}} note }}}}",
+          );
+          assert.equal(await page.locator(".nt-saveas-dialog .nt-token-help").count(), 0);
+          assert.equal(
+            (await page.locator(".nt-saveas-dialog").innerText()).includes("Supported tokens"),
+            false,
+            "no token cheat sheet",
+          );
+          assert.equal(
+            templates.previewRequests.at(-1).body,
+            base.notes.get("a").body,
+            "save-as preview captures original bytes including BOM, CRLF and NFD",
           );
           assert.ok((await page.locator(".nt-saveas-dialog").innerText()).includes("photo cover"));
           await page.locator(".nt-check-line input").first().check();
@@ -1511,8 +2885,41 @@ async function main() {
       ]) {
         await withPage(
           browser,
-          { width, lang, theme, role: "viewer" },
-          async ({ page }) => {
+          {
+            width,
+            lang,
+            theme,
+            role: "viewer",
+            templateOptions: {
+              afterCreate: (templates) => {
+                templates.addTemplate("tpl-viewer", {
+                  name: "Viewer content",
+                  description: "Read-only blocks",
+                  title_pattern: "",
+                  body: [
+                    "## Viewer checklist",
+                    "",
+                    "- [ ] task one",
+                    "",
+                    "\`\`\`js",
+                    "const a = 1;",
+                    "\`\`\`",
+                    "",
+                    "[[id:n-linked|Kickoff page]]",
+                    "",
+                    "> [!NOTE]",
+                    "> Raw callout",
+                    "",
+                  ].join("\n"),
+                  icon: "",
+                  cover: "",
+                  properties: {},
+                  collection_ids: [],
+                });
+              },
+            },
+          },
+          async ({ page, templates }) => {
             await openSidebarIfNeeded(page, width);
             assert.equal(await page.locator(".pages-group .nt-newpage-primary:visible").count(), 0);
             const trigger = page.locator(".pages-group .nt-newpage-trigger:visible").first();
@@ -1533,6 +2940,63 @@ async function main() {
             assert.equal(await page.locator(".nt-duplicate-btn").count(), 0);
             assert.equal(await page.locator(".nt-delete-btn").count(), 0);
             await assertNoHorizontalOverflow(page, `viewer ${lang} ${theme}`);
+            await page.locator(".nt-dialog-close").click();
+            await page.locator(".nt-dialog").waitFor({ state: "hidden" });
+
+            const urlBefore = page.url();
+            await openSidebarIfNeeded(page, width);
+            const trigger2 = page.locator(".pages-group .nt-newpage-trigger:visible").first();
+            await trigger2.click();
+            await page.locator(".nt-menu").waitFor();
+            await page.locator(".nt-menu-item").filter({ hasText: "Viewer content" }).click();
+            await page.locator(".nt-dialog").waitFor();
+            await page.locator(".nt-detail-view").waitFor();
+            const bodyRoot = page.locator('.nt-detail-view [data-nt-field="body"]');
+            await bodyRoot.locator(".milkdown .editor").first().waitFor();
+            await bodyRoot.locator(".raw-code").first().waitFor();
+            assert.equal(await page.locator(".nt-dialog .nt-editor").count(), 0);
+            assert.equal(await bodyRoot.locator(".raw-segment textarea").count(), 0);
+            assert.ok((await bodyRoot.locator(".raw-code").count()) >= 2);
+            await waitForCondition(
+              () => bodyRoot.locator(".raw-preview a").count().then((count) => count >= 1),
+              "viewer raw preview anchor rendered",
+            );
+            assert.ok((await bodyRoot.locator(".raw-preview a").count()) >= 1);
+            assert.equal(
+              await bodyRoot.locator('[contenteditable="true"]').count(),
+              0,
+              "viewer rich/code blocks are non-editable",
+            );
+            assert.ok(
+              (await bodyRoot.locator('[contenteditable="false"]').count()) >= 1,
+              "viewer blocks expose contenteditable=false",
+            );
+            assert.ok((await bodyRoot.locator(".list-item .label").count()) >= 1);
+            const uncheckedBefore = await bodyRoot.locator(".list-item .label.unchecked").count();
+            assert.ok(uncheckedBefore >= 1);
+            await bodyRoot.locator(".list-item .label").first().click();
+            assert.equal(
+              await bodyRoot.locator(".list-item .label.unchecked").count(),
+              uncheckedBefore,
+              "viewer checklist checkbox cannot mutate",
+            );
+            await bodyRoot.locator(".milkdown .editor").first().click();
+            await page.keyboard.type("/");
+            await page.waitForTimeout(160);
+            assert.equal(
+              await page.locator('.nt-dialog .milkdown-slash-menu[data-show="true"]').count(),
+              0,
+              "viewer has no slash menu",
+            );
+            assert.equal(await page.locator(".nt-dialog .block-command-option").count(), 0);
+            const viewAnchor = bodyRoot.locator(".raw-preview a").first();
+            await viewAnchor.click();
+            assert.equal(page.url(), urlBefore, "viewer raw preview anchor click blocked");
+            await viewAnchor.click({ modifiers: ["Meta"] });
+            assert.equal(page.url(), urlBefore, "viewer modified anchor click blocked");
+            assert.ok(templates.previewBlockRequests.length >= 1);
+            assert.equal(await page.locator(".nt-dialog").isVisible(), true);
+            await assertNoHorizontalOverflow(page, `viewer content ${lang} ${theme}`);
             await page.locator(".nt-dialog-close").click();
             await page.locator(".nt-dialog").waitFor({ state: "hidden" });
           },
