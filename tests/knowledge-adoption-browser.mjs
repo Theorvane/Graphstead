@@ -189,6 +189,10 @@ function createState(config = {}) {
     searchGate: null,
     previewGate: null,
     confirmGate: null,
+    noteGate: null,
+    writePermission: new Map(),
+    failures: {},
+    confirmReceiptOverride: undefined,
     confirmError: config.confirmError || null,
     previewError: config.previewError || null,
     currentProposal: null,
@@ -372,6 +376,13 @@ async function handleApi(req, res, url) {
   const path = url.pathname.replace(/^\/api/, "") || "/";
   const workspaceId = workspaceFor(req);
   const notes = state.notesByWorkspace.get(workspaceId) || [];
+  const failure = state.failures[path];
+  if (failure && (failure.method || req.method) === req.method) {
+    return sendJson(res, failure.status, {
+      code: failure.code || "synthetic_failure",
+      detail: failure.detail || "Synthetic failure",
+    });
+  }
 
   if (path === "/session" && req.method === "GET") return sendJson(res, 200, state.session);
   if (path === "/logout" && req.method === "POST") return sendJson(res, 200, { ok: true });
@@ -450,12 +461,22 @@ async function handleApi(req, res, url) {
     const suffix = noteMatch[2] || "";
     const note = state.noteDetails.get(noteId);
     if (!note) return sendJson(res, 404, { detail: "Note not found" });
-    if (suffix === "") return sendJson(res, 200, note);
+    if (suffix === "") {
+      if (state.noteGate && state.noteGate.noteId === noteId) {
+        const gate = state.noteGate;
+        state.noteGate = null;
+        gate.arrived = true;
+        await gate.promise;
+      }
+      const freshNote = state.noteDetails.get(noteId);
+      if (!freshNote) return sendJson(res, 404, { detail: "Note not found" });
+      return sendJson(res, 200, freshNote);
+    }
     if (suffix === "/permissions") {
       return sendJson(res, 200, {
         id: noteId,
         read: true,
-        write: true,
+        write: state.writePermission.get(noteId) ?? true,
         admin: true,
         parent_id: null,
         restricted: false,
@@ -608,6 +629,15 @@ async function handleApi(req, res, url) {
         code: "confirmation_digest_mismatch",
         detail: "Declassification confirmation does not match the reviewed audience",
       });
+    }
+    if (state.confirmReceiptOverride !== undefined) {
+      const override = state.confirmReceiptOverride;
+      state.confirmReceiptOverride = undefined;
+      return sendJson(
+        res,
+        200,
+        typeof override === "function" ? override({ request: body, proposal }) : override,
+      );
     }
     if (state.confirmGate) {
       const gate = state.confirmGate;
@@ -835,6 +865,10 @@ function searchRequests() {
 async function pickerDisabledCount(page) {
   return page.locator('[data-adoption-picker-disabled="true"]').count();
 }
+async function switchContextTab(page, width, label) {
+  const scope = width <= 699 ? page.locator(".sheet") : page.locator("#context");
+  await scope.locator('[role="tab"]').filter({ hasText: label }).first().click();
+}
 
 async function runScenario(name, fn) {
   try {
@@ -994,6 +1028,8 @@ try {
           document.querySelector(".status")?.textContent?.includes("Revision 3") &&
           document.querySelector(".status")?.textContent?.includes("Index up to date"),
       );
+      assert.equal(await preview.getAttribute("data-adoption-stale"), "false");
+      assert.equal(await preview.locator(".adoption-banner.is-stale").count(), 0);
       assert.equal(await human.isChecked(), false);
       assert.equal(await submit.isDisabled(), true);
       await page.waitForTimeout(80);
@@ -1050,7 +1086,11 @@ try {
       assert.equal(await submit.isDisabled(), true);
       const text = await preview.innerText();
       assert.ok(text.includes("Additional sharing requires explicit confirmation"));
-      assert.ok(text.includes("I authorize sharing this content with the additional readers shown above"));
+      assert.ok(
+        text.includes(
+          "I authorize sharing this content with the additional readers, editors, share links, and MCP delegations shown above",
+        ),
+      );
       assert.equal(
         await preview.locator('[data-audience-count="source_common_readers"]').innerText(),
         "1",
@@ -1142,6 +1182,56 @@ try {
         ["wrong execution status", (p) => { p.execution_status = "preview_only_disabled"; }],
         ["missing audience diff", (p) => { delete p.audience_diff; }],
         ["malformed source preconditions", (p) => { p.source_preconditions = [{ note_id: NOTE_A }]; }],
+        [
+          "contradictory common readers",
+          (p) => {
+            p.declassification_required = false;
+            p.audience_diff = {
+              source_common_readers: 2,
+              target_readers: 5,
+              added_readers: 0,
+              added_editors: 0,
+              added_link_scopes: [],
+              public_read: false,
+            };
+          },
+        ],
+        [
+          "added public link with public_read false",
+          (p) => {
+            p.declassification_required = true;
+            p.audience_diff = {
+              source_common_readers: 2,
+              target_readers: 3,
+              added_readers: 1,
+              added_editors: 0,
+              added_link_scopes: [
+                {
+                  kind: "share_link",
+                  scope_type: "note",
+                  access_mode: "public_read",
+                  role: "viewer",
+                  expires: null,
+                },
+              ],
+              public_read: false,
+            };
+          },
+        ],
+        [
+          "declassification false with additions",
+          (p) => {
+            p.declassification_required = false;
+            p.audience_diff = {
+              source_common_readers: 2,
+              target_readers: 4,
+              added_readers: 1,
+              added_editors: 0,
+              added_link_scopes: [],
+              public_read: false,
+            };
+          },
+        ],
       ];
       for (const [label, mutate] of variants) {
         state.previewProfile = (base) => {
@@ -1449,6 +1539,479 @@ try {
     }
   });
 
+  await runScenario("local edits block confirm dispatch before submit", async () => {
+    state = createState({ previewProfile: "broad" });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      const preview = page.locator(".adoption-preview");
+      const title = page.locator("#note-title");
+      await title.fill("Unsaved local title");
+      await preview.locator(".adoption-submit").click();
+      await preview.locator(".adoption-error").waitFor();
+      assert.equal(confirmRequests().length, 0);
+      assert.equal(await title.inputValue(), "Unsaved local title");
+      assert.equal(
+        await preview.locator(".adoption-error").innerText(),
+        "This note has unsaved local edits, an active composition, or a pending save. Save or discard your draft before confirming adoption, then load a new preview.",
+      );
+      assert.equal(await preview.getAttribute("data-adoption-retired"), "true");
+      assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
+      assert.equal(
+        await preview.locator('[data-adoption-checkbox="human"]').isChecked(),
+        false,
+      );
+      await page.waitForTimeout(80);
+      assert.equal(confirmRequests().length, 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("active composition blocks confirm dispatch", async () => {
+    state = createState({ previewProfile: "narrow" });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      const preview = page.locator(".adoption-preview");
+      await page.evaluate(() => document.dispatchEvent(new Event("compositionstart")));
+      await preview.locator(".adoption-submit").click();
+      await preview.locator(".adoption-error").waitFor();
+      assert.equal(confirmRequests().length, 0);
+      assert.ok((await preview.locator(".adoption-error").innerText()).includes("active composition"));
+      await page.evaluate(() => document.dispatchEvent(new Event("compositionend")));
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("local edits made during held post-confirm refresh are preserved", async () => {
+    state = createState({ previewProfile: "broad" });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      const preview = page.locator(".adoption-preview");
+      const gate = { ...createGate(), noteId: NOTE_A };
+      state.noteGate = gate;
+      await preview.locator(".adoption-submit").click();
+      await waitUntil(() => gate.arrived, "held note refresh arrival");
+      assert.equal(confirmRequests().length, 1);
+      const title = page.locator("#note-title");
+      await title.fill("Edited during refresh");
+      gate.release();
+      await preview.locator(".adoption-success").waitFor();
+      await preview.locator(".adoption-warning").waitFor();
+      assert.equal(
+        await preview.locator(".adoption-warning").first().innerText(),
+        "The adoption was committed on the server, but local edits or a newer revision were detected. Your local draft was preserved and was not overwritten.",
+      );
+      assert.equal(await title.inputValue(), "Edited during refresh");
+      assert.equal(await preview.getAttribute("data-adoption-stale"), "false");
+      assert.equal(await preview.locator(".adoption-banner.is-stale").count(), 0);
+      assert.equal(confirmRequests().length, 1);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("newer revision during held post-confirm refresh is not overwritten", async () => {
+    state = createState({ previewProfile: "narrow" });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      const preview = page.locator(".adoption-preview");
+      const gate = { ...createGate(), noteId: NOTE_A };
+      state.noteGate = gate;
+      await preview.locator(".adoption-submit").click();
+      await waitUntil(() => gate.arrived, "held note refresh arrival");
+      const fresher = state.noteDetails.get(NOTE_A);
+      fresher.rev = 4;
+      fresher.body = "# Alpha\n\nNewer server body";
+      gate.release();
+      await preview.locator(".adoption-success").waitFor();
+      await preview.locator(".adoption-warning").waitFor();
+      assert.ok(
+        (await preview.locator(".adoption-warning").first().innerText()).includes(
+          "local draft was preserved and was not overwritten",
+        ),
+      );
+      assert.equal(await page.locator("#note-title").inputValue(), "Alpha target");
+      assert.ok((await page.locator(".status").innerText()).includes("Revision 2"));
+      assert.equal(await preview.locator(".adoption-banner.is-stale").count(), 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("binding mismatch preview fails closed", async () => {
+    state = createState();
+    state.previewProfile = (base) => ({ ...base, canonical_target_note_id: NOTE_B });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      const { picker } = await openAdoptionPanel(page);
+      await picker.locator('[data-adoption-search="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+          "ready",
+      );
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_A);
+      await picker.locator('[data-adoption-target="true"]').selectOption(NOTE_A);
+      await picker.locator('[data-adoption-load-preview="true"]').click();
+      await waitPreviewSettled(page);
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+      assert.equal(
+        await page.locator("[data-adoption-preview-error]").innerText(),
+        "The preview response did not match the selected artifact, version, target, mode, and revision. Nothing can be confirmed.",
+      );
+      assert.equal(confirmRequests().length, 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("removed target clears preview after list refresh", async () => {
+    state = createState();
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { target: NOTE_B });
+      assert.equal(await page.locator(".adoption-preview").count(), 1);
+      const list = state.notesByWorkspace.get(WID);
+      state.notesByWorkspace.set(
+        WID,
+        list.filter((item) => item.id !== NOTE_B),
+      );
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await page.waitForFunction(
+        () =>
+          document.querySelector('[data-adoption-target="true"]')?.value === "" &&
+          !document.querySelector(".adoption-preview"),
+      );
+      const picker = page.locator("#context .adoption-picker");
+      assert.equal(await picker.locator('[data-adoption-target="true"] option').count(), 2);
+      assert.equal(
+        await picker.locator(`[data-adoption-target="true"] option[value="${NOTE_B}"]`).count(),
+        0,
+      );
+      assert.equal(await picker.locator('[data-adoption-load-preview="true"]').isDisabled(), true);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("search failure and overlapping search clear obsolete selections", async () => {
+    state = createState();
+    const page = (activePage = await newPage({ allowHttpConsoleErrors: true }));
+    try {
+      await gotoApp(page);
+      const { picker } = await openAdoptionPanel(page);
+      await picker.locator('[data-adoption-search="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+          "ready",
+      );
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_A);
+      await picker.locator('[data-adoption-target="true"]').selectOption(NOTE_A);
+      await picker.locator('[data-adoption-load-preview="true"]').click();
+      await waitPreviewSettled(page);
+      assert.equal(previewRequests().length, 1);
+      state.searchMode = "error";
+      await picker.locator('[data-adoption-search="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+          "error",
+      );
+      assert.equal(await picker.locator('[data-adoption-artifact="true"]').inputValue(), "");
+      assert.equal(await picker.locator('[data-adoption-artifact-version="true"]').inputValue(), "");
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+      assert.equal(await picker.locator('[data-adoption-load-preview="true"]').isDisabled(), true);
+      await page.waitForTimeout(50);
+      assert.equal(previewRequests().length, 1);
+
+      state.searchMode = "ok";
+      await picker.locator('[data-adoption-search="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+          "ready",
+      );
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_A);
+      const gate = createGate();
+      state.searchGate = gate;
+      await picker.locator('[data-adoption-query="true"]').fill("Alpha");
+      await picker.locator('[data-adoption-search="true"]').click();
+      await waitUntil(() => gate.arrived, "held overlapping search arrival");
+      assert.equal(
+        await picker.locator('[data-adoption-load-preview="true"]').isDisabled(),
+        true,
+      );
+      await picker.locator('[data-adoption-artifact="true"]').selectOption(ARTIFACT_B);
+      gate.release();
+      await page.waitForFunction(
+        () =>
+          document.querySelector("[data-adoption-picker]")?.getAttribute("data-adoption-search-state") ===
+            "ready" &&
+          document.querySelector('[data-adoption-artifact="true"]')?.value === "",
+      );
+      assert.equal(await picker.locator('[data-adoption-artifact-version="true"]').inputValue(), "");
+      assert.equal(await page.locator(".adoption-preview").count(), 0);
+      assert.equal(await picker.locator('[data-adoption-load-preview="true"]').isDisabled(), true);
+      await page.waitForTimeout(50);
+      assert.equal(previewRequests().length, 1);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("known unwritable targets are excluded from the picker", async () => {
+    state = createState();
+    state.writePermission.set(NOTE_A, false);
+    const list = state.notesByWorkspace.get(WID);
+    const summaryB = list.find((item) => item.id === NOTE_B);
+    summaryB.write = false;
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      const { picker } = await openAdoptionPanel(page);
+      await page.waitForFunction(
+        () =>
+          document.querySelectorAll('[data-adoption-target="true"] option').length === 1 &&
+          document.querySelector('[data-adoption-target="true"]')?.disabled === true,
+      );
+      assert.equal(await picker.locator('[data-adoption-target="true"] option').count(), 1);
+      assert.ok((await picker.innerText()).includes("No saved writable pages are available."));
+      assert.equal(await picker.locator('[data-adoption-load-preview="true"]').isDisabled(), true);
+      assert.equal(previewRequests().length, 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("rejected proposal stays retired across RAG tab switches", async () => {
+    state = createState({ previewProfile: "broad" });
+    const page = (activePage = await newPage({ allowHttpConsoleErrors: true }));
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      let preview = page.locator(".adoption-preview");
+      state.confirmError = {
+        status: 403,
+        code: "write_denied",
+        detail: "SECRET_TAB_RETIRE",
+      };
+      await preview.locator(".adoption-submit").click();
+      await preview.locator(".adoption-error").waitFor();
+      assert.equal(confirmRequests().length, 1);
+      await switchContextTab(page, 1440, "Connections");
+      await page.locator(".adoption-preview").waitFor({ state: "detached" });
+      await switchContextTab(page, 1440, "RAG");
+      preview = page.locator(".adoption-preview");
+      await preview.waitFor();
+      assert.equal(await preview.getAttribute("data-adoption-retired"), "true");
+      assert.equal(
+        await preview.locator(".adoption-error").innerText(),
+        "You no longer have permission to confirm this proposal.",
+      );
+      assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
+      assert.equal(
+        await preview.locator('[data-adoption-checkbox="human"]').isDisabled(),
+        true,
+      );
+      await preview.locator("form").evaluate((form) => form.requestSubmit());
+      await page.waitForTimeout(80);
+      assert.equal(confirmRequests().length, 1);
+      assert.equal(previewRequests().length, 1);
+      await page.locator("#context [data-adoption-load-preview]").click();
+      await waitPreviewSettled(page);
+      preview = page.locator(".adoption-preview");
+      await preview.waitFor();
+      assert.equal(previewRequests().length, 2);
+      assert.equal(await preview.getAttribute("data-adoption-retired"), "false");
+      assert.equal(await preview.getAttribute("data-adoption-state"), "ready");
+      assert.equal(await preview.locator(".adoption-error").count(), 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("in-flight confirm survives RAG tab switch and completes refresh", async () => {
+    state = createState({ previewProfile: "broad" });
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      let preview = page.locator(".adoption-preview");
+      const gate = createGate();
+      state.confirmGate = gate;
+      const confirmIndex = state.requests.length;
+      await preview.locator(".adoption-submit").click();
+      await waitUntil(() => gate.arrived, "held confirm arrival");
+      await switchContextTab(page, 1440, "Connections");
+      await page.locator(".adoption-preview").waitFor({ state: "detached" });
+      await switchContextTab(page, 1440, "RAG");
+      preview = page.locator(".adoption-preview");
+      await preview.waitFor();
+      assert.equal(await preview.getAttribute("data-adoption-pending"), "true");
+      assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
+      assert.equal(
+        await preview.locator('[data-adoption-checkbox="human"]').isDisabled(),
+        true,
+      );
+      gate.release();
+      await preview.locator(".adoption-success").waitFor();
+      await waitUntil(
+        () => {
+          const after = state.requests.slice(confirmIndex);
+          return (
+            after.some((request) => request.method === "GET" && request.path === "/api/status") &&
+            after.some((request) => request.method === "GET" && request.path === `/api/notes/${NOTE_A}`) &&
+            after.some(
+              (request) =>
+                request.method === "GET" && request.path === `/api/notes/${NOTE_A}/versions`,
+            )
+          );
+        },
+        "post-confirm refresh after tab switch",
+      );
+      assert.equal(confirmRequests().length, 1);
+      assert.equal(await preview.getAttribute("data-adoption-stale"), "false");
+      assert.equal(await preview.locator(".adoption-banner.is-stale").count(), 0);
+      assert.equal(await preview.locator(".adoption-warning").count(), 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("status 500 after confirm still refreshes note and warns safely", async () => {
+    state = createState();
+    const page = (activePage = await newPage({ allowHttpConsoleErrors: true }));
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      const preview = page.locator(".adoption-preview");
+      const confirmIndex = state.requests.length;
+      state.failures["/status"] = {
+        status: 500,
+        detail: "SECRET_STATUS_DETAIL_500",
+      };
+      await preview.locator(".adoption-submit").click();
+      await preview.locator(".adoption-success").waitFor();
+      await preview.locator(".adoption-warning").waitFor();
+      assert.equal(
+        await preview.locator(".adoption-warning").innerText(),
+        "Adoption was confirmed, but some page data could not be refreshed. Reload to verify the latest note, history, and job state.",
+      );
+      assert.equal((await preview.innerText()).includes("SECRET_STATUS_DETAIL_500"), false);
+      assert.equal((await page.locator("body").innerText()).includes("SECRET_STATUS_DETAIL_500"), false);
+      assert.equal(confirmRequests().length, 1);
+      assert.ok(
+        (await page.locator(".status").innerText()).includes("Revision 3"),
+      );
+      assert.ok(
+        state.requests
+          .slice(confirmIndex)
+          .some((request) => request.method === "GET" && request.path === `/api/notes/${NOTE_A}`),
+      );
+      assert.equal(await preview.locator(".adoption-banner.is-stale").count(), 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("versions 500 after confirm warns safely without hiding note reload", async () => {
+    state = createState();
+    const page = (activePage = await newPage({ allowHttpConsoleErrors: true }));
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      const preview = page.locator(".adoption-preview");
+      state.failures[`/notes/${NOTE_A}/versions`] = {
+        status: 500,
+        detail: "SECRET_VERSIONS_DETAIL_500",
+      };
+      await preview.locator(".adoption-submit").click();
+      await preview.locator(".adoption-success").waitFor();
+      await preview.locator(".adoption-warning").waitFor();
+      assert.equal(
+        await preview.locator(".adoption-warning").innerText(),
+        "Adoption was confirmed, but some page data could not be refreshed. Reload to verify the latest note, history, and job state.",
+      );
+      assert.equal((await page.locator("body").innerText()).includes("SECRET_VERSIONS_DETAIL_500"), false);
+      assert.equal(confirmRequests().length, 1);
+      assert.ok(
+        (await page.locator(".status").innerText()).includes("Revision 3"),
+      );
+      assert.ok(
+        state.requests.some(
+          (request) =>
+            request.method === "GET" && request.path === `/api/notes/${NOTE_A}/versions`,
+        ),
+      );
+      assert.equal(await preview.locator(".adoption-banner.is-stale").count(), 0);
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
+  await runScenario("empty 200 confirm receipt is uncertain and retires without replay", async () => {
+    state = createState();
+    state.confirmReceiptOverride = {};
+    const page = (activePage = await newPage());
+    try {
+      await gotoApp(page);
+      await preparePreview(page, 1440, { checkboxes: true });
+      const preview = page.locator(".adoption-preview");
+      const confirmIndex = state.requests.length;
+      await preview.locator(".adoption-submit").click();
+      await preview.locator(".adoption-error").waitFor();
+      assert.equal(
+        await preview.locator(".adoption-error").innerText(),
+        "The confirmation response could not be verified. Adoption status is uncertain; the page was refreshed without resubmitting. Reload and check the target note before trying again.",
+      );
+      assert.equal(await preview.locator(".adoption-success").count(), 0);
+      assert.equal(await preview.getAttribute("data-adoption-state"), "uncertain");
+      assert.equal(await preview.getAttribute("data-adoption-retired"), "true");
+      assert.equal(await preview.locator(".adoption-submit").isDisabled(), true);
+      await waitUntil(
+        () => {
+          const after = state.requests.slice(confirmIndex);
+          return (
+            after.some((request) => request.method === "GET" && request.path === "/api/status") &&
+            after.some((request) => request.method === "GET" && request.path === `/api/notes/${NOTE_A}`)
+          );
+        },
+        "uncertain receipt reconcile refresh",
+      );
+      await page.waitForTimeout(100);
+      assert.equal(confirmRequests().length, 1);
+      assert.equal(await page.locator("#note-title").inputValue(), "Alpha target");
+      assert.ok((await page.locator(".status").innerText()).includes("Revision 2"));
+      assert.deepEqual(page.__errors, []);
+    } finally {
+      await page.close();
+    }
+  });
+
   for (const [width, height] of [
     [1440, 900],
     [390, 844],
@@ -1468,8 +2031,8 @@ try {
             );
             const expectedDeclassification =
               lang === "ko"
-                ? "위에 표시된 추가 읽기 권한자와 이 내용을 공유하는 것을 승인합니다"
-                : "I authorize sharing this content with the additional readers shown above";
+                ? "위에 표시된 추가 읽기 권한자, 편집 권한자, 공유 링크 및 MCP 위임과 이 내용을 공유하는 것을 승인합니다"
+                : "I authorize sharing this content with the additional readers, editors, share links, and MCP delegations shown above";
             assert.ok((await declassification.locator("xpath=..").innerText()).includes(expectedDeclassification));
             await declassification.check();
             await preview.locator('[data-adoption-checkbox="human"]').check();

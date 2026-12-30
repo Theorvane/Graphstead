@@ -1706,6 +1706,7 @@ button.db-view-tab { flex: 0 0 auto; cursor: pointer; white-space: nowrap; borde
 .adoption-check:has(input:disabled) { cursor: default; opacity: .7; }
 .adoption-check span { min-width: 0; overflow-wrap: anywhere; }
 .adoption-error { margin: 0; font-size: 12px; line-height: 1.5; color: var(--danger); overflow-wrap: anywhere; }
+.adoption-warning { margin: 0; padding: 6px 8px; border: 1px solid var(--warn); border-radius: 6px; background: var(--warn-soft); color: var(--ink); font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
 .adoption-success { margin: 0; font-size: 12px; line-height: 1.5; color: var(--in); overflow-wrap: anywhere; }
 .adoption-submit { max-width: 100%; min-height: 32px; justify-content: center; white-space: normal; overflow-wrap: anywhere; }
 .adoption-preview button:focus-visible, .adoption-preview input:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }

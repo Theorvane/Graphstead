@@ -819,7 +819,18 @@ export const en: TranslationResources = {
       "The required declassification confirmation no longer matches this proposal. Refresh the preview and try again.",
     confirmInvalid:
       "The confirmation request was rejected as invalid. Refresh the preview and try again.",
+    confirmLocalDraft:
+      "This note has unsaved local edits, an active composition, or a pending save. Save or discard your draft before confirming adoption, then load a new preview.",
+    confirmUncertain:
+      "The confirmation response could not be verified. Adoption status is uncertain; the page was refreshed without resubmitting. Reload and check the target note before trying again.",
     confirmFailed: "Could not submit the adoption confirmation.",
+    partialRefreshWarning:
+      "Adoption was confirmed, but some page data could not be refreshed. Reload to verify the latest note, history, and job state.",
+    reconcileWarning:
+      "The adoption was committed on the server, but local edits or a newer revision were detected. Your local draft was preserved and was not overwritten.",
+    previewMismatch:
+      "The preview response did not match the selected artifact, version, target, mode, and revision. Nothing can be confirmed.",
+    pickerArtifactUnavailable: "Select an artifact and version from the current search results.",
     audienceHeading: "Audience impact",
     audienceBody:
       "These counts and scope labels come from the live server audience review. Hidden readers, identities, and tokens are never shown.",
@@ -851,7 +862,7 @@ export const en: TranslationResources = {
     declassificationNotRequired:
       "No readers, editors, or link scopes are added beyond the source audience. No declassification confirmation is required.",
     declassificationCheckbox:
-      "I authorize sharing this content with the additional readers shown above",
+      "I authorize sharing this content with the additional readers, editors, share links, and MCP delegations shown above",
     invalidPolicyHeading: "Preview cannot be confirmed",
     invalidPolicy:
       "This preview is missing required server policy fields or returned malformed policy data. Confirmation is disabled.",

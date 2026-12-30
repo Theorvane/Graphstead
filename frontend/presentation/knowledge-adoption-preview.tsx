@@ -1,13 +1,11 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useEffect, useId, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
   AdoptionAudienceDiff,
   AdoptionAudienceScope,
   AdoptionConfirmRequest,
-  AdoptionConfirmResult,
   AdoptionPreviewProposal,
   AdoptionPreviewResponse,
-  WikiClient,
 } from "../contracts/wiki";
 
 type DiffKind = "meta" | "remove" | "add" | "context";
@@ -17,18 +15,22 @@ interface DiffRow {
   text: string;
 }
 
+export interface AdoptionConfirmOutcome {
+  kind: "success" | "error" | "uncertain";
+  code?: string;
+  partialRefresh?: boolean;
+  reconcile?: boolean;
+}
+
 export interface KnowledgeAdoptionPreviewProps {
-  api?: WikiClient;
   preview: AdoptionPreviewResponse | null;
   unavailable?: boolean;
   stale?: boolean;
   currentRevision?: number;
   targetTitle?: string;
-  onConfirm?: (
-    request: AdoptionConfirmRequest,
-  ) => Promise<AdoptionConfirmResult | void> | AdoptionConfirmResult | void;
-  onConfirmed?: (result: AdoptionConfirmResult, request: AdoptionConfirmRequest) => void;
-  onNotify?: (message: string) => void;
+  confirmPending?: boolean;
+  confirmOutcome?: AdoptionConfirmOutcome | null;
+  onConfirm?: (request: AdoptionConfirmRequest, proposal: AdoptionPreviewProposal) => void;
   onDismiss?: () => void;
 }
 
@@ -164,10 +166,15 @@ function validateProposal(value: unknown): AdoptionPreviewProposal | null {
     audienceDiff.added_readers > 0 ||
     audienceDiff.added_editors > 0 ||
     audienceDiff.added_link_scopes.length > 0;
+  const addedPublicRead = audienceDiff.added_link_scopes.some(
+    (scope) => scope.kind === "share_link" && scope.access_mode === "public_read",
+  );
   if (
     computedDeclassification !== value.declassification_required ||
     audienceDiff.added_readers > audienceDiff.target_readers ||
-    audienceDiff.added_editors > audienceDiff.target_readers
+    audienceDiff.added_editors > audienceDiff.target_readers ||
+    audienceDiff.target_readers - audienceDiff.added_readers > audienceDiff.source_common_readers ||
+    (addedPublicRead && !audienceDiff.public_read)
   ) {
     return null;
   }
@@ -207,20 +214,6 @@ function parseDiffRows(diff: string): DiffRow[] {
   return rows;
 }
 
-function errorStatus(err: unknown): number {
-  return err && typeof err === "object" && "status" in err
-    ? Number((err as { status?: unknown }).status) || 0
-    : 0;
-}
-
-function errorCode(err: unknown): string {
-  if (err && typeof err === "object" && "code" in err) {
-    const code = (err as { code?: unknown }).code;
-    if (typeof code === "string") return code;
-  }
-  return err instanceof Error ? err.message : "";
-}
-
 function formatExpiry(expires: string, language: string): string {
   const ms = Date.parse(expires);
   if (!Number.isFinite(ms)) return expires;
@@ -232,32 +225,20 @@ function formatExpiry(expires: string, language: string): string {
 }
 
 export function KnowledgeAdoptionPreview({
-  api,
   preview,
   unavailable = false,
   stale = false,
   currentRevision,
   targetTitle,
+  confirmPending = false,
+  confirmOutcome = null,
   onConfirm,
-  onConfirmed,
-  onNotify,
   onDismiss,
 }: KnowledgeAdoptionPreviewProps) {
   const { t, i18n } = useTranslation();
   const ids = useId().replace(/:/g, "");
   const [humanConfirmed, setHumanConfirmed] = useState(false);
   const [declassificationConfirmed, setDeclassificationConfirmed] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [success, setSuccess] = useState(false);
-  const [errorMessage, setErrorMessage] = useState("");
-  const [serverUnavailable, setServerUnavailable] = useState(false);
-  const [forbidden, setForbidden] = useState(false);
-  const [invalidRequest, setInvalidRequest] = useState(false);
-  const [staleError, setStaleError] = useState(false);
-  const [, setInFlightVersion] = useState(0);
-  const requestSeqRef = useRef(0);
-  const mountedRef = useRef(true);
-  const inFlightKeysRef = useRef<Set<string>>(new Set());
 
   const rawProposal = preview && isRecord(preview) ? preview.proposal : null;
   const proposal = validateProposal(rawProposal);
@@ -273,35 +254,24 @@ export function KnowledgeAdoptionPreview({
         proposal.mode,
       ].join(":")
     : "";
-  const proposalKey = proposalIdentity;
-  const activeIdentityRef = useRef(proposalIdentity);
-  const activeKeyRef = useRef(proposalKey);
-  activeKeyRef.current = proposalKey;
-  if (activeIdentityRef.current !== proposalIdentity) {
-    activeIdentityRef.current = proposalIdentity;
-    requestSeqRef.current += 1;
-  }
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      requestSeqRef.current += 1;
-      inFlightKeysRef.current.clear();
-    };
-  }, []);
 
   useEffect(() => {
     setHumanConfirmed(false);
     setDeclassificationConfirmed(false);
-    setBusy(false);
-    setSuccess(false);
-    setErrorMessage("");
-    setServerUnavailable(false);
-    setForbidden(false);
-    setInvalidRequest(false);
-    setStaleError(false);
-  }, [proposalIdentity]);
+  }, [confirmOutcome, confirmPending, proposalIdentity]);
+
+  const outcome = confirmOutcome ?? null;
+  const outcomeCode = outcome?.kind === "error" ? (outcome.code ?? "") : "";
+  const serverUnavailable = outcomeCode === "unavailable";
+  const forbidden = outcomeCode === "forbidden";
+  const invalidRequest = outcomeCode === "invalid";
+  const localDraftBlocked = outcomeCode === "local-draft";
+  const staleError =
+    outcomeCode === "stale" || outcomeCode === "conflict" || outcomeCode === "declassification";
+  const pending = Boolean(confirmPending);
+  const success = outcome?.kind === "success";
+  const uncertain = outcome?.kind === "uncertain";
+  const retired = outcome !== null;
 
   if (!preview && !unavailable) return null;
 
@@ -355,20 +325,18 @@ export function KnowledgeAdoptionPreview({
     typeof currentRevision === "number" &&
     expectedRevision !== null &&
     currentRevision !== expectedRevision;
-  const isStale = stale || staleError || revisionMismatch;
-  const dispatchAvailable = Boolean(api || onConfirm);
-  const disabled = !dispatchAvailable || forbidden || invalidRequest;
-  const inFlightForCurrent = proposalKey.length > 0 && inFlightKeysRef.current.has(proposalKey);
-  const pending = busy || inFlightForCurrent;
+  const isStale = !success && !uncertain && (stale || staleError || revisionMismatch);
+  const dispatchAvailable = Boolean(onConfirm);
+  const disabled =
+    !dispatchAvailable || forbidden || invalidRequest || localDraftBlocked || retired;
   const canConfirm = Boolean(
     proposal &&
-      dispatchAvailable &&
-      proposalKey &&
       !pending &&
-      !inFlightForCurrent &&
+      !retired &&
       !isStale &&
       !forbidden &&
       !invalidRequest &&
+      !localDraftBlocked &&
       humanConfirmed &&
       (!declassificationRequired || declassificationConfirmed),
   );
@@ -387,30 +355,42 @@ export function KnowledgeAdoptionPreview({
   const targetLabel = targetTitle || t("adoption.targetUntitled");
   const state = pending
     ? "pending"
-    : isStale
-      ? "stale"
-      : forbidden
-        ? "forbidden"
-        : invalidRequest
-          ? "invalid"
-          : "ready";
+    : success
+      ? "confirmed"
+      : uncertain
+        ? "uncertain"
+        : isStale
+          ? "stale"
+          : forbidden
+            ? "forbidden"
+            : invalidRequest || localDraftBlocked
+              ? "invalid"
+              : retired
+                ? "retired"
+                : "ready";
 
-  async function submit(event: React.FormEvent<HTMLFormElement>) {
+  let errorMessage = "";
+  if (outcome?.kind === "error") {
+    if (outcomeCode === "forbidden") errorMessage = t("adoption.confirmForbidden");
+    else if (outcomeCode === "stale") errorMessage = t("adoption.confirmStale");
+    else if (outcomeCode === "conflict") errorMessage = t("adoption.confirmConflict");
+    else if (outcomeCode === "declassification")
+      errorMessage = t("adoption.confirmDeclassificationRequired");
+    else if (outcomeCode === "invalid") errorMessage = t("adoption.confirmInvalid");
+    else if (outcomeCode === "local-draft") errorMessage = t("adoption.confirmLocalDraft");
+    else if (outcomeCode === "unavailable") errorMessage = t("adoption.unavailable404");
+    else errorMessage = t("adoption.confirmFailed");
+  } else if (outcome?.kind === "uncertain") {
+    errorMessage = t("adoption.confirmUncertain");
+  }
+  const warningMessages: string[] = [];
+  if (outcome?.reconcile) warningMessages.push(t("adoption.reconcileWarning"));
+  if (outcome?.partialRefresh) warningMessages.push(t("adoption.partialRefreshWarning"));
+
+  function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!proposal || !canConfirm) return;
-    if (!proposalKey || inFlightKeysRef.current.has(proposalKey)) return;
+    if (!proposal || !canConfirm || !onConfirm) return;
     if (declassificationRequired && !declassificationConfirmed) return;
-    inFlightKeysRef.current.add(proposalKey);
-    const requestKey = proposalKey;
-    const requestSeq = ++requestSeqRef.current;
-    const requestIdentity = proposalIdentity;
-    const requestIsActive = () =>
-      mountedRef.current &&
-      requestSeqRef.current === requestSeq &&
-      activeIdentityRef.current === requestIdentity;
-    setBusy(true);
-    setSuccess(false);
-    setErrorMessage("");
     const request: AdoptionConfirmRequest = {
       derived_artifact_id: proposal.derived_artifact_id,
       derived_artifact_version: proposal.derived_artifact_version,
@@ -424,61 +404,7 @@ export function KnowledgeAdoptionPreview({
       modify_manual_annotations: false,
       declassification_confirmed: declassificationRequired ? declassificationConfirmed : false,
     };
-    try {
-      let result: AdoptionConfirmResult = {};
-      if (api) {
-        result = await api<AdoptionConfirmResult>("/knowledge/adoptions/confirm", {
-          method: "POST",
-          body: request,
-        });
-      } else if (onConfirm) {
-        result = (await onConfirm(request)) ?? {};
-      }
-      if (!requestIsActive()) return;
-      setHumanConfirmed(false);
-      setDeclassificationConfirmed(false);
-      setSuccess(true);
-      onNotify?.(t("adoption.confirmedStatus"));
-      onConfirmed?.(result, request);
-    } catch (err) {
-      if (!requestIsActive()) return;
-      setHumanConfirmed(false);
-      setDeclassificationConfirmed(false);
-      setSuccess(false);
-      const status = errorStatus(err);
-      const code = errorCode(err);
-      if (status === 404 || code === "adoption_unavailable") {
-        setServerUnavailable(true);
-        setErrorMessage(t("adoption.unavailable404"));
-      } else if (status === 403 || code === "write_denied") {
-        setForbidden(true);
-        setErrorMessage(t("adoption.confirmForbidden"));
-      } else if (
-        status === 409 ||
-        code === "precondition_stale" ||
-        code === "confirmation_digest_mismatch"
-      ) {
-        setStaleError(true);
-        setErrorMessage(
-          code === "confirmation_digest_mismatch"
-            ? t("adoption.confirmConflict")
-            : code === "human_confirmation_required"
-              ? t("adoption.confirmDeclassificationRequired")
-              : t("adoption.confirmStale"),
-        );
-      } else if (status === 400 || code === "invalid_adoption_request") {
-        setInvalidRequest(true);
-        setErrorMessage(t("adoption.confirmInvalid"));
-      } else {
-        setErrorMessage(t("adoption.confirmFailed"));
-      }
-    } finally {
-      inFlightKeysRef.current.delete(requestKey);
-      if (requestIsActive()) setBusy(false);
-      if (mountedRef.current && activeKeyRef.current === requestKey) {
-        setInFlightVersion((value) => value + 1);
-      }
-    }
+    onConfirm(request, proposal);
   }
 
   return (
@@ -494,6 +420,7 @@ export function KnowledgeAdoptionPreview({
       data-adoption-declassification-confirmed={String(declassificationConfirmed)}
       data-adoption-invalid={String(invalidRequest)}
       data-adoption-unavailable={String(serverUnavailable)}
+      data-adoption-retired={String(retired)}
     >
       <div className="adoption-header">
         <h4 id={`${ids}-heading`}>{t("adoption.heading")}</h4>
@@ -717,7 +644,7 @@ export function KnowledgeAdoptionPreview({
         </div>
       </div>
 
-      <form className="adoption-confirm" onSubmit={(event) => void submit(event)} noValidate>
+      <form className="adoption-confirm" onSubmit={submit} noValidate>
         <h5>{t("adoption.confirmHeading")}</h5>
         <p className="adoption-digest" data-adoption-digest={confirmationDigest}>
           <span>{t("adoption.digestLabel")}</span>
@@ -734,13 +661,9 @@ export function KnowledgeAdoptionPreview({
           <input
             type="checkbox"
             data-adoption-checkbox="human"
-            checked={humanConfirmed}
+            checked={humanConfirmed && !pending && !retired && !isStale}
             disabled={pending || disabled || isStale}
-            onChange={(event) => {
-              setHumanConfirmed(event.target.checked);
-              setSuccess(false);
-              setErrorMessage("");
-            }}
+            onChange={(event) => setHumanConfirmed(event.target.checked)}
           />
           <span>{t("adoption.confirmCheckbox")}</span>
         </label>
@@ -749,13 +672,9 @@ export function KnowledgeAdoptionPreview({
             <input
               type="checkbox"
               data-adoption-checkbox="declassification"
-              checked={declassificationConfirmed}
+              checked={declassificationConfirmed && !pending && !retired && !isStale}
               disabled={pending || disabled || isStale}
-              onChange={(event) => {
-                setDeclassificationConfirmed(event.target.checked);
-                setSuccess(false);
-                setErrorMessage("");
-              }}
+              onChange={(event) => setDeclassificationConfirmed(event.target.checked)}
             />
             <span>{t("adoption.declassificationCheckbox")}</span>
           </label>
@@ -771,6 +690,11 @@ export function KnowledgeAdoptionPreview({
             {t("adoption.confirmedStatus")}
           </p>
         )}
+        {warningMessages.map((message) => (
+          <p key={message} className="adoption-warning" role="alert">
+            {message}
+          </p>
+        ))}
         <button type="submit" className="btn pri adoption-submit" disabled={!canConfirm}>
           {pending ? t("adoption.confirmPending") : t("adoption.confirmButton")}
         </button>

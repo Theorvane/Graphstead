@@ -883,19 +883,19 @@ export interface AdoptionConfirmRequest {
   declassification_confirmed: boolean;
 }
 export interface AdoptionConfirmResult {
-  status?: string;
-  execution_status?: string;
-  proposal_digest?: string;
-  confirmation_digest?: string;
-  audience_diff_digest?: string;
-  declassification_required?: boolean;
-  declassification_confirmed?: boolean;
-  target_note_id?: string;
-  derived_artifact_id?: string;
-  derived_artifact_version?: number;
-  mode?: AdoptionPreviewMode;
-  expected_revision?: number;
-  revision?: number;
+  status: "committed";
+  execution_status: "committed";
+  proposal_digest: string;
+  confirmation_digest: string;
+  audience_diff_digest: string;
+  declassification_required: boolean;
+  declassification_confirmed: boolean;
+  target_note_id: string;
+  derived_artifact_id: string;
+  derived_artifact_version: number;
+  mode: AdoptionPreviewMode;
+  expected_revision: number;
+  revision: number;
 }
 export interface DerivedArtifact {
   id: string;
