@@ -1,7 +1,15 @@
 /** Pure permission-gated bilingual settings search index. */
 
 export type SettingsTab =
-  "general" | "workspace" | "members" | "agent" | "embedding" | "organization" | "mcp" | "admin";
+  | "general"
+  | "workspace"
+  | "members"
+  | "agent"
+  | "embedding"
+  | "voice"
+  | "organization"
+  | "mcp"
+  | "admin";
 
 export interface SettingsCapabilities {
   signedIn: boolean;
@@ -190,6 +198,13 @@ export const SETTINGS_INDEX = [
       "model",
       "dimension",
     ],
+    gate: (c: SettingsCapabilities) => c.owner,
+  },
+  {
+    id: "voice.config",
+    tab: "voice" as SettingsTab,
+    nestedTab: undefined,
+    aliases: ["음성", "받아쓰기", "전사", "voice", "dictation", "STT"],
     gate: (c: SettingsCapabilities) => c.owner,
   },
   {

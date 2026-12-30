@@ -34,7 +34,7 @@ import type {
 } from "../contracts/wiki";
 import type { Update } from "../domain/editor-state";
 import { isComposing, errorMessage } from "./events";
-import React, { useEffect, useRef, useState, useReducer, useMemo } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState, useReducer, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Toggle from "@radix-ui/react-toggle-group";
@@ -88,7 +88,11 @@ import { useNavigation } from "./use-navigation";
 import { NavigationSettingsSection } from "./navigation-settings";
 import { SettingsSearch } from "./settings-search";
 import { EmbeddingSettingsSection } from "./embedding-settings";
+import { VoiceSettingsSection } from "./voice-settings";
+import { VoiceDictation } from "./voice-dictation";
 import { AwarenessSettingsSection } from "./awareness-settings";
+import { AwarenessOverlay } from "./awareness-overlay";
+import { useAwareness, useAwarenessSettings } from "./use-awareness";
 import { MAX_PINNED_NOTES, RECENT_PREVIEW_COUNT } from "../domain/navigation";
 import {
   closeOtherSessionTabs,
@@ -333,6 +337,16 @@ function readShareTokenFromLocation(): string | null {
     return null;
   }
 }
+function chosenAwarenessDisplayName(user: UserProfile | null): string | null {
+  const displayName = typeof user?.display_name === "string" ? user.display_name.trim() : "";
+  if (!displayName) return null;
+  const username = typeof user?.username === "string" ? user.username.trim().toLowerCase() : "";
+  if (!username) return displayName;
+  const localPart = username.includes("@") ? username.slice(0, username.indexOf("@")).trim() : "";
+  const normalized = displayName.toLowerCase();
+  if (normalized === username || (localPart !== "" && normalized === localPart)) return null;
+  return displayName;
+}
 function scrollToHeadingInBlocks(target: { index?: number; text?: string; anchor?: string }) {
   const headingsEl = [
     ...document.querySelectorAll<HTMLElement>(
@@ -492,6 +506,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [sheet, setSheet] = useState(false),
     [searchOpen, setSearchOpen] = useState(false),
     [agentSettingsVersion, setAgentSettingsVersion] = useState(0),
+    [voiceSettingsVersion, setVoiceSettingsVersion] = useState(0),
+    [voiceInvalidationToken, setVoiceInvalidationToken] = useState(0),
+    [voiceNavigationPending, setVoiceNavigationPending] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
     [query, setQuery] = useState(""),
     [searchMode, setSearchMode] = useState<SearchMode>("hybrid"),
@@ -604,6 +621,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     dbReplacementPending = useRef(false),
     pendingDatabaseIds = useRef(new Set<string>()),
     source = useRef<HTMLTextAreaElement>(null),
+    pendingSourceSelectionRef = useRef<{
+      start: number;
+      end: number;
+      direction: "forward" | "backward" | "none";
+    } | null>(null),
+    navigationPendingEpochRef = useRef<number | null>(null),
     canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
     pendingToc = useRef<{
@@ -618,6 +641,42 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   shareOpenRef.current = shareOpen;
   state.current = { note, raw, dirty };
   modeRef.current = mode;
+  useLayoutEffect(() => {
+    const pending = pendingSourceSelectionRef.current;
+    if (!pending) return;
+    pendingSourceSelectionRef.current = null;
+    if (mode !== "source") return;
+    const textarea = source.current;
+    if (!textarea) return;
+    const max = textarea.value.length;
+    const start = Math.min(pending.start, max);
+    const end = Math.min(pending.end, max);
+    if (textarea.selectionStart !== start || textarea.selectionEnd !== end) {
+      try {
+        textarea.setSelectionRange(start, end, pending.direction);
+      } catch {
+        textarea.setSelectionRange(start, end);
+      }
+    }
+  }, [raw, mode]);
+  function invalidateVoiceSession() {
+    setVoiceInvalidationToken((value) => value + 1);
+  }
+  function beginVoiceNavigation(epoch: number) {
+    invalidateVoiceSession();
+    navigationPendingEpochRef.current = epoch;
+    setVoiceNavigationPending(true);
+  }
+  function settleVoiceNavigation(epoch: number) {
+    if (epoch !== contextEpoch.current) return;
+    if (navigationPendingEpochRef.current !== epoch) return;
+    navigationPendingEpochRef.current = null;
+    setVoiceNavigationPending(false);
+  }
+  function clearVoiceNavigationPending() {
+    navigationPendingEpochRef.current = null;
+    setVoiceNavigationPending(false);
+  }
   function notify(text: string, action?: { label: string; run: () => void }) {
     setToast(text);
     setToastAction(action ?? null);
@@ -641,6 +700,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     api,
     authenticated: Boolean(csrf),
     userId: user?.id ?? "",
+    workspaceId,
+  });
+  const awarenessSettings = useAwarenessSettings({
+    api,
+    authenticated: Boolean(csrf),
+    sessionIdentity: user?.id ?? "",
     workspaceId,
   });
   const agentSurfaceOpen =
@@ -805,6 +870,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     previousView.current = "doc";
     setClosedPages(new Set());
     contextEpoch.current++;
+    invalidateVoiceSession();
+    clearVoiceNavigationPending();
     clearEpoch.current++;
     pendingDatabaseIds.current.clear();
     notesRefreshSeq.current++;
@@ -975,6 +1042,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setDbEntryView({});
       setCreateDbOpen(false);
       contextEpoch.current++;
+      invalidateVoiceSession();
+      clearVoiceNavigationPending();
       clearEpoch.current++;
       pendingDatabaseIds.current.clear();
       notesRefreshSeq.current++;
@@ -1496,6 +1565,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     )
       return false;
     const epoch = ++contextEpoch.current;
+    beginVoiceNavigation(epoch);
     // The row action now owns this note attempt, including any load error.
     if (rowPageOrigin) rowPageOrigin.epoch = epoch;
     try {
@@ -1506,7 +1576,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         api<Annotations>("/notes/" + id + "/annotations"),
       ]);
       if (epoch !== contextEpoch.current) return false;
-      if (rowPageOrigin && !isRowPageOriginCurrent(rowPageOrigin)) return false;
+      if (rowPageOrigin && !isRowPageOriginCurrent(rowPageOrigin)) {
+        settleVoiceNavigation(epoch);
+        return false;
+      }
       manualNavDone.current = true;
       clearHistoryUrl(n.id);
       setHistoryTarget(null);
@@ -1574,10 +1647,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           );
         });
       document.getElementById("main")?.focus();
+      settleVoiceNavigation(epoch);
       return true;
     } catch (error) {
-      if (epoch === contextEpoch.current && losesContext(error, id, state.current.note?.id))
-        clearContext();
+      if (epoch === contextEpoch.current) {
+        if (losesContext(error, id, state.current.note?.id)) clearContext();
+        else settleVoiceNavigation(epoch);
+      }
       throw error;
     }
   }
@@ -1705,6 +1781,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     if ((state.current.dirty || flushed !== previousRaw) && !confirm(t("dialogs.discardBeforeNew")))
       return false;
     contextEpoch.current++;
+    invalidateVoiceSession();
+    clearVoiceNavigationPending();
     setNote({ id: null, parent_id: parentId, title, rev: 0, indexed: 0 });
     setRawState("");
     setDirty(!!title);
@@ -2746,6 +2824,54 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         )
       : Boolean(note) && canEditWorkspace);
   canEditNoteRef.current = canEditNote;
+  const awarenessNoteId =
+    note?.id && (!note.workspace_id || note.workspace_id === workspaceId) ? note.id : null;
+  const awareness = useAwareness({
+    api,
+    authenticated: Boolean(csrf),
+    sessionIdentity: user?.id ?? "",
+    workspaceId,
+    noteId: awarenessNoteId,
+    role: workspaceRole,
+    writable: canEditNote,
+    displayName: chosenAwarenessDisplayName(user),
+    allowInsecureLoopback:
+      location.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname),
+    settings: awarenessSettings.settings,
+    reloadSettings: awarenessSettings.refresh,
+  });
+  const awarenessPresenceLabels = {
+    regionLabel: t("awareness.presence.regionLabel"),
+    unnamedParticipant: t("awareness.presence.unnamedParticipant"),
+    status: {
+      disabled:
+        awarenessSettings.settings?.deployment_enabled === true &&
+        awarenessSettings.settings?.opt_out === true
+          ? t("awareness.presence.statusOptOut")
+          : t("awareness.presence.statusOff"),
+      connecting: t("awareness.presence.statusConnecting"),
+      live: t("awareness.presence.statusLive"),
+      disconnected: t("awareness.presence.statusDisconnected"),
+    },
+  };
+  const voiceIsShared = Boolean(
+    note?.id &&
+      (sharedNotes.some((item) => item.id === note.id) ||
+        (note.workspace_id && workspaceId && note.workspace_id !== workspaceId)),
+  );
+  const voiceDisabled = !note?.id || conflict || saving || !canEditNote || voiceIsShared;
+  const voiceDisabledReason = !note?.id
+    ? t("voice.saveFirst")
+    : conflict
+      ? t("voice.conflictBlocked")
+      : saving
+        ? t("voice.savingBlocked")
+        : voiceIsShared
+          ? t("voice.sharedBlocked")
+          : !canEditNote
+            ? t("voice.readOnlyBlocked")
+            : "";
   const rows = useMemo(() => pageRows(notes, filter, closedPages), [notes, filter, closedPages]);
   const ancestorNotes: NoteSummary[] = [],
     visitedParents = new Set<string>(note?.id ? [note.id] : []);
@@ -3072,21 +3198,28 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const wsId = workspaceIdRef.current;
     const applyResponse = beginDbRequest(dbId, reload ? "reload" : "navigation", wsId ?? "");
     const epoch = reload ? contextEpoch.current : ++contextEpoch.current;
-    const detail = await api<DatabaseDetail>(
-      `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
-    );
-    if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return null;
-    if (reload && currentDb.current !== dbId) return null;
-    if (!applyResponse()) return null;
-    currentDb.current = dbId;
-    setActiveDatabase(detail);
-    setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));
-    if (!reload) {
-      setDbEntryView(options);
-      setView("database");
-      setDrawer(false);
+    if (!reload) beginVoiceNavigation(epoch);
+    try {
+      const detail = await api<DatabaseDetail>(
+        `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
+      );
+      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return null;
+      if (reload && currentDb.current !== dbId) return null;
+      if (!applyResponse()) return null;
+      currentDb.current = dbId;
+      setActiveDatabase(detail);
+      setDatabases((list) =>
+        list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)),
+      );
+      if (!reload) {
+        setDbEntryView(options);
+        setView("database");
+        setDrawer(false);
+      }
+      return detail;
+    } finally {
+      if (!reload) settleVoiceNavigation(epoch);
     }
-    return detail;
   }
 
   async function createNewDatabase(payload: {
@@ -3193,6 +3326,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       return;
     }
     contextEpoch.current++;
+    invalidateVoiceSession();
+    clearVoiceNavigationPending();
     setSessionTabs(nextState);
     state.current = { note: null, raw: "", dirty: false };
     setNote(null);
@@ -3252,6 +3387,63 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const sep = !current ? "" : current.endsWith(eol + eol) ? "" : eol + eol;
     setRaw(current + sep + md);
     notify(t("agent.insertedToast"));
+  }
+
+  function insertVoiceText(text: string, originEpoch: number): boolean {
+    if (!text.trim()) return false;
+    const epoch = originEpoch;
+    const wsId = workspaceIdRef.current;
+    const noteId = state.current.note?.id;
+    if (
+      epoch !== contextEpoch.current ||
+      !wsId ||
+      !noteId ||
+      !canEditNoteRef.current ||
+      conflictRef.current ||
+      savingRef.current
+    )
+      return false;
+    const noteWorkspace = state.current.note?.workspace_id;
+    if (noteWorkspace && noteWorkspace !== wsId) return false;
+    if (sharedNotes.some((item) => item.id === noteId)) return false;
+    const previousRaw = state.current.raw;
+    let flushed = previousRaw;
+    try {
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    } catch {
+      return false;
+    }
+    if (
+      epoch !== contextEpoch.current ||
+      wsId !== workspaceIdRef.current ||
+      state.current.note?.id !== noteId ||
+      !canEditNoteRef.current ||
+      conflictRef.current ||
+      savingRef.current
+    ) {
+      return false;
+    }
+    const eol = MD.eol(flushed);
+    const sep = !flushed
+      ? ""
+      : flushed.endsWith(eol + eol)
+        ? ""
+        : flushed.endsWith(eol)
+          ? eol
+          : eol + eol;
+    const next = flushed + sep + text;
+    const selection =
+      modeRef.current === "source" && source.current
+        ? {
+            start: source.current.selectionStart,
+            end: source.current.selectionEnd,
+            direction: source.current.selectionDirection ?? "none",
+          }
+        : null;
+    if (selection) pendingSourceSelectionRef.current = selection;
+    recordEdit(history.current, flushed);
+    setRaw(next, { record: false });
+    return true;
   }
 
   function navigateHistory(delta: -1 | 1) {
@@ -5913,6 +6105,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     data-full-width={fullWidth ? "true" : undefined}
                   >
                     {pageHeading()}
+                    {canEditWorkspace && (mode === "block" || mode === "source") && (
+                      <VoiceDictation
+                        key={`${workspaceId ?? ""}:${note.id ?? "new"}`}
+                        api={api}
+                        noteId={note.id}
+                        workspaceId={workspaceId}
+                        disabled={voiceDisabled}
+                        disabledReason={voiceDisabledReason}
+                        refreshToken={voiceSettingsVersion}
+                        contextEpoch={contextEpoch.current}
+                        invalidationToken={voiceInvalidationToken}
+                        navigationPending={voiceNavigationPending}
+                        onInsert={insertVoiceText}
+                        onNotify={notify}
+                      />
+                    )}
                     {mode === "source" ? (
                       sourceEditor
                     ) : (
@@ -5931,6 +6139,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       canEdit={canEditNote}
                       onOpen={safe(openNote)}
                       onAddSubpage={() => note.id && createSubpage(note.id)}
+                    />
+                    <AwarenessOverlay
+                      status={awareness.status}
+                      participants={awareness.participants}
+                      labels={awarenessPresenceLabels}
                     />
                   </div>
                 </div>
@@ -6174,10 +6387,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 {t("settings.tabAgent")}
               </Tabs.Trigger>
               {settingsCapabilities.owner && (
-                <Tabs.Trigger value="embedding">
-                  <Icon name="remote" />
-                  {t("settings.tabEmbedding")}
-                </Tabs.Trigger>
+                <>
+                  <Tabs.Trigger value="embedding">
+                    <Icon name="remote" />
+                    {t("settings.tabEmbedding")}
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="voice">
+                    <Icon name="source" />
+                    {t("settings.tabVoice")}
+                  </Tabs.Trigger>
+                </>
               )}
               <Tabs.Trigger value="organization">
                 <Icon name="auto" />
@@ -6209,6 +6428,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     organization: t("settings.tabOrganization"),
                     agent: t("settings.tabAgent"),
                     embedding: t("settings.tabEmbedding"),
+                    voice: t("settings.tabVoice"),
                     mcp: t("settings.tabMcp"),
                     admin: t("settings.tabAdmin"),
                   }[settingsTab]
@@ -6269,7 +6489,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   </Button>
                 </div>
               </div>
-              <AwarenessSettingsSection api={api} onNotify={notify} />
+              <AwarenessSettingsSection
+                api={api}
+                onNotify={notify}
+                settings={awarenessSettings.settings}
+                loading={!awarenessSettings.loaded && !awarenessSettings.failed}
+                onBeginSave={awarenessSettings.beginSave}
+                onSaved={awarenessSettings.applySaved}
+                onReconcile={awarenessSettings.reconcile}
+              />
             </Tabs.Content>
 
             <Tabs.Content value="workspace" className="settings-tab-body">
@@ -6569,6 +6797,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 api={api}
                 isOwner={settingsCapabilities.owner}
                 onNotify={notify}
+              />
+            </Tabs.Content>
+
+            <Tabs.Content value="voice" className="settings-tab-body">
+              <WorkspaceScopeBadge name={activeWorkspaceName} />
+              <VoiceSettingsSection
+                key={workspaceId ?? "none"}
+                api={api}
+                isOwner={settingsCapabilities.owner}
+                onNotify={notify}
+                onSaved={() => setVoiceSettingsVersion((v) => v + 1)}
               />
             </Tabs.Content>
 

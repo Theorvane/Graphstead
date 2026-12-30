@@ -32,7 +32,15 @@ export function createHttpClient({
     let body = init.body;
     if (init.method && init.method !== "GET") {
       headers["X-CSRF"] ??= getCsrf() || "";
-      if (!(body instanceof FormData)) {
+      if (body instanceof Blob) {
+        const contentType = body.type.split(";", 1)[0].trim();
+        if (contentType) headers["Content-Type"] = contentType;
+        else {
+          for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === "content-type") delete headers[key];
+          }
+        }
+      } else if (!(body instanceof FormData)) {
         headers["Content-Type"] = "application/json";
         body = JSON.stringify(body || {});
       }
