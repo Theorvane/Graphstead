@@ -22,6 +22,8 @@ from . import agent_api
 from . import chat_outbox
 from . import databases_api
 from . import embedding_api
+from .infra import embedding_provider as provider
+from .llm.security import SecurityError
 from . import voice_api
 from . import awareness_api
 from . import knowledge_service
@@ -381,6 +383,246 @@ def search(response:Response,q:str='',mode:str='keyword',row=Depends(current)):
     result=read_service.search_notes(q,mode,row['scope'])
     response.headers['X-Semantic-Available']='true' if result.semantic_available else 'false'
     return result
+
+_SEARCH_FIELDS = frozenset({'q','mode','expected_active','approval_id','model','external_query_confirmed'})
+_SEARCH_MAX_BODY_BYTES = 8192
+_SEARCH_MODEL_RE = re.compile(r'^[A-Za-z0-9_./:-]{1,128}$')
+
+async def _read_search_json(request:Request) -> dict:
+    if request.headers.get('content-encoding'):
+        raise HTTPException(400, 'Invalid search request')
+    raw = bytearray()
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if len(raw) + len(chunk) > _SEARCH_MAX_BODY_BYTES:
+            raise HTTPException(400, 'Invalid search request')
+        raw.extend(chunk)
+    if not raw:
+        raise HTTPException(400, 'Invalid search request')
+    try:
+        body = json.loads(
+            raw.decode('utf-8'),
+            parse_constant=_reject_json_constant,
+            object_pairs_hook=_unique_json_object,
+        )
+    except (UnicodeDecodeError, ValueError, TypeError):
+        raise HTTPException(400, 'Invalid search request') from None
+    if type(body) is not dict:
+        raise HTTPException(400, 'Invalid search request')
+    return body
+
+def _canonical_search_uuid(value):
+    if type(value) is not str or len(value) > 64:
+        return None
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+def _parse_external_search_body(body:dict):
+    if type(body) is not dict or set(body) != _SEARCH_FIELDS:
+        raise HTTPException(400, 'Invalid search request')
+    confirmed = body['external_query_confirmed']
+    if type(confirmed) is not bool:
+        raise HTTPException(400, 'Invalid search request')
+    q = body['q']
+    if type(q) is not str:
+        raise HTTPException(400, 'Invalid search request')
+    q = normalize(q)
+    if not q or len(q) > 500:
+        raise HTTPException(400, 'Invalid search request')
+    mode = body['mode']
+    if type(mode) is not str or mode not in ('keyword', 'semantic', 'hybrid'):
+        raise HTTPException(400, 'Invalid search request')
+    expected_active = _canonical_search_uuid(body['expected_active'])
+    approval_id = _canonical_search_uuid(body['approval_id'])
+    model = body['model']
+    if expected_active is None or approval_id is None or type(model) is not str or _SEARCH_MODEL_RE.fullmatch(model) is None:
+        raise HTTPException(400, 'Invalid search request')
+    if confirmed is not True:
+        raise HTTPException(403, 'External query confirmation required')
+    return q, mode, expected_active, approval_id, model
+
+def _search_workspace_ids(c, scope, wid):
+    scope.member(c)
+    ids = scope.ids(c, 'read')
+    if ids and c.execute(
+        'SELECT 1 FROM notes WHERE id=ANY(%s::uuid[]) AND workspace_id<>%s LIMIT 1',
+        (ids, wid),
+    ).fetchone():
+        raise HTTPException(403, 'External search scope unavailable')
+    return ids
+
+def _active_search_head(c, wid):
+    return c.execute(
+        '''SELECT g.id,g.model_version,g.status FROM index_generation_heads h
+           JOIN index_generations g ON g.id=h.generation_id WHERE h.workspace_id=%s''',
+        (wid,),
+    ).fetchone()
+
+def _check_external_search_binding(state, head, expected_active, approval_id, model):
+    if (not state.external or state.model_version is None or state.approval_id is None
+            or not provider.is_external_generation_model(state.model_version)
+            or head is None or head['status'] != 'published'
+            or str(head['id']) != expected_active
+            or head['model_version'] != state.model_version
+            or str(state.approval_id) != approval_id
+            or state.config.model != model):
+        raise HTTPException(409, 'External query changed; retry')
+
+def _rank_external_search(q, mode, scope, query_vector, model_version, expected_active, policy_epoch):
+    wid = scope.principal.workspace_id
+    query_text = vector(query_vector)
+    q_norm = read_service._norm(q).strip()
+    tokens = read_service._search_tokens(q_norm)
+    with db() as c:
+        ids = _search_workspace_ids(c, scope, wid)
+        live_map = read_service._live_allowed_map(c, ids)
+    fallback_candidates = (
+        read_service._canonical_candidates(q, ids, live=live_map)
+        if mode in ('keyword', 'hybrid') else []
+    )
+    heads = {wid: expected_active} if ids else {}
+    with db() as c:
+        live_map = read_service._live_allowed_map(c, ids)
+        suffix, params = read_service.allowed_sql(ids, 'n.id')
+        if (read_service.published_heads(c, ids) != heads
+                or not read_service.generation_ready(c, ids, model_version)
+                or read_service._policy_epoch(c) != policy_epoch):
+            raise HTTPException(409, 'External query changed; retry')
+        indexed_lexical = (
+            read_service._indexed_lexical_candidates(
+                q, scope, suffix, params, query_text, model_version, heads, c, live=live_map,
+            ) if mode in ('keyword', 'hybrid') else []
+        )
+        if mode in ('semantic', 'hybrid'):
+            rows = c.execute(
+                'SELECT r.*, n.title, n.workspace_id FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id '
+                "WHERE NOT n.deleted AND r.rev=n.rev AND r.model_version=%s" + suffix +
+                ' ORDER BY r.embedding <=> %s::vector LIMIT 50',
+                [model_version] + params + [query_text],
+            ).fetchall()
+            rows = [row for row in rows if live_map.get(str(row['note_id'])) == row['rev']]
+        else:
+            rows = []
+        lexical_merged = {}
+        for key, hit in fallback_candidates:
+            lexical_merged[hit['citation_id']] = (key, hit, 'canonical')
+        for key, hit in indexed_lexical:
+            lexical_merged[hit['citation_id']] = (key, hit, 'indexed')
+        ordered_lexical = read_service._cap_with_note_diversity(sorted(
+            lexical_merged.values(),
+            key=lambda item: (
+                -item[0][0], -item[0][1], -item[0][2],
+                item[1]['id'], item[1].get('start_line', 0), item[1]['citation_id'],
+            ),
+        ), 50)
+        ranked = {}
+        for rank, (key, hit, provenance) in enumerate(ordered_lexical):
+            score = 1 / (61 + rank)
+            if key[0] >= 4:
+                score += 0.01
+            elif key[0] == 3:
+                score += 0.002
+            ranked[hit['citation_id']] = {
+                'hit': dict(hit), 'score': score, 'methods': ['lexical'], 'provenance': provenance,
+            }
+        if mode in ('semantic', 'hybrid'):
+            for rank, row in enumerate(rows):
+                key = row['citation_id']
+                score = 1 / (61 + rank)
+                if key in ranked:
+                    entry = ranked[key]
+                    entry['score'] += score
+                    if 'vector' not in entry['methods']:
+                        entry['methods'].append('vector')
+                    if entry['provenance'] == 'canonical':
+                        entry['hit'] = read_service._make_indexed_hit(row, q_norm, tokens, scope, heads)
+                        entry['provenance'] = 'indexed'
+                else:
+                    ranked[key] = {
+                        'hit': read_service._make_indexed_hit(row, q_norm, tokens, scope, heads),
+                        'score': score, 'methods': ['vector'], 'provenance': 'indexed',
+                    }
+    with db() as c:
+        final_ids = _search_workspace_ids(c, scope, wid)
+        final_heads = {wid: expected_active} if final_ids else {}
+        if (read_service.published_heads(c, final_ids) != final_heads
+                or not read_service.generation_ready(c, final_ids, model_version)
+                or read_service._policy_epoch(c) != policy_epoch):
+            raise HTTPException(409, 'External query changed; retry')
+        suffix, params = read_service.allowed_sql(final_ids)
+        live = {
+            str(n['id']): n['rev']
+            for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted' + suffix, params)
+        }
+    result = read_service.SearchResults()
+    result.semantic_available = True
+    hits = []
+    for _citation_id, entry in sorted(ranked.items(), key=lambda kv: kv[1]['score'], reverse=True):
+        hit = dict(entry['hit'])
+        if live.get(str(hit['id'])) != hit['revision']:
+            continue
+        hit['score'] = entry['score']
+        hit['retrieval'] = list(entry['methods'])
+        hits.append(hit)
+    result.extend(read_service._diversify(hits, 20))
+    return result
+
+def _run_consented_search(q, mode, row, expected_active, approval_id, model):
+    scope = row['scope']
+    wid = scope.principal.workspace_id
+    with db() as c:
+        ids = _search_workspace_ids(c, scope, wid)
+        state = provider.load_workspace_state(c, wid)
+        head = _active_search_head(c, wid)
+        _check_external_search_binding(state, head, expected_active, approval_id, model)
+        model_version = state.model_version
+        policy_epoch = read_service._policy_epoch(c)
+        if not read_service.generation_ready(c, ids, model_version):
+            raise HTTPException(409, 'External query changed; retry')
+    if mode == 'keyword':
+        return read_service.search_notes(q, 'keyword', scope)
+    query_vector = provider.embed_query_text(
+        wid, q,
+        user_id=scope.principal.user_id,
+        session_token=row['token'],
+        approval_id=approval_id,
+        model=model,
+        expected_active=expected_active,
+        connection_factory=db,
+    )
+    return _rank_external_search(
+        q, mode, scope, query_vector, model_version, expected_active, policy_epoch,
+    )
+
+@app.post('/api/search')
+async def search_external(request:Request,row=Depends(write_guard)):
+    if os.getenv('LIVE_EMBEDDING_HTTP_ENABLED') != '1':
+        raise HTTPException(403, 'External query unavailable')
+    try:
+        body = await _read_search_json(request)
+        q, mode, expected_active, approval_id, model = _parse_external_search_body(body)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(400, 'Invalid search request') from None
+    try:
+        result = await asyncio.to_thread(
+            _run_consented_search, q, mode, row, expected_active, approval_id, model,
+        )
+    except HTTPException:
+        raise
+    except SecurityError as error:
+        if error.code in ('transport', 'dimension', 'custody', 'dialect', 'capability', 'callback_error', 'audit'):
+            raise HTTPException(502, 'External query failed') from None
+        raise HTTPException(403, 'External query unavailable') from None
+    except Exception:
+        raise HTTPException(502, 'External query failed') from None
+    response = JSONResponse(result)
+    response.headers['X-Semantic-Available'] = 'true'
+    return response
 
 @app.get('/api/resolve-note')
 def resolve_note(target:str='',row=Depends(current)):

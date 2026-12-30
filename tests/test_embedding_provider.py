@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import io
 import json
+import logging
 import math
 import os
 import pathlib
+import secrets
 import shutil
 import socket
 import ssl
@@ -22,6 +25,7 @@ import time
 import unittest
 import uuid
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from cryptography import x509
@@ -29,9 +33,10 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.fernet import Fernet
 from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.testclient import TestClient
 from psycopg.errors import CheckViolation
 
-from app import embedding_api, generation_service, index_generations, jev, knowledge_service, organization, read_service, store, worker, workspace_api
+from app import access, embedding_api, generation_service, index_generations, jev, knowledge_service, organization, read_service, store, worker, workspace_api
 from app.access import AccessScope
 from app.domain.access import Principal
 from app.domain.knowledge import digest
@@ -57,6 +62,17 @@ PREFERENCES = {
     'object': 'embedding',
     'dimension': 384,
 }
+
+_MAIN = None
+
+
+def _load_main():
+    global _MAIN
+    if _MAIN is None:
+        with patch.dict(os.environ, {'ORIGIN': 'https://example.invalid'}):
+            from app import main as main_mod
+        _MAIN = main_mod
+    return _MAIN
 
 
 def _make_certificates(root: pathlib.Path):
@@ -471,6 +487,118 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
     def head(self):
         with self.db() as c:
             return str(index_generations.active(c, DEFAULT)['id'])
+
+    def publish_external_generation(self):
+        self.clear_config()
+        self.drain()
+        original = self.head()
+        self._configure()
+        with self.db() as c:
+            fingerprint = provider.load_workspace_state(c, DEFAULT).model_version
+        gid = generation_service.control({
+            'action': 'build', 'expected_active': original,
+            'batch_size': 32, 'model_version': fingerprint,
+        }, self.scope)['generation_id']
+        self.due()
+        self.server.reset()
+        self.resolver_calls.clear()
+        bridge = self.tls.socket_factory()
+        with self.enable_flag(), \
+                patch.object(provider, '_default_socket_factory', bridge), \
+                patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()), \
+                patch.object(provider, '_default_resolver', self.resolver), \
+                patch.object(worker, 'embedding_version', side_effect=AssertionError('local fingerprint used')), \
+                patch.object(worker, 'embed_many', side_effect=AssertionError('local embedding used')), \
+                patch.object(generation_service, 'embedding_version', side_effect=AssertionError('local fingerprint used')):
+            self.assertTrue(worker.tick())
+        generation_service.control({
+            'action': 'publish', 'expected_active': original, 'generation_id': gid,
+        }, self.scope)
+        self.assertEqual(self.head(), gid)
+        self.server.reset()
+        self.resolver_calls.clear()
+        self.external_gid = gid
+        self.note = self.note_row()
+        return gid, fingerprint
+
+    def search_body(self, **changes):
+        body = {
+            'q': 'First', 'mode': 'semantic',
+            'expected_active': self.external_gid,
+            'approval_id': self.approval_id, 'model': self.model,
+            'external_query_confirmed': True,
+        }
+        body.update(changes)
+        return body
+
+    @contextlib.contextmanager
+    def vector_db(self):
+        class VectorCompat:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def execute(self, sql, args=None):
+                if '<=>' in sql:
+                    sql = sql.replace(
+                        'r.embedding <=> %s::vector',
+                        'CASE WHEN r.embedding = %s::text THEN 0 ELSE 1 END',
+                    )
+                return self.inner.execute(sql, args)
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+        with self.db() as raw:
+            yield VectorCompat(raw)
+
+    def search_main(self):
+        main = _load_main()
+        self.patches.enter_context(patch.object(main, 'db', self.vector_db))
+        self.patches.enter_context(patch.object(access, 'db', lambda: self.db().connection))
+        return main
+
+    def search_client(self, main, *, token=True, user_id=OWNER, wid=DEFAULT,
+                      csrf='synthetic-csrf', session_csrf='synthetic-csrf', origin=None):
+        session_token = secrets.token_hex(16)
+        if token:
+            with self.db() as c:
+                c.execute(
+                    "INSERT INTO sessions(token,csrf,expires,user_id) VALUES(%s,%s,now()+interval '1 hour',%s)",
+                    (main.digest(session_token), session_csrf, user_id),
+                )
+        client = TestClient(main.app, base_url=main.ORIGIN)
+        self.addCleanup(client.close)
+        if token:
+            client.cookies.set('__Host-wiki', session_token)
+        headers = {'X-Workspace-Id': wid}
+        if origin is not False:
+            headers['Origin'] = main.ORIGIN if origin is None else origin
+        if csrf is not None:
+            headers['X-CSRF'] = csrf
+        client.headers.update(headers)
+        return client
+
+    @contextlib.contextmanager
+    def query_transport(self, flag='1'):
+        bridge = self.tls.socket_factory()
+        with self.enable_flag(flag), \
+                patch.object(provider, '_default_socket_factory', bridge), \
+                patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()), \
+                patch.object(provider, '_default_resolver', self.resolver):
+            yield bridge
+
+    def paid_event_count(self):
+        with self.db() as c:
+            return c.execute(
+                "SELECT count(*) AS n FROM embedding_egress_events "
+                "WHERE outcome IN ('reserved','allow','error')",
+            ).fetchone()['n']
+
+    def assert_zero_query_egress(self, bridge, baseline_paid):
+        self.assertEqual(self.server.requests, [])
+        self.assertEqual(self.resolver_calls, [])
+        self.assertEqual(bridge.sockets, [])
+        self.assertEqual(self.paid_event_count(), baseline_paid)
 
     def test_migration_39_fresh_upgrade_from_38_and_idempotence(self):
         with self.db() as c:
@@ -1955,6 +2083,284 @@ class EmbeddingProviderSQL(fixture._KnowledgeDatabaseFixture):
         self.assertTrue(tracked)
         for buffer in tracked:
             self.assertEqual(buffer, bytearray(len(buffer)))
+
+    def test_http_get_search_and_mcp_never_use_external_query_egress(self):
+        self.publish_external_generation()
+        main = self.search_main()
+        client = self.search_client(main)
+        baseline_paid = self.paid_event_count()
+        from app import mcp_surface as surface
+        secret = 'synthetic-' + uuid.uuid4().hex
+        token_id = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO mcp_tokens(id,label,token_hash,note_ids,scopes,expires,issuer_id,workspace_id) "
+                "VALUES(%s,'fixture',%s,%s,ARRAY['read','search'],now()+interval '1 hour',%s,%s)",
+                (token_id, hashlib.sha256(secret.encode()).hexdigest(), [self.nid], OWNER, DEFAULT),
+            )
+        ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(
+            headers={'authorization': 'Bearer ' + secret})))
+        with self.query_transport() as bridge, \
+                patch.object(surface, 'db', self.db), \
+                patch.object(read_service, 'embed', side_effect=AssertionError('external query embed attempted')), \
+                patch.object(read_service, 'embedding_version', side_effect=AssertionError('local query fingerprint attempted')):
+            semantic = client.get('/api/search', params={'q': 'First', 'mode': 'semantic'})
+            self.assertEqual(semantic.status_code, 503)
+            hybrid = client.get('/api/search', params={'q': 'First', 'mode': 'hybrid'})
+            self.assertEqual(hybrid.status_code, 200)
+            self.assertIsInstance(hybrid.json(), list)
+            with self.assertRaises(HTTPException) as unavailable:
+                surface.search('First', ctx, mode='semantic')
+            self.assertEqual(unavailable.exception.status_code, 503)
+            mcp_hybrid = surface.search('First', ctx, mode='hybrid')
+            self.assertEqual(mcp_hybrid.structuredContent['trust'], 'untrusted_note_data')
+            self.assertIsInstance(mcp_hybrid.structuredContent['data'], list)
+        self.assert_zero_query_egress(bridge, baseline_paid)
+
+    def test_http_post_search_disabled_flag_zero_egress(self):
+        self.publish_external_generation()
+        main = self.search_main()
+        client = self.search_client(main)
+        for value in (None, '', '0', 'true', 'yes', ' 1', '1 '):
+            with self.subTest(flag=value):
+                self.server.reset()
+                self.resolver_calls.clear()
+                baseline_paid = self.paid_event_count()
+                bridge = self.tls.socket_factory()
+                with patch.dict(os.environ, {}, clear=False), \
+                        patch.object(provider, '_default_socket_factory', bridge), \
+                        patch.object(provider, '_default_tls_context_factory', self.tls.client_factory()), \
+                        patch.object(provider, '_default_resolver', self.resolver):
+                    if value is None:
+                        os.environ.pop('LIVE_EMBEDDING_HTTP_ENABLED', None)
+                    else:
+                        os.environ['LIVE_EMBEDDING_HTTP_ENABLED'] = value
+                    response = client.post('/api/search', json=self.search_body())
+                self.assertEqual(response.status_code, 403, response.text)
+                self.assertEqual(response.json(), {'detail': 'External query unavailable'})
+                self.assert_zero_query_egress(bridge, baseline_paid)
+
+    def test_http_post_search_malformed_or_unconfirmed_zero_egress(self):
+        self.publish_external_generation()
+        main = self.search_main()
+        client = self.search_client(main)
+        valid = self.search_body()
+        missing_confirmation = {
+            key: value for key, value in valid.items() if key != 'external_query_confirmed'
+        }
+        cases = [
+            ({**valid, 'external_query_confirmed': False}, 403),
+            ({**valid, 'external_query_confirmed': 'true'}, 400),
+            ({**valid, 'external_query_confirmed': 1}, 400),
+            ({**valid, 'external_query_confirmed': None}, 400),
+            ({**valid, 'extra': 'field'}, 400),
+            ({key: value for key, value in valid.items() if key != 'q'}, 400),
+            ({**valid, 'q': ''}, 400),
+            ({**valid, 'q': 'x' * 501}, 400),
+            ({**valid, 'mode': 'unknown'}, 400),
+            ({**valid, 'expected_active': 'not-a-uuid'}, 400),
+            ({**valid, 'approval_id': 'not-a-uuid'}, 400),
+            ({**valid, 'model': 'bad model'}, 400),
+        ]
+        for body, expected_status in cases:
+            with self.subTest(body=body), self.query_transport() as bridge:
+                self.server.reset()
+                self.resolver_calls.clear()
+                baseline_paid = self.paid_event_count()
+                response = client.post('/api/search', json=body)
+                self.assertEqual(response.status_code, expected_status, response.text)
+                self.assertNotIn('First', response.text)
+                self.assert_zero_query_egress(bridge, baseline_paid)
+        with self.query_transport() as bridge:
+            self.server.reset()
+            self.resolver_calls.clear()
+            baseline_paid = self.paid_event_count()
+            missing = client.post('/api/search', json=missing_confirmation)
+            self.assertEqual(missing.status_code, 400, missing.text)
+            self.assertNotIn('First', missing.text)
+            self.assert_zero_query_egress(bridge, baseline_paid)
+        for content in (b'{"q":', b'[]', b'', b'{"q":"First","q":"Second",'
+                        b'"mode":"semantic","expected_active":"' + valid['expected_active'].encode() +
+                        b'","approval_id":"' + valid['approval_id'].encode() +
+                        b'","model":"' + valid['model'].encode() +
+                        b'","external_query_confirmed":true}'):
+            with self.subTest(content=content), self.query_transport() as bridge:
+                self.server.reset()
+                self.resolver_calls.clear()
+                baseline_paid = self.paid_event_count()
+                response = client.post(
+                    '/api/search', content=content,
+                    headers={'Content-Type': 'application/json'},
+                )
+                self.assertEqual(response.status_code, 400, response.text)
+                self.assert_zero_query_egress(bridge, baseline_paid)
+
+    def test_http_post_search_binding_scope_auth_and_csrf_zero_egress(self):
+        self.publish_external_generation()
+        main = self.search_main()
+        client = self.search_client(main)
+        for changes in (
+            {'expected_active': str(uuid.uuid4())},
+            {'approval_id': str(uuid.uuid4())},
+            {'model': 'other-synthetic-model'},
+        ):
+            with self.subTest(changes=changes), self.query_transport() as bridge:
+                self.server.reset()
+                self.resolver_calls.clear()
+                baseline_paid = self.paid_event_count()
+                response = client.post('/api/search', json=self.search_body(**changes))
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertNotIn('First', response.text)
+                self.assert_zero_query_egress(bridge, baseline_paid)
+        denied_clients = [
+            ('unauthenticated', self.search_client(main, token=False), 401),
+            ('bad-csrf', self.search_client(main, csrf='wrong-csrf'), 403),
+            ('missing-csrf', self.search_client(main, csrf=None), 403),
+            ('bad-origin', self.search_client(main, origin='https://evil.invalid'), 403),
+            ('missing-origin', self.search_client(main, origin=False), 403),
+        ]
+        for label, denied_client, expected_status in denied_clients:
+            with self.subTest(case=label), self.query_transport() as bridge:
+                self.server.reset()
+                self.resolver_calls.clear()
+                baseline_paid = self.paid_event_count()
+                response = denied_client.post('/api/search', json=self.search_body())
+                self.assertEqual(response.status_code, expected_status, response.text)
+                self.assert_zero_query_egress(bridge, baseline_paid)
+        other_wid = str(uuid.uuid4())
+        other_nid = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute('INSERT INTO workspaces(id,name) VALUES(%s,%s)', (other_wid, 'Other workspace'))
+            c.execute(
+                "INSERT INTO notes(id,workspace_id,title,body,rev) VALUES(%s,%s,'Other','other body',1)",
+                (other_nid, other_wid),
+            )
+            c.execute(
+                'INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,%s,%s)',
+                (other_nid, OWNER, 'viewer', OWNER),
+            )
+        with self.query_transport() as bridge:
+            self.server.reset()
+            self.resolver_calls.clear()
+            baseline_paid = self.paid_event_count()
+            cross = client.post('/api/search', json=self.search_body())
+            self.assertEqual(cross.status_code, 403, cross.text)
+            self.assertEqual(cross.json(), {'detail': 'External search scope unavailable'})
+            self.assert_zero_query_egress(bridge, baseline_paid)
+        outsider_id = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute('INSERT INTO app_users(id,username) VALUES(%s,%s)', (outsider_id, 'synthetic-outsider'))
+        outsider = self.search_client(main, user_id=outsider_id)
+        with self.query_transport() as bridge:
+            self.server.reset()
+            self.resolver_calls.clear()
+            baseline_paid = self.paid_event_count()
+            nonmember = outsider.post('/api/search', json=self.search_body())
+            self.assertEqual(nonmember.status_code, 403, nonmember.text)
+            self.assert_zero_query_egress(bridge, baseline_paid)
+
+    def test_http_post_search_consented_egress_audit_results_and_privacy(self):
+        self.publish_external_generation()
+        with self.db() as c:
+            c.execute('DELETE FROM embedding_consents')
+            c.execute('DELETE FROM embedding_egress_events')
+        main = self.search_main()
+        client = self.search_client(main)
+        self.server.reset()
+        self.resolver_calls.clear()
+        expected_query = 'Caf\u00e9 synthetic-query-sentinel'
+        raw_query = '  Cafe\u0301 synthetic-query-sentinel  '
+        stream = io.StringIO()
+        handler = logging.StreamHandler(stream)
+        root = logging.getLogger()
+        root.addHandler(handler)
+        old_level = root.level
+        root.setLevel(logging.DEBUG)
+        try:
+            with self.query_transport() as bridge:
+                response = client.post('/api/search', json=self.search_body(q=raw_query, mode='semantic'))
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.headers.get('X-Semantic-Available'), 'true')
+                data = response.json()
+                self.assertIsInstance(data, list)
+                self.assertEqual({hit['id'] for hit in data}, {self.nid})
+                self.assertEqual(len(self.server.requests), 1)
+                self.assertEqual(len(bridge.sockets), 1)
+                self.assertEqual(bridge.sockets[0].requested, ('93.184.216.34', 443))
+                self.assertEqual(self.server.sni, ['router.invalid'])
+                request_line, headers, _body, payload = _split_request(self.server.requests[0])
+                self.assertEqual(request_line, 'POST /v1/embeddings HTTP/1.1')
+                self.assertEqual(headers['authorization'], 'Bearer synthetic-secret-key')
+                self.assertEqual(payload, {'model': self.model, 'input': [expected_query]})
+        finally:
+            root.removeHandler(handler)
+            root.setLevel(old_level)
+        self.assertNotIn(expected_query, json.dumps(data))
+        self.assertNotIn(expected_query, stream.getvalue())
+        self.assertNotIn(raw_query, stream.getvalue())
+        self.assertNotIn('synthetic-secret-key', stream.getvalue())
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM embedding_consents').fetchone()['n'], 0)
+            events = c.execute('SELECT * FROM embedding_egress_events').fetchall()
+            self.assertEqual(len(events), 1)
+            event = events[0]
+            self.assertEqual(event['outcome'], 'allow')
+            self.assertEqual(event['reason'], 'ok')
+            self.assertGreater(event['bytes'], 0)
+            query_sources = [str(x) for x in event['source_ids']]
+            self.assertEqual(len(query_sources), 1)
+            self.assertNotEqual(query_sources[0], self.nid)
+            self.assertIsNone(c.execute('SELECT 1 FROM notes WHERE id=%s', (query_sources[0],)).fetchone())
+            event_json = json.dumps(dict(event), default=str)
+            for leaked in (expected_query, raw_query, 'synthetic-query-sentinel',
+                           'synthetic-secret-key', 'router.invalid'):
+                self.assertNotIn(leaked, event_json)
+        self.server.reset()
+        self.resolver_calls.clear()
+        with self.query_transport() as bridge:
+            second = client.post('/api/search', json=self.search_body(q=expected_query, mode='hybrid'))
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertEqual(len(self.server.requests), 1)
+            self.assertEqual(len(bridge.sockets), 1)
+        with self.db() as c:
+            events = c.execute('SELECT * FROM embedding_egress_events ORDER BY at').fetchall()
+            self.assertEqual(len(events), 2)
+            query_sources = [[str(x) for x in event['source_ids']][0] for event in events]
+            self.assertEqual(len(set(query_sources)), 2)
+            self.assertTrue(all(source != self.nid for source in query_sources))
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM embedding_consents').fetchone()['n'], 0)
+
+    def test_http_post_search_provider_failure_sanitized_no_local_fallback(self):
+        self.publish_external_generation()
+        with self.db() as c:
+            c.execute('DELETE FROM embedding_consents')
+            c.execute('DELETE FROM embedding_egress_events')
+        main = self.search_main()
+        client = self.search_client(main)
+        query = 'failure-query-sentinel'
+        failures = (
+            lambda request: _http_response(200, _embedding_json(self.model, 1, dimension=383)),
+            lambda request: _http_response(500, b'failure-body-sentinel'),
+        )
+        for failure in failures:
+            with self.subTest(failure=failure), self.query_transport() as bridge, \
+                    patch.object(read_service, 'embed', side_effect=AssertionError('local query embed used')), \
+                    patch.object(read_service, 'embedding_version', side_effect=AssertionError('local fingerprint used')), \
+                    patch.object(store, 'embed_many', side_effect=AssertionError('local embedding used')):
+                self.server.reset()
+                self.resolver_calls.clear()
+                self.server.handler = failure
+                response = client.post('/api/search', json=self.search_body(q=query))
+                self.assertEqual(response.status_code, 502, response.text)
+                self.assertEqual(response.json(), {'detail': 'External query failed'})
+                self.assertEqual(len(self.server.requests), 1)
+                self.assertEqual(len(bridge.sockets), 1)
+                for leaked in (query, 'synthetic-secret-key', self.base_url, 'failure-body-sentinel'):
+                    self.assertNotIn(leaked, response.text)
+        with self.db() as c:
+            events = c.execute('SELECT outcome,reason FROM embedding_egress_events ORDER BY at').fetchall()
+            self.assertEqual([event['outcome'] for event in events], ['error', 'error'])
+            self.assertEqual({event['reason'] for event in events}, {'dimension', 'transport'})
 
 
 if __name__ == '__main__':
