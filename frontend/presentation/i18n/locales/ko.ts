@@ -888,7 +888,7 @@ export const ko = {
     adoptBlockedRevision:
       "문서를 불러온 뒤 내용이 변경되었습니다. 전사를 추가하기 전에 새로고침하세요.",
     adoptBlockedEligibility:
-      "이 워크스페이스의 비공개·비공개 공유·비공동 편집 문서에만 전사를 추가할 수 있습니다.",
+      "노트를 저장할 때 서버에서 비공개 상태가 유지되는지 확인할 수 없어 대화 내용을 노트에 추가할 수 없습니다.",
     adoptBlockedPermission: "이 문서에 추가할 권한이 없습니다.",
     adoptTooLarge: "문서가 256 KiB 크기 제한을 초과합니다.",
     adoptUncertain:
@@ -921,6 +921,8 @@ export const ko = {
     transcribeUncertain:
       "전사 요청 결과를 확인할 수 없습니다. 다시 시도하기 전에 녹음 상태를 새로고침하세요. 자동 재시도는 하지 않았습니다.",
     uploadRetry: "업로드 다시 시도",
+    fileUploadIncomplete:
+      "파일 업로드가 중단되었습니다. 파일을 다시 업로드하려면 먼저 미완성 초안을 삭제하세요.",
     uploadFailed:
       "일부 오디오 파트를 업로드하지 못했습니다. 이 탭에서 다시 시도하거나 초안을 삭제하세요.",
     newNoteTitle: "회의 전사",

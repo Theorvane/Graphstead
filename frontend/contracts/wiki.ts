@@ -841,6 +841,7 @@ export type MeetingState =
   | "outcome_unknown"
   | "expired";
 export interface MeetingRecording {
+  workspace_id: string;
   id: string;
   note_id: string;
   state: MeetingState;
@@ -851,7 +852,7 @@ export interface MeetingRecording {
   revision: number;
   config_version: number;
   consent_version: number;
-  manifest_sha256: string;
+  manifest_sha256: string | null;
   expires_at: string;
   draft_expires_at: string;
   error_code: string | null;
@@ -898,12 +899,16 @@ export interface MeetingLabelsUpdate {
   labels: Record<string, string>;
 }
 export interface MeetingLabelsResult {
+  workspace_id: string;
+  note_id: string;
   id: string;
   revision: number;
   speaker_labels: Record<string, string>;
 }
 export interface MeetingAudioDeleteResult {
   ok: boolean;
+  workspace_id: string;
+  note_id: string;
   id: string;
   state: MeetingState;
   audio_deleted: boolean;
@@ -1122,7 +1127,7 @@ export interface WikiClient {
   (
     path: `/meetings/${string}`,
     options: ClientOptions & { method: "DELETE" },
-  ): Promise<{ ok: boolean; id: string }>;
+  ): Promise<{ ok: boolean; id: string; workspace_id: string; note_id: string }>;
   (
     path: `/meetings/${string}/finalize`,
     options: ClientOptions & { method: "POST"; body: { duration_ms: number } },

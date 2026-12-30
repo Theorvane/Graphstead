@@ -905,7 +905,7 @@ export const en: TranslationResources = {
     adoptBlockedRevision:
       "This note changed since it was loaded. Reload before adding the transcript.",
     adoptBlockedEligibility:
-      "Transcripts can only be added to a private, non-public, non-collaborative note in this workspace.",
+      "Adding a transcript to a note is unavailable. The server cannot verify that the note will stay private when it is saved.",
     adoptBlockedPermission: "You do not have permission to add to this note.",
     adoptTooLarge: "The note would exceed the 256 KiB note size limit.",
     adoptUncertain:
@@ -939,6 +939,8 @@ export const en: TranslationResources = {
     transcribeUncertain:
       "The transcription request result could not be confirmed. Refresh the recording status before trying again; no automatic retry was sent.",
     uploadRetry: "Retry upload",
+    fileUploadIncomplete:
+      "File upload stopped. Delete this incomplete draft before uploading the file again.",
     uploadFailed:
       "Some audio parts could not be uploaded. Retry from this tab or delete the draft.",
     newNoteTitle: "Meeting transcript",

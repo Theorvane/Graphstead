@@ -89,14 +89,13 @@ import {
   type PageActionSurface,
   type PageActionTargetKind,
 } from "../domain/page-actions";
-import { validateNoteShares, validatePermissions, validateShareLinks } from "../domain/share-scope";
+import { validatePermissions } from "../domain/share-scope";
 import { useNavigation } from "./use-navigation";
 import { NavigationSettingsSection } from "./navigation-settings";
 import { SettingsSearch } from "./settings-search";
 import { EmbeddingSettingsSection } from "./embedding-settings";
 import { VoiceSettingsSection } from "./voice-settings";
 import { VoiceDictation } from "./voice-dictation";
-import type { MeetingAdoptionResult } from "./meeting-recording";
 import { AwarenessSettingsSection } from "./awareness-settings";
 import { AwarenessOverlay } from "./awareness-overlay";
 import { useAwareness, useAwarenessSettings } from "./use-awareness";
@@ -4007,256 +4006,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     return true;
   }
 
-  async function adoptMeetingTranscript(
-    markdown: string,
-    mode: "append" | "create",
-  ): Promise<MeetingAdoptionResult> {
-    if (!markdown.trim()) return { ok: false, code: "empty" };
-    const epoch = contextEpoch.current;
-    const wsId = workspaceIdRef.current;
-    const active = state.current;
-    const activeNote = active.note;
-    const targetId = activeNote?.id ?? null;
-    const isCurrentTarget = () =>
-      epoch === contextEpoch.current &&
-      wsId === workspaceIdRef.current &&
-      state.current.note?.id === targetId;
-    if (!wsId || !targetId || !activeNote || !canEditNoteRef.current) {
-      return { ok: false, code: "permission" };
-    }
-    if (activeNote.workspace_id && activeNote.workspace_id !== wsId) {
-      return { ok: false, code: "eligibility" };
-    }
-    if (sharedNotes.some((item) => item.id === targetId)) {
-      return { ok: false, code: "eligibility" };
-    }
-    if (composingRef.current) return { ok: false, code: "composing" };
-    if (savingRef.current || conflictRef.current) return { ok: false, code: "dirty" };
-    if (active.dirty) return { ok: false, code: "dirty" };
-    let flushed = active.raw;
-    try {
-      flushed = window.wikiFlushBlock?.() ?? active.raw;
-    } catch {
-      return { ok: false, code: "dirty" };
-    }
-    if (flushed !== active.raw) return { ok: false, code: "unsaved" };
-    const headers = { "X-Workspace-Id": wsId };
-    let rawPerm: unknown;
-    let rawShares: unknown;
-    let rawNoteLinks: unknown;
-    let rawWorkspaceLinks: unknown;
-    try {
-      [rawPerm, rawShares, rawNoteLinks, rawWorkspaceLinks] = await Promise.all([
-        api<unknown>(`/notes/${encodeURIComponent(targetId)}/permissions`, { headers }),
-        api<unknown>(`/notes/${encodeURIComponent(targetId)}/shares`, { headers }),
-        api<unknown>(`/notes/${encodeURIComponent(targetId)}/share-links`, { headers }),
-        api<unknown>("/workspace/share-links", { headers }),
-      ]);
-    } catch (err) {
-      if (!isCurrentTarget()) return { ok: false, code: "scope" };
-      const status =
-        err && typeof err === "object" && "status" in err
-          ? Number((err as { status?: unknown }).status) || 0
-          : 0;
-      return { ok: false, code: status === 403 ? "permission" : "eligibility" };
-    }
-    if (!isCurrentTarget()) return { ok: false, code: "scope" };
-    const perms = validatePermissions(rawPerm, targetId);
-    if (!perms || !perms.read || !perms.write) {
-      return { ok: false, code: "permission" };
-    }
-    const shares = validateNoteShares(rawShares);
-    const noteLinks = validateShareLinks(rawNoteLinks, "note", wsId, targetId, Date.now());
-    const workspaceLinks = validateShareLinks(
-      rawWorkspaceLinks,
-      "workspace",
-      wsId,
-      null,
-      Date.now(),
-    );
-    if (!shares || !noteLinks || !workspaceLinks) {
-      return { ok: false, code: "eligibility" };
-    }
-    if (shares.length > 0 || noteLinks.links.length > 0 || workspaceLinks.links.length > 0) {
-      return { ok: false, code: "eligibility" };
-    }
-    try {
-      const versions = await api<unknown>(`/notes/${encodeURIComponent(targetId)}/versions`, {
-        headers,
-      });
-      if (
-        versions &&
-        typeof versions === "object" &&
-        !Array.isArray(versions) &&
-        (versions as { collaborative?: unknown }).collaborative === true
-      ) {
-        return { ok: false, code: "collaborative" };
-      }
-    } catch {}
-    if (!isCurrentTarget()) return { ok: false, code: "scope" };
-    let freshNote: Note;
-    try {
-      freshNote = await api<Note>(`/notes/${encodeURIComponent(targetId)}`, { headers });
-    } catch {
-      if (!isCurrentTarget()) return { ok: false, code: "scope" };
-      return { ok: false, code: "permission" };
-    }
-    if (!isCurrentTarget()) return { ok: false, code: "scope" };
-    if (!freshNote || typeof freshNote !== "object" || freshNote.id !== targetId) {
-      return { ok: false, code: "permission" };
-    }
-    if (freshNote.workspace_id && freshNote.workspace_id !== wsId) {
-      return { ok: false, code: "eligibility" };
-    }
-    if (freshNote.rev !== activeNote.rev || freshNote.body !== flushed) {
-      return { ok: false, code: "revision" };
-    }
-    if (
-      composingRef.current ||
-      savingRef.current ||
-      conflictRef.current ||
-      state.current.dirty ||
-      state.current.raw !== flushed ||
-      state.current.note?.id !== targetId
-    ) {
-      return { ok: false, code: "dirty" };
-    }
-    const errorCode = (err: unknown): MeetingAdoptionResult => {
-      const detail =
-        err instanceof Error || err ? String((err as { message?: unknown }).message ?? "") : "";
-      const status =
-        err && typeof err === "object" && "status" in err
-          ? Number((err as { status?: unknown }).status) || 0
-          : 0;
-      if (status === 409 && detail === "collaboration_required") {
-        return { ok: false, code: "collaborative" };
-      }
-      if (status === 409 && mode === "append") return { ok: false, code: "revision" };
-      if (status === 400 && /256 KiB/.test(detail)) return { ok: false, code: "tooLarge" };
-      if (status === 403 || status === 404) return { ok: false, code: "permission" };
-      return { ok: false, code: "failed" };
-    };
-    if (mode === "append") {
-      const eol = MD.eol(flushed);
-      const sep = !flushed
-        ? ""
-        : flushed.endsWith(eol + eol)
-          ? ""
-          : flushed.endsWith(eol)
-            ? eol
-            : eol + eol;
-      const normalizedMarkdown = markdown.replace(/\r\n?|\n/g, eol);
-      const nextBody = flushed + sep + normalizedMarkdown;
-      try {
-        const res = await api<unknown>(`/notes/${encodeURIComponent(targetId)}`, {
-          method: "PUT",
-          headers: { ...headers, "X-Meeting-Adoption": "append" },
-          body: {
-            title: activeNote.title || t("editor.untitledPlaceholder"),
-            body: nextBody,
-            rev: freshNote.rev,
-          },
-        });
-        if (!isCurrentTarget()) return { ok: false, code: "scope" };
-        const validReceipt =
-          res &&
-          typeof res === "object" &&
-          !Array.isArray(res) &&
-          (res as { id?: unknown }).id === targetId;
-        if (!validReceipt) {
-          const check = await api<Note>(`/notes/${encodeURIComponent(targetId)}`, {
-            headers,
-          }).catch(() => null);
-          if (!isCurrentTarget()) return { ok: false, code: "scope" };
-          if (check && check.rev > freshNote.rev && check.body === nextBody) {
-            const nextNote: EditorDocument = {
-              ...activeNote,
-              id: targetId,
-              rev: check.rev,
-              body: nextBody,
-            };
-            state.current = { note: nextNote, raw: nextBody, dirty: false };
-            setNote((current) =>
-              current && current.id === targetId
-                ? { ...current, rev: check.rev, body: nextBody }
-                : current,
-            );
-            setRawState(nextBody);
-            setDirty(false);
-            setConflict(false);
-            void refreshNotes();
-            return { ok: true };
-          }
-          return { ok: false, code: "uncertain" };
-        }
-        if (
-          !state.current.dirty &&
-          state.current.raw === flushed &&
-          !composingRef.current &&
-          state.current.note?.id === targetId
-        ) {
-          const nextNote: EditorDocument = {
-            ...activeNote,
-            id: targetId,
-            rev: freshNote.rev + 1,
-            body: nextBody,
-          };
-          state.current = { note: nextNote, raw: nextBody, dirty: false };
-          setNote((current) =>
-            current && current.id === targetId
-              ? { ...current, rev: freshNote.rev + 1, body: nextBody }
-              : current,
-          );
-          setRawState(nextBody);
-          setDirty(false);
-          setConflict(false);
-          history.current = emptyHistory();
-        }
-        void refreshNotes();
-        return { ok: true };
-      } catch (err) {
-        if (!isCurrentTarget()) return { ok: false, code: "scope" };
-        return errorCode(err);
-      }
-    }
-    const stamp = new Date().toISOString().slice(0, 16).replace("T", " ");
-    const title = `${t("meeting.newNoteTitle")} ${stamp}`;
-    try {
-      const res = await api<unknown>("/notes", {
-        method: "POST",
-        headers: { ...headers, "X-Meeting-Adoption": "create" },
-        body: { title, body: markdown },
-      });
-      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) {
-        return { ok: false, code: "scope" };
-      }
-      const validReceipt =
-        res &&
-        typeof res === "object" &&
-        !Array.isArray(res) &&
-        typeof (res as { id?: unknown }).id === "string" &&
-        Boolean((res as { id: string }).id);
-      if (!validReceipt) {
-        const list = await api<NoteSummary[]>("/notes", { headers }).catch(() => null);
-        if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) {
-          return { ok: false, code: "scope" };
-        }
-        if (Array.isArray(list) && list.some((item) => item && item.title === title)) {
-          void refreshNotes();
-          return { ok: true };
-        }
-        return { ok: false, code: "uncertain" };
-      }
-      void refreshNotes();
-      return { ok: true };
-    } catch (err) {
-      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) {
-        return { ok: false, code: "scope" };
-      }
-      return errorCode(err);
-    }
-  }
-
   function navigateHistory(delta: -1 | 1) {
     const nextIdx = navHistory.index + delta;
     if (nextIdx < 0 || nextIdx >= navHistory.stack.length) return;
@@ -7141,7 +6890,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         navigationPending={voiceNavigationPending}
                         onInsert={insertVoiceText}
                         onNotify={notify}
-                        onAdoptMeeting={adoptMeetingTranscript}
+                        principalId={user?.id ?? null}
+                        meetingAccessDenied={!canEditNote || voiceIsShared || conflict}
                       />
                     )}
                     {mode === "source" ? (

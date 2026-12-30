@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
   MeetingCreateRequest,
@@ -43,12 +43,7 @@ const EXTENSION_FORMATS: Record<string, MeetingFormat> = {
   wav: "wav",
 };
 
-const draftIds = new Map<string, string>();
-
-export interface MeetingAdoptionResult {
-  ok: boolean;
-  code?: string;
-}
+const RECORDING_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 
 export interface MeetingRecordingProps {
   api: WikiClient;
@@ -63,8 +58,8 @@ export interface MeetingRecordingProps {
   preflight: MeetingPreflight | null;
   preflightStatus: "idle" | "loading" | "ready" | "blocked" | "error";
   preflightCode?: string;
-  onAdopt: (markdown: string, mode: "append" | "create") => Promise<MeetingAdoptionResult>;
-  onNotify: (msg: string) => void;
+  principalId: string | null;
+  accessDenied: boolean;
 }
 
 type LocalPhase =
@@ -144,21 +139,6 @@ const STATUS_ERROR_KEYS: Record<string, string> = {
   delivery_unknown: "meeting.outcomeUnknownWarning",
 };
 
-const ADOPT_ERROR_KEYS: Record<string, string> = {
-  dirty: "meeting.adoptBlockedDraft",
-  unsaved: "meeting.adoptBlockedDraft",
-  composing: "meeting.adoptBlockedDraft",
-  revision: "meeting.adoptBlockedRevision",
-  eligibility: "meeting.adoptBlockedEligibility",
-  collaborative: "meeting.adoptBlockedEligibility",
-  permission: "meeting.adoptBlockedPermission",
-  tooLarge: "meeting.adoptTooLarge",
-  uncertain: "meeting.adoptUncertain",
-  scope: "meeting.adoptBlockedScope",
-  empty: "meeting.transcriptEmpty",
-  failed: "meeting.adoptFailed",
-};
-
 class StoppedError extends Error {}
 class UncertainError extends Error {}
 
@@ -204,6 +184,8 @@ function normalizeTranscript(value: unknown): MeetingTranscript | null {
       typeof item.speaker_id !== "string" ||
       !finiteNumber(item.start_ms) ||
       !finiteNumber(item.end_ms) ||
+      item.start_ms < 0 ||
+      item.end_ms < item.start_ms ||
       typeof item.text !== "string"
     ) {
       return null;
@@ -216,15 +198,20 @@ function normalizeTranscript(value: unknown): MeetingTranscript | null {
     });
   }
   const labels: Record<string, string> = {};
-  if (isRecord(value.speaker_labels)) {
-    for (const [key, entry] of Object.entries(value.speaker_labels)) {
-      if (typeof entry === "string") labels[key] = entry;
-    }
+  if (
+    !isRecord(value.speaker_labels) ||
+    typeof value.draft_expires_at !== "string" ||
+    !Number.isFinite(Date.parse(value.draft_expires_at))
+  )
+    return null;
+  for (const [key, entry] of Object.entries(value.speaker_labels)) {
+    if (typeof entry !== "string") return null;
+    labels[key] = entry;
   }
   return {
     segments,
     speaker_labels: labels,
-    draft_expires_at: typeof value.draft_expires_at === "string" ? value.draft_expires_at : "",
+    draft_expires_at: value.draft_expires_at,
   };
 }
 
@@ -232,6 +219,13 @@ function normalizeRecording(value: unknown): MeetingRecording | null {
   if (!isRecord(value)) return null;
   if (
     typeof value.id !== "string" ||
+    !RECORDING_ID.test(value.id) ||
+    typeof value.workspace_id !== "string" ||
+    !value.workspace_id ||
+    typeof value.note_id !== "string" ||
+    !value.note_id ||
+    !finiteNumber(value.consent_version) ||
+    value.consent_version < 1 ||
     typeof value.state !== "string" ||
     typeof value.format !== "string" ||
     typeof value.diarize !== "boolean" ||
@@ -239,9 +233,30 @@ function normalizeRecording(value: unknown): MeetingRecording | null {
     !finiteNumber(value.duration_ms) ||
     !finiteNumber(value.revision) ||
     !finiteNumber(value.config_version) ||
-    typeof value.manifest_sha256 !== "string" ||
+    !(
+      value.manifest_sha256 === null ||
+      (typeof value.manifest_sha256 === "string" && /^[0-9a-f]{64}$/.test(value.manifest_sha256))
+    ) ||
+    ![
+      value.total_bytes,
+      value.duration_ms,
+      value.revision,
+      value.config_version,
+      value.consent_version,
+    ].every(Number.isSafeInteger) ||
+    value.revision < 1 ||
+    value.config_version < 1 ||
+    value.total_bytes < 0 ||
+    value.total_bytes > BACKEND_MAX_TOTAL_BYTES ||
+    value.duration_ms < 0 ||
+    value.duration_ms > BACKEND_MAX_DURATION_MS ||
+    (value.state === "uploading" && (value.manifest_sha256 !== null || value.duration_ms !== 0)) ||
+    (!["uploading", "cancelled", "expired"].includes(value.state) &&
+      (!value.manifest_sha256 || !value.duration_ms || !value.total_bytes)) ||
     typeof value.expires_at !== "string" ||
+    !Number.isFinite(Date.parse(value.expires_at)) ||
     typeof value.draft_expires_at !== "string" ||
+    !Number.isFinite(Date.parse(value.draft_expires_at)) ||
     !(value.error_code === null || typeof value.error_code === "string") ||
     typeof value.audio_present !== "boolean"
   ) {
@@ -263,7 +278,8 @@ function normalizeRecording(value: unknown): MeetingRecording | null {
   if (!["webm", "ogg", "mp4", "wav"].includes(format)) return null;
   return {
     id: value.id,
-    note_id: typeof value.note_id === "string" ? value.note_id : "",
+    workspace_id: value.workspace_id,
+    note_id: value.note_id,
     state: value.state as MeetingState,
     format,
     diarize: value.diarize,
@@ -271,7 +287,7 @@ function normalizeRecording(value: unknown): MeetingRecording | null {
     duration_ms: value.duration_ms,
     revision: value.revision,
     config_version: value.config_version,
-    consent_version: finiteNumber(value.consent_version) ? value.consent_version : 1,
+    consent_version: value.consent_version,
     manifest_sha256: value.manifest_sha256,
     expires_at: value.expires_at,
     draft_expires_at: value.draft_expires_at,
@@ -283,25 +299,23 @@ function normalizeRecording(value: unknown): MeetingRecording | null {
 function normalizeStatus(value: unknown): MeetingStatus | null {
   const base = normalizeRecording(value);
   if (!base || !isRecord(value)) return null;
-  const parts = Array.isArray(value.acknowledged_parts)
-    ? value.acknowledged_parts.filter(
-        (item): item is number => Number.isInteger(item) && (item as number) >= 0,
-      )
-    : [];
-  const ranges = Array.isArray(value.acknowledged_ranges)
-    ? value.acknowledged_ranges.filter(
-        (item): item is number[] =>
-          Array.isArray(item) &&
-          item.length === 2 &&
-          Number.isInteger(item[0]) &&
-          Number.isInteger(item[1]),
-      )
-    : [];
+  const parts = value.acknowledged_parts;
+  const ranges = value.acknowledged_ranges;
+  if (
+    !Array.isArray(parts) ||
+    !Array.isArray(ranges) ||
+    parts.length > BACKEND_MAX_PARTS ||
+    parts.some((part, index) => part !== index) ||
+    JSON.stringify(ranges) !== JSON.stringify(parts.length ? [[0, parts.length - 1]] : [])
+  )
+    return null;
+  const transcript = normalizeTranscript(value.transcript);
+  if (value.transcript !== null && (!transcript || base.state !== "ready")) return null;
   return {
     ...base,
     acknowledged_parts: parts,
     acknowledged_ranges: ranges,
-    transcript: value.transcript === null ? null : normalizeTranscript(value.transcript),
+    transcript,
   };
 }
 
@@ -334,18 +348,6 @@ function formatClock(ms: number): string {
   const minutes = Math.floor(total / 60) % 60;
   const seconds = total % 60;
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
-}
-
-function formatTimestamp(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor(total / 60) % 60;
-  const seconds = total % 60;
-  return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
-}
-
-function escapeMarkdown(value: string): string {
-  return value.replace(/[!-/:-@[-`{-~]/g, "\\$&");
 }
 
 function normalizeMime(value: string): string {
@@ -391,10 +393,6 @@ function makeIdempotencyKey(): string {
   } catch {}
   const random = Math.random().toString(36).slice(2, 12);
   return `meeting-${Date.now()}-${random}`;
-}
-
-function draftKey(workspaceId: string, noteId: string): string {
-  return `${workspaceId}:${noteId}`;
 }
 
 function speakerNumber(id: string): string {
@@ -446,8 +444,8 @@ export function MeetingRecording({
   preflight,
   preflightStatus,
   preflightCode,
-  onAdopt,
-  onNotify,
+  principalId,
+  accessDenied,
 }: MeetingRecordingProps) {
   const { t } = useTranslation();
   const [meetingId, setMeetingId] = useState<string | null>(null);
@@ -466,9 +464,6 @@ export function MeetingRecording({
   const [labelBusy, setLabelBusy] = useState(false);
   const [labelError, setLabelError] = useState("");
   const [labelSuccess, setLabelSuccess] = useState("");
-  const [adopting, setAdopting] = useState(false);
-  const [adoptMessage, setAdoptMessage] = useState("");
-  const [adoptFailed, setAdoptFailed] = useState(false);
   const [error, setError] = useState("");
   const [errorCode, setErrorCode] = useState("");
   const [warning, setWarning] = useState("");
@@ -486,7 +481,6 @@ export function MeetingRecording({
   const finishingRef = useRef(false);
   const capTriggeredRef = useRef("");
   const mimeRef = useRef("audio/webm");
-  const formatRef = useRef<MeetingFormat>("webm");
   const meetingIdRef = useRef<string | null>(null);
   const pendingChunksRef = useRef<Blob[]>([]);
   const pendingBytesRef = useRef(0);
@@ -508,7 +502,6 @@ export function MeetingRecording({
   const consentBindingRef = useRef("");
   const recoveryMarkRef = useRef("");
   const diarizeTouchedRef = useRef(false);
-  const keyScopeRef = useRef("");
   const limitsRef = useRef({
     maxPartBytes: BACKEND_MAX_PART_BYTES,
     maxTotalBytes: BACKEND_MAX_TOTAL_BYTES,
@@ -537,8 +530,37 @@ export function MeetingRecording({
   const maxMinutes = Math.max(1, Math.round(maxDurationMs / 60000));
   const maxMib = Math.max(1, Math.round(maxTotalBytes / (1024 * 1024)));
   const partMib = Math.max(1, Math.round((maxPartBytes / (1024 * 1024)) * 10) / 10);
-  const currentKey = workspaceId && noteId ? draftKey(workspaceId, noteId) : "";
-  keyScopeRef.current = currentKey;
+  const currentKey =
+    principalId && workspaceId && noteId
+      ? "meeting:" + JSON.stringify([principalId, workspaceId, noteId])
+      : "";
+
+  function matchesScope(value: unknown, id: string): boolean {
+    return (
+      isRecord(value) &&
+      value.id === id &&
+      value.workspace_id === workspaceId &&
+      value.note_id === noteId &&
+      (value.recording_id === undefined || value.recording_id === id)
+    );
+  }
+
+  function scopedStatus(raw: unknown, id: string): MeetingStatus | null {
+    if (!matchesScope(raw, id)) return null;
+    const next = normalizeStatus(raw);
+    const current = statusRef.current;
+    if (
+      current?.id === id &&
+      next &&
+      (next.revision < current.revision ||
+        next.config_version !== current.config_version ||
+        next.format !== current.format ||
+        next.diarize !== current.diarize ||
+        (current.manifest_sha256 && current.manifest_sha256 !== next.manifest_sha256))
+    )
+      return null;
+    return next;
+  }
 
   function updatePhase(next: LocalPhase) {
     phaseRef.current = next;
@@ -643,9 +665,6 @@ export function MeetingRecording({
     setLabelBusy(false);
     setLabelError("");
     setLabelSuccess("");
-    setAdopting(false);
-    setAdoptMessage("");
-    setAdoptFailed(false);
     setConsentStep1(false);
     setConsentStep2(false);
     setRetryConsent(false);
@@ -727,10 +746,10 @@ export function MeetingRecording({
     if (gen !== generationRef.current || !mountedRef.current) return;
     statusRef.current = next;
     setStatus(next);
-    if (!meetingIdRef.current || (currentKey && !draftIds.has(currentKey))) {
-      meetingIdRef.current = next.id;
-      setMeetingId(next.id);
-      if (currentKey) draftIds.set(currentKey, next.id);
+    if (next.state === "expired") {
+      try {
+        if (sessionStorage.getItem(currentKey) === next.id) sessionStorage.removeItem(currentKey);
+      } catch {}
     }
     if (next.total_bytes > capturedBytesRef.current) {
       capturedBytesRef.current = next.total_bytes;
@@ -815,6 +834,10 @@ export function MeetingRecording({
     blob: Blob,
     gen: number,
   ): Promise<void> {
+    const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
+    const sha = Array.from(new Uint8Array(digest), (byte) =>
+      byte.toString(16).padStart(2, "0"),
+    ).join("");
     for (let attempt = 0; attempt < UPLOAD_ATTEMPTS; attempt++) {
       if (gen !== generationRef.current) throw new StoppedError();
       const controller = new AbortController();
@@ -830,16 +853,13 @@ export function MeetingRecording({
           },
         );
         if (gen !== generationRef.current) throw new StoppedError();
-        if (res === null || !isPartAck(res) || res.ordinal !== ordinal || !res.acknowledged) {
-          const freshRaw = await api<MeetingStatus | null>(
-            `/meetings/${encodeURIComponent(id)}`,
-          ).catch(() => null);
-          if (gen !== generationRef.current) throw new StoppedError();
-          const fresh = normalizeStatus(freshRaw);
-          if (fresh && fresh.id === id) {
-            statusRef.current = fresh;
-            if (fresh.acknowledged_parts.includes(ordinal)) return;
-          }
+        if (
+          !isPartAck(res) ||
+          res.ordinal !== ordinal ||
+          !res.acknowledged ||
+          res.bytes !== blob.size ||
+          res.sha256 !== sha
+        ) {
           throw new UncertainError();
         }
         return;
@@ -874,18 +894,9 @@ export function MeetingRecording({
           return;
         }
         uploadFailedRef.current = true;
-        clearTimers();
-        stopStreamTracks();
-        const recorder = recorderRef.current;
-        recorderRef.current = null;
-        detachRecorder(recorder);
-        if (recorder && recorder.state !== "inactive") {
-          try {
-            recorder.stop();
-          } catch {}
-        }
+        if (!finishingRef.current) void finishRecording(gen, "upload_error");
         if (mountedRef.current && gen === generationRef.current) {
-          updatePhase("upload_error");
+          if (pendingFinalizeDurationRef.current !== null) updatePhase("upload_error");
           setError(err instanceof UncertainError ? t("meeting.partUncertain") : errorText(err));
           setErrorCode(err instanceof UncertainError ? "meeting_uncertain" : safeErrorCode(err));
           setWarning(t("meeting.uploadFailed"));
@@ -910,7 +921,7 @@ export function MeetingRecording({
     nextOrdinalRef.current += 1;
     queueRef.current.push({ ordinal, blob });
     publishProgress();
-    void ensureUpload(gen, id);
+    if (!uploadFailedRef.current) void ensureUpload(gen, id);
   }
 
   function takeExactPending(count: number): Blob {
@@ -992,28 +1003,38 @@ export function MeetingRecording({
     if (gen !== generationRef.current) return;
     updatePhase("finalizing");
     clearTimers();
-    const clamped = Math.min(
-      limitsRef.current.maxDurationMs,
-      Math.max(1, Math.round(durationMs || 1)),
-    );
+    const estimate = Math.max(1, Math.round(durationMs));
     try {
       const res = await api<MeetingRecording | null>(
         `/meetings/${encodeURIComponent(id)}/finalize`,
         {
           method: "POST",
-          headers: { "X-Meeting-Duration-Ms": String(clamped) },
-          body: { duration_ms: clamped },
+          headers: { "X-Meeting-Duration-Ms": String(estimate) },
+          body: { duration_ms: estimate },
         },
       );
       if (gen !== generationRef.current || !mountedRef.current) return;
       const rec = normalizeRecording(res);
-      if (!rec || rec.id !== id) {
+      if (
+        !rec ||
+        !matchesScope(rec, id) ||
+        rec.state !== "sealed" ||
+        !rec.audio_present ||
+        rec.total_bytes !== capturedBytesRef.current ||
+        rec.diarize !== statusRef.current?.diarize ||
+        rec.format !== statusRef.current?.format ||
+        rec.config_version !== statusRef.current?.config_version
+      ) {
         const freshRaw = await api<MeetingStatus | null>(
           `/meetings/${encodeURIComponent(id)}`,
         ).catch(() => null);
         if (gen !== generationRef.current || !mountedRef.current) return;
-        const fresh = normalizeStatus(freshRaw);
-        if (fresh && fresh.id === id && fresh.state === "sealed") {
+        const fresh = scopedStatus(freshRaw, id);
+        if (
+          fresh?.state === "sealed" &&
+          fresh.audio_present &&
+          fresh.total_bytes === capturedBytesRef.current
+        ) {
           applyServerStatus(fresh, gen);
           return;
         }
@@ -1045,7 +1066,7 @@ export function MeetingRecording({
     }
   }
 
-  async function finishRecording(gen: number, reason: string) {
+  function finishRecording(gen: number, reason: string) {
     if (gen !== generationRef.current) return;
     if (finishingRef.current) return;
     finishingRef.current = true;
@@ -1054,38 +1075,36 @@ export function MeetingRecording({
     if (!id) return;
     const recorder = recorderRef.current;
     const started = startedAtRef.current || Date.now();
-    const complete = () => {
-      const finish = async () => {
-        if (gen !== generationRef.current || !mountedRef.current) return;
-        flushPending(gen, id);
-        publishProgress();
-        if (uploadFailedRef.current) return;
-        updatePhase("uploading");
-        const duration =
-          reason === "duration"
-            ? limitsRef.current.maxDurationMs
-            : Math.max(1, Date.now() - started);
-        pendingFinalizeDurationRef.current = duration;
-        if (queueRef.current.length > 0) {
-          await ensureUpload(gen, id);
-        }
-        if (gen !== generationRef.current || !mountedRef.current) return;
-        if (uploadFailedRef.current) return;
-        if (uploadedBytesRef.current <= 0 && queueRef.current.length === 0) {
-          updatePhase("upload_error");
-          setError(t("meeting.noAudio"));
-          setErrorCode("meeting_no_audio");
-          return;
-        }
-        await finalizeRecording(gen, id, duration);
-      };
-      void finish();
+    const complete = async () => {
+      if (gen !== generationRef.current || !mountedRef.current) return;
+      flushPending(gen, id);
+      publishProgress();
+      const duration =
+        reason === "duration" ? limitsRef.current.maxDurationMs : Math.max(1, Date.now() - started);
+      pendingFinalizeDurationRef.current = duration;
+      if (uploadFailedRef.current) {
+        updatePhase("upload_error");
+        return;
+      }
+      updatePhase("uploading");
+      if (queueRef.current.length > 0) {
+        await ensureUpload(gen, id);
+      }
+      if (gen !== generationRef.current || !mountedRef.current) return;
+      if (uploadFailedRef.current) return;
+      if (uploadedBytesRef.current <= 0 && queueRef.current.length === 0) {
+        updatePhase("upload_error");
+        setError(t("meeting.noAudio"));
+        setErrorCode("meeting_no_audio");
+        return;
+      }
+      await finalizeRecording(gen, id, duration);
     };
     if (!recorder || recorder.state === "inactive") {
       stopStreamTracks();
       recorderRef.current = null;
       detachRecorder(recorder);
-      complete();
+      void complete();
       return;
     }
     recorder.onstop = () => {
@@ -1093,7 +1112,7 @@ export function MeetingRecording({
       detachRecorder(recorder);
       stopStreamTracks();
       if (gen !== generationRef.current || !mountedRef.current) return;
-      complete();
+      void complete();
     };
     try {
       recorder.stop();
@@ -1101,7 +1120,7 @@ export function MeetingRecording({
       recorderRef.current = null;
       detachRecorder(recorder);
       stopStreamTracks();
-      complete();
+      void complete();
       return;
     }
     stopStreamTracks();
@@ -1131,17 +1150,36 @@ export function MeetingRecording({
         body,
       },
     );
+    const rec = normalizeRecording(res);
+    if (
+      !rec ||
+      !matchesScope(rec, rec.id) ||
+      rec.format !== format ||
+      rec.diarize !== diarizeValue ||
+      rec.state !== "uploading" ||
+      rec.total_bytes !== 0 ||
+      !rec.audio_present ||
+      rec.consent_version !== preflight?.consent_version ||
+      rec.config_version !== preflight.config_version
+    )
+      throw new UncertainError();
     if (gen !== generationRef.current) {
-      const orphan = normalizeRecording(res);
-      if (orphan?.id) {
-        void api(`/meetings/${encodeURIComponent(orphan.id)}`, { method: "DELETE" }).catch(
-          () => {},
-        );
+      // No bytes can have been uploaded. Keep a scoped reference if cleanup fails.
+      try {
+        const result = await api<unknown>(`/meetings/${encodeURIComponent(rec.id)}`, {
+          method: "DELETE",
+          headers: { "X-Workspace-Id": rec.workspace_id },
+        });
+        if (!isRecord(result) || !matchesScope(result, rec.id) || result.ok !== true)
+          throw new UncertainError();
+      } catch {
+        try {
+          if (currentKey && !sessionStorage.getItem(currentKey))
+            sessionStorage.setItem(currentKey, rec.id);
+        } catch {}
       }
       throw new StoppedError();
     }
-    const rec = normalizeRecording(res);
-    if (!rec) throw new UncertainError();
     return rec;
   }
 
@@ -1156,7 +1194,12 @@ export function MeetingRecording({
     setStatus(full);
     meetingIdRef.current = rec.id;
     setMeetingId(rec.id);
-    if (currentKey) draftIds.set(currentKey, rec.id);
+    recoveryMarkRef.current = `${contextEpoch}:${rec.id}:${refreshToken}`;
+    try {
+      if (currentKey) sessionStorage.setItem(currentKey, rec.id);
+    } catch {
+      setWarning(t("meeting.statusUncertain"));
+    }
   }
 
   async function startRecording() {
@@ -1193,15 +1236,12 @@ export function MeetingRecording({
     setErrorCode("");
     setWarning("");
     setNotice("");
-    setAdoptMessage("");
-    setAdoptFailed(false);
     setConsentStep2(false);
     setRetryConsent(false);
     setLabelError("");
     setLabelSuccess("");
     updatePhase("requesting");
     mimeRef.current = normalizeMime(candidate);
-    formatRef.current = format;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (
@@ -1219,7 +1259,11 @@ export function MeetingRecording({
       for (const track of stream.getTracks()) {
         track.onended = () => {
           if (gen !== generationRef.current || !mountedRef.current) return;
-          if (phaseRef.current === "recording") {
+          if (phaseRef.current === "requesting") {
+            abortLocalActivity(true);
+            updatePhase("idle");
+            setWarning(t("meeting.micEnded"));
+          } else if (phaseRef.current === "recording") {
             setWarning(t("meeting.micEnded"));
             void finishRecording(gen, "track_ended");
           }
@@ -1236,25 +1280,19 @@ export function MeetingRecording({
         setErrorCode(err instanceof UncertainError ? "meeting_uncertain" : safeErrorCode(err));
         return;
       }
-      if (gen !== generationRef.current || !mountedRef.current) {
-        stopStreamTracks();
-        void api(`/meetings/${encodeURIComponent(rec.id)}`, { method: "DELETE" }).catch(() => {});
-        return;
-      }
+      if (gen !== generationRef.current || !mountedRef.current) return;
+      adoptDraft(rec);
       let recorder: MediaRecorder;
       try {
         recorder = new MediaRecorder(stream, { mimeType: candidate });
       } catch {
         streamRef.current = stream;
         stopStreamTracks();
-        if (currentKey) draftIds.delete(currentKey);
-        void api(`/meetings/${encodeURIComponent(rec.id)}`, { method: "DELETE" }).catch(() => {});
-        updatePhase("idle");
+        updatePhase("upload_error");
         setError(t("meeting.unsupported"));
         setErrorCode("meeting_unsupported");
         return;
       }
-      adoptDraft(rec);
       recorderRef.current = recorder;
       {
         recorder.ondataavailable = (event: BlobEvent) => {
@@ -1280,14 +1318,11 @@ export function MeetingRecording({
           stopStreamTracks();
           recorderRef.current = null;
           detachRecorder(recorder);
-          if (currentKey) draftIds.delete(currentKey);
-          void api(`/meetings/${encodeURIComponent(rec.id)}`, { method: "DELETE" }).catch(() => {});
-          updatePhase("idle");
+          updatePhase("upload_error");
           setError(t("meeting.unsupported"));
           setErrorCode("meeting_unsupported");
           return;
         }
-        startedAtRef.current = Date.now();
         updatePhase("recording");
         setElapsedMs(0);
         startTimer(gen);
@@ -1327,38 +1362,36 @@ export function MeetingRecording({
     );
   }
 
-  async function probeFileDuration(file: File): Promise<number> {
-    if (typeof Audio === "undefined") return 1;
+  async function probeFileDuration(file: File): Promise<number | null> {
+    if (typeof Audio === "undefined") return null;
     const url = URL.createObjectURL(file);
     try {
-      return await new Promise<number>((resolve) => {
+      return await new Promise<number | null>((resolve) => {
         const audio = new Audio();
         let settled = false;
-        const finish = (value: number) => {
+        const finish = (value: number | null) => {
           if (settled) return;
           settled = true;
           audio.src = "";
           resolve(value);
         };
-        const timer = window.setTimeout(() => finish(1), 1200);
+        const timer = window.setTimeout(() => finish(null), 1200);
         audio.preload = "metadata";
         audio.onloadedmetadata = () => {
           window.clearTimeout(timer);
           const duration = audio.duration;
           if (Number.isFinite(duration) && duration > 0) {
-            finish(
-              Math.max(1, Math.min(limitsRef.current.maxDurationMs, Math.round(duration * 1000))),
-            );
-          } else finish(1);
+            finish(Math.ceil(duration * 1000));
+          } else finish(null);
         };
         audio.onerror = () => {
           window.clearTimeout(timer);
-          finish(1);
+          finish(null);
         };
         audio.src = url;
       });
     } catch {
-      return 1;
+      return null;
     } finally {
       URL.revokeObjectURL(url);
     }
@@ -1407,15 +1440,20 @@ export function MeetingRecording({
     setErrorCode("");
     setWarning("");
     setNotice("");
-    setAdoptMessage("");
-    setAdoptFailed(false);
     setConsentStep2(false);
     setRetryConsent(false);
     setLabelError("");
     setLabelSuccess("");
     updatePhase("requesting");
     mimeRef.current = format === "webm" ? "audio/webm" : `audio/${format}`;
-    formatRef.current = format;
+    const duration = await probeFileDuration(file);
+    if (gen !== generationRef.current || !mountedRef.current) return;
+    if (duration !== null && duration > limitsRef.current.maxDurationMs) {
+      updatePhase("idle");
+      setError(t("meeting.durationTooLong"));
+      setErrorCode("meeting_duration_too_long");
+      return;
+    }
     capturedBytesRef.current = file.size;
     fileBacklogBytesRef.current = file.size;
     fileBacklogPartsRef.current = Math.ceil(file.size / limitsRef.current.maxPartBytes);
@@ -1430,14 +1468,11 @@ export function MeetingRecording({
       setErrorCode(err instanceof UncertainError ? "meeting_uncertain" : safeErrorCode(err));
       return;
     }
-    if (gen !== generationRef.current || !mountedRef.current) {
-      void api(`/meetings/${encodeURIComponent(rec.id)}`, { method: "DELETE" }).catch(() => {});
-      return;
-    }
+    if (gen !== generationRef.current || !mountedRef.current) return;
     adoptDraft(rec);
     updatePhase("uploading");
     startTimer(gen);
-    const durationPromise = probeFileDuration(file);
+
     try {
       const partBytes = limitsRef.current.maxPartBytes;
       let offset = 0;
@@ -1446,7 +1481,6 @@ export function MeetingRecording({
         if (gen !== generationRef.current) throw new StoppedError();
         const end = Math.min(file.size, offset + partBytes);
         const slice = file.slice(offset, end, "application/octet-stream");
-        const item = { ordinal, blob: slice };
         await uploadPartWithRetry(rec.id, ordinal, slice, gen);
         if (gen !== generationRef.current) throw new StoppedError();
         offset = end;
@@ -1461,9 +1495,8 @@ export function MeetingRecording({
       }
       if (gen !== generationRef.current) return;
       updatePhase("finalizing");
-      const duration = await durationPromise;
-      if (gen !== generationRef.current) return;
-      await finalizeRecording(gen, rec.id, duration);
+      // Unknown metadata still requires independent server measurement.
+      await finalizeRecording(gen, rec.id, duration ?? 1);
     } catch (err) {
       if (
         gen !== generationRef.current ||
@@ -1479,7 +1512,7 @@ export function MeetingRecording({
       fileBacklogPartsRef.current = 0;
       setError(err instanceof UncertainError ? t("meeting.partUncertain") : errorText(err));
       setErrorCode(err instanceof UncertainError ? "meeting_uncertain" : safeErrorCode(err));
-      setWarning(t("meeting.uploadFailed"));
+      setWarning(t("meeting.fileUploadIncomplete"));
     }
   }
 
@@ -1501,20 +1534,9 @@ export function MeetingRecording({
   }
 
   async function cancelActive() {
+    if (meetingIdRef.current) return deleteNow(false);
     abortLocalActivity(true);
-    const id = meetingIdRef.current;
-    if (id) {
-      if (currentKey) draftIds.delete(currentKey);
-      try {
-        await api(`/meetings/${encodeURIComponent(id)}`, { method: "DELETE" });
-      } catch {}
-    }
-    if (!mountedRef.current) return;
-    resetLocal(false);
-    updatePhase("idle");
-    setNotice("");
-    setError("");
-    setWarning("");
+    resetLocal();
   }
 
   async function recoverStatus(id: string) {
@@ -1536,8 +1558,8 @@ export function MeetingRecording({
         setErrorCode("meeting_status_uncertain");
         return;
       }
-      const next = normalizeStatus(raw);
-      if (!next || next.id !== id) {
+      const next = scopedStatus(raw, id);
+      if (!next) {
         setError(t("meeting.statusUncertain"));
         setErrorCode("meeting_status_uncertain");
         return;
@@ -1550,17 +1572,6 @@ export function MeetingRecording({
       if (next.state === "queued" || next.state === "processing") startPolling(id, gen);
     } catch (err) {
       if (gen !== generationRef.current || !mountedRef.current) return;
-      const status = apiStatus(err);
-      if (status === 404 && apiDetail(err) !== "meetings_disabled") {
-        if (currentKey) draftIds.delete(currentKey);
-        resetLocal(false);
-        return;
-      }
-      if (status === 403) {
-        if (currentKey) draftIds.delete(currentKey);
-        resetLocal(false);
-        return;
-      }
       setError(errorText(err));
       setErrorCode(safeErrorCode(err));
     }
@@ -1616,12 +1627,6 @@ export function MeetingRecording({
           ) {
             return;
           }
-          const status = apiStatus(err);
-          if (status === 404) {
-            if (currentKey) draftIds.delete(currentKey);
-            resetLocal(false);
-            return;
-          }
           failures += 1;
           if (failures >= 5) {
             setError(t("meeting.statusUncertain"));
@@ -1634,18 +1639,8 @@ export function MeetingRecording({
         if (gen !== generationRef.current || token !== pollSeqRef.current || !mountedRef.current) {
           return;
         }
-        if (raw === null) {
-          failures += 1;
-          if (failures >= 3) {
-            setError(t("meeting.statusUncertain"));
-            setErrorCode("meeting_status_uncertain");
-            return;
-          }
-          delay = Math.min(POLL_MAX_MS, Math.round(delay * 1.5));
-          continue;
-        }
-        const next = normalizeStatus(raw);
-        if (!next) {
+        const next = scopedStatus(raw, id);
+        if (!next || next.state === "uploading" || next.state === "sealed") {
           failures += 1;
           if (failures >= 3) {
             setError(t("meeting.statusUncertain"));
@@ -1669,7 +1664,15 @@ export function MeetingRecording({
   async function transcribe(explicitRetry: boolean) {
     const current = statusRef.current;
     const id = meetingIdRef.current;
-    if (!current || !id || disabled || navigationPending) return;
+    if (
+      !current ||
+      !id ||
+      !current.audio_present ||
+      !current.manifest_sha256 ||
+      disabled ||
+      navigationPending
+    )
+      return;
     if (current.state === "sealed") {
       if (!consentStep2) return;
     } else if (current.state === "outcome_unknown") {
@@ -1698,13 +1701,28 @@ export function MeetingRecording({
       );
       if (gen !== generationRef.current || !mountedRef.current) return;
       const rec = normalizeRecording(res);
-      if (!rec || rec.id !== id) {
+      if (
+        !rec ||
+        !matchesScope(rec, id) ||
+        rec.state !== "queued" ||
+        !rec.audio_present ||
+        rec.revision !== current.revision + 1 ||
+        rec.format !== current.format ||
+        rec.total_bytes !== current.total_bytes ||
+        rec.duration_ms !== current.duration_ms ||
+        rec.manifest_sha256 !== current.manifest_sha256 ||
+        rec.config_version !== current.config_version
+      ) {
         const freshRaw = await api<MeetingStatus | null>(
           `/meetings/${encodeURIComponent(id)}`,
         ).catch(() => null);
         if (gen !== generationRef.current || !mountedRef.current) return;
-        const fresh = normalizeStatus(freshRaw);
-        if (fresh && fresh.id === id) {
+        const fresh = scopedStatus(freshRaw, id);
+        if (
+          fresh &&
+          fresh.state !== "uploading" &&
+          fresh.config_version === current.config_version
+        ) {
           applyServerStatus(fresh, gen);
           if (fresh.state === "queued" || fresh.state === "processing") {
             startPolling(id, gen);
@@ -1789,15 +1807,18 @@ export function MeetingRecording({
       if (
         res === null ||
         !isRecord(res) ||
-        !finiteNumber(res.revision) ||
-        !isRecord(res.speaker_labels)
+        !matchesScope(res, id) ||
+        res.revision !== revision + 1 ||
+        !isRecord(res.speaker_labels) ||
+        Object.values(res.speaker_labels).some((v) => typeof v !== "string") ||
+        Object.entries(labels).some(([key, label]) => res.speaker_labels[key] !== label)
       ) {
         const freshRaw = await api<MeetingStatus | null>(
           `/meetings/${encodeURIComponent(id)}`,
         ).catch(() => null);
         if (gen !== generationRef.current || !mountedRef.current) return;
-        const fresh = normalizeStatus(freshRaw);
-        if (fresh && fresh.id === id) {
+        const fresh = scopedStatus(freshRaw, id);
+        if (fresh?.state === "ready" && fresh.transcript) {
           statusRef.current = fresh;
           setStatus(fresh);
           labelDirtyRef.current = true;
@@ -1835,8 +1856,8 @@ export function MeetingRecording({
           `/meetings/${encodeURIComponent(id)}`,
         ).catch(() => null);
         if (gen !== generationRef.current || !mountedRef.current) return;
-        const fresh = normalizeStatus(freshRaw);
-        if (fresh && fresh.id === id && fresh.transcript) {
+        const fresh = scopedStatus(freshRaw, id);
+        if (fresh?.state === "ready" && fresh.transcript) {
           statusRef.current = fresh;
           setStatus(fresh);
           const ids = speakerIdsFor(fresh.transcript);
@@ -1860,7 +1881,7 @@ export function MeetingRecording({
           `/meetings/${encodeURIComponent(id)}`,
         ).catch(() => null);
         if (gen !== generationRef.current || !mountedRef.current) return;
-        const fresh = normalizeStatus(freshRaw);
+        const fresh = scopedStatus(freshRaw, id);
         if (fresh && fresh.id === id) applyServerStatus(fresh, gen);
         return;
       }
@@ -1870,160 +1891,70 @@ export function MeetingRecording({
     }
   }
 
-  function buildTranscriptMarkdown(): string {
-    const current = statusRef.current;
-    if (!current?.transcript) return "";
-    const transcript = current.transcript;
-    const ids = speakerIdsFor(transcript);
-    const labels: Record<string, string> = { ...transcript.speaker_labels };
-    for (const sid of ids) {
-      const draft = labelsDraftRef.current[sid];
-      if (draft && draft.trim()) labels[sid] = draft;
-    }
-    const lines: string[] = [];
-    for (const segment of transcript.segments) {
-      const sid = String(segment.speaker_id);
-      const rawLabel = (labels[sid] || defaultLabel(sid)).replace(/[\r\n\t]+/g, " ").trim();
-      const label = rawLabel || defaultLabel(sid);
-      const rawText = String(segment.text)
-        .replace(/[\u0000-\u001f\u007f]+/g, " ")
-        .replace(/\s+/g, " ")
-        .trim();
-      lines.push(
-        `[${formatTimestamp(segment.start_ms)}] **${escapeMarkdown(label)}** ${escapeMarkdown(rawText)}`,
-      );
-    }
-    return lines.join("\n");
-  }
-
-  async function adopt(mode: "append" | "create") {
-    if (adopting || labelBusy) return;
-    const markdown = buildTranscriptMarkdown();
-    if (!markdown.trim()) {
-      setAdoptFailed(true);
-      setAdoptMessage(t("meeting.transcriptEmpty"));
-      return;
-    }
-    setAdopting(true);
-    setAdoptFailed(false);
-    setAdoptMessage("");
-    const gen = generationRef.current;
-    try {
-      const result = await onAdopt(markdown, mode);
-      if (gen !== generationRef.current || !mountedRef.current) return;
-      if (result.ok) {
-        const message = t(mode === "append" ? "meeting.adoptedAppend" : "meeting.adoptedCreate");
-        setAdoptMessage(message);
-        setAdoptFailed(false);
-        onNotify(message);
-      } else {
-        const key = ADOPT_ERROR_KEYS[result.code || ""] || "meeting.adoptFailed";
-        setAdoptMessage(t(key as never));
-        setAdoptFailed(true);
-      }
-    } catch {
-      if (gen === generationRef.current && mountedRef.current) {
-        setAdoptMessage(t("meeting.adoptFailed"));
-        setAdoptFailed(true);
-      }
-    } finally {
-      if (mountedRef.current && gen === generationRef.current) setAdopting(false);
-    }
-  }
-
-  async function deleteNow() {
+  async function deleteNow(removeAudio = true) {
     const id = meetingIdRef.current;
-    if (!id || deleting) return;
-    const gen = ++generationRef.current;
-    abortLocalActivity(false);
-    generationRef.current = gen;
+    if (!id || deleting || statusRef.current?.id !== id) return;
+    abortLocalActivity(true);
+    const gen = generationRef.current;
     setDeleting(true);
     setError("");
-    setErrorCode("");
     setWarning("");
     setNotice("");
-    setAdoptMessage("");
-    const audioResult = await (async () => {
-      try {
-        const res = await api<unknown>(`/meetings/${encodeURIComponent(id)}/audio`, {
+    updatePhase("recovering");
+    try {
+      if (removeAudio) {
+        const audio = await api<unknown>(`/meetings/${encodeURIComponent(id)}/audio`, {
           method: "DELETE",
         });
-        if (res === null || !isRecord(res) || res.audio_deleted !== true) return "uncertain";
-        return "ok";
-      } catch (err) {
-        if (apiStatus(err) === 404) return "missing";
-        return "failed";
-      }
-    })();
-    const draftResult = await (async () => {
-      try {
-        const res = await api<unknown>(`/meetings/${encodeURIComponent(id)}`, {
-          method: "DELETE",
-        });
-        if (res === null || !isRecord(res) || res.ok !== true) return "uncertain";
-        return "ok";
-      } catch (err) {
-        if (apiStatus(err) === 404) return "missing";
-        return "failed";
-      }
-    })();
-    if (gen !== generationRef.current || !mountedRef.current) return;
-    let draftGone = draftResult === "ok" || draftResult === "missing";
-    if (!draftGone || audioResult === "uncertain") {
-      let stillExists = true;
-      let known = false;
-      try {
-        const fresh = await api<MeetingStatus | null>(`/meetings/${encodeURIComponent(id)}`);
         if (gen !== generationRef.current || !mountedRef.current) return;
-        known = true;
-        stillExists = normalizeStatus(fresh) !== null;
-      } catch (err) {
-        if (gen !== generationRef.current || !mountedRef.current) return;
-        if (apiStatus(err) === 404) {
-          known = true;
-          stillExists = false;
-        }
+        if (
+          !isRecord(audio) ||
+          !matchesScope(audio, id) ||
+          audio.ok !== true ||
+          audio.audio_deleted !== true ||
+          audio.audio_present !== false ||
+          typeof audio.state !== "string" ||
+          !["cancelled", "ready", "expired"].includes(audio.state)
+        )
+          throw new UncertainError();
       }
-      if (known && !stillExists) draftGone = true;
-    }
-    if (gen !== generationRef.current || !mountedRef.current) return;
-    setDeleting(false);
-    if (draftGone) {
-      if (currentKey) draftIds.delete(currentKey);
-      const partial = !(audioResult === "ok" || audioResult === "missing");
-      resetLocal(false);
-      updatePhase("idle");
-      if (partial) {
-        setWarning(t("meeting.deletePartial"));
-        setErrorCode("meeting_delete_partial");
-      } else {
-        setNotice(t("meeting.deleted"));
-      }
-      return;
-    }
-    if (draftResult === "uncertain") {
+      const receipt = await api<unknown>(`/meetings/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      if (gen !== generationRef.current || !mountedRef.current) return;
+      if (!isRecord(receipt) || !matchesScope(receipt, id) || receipt.ok !== true)
+        throw new UncertainError();
+      try {
+        if (sessionStorage.getItem(currentKey) === id) sessionStorage.removeItem(currentKey);
+      } catch {}
+      resetLocal();
+      if (removeAudio) setNotice(t("meeting.deleted"));
+    } catch {
+      if (gen !== generationRef.current || !mountedRef.current) return;
+      setDeleting(false);
       setError(t("meeting.deleteUncertain"));
       setErrorCode("meeting_delete_uncertain");
-    } else {
-      setError(t("meeting.deleteFailed"));
-      setErrorCode("meeting_delete_failed");
     }
   }
 
   async function finalizeRecovered() {
     const current = statusRef.current;
     const id = meetingIdRef.current;
-    if (!current || !id || disablingForAction()) return;
+    if (
+      !current ||
+      !id ||
+      disabled ||
+      navigationPending ||
+      deleting ||
+      !canFinalizeRecovered(current)
+    )
+      return;
     const gen = ++generationRef.current;
     abortLocalActivity(false);
     generationRef.current = gen;
     setError("");
     setWarning("");
     await finalizeRecording(gen, id, current.duration_ms || 1);
-  }
-
-  function disablingForAction(): boolean {
-    return disabled || navigationPending || deleting;
   }
 
   function canFinalizeRecovered(next: MeetingStatus): boolean {
@@ -2054,7 +1985,7 @@ export function MeetingRecording({
     }
   }, [preflight, disabled]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     abortLocalActivity(true);
     resetLocal(true);
     recoveryMarkRef.current = "";
@@ -2063,7 +1994,7 @@ export function MeetingRecording({
       setDiarize(preflight.diarization_default !== false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [api, workspaceId, noteId, contextEpoch]);
+  }, [api, workspaceId, noteId, principalId, contextEpoch, accessDenied]);
 
   useEffect(() => {
     recoveryMarkRef.current = "";
@@ -2078,12 +2009,23 @@ export function MeetingRecording({
   }, [navigationPending, invalidationToken]);
 
   useEffect(() => {
-    if (disabled || !workspaceId || !noteId || preflightStatus !== "ready" || navigationPending) {
+    if (
+      disabled ||
+      !workspaceId ||
+      !noteId ||
+      preflightStatus !== "ready" ||
+      navigationPending ||
+      movementLocked()
+    ) {
       return;
     }
-    const key = draftKey(workspaceId, noteId);
-    const known = draftIds.get(key);
-    if (!known) return;
+    let known: string | null;
+    try {
+      known = sessionStorage.getItem(currentKey);
+    } catch {
+      return;
+    }
+    if (!known || !RECORDING_ID.test(known)) return;
     const mark = `${contextEpoch}:${known}:${refreshToken}`;
     if (recoveryMarkRef.current === mark) return;
     recoveryMarkRef.current = mark;
@@ -2091,6 +2033,7 @@ export function MeetingRecording({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     api,
+    currentKey,
     workspaceId,
     noteId,
     contextEpoch,
@@ -2100,7 +2043,7 @@ export function MeetingRecording({
     refreshToken,
   ]);
 
-  const active = !disabled && Boolean(noteId && workspaceId);
+  const active = !disabled && Boolean(currentKey);
   const preflightReady =
     active &&
     preflightStatus === "ready" &&
@@ -2118,8 +2061,8 @@ export function MeetingRecording({
   const providerLabel = preflight?.provider ?? "deepgram_nova3_ko";
   const recipientLabel = preflight?.recipient ?? "api.deepgram.com";
   const showRecovery = phase === "recovering";
-  const recoveryCanFinalize = Boolean(status && canFinalizeRecovered(status));
-  const showDelete = Boolean(meetingId);
+  const recoveryCanFinalize = Boolean(status && !error && canFinalizeRecovered(status));
+  const showDelete = Boolean(meetingId && status?.id === meetingId);
   const blockedVisible =
     !preflightReady &&
     phase !== "recovering" &&
@@ -2184,7 +2127,8 @@ export function MeetingRecording({
         </p>
       ) : null}
 
-      {preflightReady ? (
+      {preflightReady ||
+      (!accessDenied && (requesting || recording || uploadingPhase || Boolean(meetingId))) ? (
         <>
           {phase === "idle" ? (
             <div className="meeting-preflight">
@@ -2304,31 +2248,30 @@ export function MeetingRecording({
           {phase === "upload_error" ? (
             <div className="meeting-upload-error" data-meeting-upload-error="true">
               <div className="meeting-actions">
-                {(queueRef.current.length > 0 || pendingFinalizeDurationRef.current !== null) &&
-                meetingId ? (
+                {pendingFinalizeDurationRef.current !== null && meetingId ? (
                   <button
                     type="button"
                     className="btn pri"
                     data-meeting-retry-upload="true"
                     disabled={locked}
-                    onClick={() => {
+                    onClick={async () => {
                       const id = meetingIdRef.current;
-                      if (!id) return;
+                      const duration = pendingFinalizeDurationRef.current;
+                      if (!id || duration === null) return;
                       const gen = ++generationRef.current;
                       uploadFailedRef.current = false;
                       updatePhase("uploading");
                       setError("");
                       setWarning("");
                       startTimer(gen);
-                      void (async () => {
-                        if (queueRef.current.length > 0) await ensureUpload(gen, id);
-                        if (gen !== generationRef.current || !mountedRef.current) return;
-                        if (uploadFailedRef.current) return;
-                        const duration = pendingFinalizeDurationRef.current;
-                        if (duration !== null && queueRef.current.length === 0) {
-                          await finalizeRecording(gen, id, duration);
-                        }
-                      })();
+                      if (queueRef.current.length > 0) await ensureUpload(gen, id);
+                      if (
+                        gen !== generationRef.current ||
+                        !mountedRef.current ||
+                        uploadFailedRef.current
+                      )
+                        return;
+                      await finalizeRecording(gen, id, duration);
                     }}
                   >
                     {t("meeting.uploadRetry")}
@@ -2650,6 +2593,17 @@ export function MeetingRecording({
             </div>
           ) : null}
 
+          {phase === "ready" && !transcript && meetingId ? (
+            <button
+              type="button"
+              className="btn line"
+              data-meeting-delete-now="true"
+              disabled={locked}
+              onClick={() => void deleteNow()}
+            >
+              {t("meeting.deleteNow")}
+            </button>
+          ) : null}
           {phase === "ready" && transcript ? (
             <div className="meeting-review">
               <p className="meeting-status" role="status">
@@ -2680,9 +2634,7 @@ export function MeetingRecording({
                         data-meeting-segment="true"
                         data-speaker-id={sid}
                       >
-                        <span className="meeting-timestamp">
-                          [{formatTimestamp(segment.start_ms)}]
-                        </span>{" "}
+                        <span className="meeting-timestamp">[{formatClock(segment.start_ms)}]</span>{" "}
                         <b data-meeting-segment-label="true">{label}</b>{" "}
                         <span data-meeting-segment-text="true">{segment.text}</span>
                       </p>
@@ -2760,23 +2712,25 @@ export function MeetingRecording({
               </div>
 
               <div className="meeting-adopt">
-                <p className="meeting-status">{t("meeting.adoptHeading")}</p>
+                {/* Ordinary note writes cannot enforce private audience and collaboration
+                    checks atomically. Keep both adoption paths closed. */}
+                <p className="meeting-status" data-meeting-adopt-status="true">
+                  {t("meeting.adoptBlockedEligibility")}
+                </p>
                 <div className="meeting-actions">
                   <button
                     type="button"
-                    className="btn pri"
+                    className="btn line"
                     data-meeting-adopt-append="true"
-                    disabled={adopting || labelBusy || locked}
-                    onClick={() => void adopt("append")}
+                    disabled
                   >
-                    {adopting ? t("meeting.adopting") : t("meeting.appendToNote")}
+                    {t("meeting.appendToNote")}
                   </button>
                   <button
                     type="button"
                     className="btn line"
                     data-meeting-adopt-create="true"
-                    disabled={adopting || labelBusy || locked}
-                    onClick={() => void adopt("create")}
+                    disabled
                   >
                     {t("meeting.createNewNote")}
                   </button>
@@ -2792,15 +2746,6 @@ export function MeetingRecording({
                     </button>
                   ) : null}
                 </div>
-                {adoptMessage ? (
-                  <p
-                    className={adoptFailed ? "meeting-error" : "meeting-success"}
-                    role={adoptFailed ? "alert" : "status"}
-                    data-meeting-adopt-status="true"
-                  >
-                    {adoptMessage}
-                  </p>
-                ) : null}
               </div>
             </div>
           ) : null}

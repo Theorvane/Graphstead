@@ -6,7 +6,7 @@ import type {
   VoiceTranscript,
   WikiClient,
 } from "../contracts/wiki";
-import { MeetingRecording, type MeetingAdoptionResult } from "./meeting-recording";
+import { MeetingRecording } from "./meeting-recording";
 
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 const MAX_DURATION_MS = 120000;
@@ -220,7 +220,8 @@ export function VoiceDictation({
   navigationPending = false,
   onInsert,
   onNotify,
-  onAdoptMeeting,
+  principalId,
+  meetingAccessDenied,
 }: {
   api: WikiClient;
   noteId: string | null;
@@ -233,7 +234,8 @@ export function VoiceDictation({
   navigationPending?: boolean;
   onInsert: (text: string, originEpoch: number) => boolean;
   onNotify: (msg: string) => void;
-  onAdoptMeeting?: (markdown: string, mode: "append" | "create") => Promise<MeetingAdoptionResult>;
+  principalId: string | null;
+  meetingAccessDenied: boolean;
 }) {
   const { t } = useTranslation();
   const [audioMode, setAudioMode] = useState<"dictation" | "meeting">("dictation");
@@ -499,7 +501,7 @@ export function VoiceDictation({
       .then((raw) => {
         if (gen !== meetingPreflightGenRef.current || !mountedRef.current) return;
         const next = normalizeMeetingPreflight(raw);
-        if (!next) {
+        if (!next || next.note_id !== noteId) {
           setMeetingPreflightStatus("error");
           setMeetingPreflightCode("preflight_error");
           return;
@@ -992,8 +994,8 @@ export function VoiceDictation({
           preflight={meetingPreflight}
           preflightStatus={meetingPreflightStatus}
           preflightCode={meetingPreflightCode}
-          onAdopt={onAdoptMeeting ?? (async () => ({ ok: false, code: "failed" }))}
-          onNotify={onNotify}
+          principalId={principalId}
+          accessDenied={meetingAccessDenied}
         />
       ) : null}
       {audioMode === "dictation" ? (

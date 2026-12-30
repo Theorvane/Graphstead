@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
@@ -180,10 +181,6 @@ function createHarness(options = {}) {
     cancelCode: options.cancelCode || "configuration_changed",
     externalLabelBump: false,
     labelError: null,
-    adoptionTruncated: Boolean(options.adoptionTruncated),
-    adoptionTruncatedSkipCreate: Boolean(options.adoptionTruncatedSkipCreate),
-    adoptionTruncatedSkipCommit: Boolean(options.adoptionTruncatedSkipCommit),
-    adoptionError: null,
     noteGate: null,
     nextNoteGetError: null,
     recordings: new Map(),
@@ -220,6 +217,7 @@ function createHarness(options = {}) {
 function recordingPublic(rec) {
   return {
     id: rec.id,
+    workspace_id: rec.workspace_id,
     note_id: rec.note_id,
     state: rec.state,
     format: rec.format,
@@ -654,6 +652,7 @@ async function attachRoutes(page, h) {
         `00000000-0000-4000-8000-${String(h.nextMeetingId++).padStart(12, "0")}`;
       const rec = {
         id,
+        workspace_id: wid,
         note_id: noteId,
         state: "uploading",
         format: body.format,
@@ -663,7 +662,7 @@ async function attachRoutes(page, h) {
         revision: 1,
         config_version: setting.config_version || 1,
         consent_version: 1,
-        manifest_sha256: "",
+        manifest_sha256: null,
         expires_at: futureIso(24),
         draft_expires_at: futureIso(24 * 7),
         error_code: null,
@@ -677,7 +676,7 @@ async function attachRoutes(page, h) {
       if (h.createTruncated) {
         return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
       }
-      return json(200, recordingPublic(rec));
+      return json(200, { ...recordingPublic(rec), ...h.createFault });
     }
 
     const partMatch = api.match(/^\/meetings\/([^/]+)\/parts\/([^/]+)$/);
@@ -739,6 +738,7 @@ async function attachRoutes(page, h) {
         sha256: entry.sha256,
         acknowledged: true,
         duplicate: false,
+        ...h.partFault,
       });
     }
 
@@ -783,7 +783,7 @@ async function attachRoutes(page, h) {
       rec.duration_ms = body.duration_ms;
       rec.state = "sealed";
       rec.revision += 1;
-      return json(200, recordingPublic(rec));
+      return json(200, { ...recordingPublic(rec), ...h.finalizeFault });
     }
 
     const transcribeMatch = api.match(/^\/meetings\/([^/]+)\/transcribe$/);
@@ -823,7 +823,7 @@ async function attachRoutes(page, h) {
       rec.state = "queued";
       rec.revision += 1;
       rec.pollQueue = [...h.pollStates];
-      return json(202, recordingPublic(rec));
+      return json(202, { ...recordingPublic(rec), ...h.transcribeFault });
     }
 
     const labelsMatch = api.match(/^\/meetings\/([^/]+)\/labels$/);
@@ -876,8 +876,11 @@ async function attachRoutes(page, h) {
       rec.revision += 1;
       return json(200, {
         id,
+        workspace_id: wid,
+        note_id: rec.note_id,
         revision: rec.revision,
         speaker_labels: rec.transcript.speaker_labels,
+        ...h.labelFault,
       });
     }
 
@@ -885,6 +888,7 @@ async function attachRoutes(page, h) {
     if (audioDeleteMatch && method === "DELETE") {
       const id = decodeURIComponent(audioDeleteMatch[1]);
       h.requests.deleteAudio.push({ id });
+      if (h.audioDisabled) return json(404, { detail: "meetings_disabled" });
       const rec = h.recordings.get(id);
       if (!rec) return json(404, { detail: "Meeting not found or outside permitted scope" });
       rec.audio_present = false;
@@ -899,9 +903,12 @@ async function attachRoutes(page, h) {
       return json(200, {
         ok: true,
         id,
+        workspace_id: wid,
+        note_id: rec.note_id,
         state: rec.state,
         audio_deleted: true,
         audio_present: false,
+        ...h.audioFault,
       });
     }
 
@@ -936,16 +943,19 @@ async function attachRoutes(page, h) {
           rec.error_code = null;
         }
       }
-      return json(200, meetingStatus(rec));
+      return json(200, { ...meetingStatus(rec), ...h.statusFault });
     }
     if (statusMatch && method === "DELETE") {
       const id = decodeURIComponent(statusMatch[1]);
       h.requests.deleteMeeting.push({ id });
+      if (h.deleteFailure) return json(503, { detail: "meeting_storage_failed" });
+      if (h.deleteFault) return json(200, h.deleteFault);
       if (!h.recordings.has(id)) {
         return json(404, { detail: "Meeting not found or outside permitted scope" });
       }
+      const note_id = h.recordings.get(id).note_id;
       h.recordings.delete(id);
-      return json(200, { ok: true, id });
+      return json(200, { ok: true, id, workspace_id: wid, note_id });
     }
 
     if (api === "/workspace/share-links" && method === "GET") {
@@ -961,29 +971,7 @@ async function attachRoutes(page, h) {
     }
     if (api === "/notes" && method === "POST") {
       const body = req.postDataJSON();
-      const isAdoption = Boolean(headers["x-meeting-adoption"]);
-      h.requests.notePost.push({ wid, body, adoption: isAdoption });
-      if (isAdoption && h.adoptionError) {
-        const failure = h.adoptionError;
-        h.adoptionError = null;
-        return json(failure.status, { detail: failure.detail });
-      }
-      if (isAdoption && h.adoptionTruncated) {
-        if (!h.adoptionTruncatedSkipCreate) {
-          const skippedId = `new-note-${h.nextNoteId++}`;
-          h.notes.set(skippedId, {
-            id: skippedId,
-            workspace_id: wid,
-            title: body.title || "Untitled",
-            body: body.body || "",
-            rev: 1,
-            indexed: 1,
-            updated: new Date().toISOString(),
-            parent_id: null,
-          });
-        }
-        return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
-      }
+      h.requests.notePost.push({ wid, body });
       const id = `new-note-${h.nextNoteId++}`;
       const note = {
         id,
@@ -1068,29 +1056,17 @@ async function attachRoutes(page, h) {
       }
       if (method === "PUT") {
         const body = req.postDataJSON();
-        const isAdoption = Boolean(headers["x-meeting-adoption"]);
-        h.requests.notePut.push({ noteId, body, adoption: isAdoption, headers });
-        if (isAdoption && h.adoptionError) {
-          const failure = h.adoptionError;
-          h.adoptionError = null;
-          return json(failure.status, { detail: failure.detail });
-        }
+        h.requests.notePut.push({ noteId, body, headers });
         const note = h.notes.get(noteId);
         if (!note) return json(404, { detail: "Note not found" });
         if (h.collaborative.has(noteId)) return json(409, { detail: "collaboration_required" });
         if (body.rev !== note.rev) {
           return json(409, { detail: "Revision conflict; reload before saving" });
         }
-        if (isAdoption && h.adoptionTruncated && h.adoptionTruncatedSkipCommit) {
-          return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
-        }
         note.title = body.title;
         note.body = body.body;
         note.rev += 1;
         note.updated = new Date().toISOString();
-        if (isAdoption && h.adoptionTruncated) {
-          return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
-        }
         return json(200, { id: noteId });
       }
     }
@@ -1141,6 +1117,7 @@ async function instrumentPage(page, { theme, lang }) {
             return { getTracks: () => [track] };
           }
           const stream = await original(constraints);
+          probe.stream = stream;
           for (const track of stream.getTracks()) {
             probe.activeTracks++;
             const stop = track.stop.bind(track);
@@ -1540,25 +1517,13 @@ async function runMainCombo(browser, { width, height, theme, lang }) {
     assert.equal(patch.body.labels["0"], lang === "ko" ? "민지" : "Minji");
     assert.equal(patch.body.labels["1"], "Speaker 2");
 
-    const noteRevBeforeAdopt = h.notes.get(NOTE_A).rev;
-    const adoptPromise = page.waitForResponse(
-      (res) =>
-        new URL(res.url()).pathname === `/api/notes/${NOTE_A}` && res.request().method() === "PUT",
-    );
-    await sealedPanel.locator('[data-meeting-adopt-append="true"]').click();
-    assert.equal((await adoptPromise).status(), 200);
-    await sealedPanel.locator('[data-meeting-adopt-status="true"]').waitFor();
+    assert.equal(await sealedPanel.locator("[data-meeting-adopt-append]").isDisabled(), true);
+    assert.equal(await sealedPanel.locator("[data-meeting-adopt-create]").isDisabled(), true);
     assert.equal(
-      normalizeText(await sealedPanel.locator('[data-meeting-adopt-status="true"]').innerText()),
-      normalizeText(T.meeting.adoptedAppend),
+      normalizeText(await sealedPanel.locator("[data-meeting-adopt-status]").innerText()),
+      normalizeText(T.meeting.adoptBlockedEligibility),
     );
-    const adoptPut = h.requests.notePut[0];
-    assert.equal(adoptPut.adoption, true);
-    assert.equal(adoptPut.body.rev, noteRevBeforeAdopt);
-    assert.ok(adoptPut.body.body.startsWith(initialBodyAFor(h)));
-    assert.ok(adoptPut.body.body.includes(`[00:00:05] **${lang === "ko" ? "민지" : "Minji"}**`));
-    assert.ok(adoptPut.body.body.includes("\r\n"), "line ending preserved");
-    assert.equal(h.notes.get(NOTE_A).rev, noteRevBeforeAdopt + 1);
+    assert.equal(h.requests.notePut.length + h.requests.notePost.length, 0);
 
     const deleteAudioCount = h.requests.deleteAudio.length;
     const deleteMeetingCount = h.requests.deleteMeeting.length;
@@ -1582,10 +1547,6 @@ async function runMainCombo(browser, { width, height, theme, lang }) {
   } finally {
     await context.close();
   }
-}
-
-function initialBodyAFor() {
-  return "\ufeff# Synthetic page A\r\n\r\nFirst paragraph ✅\r\n\r\nSecond paragraph\r\n";
 }
 
 async function triggerSidebarNote(page, width, title) {
@@ -1944,7 +1905,7 @@ async function runMicConsentAndRecovery(browser) {
     await denyError.waitFor();
     assert.equal(normalizeText(await denyError.innerText()), normalizeText(T.meeting.micDenied));
     assert.equal(h.requests.createMeeting.length, 0);
-    // MediaRecorder.start synchronous failure stops tracks and deletes the draft.
+    // A synchronous start failure keeps the draft available for confirmed cancellation.
     await page.evaluate(() => {
       window.__meetingProbe.mode = "stub";
       window.MediaRecorder = class {
@@ -1968,7 +1929,7 @@ async function runMicConsentAndRecovery(browser) {
     const stopsBeforeStartFailure = await page.evaluate(() => window.__meetingProbe.stoppedTracks);
     await panel.locator('[data-meeting-start="true"]').click();
     await page.waitForFunction(
-      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "upload_error",
     );
     const unsupportedError = panel.locator(".meeting-error[role='alert']");
     await unsupportedError.waitFor();
@@ -1979,6 +1940,8 @@ async function runMicConsentAndRecovery(browser) {
     assert.ok(
       (await page.evaluate(() => window.__meetingProbe.stoppedTracks)) > stopsBeforeStartFailure,
     );
+    await panel.locator("[data-meeting-cancel]").click();
+    await panel.locator("[data-meeting-participant-consent]").check();
     assert.equal(h.requests.deleteMeeting.length, h.requests.createMeeting.length);
     await page.evaluate(() => {
       window.MediaRecorder = window.__meetingProbe.originalMediaRecorder;
@@ -2019,6 +1982,29 @@ async function runMicConsentAndRecovery(browser) {
     assert.equal(h.requests.createMeeting[0].idempotencyHeader, create1.idempotency_key);
     const recId = [...h.recordings.keys()][0];
     assert.equal(h.recordings.get(recId).format, "webm");
+    const streamed = Buffer.concat(h.requests.partPut.map((part) => part.buffer));
+    const measured = Number(
+      execFileSync(
+        process.env.PYTHON || "python3.12",
+        [
+          "-c",
+          `
+import math, struct, sys
+from pathlib import Path
+source = Path("app/meetings_api.py").read_text()
+exec(source[source.index("def _media_duration_ms"):source.index("def _finalize_recording")])
+data = sys.stdin.buffer.read()
+print(_media_duration_ms("webm", iter([data]), len(data)))
+`,
+        ],
+        { cwd: root, input: streamed },
+      ),
+    );
+    assert.ok(
+      measured > 0 && measured <= 7200000,
+      "Chrome streaming bytes pass server measurement",
+    );
+    console.log("PASS Chrome WebM", streamed.length, "bytes", measured, "ms");
     // Delete now at sealed stage calls both delete endpoints and resets.
     const deleteAudioBeforeSealed = h.requests.deleteAudio.length;
     const deleteMeetingBeforeSealed = h.requests.deleteMeeting.length;
@@ -2117,6 +2103,11 @@ async function runMicConsentAndRecovery(browser) {
     );
     assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
     assert.equal(await page.evaluate(() => window.__meetingProbe.stoppedTracks), stoppedAtNav);
+    await page.reload();
+    await openMeetingMode(page, T);
+    await page.locator("[data-meeting-finalize-recovery]").waitFor();
+    assert.equal(await page.evaluate(() => window.__meetingProbe.getUserMediaCalls), 0);
+    assert.equal(h.recordings.get(navigatingId).manifest_sha256, null);
     const finalizeRecovery = reopened.panel.locator('[data-meeting-finalize-recovery="true"]');
     await finalizeRecovery.waitFor();
     assert.equal(await finalizeRecovery.isEnabled(), true);
@@ -2634,26 +2625,8 @@ async function runLabelsConflictAndXss(browser) {
     assert.equal(h.requests.labels.length, 2);
     assert.equal(h.requests.labels[1].body.revision, firstRevision + 1);
     assert.equal(h.requests.labels[1].body.labels["0"], "Minji");
-    const adoptPromise = page.waitForResponse(
-      (res) =>
-        new URL(res.url()).pathname === `/api/notes/${NOTE_A}` && res.request().method() === "PUT",
-    );
-    await panel.locator('[data-meeting-adopt-append="true"]').click();
-    assert.equal((await adoptPromise).status(), 200);
-    const body = h.requests.notePut[0].body.body;
-    assert.ok(body.includes("[00:00:05] **Minji**"));
-    assert.ok(body.includes("\\[click\\]\\("));
-    assert.ok(body.includes("evil\\.invalid"));
-    assert.ok(body.includes("\\<img"));
-    assert.ok(body.includes("onerror"));
-    assert.ok(body.includes("\\[\\[Secret\\]\\]"));
-    assert.ok(body.includes("\\*\\*bold\\*\\*"));
-    assert.equal(body.includes("[click]("), false);
-    assert.equal(body.includes("](https://evil.invalid)"), false);
-    assert.equal(body.includes("<img src=x"), false);
-    assert.equal(body.includes("[[Secret]]"), false);
-    assert.equal(body.includes("**bold**"), false);
-    assert.ok(body.includes("\\*\\*Evil\\*\\* \\[x\\]"));
+    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), true);
+    assert.equal(h.requests.notePut.length, 0);
     assert.equal(await preview.locator("img, script, a").count(), 0);
     assert.equal(await page.evaluate(() => window.__xss), 0);
     assert.deepEqual(nonResourceErrors(errors), []);
@@ -2681,36 +2654,20 @@ async function runAdoptionScenario(browser, config) {
     const panel = await completeFlowToReady(page, h, T, { size: 512 });
     if (config.setup) await config.setup({ page, h, panel, T });
     const beforeNoteBody = h.notes.get(NOTE_A).body;
-    const beforePutCount = h.requests.notePut.filter((item) => item.adoption).length;
-    const beforePostCount = h.requests.notePost.filter((item) => item.adoption).length;
-    const button = panel.locator(
-      config.mode === "create"
-        ? '[data-meeting-adopt-create="true"]'
-        : '[data-meeting-adopt-append="true"]',
-    );
-    await button.click();
-    const status = panel.locator('[data-meeting-adopt-status="true"]');
-    await status.waitFor();
-    assert.ok(
-      normalizeText(await status.innerText()).includes(normalizeText(config.expected)),
-      `${config.name}: ${await status.innerText()}`,
-    );
-    if (config.mode === "append" && config.expectBlocked !== false) {
-      assert.equal(
-        h.requests.notePut.filter((item) => item.adoption).length,
-        beforePutCount,
-        `${config.name}: no adoption write`,
-      );
-      assert.equal(h.notes.get(NOTE_A).body, beforeNoteBody, `${config.name}: note preserved`);
-      assert.equal(await page.locator("button.save").getAttribute("data-dirty"), null);
+    const beforePutCount = h.requests.notePut.length;
+    const beforePostCount = h.requests.notePost.length;
+    for (const mode of ["append", "create"]) {
+      const button = panel.locator(`[data-meeting-adopt-${mode}]`);
+      assert.equal(await button.isDisabled(), true);
+      await button.evaluate((node) => node.click());
     }
-    if (config.mode === "create") {
-      assert.equal(
-        h.requests.notePost.filter((item) => item.adoption).length,
-        beforePostCount + config.expectedPosts,
-        `${config.name}: create request count`,
-      );
-    }
+    assert.equal(
+      normalizeText(await panel.locator("[data-meeting-adopt-status]").innerText()),
+      normalizeText(T.meeting.adoptBlockedEligibility),
+    );
+    assert.equal(h.requests.notePut.length, beforePutCount);
+    assert.equal(h.requests.notePost.length, beforePostCount);
+    assert.equal(h.notes.get(NOTE_A).body, beforeNoteBody);
     if (config.after) await config.after({ page, h, panel, T, beforePutCount, beforePostCount });
     assert.deepEqual(nonResourceErrors(errors), []);
     console.log("PASS", config.name);
@@ -2726,7 +2683,6 @@ async function runAdoptionGuards(browser) {
   const T = LOCALES.en;
   await runAdoptionScenario(browser, {
     name: "adopt-dirty",
-    expected: T.meeting.adoptBlockedDraft,
     setup: async ({ page, T }) => {
       await toggleSource(page, T, true);
       const area = page.locator("#m3-source");
@@ -2745,7 +2701,6 @@ async function runAdoptionGuards(browser) {
   });
   await runAdoptionScenario(browser, {
     name: "adopt-composing",
-    expected: T.meeting.adoptBlockedDraft,
     setup: async ({ page }) => {
       await page.evaluate(() => {
         document.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
@@ -2759,14 +2714,12 @@ async function runAdoptionGuards(browser) {
   });
   await runAdoptionScenario(browser, {
     name: "adopt-revision-drift",
-    expected: T.meeting.adoptBlockedRevision,
     setup: async ({ h }) => {
       h.notes.get(NOTE_A).rev += 1;
     },
   });
   await runAdoptionScenario(browser, {
     name: "adopt-public-note-link",
-    expected: T.meeting.adoptBlockedEligibility,
     harness: {
       noteLinks: [
         {
@@ -2786,7 +2739,6 @@ async function runAdoptionGuards(browser) {
   });
   await runAdoptionScenario(browser, {
     name: "adopt-public-workspace-link",
-    expected: T.meeting.adoptBlockedEligibility,
     harness: {
       workspaceLinks: [
         {
@@ -2806,70 +2758,280 @@ async function runAdoptionGuards(browser) {
   });
   await runAdoptionScenario(browser, {
     name: "adopt-direct-share",
-    expected: T.meeting.adoptBlockedEligibility,
     harness: {
       noteShares: [{ id: "u-2", username: "other", display_name: "Other", role: "viewer" }],
     },
   });
   await runAdoptionScenario(browser, {
     name: "adopt-collaborative",
-    expected: T.meeting.adoptBlockedEligibility,
     setup: async ({ h }) => {
       h.collaborative.add(NOTE_A);
     },
   });
   await runAdoptionScenario(browser, {
     name: "adopt-permission",
-    expected: T.meeting.adoptBlockedPermission,
     setup: async ({ h }) => {
       h.noteWrite.set(NOTE_A, false);
     },
   });
   await runAdoptionScenario(browser, {
-    name: "adopt-uncertain-receipt",
-    expected: T.meeting.adoptUncertain,
-    harness: { adoptionTruncated: true, adoptionTruncatedSkipCommit: true },
-    after: async ({ h, page, beforePutCount }) => {
-      const countAfter = h.requests.notePut.filter((item) => item.adoption).length;
-      assert.equal(countAfter, beforePutCount + 1);
-      await page.waitForTimeout(300);
-      assert.equal(
-        h.requests.notePut.filter((item) => item.adoption).length,
-        beforePutCount + 1,
-        "no automatic adoption replay",
-      );
+    name: "adopt-collaboration-unavailable",
+    setup: async ({ page }) => {
+      await page.route("**/versions*", (route) => route.fulfill({ status: 503 }));
     },
   });
   await runAdoptionScenario(browser, {
-    name: "adopt-create-success",
-    mode: "create",
-    expected: T.meeting.adoptedCreate,
-    expectBlocked: false,
-    expectedPosts: 1,
-    after: async ({ h }) => {
-      const post = h.requests.notePost.find((item) => item.adoption);
-      assert.ok(post.body.title.startsWith(T.meeting.newNoteTitle));
-      assert.ok(post.body.body.includes("[00:00:05] **Speaker 1**"));
-      assert.equal(h.requests.notePut.filter((item) => item.adoption).length, 0);
-      assert.ok([...h.notes.values()].some((note) => note.title === post.body.title));
+    name: "adopt-collaboration-malformed",
+    setup: async ({ page }) => {
+      await page.route("**/versions*", (route) => route.fulfill({ json: { collaborative: null } }));
     },
   });
   await runAdoptionScenario(browser, {
-    name: "adopt-create-uncertain",
-    mode: "create",
-    expected: T.meeting.adoptUncertain,
-    expectBlocked: false,
-    expectedPosts: 1,
-    harness: { adoptionTruncated: true, adoptionTruncatedSkipCreate: true },
-    after: async ({ h, page, beforePostCount }) => {
-      await page.waitForTimeout(300);
-      assert.equal(
-        h.requests.notePost.filter((item) => item.adoption).length,
-        beforePostCount + 1,
-        "no automatic create replay",
-      );
+    name: "adopt-existing-minute-title",
+    setup: async ({ h }) => {
+      h.notes.get(NOTE_B).title =
+        T.meeting.newNoteTitle + " " + new Date().toISOString().slice(0, 16);
     },
   });
+}
+
+async function runReceiptAndAccessGuards(browser) {
+  const T = LOCALES.en;
+  for (const scenario of [
+    "create-truncated",
+    "create-empty",
+    "create-scope",
+    "part-truncated",
+    "part-sha",
+    "part-bytes",
+    "part-ordinal",
+    "finalize-state",
+    "transcribe-truncated",
+    "transcribe-scope",
+    "poll-scope",
+    "label-scope",
+    "delete-404",
+    "delete-invalid",
+    "delete-audio-scope",
+    "cancel-503",
+    "ready-expired",
+    "duration-over",
+    "revoke-live",
+    "revoke-create",
+    "ended-create",
+    "retry-tail",
+    "reload-sealed",
+    "reload-ready",
+  ]) {
+    const h = createHarness({ meetingReady: true });
+    const { page, context } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    page.setDefaultTimeout(8000);
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const { panel } = await openMeetingMode(page, T);
+      await panel.locator("[data-meeting-participant-consent]").check();
+      if (scenario === "duration-over") {
+        await page.evaluate(() => {
+          window.Audio = class {
+            duration = 7200.001;
+            set src(value) {
+              if (value) setTimeout(() => this.onloadedmetadata(), 50);
+            }
+          };
+        });
+      }
+      if (
+        scenario.startsWith("revoke-") ||
+        scenario === "ended-create" ||
+        scenario === "retry-tail"
+      ) {
+        const gate = makeGate();
+        if (scenario.endsWith("-create")) h.createGate = gate;
+        if (scenario === "retry-tail") {
+          h.partFailures = [{ ordinal: 0, status: 409, times: 1 }];
+          await page.evaluate(() => {
+            window.__meetingProbe.mode = "stub";
+            window.MediaRecorder = class {
+              static isTypeSupported() {
+                return true;
+              }
+              start() {
+                this.state = "recording";
+                setTimeout(
+                  () => this.ondataavailable({ data: new Blob([new Uint8Array(1048579)]) }),
+                  30,
+                );
+              }
+              stop() {
+                this.state = "inactive";
+                setTimeout(() => {
+                  this.ondataavailable?.({ data: new Blob(["tail"]) });
+                  this.onstop?.();
+                }, 20);
+              }
+            };
+          });
+        }
+        await panel.locator("[data-meeting-start]").click();
+        if (scenario === "retry-tail") {
+          await panel.locator("[data-meeting-retry-upload]").click();
+          await panel.locator("[data-meeting-provider-consent]").waitFor();
+          assert.deepEqual(
+            h.requests.partPut.map((p) => p.bytes),
+            [1048576, 1048576, 7],
+          );
+          assert.equal(h.requests.finalize.length, 1);
+        } else {
+          if (scenario.endsWith("-create")) {
+            for (let i = 0; i < 200 && !gate.arrived; i++) await page.waitForTimeout(20);
+            assert.ok(gate.arrived);
+          } else await panel.locator("[data-meeting-stop]").waitFor();
+          if (scenario === "ended-create") {
+            await page.evaluate(() =>
+              window.__meetingProbe.stream.getTracks()[0].dispatchEvent(new Event("ended")),
+            );
+          } else {
+            h.noteWrite.set(NOTE_A, false);
+            await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+          }
+          await page.waitForFunction(() => window.__meetingProbe.activeTracks === 0);
+          gate.release();
+          if (scenario.endsWith("-create")) {
+            for (let i = 0; i < 200 && !h.requests.deleteMeeting.length; i++)
+              await page.waitForTimeout(20);
+            assert.equal(h.requests.deleteMeeting.length, 1);
+          }
+          assert.equal(h.requests.partPut.length, 0);
+        }
+        assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
+      } else {
+        if (scenario === "create-truncated") h.createTruncated = true;
+        if (scenario === "create-empty") h.createFault = { id: "" };
+        if (scenario === "create-scope") h.createFault = { note_id: NOTE_B };
+        if (scenario === "part-truncated") h.partTruncatedOrdinal = 0;
+        if (scenario === "part-sha") h.partFault = { sha256: "0".repeat(64) };
+        if (scenario === "part-bytes") h.partFault = { bytes: 1 };
+        if (scenario === "part-ordinal") h.partFault = { ordinal: 1 };
+        if (scenario === "finalize-state") {
+          h.finalizeFault = { state: "ready" };
+          h.statusFault = { workspace_id: WID2 };
+        }
+        await uploadMeetingFile(page, panel, {
+          name: "probe.webm",
+          mimeType: "audio/webm",
+          buffer: audioBuffer(1024),
+        });
+        if (scenario.startsWith("create-") || scenario === "duration-over") {
+          await panel
+            .locator(
+              scenario === "duration-over"
+                ? '[data-meeting-error-code="meeting_duration_too_long"]'
+                : '[data-meeting-error-code="meeting_uncertain"]',
+            )
+            .waitFor();
+          assert.equal(h.requests.createMeeting.length, scenario === "duration-over" ? 0 : 1);
+          assert.equal(h.requests.partPut.length, 0);
+        } else if (scenario.startsWith("part-") || scenario === "finalize-state") {
+          await panel.locator("[data-meeting-upload-error]").waitFor();
+          assert.equal(h.requests.partPut.length, 1);
+          assert.equal(h.requests.finalize.length, Number(scenario === "finalize-state"));
+          assert.equal(await panel.locator("[data-meeting-provider-consent]").count(), 0);
+        } else {
+          await panel.locator("[data-meeting-provider-consent]").waitFor();
+          const id = await panel.getAttribute("data-meeting-id");
+          assert.deepEqual(
+            await page.evaluate(() =>
+              Object.entries(sessionStorage)
+                .filter(([key]) => key.startsWith("meeting:"))
+                .map(([, value]) => value),
+            ),
+            [id],
+          );
+          if (scenario.startsWith("delete-") || scenario === "cancel-503") {
+            if (scenario === "delete-404") h.audioDisabled = true;
+            if (scenario === "delete-audio-scope") h.audioFault = { workspace_id: WID2 };
+            if (scenario === "delete-invalid") {
+              h.deleteFault = { ok: true, id: WID2 };
+              h.statusFault = { acknowledged_parts: null };
+            }
+            if (scenario === "cancel-503") h.deleteFailure = true;
+            await panel
+              .locator(
+                scenario === "cancel-503" ? "[data-meeting-cancel]" : "[data-meeting-delete-now]",
+              )
+              .click();
+            await panel.locator('[data-meeting-error-code="meeting_delete_uncertain"]').waitFor();
+            assert.equal(await panel.getAttribute("data-meeting-id"), id);
+            assert.ok(h.recordings.has(id));
+            assert.equal(await panel.locator("[data-meeting-notice]").count(), 0);
+            if (scenario === "delete-invalid") {
+              await panel.locator("[data-meeting-refresh]").click();
+              await panel.locator('[data-meeting-error-code="meeting_status_uncertain"]').waitFor();
+            }
+          } else {
+            if (scenario !== "reload-sealed") {
+              if (scenario === "transcribe-truncated") h.transcribeTruncated = true;
+              if (scenario === "transcribe-scope") {
+                h.transcribeFault = { note_id: NOTE_B };
+                h.statusFault = { note_id: NOTE_B };
+              }
+              if (scenario === "poll-scope") h.statusFault = { id: WID2 };
+              if (scenario === "ready-expired") h.statusFault = { transcript: null };
+              await panel.locator("[data-meeting-provider-consent]").check();
+              await panel.locator("[data-meeting-transcribe]").click();
+              if (scenario === "transcribe-scope" || scenario === "poll-scope") {
+                await panel
+                  .locator(
+                    scenario === "poll-scope" ? "[data-meeting-error]" : "[data-meeting-warning]",
+                  )
+                  .waitFor();
+                assert.equal(await panel.locator("[data-meeting-transcript]").count(), 0);
+              } else {
+                await page.locator('[data-meeting-phase="ready"]').waitFor();
+                if (scenario === "ready-expired") {
+                  assert.equal(await panel.locator("[data-meeting-transcript]").count(), 0);
+                  await panel.locator("[data-meeting-delete-now]").click();
+                  await panel.locator("[data-meeting-notice]").waitFor();
+                }
+                if (scenario === "label-scope") {
+                  h.labelFault = { workspace_id: WID2 };
+                  await panel.locator("[data-meeting-label-input]").first().fill("Local");
+                  await panel.locator("[data-meeting-save-labels]").click();
+                  await panel.locator("[data-meeting-label-error]").waitFor();
+                  assert.equal(await panel.locator(".meeting-success").count(), 0);
+                }
+              }
+              assert.equal(h.requests.transcribe.length, 1);
+            }
+            if (scenario.startsWith("reload-")) {
+              await page.reload();
+              await openMeetingMode(page, T);
+              await page.locator(`[data-meeting-phase="${scenario.slice(7)}"]`).waitFor();
+              assert.equal(await panel.getAttribute("data-meeting-id"), id);
+              assert.equal(await page.evaluate(() => window.__meetingProbe.getUserMediaCalls), 0);
+              assert.equal(h.requests.createMeeting.length, 1);
+            }
+          }
+        }
+      }
+      console.log("PASS", scenario);
+    } catch (error) {
+      console.error(
+        "FAIL",
+        scenario,
+        await page.locator(".meeting-recording").getAttribute("data-meeting-phase"),
+      );
+      throw error;
+    } finally {
+      await context.close();
+    }
+  }
 }
 
 const browser = await chromium.launch({
@@ -2878,6 +3040,7 @@ const browser = await chromium.launch({
   args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
 });
 try {
+  await runReceiptAndAccessGuards(browser);
   const quick = process.env.MEETING_TEST_QUICK === "1";
   const combos = quick
     ? [[1440, 900, "light", "en"]]
