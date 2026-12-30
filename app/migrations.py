@@ -626,3 +626,177 @@ BEGIN
 END $$;
 INSERT INTO schema_migrations(version) VALUES (39) ON CONFLICT DO NOTHING;
 """)
+    if 40 not in done:
+        c.execute(r"""
+SELECT pg_advisory_xact_lock(1737001);
+CREATE TABLE IF NOT EXISTS meeting_settings(
+  workspace_id uuid PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+  enabled boolean NOT NULL DEFAULT false,
+  provider text NOT NULL DEFAULT 'deepgram_nova3_ko'
+    CHECK(provider='deepgram_nova3_ko'),
+  language text NOT NULL DEFAULT 'ko' CHECK(language='ko'),
+  config_version bigint NOT NULL DEFAULT 1 CHECK(config_version > 0),
+  api_key_ciphertext text NOT NULL DEFAULT ''
+    CHECK(api_key_ciphertext='' OR api_key_ciphertext LIKE 'enc:v1:%'),
+  api_key_version int CHECK(api_key_version IS NULL OR api_key_version >= 1),
+  api_key_key_id text NOT NULL DEFAULT ''
+    CHECK(api_key_key_id='' OR api_key_key_id ~ '^sha256:[0-9a-f]{16}$'),
+  api_key_present boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  updated_by uuid REFERENCES app_users(id) ON DELETE SET NULL,
+  CHECK ((api_key_present AND api_key_ciphertext<>'' AND api_key_version IS NOT NULL
+          AND api_key_key_id<>'')
+      OR (NOT api_key_present AND api_key_ciphertext='' AND api_key_version IS NULL
+          AND api_key_key_id='')),
+  CHECK (NOT enabled OR api_key_present)
+);
+CREATE TABLE IF NOT EXISTS meeting_recordings(
+  workspace_id uuid NOT NULL,
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  note_id uuid NOT NULL,
+  creator_id uuid NOT NULL REFERENCES app_users(id) ON DELETE RESTRICT,
+  state text NOT NULL DEFAULT 'uploading'
+    CHECK(state IN ('uploading','sealed','queued','processing','ready',
+                    'cancelled','failed','outcome_unknown','expired')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  expires_at timestamptz NOT NULL DEFAULT (now() + interval '24 hours'),
+  draft_expires_at timestamptz NOT NULL DEFAULT (now() + interval '7 days'),
+  config_version bigint NOT NULL CHECK(config_version > 0),
+  consent_version bigint NOT NULL DEFAULT 1 CHECK(consent_version > 0),
+  consent_at timestamptz NOT NULL DEFAULT now(),
+  consent_by uuid NOT NULL REFERENCES app_users(id) ON DELETE RESTRICT,
+  consent_purpose text NOT NULL DEFAULT 'meeting_recording'
+    CHECK(consent_purpose='meeting_recording'),
+  send_consent_at timestamptz,
+  send_consent_by uuid REFERENCES app_users(id) ON DELETE RESTRICT,
+  send_consent_manifest_sha256 text
+    CHECK(send_consent_manifest_sha256 IS NULL
+          OR send_consent_manifest_sha256 ~ '^[0-9a-f]{64}$'),
+  send_consent_config_version bigint
+    CHECK(send_consent_config_version IS NULL OR send_consent_config_version > 0),
+  format text NOT NULL DEFAULT 'webm' CHECK(format IN ('webm','ogg','mp4','wav')),
+  diarize boolean NOT NULL DEFAULT true,
+  total_bytes bigint NOT NULL DEFAULT 0
+    CHECK(total_bytes BETWEEN 0 AND 41943040),
+  duration_ms bigint NOT NULL DEFAULT 0
+    CHECK(duration_ms BETWEEN 0 AND 7200000),
+  manifest_sha256 text CHECK(manifest_sha256 IS NULL OR manifest_sha256 ~ '^[0-9a-f]{64}$'),
+  wrapped_audio_key text NOT NULL DEFAULT ''
+    CHECK(wrapped_audio_key='' OR wrapped_audio_key LIKE 'enc:v1:%'),
+  wrapped_audio_key_id text NOT NULL DEFAULT ''
+    CHECK(wrapped_audio_key_id='' OR wrapped_audio_key_id ~ '^sha256:[0-9a-f]{16}$'),
+  wrapped_audio_key_version int
+    CHECK(wrapped_audio_key_version IS NULL OR wrapped_audio_key_version >= 1),
+  revision bigint NOT NULL DEFAULT 1 CHECK(revision > 0),
+  segments jsonb NOT NULL DEFAULT '[]'::jsonb
+    CHECK(jsonb_typeof(segments)='array' AND pg_column_size(segments) <= 2097152),
+  speaker_labels jsonb NOT NULL DEFAULT '{}'::jsonb
+    CHECK(jsonb_typeof(speaker_labels)='object' AND pg_column_size(speaker_labels) <= 65536),
+  sending_started_at timestamptz,
+  next_try timestamptz NOT NULL DEFAULT now(),
+  attempts int NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+  claim_token uuid,
+  lease_until timestamptz,
+  error_code text CHECK(error_code IS NULL OR error_code ~ '^[a-z0-9_]{1,64}$'),
+  idempotency_key text CHECK(idempotency_key IS NULL
+    OR idempotency_key ~ '^[A-Za-z0-9._:-]{1,128}$'),
+  PRIMARY KEY(workspace_id,id),
+  FOREIGN KEY(workspace_id,note_id) REFERENCES notes(workspace_id,id) ON DELETE CASCADE,
+  CHECK ((wrapped_audio_key='' AND wrapped_audio_key_id=''
+          AND wrapped_audio_key_version IS NULL)
+      OR (wrapped_audio_key<>'' AND wrapped_audio_key_id<>''
+          AND wrapped_audio_key_version IS NOT NULL)),
+  CHECK ((send_consent_at IS NULL AND send_consent_by IS NULL
+          AND send_consent_manifest_sha256 IS NULL
+          AND send_consent_config_version IS NULL)
+      OR (send_consent_at IS NOT NULL AND send_consent_by IS NOT NULL
+          AND send_consent_manifest_sha256 IS NOT NULL
+          AND send_consent_config_version IS NOT NULL))
+);
+CREATE UNIQUE INDEX IF NOT EXISTS meeting_recordings_idempotency_idx
+  ON meeting_recordings(workspace_id, creator_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS meeting_recordings_note
+  ON meeting_recordings(workspace_id, note_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS meeting_recordings_due
+  ON meeting_recordings(next_try, lease_until)
+  WHERE state IN ('queued','processing');
+CREATE INDEX IF NOT EXISTS meeting_recordings_audio_expiry
+  ON meeting_recordings(expires_at) WHERE wrapped_audio_key <> '';
+CREATE INDEX IF NOT EXISTS meeting_recordings_draft_expiry
+  ON meeting_recordings(draft_expires_at) WHERE state='ready';
+CREATE TABLE IF NOT EXISTS meeting_parts(
+  workspace_id uuid NOT NULL,
+  recording_id uuid NOT NULL,
+  ordinal int NOT NULL CHECK(ordinal >= 0 AND ordinal < 8192),
+  object_key text NOT NULL UNIQUE
+    CHECK(length(object_key) BETWEEN 1 AND 512 AND object_key NOT LIKE '%..%'),
+  bytes int NOT NULL CHECK(bytes BETWEEN 1 AND 1048576),
+  sha256 text NOT NULL CHECK(sha256 ~ '^[0-9a-f]{64}$'),
+  encryption_meta jsonb NOT NULL DEFAULT '{}'::jsonb
+    CHECK(jsonb_typeof(encryption_meta)='object' AND pg_column_size(encryption_meta) <= 4096),
+  cleanup_state text NOT NULL DEFAULT 'active'
+    CHECK(cleanup_state IN ('active','pending_delete','deleted')),
+  attached boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(workspace_id,recording_id,ordinal),
+  FOREIGN KEY(workspace_id,recording_id)
+    REFERENCES meeting_recordings(workspace_id,id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS meeting_parts_cleanup
+  ON meeting_parts(cleanup_state, created_at) WHERE cleanup_state <> 'deleted';
+CREATE TABLE IF NOT EXISTS meeting_cleanup_ledger(
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  object_key text NOT NULL UNIQUE,
+  workspace_id uuid NOT NULL,
+  reason text NOT NULL
+    CHECK(reason IN ('commit','expired','cancelled','manual_delete','failed','orphan')),
+  attempts int NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+  next_try timestamptz NOT NULL DEFAULT now(),
+  deleted_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE meeting_cleanup_ledger ADD COLUMN IF NOT EXISTS cleanup_token uuid;
+ALTER TABLE meeting_cleanup_ledger ADD COLUMN IF NOT EXISTS reconcile_until timestamptz;
+-- An unattached reservation may still have an outstanding PUT, even when the
+-- uploader disappeared before reporting its timeout. Fence older cleanup claims.
+CREATE OR REPLACE FUNCTION meeting_queue_cleanup(text, uuid, text, boolean)
+RETURNS void LANGUAGE sql AS $$
+  INSERT INTO meeting_cleanup_ledger(object_key, workspace_id, reason, reconcile_until)
+  VALUES($1, $2, $3, CASE WHEN NOT $4 THEN clock_timestamp()+interval '24 hours' END)
+  ON CONFLICT(object_key) DO UPDATE SET
+    deleted_at=NULL, cleanup_token=NULL, next_try=clock_timestamp(),
+    reconcile_until=excluded.reconcile_until
+  WHERE excluded.reconcile_until IS NOT NULL
+    AND meeting_cleanup_ledger.reconcile_until IS NULL;
+$$;
+CREATE OR REPLACE FUNCTION meeting_preserve_object() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  PERFORM meeting_queue_cleanup(OLD.object_key, OLD.workspace_id, 'orphan', OLD.attached);
+  RETURN OLD;
+END $$;
+CREATE OR REPLACE TRIGGER meeting_preserve_object
+  BEFORE DELETE ON meeting_parts FOR EACH ROW EXECUTE FUNCTION meeting_preserve_object();
+CREATE INDEX IF NOT EXISTS meeting_cleanup_due
+  ON meeting_cleanup_ledger(next_try) WHERE deleted_at IS NULL;
+DO $$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed' AND tgrelid='meeting_settings'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed BEFORE INSERT OR UPDATE OR DELETE ON meeting_settings
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_trigger
+    WHERE tgname='access_changed'
+      AND tgrelid='meeting_recordings'::regclass
+  ) THEN
+    CREATE TRIGGER access_changed
+      BEFORE DELETE ON meeting_recordings
+      FOR EACH STATEMENT EXECUTE FUNCTION bump_access_version();
+  END IF;
+END $$;
+INSERT INTO schema_migrations(version) VALUES (40) ON CONFLICT DO NOTHING;
+""")

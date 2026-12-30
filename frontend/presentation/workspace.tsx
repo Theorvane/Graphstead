@@ -10,6 +10,10 @@ import {
 } from "./note-navigation";
 import type {
   AcceptShareResponse,
+  AdoptionConfirmRequest,
+  AdoptionPreviewMode,
+  AdoptionPreviewRequest,
+  AdoptionPreviewResponse,
   AgentActionType,
   Annotations,
   Backlink,
@@ -17,6 +21,7 @@ import type {
   ClientFactory,
   DatabaseDetail,
   DatabaseSummary,
+  DerivedArtifact,
   EditorDocument,
   Graph,
   InstalledPlugin,
@@ -34,7 +39,7 @@ import type {
 } from "../contracts/wiki";
 import type { Update } from "../domain/editor-state";
 import { isComposing, errorMessage } from "./events";
-import React, { useEffect, useRef, useState, useReducer, useMemo } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState, useReducer, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import * as Dialog from "@radix-ui/react-dialog";
 import * as Toggle from "@radix-ui/react-toggle-group";
@@ -46,6 +51,7 @@ import { setNonce } from "get-nonce";
 setNonce(document.querySelector<HTMLMetaElement>("meta[name=style-nonce]")?.content || "");
 import { CommandSearch, type Mode as SearchMode } from "./command-search";
 import { KnowledgeSection } from "./knowledge-section";
+import type { AdoptionConfirmOutcome } from "./knowledge-adoption-preview";
 import { Blocks as RowBlocks } from "./blocks";
 import { Blocks as ContinuousBlocks } from "./continuous-blocks";
 import { resetNoteScroll } from "./note-scroll";
@@ -88,7 +94,11 @@ import { useNavigation } from "./use-navigation";
 import { NavigationSettingsSection } from "./navigation-settings";
 import { SettingsSearch } from "./settings-search";
 import { EmbeddingSettingsSection } from "./embedding-settings";
+import { VoiceSettingsSection } from "./voice-settings";
+import { VoiceDictation } from "./voice-dictation";
 import { AwarenessSettingsSection } from "./awareness-settings";
+import { AwarenessOverlay } from "./awareness-overlay";
+import { useAwareness, useAwarenessSettings } from "./use-awareness";
 import { MAX_PINNED_NOTES, RECENT_PREVIEW_COUNT } from "../domain/navigation";
 import {
   closeOtherSessionTabs,
@@ -333,6 +343,43 @@ function readShareTokenFromLocation(): string | null {
     return null;
   }
 }
+function chosenAwarenessDisplayName(user: UserProfile | null): string | null {
+  const displayName = typeof user?.display_name === "string" ? user.display_name.trim() : "";
+  if (!displayName) return null;
+  const username = typeof user?.username === "string" ? user.username.trim().toLowerCase() : "";
+  if (!username) return displayName;
+  const localPart = username.includes("@") ? username.slice(0, username.indexOf("@")).trim() : "";
+  const normalized = displayName.toLowerCase();
+  if (normalized === username || (localPart !== "" && normalized === localPart)) return null;
+  return displayName;
+}
+function validateAdoptionArtifacts(value: unknown): DerivedArtifact[] | null {
+  if (!Array.isArray(value)) return null;
+  const artifacts: DerivedArtifact[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return null;
+    const record = item as Record<string, unknown>;
+    const payload = record.payload;
+    if (
+      typeof record.id !== "string" ||
+      !record.id.trim() ||
+      typeof record.version !== "number" ||
+      !Number.isInteger(record.version) ||
+      record.version < 1 ||
+      typeof record.kind !== "string" ||
+      !record.kind.trim() ||
+      !payload ||
+      typeof payload !== "object" ||
+      Array.isArray(payload) ||
+      typeof (payload as Record<string, unknown>).title !== "string"
+    ) {
+      return null;
+    }
+    artifacts.push(record as unknown as DerivedArtifact);
+  }
+  return artifacts;
+}
+
 function scrollToHeadingInBlocks(target: { index?: number; text?: string; anchor?: string }) {
   const headingsEl = [
     ...document.querySelectorAll<HTMLElement>(
@@ -492,6 +539,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [sheet, setSheet] = useState(false),
     [searchOpen, setSearchOpen] = useState(false),
     [agentSettingsVersion, setAgentSettingsVersion] = useState(0),
+    [voiceSettingsVersion, setVoiceSettingsVersion] = useState(0),
+    [voiceInvalidationToken, setVoiceInvalidationToken] = useState(0),
+    [voiceNavigationPending, setVoiceNavigationPending] = useState(false),
     [settingsOpen, setSettingsOpen] = useState(false),
     [query, setQuery] = useState(""),
     [searchMode, setSearchMode] = useState<SearchMode>("hybrid"),
@@ -503,6 +553,24 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       perms: NotePermissions | null;
     }>({ key: "", state: "idle", perms: null }),
     [contextTab, setContextTab] = useState("agent"),
+    [adoptionArtifactQuery, setAdoptionArtifactQuery] = useState(""),
+    [adoptionArtifacts, setAdoptionArtifacts] = useState<DerivedArtifact[]>([]),
+    [adoptionArtifactId, setAdoptionArtifactId] = useState(""),
+    [adoptionArtifactVersion, setAdoptionArtifactVersion] = useState(""),
+    [adoptionTargetNoteId, setAdoptionTargetNoteId] = useState(""),
+    [adoptionMode, setAdoptionMode] = useState<AdoptionPreviewMode>("append"),
+    [adoptionSearchState, setAdoptionSearchState] = useState<
+      "idle" | "loading" | "ready" | "disabled" | "error"
+    >("idle"),
+    [adoptionSearchError, setAdoptionSearchError] = useState(""),
+    [adoptionPreview, setAdoptionPreview] = useState<AdoptionPreviewResponse | null>(null),
+    [adoptionPreviewBusy, setAdoptionPreviewBusy] = useState(false),
+    [adoptionPreviewError, setAdoptionPreviewError] = useState(""),
+    [adoptionUnavailable, setAdoptionUnavailable] = useState(false),
+    [adoptionConfirmPending, setAdoptionConfirmPending] = useState(false),
+    [adoptionConfirmOutcome, setAdoptionConfirmOutcome] = useState<AdoptionConfirmOutcome | null>(
+      null,
+    ),
     [section, setSection] = useState(""),
     [toast, setToast] = useState(""),
     [toastAction, setToastAction] = useState<{ label: string; run: () => void } | null>(null),
@@ -600,10 +668,24 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
     notesRefreshSeq = useRef(0),
+    statusRefreshSeq = useRef(0),
+    adoptionSearchSeq = useRef(0),
+    adoptionPreviewSeq = useRef(0),
+    adoptionContextGenerationRef = useRef(0),
+    adoptionConfirmInFlightRef = useRef<object | null>(null),
+    adoptionArtifactIdRef = useRef(""),
+    adoptionArtifactVersionRef = useRef(""),
+    adoptionContextRef = useRef(""),
     dbListSeq = useRef(0),
     dbReplacementPending = useRef(false),
     pendingDatabaseIds = useRef(new Set<string>()),
     source = useRef<HTMLTextAreaElement>(null),
+    pendingSourceSelectionRef = useRef<{
+      start: number;
+      end: number;
+      direction: "forward" | "backward" | "none";
+    } | null>(null),
+    navigationPendingEpochRef = useRef<number | null>(null),
     canEditNoteRef = useRef(false),
     modeRef = useRef(mode),
     pendingToc = useRef<{
@@ -615,9 +697,50 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     } | null>(null);
   csrfRef.current = csrf;
   workspaceIdRef.current = workspaceId;
+  adoptionContextRef.current = [csrf ?? "", user?.id ?? "", workspaceId ?? "", note?.id ?? ""].join(
+    ":",
+  );
+  adoptionArtifactIdRef.current = adoptionArtifactId;
+  adoptionArtifactVersionRef.current = adoptionArtifactVersion;
   shareOpenRef.current = shareOpen;
   state.current = { note, raw, dirty };
   modeRef.current = mode;
+  useLayoutEffect(() => {
+    const pending = pendingSourceSelectionRef.current;
+    if (!pending) return;
+    pendingSourceSelectionRef.current = null;
+    if (mode !== "source") return;
+    const textarea = source.current;
+    if (!textarea) return;
+    const max = textarea.value.length;
+    const start = Math.min(pending.start, max);
+    const end = Math.min(pending.end, max);
+    if (textarea.selectionStart !== start || textarea.selectionEnd !== end) {
+      try {
+        textarea.setSelectionRange(start, end, pending.direction);
+      } catch {
+        textarea.setSelectionRange(start, end);
+      }
+    }
+  }, [raw, mode]);
+  function invalidateVoiceSession() {
+    setVoiceInvalidationToken((value) => value + 1);
+  }
+  function beginVoiceNavigation(epoch: number) {
+    invalidateVoiceSession();
+    navigationPendingEpochRef.current = epoch;
+    setVoiceNavigationPending(true);
+  }
+  function settleVoiceNavigation(epoch: number) {
+    if (epoch !== contextEpoch.current) return;
+    if (navigationPendingEpochRef.current !== epoch) return;
+    navigationPendingEpochRef.current = null;
+    setVoiceNavigationPending(false);
+  }
+  function clearVoiceNavigationPending() {
+    navigationPendingEpochRef.current = null;
+    setVoiceNavigationPending(false);
+  }
   function notify(text: string, action?: { label: string; run: () => void }) {
     setToast(text);
     setToastAction(action ?? null);
@@ -641,6 +764,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     api,
     authenticated: Boolean(csrf),
     userId: user?.id ?? "",
+    workspaceId,
+  });
+  const awarenessSettings = useAwarenessSettings({
+    api,
+    authenticated: Boolean(csrf),
+    sessionIdentity: user?.id ?? "",
     workspaceId,
   });
   const agentSurfaceOpen =
@@ -773,7 +902,40 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     },
   });
   const pinned = useMemo(() => new Set(nav.prefs.pinned_note_ids), [nav.prefs.pinned_note_ids]);
+  function clearAdoptionProposal() {
+    adoptionPreviewSeq.current += 1;
+    setAdoptionPreview(null);
+    setAdoptionPreviewBusy(false);
+    setAdoptionPreviewError("");
+    setAdoptionConfirmOutcome(null);
+    if (!adoptionConfirmInFlightRef.current) setAdoptionConfirmPending(false);
+  }
+  function resetAdoptionPicker() {
+    adoptionSearchSeq.current += 1;
+    adoptionPreviewSeq.current += 1;
+    adoptionContextGenerationRef.current += 1;
+    adoptionArtifactIdRef.current = "";
+    adoptionArtifactVersionRef.current = "";
+    setAdoptionArtifactQuery("");
+    setAdoptionArtifacts([]);
+    setAdoptionArtifactId("");
+    setAdoptionArtifactVersion("");
+    setAdoptionTargetNoteId("");
+    setAdoptionMode("append");
+    setAdoptionSearchState("idle");
+    setAdoptionSearchError("");
+    setAdoptionPreview(null);
+    setAdoptionPreviewBusy(false);
+    setAdoptionPreviewError("");
+    setAdoptionUnavailable(false);
+    setAdoptionConfirmOutcome(null);
+    if (!adoptionConfirmInFlightRef.current) setAdoptionConfirmPending(false);
+  }
+  useEffect(() => {
+    resetAdoptionPicker();
+  }, [csrf, user?.id, workspaceId, note?.id]);
   function clearContext() {
+    resetAdoptionPicker();
     setTrashOpen(false);
     setShareOpen(false);
     setRecentAllOpen(false);
@@ -805,6 +967,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     previousView.current = "doc";
     setClosedPages(new Set());
     contextEpoch.current++;
+    invalidateVoiceSession();
+    clearVoiceNavigationPending();
     clearEpoch.current++;
     pendingDatabaseIds.current.clear();
     notesRefreshSeq.current++;
@@ -926,7 +1090,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setNotesRefreshBusy(true);
     await readNotes().catch(() => {});
   }
-  async function readNotes() {
+  async function readNotes(safeError?: string) {
     const seq = ++notesRefreshSeq.current;
     const wsId = workspaceIdRef.current;
     const epoch = clearEpoch.current;
@@ -938,7 +1102,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       }
       return list;
     } catch (error) {
-      if (notesRefreshCurrent(seq, wsId, epoch)) setNotesRefreshError(formatError(error));
+      if (notesRefreshCurrent(seq, wsId, epoch))
+        setNotesRefreshError(safeError ?? formatError(error));
       throw error;
     } finally {
       if (notesRefreshCurrent(seq, wsId, epoch)) setNotesRefreshBusy(false);
@@ -948,6 +1113,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     // Navigation must not discard the shared list; only a cleared context may.
     const epoch = clearEpoch.current;
     const requestedWsId = workspaceIdRef.current;
+    const statusSeq = ++statusRefreshSeq.current;
     const [core, wsList, sharedList, pluginList] = await Promise.all([
       service.refresh(readNotes()),
       api("/workspaces").catch(() => [] as WorkspaceSummary[]),
@@ -975,6 +1141,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setDbEntryView({});
       setCreateDbOpen(false);
       contextEpoch.current++;
+      invalidateVoiceSession();
+      clearVoiceNavigationPending();
       clearEpoch.current++;
       pendingDatabaseIds.current.clear();
       notesRefreshSeq.current++;
@@ -990,7 +1158,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       clearHistoryUrl(undefined, true);
       return;
     }
-    setStatus(status);
+    if (statusSeq === statusRefreshSeq.current) setStatus(status);
     setPolicy(policy);
     setJev(jev);
     setWorkspaces(wsList);
@@ -1012,6 +1180,414 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       ...sharedList.map((item) => item.id),
     ]);
     setSessionTabs((prev) => pruneSessionTabs(prev, allowedIds));
+  }
+  async function searchAdoptionArtifacts() {
+    if (!canEditWorkspace || adoptionConfirmInFlightRef.current) return;
+    const seq = ++adoptionSearchSeq.current;
+    const context = adoptionContextRef.current;
+    setAdoptionSearchState("loading");
+    setAdoptionSearchError("");
+    const clearSelection = () => {
+      setAdoptionArtifacts([]);
+      setAdoptionArtifactId("");
+      setAdoptionArtifactVersion("");
+      clearAdoptionProposal();
+    };
+    try {
+      const query = adoptionArtifactQuery.trim();
+      const raw = await api<unknown>("/knowledge/artifacts?q=" + encodeURIComponent(query));
+      if (seq !== adoptionSearchSeq.current || context !== adoptionContextRef.current) return;
+      const artifacts = validateAdoptionArtifacts(raw);
+      if (!artifacts) {
+        setAdoptionSearchState("error");
+        setAdoptionSearchError(t("adoption.pickerSearchError"));
+        clearSelection();
+        return;
+      }
+      setAdoptionArtifacts(artifacts);
+      setAdoptionSearchState("ready");
+      const selectedId = adoptionArtifactIdRef.current;
+      const selectedVersion = adoptionArtifactVersionRef.current.trim();
+      if (
+        selectedId &&
+        !artifacts.some(
+          (artifact) => artifact.id === selectedId && String(artifact.version) === selectedVersion,
+        )
+      ) {
+        setAdoptionArtifactId("");
+        setAdoptionArtifactVersion("");
+        clearAdoptionProposal();
+      }
+    } catch (error) {
+      if (seq !== adoptionSearchSeq.current || context !== adoptionContextRef.current) return;
+      const status =
+        error && typeof error === "object" && "status" in error
+          ? Number((error as { status?: unknown }).status) || 0
+          : 0;
+      if (status === 404) {
+        setAdoptionSearchState("disabled");
+        setAdoptionSearchError("");
+        setAdoptionUnavailable(true);
+        clearSelection();
+      } else {
+        setAdoptionSearchState("error");
+        setAdoptionSearchError(t("adoption.pickerSearchError"));
+        clearSelection();
+      }
+    }
+  }
+  async function loadAdoptionPreview() {
+    const selectedArtifact = adoptionSelectedArtifact;
+    const selectedTarget = adoptionTargetNote;
+    const targetRevision = adoptionTargetRevision;
+    if (
+      adoptionConfirmInFlightRef.current ||
+      !canEditWorkspace ||
+      !selectedArtifact ||
+      !selectedTarget ||
+      targetRevision === null ||
+      adoptionSearchState === "loading" ||
+      (adoptionMode !== "append" && adoptionMode !== "replace_body")
+    ) {
+      return;
+    }
+    clearAdoptionProposal();
+    const seq = ++adoptionPreviewSeq.current;
+    const context = adoptionContextRef.current;
+    const requestWorkspaceId = workspaceId;
+    if (!requestWorkspaceId) return;
+    const request: AdoptionPreviewRequest = {
+      derived_artifact_id: selectedArtifact.id,
+      derived_artifact_version: selectedArtifact.version,
+      canonical_target_note_id: selectedTarget.id,
+      expected_revision: targetRevision,
+      mode: adoptionMode,
+    };
+    setAdoptionPreviewBusy(true);
+    setAdoptionPreviewError("");
+    try {
+      const permissions = await api<unknown>(
+        `/notes/${encodeURIComponent(selectedTarget.id)}/permissions`,
+      ).catch(() => null);
+      if (seq !== adoptionPreviewSeq.current || context !== adoptionContextRef.current) return;
+      const access = validatePermissions(permissions, selectedTarget.id);
+      if (!access?.read || !access.write) {
+        setAdoptionPreviewError(t(access ? "adoption.previewForbidden" : "adoption.previewFailed"));
+        return;
+      }
+      const raw = await api<unknown>("/knowledge/adoptions/preview", {
+        method: "POST",
+        body: request,
+      });
+      if (seq !== adoptionPreviewSeq.current || context !== adoptionContextRef.current) return;
+      const candidate =
+        raw && typeof raw === "object" && !Array.isArray(raw) && "proposal" in raw
+          ? (raw as { proposal?: unknown }).proposal
+          : null;
+      const record =
+        candidate && typeof candidate === "object" && !Array.isArray(candidate)
+          ? (candidate as Record<string, unknown>)
+          : null;
+      if (
+        !record ||
+        record.workspace_id !== requestWorkspaceId ||
+        record.derived_artifact_id !== request.derived_artifact_id ||
+        record.derived_artifact_version !== request.derived_artifact_version ||
+        record.canonical_target_note_id !== request.canonical_target_note_id ||
+        record.mode !== request.mode ||
+        record.expected_revision !== request.expected_revision ||
+        record.expected_target_revision !== request.expected_revision
+      ) {
+        setAdoptionPreview(null);
+        setAdoptionPreviewError(
+          t(candidate ? "adoption.previewMismatch" : "adoption.invalidPolicy"),
+        );
+        return;
+      }
+      setAdoptionPreview({ proposal: candidate as AdoptionPreviewResponse["proposal"] });
+    } catch (error) {
+      if (seq !== adoptionPreviewSeq.current || context !== adoptionContextRef.current) return;
+      setAdoptionPreview(null);
+      const status =
+        error && typeof error === "object" && "status" in error
+          ? Number((error as { status?: unknown }).status) || 0
+          : 0;
+      if (status === 404) {
+        setAdoptionUnavailable(true);
+        setAdoptionPreviewError("");
+      } else if (status === 400) {
+        setAdoptionPreviewError(t("adoption.previewInvalid"));
+      } else if (status === 403) {
+        setAdoptionPreviewError(t("adoption.previewForbidden"));
+      } else if (status === 409) {
+        setAdoptionPreviewError(t("adoption.previewStale"));
+      } else {
+        setAdoptionPreviewError(t("adoption.previewFailed"));
+      }
+    } finally {
+      if (seq === adoptionPreviewSeq.current && context === adoptionContextRef.current) {
+        setAdoptionPreviewBusy(false);
+      }
+    }
+  }
+  async function refreshAfterAdoption(
+    targetNoteId: string,
+    committedRevision: number | null,
+    historyApplicable: boolean,
+  ): Promise<{ partialRefresh: boolean; reconcile: boolean }> {
+    const context = adoptionContextRef.current;
+    const contextEpochAtStart = contextEpoch.current;
+    const activeBefore =
+      state.current.note?.id === targetNoteId
+        ? {
+            title: state.current.note.title,
+            raw: state.current.raw,
+            dirty: state.current.dirty,
+            conflict: conflictRef.current,
+            composing: composingRef.current,
+            saving: savingRef.current,
+            rev: state.current.note.rev,
+          }
+        : null;
+    const current = () =>
+      context === adoptionContextRef.current && contextEpochAtStart === contextEpoch.current;
+    const statusSeq = ++statusRefreshSeq.current;
+    const results = await Promise.allSettled([
+      readNotes(t("adoption.uncertainRefresh")),
+      api<Status>("/status"),
+      api<Note>("/notes/" + encodeURIComponent(targetNoteId)),
+      historyApplicable
+        ? api<unknown>(`/notes/${encodeURIComponent(targetNoteId)}/versions?limit=50`)
+        : Promise.resolve(null),
+    ]);
+    if (!current()) return { partialRefresh: false, reconcile: false };
+    let partialRefresh = false;
+    let reconcile = false;
+    const [notesResult, statusResult, noteResult, versionsResult] = results;
+    if (notesResult.status === "rejected") partialRefresh = true;
+    if (statusSeq === statusRefreshSeq.current) {
+      if (statusResult.status === "fulfilled") setStatus(statusResult.value);
+      else partialRefresh = true;
+    }
+    if (versionsResult.status === "rejected") {
+      const status =
+        versionsResult.reason &&
+        typeof versionsResult.reason === "object" &&
+        "status" in versionsResult.reason
+          ? Number((versionsResult.reason as { status?: unknown }).status) || 0
+          : 0;
+      if (status !== 403) partialRefresh = true;
+    }
+    setHistoryTarget((currentHistory) =>
+      currentHistory && currentHistory.noteId === targetNoteId ? null : currentHistory,
+    );
+    if (noteResult.status === "fulfilled" && noteResult.value?.id === targetNoteId) {
+      const fresh = noteResult.value;
+      if (activeBefore) {
+        const activeNow = state.current;
+        const flushedNow = window.wikiFlushBlock?.() ?? activeNow.raw;
+        const localChanged =
+          activeNow.note?.id !== targetNoteId ||
+          activeNow.note.title !== activeBefore.title ||
+          activeNow.note.rev !== activeBefore.rev ||
+          activeNow.raw !== activeBefore.raw ||
+          activeNow.dirty !== activeBefore.dirty ||
+          flushedNow !== activeNow.raw ||
+          activeNow.dirty ||
+          conflictRef.current ||
+          conflictRef.current !== activeBefore.conflict ||
+          composingRef.current ||
+          composingRef.current !== activeBefore.composing ||
+          savingRef.current ||
+          savingRef.current !== activeBefore.saving;
+        const revisionMoved =
+          committedRevision !== null
+            ? fresh.rev !== committedRevision
+            : fresh.rev < activeBefore.rev;
+        if (localChanged || revisionMoved) {
+          reconcile = true;
+          if (activeNow.note && fresh.rev !== activeNow.note.rev) setConflict(true);
+        } else {
+          setNote((currentNote) =>
+            currentNote && currentNote.id === fresh.id ? { ...currentNote, ...fresh } : currentNote,
+          );
+          setRawState(fresh.body);
+          setDirty(false);
+          setConflict(false);
+          history.current = emptyHistory();
+        }
+      }
+    } else {
+      partialRefresh = true;
+    }
+    return { partialRefresh, reconcile };
+  }
+  async function confirmAdoption(request: AdoptionConfirmRequest) {
+    if (adoptionConfirmInFlightRef.current) return;
+    const selectedArtifact = adoptionSelectedArtifact;
+    const selectedTarget = adoptionTargetNote;
+    const targetRevision = adoptionTargetRevision;
+    const proposal = adoptionPreview?.proposal ?? null;
+    if (
+      !selectedArtifact ||
+      !selectedTarget ||
+      targetRevision === null ||
+      !proposal ||
+      selectedArtifact.id !== request.derived_artifact_id ||
+      selectedArtifact.version !== request.derived_artifact_version ||
+      selectedTarget.id !== request.canonical_target_note_id ||
+      targetRevision !== request.expected_revision ||
+      adoptionMode !== request.mode ||
+      proposal.derived_artifact_id !== request.derived_artifact_id ||
+      proposal.derived_artifact_version !== request.derived_artifact_version ||
+      proposal.canonical_target_note_id !== request.canonical_target_note_id ||
+      proposal.expected_revision !== request.expected_revision ||
+      proposal.mode !== request.mode ||
+      proposal.confirmation_digest !== request.confirmation_digest ||
+      proposal.audience_diff_digest !== request.audience_diff_digest ||
+      proposal.declassification_required !== request.declassification_confirmed
+    ) {
+      setAdoptionConfirmOutcome({ kind: "error", code: "stale" });
+      return;
+    }
+    const active = state.current;
+    if (active.note?.id === selectedTarget.id) {
+      const flushed = window.wikiFlushBlock?.() ?? active.raw;
+      if (
+        active.dirty ||
+        conflictRef.current ||
+        composingRef.current ||
+        savingRef.current ||
+        flushed !== active.raw
+      ) {
+        setAdoptionConfirmOutcome({ kind: "error", code: "local-draft" });
+        return;
+      }
+    }
+    const inFlightToken = {};
+    adoptionConfirmInFlightRef.current = inFlightToken;
+    // Discard any outstanding picker search before it can replace the reviewed selection.
+    adoptionSearchSeq.current += 1;
+    setAdoptionSearchState("ready");
+    const generation = adoptionContextGenerationRef.current;
+    const context = adoptionContextRef.current;
+    const contextEpochAtStart = contextEpoch.current;
+    const historyApplicable = workspaceRole === "owner";
+    setAdoptionConfirmPending(true);
+    setAdoptionConfirmOutcome(null);
+    try {
+      const raw = await api<unknown>("/knowledge/adoptions/confirm", {
+        method: "POST",
+        body: request,
+      });
+      if (
+        generation !== adoptionContextGenerationRef.current ||
+        context !== adoptionContextRef.current ||
+        contextEpochAtStart !== contextEpoch.current
+      ) {
+        return;
+      }
+      const receiptKeys = [
+        "status",
+        "execution_status",
+        "proposal_digest",
+        "confirmation_digest",
+        "audience_diff_digest",
+        "declassification_required",
+        "declassification_confirmed",
+        "target_note_id",
+        "derived_artifact_id",
+        "derived_artifact_version",
+        "mode",
+        "expected_revision",
+        "revision",
+      ];
+      const receipt =
+        raw && typeof raw === "object" && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : null;
+      const receiptValid = Boolean(
+        receipt &&
+          Object.keys(receipt).sort().join("|") === receiptKeys.sort().join("|") &&
+          receipt.status === "committed" &&
+          receipt.execution_status === "committed" &&
+          receipt.proposal_digest === proposal.proposal_digest &&
+          receipt.confirmation_digest === request.confirmation_digest &&
+          receipt.audience_diff_digest === request.audience_diff_digest &&
+          receipt.declassification_required === proposal.declassification_required &&
+          receipt.declassification_confirmed === request.declassification_confirmed &&
+          receipt.target_note_id === request.canonical_target_note_id &&
+          receipt.derived_artifact_id === request.derived_artifact_id &&
+          receipt.derived_artifact_version === request.derived_artifact_version &&
+          receipt.mode === request.mode &&
+          receipt.expected_revision === request.expected_revision &&
+          receipt.revision === request.expected_revision + 1,
+      );
+      const outcome: AdoptionConfirmOutcome = receiptValid
+        ? { kind: "success" }
+        : { kind: "uncertain", code: "receipt" };
+      const committedRevision = receiptValid ? request.expected_revision + 1 : null;
+      let refreshFlags = { partialRefresh: true, reconcile: false };
+      try {
+        refreshFlags = await refreshAfterAdoption(
+          selectedTarget.id,
+          committedRevision,
+          historyApplicable,
+        );
+      } catch {
+        refreshFlags = { partialRefresh: true, reconcile: false };
+      }
+      if (
+        generation !== adoptionContextGenerationRef.current ||
+        context !== adoptionContextRef.current ||
+        contextEpochAtStart !== contextEpoch.current
+      ) {
+        return;
+      }
+      setAdoptionConfirmOutcome({ ...outcome, ...refreshFlags });
+      notify(receiptValid ? t("adoption.confirmedStatus") : t("adoption.confirmUncertain"));
+    } catch (error) {
+      if (
+        generation !== adoptionContextGenerationRef.current ||
+        context !== adoptionContextRef.current ||
+        contextEpochAtStart !== contextEpoch.current
+      ) {
+        return;
+      }
+      const status =
+        error && typeof error === "object" && "status" in error
+          ? Number((error as { status?: unknown }).status) || 0
+          : 0;
+      const errCode =
+        error && typeof error === "object" && "code" in error
+          ? String((error as { code?: unknown }).code ?? "")
+          : error instanceof Error
+            ? error.message
+            : "";
+      let code = "failed";
+      if (status === 404 || errCode === "adoption_unavailable") code = "unavailable";
+      else if (status === 403 || errCode === "write_denied") code = "forbidden";
+      else if (
+        status === 409 ||
+        errCode === "precondition_stale" ||
+        errCode === "confirmation_digest_mismatch" ||
+        errCode === "human_confirmation_required"
+      ) {
+        code =
+          errCode === "confirmation_digest_mismatch"
+            ? "conflict"
+            : errCode === "human_confirmation_required"
+              ? "declassification"
+              : "stale";
+      } else if (status === 400 || errCode === "invalid_adoption_request") code = "invalid";
+      if (code === "unavailable") setAdoptionUnavailable(true);
+      setAdoptionConfirmOutcome({ kind: "error", code });
+    } finally {
+      if (adoptionConfirmInFlightRef.current === inFlightToken) {
+        adoptionConfirmInFlightRef.current = null;
+      }
+      setAdoptionConfirmPending(false);
+    }
   }
   async function switchWorkspace(nextId: string) {
     if (!nextId || nextId === workspaceIdRef.current) return false;
@@ -1418,6 +1994,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       const epoch = contextEpoch.current;
       const id = state.current.note?.id;
       try {
+        const statusSeq = ++statusRefreshSeq.current;
         const [status] = await Promise.all([api("/status"), readNotes()]);
         if (epoch !== contextEpoch.current) return;
         const detail = id
@@ -1429,7 +2006,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             ])
           : null;
         if (epoch !== contextEpoch.current) return;
-        setStatus(status);
+        if (statusSeq === statusRefreshSeq.current) setStatus(status);
         if (detail) {
           setGraph(detail[1]);
           setBacklinks(detail[2]);
@@ -1496,6 +2073,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     )
       return false;
     const epoch = ++contextEpoch.current;
+    beginVoiceNavigation(epoch);
     // The row action now owns this note attempt, including any load error.
     if (rowPageOrigin) rowPageOrigin.epoch = epoch;
     try {
@@ -1506,7 +2084,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         api<Annotations>("/notes/" + id + "/annotations"),
       ]);
       if (epoch !== contextEpoch.current) return false;
-      if (rowPageOrigin && !isRowPageOriginCurrent(rowPageOrigin)) return false;
+      if (rowPageOrigin && !isRowPageOriginCurrent(rowPageOrigin)) {
+        settleVoiceNavigation(epoch);
+        return false;
+      }
       manualNavDone.current = true;
       clearHistoryUrl(n.id);
       setHistoryTarget(null);
@@ -1574,10 +2155,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           );
         });
       document.getElementById("main")?.focus();
+      settleVoiceNavigation(epoch);
       return true;
     } catch (error) {
-      if (epoch === contextEpoch.current && losesContext(error, id, state.current.note?.id))
-        clearContext();
+      if (epoch === contextEpoch.current) {
+        if (losesContext(error, id, state.current.note?.id)) clearContext();
+        else settleVoiceNavigation(epoch);
+      }
       throw error;
     }
   }
@@ -1705,6 +2289,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     if ((state.current.dirty || flushed !== previousRaw) && !confirm(t("dialogs.discardBeforeNew")))
       return false;
     contextEpoch.current++;
+    invalidateVoiceSession();
+    clearVoiceNavigationPending();
     setNote({ id: null, parent_id: parentId, title, rev: 0, indexed: 0 });
     setRawState("");
     setDirty(!!title);
@@ -2746,6 +3332,106 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         )
       : Boolean(note) && canEditWorkspace);
   canEditNoteRef.current = canEditNote;
+  const adoptionTargetNotes = useMemo(() => {
+    const currentReadOnly =
+      notePermissionKey !== "" &&
+      noteAccess.key === notePermissionKey &&
+      noteAccess.state === "ready" &&
+      noteAccess.perms?.write !== true;
+    return notes.filter(
+      (item) =>
+        item.id &&
+        (!item.workspace_id || item.workspace_id === workspaceId) &&
+        !(note?.id === item.id && currentReadOnly),
+    );
+  }, [note, noteAccess, notePermissionKey, notes, workspaceId]);
+  const adoptionArtifactVersionNumber = Number(adoptionArtifactVersion);
+  const adoptionArtifactVersionValid =
+    /^[1-9][0-9]*$/.test(adoptionArtifactVersion.trim()) &&
+    Number.isSafeInteger(adoptionArtifactVersionNumber) &&
+    adoptionArtifactVersionNumber > 0;
+  const adoptionSelectedArtifact =
+    adoptionArtifacts.find(
+      (artifact) =>
+        artifact.id === adoptionArtifactId &&
+        String(artifact.version) === adoptionArtifactVersion.trim(),
+    ) ?? null;
+  const adoptionTargetNote =
+    adoptionTargetNotes.find((item) => item.id === adoptionTargetNoteId) ?? null;
+  const adoptionTargetRevision =
+    adoptionTargetNote && Number.isInteger(adoptionTargetNote.rev) && adoptionTargetNote.rev > 0
+      ? adoptionTargetNote.rev
+      : null;
+  const adoptionPreviewCanLoad = Boolean(
+    canEditWorkspace &&
+      adoptionSelectedArtifact &&
+      adoptionTargetNote &&
+      adoptionTargetRevision !== null &&
+      adoptionSearchState !== "loading" &&
+      (adoptionMode === "append" || adoptionMode === "replace_body"),
+  );
+  useEffect(() => {
+    if (!adoptionTargetNoteId) return;
+    // A revision change cancels pending permission and preview reads, never a dispatched write.
+    const retiredOrPending = adoptionConfirmInFlightRef.current || adoptionConfirmOutcome;
+    if (
+      adoptionTargetRevision === null ||
+      (!retiredOrPending &&
+        adoptionPreview &&
+        adoptionPreview.proposal.expected_revision !== adoptionTargetRevision)
+    ) {
+      setAdoptionTargetNoteId("");
+    }
+    if (!retiredOrPending) clearAdoptionProposal();
+  }, [adoptionTargetRevision, adoptionTargetNoteId]);
+  const awarenessNoteId =
+    note?.id && (!note.workspace_id || note.workspace_id === workspaceId) ? note.id : null;
+  const awareness = useAwareness({
+    api,
+    authenticated: Boolean(csrf),
+    sessionIdentity: user?.id ?? "",
+    workspaceId,
+    noteId: awarenessNoteId,
+    role: workspaceRole,
+    writable: canEditNote,
+    displayName: chosenAwarenessDisplayName(user),
+    allowInsecureLoopback:
+      location.protocol === "http:" &&
+      ["localhost", "127.0.0.1", "[::1]", "::1"].includes(location.hostname),
+    settings: awarenessSettings.settings,
+    reloadSettings: awarenessSettings.refresh,
+  });
+  const awarenessPresenceLabels = {
+    regionLabel: t("awareness.presence.regionLabel"),
+    unnamedParticipant: t("awareness.presence.unnamedParticipant"),
+    status: {
+      disabled:
+        awarenessSettings.settings?.deployment_enabled === true &&
+        awarenessSettings.settings?.opt_out === true
+          ? t("awareness.presence.statusOptOut")
+          : t("awareness.presence.statusOff"),
+      connecting: t("awareness.presence.statusConnecting"),
+      live: t("awareness.presence.statusLive"),
+      disconnected: t("awareness.presence.statusDisconnected"),
+    },
+  };
+  const voiceIsShared = Boolean(
+    note?.id &&
+      (sharedNotes.some((item) => item.id === note.id) ||
+        (note.workspace_id && workspaceId && note.workspace_id !== workspaceId)),
+  );
+  const voiceDisabled = !note?.id || conflict || saving || !canEditNote || voiceIsShared;
+  const voiceDisabledReason = !note?.id
+    ? t("voice.saveFirst")
+    : conflict
+      ? t("voice.conflictBlocked")
+      : saving
+        ? t("voice.savingBlocked")
+        : voiceIsShared
+          ? t("voice.sharedBlocked")
+          : !canEditNote
+            ? t("voice.readOnlyBlocked")
+            : "";
   const rows = useMemo(() => pageRows(notes, filter, closedPages), [notes, filter, closedPages]);
   const ancestorNotes: NoteSummary[] = [],
     visitedParents = new Set<string>(note?.id ? [note.id] : []);
@@ -3072,21 +3758,28 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const wsId = workspaceIdRef.current;
     const applyResponse = beginDbRequest(dbId, reload ? "reload" : "navigation", wsId ?? "");
     const epoch = reload ? contextEpoch.current : ++contextEpoch.current;
-    const detail = await api<DatabaseDetail>(
-      `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
-    );
-    if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return null;
-    if (reload && currentDb.current !== dbId) return null;
-    if (!applyResponse()) return null;
-    currentDb.current = dbId;
-    setActiveDatabase(detail);
-    setDatabases((list) => list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)));
-    if (!reload) {
-      setDbEntryView(options);
-      setView("database");
-      setDrawer(false);
+    if (!reload) beginVoiceNavigation(epoch);
+    try {
+      const detail = await api<DatabaseDetail>(
+        `/databases/${dbId}?page=${page}&lang=${lang === "en" ? "en" : "ko"}`,
+      );
+      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return null;
+      if (reload && currentDb.current !== dbId) return null;
+      if (!applyResponse()) return null;
+      currentDb.current = dbId;
+      setActiveDatabase(detail);
+      setDatabases((list) =>
+        list.map((db) => (db.id === dbId ? { ...db, ...detail.database } : db)),
+      );
+      if (!reload) {
+        setDbEntryView(options);
+        setView("database");
+        setDrawer(false);
+      }
+      return detail;
+    } finally {
+      if (!reload) settleVoiceNavigation(epoch);
     }
-    return detail;
   }
 
   async function createNewDatabase(payload: {
@@ -3193,6 +3886,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       return;
     }
     contextEpoch.current++;
+    invalidateVoiceSession();
+    clearVoiceNavigationPending();
     setSessionTabs(nextState);
     state.current = { note: null, raw: "", dirty: false };
     setNote(null);
@@ -3252,6 +3947,63 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const sep = !current ? "" : current.endsWith(eol + eol) ? "" : eol + eol;
     setRaw(current + sep + md);
     notify(t("agent.insertedToast"));
+  }
+
+  function insertVoiceText(text: string, originEpoch: number): boolean {
+    if (!text.trim()) return false;
+    const epoch = originEpoch;
+    const wsId = workspaceIdRef.current;
+    const noteId = state.current.note?.id;
+    if (
+      epoch !== contextEpoch.current ||
+      !wsId ||
+      !noteId ||
+      !canEditNoteRef.current ||
+      conflictRef.current ||
+      savingRef.current
+    )
+      return false;
+    const noteWorkspace = state.current.note?.workspace_id;
+    if (noteWorkspace && noteWorkspace !== wsId) return false;
+    if (sharedNotes.some((item) => item.id === noteId)) return false;
+    const previousRaw = state.current.raw;
+    let flushed = previousRaw;
+    try {
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    } catch {
+      return false;
+    }
+    if (
+      epoch !== contextEpoch.current ||
+      wsId !== workspaceIdRef.current ||
+      state.current.note?.id !== noteId ||
+      !canEditNoteRef.current ||
+      conflictRef.current ||
+      savingRef.current
+    ) {
+      return false;
+    }
+    const eol = MD.eol(flushed);
+    const sep = !flushed
+      ? ""
+      : flushed.endsWith(eol + eol)
+        ? ""
+        : flushed.endsWith(eol)
+          ? eol
+          : eol + eol;
+    const next = flushed + sep + text;
+    const selection =
+      modeRef.current === "source" && source.current
+        ? {
+            start: source.current.selectionStart,
+            end: source.current.selectionEnd,
+            direction: source.current.selectionDirection ?? "none",
+          }
+        : null;
+    if (selection) pendingSourceSelectionRef.current = selection;
+    recordEdit(history.current, flushed);
+    setRaw(next, { record: false });
+    return true;
   }
 
   function navigateHistory(delta: -1 | 1) {
@@ -4807,6 +5559,217 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               </div>
             </div>
 
+            <KnowledgeSection
+              title={t("adoption.sectionTitle")}
+              adoptionPreview={{
+                preview: adoptionTargetNote ? adoptionPreview : null,
+                unavailable: adoptionUnavailable,
+                currentRevision: adoptionTargetRevision ?? undefined,
+                targetTitle: adoptionTargetNote?.title,
+                confirmPending: adoptionConfirmPending,
+                confirmOutcome: adoptionConfirmOutcome,
+                onConfirm: confirmAdoption,
+              }}
+            >
+              <div
+                className="adoption-picker"
+                data-adoption-picker="true"
+                data-adoption-search-state={adoptionSearchState}
+                data-adoption-preview-busy={String(adoptionPreviewBusy)}
+              >
+                {!canEditWorkspace && (
+                  <p className="adoption-muted" role="status" data-adoption-edit-required="true">
+                    {t("adoption.pickerEditRequired")}
+                  </p>
+                )}
+                {adoptionUnavailable ? (
+                  <div
+                    className="adoption-banner is-off"
+                    role="status"
+                    data-adoption-picker-disabled="true"
+                  >
+                    <b>{t("adoption.unavailableHeading")}</b>
+                    <p>{t("adoption.unavailableBody")}</p>
+                  </div>
+                ) : (
+                  <>
+                    <form
+                      className="adoption-search"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        void searchAdoptionArtifacts();
+                      }}
+                    >
+                      <label className="adoption-field">
+                        <span>{t("adoption.pickerSearchLabel")}</span>
+                        <input
+                          type="search"
+                          value={adoptionArtifactQuery}
+                          placeholder={t("adoption.pickerSearchPlaceholder")}
+                          disabled={
+                            adoptionConfirmPending ||
+                            !canEditWorkspace ||
+                            adoptionSearchState === "loading"
+                          }
+                          onChange={(event) => setAdoptionArtifactQuery(event.target.value)}
+                          data-adoption-query="true"
+                          maxLength={500}
+                        />
+                      </label>
+                      <button
+                        type="submit"
+                        className="btn line"
+                        disabled={
+                          adoptionConfirmPending ||
+                          !canEditWorkspace ||
+                          adoptionSearchState === "loading"
+                        }
+                        data-adoption-search="true"
+                      >
+                        {adoptionSearchState === "loading"
+                          ? t("adoption.pickerSearching")
+                          : t("adoption.pickerSearchButton")}
+                      </button>
+                    </form>
+                    {adoptionSearchState === "error" && (
+                      <p className="adoption-error" role="alert">
+                        {adoptionSearchError}
+                      </p>
+                    )}
+                    {adoptionSearchState === "ready" && adoptionArtifacts.length === 0 && (
+                      <p className="adoption-muted" role="status">
+                        {t("adoption.pickerNoResults")}
+                      </p>
+                    )}
+                    <label className="adoption-field">
+                      <span>{t("adoption.pickerResultsLabel")}</span>
+                      <select
+                        value={adoptionSelectedArtifact ? adoptionArtifactId : ""}
+                        disabled={
+                          adoptionConfirmPending ||
+                          !canEditWorkspace ||
+                          adoptionArtifacts.length === 0
+                        }
+                        data-adoption-artifact="true"
+                        onChange={(event) => {
+                          const nextId = event.target.value;
+                          const next = adoptionArtifacts.find((item) => item.id === nextId);
+                          setAdoptionArtifactId(nextId);
+                          setAdoptionArtifactVersion(next ? String(next.version) : "");
+                          clearAdoptionProposal();
+                        }}
+                      >
+                        <option value="">{t("adoption.pickerSelectArtifact")}</option>
+                        {adoptionArtifacts.map((artifact) => (
+                          <option key={`${artifact.id}:${artifact.version}`} value={artifact.id}>
+                            {artifact.payload.title} · v{artifact.version} · {artifact.kind}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="adoption-field">
+                      <span>{t("adoption.pickerVersionLabel")}</span>
+                      <input
+                        type="number"
+                        min={1}
+                        step={1}
+                        inputMode="numeric"
+                        value={adoptionArtifactVersion}
+                        disabled={adoptionConfirmPending || !canEditWorkspace}
+                        data-adoption-artifact-version="true"
+                        onChange={(event) => {
+                          const nextVersion = event.target.value;
+                          setAdoptionArtifactVersion(nextVersion);
+                          if (
+                            adoptionArtifactId &&
+                            !adoptionArtifacts.some(
+                              (artifact) =>
+                                artifact.id === adoptionArtifactId &&
+                                String(artifact.version) === nextVersion.trim(),
+                            )
+                          ) {
+                            setAdoptionArtifactId("");
+                          }
+                          clearAdoptionProposal();
+                        }}
+                      />
+                    </label>
+                    {adoptionArtifactVersion.length > 0 &&
+                      adoptionSearchState !== "loading" &&
+                      !adoptionSelectedArtifact && (
+                        <p className="adoption-error" role="alert">
+                          {adoptionArtifactVersionValid
+                            ? t("adoption.pickerArtifactUnavailable")
+                            : t("adoption.pickerVersionInvalid")}
+                        </p>
+                      )}
+                    <label className="adoption-field">
+                      <span>{t("adoption.pickerTargetLabel")}</span>
+                      <select
+                        value={adoptionTargetNote ? adoptionTargetNoteId : ""}
+                        disabled={
+                          adoptionConfirmPending ||
+                          !canEditWorkspace ||
+                          adoptionTargetNotes.length === 0
+                        }
+                        data-adoption-target="true"
+                        onChange={(event) => {
+                          setAdoptionTargetNoteId(event.target.value);
+                          clearAdoptionProposal();
+                        }}
+                      >
+                        <option value="">{t("adoption.pickerSelectTarget")}</option>
+                        {adoptionTargetNotes.map((item) => (
+                          <option key={item.id} value={item.id}>
+                            {item.title} · v{item.rev}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {adoptionTargetNotes.length === 0 && (
+                      <p className="adoption-muted">{t("adoption.pickerNoTargets")}</p>
+                    )}
+                    <label className="adoption-field">
+                      <span>{t("adoption.pickerModeLabel")}</span>
+                      <select
+                        value={adoptionMode}
+                        disabled={adoptionConfirmPending || !canEditWorkspace}
+                        data-adoption-mode="true"
+                        onChange={(event) => {
+                          const next: AdoptionPreviewMode =
+                            event.target.value === "replace_body" ? "replace_body" : "append";
+                          setAdoptionMode(next);
+                          clearAdoptionProposal();
+                        }}
+                      >
+                        <option value="append">{t("adoption.modeAppend")}</option>
+                        <option value="replace_body">{t("adoption.modeReplaceBody")}</option>
+                      </select>
+                    </label>
+                    <button
+                      type="button"
+                      className="btn line"
+                      disabled={
+                        !adoptionPreviewCanLoad || adoptionPreviewBusy || adoptionConfirmPending
+                      }
+                      data-adoption-load-preview="true"
+                      onClick={() => void loadAdoptionPreview()}
+                    >
+                      {adoptionPreviewBusy
+                        ? t("adoption.pickerPreviewPending")
+                        : t("adoption.pickerPreviewButton")}
+                    </button>
+                    {adoptionPreviewError && (
+                      <p className="adoption-error" role="alert" data-adoption-preview-error="true">
+                        {adoptionPreviewError}
+                      </p>
+                    )}
+                    <p className="adoption-muted">{t("adoption.pickerPermissionNote")}</p>
+                  </>
+                )}
+              </div>
+            </KnowledgeSection>
+
             {annotations && (
               <div className="rag-card">
                 <div className="rag-card-head">
@@ -5913,6 +6876,24 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     data-full-width={fullWidth ? "true" : undefined}
                   >
                     {pageHeading()}
+                    {canEditWorkspace && (mode === "block" || mode === "source") && (
+                      <VoiceDictation
+                        key={`${workspaceId ?? ""}:${note.id ?? "new"}`}
+                        api={api}
+                        noteId={note.id}
+                        workspaceId={workspaceId}
+                        disabled={voiceDisabled}
+                        disabledReason={voiceDisabledReason}
+                        refreshToken={voiceSettingsVersion}
+                        contextEpoch={contextEpoch.current}
+                        invalidationToken={voiceInvalidationToken}
+                        navigationPending={voiceNavigationPending}
+                        onInsert={insertVoiceText}
+                        onNotify={notify}
+                        principalId={user?.id ?? null}
+                        meetingAccessDenied={!canEditNote || voiceIsShared || conflict}
+                      />
+                    )}
                     {mode === "source" ? (
                       sourceEditor
                     ) : (
@@ -5931,6 +6912,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       canEdit={canEditNote}
                       onOpen={safe(openNote)}
                       onAddSubpage={() => note.id && createSubpage(note.id)}
+                    />
+                    <AwarenessOverlay
+                      status={awareness.status}
+                      participants={awareness.participants}
+                      labels={awarenessPresenceLabels}
                     />
                   </div>
                 </div>
@@ -6174,10 +7160,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 {t("settings.tabAgent")}
               </Tabs.Trigger>
               {settingsCapabilities.owner && (
-                <Tabs.Trigger value="embedding">
-                  <Icon name="remote" />
-                  {t("settings.tabEmbedding")}
-                </Tabs.Trigger>
+                <>
+                  <Tabs.Trigger value="embedding">
+                    <Icon name="remote" />
+                    {t("settings.tabEmbedding")}
+                  </Tabs.Trigger>
+                  <Tabs.Trigger value="voice">
+                    <Icon name="source" />
+                    {t("settings.tabVoice")}
+                  </Tabs.Trigger>
+                </>
               )}
               <Tabs.Trigger value="organization">
                 <Icon name="auto" />
@@ -6209,6 +7201,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     organization: t("settings.tabOrganization"),
                     agent: t("settings.tabAgent"),
                     embedding: t("settings.tabEmbedding"),
+                    voice: t("settings.tabVoice"),
                     mcp: t("settings.tabMcp"),
                     admin: t("settings.tabAdmin"),
                   }[settingsTab]
@@ -6269,7 +7262,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   </Button>
                 </div>
               </div>
-              <AwarenessSettingsSection api={api} onNotify={notify} />
+              <AwarenessSettingsSection
+                api={api}
+                onNotify={notify}
+                settings={awarenessSettings.settings}
+                loading={!awarenessSettings.loaded && !awarenessSettings.failed}
+                onBeginSave={awarenessSettings.beginSave}
+                onSaved={awarenessSettings.applySaved}
+                onReconcile={awarenessSettings.reconcile}
+              />
             </Tabs.Content>
 
             <Tabs.Content value="workspace" className="settings-tab-body">
@@ -6569,6 +7570,17 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 api={api}
                 isOwner={settingsCapabilities.owner}
                 onNotify={notify}
+              />
+            </Tabs.Content>
+
+            <Tabs.Content value="voice" className="settings-tab-body">
+              <WorkspaceScopeBadge name={activeWorkspaceName} />
+              <VoiceSettingsSection
+                key={workspaceId ?? "none"}
+                api={api}
+                isOwner={settingsCapabilities.owner}
+                onNotify={notify}
+                onSaved={() => setVoiceSettingsVersion((v) => v + 1)}
               />
             </Tabs.Content>
 

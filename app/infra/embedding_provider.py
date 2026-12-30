@@ -28,6 +28,7 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 from ..domain.knowledge import MAX_ATTEMPTS, digest
+from ..domain.titles import normalize
 from ..llm.embedding_config import (
     EXTERNAL_BACKEND,
     EXTERNAL_FINGERPRINT_PREFIX,
@@ -935,7 +936,184 @@ def embed_workspace_texts(
                 or re.fullmatch(r'claim:[0-9a-f]{32}', job_claim) is None
                 or len(refs) != 1):
             raise_security_error('configuration')
+    return _dispatch_embedding(
+        wid=wid, texts=texts, refs=refs, cf=cf, now_fn=now_fn,
+        socket_factory=socket_factory, tls_context_factory=tls_context_factory,
+        resolver=resolver, generation_id=generation_id,
+        generation_status=generation_status, policy_epoch=policy_epoch,
+        job_wanted=job_wanted, job_claim=job_claim,
+        query_binding=None, deadline=deadline, cancel_event=None,
+    )
 
+
+@dataclass(frozen=True)
+class _QueryBinding:
+    source: SourceRef
+    user_id: str
+    session_token: str
+    approval_id: str
+    model: str
+    expected_active: str
+
+
+def _session_live(c, user_id: str, session_token: str, workspace_id: str) -> bool:
+    row = c.execute(
+        '''SELECT 1 FROM sessions s
+           JOIN app_users u ON u.id=s.user_id AND NOT u.disabled
+           JOIN workspace_members m ON m.workspace_id=%s AND m.user_id=s.user_id
+           WHERE s.token=%s AND s.user_id=%s AND s.expires>clock_timestamp()''',
+        (workspace_id, session_token, user_id),
+    ).fetchone()
+    return row is not None
+
+
+def _verify_query_binding(c, binding: _QueryBinding, state: WorkspaceEmbeddingState) -> int:
+    """Bind ephemeral query egress to live session, workspace, approval and active head."""
+    if state.approval_id != binding.approval_id:
+        raise_security_error('consent')
+    if state.config.model != binding.model:
+        raise_security_error('configuration')
+    if not _session_live(c, binding.user_id, binding.session_token, state.workspace_id):
+        raise_security_error('revoked')
+    head = c.execute(
+        '''SELECT g.id,g.model_version,g.status FROM index_generation_heads h
+           JOIN index_generations g ON g.id=h.generation_id
+           WHERE h.workspace_id=%s FOR SHARE''',
+        (state.workspace_id,),
+    ).fetchone()
+    if head is None or str(_value(head, 'id')) != binding.expected_active:
+        raise_security_error('consent')
+    if _value(head, 'status') != 'published' or _value(head, 'model_version') != state.model_version:
+        raise_security_error('consent')
+    policy = c.execute('SELECT version FROM access_version WHERE id=1').fetchone()
+    version = _value(policy, 'version')
+    if type(version) is not int or version < 1:
+        raise_security_error('consent')
+    return version
+
+
+def _ephemeral_query_consent(
+    state: WorkspaceEmbeddingState,
+    source: SourceRef,
+    *,
+    now: float,
+    approval: InstanceDestinationApproval,
+) -> SourceEgressConsent:
+    expires_at = min(approval.expires_at, now + TOTAL_TIMEOUT + CLEANUP_GRACE_SECONDS)
+    consent = SourceEgressConsent(
+        workspace_id=state.workspace_id,
+        source_id=source.source_id,
+        source_revision=source.revision,
+        content_sha256=source.content_sha256,
+        slot=ConnectorSlot.OPTIONAL_EMBEDDING,
+        purpose=EMBEDDING_PURPOSE,
+        destination_approval_id=str(state.approval_id),
+        model_name=state.config.model,
+        policy_version=int(state.policy_version or 0),
+        consent_version=1,
+        expires_at=expires_at,
+        granted=True,
+        revoked=False,
+        explicit_confirmation='ALLOW_SOURCE_EGRESS',
+    )
+    if not consent.matches(
+        workspace_id=state.workspace_id,
+        source=source,
+        slot=ConnectorSlot.OPTIONAL_EMBEDDING,
+        purpose=EMBEDDING_PURPOSE,
+        destination_approval_id=str(state.approval_id),
+        model_name=state.config.model,
+        policy_version=int(state.policy_version or 0),
+        now=now,
+    ):
+        raise_security_error('consent')
+    return consent
+
+
+def embed_query_text(
+    workspace_id: str,
+    query: Any,
+    *,
+    user_id: str,
+    session_token: str,
+    approval_id: str,
+    model: str,
+    expected_active: str,
+    connection_factory: Callable[[], Any] | None = None,
+    socket_factory: Callable[[], Any] | None = None,
+    tls_context_factory: Callable[[], Any] | None = None,
+    resolver: Callable[[str, int], Sequence[str]] | None = None,
+    clock: Callable[[], float] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> list[float]:
+    """Embed one user-permitted query with a fresh single-use ephemeral source consent."""
+    deadline = time.monotonic() + TOTAL_TIMEOUT
+    if cancel_event is not None and cancel_event.is_set():
+        raise_security_error('transport')
+    if not external_http_enabled():
+        raise_security_error('slot_disabled')
+    if type(query) is not str:
+        raise_security_error('configuration')
+    normalized = normalize(query)
+    if not normalized or len(normalized) > 500:
+        raise_security_error('configuration')
+    try:
+        wid = str(UUID(str(workspace_id)))
+        user = str(UUID(str(user_id)))
+        approval = str(UUID(str(approval_id)))
+        active = str(UUID(str(expected_active)))
+    except (ValueError, TypeError, AttributeError):
+        raise_security_error('configuration')
+    if type(model) is not str or not model or len(model) > 128:
+        raise_security_error('configuration')
+    if type(session_token) is not str or _SHA256_RE.fullmatch(session_token) is None:
+        raise_security_error('configuration')
+    source = SourceRef(
+        source_id=str(uuid4()),
+        revision=1,
+        content_sha256=digest(normalized),
+    )
+    source.validate()
+    binding = _QueryBinding(
+        source=source,
+        user_id=user,
+        session_token=session_token,
+        approval_id=approval,
+        model=model,
+        expected_active=active,
+    )
+    vectors = _dispatch_embedding(
+        wid=wid, texts=[normalized], refs=(source,),
+        cf=connection_factory or db, now_fn=clock or time.time,
+        socket_factory=socket_factory, tls_context_factory=tls_context_factory,
+        resolver=resolver, generation_id=None, generation_status=None,
+        policy_epoch=None, job_wanted=None, job_claim=None,
+        query_binding=binding, deadline=deadline, cancel_event=cancel_event,
+    )
+    if len(vectors) != 1:
+        raise_security_error('transport')
+    return vectors[0]
+
+
+def _dispatch_embedding(
+    *,
+    wid: str,
+    texts: Any,
+    refs: tuple[SourceRef, ...],
+    cf: Callable[[], Any],
+    now_fn: Callable[[], float],
+    socket_factory: Callable[[], Any] | None,
+    tls_context_factory: Callable[[], Any] | None,
+    resolver: Callable[[str, int], Sequence[str]] | None,
+    generation_id: str | None,
+    generation_status: str | None,
+    policy_epoch: int | None,
+    job_wanted: int | None,
+    job_claim: str | None,
+    query_binding: _QueryBinding | None,
+    deadline: float,
+    cancel_event: threading.Event | None = None,
+) -> list[list[float]]:
     def dispatch(cancelled, holder):
         if cancelled.is_set() or time.monotonic() >= deadline:
             raise_security_error('transport')
@@ -976,10 +1154,19 @@ def embed_workspace_texts(
             )
             now = float(now_fn())
             approval = validate_approval_for_state(state, endpoint_url=endpoint_url, now=now)
-            consent_rows = _latest_consents(c, wid, [item.source_id for item in refs])
-            preflight_consents = _validate_latest_consents(
-                state, consent_rows, refs, now=now,
-            )
+            if query_binding is None:
+                consent_rows = _latest_consents(c, wid, [item.source_id for item in refs])
+                preflight_consents = _validate_latest_consents(
+                    state, consent_rows, refs, now=now,
+                )
+                query_consent = None
+                locked_policy_epoch = policy_epoch
+            else:
+                locked_policy_epoch = _verify_query_binding(c, query_binding, state)
+                query_consent = _ephemeral_query_consent(
+                    state, query_binding.source, now=now, approval=approval,
+                )
+                preflight_consents = [query_consent]
 
         if cancelled.is_set() or time.monotonic() >= deadline:
             raise_security_error('transport')
@@ -1027,13 +1214,30 @@ def embed_workspace_texts(
                         validate_approval_for_state(
                             current_state, endpoint_url=endpoint_url, now=current_now,
                         )
-                        current_rows = _latest_consents(
-                            c, wid, [item.source_id for item in refs], lock=True,
-                        )
-                        current_consents = _validate_latest_consents(
-                            current_state, current_rows, refs, now=current_now,
-                        )
-                        current_min_consent = min(item.consent_version for item in current_consents)
+                        if query_binding is not None:
+                            current_policy = _verify_query_binding(c, query_binding, current_state)
+                            if current_policy != locked_policy_epoch:
+                                raise_security_error('consent')
+                            if query_consent is None or not query_consent.matches(
+                                workspace_id=wid,
+                                source=query_binding.source,
+                                slot=ConnectorSlot.OPTIONAL_EMBEDDING,
+                                purpose=EMBEDDING_PURPOSE,
+                                destination_approval_id=str(current_state.approval_id),
+                                model_name=current_state.config.model,
+                                policy_version=int(current_state.policy_version or 0),
+                                now=current_now,
+                            ):
+                                raise_security_error('consent')
+                            current_min_consent = query_consent.consent_version
+                        else:
+                            current_rows = _latest_consents(
+                                c, wid, [item.source_id for item in refs], lock=True,
+                            )
+                            current_consents = _validate_latest_consents(
+                                current_state, current_rows, refs, now=current_now,
+                            )
+                            current_min_consent = min(item.consent_version for item in current_consents)
                         quota = c.execute(
                             """SELECT
                                  count(*) FILTER (
@@ -1049,17 +1253,18 @@ def embed_workspace_texts(
                         ).fetchone()
                         minute_count = int(_value(quota, 'minute_count', 0) or 0)
                         day_bytes = int(_value(quota, 'day_bytes', 0) or 0)
-                        _verify_live_work(
-                            c,
-                            workspace_id=wid,
-                            refs=refs,
-                            model_version=current_state.model_version,
-                            generation_id=generation_id,
-                            generation_status=generation_status,
-                            policy_epoch=policy_epoch,
-                            job_wanted=job_wanted,
-                            job_claim=job_claim,
-                        )
+                        if query_binding is None:
+                            _verify_live_work(
+                                c,
+                                workspace_id=wid,
+                                refs=refs,
+                                model_version=current_state.model_version,
+                                generation_id=generation_id,
+                                generation_status=generation_status,
+                                policy_epoch=policy_epoch,
+                                job_wanted=job_wanted,
+                                job_claim=job_claim,
+                            )
                         if (minute_count + 1 > current_state.requests_per_minute
                                 or day_bytes + reserved_bytes > current_state.bytes_per_day):
                             decision_code = 'consent'
@@ -1206,11 +1411,41 @@ def embed_workspace_texts(
                 except Exception:
                     pass
 
-    return _run_bounded(dispatch, deadline)
+    return _run_bounded(dispatch, deadline, cancel_event)
 
 
-def _run_bounded(dispatch, deadline):
-    cancelled = threading.Event()
+class _DispatchCancellation:
+    """Event-like cancellation state that also observes the request cancel signal."""
+
+    def __init__(self, external: threading.Event | None):
+        self._external = external
+        self._internal = threading.Event()
+
+    def is_set(self) -> bool:
+        return self._internal.is_set() or (
+            self._external is not None and self._external.is_set()
+        )
+
+    def set(self) -> None:
+        self._internal.set()
+
+
+def _wait_for_dispatch_or_cancel(
+    done: threading.Event, deadline: float, cancel_event: threading.Event,
+) -> bool:
+    while True:
+        if done.is_set():
+            return True
+        if cancel_event.is_set():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return done.is_set()
+        done.wait(min(remaining, 0.02))
+
+
+def _run_bounded(dispatch, deadline, cancel_event=None):
+    cancelled = _DispatchCancellation(cancel_event)
     started = threading.Event()
     done = threading.Event()
     holder = _SocketHolder()
@@ -1240,7 +1475,10 @@ def _run_bounded(dispatch, deadline):
     try:
         thread.start()
         started.set()
-        finished = _wait_for_dispatch(done, deadline)
+        if cancel_event is None:
+            finished = _wait_for_dispatch(done, deadline)
+        else:
+            finished = _wait_for_dispatch_or_cancel(done, deadline, cancel_event)
     except BaseException:
         cancelled.set()
         started.set()
@@ -1264,6 +1502,8 @@ def _run_bounded(dispatch, deadline):
         except Exception:
             pass
         raise error
+    if 'result' not in outcome:
+        raise_security_error('transport')
     return outcome['result']
 
 

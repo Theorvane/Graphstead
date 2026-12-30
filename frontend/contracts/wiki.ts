@@ -761,6 +761,159 @@ export interface EmbeddingSettingsUpdate {
   clear_api_key?: boolean;
   allow_loopback: boolean;
 }
+export type VoiceLanguage = "auto" | "ko" | "en";
+export interface VoiceSettings {
+  enabled: boolean;
+  base_url: string;
+  model: string;
+  language: VoiceLanguage;
+  api_key_present: boolean;
+  api_key_version: number | null;
+  api_key_readable: boolean;
+  needs_rotation: boolean;
+}
+export interface VoiceSettingsUpdate {
+  enabled: boolean;
+  base_url: string;
+  model: string;
+  language?: VoiceLanguage;
+  api_key?: string;
+  clear_api_key?: boolean;
+}
+export interface VoiceAvailability {
+  enabled: boolean;
+  ready: boolean;
+  config_version: string | null;
+}
+export interface VoiceTranscript {
+  text: string;
+}
+export interface MeetingSettings {
+  enabled: boolean;
+  provider: string;
+  language: string;
+  config_version: number | null;
+  api_key_present: boolean;
+  api_key_version: number | null;
+  api_key_readable: boolean;
+  needs_rotation: boolean;
+}
+export interface MeetingSettingsUpdate {
+  enabled: boolean;
+  api_key?: string;
+  clear_api_key?: boolean;
+}
+export type MeetingFormat = "webm" | "ogg" | "mp4" | "wav";
+export interface MeetingPreflight {
+  enabled: boolean;
+  ready: boolean;
+  config_version: number | null;
+  provider: string;
+  language: string;
+  recipient: string;
+  supports_diarization: boolean;
+  diarization_default: boolean;
+  formats: MeetingFormat[];
+  max_duration_ms: number;
+  max_bytes: number;
+  max_part_bytes: number;
+  max_parts: number;
+  limits: {
+    max_bytes: number;
+    max_duration_ms: number;
+    part_max_bytes: number;
+    max_parts: number;
+  };
+  retention: string;
+  audio_expiry_hours: number;
+  draft_expiry_days: number;
+  consent_version: number;
+  note_id: string;
+}
+export type MeetingState =
+  | "uploading"
+  | "sealed"
+  | "queued"
+  | "processing"
+  | "ready"
+  | "cancelled"
+  | "failed"
+  | "outcome_unknown"
+  | "expired";
+export interface MeetingRecording {
+  workspace_id: string;
+  id: string;
+  note_id: string;
+  state: MeetingState;
+  format: MeetingFormat;
+  diarize: boolean;
+  total_bytes: number;
+  duration_ms: number;
+  revision: number;
+  config_version: number;
+  consent_version: number;
+  manifest_sha256: string | null;
+  expires_at: string;
+  draft_expires_at: string;
+  error_code: string | null;
+  audio_present: boolean;
+}
+export interface MeetingTranscriptSegment {
+  speaker_id: string;
+  start_ms: number;
+  end_ms: number;
+  text: string;
+}
+export interface MeetingTranscript {
+  segments: MeetingTranscriptSegment[];
+  speaker_labels: Record<string, string>;
+  draft_expires_at: string;
+}
+export interface MeetingStatus extends MeetingRecording {
+  acknowledged_parts: number[];
+  acknowledged_ranges: number[][];
+  transcript: MeetingTranscript | null;
+}
+export interface MeetingPartAck {
+  ordinal: number;
+  bytes: number;
+  sha256: string;
+  acknowledged: boolean;
+  duplicate: boolean;
+}
+export interface MeetingCreateRequest {
+  format: MeetingFormat;
+  diarize: boolean;
+  participant_consent: true;
+  consent_version?: number;
+  idempotency_key?: string;
+}
+export interface MeetingTranscribeRequest {
+  manifest_sha256: string;
+  config_version: number;
+  provider_consent: true;
+  retry_uncertain?: boolean;
+}
+export interface MeetingLabelsUpdate {
+  revision: number;
+  labels: Record<string, string>;
+}
+export interface MeetingLabelsResult {
+  workspace_id: string;
+  note_id: string;
+  id: string;
+  revision: number;
+  speaker_labels: Record<string, string>;
+}
+export interface MeetingAudioDeleteResult {
+  ok: boolean;
+  workspace_id: string;
+  note_id: string;
+  id: string;
+  state: MeetingState;
+  audio_deleted: boolean;
+  audio_present: boolean;
+}
 export interface AwarenessSettings {
   opt_out: boolean;
   deployment_enabled: boolean;
@@ -769,20 +922,36 @@ export interface AwarenessSettings {
 export interface AwarenessSettingsUpdate {
   opt_out: boolean;
 }
-export interface AdoptionPreviewSource {
-  note_id: string;
-  title: string;
-  revision: number;
-  /** Only accessible inherited sources may be rendered; hidden entries are ignored. */
-  accessible?: boolean;
-  restricted?: boolean;
-}
 export interface AdoptionPreviewSourcePrecondition {
   note_id: string;
   revision: number;
   body_sha256: string;
 }
 export type AdoptionPreviewMode = "append" | "replace_body";
+export interface AdoptionAudienceShareLinkScope {
+  kind: "share_link";
+  scope_type: "note" | "workspace";
+  access_mode: "public_read" | "invite";
+  role: "viewer" | "editor";
+  expires: string | null;
+}
+export interface AdoptionAudienceMcpDelegationScope {
+  kind: "mcp_delegation";
+  scope_type: "notes" | "workspace";
+  role: "viewer" | "editor";
+  scopes: ("read" | "search" | "links")[];
+  expires: string | null;
+}
+export type AdoptionAudienceScope =
+  AdoptionAudienceShareLinkScope | AdoptionAudienceMcpDelegationScope;
+export interface AdoptionAudienceDiff {
+  source_common_readers: number;
+  target_readers: number;
+  added_readers: number;
+  added_editors: number;
+  added_link_scopes: AdoptionAudienceScope[];
+  public_read: boolean;
+}
 export interface AdoptionPreviewProposal {
   workspace_id: string;
   derived_artifact_id: string;
@@ -792,8 +961,8 @@ export interface AdoptionPreviewProposal {
   rule_version: string;
   schema_version: string;
   canonical_target_note_id: string;
-  expected_target_revision?: number;
-  expected_revision?: number;
+  expected_target_revision: number;
+  expected_revision: number;
   expected_target_body_sha256: string;
   expected_manual_annotations_rev: number;
   mode: AdoptionPreviewMode;
@@ -810,16 +979,21 @@ export interface AdoptionPreviewProposal {
   automatic_write_allowed: boolean;
   sharing_policy_gate_pending: boolean;
   execution_status: string;
-  proposal_digest?: string;
-  confirmation_digest?: string;
+  proposal_digest: string;
+  confirmation_digest: string;
+  audience_diff_digest: string;
+  declassification_required: boolean;
+  audience_diff: AdoptionAudienceDiff;
 }
 export interface AdoptionPreviewResponse {
   proposal: AdoptionPreviewProposal;
-  accessible_sources?: AdoptionPreviewSource[];
-  canonical_markdown?: string;
-  proposed_markdown?: string;
-  target_title?: string;
-  manual_annotations?: ManualAnnotations;
+}
+export interface AdoptionPreviewRequest {
+  derived_artifact_id: string;
+  derived_artifact_version: number;
+  canonical_target_note_id: string;
+  expected_revision: number;
+  mode: AdoptionPreviewMode;
 }
 export interface AdoptionConfirmRequest {
   derived_artifact_id: string;
@@ -827,16 +1001,57 @@ export interface AdoptionConfirmRequest {
   canonical_target_note_id: string;
   expected_revision: number;
   confirmation_digest: string;
+  audience_diff_digest: string;
   mode: AdoptionPreviewMode;
   human_confirmed: true;
   auto_apply: false;
   modify_manual_annotations: false;
+  declassification_confirmed: boolean;
 }
 export interface AdoptionConfirmResult {
-  status?: string;
-  execution_status?: string;
-  proposal_digest?: string;
-  confirmation_digest?: string;
+  status: "committed";
+  execution_status: "committed";
+  proposal_digest: string;
+  confirmation_digest: string;
+  audience_diff_digest: string;
+  declassification_required: boolean;
+  declassification_confirmed: boolean;
+  target_note_id: string;
+  derived_artifact_id: string;
+  derived_artifact_version: number;
+  mode: AdoptionPreviewMode;
+  expected_revision: number;
+  revision: number;
+}
+export interface DerivedArtifact {
+  id: string;
+  version: number;
+  kind: string;
+  status: string;
+  rule_version: string;
+  schema_version: string;
+  payload_sha256: string;
+  payload: {
+    title: string;
+    markdown: string;
+    signals?: unknown[];
+    interpretation?: string;
+    untrusted_data?: boolean;
+    [key: string]: unknown;
+  };
+  untrusted_data?: boolean;
+  dependency_graph?: {
+    id: string;
+    version: number;
+    dependencies: { id: string; version: number }[];
+  }[];
+  sources?: {
+    note_id: string;
+    revision: number;
+    content_sha256: string;
+    projection_sha256: string;
+    sections?: unknown[];
+  }[];
 }
 export interface IssuedMcpToken {
   id: string;
@@ -872,6 +1087,63 @@ export interface WikiClient {
     path: "/settings/awareness",
     options: ClientOptions & { method: "PUT"; body: AwarenessSettingsUpdate },
   ): Promise<AwarenessSettings>;
+  (path: "/settings/voice", options?: ClientOptions & { method?: "GET" }): Promise<VoiceSettings>;
+  (
+    path: "/settings/voice",
+    options: ClientOptions & { method: "PUT"; body: VoiceSettingsUpdate },
+  ): Promise<VoiceSettings>;
+  (
+    path: `/notes/${string}/transcribe`,
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<VoiceAvailability>;
+  (
+    path: `/notes/${string}/transcribe`,
+    options: ClientOptions & { method: "POST"; body: Blob },
+  ): Promise<VoiceTranscript>;
+  (
+    path: "/settings/meetings",
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<MeetingSettings>;
+  (
+    path: "/settings/meetings",
+    options: ClientOptions & { method: "PUT"; body: MeetingSettingsUpdate },
+  ): Promise<MeetingSettings>;
+  (
+    path: `/notes/${string}/meetings/preflight`,
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<MeetingPreflight>;
+  (
+    path: `/notes/${string}/meetings`,
+    options: ClientOptions & { method: "POST"; body: MeetingCreateRequest },
+  ): Promise<MeetingRecording>;
+  (
+    path: `/meetings/${string}/parts/${string}`,
+    options: ClientOptions & { method: "PUT"; body: Blob },
+  ): Promise<MeetingPartAck>;
+  (
+    path: `/meetings/${string}`,
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<MeetingStatus>;
+  (
+    path: `/meetings/${string}`,
+    options: ClientOptions & { method: "DELETE" },
+  ): Promise<{ ok: boolean; id: string; workspace_id: string; note_id: string }>;
+  (
+    path: `/meetings/${string}/finalize`,
+    options: ClientOptions & { method: "POST"; body: { duration_ms: number } },
+  ): Promise<MeetingRecording>;
+  (
+    path: `/meetings/${string}/transcribe`,
+    options: ClientOptions & { method: "POST"; body: MeetingTranscribeRequest },
+  ): Promise<MeetingRecording>;
+  (
+    path: `/meetings/${string}/labels`,
+    options: ClientOptions & { method: "PATCH"; body: MeetingLabelsUpdate },
+  ): Promise<MeetingLabelsResult>;
+  (
+    path: `/meetings/${string}/audio`,
+    options: ClientOptions & { method: "DELETE" },
+  ): Promise<MeetingAudioDeleteResult>;
   (
     path: "/session" | "/login" | "/signup" | "/setup/bootstrap" | "/setup/owner",
     options?: ClientOptions,

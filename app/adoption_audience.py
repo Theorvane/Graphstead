@@ -753,8 +753,66 @@ def live_audience(c, workspace_id: str, focus_ids) -> dict:
     return result
 
 
+def _shared_audience_cache_allowed(c) -> bool:
+    row = c.execute(
+        '''SELECT current_setting('track_counts')='on' AS enabled,
+                  EXISTS(
+                    SELECT 1 FROM pg_stat_xact_user_tables
+                    WHERE schemaname=current_schema()
+                      AND (n_tup_ins>0 OR n_tup_upd>0 OR n_tup_del>0)
+                  ) AS changed'''
+    ).fetchone()
+    return bool(row and row['enabled'] is True and row['changed'] is not True)
+
+
+def _cached_live_audience(c, principal, workspace_id: str, focus_ids) -> dict:
+    """Reuse one committed live audience snapshot within ordinary-save checks.
+
+    Reuse only occurs in read-only transactions keyed by the global
+    access_version bumped by every policy/note trigger; cached channels with
+    expiry remain valid only until that expiry. Mutation pre/post audiences are
+    always computed freshly per transaction.
+    """
+    focus = tuple(dict.fromkeys(str(nid) for nid in focus_ids))
+    shared = _shared_audience_cache_allowed(c)
+    version_row = c.execute(
+        'SELECT version, now() AS current_time FROM access_version WHERE id=1'
+    ).fetchone()
+    version = version_row['version'] if version_row else None
+    current_time = version_row['current_time'] if version_row else None
+    cache = getattr(principal, '_graphstead_adoption_audience_cache', None) if shared else None
+    key = (str(workspace_id), version, tuple(sorted(focus)))
+    if version is not None and cache is not None and key in cache:
+        cached, valid_until = cache[key]
+        if valid_until is None or (current_time is not None and current_time < valid_until):
+            return cached
+    audience = live_audience(c, workspace_id, focus)
+    if shared and version is not None and current_time is not None:
+        expiries = []
+        cacheable = True
+        for info in audience.values():
+            for channel in (info.get('channels') or {}).values():
+                raw_expiry = channel.get('expires')
+                if raw_expiry is None:
+                    continue
+                parsed_expiry = _expiry_value(raw_expiry)
+                if parsed_expiry is None or parsed_expiry is False:
+                    cacheable = False
+                    break
+                expiries.append(parsed_expiry)
+            if not cacheable:
+                break
+        if cacheable:
+            valid_until = min(expiries) if expiries else None
+            if valid_until is None or current_time < valid_until:
+                if cache is None:
+                    cache = {}
+                    object.__setattr__(principal, '_graphstead_adoption_audience_cache', cache)
+                cache[key] = (audience, valid_until)
+    return audience
+
+
 CONTINUING_POLICY_DETAIL = 'Adopted note audience change requires explicit declassification'
-_PRE_ATTR = '_graphstead_adoption_policy_pre'
 _REDEMPTION_ATTR = '_graphstead_adoption_invite_redemption'
 
 
@@ -933,42 +991,19 @@ def _mutation_requires_policy(c):
 
 
 def capture_direct_mutation_state(scope, c):
-    """Direct service callers outside mutation() capture pre-state locally."""
-    if not _policy_connection(c):
-        return False
-    wid = str(scope.principal.workspace_id)
-    if not _receipts_exist(c, wid):
-        return False
-    receipts = _receipts_for_workspace(c, wid)
-    if not receipts:
-        return False
-    target_ids = sorted({str(row['target_note_id']) for row in receipts})
-    try:
-        setattr(c, _PRE_ATTR, {
-            'workspace_id': wid,
-            'targets': live_audience(c, wid, target_ids),
-        })
-        return True
-    except AttributeError:
-        return False
+    """Compatibility shim; managed mutations capture pre-state from committed rows."""
+    return False
 
 
 def validate_continuing_mutation(scope, c, db_factory=None):
     """Reject widening an adopted target beyond common plus confirmed additions."""
-    pre = getattr(c, _PRE_ATTR, None)
-    if hasattr(c, _PRE_ATTR):
-        try:
-            delattr(c, _PRE_ATTR)
-        except AttributeError:
-            pass
     if not _policy_connection(c):
         return
     wid = str(scope.principal.workspace_id)
-    if pre is None:
-        if not _receipts_exist(c, wid):
-            return
-        if not _mutation_requires_policy(c):
-            return
+    if not _receipts_exist(c, wid):
+        return
+    if not _mutation_requires_policy(c):
+        return
     receipts = _receipts_for_workspace(c, wid)
     if not receipts:
         return
@@ -978,14 +1013,10 @@ def validate_continuing_mutation(scope, c, db_factory=None):
         sources = _snapshot_sources(row['audience_snapshot'])
         if sources is not None:
             focus.update(sources)
-    if pre is None:
-        if db_factory is None:
-            raise HTTPException(503, 'Service temporarily unavailable')
-        with db_factory() as pre_c:
-            pre_audience = live_audience(pre_c, wid, sorted(focus))
-    else:
-        pre_audience = pre.get('targets') if isinstance(pre, dict) else {}
-        pre_audience = pre_audience if isinstance(pre_audience, dict) else {}
+    if db_factory is None:
+        raise HTTPException(503, 'Service temporarily unavailable')
+    with db_factory() as pre_c:
+        pre_audience = live_audience(pre_c, wid, sorted(focus))
     audience = live_audience(c, wid, sorted(focus))
     owners = _workspace_owner_ids(c, wid)
     redemption = getattr(c, _REDEMPTION_ATTR, {})
@@ -1140,7 +1171,7 @@ def filter_adopted_targets(c, principal, candidate_ids, action):
                 sources = _snapshot_sources(row['audience_snapshot'])
                 if sources is not None:
                     focus.update(sources)
-        audiences[wid] = live_audience(c, wid, sorted(focus))
+        audiences[wid] = _cached_live_audience(c, principal, wid, sorted(focus))
     result = []
     for target in targets:
         rows = by_target.get(target)
