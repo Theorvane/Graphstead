@@ -25,6 +25,7 @@ from . import embedding_api
 from .infra import embedding_provider as provider
 from .llm.security import SecurityError
 from . import voice_api
+from . import meetings_api
 from . import awareness_api
 from . import knowledge_service
 from . import knowledge_adoption
@@ -120,6 +121,14 @@ def voice_route(request):
         or (request.url.path.startswith('/api/notes/') and request.url.path.endswith('/transcribe'))
     )
 
+def meeting_route(request):
+    path = request.url.path
+    return (
+        path == '/api/settings/meetings'
+        or path.startswith('/api/meetings/')
+        or (path.startswith('/api/notes/') and '/meetings' in path)
+    )
+
 @app.exception_handler(RequestValidationError)
 async def invalid_request(request,error):
     # Framework errors include raw input/body by default. Never serialize or log
@@ -131,11 +140,14 @@ async def invalid_request(request,error):
     is_embedding_path = request.url.path == '/api/settings/embedding'
     is_awareness_path = request.url.path == '/api/settings/awareness'
     is_voice_path = voice_route(request)
-    if credential_route(request) or is_agent_path or is_embedding_path or is_awareness_path or is_voice_path:
+    is_meeting_path = meeting_route(request)
+    if credential_route(request) or is_agent_path or is_embedding_path or is_awareness_path or is_voice_path or is_meeting_path:
         detail = (
-            'Invalid voice request' if is_voice_path else (
-                'Invalid embedding settings request' if is_embedding_path else (
-                    'Invalid awareness settings request' if is_awareness_path else 'Invalid authentication request'
+            'Invalid meeting request' if is_meeting_path else (
+                'Invalid voice request' if is_voice_path else (
+                    'Invalid embedding settings request' if is_embedding_path else (
+                        'Invalid awareness settings request' if is_awareness_path else 'Invalid authentication request'
+                    )
                 )
             )
         )
@@ -149,10 +161,12 @@ async def bad_value(r,e):
         or r.url.path.startswith('/api/agent/sessions')
     )
     safe_msg = 'Invalid authentication request' if credential_route(r) else (
-        'Invalid voice request' if voice_route(r) else (
-            'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
-                'Invalid awareness settings request' if r.url.path == '/api/settings/awareness' else (
-                    'Invalid agent request' if is_agent_path else str(e)
+        'Invalid meeting request' if meeting_route(r) else (
+            'Invalid voice request' if voice_route(r) else (
+                'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
+                    'Invalid awareness settings request' if r.url.path == '/api/settings/awareness' else (
+                        'Invalid agent request' if is_agent_path else str(e)
+                    )
                 )
             )
         )
@@ -934,6 +948,7 @@ chat_api.register_chat_api(app,current,write_guard)
 databases_api.register_databases_api(app,current,write_guard)
 embedding_api.register_embedding_api(app,current,write_guard)
 voice_api.register_voice_api(app,current,write_guard)
+meetings_api.register_meetings_api(app,current,write_guard)
 awareness_api.register_awareness_api(app,current,write_guard,registry=awareness_runtime.registry)
 from .trash_api import register_trash_api
 register_trash_api(app,current,write_guard)

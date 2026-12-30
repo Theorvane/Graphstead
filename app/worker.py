@@ -1,5 +1,6 @@
 """Single durable latest-state consumer; external projections are retryable."""
 import random
+import threading
 import time
 import uuid
 from neo4j import unit_of_work
@@ -12,6 +13,7 @@ from .domain.knowledge import identity, embedding_key, retry_delay, MAX_ATTEMPTS
 from . import index_generations as generations
 from .infra.embedding_runtime import batch_size
 from .infra import embedding_provider as provider
+from . import meetings_api
 
 EXTERNAL_JOB_LEASE_SECONDS = max(30, int(provider.TOTAL_TIMEOUT * 6))
 
@@ -467,12 +469,25 @@ def _external_tick():
         return holder.get('note_id') is not None
 
 
+def _meeting_loop(step):
+    # Dedicated consumers keep SQL expiry independent of both remote services.
+    while True:
+        try:
+            if step is None:
+                if not meetings_api.meeting_worker_tick(cleanup=False):
+                    time.sleep(1)
+            else:
+                step(limit=25)
+                time.sleep(10)
+        except Exception:
+            time.sleep(3)
+
+
 def tick():
-    if _has_external_candidate():
-        handled = _external_tick()
-        if handled:
-            return True
+    if _has_external_candidate() and _external_tick():
+        return True
     return _local_tick()
+
 
 if __name__ == '__main__':
     while True:
@@ -481,6 +496,8 @@ if __name__ == '__main__':
             break
         except Exception:
             time.sleep(5)
+    for step in (meetings_api.expire_meetings, meetings_api.delete_meeting_objects, None):
+        threading.Thread(target=_meeting_loop, args=(step,), daemon=True).start()
     while True:
         try:
             if not tick():
