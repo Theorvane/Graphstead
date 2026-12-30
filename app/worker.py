@@ -12,6 +12,7 @@ from .domain.knowledge import identity, embedding_key, retry_delay, MAX_ATTEMPTS
 from . import index_generations as generations
 from .infra.embedding_runtime import batch_size
 from .infra import embedding_provider as provider
+from . import meetings_api
 
 EXTERNAL_JOB_LEASE_SECONDS = max(30, int(provider.TOTAL_TIMEOUT * 6))
 
@@ -468,11 +469,20 @@ def _external_tick():
 
 
 def tick():
+    # One bounded meeting lane step; when no meeting work is due this does not
+    # alter normal indexing claims or order.
+    try:
+        meeting_handled = meetings_api.meeting_worker_tick()
+    except Exception:
+        meeting_handled = False
     if _has_external_candidate():
         handled = _external_tick()
         if handled:
             return True
-    return _local_tick()
+        return _local_tick() or bool(meeting_handled)
+    if _local_tick():
+        return True
+    return bool(meeting_handled)
 
 if __name__ == '__main__':
     while True:
