@@ -1,0 +1,2908 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { en } from "../frontend/presentation/i18n/locales/en.ts";
+import { ko } from "../frontend/presentation/i18n/locales/ko.ts";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const { chromium } = createRequire(import.meta.url)("playwright-core");
+const dist = process.argv[2] || "frontend/dist";
+const LOCALES = { en, ko };
+
+const meetingSource = readFileSync(
+  new URL("../frontend/presentation/meeting-recording.tsx", import.meta.url),
+  "utf8",
+);
+assert.equal(
+  meetingSource.includes("dangerouslySetInnerHTML"),
+  false,
+  "meeting UI must render untrusted text through React",
+);
+const cssSource = readFileSync(
+  new URL("../app/static/workspace-shell.css", import.meta.url),
+  "utf8",
+);
+const meetingCss = cssSource.slice(cssSource.indexOf("/* Unified voice and meeting audio */"));
+assert.ok(meetingCss.length > 0, "meeting CSS section exists");
+assert.equal(/#[0-9a-fA-F]{3,8}\b/.test(meetingCss), false, "meeting CSS uses design tokens");
+assert.equal(
+  en.meeting.consentStep1,
+  "Everyone must agree to recording and speaker labeling. Audio uploads to this workspace as you record. Confirm everyone agreed.",
+);
+assert.ok(
+  ko.meeting.consentStep1.length > 0 && ko.meeting.consentStep1 !== en.meeting.consentStep1,
+);
+
+const WID = "00000000-0000-4000-8000-0000000000a1";
+const WID2 = "00000000-0000-4000-8000-0000000000a2";
+const NOTE_A = "a";
+const NOTE_B = "b";
+const SECRET_VOICE = "synthetic-voice-secret-key";
+const SECRET_MEETING = "synthetic-meeting-secret-key";
+const SECRET_MEETING_2 = "synthetic-meeting-secret-key-two";
+
+function sha256(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function voiceDefaults() {
+  return {
+    enabled: false,
+    base_url: "",
+    model: "",
+    language: "auto",
+    api_key_present: false,
+    api_key_version: null,
+    api_key_readable: false,
+    needs_rotation: false,
+  };
+}
+
+function meetingSettingsDefault(ready = false, wid = WID) {
+  return {
+    enabled: ready,
+    provider: "deepgram_nova3_ko",
+    language: "ko",
+    config_version: ready ? 4 : 1,
+    api_key_present: ready,
+    api_key_version: ready ? 2 : null,
+    api_key_readable: ready,
+    needs_rotation: false,
+  };
+}
+
+function makeGate() {
+  let release;
+  const promise = new Promise((resolve) => {
+    release = resolve;
+  });
+  return { promise, release, arrived: false };
+}
+
+function createHarness(options = {}) {
+  const ready = options.meetingReady !== false;
+  const setting = meetingSettingsDefault(ready);
+  const initialBodyA =
+    "\ufeff# Synthetic page A\r\n\r\nFirst paragraph ✅\r\n\r\nSecond paragraph\r\n";
+  const initialBodyB = "\ufeff# Synthetic page B\r\n\r\nAnother body\r\n";
+  const h = {
+    options,
+    wid: WID,
+    wid2: WID2,
+    role: options.role || "owner",
+    notes: new Map([
+      [
+        NOTE_A,
+        {
+          id: NOTE_A,
+          workspace_id: WID,
+          title: "Synthetic page A",
+          body: initialBodyA,
+          rev: 2,
+          indexed: 2,
+          updated: "2026-01-01T00:00:00Z",
+          parent_id: null,
+        },
+      ],
+      [
+        NOTE_B,
+        {
+          id: NOTE_B,
+          workspace_id: WID,
+          title: "Synthetic page B",
+          body: initialBodyB,
+          rev: 1,
+          indexed: 1,
+          updated: "2026-01-01T00:00:00Z",
+          parent_id: null,
+        },
+      ],
+    ]),
+    noteWrite: new Map([
+      [NOTE_A, true],
+      [NOTE_B, true],
+    ]),
+    collaborative: new Set(options.collaborative ? [NOTE_A] : []),
+    noteShares: options.noteShares || [],
+    noteLinks: options.noteLinks || [],
+    workspaceLinks: options.workspaceLinks || [],
+    sharesInvalid: false,
+    voiceSettings: new Map([
+      [
+        WID,
+        options.voiceReady
+          ? {
+              ...voiceDefaults(),
+              enabled: true,
+              base_url: "https://api.invalid/v1",
+              model: "whisper-1",
+              language: "en",
+              api_key_present: true,
+              api_key_version: 1,
+              api_key_readable: true,
+            }
+          : voiceDefaults(),
+      ],
+      [WID2, voiceDefaults()],
+    ]),
+    meetingSettings: new Map([
+      [WID, { ...setting }],
+      [WID2, meetingSettingsDefault(false, WID2)],
+    ]),
+    settingsMeetingsGetGate: null,
+    settingsMeetingsPutGate: null,
+    settingsMeetingsGetError: null,
+    settingsMeetingsPutError: null,
+    settingsMeetingsPutStarted: false,
+    preflightMode: options.preflightMode || "normal",
+    preflightOverrides: options.preflightOverrides || {},
+    preflightGate: null,
+    preflightCount: 0,
+    createGate: null,
+    createError: null,
+    createTruncated: false,
+    partFailures: options.partFailures ? [...options.partFailures] : [],
+    partGate: null,
+    partTruncatedOrdinal: null,
+    finalizeError: null,
+    transcribeError: null,
+    transcribeTruncated: false,
+    pollStates: options.pollStates ? [...options.pollStates] : ["ready"],
+    transcriptSegments: options.transcriptSegments || [
+      { speaker_id: "0", start_ms: 5000, end_ms: 8000, text: "회의 시작하겠습니다." },
+      { speaker_id: "1", start_ms: 314000, end_ms: 317000, text: "Next agenda item." },
+    ],
+    speakerLabels: options.speakerLabels || { 0: "Speaker 1", 1: "Speaker 2" },
+    failureCode: options.failureCode || "provider_rejected",
+    cancelCode: options.cancelCode || "configuration_changed",
+    externalLabelBump: false,
+    labelError: null,
+    adoptionTruncated: Boolean(options.adoptionTruncated),
+    adoptionTruncatedSkipCreate: Boolean(options.adoptionTruncatedSkipCreate),
+    adoptionTruncatedSkipCommit: Boolean(options.adoptionTruncatedSkipCommit),
+    adoptionError: null,
+    noteGate: null,
+    nextNoteGetError: null,
+    recordings: new Map(),
+    nextMeetingId: 1,
+    nextNoteId: 100,
+    requests: {
+      settingsMeetingsGet: [],
+      settingsMeetingsPut: [],
+      settingsVoicePut: [],
+      voicePreflightGet: [],
+      meetingPreflightGet: [],
+      createMeeting: [],
+      partPut: [],
+      meetingStatusGet: [],
+      finalize: [],
+      transcribe: [],
+      labels: [],
+      deleteAudio: [],
+      deleteMeeting: [],
+      noteGet: [],
+      notePut: [],
+      notePost: [],
+      permissionsGet: [],
+      sharesGet: [],
+      shareLinksGet: [],
+      workspaceShareLinksGet: [],
+      versionsGet: [],
+    },
+    polls: null,
+  };
+  return h;
+}
+
+function recordingPublic(rec) {
+  return {
+    id: rec.id,
+    note_id: rec.note_id,
+    state: rec.state,
+    format: rec.format,
+    diarize: rec.diarize,
+    total_bytes: rec.total_bytes,
+    duration_ms: rec.duration_ms,
+    revision: rec.revision,
+    config_version: rec.config_version,
+    consent_version: rec.consent_version,
+    manifest_sha256: rec.manifest_sha256,
+    expires_at: rec.expires_at,
+    draft_expires_at: rec.draft_expires_at,
+    error_code: rec.error_code,
+    audio_present: rec.audio_present,
+  };
+}
+
+function rangesOf(ordinals) {
+  const ranges = [];
+  for (const ordinal of [...ordinals].sort((a, b) => a - b)) {
+    if (ranges.length && ordinal === ranges[ranges.length - 1][1] + 1) {
+      ranges[ranges.length - 1][1] = ordinal;
+    } else {
+      ranges.push([ordinal, ordinal]);
+    }
+  }
+  return ranges;
+}
+
+function meetingStatus(rec) {
+  const ordinals = [...rec.acked.keys()].sort((a, b) => a - b);
+  return {
+    ...recordingPublic(rec),
+    acknowledged_parts: ordinals,
+    acknowledged_ranges: rangesOf(ordinals),
+    transcript:
+      rec.state === "ready" && rec.transcript
+        ? {
+            segments: rec.transcript.segments,
+            speaker_labels: rec.transcript.speaker_labels,
+            draft_expires_at: rec.transcript.draft_expires_at,
+          }
+        : null,
+  };
+}
+
+function currentWorkspace(req, h) {
+  const header = req.headers()["x-workspace-id"];
+  return typeof header === "string" && header ? header : h.wid;
+}
+
+function noteSummary(note) {
+  return {
+    id: note.id,
+    workspace_id: note.workspace_id,
+    title: note.title,
+    rev: note.rev,
+    indexed: note.indexed,
+    updated: note.updated,
+    parent_id: note.parent_id ?? null,
+    restricted: false,
+    icon: "",
+    cover: "",
+    notebook: "Pages",
+  };
+}
+
+function futureIso(hours) {
+  return new Date(Date.now() + hours * 3600 * 1000).toISOString();
+}
+
+function preflightPayload(h, wid) {
+  const setting = h.meetingSettings.get(wid) || meetingSettingsDefault(false, wid);
+  const enabled = Boolean(setting.enabled);
+  const ready = Boolean(
+    setting.enabled &&
+      setting.api_key_present &&
+      setting.api_key_readable &&
+      setting.config_version,
+  );
+  return {
+    enabled,
+    ready,
+    config_version: setting.config_version ?? null,
+    provider: "deepgram_nova3_ko",
+    language: "ko",
+    recipient: "api.deepgram.com",
+    supports_diarization: true,
+    diarization_default: true,
+    formats: ["mp4", "ogg", "wav", "webm"],
+    max_duration_ms: 120 * 60 * 1000,
+    max_bytes: 40 * 1024 * 1024,
+    max_part_bytes: 1024 * 1024,
+    max_parts: 8192,
+    limits: {
+      max_bytes: 40 * 1024 * 1024,
+      max_duration_ms: 120 * 60 * 1000,
+      part_max_bytes: 1024 * 1024,
+      max_parts: 8192,
+    },
+    retention: "delete_on_commit",
+    audio_expiry_hours: 24,
+    draft_expiry_days: 7,
+    consent_version: 1,
+    note_id: NOTE_A,
+    ...h.preflightOverrides,
+  };
+}
+
+async function attachRoutes(page, h) {
+  await page.route("**/*", async (route) => {
+    const req = route.request();
+    const url = new URL(req.url());
+    const path = url.pathname;
+    const api = path.startsWith("/api") ? path.slice(4) : path;
+    const method = req.method();
+    if (path === "/") return route.fulfill({ path: "app/static/index.html" });
+    if (path.startsWith("/static/")) {
+      const file = join(dist, basename(path));
+      return route.fulfill({
+        existsSync: existsSync(file),
+        path: existsSync(file) ? file : join("app", path),
+      });
+    }
+    if (path.startsWith("/src/") || path.startsWith("/assets/")) {
+      return route.fulfill({ path: "app/static/index.html" });
+    }
+    const headers = req.headers();
+    const wid = currentWorkspace(req, h);
+    const json = (status, payload) =>
+      route.fulfill({
+        status,
+        contentType: "application/json; charset=utf-8",
+        body: JSON.stringify(payload),
+      });
+
+    if (api === "/session") {
+      return json(200, {
+        csrf: "synthetic-csrf",
+        workspace_id: h.wid,
+        role: h.role,
+        user: {
+          id: h.role === "owner" ? "owner" : "editor",
+          username: h.role === "owner" ? "owner@example.invalid" : "editor@example.invalid",
+          display_name: h.role === "owner" ? "Owner" : "Editor",
+          is_admin: h.role === "owner",
+        },
+      });
+    }
+    if (api === "/workspaces") {
+      return json(200, [
+        { id: h.wid, name: "Alpha workspace", role: h.role },
+        { id: h.wid2, name: "Beta workspace", role: "owner" },
+      ]);
+    }
+    if (api === "/shared-notes") return json(200, []);
+    if (api === "/plugins/installed") return json(200, []);
+    if (api === "/setup/status") return json(200, { enabled: false, signup_enabled: false });
+    if (api === "/organization/settings") return json(200, { enabled: false, rev: 1 });
+    if (api === "/jev/settings")
+      return json(200, { enabled: false, configured: false, sources: [] });
+    if (api === "/workspace/me/navigation") {
+      return json(200, {
+        rev: 0,
+        updated_at: null,
+        pinned_note_ids: [],
+        recent_note_ids: [],
+        recent_enabled: true,
+        section_order: ["favorites", "recent", "shared", "databases", "pages"],
+        section_hidden: [],
+        section_collapsed: [],
+        landing_note_id: null,
+      });
+    }
+    if (api === "/agent/settings") {
+      return json(200, {
+        enabled: false,
+        provider_id: null,
+        config_id: null,
+        base_url: "",
+        model: "",
+        has_api_key: false,
+        reasoning_effort: null,
+        providers: [],
+      });
+    }
+    if (api === "/agent/models") return json(200, { config_id: null, groups: [] });
+    if (api === "/agent/desktop-status") {
+      return json(200, { running: true, connected: false, pending: false });
+    }
+    if (api === "/settings/awareness" && method === "GET") {
+      return json(200, { opt_out: false, deployment_enabled: false, scope: "editors_only" });
+    }
+    if (api === "/databases") return json(200, []);
+    if (api === "/status") {
+      return json(200, {
+        total: 2,
+        indexed: 2,
+        jobs: [],
+        embedding: "Local MiniLM",
+        revision: "test-rev",
+      });
+    }
+    if (api === "/graph") {
+      const list = [...h.notes.values()].filter((n) => n.workspace_id === wid);
+      return json(200, { nodes: list.map((n) => ({ id: n.id, title: n.title })), edges: [] });
+    }
+    if (api.startsWith("/backlinks/")) return json(200, []);
+    if (api === "/preview-blocks" && method === "POST") {
+      const body = req.postDataJSON();
+      return json(200, { html: (body.blocks || []).map(() => "<p>preview</p>") });
+    }
+
+    if (api === "/settings/voice" && method === "GET") {
+      if (h.role !== "owner") return json(403, { detail: "forbidden" });
+      return json(200, h.voiceSettings.get(wid) || voiceDefaults());
+    }
+    if (api === "/settings/voice" && method === "PUT") {
+      if (h.role !== "owner") return json(403, { detail: "forbidden" });
+      const body = req.postDataJSON();
+      h.requests.settingsVoicePut.push({ wid, body });
+      const current = h.voiceSettings.get(wid) || voiceDefaults();
+      let next = { ...current };
+      if (body.clear_api_key) {
+        next = voiceDefaults();
+      } else {
+        next = {
+          ...current,
+          enabled: Boolean(body.enabled),
+          base_url: body.base_url || current.base_url,
+          model: body.model || current.model,
+          language: body.language || current.language,
+          api_key_present: Boolean(body.api_key) || current.api_key_present,
+          api_key_version: body.api_key
+            ? (current.api_key_version || 0) + 1
+            : current.api_key_version,
+          api_key_readable: true,
+        };
+      }
+      h.voiceSettings.set(wid, next);
+      return json(200, next);
+    }
+
+    if (api === "/settings/meetings" && method === "GET") {
+      h.requests.settingsMeetingsGet.push({ wid });
+      if (h.role !== "owner") return json(403, { detail: "forbidden" });
+      if (h.settingsMeetingsGetGate) {
+        const gate = h.settingsMeetingsGetGate;
+        h.settingsMeetingsGetGate = null;
+        gate.arrived = true;
+        await gate.promise;
+      }
+      if (h.settingsMeetingsGetError) {
+        const failure = h.settingsMeetingsGetError;
+        h.settingsMeetingsGetError = null;
+        return json(failure.status, { detail: failure.detail });
+      }
+      return json(200, h.meetingSettings.get(wid) || meetingSettingsDefault(false, wid));
+    }
+    if (api === "/settings/meetings" && method === "PUT") {
+      if (h.role !== "owner") return json(403, { detail: "forbidden" });
+      const body = req.postDataJSON();
+      h.requests.settingsMeetingsPut.push({ wid, body });
+      h.settingsMeetingsPutStarted = true;
+      if (h.settingsMeetingsPutGate) {
+        const gate = h.settingsMeetingsPutGate;
+        h.settingsMeetingsPutGate = null;
+        gate.arrived = true;
+        await gate.promise;
+      }
+      if (h.settingsMeetingsPutError) {
+        const failure = h.settingsMeetingsPutError;
+        h.settingsMeetingsPutError = null;
+        return json(failure.status, { detail: failure.detail });
+      }
+      const allowed = new Set(["enabled", "api_key", "clear_api_key"]);
+      if (
+        !body ||
+        typeof body !== "object" ||
+        !("enabled" in body) ||
+        Object.keys(body).some((key) => !allowed.has(key)) ||
+        typeof body.enabled !== "boolean"
+      ) {
+        return json(400, { detail: "meeting_configuration_invalid" });
+      }
+      const clear = body.clear_api_key === true;
+      if (clear && body.api_key !== undefined) {
+        return json(400, { detail: "meeting_configuration_invalid" });
+      }
+      if (body.api_key !== undefined) {
+        if (
+          typeof body.api_key !== "string" ||
+          !body.api_key.length ||
+          body.api_key.length > 512 ||
+          !/^[!-~]{1,512}$/.test(body.api_key)
+        ) {
+          return json(400, { detail: "meeting_api_key_invalid" });
+        }
+      }
+      const current = h.meetingSettings.get(wid) || meetingSettingsDefault(false, wid);
+      if (clear) {
+        if (body.enabled) return json(400, { detail: "meeting_api_key_required" });
+        const next = {
+          ...current,
+          enabled: false,
+          config_version: (current.config_version || 0) + 1,
+          api_key_present: false,
+          api_key_version: null,
+          api_key_readable: false,
+          needs_rotation: false,
+        };
+        h.meetingSettings.set(wid, next);
+        return json(200, next);
+      }
+      if (body.api_key !== undefined) {
+        const next = {
+          ...current,
+          enabled: body.enabled,
+          config_version: (current.config_version || 0) + 1,
+          api_key_present: true,
+          api_key_version: (current.api_key_version || 0) + 1,
+          api_key_readable: true,
+          needs_rotation: false,
+        };
+        h.meetingSettings.set(wid, next);
+        return json(200, next);
+      }
+      if (body.enabled && (!current.api_key_present || !current.api_key_readable)) {
+        return json(400, {
+          detail: current.api_key_present
+            ? "llm_credential_unreadable"
+            : "meeting_api_key_required",
+        });
+      }
+      const next = {
+        ...current,
+        enabled: body.enabled,
+        config_version: (current.config_version || 0) + 1,
+      };
+      h.meetingSettings.set(wid, next);
+      return json(200, next);
+    }
+
+    const voicePrefight = api.match(/^\/notes\/([^/]+)\/transcribe$/);
+    if (voicePrefight && method === "GET") {
+      const noteId = decodeURIComponent(voicePrefight[1]);
+      h.requests.voicePreflightGet.push({ noteId, wid });
+      const setting = h.voiceSettings.get(wid) || voiceDefaults();
+      const ready = Boolean(
+        setting.enabled &&
+          setting.base_url &&
+          setting.model &&
+          setting.api_key_present &&
+          setting.api_key_readable,
+      );
+      return json(200, {
+        enabled: Boolean(setting.enabled),
+        ready,
+        config_version: setting.api_key_version ? `v-${setting.api_key_version}` : null,
+      });
+    }
+
+    const meetingPreflight = api.match(/^\/notes\/([^/]+)\/meetings\/preflight$/);
+    if (meetingPreflight && method === "GET") {
+      const noteId = decodeURIComponent(meetingPreflight[1]);
+      h.requests.meetingPreflightGet.push({ noteId, wid });
+      h.preflightCount += 1;
+      if (h.preflightGate) {
+        const gate = h.preflightGate;
+        h.preflightGate = null;
+        gate.arrived = true;
+        await gate.promise;
+      }
+      if (h.preflightMode === "404") return json(404, { detail: "meetings_disabled" });
+      if (h.preflightMode === "error") return json(503, { detail: "meeting_storage_failed" });
+      if (h.preflightMode === "collaborative" || h.collaborative.has(noteId)) {
+        return json(409, { detail: "collaboration_required" });
+      }
+      const note = h.notes.get(noteId);
+      if (!note || note.workspace_id !== wid) {
+        return json(404, { detail: "Note not found or outside permitted scope" });
+      }
+      const payload = { ...preflightPayload(h, wid), note_id: noteId };
+      if (h.preflightMode === "disabled") {
+        return json(200, { ...payload, enabled: false, ready: false });
+      }
+      if (h.preflightMode === "unconfigured") {
+        return json(200, { ...payload, enabled: true, ready: false });
+      }
+      return json(200, payload);
+    }
+
+    const createMeeting = api.match(/^\/notes\/([^/]+)\/meetings$/);
+    if (createMeeting && method === "POST") {
+      const noteId = decodeURIComponent(createMeeting[1]);
+      const body = req.postDataJSON();
+      h.requests.createMeeting.push({
+        noteId,
+        wid,
+        body,
+        idempotencyHeader: headers["idempotency-key"] || "",
+      });
+      if (h.createGate) {
+        const gate = h.createGate;
+        h.createGate = null;
+        gate.arrived = true;
+        await gate.promise;
+      }
+      if (h.createError) {
+        const failure = h.createError;
+        h.createError = null;
+        return json(failure.status, { detail: failure.detail });
+      }
+      if (h.preflightMode === "404") return json(404, { detail: "meetings_disabled" });
+      if (h.collaborative.has(noteId)) return json(409, { detail: "collaboration_required" });
+      const setting = h.meetingSettings.get(wid) || meetingSettingsDefault(false, wid);
+      if (!setting.enabled) return json(409, { detail: "meetings_disabled" });
+      if (!setting.api_key_present || !setting.api_key_readable) {
+        return json(409, { detail: "meetings_unconfigured" });
+      }
+      if (!body || body.participant_consent !== true) {
+        return json(403, { detail: "meeting_consent_required" });
+      }
+      if (!["webm", "ogg", "mp4", "wav"].includes(body.format)) {
+        return json(400, { detail: "meeting_format_invalid" });
+      }
+      if (typeof body.diarize !== "boolean") {
+        return json(400, { detail: "meeting_request_invalid" });
+      }
+      const id =
+        h.options.fixedMeetingId ||
+        `00000000-0000-4000-8000-${String(h.nextMeetingId++).padStart(12, "0")}`;
+      const rec = {
+        id,
+        note_id: noteId,
+        state: "uploading",
+        format: body.format,
+        diarize: body.diarize,
+        total_bytes: 0,
+        duration_ms: 0,
+        revision: 1,
+        config_version: setting.config_version || 1,
+        consent_version: 1,
+        manifest_sha256: "",
+        expires_at: futureIso(24),
+        draft_expires_at: futureIso(24 * 7),
+        error_code: null,
+        audio_present: true,
+        acked: new Map(),
+        nextOrdinal: 0,
+        transcript: null,
+        pollQueue: null,
+      };
+      h.recordings.set(id, rec);
+      if (h.createTruncated) {
+        return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+      }
+      return json(200, recordingPublic(rec));
+    }
+
+    const partMatch = api.match(/^\/meetings\/([^/]+)\/parts\/([^/]+)$/);
+    if (partMatch && method === "PUT") {
+      const id = decodeURIComponent(partMatch[1]);
+      const ordinal = Number(partMatch[2]);
+      const buffer = req.postDataBuffer();
+      const bytes = buffer ? buffer.length : 0;
+      const entry = {
+        id,
+        ordinal,
+        bytes,
+        sha256: sha256(buffer || Buffer.alloc(0)),
+        headers,
+        buffer: buffer ? Buffer.from(buffer) : Buffer.alloc(0),
+        attempt: h.requests.partPut.filter((item) => item.ordinal === ordinal).length + 1,
+      };
+      h.requests.partPut.push(entry);
+      if (h.partGate && h.partGate.ordinal === ordinal) {
+        const gate = h.partGate;
+        h.partGate = null;
+        gate.arrived = true;
+        await gate.promise;
+      }
+      const failure = h.partFailures.find((item) => item.ordinal === ordinal && item.times > 0);
+      if (failure) {
+        failure.times -= 1;
+        return json(failure.status, { detail: failure.detail || "meeting_storage_failed" });
+      }
+      const rec = h.recordings.get(id);
+      if (!rec) return json(404, { detail: "Meeting not found or outside permitted scope" });
+      if (rec.state !== "uploading") return json(409, { detail: "meeting_not_uploading" });
+      if (!bytes) return json(400, { detail: "meeting_part_invalid" });
+      if (bytes > 1024 * 1024) return json(413, { detail: "meeting_part_too_large" });
+      const existing = rec.acked.get(ordinal);
+      if (existing) {
+        if (existing.sha256 === entry.sha256 && existing.bytes === bytes) {
+          return json(200, {
+            ordinal,
+            bytes,
+            sha256: entry.sha256,
+            acknowledged: true,
+            duplicate: true,
+          });
+        }
+        return json(409, { detail: "meeting_part_conflict" });
+      }
+      if (ordinal !== rec.nextOrdinal) return json(409, { detail: "meeting_parts_incomplete" });
+      rec.acked.set(ordinal, { bytes, sha256: entry.sha256 });
+      rec.nextOrdinal += 1;
+      rec.total_bytes += bytes;
+      if (h.partTruncatedOrdinal === ordinal) {
+        h.partTruncatedOrdinal = null;
+        return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+      }
+      return json(200, {
+        ordinal,
+        bytes,
+        sha256: entry.sha256,
+        acknowledged: true,
+        duplicate: false,
+      });
+    }
+
+    const finalizeMatch = api.match(/^\/meetings\/([^/]+)\/finalize$/);
+    if (finalizeMatch && method === "POST") {
+      const id = decodeURIComponent(finalizeMatch[1]);
+      const body = req.postDataJSON();
+      h.requests.finalize.push({
+        id,
+        body,
+        durationHeader: headers["x-meeting-duration-ms"] || "",
+      });
+      if (h.finalizeError) {
+        const failure = h.finalizeError;
+        h.finalizeError = null;
+        return json(failure.status, { detail: failure.detail });
+      }
+      const rec = h.recordings.get(id);
+      if (!rec) return json(404, { detail: "Meeting not found or outside permitted scope" });
+      if (!["uploading", "sealed"].includes(rec.state)) {
+        return json(409, { detail: "meeting_not_uploading" });
+      }
+      if (!rec.acked.size || rec.acked.size !== rec.nextOrdinal) {
+        return json(409, { detail: "meeting_parts_incomplete" });
+      }
+      if (
+        !body ||
+        typeof body.duration_ms !== "number" ||
+        body.duration_ms < 1 ||
+        body.duration_ms > 120 * 60 * 1000
+      ) {
+        return json(400, { detail: "meeting_duration_invalid" });
+      }
+      const hasher = createHash("sha256");
+      let total = 0;
+      for (const [ordinal, part] of [...rec.acked.entries()].sort((a, b) => a[0] - b[0])) {
+        hasher.update(`${ordinal}:${part.bytes}:${part.sha256}\n`);
+        total += part.bytes;
+      }
+      rec.manifest_sha256 = hasher.digest("hex");
+      rec.total_bytes = total;
+      rec.duration_ms = body.duration_ms;
+      rec.state = "sealed";
+      rec.revision += 1;
+      return json(200, recordingPublic(rec));
+    }
+
+    const transcribeMatch = api.match(/^\/meetings\/([^/]+)\/transcribe$/);
+    if (transcribeMatch && method === "POST") {
+      const id = decodeURIComponent(transcribeMatch[1]);
+      const body = req.postDataJSON();
+      h.requests.transcribe.push({ id, body });
+      if (h.transcribeError) {
+        const failure = h.transcribeError;
+        h.transcribeError = null;
+        return json(failure.status, { detail: failure.detail });
+      }
+      if (!body || body.provider_consent !== true) {
+        return json(403, { detail: "meeting_provider_consent_required" });
+      }
+      const rec = h.recordings.get(id);
+      if (!rec) return json(404, { detail: "Meeting not found or outside permitted scope" });
+      if (rec.state === "outcome_unknown") {
+        if (body.retry_uncertain !== true) {
+          return json(409, { detail: "meeting_retry_confirmation_required" });
+        }
+      } else if (rec.state !== "sealed") {
+        return json(409, { detail: "meeting_not_sealed" });
+      }
+      if (
+        body.manifest_sha256 !== rec.manifest_sha256 ||
+        body.config_version !== rec.config_version
+      ) {
+        return json(409, { detail: "meeting_manifest_mismatch" });
+      }
+      if (h.transcribeTruncated) {
+        rec.state = "queued";
+        rec.revision += 1;
+        rec.pollQueue = [...h.pollStates];
+        return route.fulfill({ status: 202, contentType: "application/json", body: "{" });
+      }
+      rec.state = "queued";
+      rec.revision += 1;
+      rec.pollQueue = [...h.pollStates];
+      return json(202, recordingPublic(rec));
+    }
+
+    const labelsMatch = api.match(/^\/meetings\/([^/]+)\/labels$/);
+    if (labelsMatch && method === "PATCH") {
+      const id = decodeURIComponent(labelsMatch[1]);
+      const body = req.postDataJSON();
+      h.requests.labels.push({ id, body });
+      if (h.labelError) {
+        const failure = h.labelError;
+        h.labelError = null;
+        return json(failure.status, { detail: failure.detail });
+      }
+      const rec = h.recordings.get(id);
+      if (!rec) return json(404, { detail: "Meeting not found or outside permitted scope" });
+      if (rec.state !== "ready") return json(409, { detail: "meeting_not_ready" });
+      if (h.externalLabelBump) {
+        h.externalLabelBump = false;
+        rec.revision += 1;
+        if (rec.transcript) rec.transcript.speaker_labels["0"] = "Remote speaker";
+        return json(409, { detail: "meeting_revision_conflict" });
+      }
+      if (!body || body.revision !== rec.revision) {
+        return json(409, { detail: "meeting_revision_conflict" });
+      }
+      if (
+        !body.labels ||
+        typeof body.labels !== "object" ||
+        !Object.keys(body.labels).length ||
+        Object.keys(body.labels).length > 64
+      ) {
+        return json(400, { detail: "meeting_label_invalid" });
+      }
+      for (const [key, value] of Object.entries(body.labels)) {
+        if (
+          !/^[A-Za-z0-9_-]{1,32}$/.test(key) ||
+          typeof value !== "string" ||
+          value.length < 1 ||
+          value.length > 80 ||
+          value !== value.trim() ||
+          /[<>]/.test(value) ||
+          /[\u0000-\u001f\u007f]/.test(value)
+        ) {
+          return json(400, { detail: "meeting_label_invalid" });
+        }
+      }
+      rec.transcript.speaker_labels = {
+        ...rec.transcript.speaker_labels,
+        ...body.labels,
+      };
+      rec.revision += 1;
+      return json(200, {
+        id,
+        revision: rec.revision,
+        speaker_labels: rec.transcript.speaker_labels,
+      });
+    }
+
+    const audioDeleteMatch = api.match(/^\/meetings\/([^/]+)\/audio$/);
+    if (audioDeleteMatch && method === "DELETE") {
+      const id = decodeURIComponent(audioDeleteMatch[1]);
+      h.requests.deleteAudio.push({ id });
+      const rec = h.recordings.get(id);
+      if (!rec) return json(404, { detail: "Meeting not found or outside permitted scope" });
+      rec.audio_present = false;
+      rec.error_code = "audio_deleted";
+      rec.acked.clear();
+      if (rec.state === "ready" || rec.state === "expired") {
+        // preserve ready/expired
+      } else {
+        rec.state = "cancelled";
+      }
+      rec.revision += 1;
+      return json(200, {
+        ok: true,
+        id,
+        state: rec.state,
+        audio_deleted: true,
+        audio_present: false,
+      });
+    }
+
+    const statusMatch = api.match(/^\/meetings\/([^/]+)$/);
+    if (statusMatch && method === "GET") {
+      const id = decodeURIComponent(statusMatch[1]);
+      h.requests.meetingStatusGet.push({ id });
+      const rec = h.recordings.get(id);
+      if (!rec) return json(404, { detail: "Meeting not found or outside permitted scope" });
+      if (rec.pollQueue && rec.pollQueue.length) {
+        const next = rec.pollQueue.shift();
+        rec.state = next;
+        if (next === "ready") {
+          rec.transcript = {
+            segments: h.transcriptSegments,
+            speaker_labels: { ...h.speakerLabels },
+            draft_expires_at: futureIso(24 * 7),
+          };
+          rec.revision += 1;
+        } else if (next === "failed") {
+          rec.error_code = h.failureCode;
+          rec.audio_present = false;
+        } else if (next === "cancelled") {
+          rec.error_code = h.cancelCode;
+          rec.audio_present = false;
+        } else if (next === "expired") {
+          rec.error_code = "audio_expired";
+          rec.audio_present = false;
+        } else if (next === "outcome_unknown") {
+          rec.error_code = "delivery_unknown";
+        } else if (next === "processing") {
+          rec.error_code = null;
+        }
+      }
+      return json(200, meetingStatus(rec));
+    }
+    if (statusMatch && method === "DELETE") {
+      const id = decodeURIComponent(statusMatch[1]);
+      h.requests.deleteMeeting.push({ id });
+      if (!h.recordings.has(id)) {
+        return json(404, { detail: "Meeting not found or outside permitted scope" });
+      }
+      h.recordings.delete(id);
+      return json(200, { ok: true, id });
+    }
+
+    if (api === "/workspace/share-links" && method === "GET") {
+      h.requests.workspaceShareLinksGet.push({ wid });
+      if (h.sharesInvalid) return json(500, { detail: "failed" });
+      return json(200, h.workspaceLinks);
+    }
+    if (api === "/notes" && method === "GET") {
+      const list = [...h.notes.values()]
+        .filter((note) => note.workspace_id === wid)
+        .map(noteSummary);
+      return json(200, list);
+    }
+    if (api === "/notes" && method === "POST") {
+      const body = req.postDataJSON();
+      const isAdoption = Boolean(headers["x-meeting-adoption"]);
+      h.requests.notePost.push({ wid, body, adoption: isAdoption });
+      if (isAdoption && h.adoptionError) {
+        const failure = h.adoptionError;
+        h.adoptionError = null;
+        return json(failure.status, { detail: failure.detail });
+      }
+      if (isAdoption && h.adoptionTruncated) {
+        if (!h.adoptionTruncatedSkipCreate) {
+          const skippedId = `new-note-${h.nextNoteId++}`;
+          h.notes.set(skippedId, {
+            id: skippedId,
+            workspace_id: wid,
+            title: body.title || "Untitled",
+            body: body.body || "",
+            rev: 1,
+            indexed: 1,
+            updated: new Date().toISOString(),
+            parent_id: null,
+          });
+        }
+        return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+      }
+      const id = `new-note-${h.nextNoteId++}`;
+      const note = {
+        id,
+        workspace_id: wid,
+        title: body.title || "Untitled",
+        body: body.body || "",
+        rev: 1,
+        indexed: 1,
+        updated: new Date().toISOString(),
+        parent_id: null,
+      };
+      h.notes.set(id, note);
+      return json(200, { id });
+    }
+
+    const noteSubMatch = api.match(
+      /^\/notes\/([^/]+)\/(permissions|shares|share-links|versions|annotations)$/,
+    );
+    if (noteSubMatch && method === "GET") {
+      const noteId = decodeURIComponent(noteSubMatch[1]);
+      const suffix = noteSubMatch[2];
+      const note = h.notes.get(noteId);
+      if (suffix === "permissions") {
+        h.requests.permissionsGet.push({ noteId, wid });
+        return json(200, {
+          id: noteId,
+          read: true,
+          write: h.noteWrite.get(noteId) === true,
+          admin: true,
+          parent_id: null,
+          restricted: false,
+          grants: [],
+        });
+      }
+      if (suffix === "shares") {
+        h.requests.sharesGet.push({ noteId, wid });
+        if (h.sharesInvalid) return json(500, { detail: "failed" });
+        return json(200, h.noteShares);
+      }
+      if (suffix === "share-links") {
+        h.requests.shareLinksGet.push({ noteId, wid });
+        if (h.sharesInvalid) return json(500, { detail: "failed" });
+        return json(200, h.noteLinks);
+      }
+      if (suffix === "versions") {
+        h.requests.versionsGet.push({ noteId, wid });
+        if (!note) return json(404, { detail: "Note not found" });
+        return json(200, {
+          id: noteId,
+          current_rev: note.rev,
+          items: [],
+          next_before_rev: null,
+          collaborative: h.collaborative.has(noteId),
+        });
+      }
+      return json(200, {
+        manual: { rev: 0, tags: [], categories: [], related: [], suppressions: {} },
+        related: [],
+        derived: null,
+      });
+    }
+
+    const noteMatch = api.match(/^\/notes\/([^/]+)$/);
+    if (noteMatch) {
+      const noteId = decodeURIComponent(noteMatch[1]);
+      if (method === "GET") {
+        h.requests.noteGet.push({ noteId, wid });
+        if (h.noteGate && h.noteGate.noteId === noteId) {
+          const gate = h.noteGate;
+          h.noteGate = null;
+          gate.arrived = true;
+          await gate.promise;
+        }
+        if (h.nextNoteGetError && h.nextNoteGetError.noteId === noteId) {
+          const failure = h.nextNoteGetError;
+          h.nextNoteGetError = null;
+          return json(failure.status, { detail: failure.detail });
+        }
+        const note = h.notes.get(noteId);
+        if (!note) return json(404, { detail: "Note not found" });
+        return json(200, note);
+      }
+      if (method === "PUT") {
+        const body = req.postDataJSON();
+        const isAdoption = Boolean(headers["x-meeting-adoption"]);
+        h.requests.notePut.push({ noteId, body, adoption: isAdoption, headers });
+        if (isAdoption && h.adoptionError) {
+          const failure = h.adoptionError;
+          h.adoptionError = null;
+          return json(failure.status, { detail: failure.detail });
+        }
+        const note = h.notes.get(noteId);
+        if (!note) return json(404, { detail: "Note not found" });
+        if (h.collaborative.has(noteId)) return json(409, { detail: "collaboration_required" });
+        if (body.rev !== note.rev) {
+          return json(409, { detail: "Revision conflict; reload before saving" });
+        }
+        if (isAdoption && h.adoptionTruncated && h.adoptionTruncatedSkipCommit) {
+          return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+        }
+        note.title = body.title;
+        note.body = body.body;
+        note.rev += 1;
+        note.updated = new Date().toISOString();
+        if (isAdoption && h.adoptionTruncated) {
+          return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+        }
+        return json(200, { id: noteId });
+      }
+    }
+
+    return json(404, { detail: "not_found" });
+  });
+}
+
+async function instrumentPage(page, { theme, lang }) {
+  await page.addInitScript(
+    ({ theme, lang }) => {
+      localStorage.setItem("wiki-theme", theme);
+      localStorage.setItem("graphstead-lang", lang);
+      const probe = {
+        getUserMediaCalls: 0,
+        stoppedTracks: 0,
+        activeTracks: 0,
+        mode: "real",
+        deferred: null,
+        originalMediaRecorder: window.MediaRecorder,
+      };
+      window.__meetingProbe = probe;
+      window.__xss = 0;
+      const mediaDevices = navigator.mediaDevices;
+      if (mediaDevices && mediaDevices.getUserMedia) {
+        const original = mediaDevices.getUserMedia.bind(mediaDevices);
+        mediaDevices.getUserMedia = async (constraints) => {
+          probe.getUserMediaCalls++;
+          if (probe.mode === "pending") {
+            return await new Promise((resolve, reject) => {
+              probe.deferred = { resolve, reject };
+            });
+          }
+          if (probe.mode === "deny") {
+            throw new DOMException("Permission denied", "NotAllowedError");
+          }
+          if (probe.mode === "stub") {
+            const track = {
+              stopped: false,
+              stop() {
+                if (this.stopped) return;
+                this.stopped = true;
+                probe.stoppedTracks++;
+                probe.activeTracks--;
+              },
+            };
+            probe.activeTracks++;
+            return { getTracks: () => [track] };
+          }
+          const stream = await original(constraints);
+          for (const track of stream.getTracks()) {
+            probe.activeTracks++;
+            const stop = track.stop.bind(track);
+            let stopped = false;
+            track.stop = () => {
+              if (!stopped) {
+                stopped = true;
+                probe.stoppedTracks++;
+                probe.activeTracks--;
+              }
+              stop();
+            };
+          }
+          return stream;
+        };
+      }
+    },
+    { theme, lang },
+  );
+}
+
+async function openPage(browser, { width, height, theme, lang, harness }) {
+  const context = await browser.newContext({ viewport: { width, height } });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => {
+    if (message.type() === "error") errors.push(message.text());
+  });
+  await instrumentPage(page, { theme, lang });
+  await attachRoutes(page, harness);
+  return { page, context, errors };
+}
+
+function normalizeText(value) {
+  return (value || "").replace(/\s+/g, " ").trim();
+}
+
+async function assertNoOverflow(page, label) {
+  const fits = await page.evaluate(
+    () =>
+      document.documentElement.scrollWidth <= window.innerWidth &&
+      document.body.scrollWidth <= window.innerWidth,
+  );
+  assert.equal(fits, true, `horizontal overflow: ${label}`);
+}
+
+async function assertNoAudioStorage(page, forbidden) {
+  const storage = await page.evaluate(async () => {
+    const databases = typeof indexedDB.databases === "function" ? await indexedDB.databases() : [];
+    const cacheKeys = "caches" in window ? await caches.keys() : [];
+    return {
+      localStorage: JSON.stringify(localStorage),
+      sessionStorage: JSON.stringify(sessionStorage),
+      databases: databases.map((db) => db.name),
+      cacheKeys,
+    };
+  });
+  assert.deepEqual(storage.databases, []);
+  assert.deepEqual(storage.cacheKeys, []);
+  for (const value of forbidden) {
+    assert.equal(storage.localStorage.includes(value), false, `localStorage leaked ${value}`);
+    assert.equal(storage.sessionStorage.includes(value), false, `sessionStorage leaked ${value}`);
+  }
+}
+
+async function openNoteUrl(page, h, noteId) {
+  await page.goto(`https://example.invalid/?workspace=${h.wid}&note=${noteId}`);
+  await page.locator("#note-title").waitFor();
+  await page.waitForFunction(() => document.querySelector(".voice-dictation"));
+  await page.waitForFunction(() => typeof window.wikiFlushBlock === "function");
+}
+
+async function openSettings(page, width, lang) {
+  if (
+    width === 390 &&
+    !(await page
+      .locator(".drawer")
+      .isVisible()
+      .catch(() => false))
+  ) {
+    await page.locator("[data-sidebar-toggle=true]:visible").first().click();
+  }
+  await page.locator(".account:visible").first().click();
+  const menu = page.locator(".pop.account-menu");
+  await menu.waitFor();
+  await menu
+    .locator('[role="menuitem"]')
+    .filter({ hasText: lang === "ko" ? "설정" : "Settings" })
+    .click();
+  await page.locator(".settings-dlg").waitFor();
+}
+
+async function openUnifiedAudioSettings(page, width, lang) {
+  await openSettings(page, width, lang);
+  const input = page.locator(".settings-search-input");
+  await input.fill(lang === "ko" ? "회의" : "meeting");
+  await page.waitForFunction(
+    () => document.querySelectorAll('.settings-search-item[id$="voice.config"]').length === 1,
+  );
+  assert.equal(await page.locator('.settings-search-item[id$="meeting"]').count(), 0);
+  await input.press("Enter");
+  await page.locator(".voice-settings").waitFor();
+  await page.locator(".meeting-settings").waitFor();
+}
+
+async function closeSettings(page) {
+  await page.keyboard.press("Escape");
+  await page.locator(".settings-dlg").waitFor({ state: "hidden" });
+}
+
+async function openMeetingMode(page, T) {
+  const root = page.locator(".voice-dictation");
+  await root.waitFor();
+  await root.locator('[data-audio-mode-tab="meeting"]').click();
+  const panel = page.locator(".meeting-recording");
+  await panel.waitFor();
+  return { root, panel };
+}
+
+function audioBuffer(size) {
+  const buffer = Buffer.alloc(size);
+  buffer[0] = 0x1a;
+  buffer[1] = 0x45;
+  buffer[2] = 0xdf;
+  buffer[3] = 0xa3;
+  for (let i = 4; i < size; i += 4096) buffer[i] = i % 251;
+  return buffer;
+}
+
+async function uploadMeetingFile(page, panel, file) {
+  const input = panel.locator('[data-meeting-upload="true"]');
+  await input.setInputFiles(file);
+}
+
+async function completeFlowToReady(page, h, T, options = {}) {
+  const size = options.size || 2048;
+  await openMeetingMode(page, T);
+  const panel = page.locator(".meeting-recording");
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle" &&
+      document.querySelector('[data-meeting-participant-consent="true"]'),
+  );
+  const consent = panel.locator('[data-meeting-participant-consent="true"]');
+  if (!(await consent.isChecked())) await consent.check();
+  await uploadMeetingFile(page, panel, {
+    name: options.name || "synthetic.webm",
+    mimeType: "audio/webm",
+    buffer: audioBuffer(size),
+  });
+  await page.waitForFunction(
+    () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "sealed",
+  );
+  const step2 = panel.locator('[data-meeting-provider-consent="true"]');
+  await step2.check();
+  await panel.locator('[data-meeting-transcribe="true"]').click();
+  await page.waitForFunction(
+    () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "ready",
+    null,
+    { timeout: 8000 },
+  );
+  return panel;
+}
+
+async function switchWorkspace(page, name) {
+  await page.locator(".account:visible").first().click();
+  const menu = page.locator(".pop.account-menu");
+  await menu.waitFor();
+  const notesRefresh = page
+    .waitForResponse(
+      (res) => new URL(res.url()).pathname === "/api/notes" && res.request().method() === "GET",
+    )
+    .catch(() => null);
+  await menu.locator(".ws-item").filter({ hasText: name }).click();
+  await notesRefresh;
+  await page.waitForFunction(
+    (wanted) => document.querySelector(".ws-trigger-name")?.textContent === wanted,
+    name,
+  );
+}
+
+async function runMainCombo(browser, { width, height, theme, lang }) {
+  const T = LOCALES[lang];
+  const h = createHarness({ meetingReady: false });
+  const { page, context, errors } = await openPage(browser, {
+    width,
+    height,
+    theme,
+    lang,
+    harness: h,
+  });
+  try {
+    await openNoteUrl(page, h, NOTE_A);
+    const root = page.locator(".voice-dictation");
+    await root.waitFor();
+    assert.equal(await page.locator(".voice-dictation").count(), 1);
+    assert.equal(await page.locator('[data-audio-mode-tab="meeting"]').count(), 1);
+    assert.equal(await page.locator(".meeting-recording").count(), 0);
+
+    await openUnifiedAudioSettings(page, width, lang);
+    const settings = page.locator(".voice-settings");
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-banner")?.textContent?.length > 0,
+    );
+    const meetingSettings = settings.locator(".meeting-settings");
+    assert.ok(
+      normalizeText(await meetingSettings.innerText()).includes(normalizeText(T.meeting.statusOff)),
+    );
+    assert.equal(await settings.locator(".voice-banner").count(), 1);
+    assert.equal(await settings.locator(".meeting-banner").count(), 1);
+    // Keep a dictation key in its own field to ensure meeting saves never reuse it.
+    await settings.locator("#voice-api-key").fill(SECRET_VOICE);
+    await meetingSettings.locator('[data-meeting-toggle="true"]').click();
+    await meetingSettings.locator("#meeting-api-key").fill(SECRET_MEETING_2);
+    await meetingSettings.locator('[data-meeting-cancel="true"]').click();
+    assert.equal(await meetingSettings.locator("#meeting-api-key").inputValue(), "");
+    assert.equal(
+      await meetingSettings.locator('[data-meeting-toggle="true"]').getAttribute("aria-checked"),
+      "false",
+    );
+    await meetingSettings.locator('[data-meeting-toggle="true"]').click();
+    assert.equal(await meetingSettings.locator('[data-meeting-save="true"]').isDisabled(), true);
+    await meetingSettings.locator(".meeting-inline-error").waitFor();
+    assert.equal(h.requests.settingsMeetingsPut.length, 0);
+    await meetingSettings.locator("#meeting-api-key").fill(SECRET_MEETING);
+    const putPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === "/api/settings/meetings" &&
+        res.request().method() === "PUT",
+    );
+    await meetingSettings.locator('[data-meeting-save="true"]').click();
+    assert.equal((await putPromise).status(), 200);
+    await meetingSettings.locator(".meeting-success").waitFor();
+    assert.deepEqual(h.requests.settingsMeetingsPut[0].body, {
+      enabled: true,
+      api_key: SECRET_MEETING,
+    });
+    assert.equal(Object.hasOwn(h.requests.settingsMeetingsPut[0].body, "base_url"), false);
+    assert.equal(h.requests.settingsVoicePut.length, 0);
+    assert.equal(await meetingSettings.locator("#meeting-api-key").inputValue(), "");
+    assert.equal(
+      await meetingSettings.locator(".meeting-key-badge").getAttribute("data-meeting-key-state"),
+      T.meeting.keySaved,
+    );
+    assert.equal(
+      await page.evaluate(
+        (secret) => JSON.stringify(localStorage).includes(secret),
+        SECRET_MEETING,
+      ),
+      false,
+    );
+    await assertNoOverflow(page, `${lang} unified settings`);
+    await closeSettings(page);
+
+    const { panel } = await openMeetingMode(page, T);
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle" &&
+        document.querySelector('[data-meeting-participant-consent="true"]'),
+    );
+    assert.equal(await page.locator(".voice-dictation .voice-record-btn").count(), 0);
+    assert.equal(await page.locator(".meeting-recording").count(), 1);
+    const consent = panel.locator('[data-meeting-participant-consent="true"]');
+    assert.equal(await consent.isChecked(), false);
+    assert.equal(await panel.locator('[data-meeting-upload="true"]').isDisabled(), true);
+    assert.equal(await panel.locator('[data-meeting-start="true"]').isDisabled(), true);
+    const preflightText = normalizeText(await panel.innerText());
+    assert.ok(preflightText.includes(normalizeText(T.meeting.consentStep1)));
+    assert.ok(preflightText.includes("api.deepgram.com"));
+    assert.ok(preflightText.includes("24"));
+    assert.ok(preflightText.includes("120"));
+    assert.ok(preflightText.includes("40"));
+    assert.equal(await page.evaluate(() => window.__meetingProbe.getUserMediaCalls), 0);
+    await assertNoOverflow(page, `${lang} meeting initial`);
+
+    await consent.check();
+    assert.equal(await panel.locator('[data-meeting-upload="true"]').isEnabled(), true);
+    assert.equal(await panel.locator('[data-meeting-start="true"]').isEnabled(), true);
+    const gate = makeGate();
+    h.partGate = { ordinal: 0, promise: gate.promise };
+    const totalSize = 1024 * 1024 + 262144;
+    await uploadMeetingFile(page, panel, {
+      name: "synthetic.webm",
+      mimeType: "audio/webm",
+      buffer: audioBuffer(totalSize),
+    });
+    await page.waitForFunction(
+      () => window.__meetingProbe && document.querySelector('[data-meeting-timer="true"]'),
+    );
+    for (let i = 0; i < 100 && !h.requests.partPut.some((item) => item.ordinal === 0); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(
+      h.requests.partPut.some((item) => item.ordinal === 0),
+      true,
+      "first part upload started",
+    );
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".meeting-recording")?.dataset.meetingPhase === "uploading" &&
+        document.querySelector('[data-meeting-bytes="true"]')?.textContent?.includes("/"),
+    );
+    const progressText = normalizeText(await panel.locator(".meeting-progress").innerText());
+    assert.ok(/\d+/.test(progressText), "progress shows numeric bytes/backlog");
+    assert.match(
+      normalizeText(await panel.locator('[data-meeting-timer="true"]').innerText()),
+      /^\d{2}:\d{2}:\d{2}$/,
+    );
+    await assertNoOverflow(page, `${lang} meeting uploading`);
+    gate.release();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "sealed",
+      null,
+      { timeout: 12000 },
+    );
+    assert.equal(await page.evaluate(() => window.__meetingProbe.getUserMediaCalls), 0);
+    const parts = h.requests.partPut.filter((item) =>
+      item.id === h.requests.createMeeting[0] ? true : true,
+    );
+    const firstId = h.requests.createMeeting[0] ? [...h.recordings.keys()][0] : "";
+    const uploadedParts = h.requests.partPut.filter((item) => item.id === firstId);
+    assert.deepEqual(
+      [...new Set(uploadedParts.map((item) => item.ordinal))].sort((a, b) => a - b),
+      [0, 1],
+    );
+    for (const part of uploadedParts) {
+      assert.ok(part.bytes > 0 && part.bytes <= 1024 * 1024, "part size bounded by 1 MiB");
+    }
+    const part0 = uploadedParts.find((item) => item.ordinal === 0);
+    const part1Attempts = uploadedParts.filter((item) => item.ordinal === 1);
+    assert.equal(part0.bytes, 1024 * 1024);
+    assert.equal(part1Attempts.length, 1);
+    assert.equal(part1Attempts[0].bytes, totalSize - 1024 * 1024);
+    const create = h.requests.createMeeting[0];
+    assert.equal(create.body.format, "webm");
+    assert.equal(create.body.diarize, true);
+    assert.equal(create.body.participant_consent, true);
+    assert.equal(create.body.consent_version, 1);
+    assert.equal(create.idempotencyHeader, create.body.idempotency_key);
+    assert.ok(create.idempotencyHeader.length > 0);
+    const finalize = h.requests.finalize[0];
+    assert.ok(finalize.body.duration_ms >= 1);
+    assert.equal(finalize.durationHeader, String(finalize.body.duration_ms));
+
+    const sealedPanel = page.locator(".meeting-recording");
+    const step2 = sealedPanel.locator('[data-meeting-provider-consent="true"]');
+    assert.equal(await step2.isChecked(), false);
+    assert.equal(await sealedPanel.locator('[data-meeting-transcribe="true"]').isDisabled(), true);
+    const sealedText = normalizeText(await sealedPanel.innerText());
+    assert.ok(sealedText.includes("api.deepgram.com"));
+    assert.ok(sealedText.includes("deepgram_nova3_ko"));
+    assert.equal(h.requests.transcribe.length, 0);
+    await assertNoOverflow(page, `${lang} meeting sealed`);
+    await step2.check();
+    assert.equal(await sealedPanel.locator('[data-meeting-transcribe="true"]').isEnabled(), true);
+    const transcribePromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/transcribe") && res.request().method() === "POST",
+    );
+    await sealedPanel.locator('[data-meeting-transcribe="true"]').click();
+    assert.equal((await transcribePromise).status(), 202);
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "ready",
+      null,
+      { timeout: 8000 },
+    );
+    assert.deepEqual(h.requests.transcribe[0].body, {
+      manifest_sha256: h.recordings.get(firstId).manifest_sha256,
+      config_version: h.recordings.get(firstId).config_version,
+      provider_consent: true,
+    });
+    const transcriptText = normalizeText(
+      await sealedPanel.locator(".meeting-transcript").innerText(),
+    );
+    assert.ok(transcriptText.includes("[00:00:05]"));
+    assert.ok(transcriptText.includes("Speaker 1"));
+    assert.ok(transcriptText.includes("회의 시작하겠습니다."));
+    assert.ok(transcriptText.includes("Next agenda item."));
+
+    const labelInput = sealedPanel.locator('[data-meeting-label-input="0"]');
+    await labelInput.fill(lang === "ko" ? "민지" : "Minji");
+    assert.ok(
+      normalizeText(await sealedPanel.locator(".meeting-transcript").innerText()).includes(
+        lang === "ko" ? "민지" : "Minji",
+      ),
+    );
+    const labelPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/labels") && res.request().method() === "PATCH",
+    );
+    await sealedPanel.locator('[data-meeting-save-labels="true"]').click();
+    assert.equal((await labelPromise).status(), 200);
+    await sealedPanel.locator(".meeting-success", { hasText: T.meeting.labelsSaved }).waitFor();
+    const patch = h.requests.labels[0];
+    assert.equal(patch.body.revision, 4);
+    assert.equal(patch.body.labels["0"], lang === "ko" ? "민지" : "Minji");
+    assert.equal(patch.body.labels["1"], "Speaker 2");
+
+    const noteRevBeforeAdopt = h.notes.get(NOTE_A).rev;
+    const adoptPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === `/api/notes/${NOTE_A}` && res.request().method() === "PUT",
+    );
+    await sealedPanel.locator('[data-meeting-adopt-append="true"]').click();
+    assert.equal((await adoptPromise).status(), 200);
+    await sealedPanel.locator('[data-meeting-adopt-status="true"]').waitFor();
+    assert.equal(
+      normalizeText(await sealedPanel.locator('[data-meeting-adopt-status="true"]').innerText()),
+      normalizeText(T.meeting.adoptedAppend),
+    );
+    const adoptPut = h.requests.notePut[0];
+    assert.equal(adoptPut.adoption, true);
+    assert.equal(adoptPut.body.rev, noteRevBeforeAdopt);
+    assert.ok(adoptPut.body.body.startsWith(initialBodyAFor(h)));
+    assert.ok(adoptPut.body.body.includes(`[00:00:05] **${lang === "ko" ? "민지" : "Minji"}**`));
+    assert.ok(adoptPut.body.body.includes("\r\n"), "line ending preserved");
+    assert.equal(h.notes.get(NOTE_A).rev, noteRevBeforeAdopt + 1);
+
+    const deleteAudioCount = h.requests.deleteAudio.length;
+    const deleteMeetingCount = h.requests.deleteMeeting.length;
+    await sealedPanel.locator('[data-meeting-delete-now="true"]').click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+    );
+    assert.equal(h.requests.deleteAudio.length, deleteAudioCount + 1);
+    assert.equal(h.requests.deleteMeeting.length, deleteMeetingCount + 1);
+    assert.ok(
+      normalizeText(await page.locator(".meeting-recording").innerText()).includes(
+        normalizeText(T.meeting.deleted),
+      ),
+    );
+    await assertNoAudioStorage(page, [SECRET_MEETING, SECRET_MEETING_2, "회의 시작하겠습니다."]);
+    assert.deepEqual(errors, []);
+    console.log("PASS main", width, height, theme, lang);
+  } catch (error) {
+    console.error("FAIL main", width, height, theme, lang, errors.slice(0, 3), error.stack);
+    throw error;
+  } finally {
+    await context.close();
+  }
+}
+
+function initialBodyAFor() {
+  return "\ufeff# Synthetic page A\r\n\r\nFirst paragraph ✅\r\n\r\nSecond paragraph\r\n";
+}
+
+async function triggerSidebarNote(page, width, title) {
+  if (
+    width === 390 &&
+    !(await page
+      .locator(".drawer")
+      .isVisible()
+      .catch(() => false))
+  ) {
+    await page.locator("[data-sidebar-toggle=true]:visible").first().click();
+  }
+  const row = page
+    .locator(`.notion-tree:visible [role="treeitem"][aria-label="${title}"] .page-name`)
+    .first();
+  await row.waitFor();
+  await row.click();
+  if (width === 390) {
+    await page.keyboard.press("Escape");
+    await page.locator(".drawer").waitFor({ state: "hidden" });
+  }
+}
+
+async function openSidebarNote(page, width, title) {
+  await triggerSidebarNote(page, width, title);
+  await page.waitForFunction(
+    (wanted) => document.querySelector("#note-title")?.value === wanted,
+    title,
+  );
+}
+
+async function toggleSource(page, T, enabled) {
+  await page.locator(`[aria-label="${T.topbar.pageMenuLabel}"]`).first().click();
+  await page.locator(".page-actions-dialog").waitFor();
+  await page
+    .locator(".page-actions-styles .style-toggle-row", {
+      hasText: T.editor.sourceEditorLabel,
+    })
+    .locator("button")
+    .click();
+  await page.keyboard.press("Escape");
+  await page.locator(".page-actions-dialog").waitFor({ state: "hidden" });
+  if (enabled) await page.locator("#m3-source").waitFor();
+  else await page.locator("#blocks").waitFor();
+}
+
+function nonResourceErrors(errors) {
+  return errors.filter((message) => !message.startsWith("Failed to load resource:"));
+}
+
+async function runSettingsEdge(browser) {
+  const T = LOCALES.en;
+  {
+    const h = createHarness({ meetingReady: false });
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      await openUnifiedAudioSettings(page, 1440, "en");
+      const settings = page.locator(".voice-settings");
+      const meetingSettings = settings.locator(".meeting-settings");
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-banner")?.textContent?.length > 0,
+      );
+      assert.ok(
+        normalizeText(await meetingSettings.innerText()).includes(
+          normalizeText(T.meeting.statusOff),
+        ),
+      );
+      await settings.locator("#voice-api-key").fill(SECRET_VOICE);
+      await meetingSettings.locator('[data-meeting-toggle="true"]').click();
+      await meetingSettings.locator("#meeting-api-key").fill(SECRET_MEETING_2);
+      await meetingSettings.locator('[data-meeting-cancel="true"]').click();
+      assert.equal(await meetingSettings.locator("#meeting-api-key").inputValue(), "");
+      assert.equal(
+        await meetingSettings.locator('[data-meeting-toggle="true"]').getAttribute("aria-checked"),
+        "false",
+      );
+      await meetingSettings.locator('[data-meeting-toggle="true"]').click();
+      await meetingSettings.locator("#meeting-api-key").fill(SECRET_MEETING);
+      const put1 = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/settings/meetings" &&
+          res.request().method() === "PUT",
+      );
+      await meetingSettings.locator('[data-meeting-save="true"]').click();
+      assert.equal((await put1).status(), 200);
+      await meetingSettings.locator(".meeting-success").waitFor();
+      assert.equal(h.requests.settingsVoicePut.length, 0);
+      assert.deepEqual(h.requests.settingsMeetingsPut[0].body, {
+        enabled: true,
+        api_key: SECRET_MEETING,
+      });
+      assert.equal(await meetingSettings.locator("#meeting-api-key").inputValue(), "");
+      assert.equal(await settings.locator("#voice-api-key").inputValue(), SECRET_VOICE);
+      // Remove stored key and verify clear payload.
+      await meetingSettings.locator('[data-meeting-toggle="true"]').click();
+      await meetingSettings.locator('[data-meeting-remove-key="true"]').click();
+      await meetingSettings.locator('[data-meeting-remove-key="true"]').waitFor();
+      const put2 = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/settings/meetings" &&
+          res.request().method() === "PUT",
+      );
+      await meetingSettings.locator('[data-meeting-save="true"]').click();
+      assert.equal((await put2).status(), 200);
+      assert.deepEqual(h.requests.settingsMeetingsPut[1].body, {
+        enabled: false,
+        clear_api_key: true,
+      });
+      assert.equal(h.meetingSettings.get(WID).api_key_present, false);
+      // Sanitized server error mapping.
+      h.settingsMeetingsPutError = { status: 400, detail: "meeting_api_key_invalid" };
+      await meetingSettings.locator('[data-meeting-toggle="true"]').click();
+      await meetingSettings.locator("#meeting-api-key").fill("synthetic-meeting-secret-three");
+      const put3 = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname === "/api/settings/meetings" &&
+          res.request().method() === "PUT",
+      );
+      await meetingSettings.locator('[data-meeting-save="true"]').click();
+      assert.equal((await put3).status(), 400);
+      const alert = meetingSettings.locator(".meeting-error[role='alert']");
+      await alert.waitFor();
+      assert.equal(normalizeText(await alert.innerText()), normalizeText(T.meeting.keyInvalid));
+      assert.equal((await alert.innerText()).includes("meeting_api_key_invalid"), false);
+      assert.deepEqual(nonResourceErrors(errors), []);
+      await closeSettings(page);
+    } finally {
+      await context.close();
+    }
+  }
+  {
+    const h = createHarness({ meetingReady: false });
+    h.settingsMeetingsGetError = { status: 404, detail: "meetings_disabled" };
+    const { page, context, errors } = await openPage(browser, {
+      width: 390,
+      height: 844,
+      theme: "dark",
+      lang: "ko",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      await openSettings(page, 390, "ko");
+      const input = page.locator(".settings-search-input");
+      await input.fill("회의");
+      await page.waitForFunction(
+        () => document.querySelectorAll('.settings-search-item[id$="voice.config"]').length === 1,
+      );
+      await input.press("Enter");
+      await page.locator(".meeting-settings .meeting-banner.is-warning").waitFor();
+      assert.ok(
+        normalizeText(await page.locator(".meeting-settings").innerText()).includes(
+          normalizeText(LOCALES.ko.meeting.deploymentDisabled),
+        ),
+      );
+      assert.equal(await page.locator('[data-meeting-save="true"]').count(), 0);
+      await assertNoOverflow(page, "ko 404 settings");
+      assert.deepEqual(nonResourceErrors(errors), []);
+      await closeSettings(page);
+    } finally {
+      await context.close();
+    }
+  }
+  // Stale GET from the old workspace must not overwrite the new workspace.
+  {
+    const h = createHarness({ meetingReady: false });
+    h.meetingSettings.set(WID, meetingSettingsDefault(true));
+    h.meetingSettings.set(WID2, meetingSettingsDefault(false));
+    const gate = makeGate();
+    h.settingsMeetingsGetGate = gate;
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      await openSettings(page, 1440, "en");
+      const input = page.locator(".settings-search-input");
+      await input.fill("meeting");
+      await input.press("Enter");
+      await page.locator(".meeting-settings").waitFor();
+      for (let i = 0; i < 100 && !gate.arrived; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(gate.arrived, true);
+      await closeSettings(page);
+      gate.release();
+      await page.waitForTimeout(50);
+      await switchWorkspace(page, "Beta workspace");
+      await openUnifiedAudioSettings(page, 1440, "en");
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-banner")?.textContent?.length > 0,
+      );
+      await page.waitForTimeout(150);
+      assert.ok(
+        normalizeText(await page.locator(".meeting-settings").innerText()).includes(
+          normalizeText(T.meeting.statusOff),
+        ),
+      );
+      assert.equal(
+        await page
+          .locator('.meeting-settings [data-meeting-toggle="true"]')
+          .getAttribute("aria-checked"),
+        "false",
+      );
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  // Stale PUT from the old workspace must not mutate the new workspace UI.
+  {
+    const h = createHarness({ meetingReady: false });
+    h.meetingSettings.set(WID, meetingSettingsDefault(false));
+    h.meetingSettings.set(WID2, meetingSettingsDefault(false));
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      await switchWorkspace(page, "Beta workspace");
+      await openUnifiedAudioSettings(page, 1440, "en");
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-banner")?.textContent?.length > 0,
+      );
+      const meetingSettings = page.locator(".meeting-settings");
+      const gate = makeGate();
+      h.settingsMeetingsPutGate = gate;
+      await meetingSettings.locator('[data-meeting-toggle="true"]').click();
+      await meetingSettings.locator("#meeting-api-key").fill(SECRET_MEETING);
+      await meetingSettings.locator('[data-meeting-save="true"]').click();
+      for (let i = 0; i < 100 && !gate.arrived; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(gate.arrived, true);
+      await closeSettings(page);
+      await switchWorkspace(page, "Alpha workspace");
+      await openUnifiedAudioSettings(page, 1440, "en");
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-banner")?.textContent?.length > 0,
+      );
+      gate.release();
+      await page.waitForTimeout(200);
+      assert.ok(
+        normalizeText(await page.locator(".meeting-settings").innerText()).includes(
+          normalizeText(T.meeting.statusOff),
+        ),
+      );
+      assert.equal(
+        await page
+          .locator('.meeting-settings [data-meeting-toggle="true"]')
+          .getAttribute("aria-checked"),
+        "false",
+      );
+      assert.equal(h.meetingSettings.get(WID).enabled, false);
+      assert.equal(h.meetingSettings.get(WID2).enabled, true);
+      assert.equal(await page.locator(".meeting-settings #meeting-api-key").inputValue(), "");
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  console.log("PASS settings-edge");
+}
+
+async function runPreflightDisclosures(browser) {
+  const T = LOCALES.en;
+  const cases = [
+    ["404", T.meeting.deploymentDisabledEditor],
+    ["disabled", T.meeting.workspaceDisabled],
+    ["unconfigured", T.meeting.unconfiguredEditor],
+    ["collaborative", T.meeting.collaborative],
+    ["error", T.meeting.preflightError],
+  ];
+  for (const [mode, expected] of cases) {
+    const h = createHarness({ meetingReady: false, preflightMode: mode });
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const { panel } = await openMeetingMode(page, T);
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingBlocked === "true",
+      );
+      assert.ok(
+        normalizeText(await panel.innerText()).includes(normalizeText(expected)),
+        `preflight disclosure for ${mode}`,
+      );
+      assert.equal(await panel.locator('[data-meeting-participant-consent="true"]').count(), 0);
+      assert.equal(await panel.locator('[data-meeting-upload="true"]').count(), 0);
+      assert.equal(await panel.locator('[data-meeting-start="true"]').count(), 0);
+      assert.equal(await page.evaluate(() => window.__meetingProbe.getUserMediaCalls), 0);
+      await assertNoOverflow(page, `preflight ${mode}`);
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  console.log("PASS preflight-disclosures");
+}
+
+async function runMicConsentAndRecovery(browser) {
+  const T = LOCALES.en;
+  const h = createHarness({ meetingReady: true });
+  const { page, context, errors } = await openPage(browser, {
+    width: 1440,
+    height: 900,
+    theme: "light",
+    lang: "en",
+    harness: h,
+  });
+  try {
+    await openNoteUrl(page, h, NOTE_A);
+    const { panel } = await openMeetingMode(page, T);
+    await page.waitForFunction(
+      () =>
+        document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle" &&
+        document.querySelector('[data-meeting-participant-consent="true"]'),
+    );
+    assert.equal(await page.evaluate(() => window.__meetingProbe.getUserMediaCalls), 0);
+    assert.equal(
+      await panel.locator('[data-meeting-participant-consent="true"]').isChecked(),
+      false,
+    );
+    assert.equal(await panel.locator('[data-meeting-start="true"]').isDisabled(), true);
+    assert.equal(await panel.locator('[data-meeting-upload="true"]').isDisabled(), true);
+    // Denied microphone does not create a draft or leave tracks behind.
+    await panel.locator('[data-meeting-participant-consent="true"]').check();
+    await page.evaluate(() => {
+      window.__meetingProbe.mode = "deny";
+    });
+    await panel.locator('[data-meeting-start="true"]').click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+    );
+    const denyError = panel.locator(".meeting-error[role='alert']");
+    await denyError.waitFor();
+    assert.equal(normalizeText(await denyError.innerText()), normalizeText(T.meeting.micDenied));
+    assert.equal(h.requests.createMeeting.length, 0);
+    // MediaRecorder.start synchronous failure stops tracks and deletes the draft.
+    await page.evaluate(() => {
+      window.__meetingProbe.mode = "stub";
+      window.MediaRecorder = class {
+        static isTypeSupported(mime) {
+          return mime === "audio/webm";
+        }
+        constructor(stream, options) {
+          this.stream = stream;
+          this.mimeType = options.mimeType;
+          this.state = "inactive";
+          this.ondataavailable = null;
+          this.onstop = null;
+          this.onerror = null;
+        }
+        start() {
+          throw new DOMException("Not supported", "NotSupportedError");
+        }
+        stop() {}
+      };
+    });
+    const stopsBeforeStartFailure = await page.evaluate(() => window.__meetingProbe.stoppedTracks);
+    await panel.locator('[data-meeting-start="true"]').click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+    );
+    const unsupportedError = panel.locator(".meeting-error[role='alert']");
+    await unsupportedError.waitFor();
+    assert.equal(
+      normalizeText(await unsupportedError.innerText()),
+      normalizeText(T.meeting.unsupported),
+    );
+    assert.ok(
+      (await page.evaluate(() => window.__meetingProbe.stoppedTracks)) > stopsBeforeStartFailure,
+    );
+    assert.equal(h.requests.deleteMeeting.length, h.requests.createMeeting.length);
+    await page.evaluate(() => {
+      window.MediaRecorder = window.__meetingProbe.originalMediaRecorder;
+      window.__meetingProbe.mode = "real";
+    });
+    // Real fake-device recording: recording stops immediately when Stop is clicked.
+    await panel.locator('[data-meeting-start="true"]').click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "recording",
+      null,
+      { timeout: 8000 },
+    );
+    assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 1);
+    await page.waitForTimeout(650);
+    const timerBefore = normalizeText(
+      await panel.locator('[data-meeting-timer="true"]').innerText(),
+    );
+    await page.waitForFunction(
+      () => document.querySelector('[data-meeting-timer="true"]')?.textContent !== "00:00:00",
+      null,
+      { timeout: 3000 },
+    );
+    const timerAfter = normalizeText(
+      await panel.locator('[data-meeting-timer="true"]').innerText(),
+    );
+    assert.notEqual(timerBefore, timerAfter);
+    await panel.locator('[data-meeting-stop="true"]').click();
+    assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
+    assert.ok((await page.evaluate(() => window.__meetingProbe.stoppedTracks)) >= 1);
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "sealed",
+      null,
+      { timeout: 12000 },
+    );
+    const create1 = h.requests.createMeeting[0].body;
+    assert.equal(create1.diarize, true);
+    assert.equal(create1.participant_consent, true);
+    assert.equal(h.requests.createMeeting[0].idempotencyHeader, create1.idempotency_key);
+    const recId = [...h.recordings.keys()][0];
+    assert.equal(h.recordings.get(recId).format, "webm");
+    // Delete now at sealed stage calls both delete endpoints and resets.
+    const deleteAudioBeforeSealed = h.requests.deleteAudio.length;
+    const deleteMeetingBeforeSealed = h.requests.deleteMeeting.length;
+    await panel.locator('[data-meeting-delete-now="true"]').click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+    );
+    assert.equal(h.requests.deleteAudio.length, deleteAudioBeforeSealed + 1);
+    assert.equal(h.requests.deleteMeeting.length, deleteMeetingBeforeSealed + 1);
+    assert.ok(normalizeText(await panel.innerText()).includes(normalizeText(T.meeting.deleted)));
+    // Diarization false payload fidelity and Cancel stops tracks/cleans draft.
+    await panel.locator('[data-meeting-participant-consent="true"]').check();
+    await panel.locator('[data-meeting-diarize="true"]').uncheck();
+    const createCountBeforeFalse = h.requests.createMeeting.length;
+    await panel.locator('[data-meeting-start="true"]').click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "recording",
+      null,
+      { timeout: 8000 },
+    );
+    assert.equal(h.requests.createMeeting.length, createCountBeforeFalse + 1);
+    assert.equal(h.requests.createMeeting[createCountBeforeFalse].body.diarize, false);
+    assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 1);
+    await panel.locator('[data-meeting-cancel="true"]').click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+    );
+    assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
+    assert.equal(h.requests.deleteMeeting.length, deleteMeetingBeforeSealed + 2);
+    // Navigation while recording stops every track; reopening recovers without microphone.
+    await page.evaluate(() => {
+      window.__meetingProbe.mode = "stub";
+      window.MediaRecorder = class {
+        static isTypeSupported(mime) {
+          return mime === "audio/webm";
+        }
+        constructor(stream, options) {
+          this.stream = stream;
+          this.mimeType = options.mimeType;
+          this.state = "inactive";
+          this.ondataavailable = null;
+          this.onstop = null;
+          this.onerror = null;
+        }
+        start() {
+          this.state = "recording";
+          const recorder = this;
+          setTimeout(() => {
+            const bytes = new Uint8Array(1024 * 1024 + 10000);
+            bytes[0] = 0x1a;
+            bytes[1] = 0x45;
+            bytes[2] = 0xdf;
+            bytes[3] = 0xa3;
+            recorder.ondataavailable?.({ data: new Blob([bytes], { type: "audio/webm" }) });
+          }, 50);
+        }
+        stop() {
+          if (this.state === "inactive") return;
+          this.state = "inactive";
+          this.onstop?.();
+        }
+      };
+    });
+    await panel.locator('[data-meeting-participant-consent="true"]').check();
+    const callsBeforeNav = await page.evaluate(() => window.__meetingProbe.getUserMediaCalls);
+    await panel.locator('[data-meeting-start="true"]').click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "recording",
+      null,
+      { timeout: 8000 },
+    );
+    const navigatingId = [...h.recordings.keys()].at(-1);
+    for (let i = 0; i < 300; i++) {
+      if (h.recordings.get(navigatingId)?.acked.size > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(h.recordings.get(navigatingId)?.acked.size > 0, "some audio part acknowledged");
+    await openSidebarNote(page, 1440, "Synthetic page B");
+    assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
+    assert.ok(
+      (await page.evaluate(() => window.__meetingProbe.getUserMediaCalls)) >= callsBeforeNav + 1,
+    );
+    const stoppedAtNav = await page.evaluate(() => window.__meetingProbe.stoppedTracks);
+    await openSidebarNote(page, 1440, "Synthetic page A");
+    const reopened = await openMeetingMode(page, T);
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "recovering",
+      null,
+      { timeout: 8000 },
+    );
+    await reopened.panel.locator('[data-meeting-recovery="true"]').waitFor();
+    assert.equal(
+      await page.evaluate(() => window.__meetingProbe.getUserMediaCalls),
+      callsBeforeNav + 1,
+      "recovery never restarts microphone",
+    );
+    assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
+    assert.equal(await page.evaluate(() => window.__meetingProbe.stoppedTracks), stoppedAtNav);
+    const finalizeRecovery = reopened.panel.locator('[data-meeting-finalize-recovery="true"]');
+    await finalizeRecovery.waitFor();
+    assert.equal(await finalizeRecovery.isEnabled(), true);
+    await finalizeRecovery.click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "sealed",
+      null,
+      { timeout: 8000 },
+    );
+    assert.equal(
+      await reopened.panel.locator('[data-meeting-provider-consent="true"]').isChecked(),
+      false,
+    );
+    await reopened.panel.locator('[data-meeting-delete-now="true"]').click();
+    await page.waitForFunction(
+      () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+    );
+    await assertNoAudioStorage(page, [SECRET_MEETING, "회의 시작하겠습니다."]);
+    assert.deepEqual(nonResourceErrors(errors), []);
+    console.log("PASS mic-consent-recovery");
+  } catch (error) {
+    console.error("FAIL mic-consent-recovery", errors.slice(0, 5), error.stack);
+    throw error;
+  } finally {
+    await context.close();
+  }
+}
+
+async function runRetryCapsAndDelete(browser) {
+  const T = LOCALES.en;
+  // Transient part failure retries the exact same chunk from memory without losing order.
+  {
+    const h = createHarness({
+      meetingReady: true,
+      partFailures: [{ ordinal: 0, status: 503, detail: "meeting_storage_failed", times: 1 }],
+    });
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const panel = await completeFlowToReady(page, h, T, { size: 4096 });
+      const attempts = h.requests.partPut.filter((item) => item.ordinal === 0);
+      assert.equal(attempts.length, 2, "failed part retried once");
+      assert.equal(attempts[1].sha256, attempts[0].sha256);
+      assert.equal(attempts[1].bytes, attempts[0].bytes);
+      assert.ok(
+        normalizeText(await panel.locator(".meeting-transcript").innerText()).includes(
+          "회의 시작하겠습니다.",
+        ),
+      );
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  // Size cap rejects an oversized uploaded file before any draft is created.
+  {
+    const h = createHarness({
+      meetingReady: true,
+      preflightOverrides: {
+        max_bytes: 5000,
+        limits: {
+          max_bytes: 5000,
+          max_duration_ms: 120 * 60 * 1000,
+          part_max_bytes: 1024 * 1024,
+          max_parts: 8192,
+        },
+      },
+    });
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const { panel } = await openMeetingMode(page, T);
+      await page.waitForFunction(
+        () =>
+          document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle" &&
+          document.querySelector('[data-meeting-participant-consent="true"]'),
+      );
+      await panel.locator('[data-meeting-participant-consent="true"]').check();
+      await uploadMeetingFile(page, panel, {
+        name: "too-large.webm",
+        mimeType: "audio/webm",
+        buffer: audioBuffer(5001),
+      });
+      const alert = panel.locator(".meeting-error[role='alert']");
+      await alert.waitFor();
+      assert.equal(await alert.getAttribute("data-meeting-error-code"), "meeting_too_large");
+      assert.equal(h.requests.createMeeting.length, 0);
+      assert.equal(await page.evaluate(() => window.__meetingProbe.getUserMediaCalls), 0);
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  // Duration cap stops recording early, stops all tracks, seals, and still requires Step 2 consent.
+  {
+    const h = createHarness({
+      meetingReady: true,
+      preflightOverrides: {
+        max_duration_ms: 700,
+        limits: {
+          max_bytes: 40 * 1024 * 1024,
+          max_duration_ms: 700,
+          part_max_bytes: 1024 * 1024,
+          max_parts: 8192,
+        },
+      },
+    });
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const { panel } = await openMeetingMode(page, T);
+      await page.waitForFunction(
+        () =>
+          document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle" &&
+          document.querySelector('[data-meeting-participant-consent="true"]'),
+      );
+      await panel.locator('[data-meeting-participant-consent="true"]').check();
+      await panel.locator('[data-meeting-start="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('.meeting-recording [data-meeting-warning="true"]')
+            ?.textContent?.includes("1-minute"),
+        null,
+        { timeout: 6000 },
+      );
+      assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "sealed",
+        null,
+        { timeout: 8000 },
+      );
+      assert.equal(
+        await panel.locator('[data-meeting-provider-consent="true"]').isChecked(),
+        false,
+      );
+      await panel.locator('[data-meeting-delete-now="true"]').click();
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+      );
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  // Sustained backpressure stops early without losing already-buffered chunks.
+  {
+    const h = createHarness({ meetingReady: true });
+    const gate = makeGate();
+    h.partGate = { ordinal: 0, promise: gate.promise };
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const { panel } = await openMeetingMode(page, T);
+      await page.waitForFunction(
+        () =>
+          document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle" &&
+          document.querySelector('[data-meeting-participant-consent="true"]'),
+      );
+      await page.evaluate(() => {
+        window.__meetingProbe.mode = "stub";
+        window.MediaRecorder = class {
+          static isTypeSupported(mime) {
+            return mime === "audio/webm";
+          }
+          constructor(stream, options) {
+            this.stream = stream;
+            this.mimeType = options.mimeType;
+            this.state = "inactive";
+            this.ondataavailable = null;
+            this.onstop = null;
+            this.onerror = null;
+          }
+          start() {
+            this.state = "recording";
+            const recorder = this;
+            setTimeout(() => {
+              for (let index = 0; index < 4; index++) {
+                const bytes = new Uint8Array(1024 * 1024);
+                bytes[0] = 0x1a;
+                bytes[1] = 0x45;
+                bytes[2] = 0xdf;
+                bytes[3] = 0xa3;
+                recorder.ondataavailable?.({ data: new Blob([bytes], { type: "audio/webm" }) });
+              }
+            }, 40);
+          }
+          stop() {
+            if (this.state === "inactive") return;
+            this.state = "inactive";
+            this.onstop?.();
+          }
+        };
+      });
+      await panel.locator('[data-meeting-participant-consent="true"]').check();
+      await panel.locator('[data-meeting-start="true"]').click();
+      await page.waitForFunction(
+        () =>
+          document
+            .querySelector('[data-meeting-warning="true"]')
+            ?.textContent?.includes("Recording stopped because uploads fell behind"),
+        null,
+        { timeout: 6000 },
+      );
+      assert.equal(await page.evaluate(() => window.__meetingProbe.activeTracks), 0);
+      gate.release();
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "sealed",
+        null,
+        { timeout: 12000 },
+      );
+      const uploaded = h.requests.partPut;
+      assert.deepEqual(
+        uploaded.map((item) => item.ordinal).sort((a, b) => a - b),
+        [0, 1, 2, 3],
+      );
+      for (const part of uploaded) {
+        assert.equal(part.bytes, 1024 * 1024);
+      }
+      await panel.locator('[data-meeting-delete-now="true"]').click();
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+      );
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  // Delete now while a part upload is in flight stops uploads and removes audio and draft.
+  {
+    const h = createHarness({ meetingReady: true });
+    const gate = makeGate();
+    h.partGate = { ordinal: 1, promise: gate.promise };
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const { panel } = await openMeetingMode(page, T);
+      await page.waitForFunction(
+        () =>
+          document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle" &&
+          document.querySelector('[data-meeting-participant-consent="true"]'),
+      );
+      await panel.locator('[data-meeting-participant-consent="true"]').check();
+      await uploadMeetingFile(page, panel, {
+        name: "uploading.webm",
+        mimeType: "audio/webm",
+        buffer: audioBuffer(1024 * 1024 + 65536),
+      });
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "uploading",
+      );
+      for (let i = 0; i < 100 && !h.requests.partPut.some((item) => item.ordinal === 1); i++) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      assert.equal(
+        h.requests.partPut.some((item) => item.ordinal === 1),
+        true,
+      );
+      await panel.locator('[data-meeting-delete-now="true"]').click();
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+      );
+      assert.equal(h.requests.deleteAudio.length, 1);
+      assert.equal(h.requests.deleteMeeting.length, 1);
+      assert.equal(h.recordings.size, 0);
+      assert.ok(normalizeText(await panel.innerText()).includes(normalizeText(T.meeting.deleted)));
+      gate.release();
+      await page.waitForTimeout(100);
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  console.log("PASS retry-caps-delete");
+}
+
+async function startTinyUploadAndSeal(page, h, T, panel) {
+  await page.waitForFunction(
+    () =>
+      document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle" &&
+      document.querySelector('[data-meeting-participant-consent="true"]'),
+  );
+  await panel.locator('[data-meeting-participant-consent="true"]').check();
+  await uploadMeetingFile(page, panel, {
+    name: "tiny.webm",
+    mimeType: "audio/webm",
+    buffer: audioBuffer(512),
+  });
+  await page.waitForFunction(
+    () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "sealed",
+  );
+}
+
+async function runPollingStates(browser) {
+  const T = LOCALES.en;
+  // outcome_unknown warns, never auto-retries, and requires explicit retry confirmation.
+  {
+    const h = createHarness({
+      meetingReady: true,
+      pollStates: ["processing", "processing", "outcome_unknown"],
+    });
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "light",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const { panel } = await openMeetingMode(page, T);
+      await startTinyUploadAndSeal(page, h, T, panel);
+      await panel.locator('[data-meeting-provider-consent="true"]').check();
+      const transcribeResponse = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname.endsWith("/transcribe") && res.request().method() === "POST",
+      );
+      await panel.locator('[data-meeting-transcribe="true"]').click();
+      assert.equal((await transcribeResponse).status(), 202);
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "queued",
+      );
+      assert.equal(h.requests.transcribe.length, 1);
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "processing",
+        null,
+        { timeout: 4000 },
+      );
+      await page.waitForFunction(
+        () =>
+          document.querySelector(".meeting-recording")?.dataset.meetingPhase === "outcome_unknown",
+        null,
+        { timeout: 6000 },
+      );
+      const warning = panel.locator('[data-meeting-outcome-unknown="true"]');
+      await warning.waitFor();
+      assert.ok(
+        normalizeText(await panel.innerText()).includes(
+          normalizeText(T.meeting.outcomeUnknownWarning),
+        ),
+      );
+      await page.waitForTimeout(900);
+      assert.equal(h.requests.transcribe.length, 1, "outcome_unknown never auto-retries");
+      assert.equal(
+        await panel.locator('[data-meeting-retry-transcribe="true"]').isDisabled(),
+        true,
+      );
+      assert.equal(await panel.locator('[data-meeting-retry-consent="true"]').isChecked(), false);
+      h.pollStates = ["ready"];
+      await panel.locator('[data-meeting-retry-consent="true"]').check();
+      const retryResponse = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname.endsWith("/transcribe") && res.request().method() === "POST",
+      );
+      await panel.locator('[data-meeting-retry-transcribe="true"]').click();
+      assert.equal((await retryResponse).status(), 202);
+      assert.equal(h.requests.transcribe.length, 2);
+      assert.equal(h.requests.transcribe[1].body.retry_uncertain, true);
+      assert.equal(h.requests.transcribe[1].body.provider_consent, true);
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "ready",
+        null,
+        { timeout: 6000 },
+      );
+      assert.ok(
+        normalizeText(await panel.locator(".meeting-transcript").innerText()).includes(
+          "[00:00:05]",
+        ),
+      );
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  for (const [state, expectedText] of [
+    ["failed", T.meeting.failedMessage],
+    ["cancelled", T.meeting.cancelledMessage],
+    ["expired", T.meeting.expiredMessage],
+  ]) {
+    const h = createHarness({ meetingReady: true, pollStates: [state] });
+    const { page, context, errors } = await openPage(browser, {
+      width: 1440,
+      height: 900,
+      theme: "dark",
+      lang: "en",
+      harness: h,
+    });
+    try {
+      await openNoteUrl(page, h, NOTE_A);
+      const { panel } = await openMeetingMode(page, T);
+      await startTinyUploadAndSeal(page, h, T, panel);
+      await panel.locator('[data-meeting-provider-consent="true"]').check();
+      await panel.locator('[data-meeting-transcribe="true"]').click();
+      await page.waitForFunction(
+        (wanted) => document.querySelector(".meeting-recording")?.dataset.meetingPhase === wanted,
+        state,
+        { timeout: 6000 },
+      );
+      assert.ok(normalizeText(await panel.innerText()).includes(normalizeText(expectedText)));
+      assert.equal(
+        await panel.locator('[data-meeting-delete-now="true"]').count(),
+        1,
+        "delete now remains available on terminal states",
+      );
+      await panel.locator('[data-meeting-delete-now="true"]').click();
+      await page.waitForFunction(
+        () => document.querySelector(".meeting-recording")?.dataset.meetingPhase === "idle",
+      );
+      assert.equal(h.requests.deleteAudio.length, 1);
+      assert.equal(h.requests.deleteMeeting.length, 1);
+      assert.deepEqual(nonResourceErrors(errors), []);
+    } finally {
+      await context.close();
+    }
+  }
+  console.log("PASS polling-states");
+}
+
+async function runLabelsConflictAndXss(browser) {
+  const T = LOCALES.en;
+  const h = createHarness({
+    meetingReady: true,
+    transcriptSegments: [
+      {
+        speaker_id: "0",
+        start_ms: 5000,
+        end_ms: 8000,
+        text: "Hello [click](https://evil.invalid) <img src=x onerror=window.__xss=1> [[Secret]] **bold** `code`",
+      },
+      {
+        speaker_id: "1",
+        start_ms: 314000,
+        end_ms: 317000,
+        text: "Second line",
+      },
+    ],
+    speakerLabels: {
+      0: "Speaker 1",
+      1: "**Evil** [x](https://evil.invalid)",
+    },
+  });
+  const { page, context, errors } = await openPage(browser, {
+    width: 1440,
+    height: 900,
+    theme: "light",
+    lang: "en",
+    harness: h,
+  });
+  try {
+    await openNoteUrl(page, h, NOTE_A);
+    const panel = await completeFlowToReady(page, h, T, { size: 1024 });
+    const preview = panel.locator(".meeting-transcript");
+    const previewText = normalizeText(await preview.innerText());
+    assert.ok(previewText.includes("<img src=x onerror=window.__xss=1>"));
+    assert.ok(previewText.includes("[[Secret]]"));
+    assert.ok(previewText.includes("**Evil**"));
+    assert.equal(await preview.locator("img, script, a").count(), 0);
+    assert.equal(await page.evaluate(() => window.__xss), 0);
+    // Client-side label validation blocks invalid labels before PATCH.
+    const label0 = panel.locator('[data-meeting-label-input="0"]');
+    await label0.fill("  bad  ");
+    await panel.locator('[data-meeting-save-labels="true"]').click();
+    const labelError = panel.locator('[data-meeting-label-error="true"]');
+    await labelError.waitFor();
+    assert.ok(
+      normalizeText(await labelError.innerText()).includes(normalizeText(T.meeting.labelInvalid)),
+    );
+    assert.equal(h.requests.labels.length, 0);
+    // Optimistic revision conflict preserves typed draft and retries with fresh revision.
+    await label0.fill("Minji");
+    assert.ok(normalizeText(await preview.innerText()).includes("Minji"));
+    h.externalLabelBump = true;
+    await panel.locator('[data-meeting-save-labels="true"]').click();
+    await page.waitForFunction(() =>
+      document
+        .querySelector('[data-meeting-label-error="true"]')
+        ?.textContent?.includes("Labels changed on another device or tab"),
+    );
+    assert.equal(await label0.inputValue(), "Minji");
+    assert.ok(normalizeText(await preview.innerText()).includes("Minji"));
+    assert.equal(h.requests.labels.length, 1);
+    const firstRevision = h.requests.labels[0].body.revision;
+    await panel.locator('[data-meeting-save-labels="true"]').click();
+    await panel.locator(".meeting-success", { hasText: T.meeting.labelsSaved }).waitFor();
+    assert.equal(h.requests.labels.length, 2);
+    assert.equal(h.requests.labels[1].body.revision, firstRevision + 1);
+    assert.equal(h.requests.labels[1].body.labels["0"], "Minji");
+    const adoptPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname === `/api/notes/${NOTE_A}` && res.request().method() === "PUT",
+    );
+    await panel.locator('[data-meeting-adopt-append="true"]').click();
+    assert.equal((await adoptPromise).status(), 200);
+    const body = h.requests.notePut[0].body.body;
+    assert.ok(body.includes("[00:00:05] **Minji**"));
+    assert.ok(body.includes("\\[click\\]\\("));
+    assert.ok(body.includes("evil\\.invalid"));
+    assert.ok(body.includes("\\<img"));
+    assert.ok(body.includes("onerror"));
+    assert.ok(body.includes("\\[\\[Secret\\]\\]"));
+    assert.ok(body.includes("\\*\\*bold\\*\\*"));
+    assert.equal(body.includes("[click]("), false);
+    assert.equal(body.includes("](https://evil.invalid)"), false);
+    assert.equal(body.includes("<img src=x"), false);
+    assert.equal(body.includes("[[Secret]]"), false);
+    assert.equal(body.includes("**bold**"), false);
+    assert.ok(body.includes("\\*\\*Evil\\*\\* \\[x\\]"));
+    assert.equal(await preview.locator("img, script, a").count(), 0);
+    assert.equal(await page.evaluate(() => window.__xss), 0);
+    assert.deepEqual(nonResourceErrors(errors), []);
+    console.log("PASS labels-conflict-xss");
+  } catch (error) {
+    console.error("FAIL labels-conflict-xss", errors.slice(0, 5), error.stack);
+    throw error;
+  } finally {
+    await context.close();
+  }
+}
+
+async function runAdoptionScenario(browser, config) {
+  const T = LOCALES.en;
+  const h = createHarness({ meetingReady: true, ...(config.harness || {}) });
+  const { page, context, errors } = await openPage(browser, {
+    width: 1440,
+    height: 900,
+    theme: "light",
+    lang: "en",
+    harness: h,
+  });
+  try {
+    await openNoteUrl(page, h, NOTE_A);
+    const panel = await completeFlowToReady(page, h, T, { size: 512 });
+    if (config.setup) await config.setup({ page, h, panel, T });
+    const beforeNoteBody = h.notes.get(NOTE_A).body;
+    const beforePutCount = h.requests.notePut.filter((item) => item.adoption).length;
+    const beforePostCount = h.requests.notePost.filter((item) => item.adoption).length;
+    const button = panel.locator(
+      config.mode === "create"
+        ? '[data-meeting-adopt-create="true"]'
+        : '[data-meeting-adopt-append="true"]',
+    );
+    await button.click();
+    const status = panel.locator('[data-meeting-adopt-status="true"]');
+    await status.waitFor();
+    assert.ok(
+      normalizeText(await status.innerText()).includes(normalizeText(config.expected)),
+      `${config.name}: ${await status.innerText()}`,
+    );
+    if (config.mode === "append" && config.expectBlocked !== false) {
+      assert.equal(
+        h.requests.notePut.filter((item) => item.adoption).length,
+        beforePutCount,
+        `${config.name}: no adoption write`,
+      );
+      assert.equal(h.notes.get(NOTE_A).body, beforeNoteBody, `${config.name}: note preserved`);
+      assert.equal(await page.locator("button.save").getAttribute("data-dirty"), null);
+    }
+    if (config.mode === "create") {
+      assert.equal(
+        h.requests.notePost.filter((item) => item.adoption).length,
+        beforePostCount + config.expectedPosts,
+        `${config.name}: create request count`,
+      );
+    }
+    if (config.after) await config.after({ page, h, panel, T, beforePutCount, beforePostCount });
+    assert.deepEqual(nonResourceErrors(errors), []);
+    console.log("PASS", config.name);
+  } catch (error) {
+    console.error("FAIL", config.name, errors.slice(0, 5), error.stack);
+    throw error;
+  } finally {
+    await context.close();
+  }
+}
+
+async function runAdoptionGuards(browser) {
+  const T = LOCALES.en;
+  await runAdoptionScenario(browser, {
+    name: "adopt-dirty",
+    expected: T.meeting.adoptBlockedDraft,
+    setup: async ({ page, T }) => {
+      await toggleSource(page, T, true);
+      const area = page.locator("#m3-source");
+      const current = await area.inputValue();
+      await area.fill(`${current}\nLocal unsaved edit`);
+      await page.waitForFunction(
+        () => document.querySelector("button.save")?.hasAttribute("data-dirty") === true,
+      );
+    },
+    after: async ({ page }) => {
+      assert.ok(
+        (await page.locator("#m3-source").inputValue()).includes("Local unsaved edit"),
+        "local work preserved",
+      );
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-composing",
+    expected: T.meeting.adoptBlockedDraft,
+    setup: async ({ page }) => {
+      await page.evaluate(() => {
+        document.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      });
+    },
+    after: async ({ page }) => {
+      await page.evaluate(() => {
+        document.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
+      });
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-revision-drift",
+    expected: T.meeting.adoptBlockedRevision,
+    setup: async ({ h }) => {
+      h.notes.get(NOTE_A).rev += 1;
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-public-note-link",
+    expected: T.meeting.adoptBlockedEligibility,
+    harness: {
+      noteLinks: [
+        {
+          id: "link-1",
+          token: "token12345678",
+          scope_type: "note",
+          workspace_id: WID,
+          note_id: NOTE_A,
+          access_mode: "public_read",
+          role: "viewer",
+          expires: null,
+          created: "2026-01-01T00:00:00Z",
+          url: "https://example.invalid/s/token12345678",
+        },
+      ],
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-public-workspace-link",
+    expected: T.meeting.adoptBlockedEligibility,
+    harness: {
+      workspaceLinks: [
+        {
+          id: "link-2",
+          token: "token12345678",
+          scope_type: "workspace",
+          workspace_id: WID,
+          note_id: null,
+          access_mode: "public_read",
+          role: "viewer",
+          expires: null,
+          created: "2026-01-01T00:00:00Z",
+          url: "https://example.invalid/s/token12345678",
+        },
+      ],
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-direct-share",
+    expected: T.meeting.adoptBlockedEligibility,
+    harness: {
+      noteShares: [{ id: "u-2", username: "other", display_name: "Other", role: "viewer" }],
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-collaborative",
+    expected: T.meeting.adoptBlockedEligibility,
+    setup: async ({ h }) => {
+      h.collaborative.add(NOTE_A);
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-permission",
+    expected: T.meeting.adoptBlockedPermission,
+    setup: async ({ h }) => {
+      h.noteWrite.set(NOTE_A, false);
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-uncertain-receipt",
+    expected: T.meeting.adoptUncertain,
+    harness: { adoptionTruncated: true, adoptionTruncatedSkipCommit: true },
+    after: async ({ h, page, beforePutCount }) => {
+      const countAfter = h.requests.notePut.filter((item) => item.adoption).length;
+      assert.equal(countAfter, beforePutCount + 1);
+      await page.waitForTimeout(300);
+      assert.equal(
+        h.requests.notePut.filter((item) => item.adoption).length,
+        beforePutCount + 1,
+        "no automatic adoption replay",
+      );
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-create-success",
+    mode: "create",
+    expected: T.meeting.adoptedCreate,
+    expectBlocked: false,
+    expectedPosts: 1,
+    after: async ({ h }) => {
+      const post = h.requests.notePost.find((item) => item.adoption);
+      assert.ok(post.body.title.startsWith(T.meeting.newNoteTitle));
+      assert.ok(post.body.body.includes("[00:00:05] **Speaker 1**"));
+      assert.equal(h.requests.notePut.filter((item) => item.adoption).length, 0);
+      assert.ok([...h.notes.values()].some((note) => note.title === post.body.title));
+    },
+  });
+  await runAdoptionScenario(browser, {
+    name: "adopt-create-uncertain",
+    mode: "create",
+    expected: T.meeting.adoptUncertain,
+    expectBlocked: false,
+    expectedPosts: 1,
+    harness: { adoptionTruncated: true, adoptionTruncatedSkipCreate: true },
+    after: async ({ h, page, beforePostCount }) => {
+      await page.waitForTimeout(300);
+      assert.equal(
+        h.requests.notePost.filter((item) => item.adoption).length,
+        beforePostCount + 1,
+        "no automatic create replay",
+      );
+    },
+  });
+}
+
+const browser = await chromium.launch({
+  channel: "chrome",
+  headless: true,
+  args: ["--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"],
+});
+try {
+  const quick = process.env.MEETING_TEST_QUICK === "1";
+  const combos = quick
+    ? [[1440, 900, "light", "en"]]
+    : [
+        [1440, 900, "light", "en"],
+        [1440, 900, "light", "ko"],
+        [1440, 900, "dark", "en"],
+        [1440, 900, "dark", "ko"],
+        [390, 844, "light", "en"],
+        [390, 844, "light", "ko"],
+        [390, 844, "dark", "en"],
+        [390, 844, "dark", "ko"],
+      ];
+  for (const [width, height, theme, lang] of combos) {
+    await runMainCombo(browser, { width, height, theme, lang });
+  }
+  if (process.env.MEETING_TEST_MAIN_ONLY !== "1") {
+    await runSettingsEdge(browser);
+    await runPreflightDisclosures(browser);
+    await runMicConsentAndRecovery(browser);
+    await runRetryCapsAndDelete(browser);
+    await runPollingStates(browser);
+    await runLabelsConflictAndXss(browser);
+    await runAdoptionGuards(browser);
+  }
+} finally {
+  await browser.close();
+}
