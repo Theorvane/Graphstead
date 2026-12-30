@@ -761,6 +761,33 @@ export interface EmbeddingSettingsUpdate {
   clear_api_key?: boolean;
   allow_loopback: boolean;
 }
+export type VoiceLanguage = "auto" | "ko" | "en";
+export interface VoiceSettings {
+  enabled: boolean;
+  base_url: string;
+  model: string;
+  language: VoiceLanguage;
+  api_key_present: boolean;
+  api_key_version: number | null;
+  api_key_readable: boolean;
+  needs_rotation: boolean;
+}
+export interface VoiceSettingsUpdate {
+  enabled: boolean;
+  base_url: string;
+  model: string;
+  language?: VoiceLanguage;
+  api_key?: string;
+  clear_api_key?: boolean;
+}
+export interface VoiceAvailability {
+  enabled: boolean;
+  ready: boolean;
+  config_version: string | null;
+}
+export interface VoiceTranscript {
+  text: string;
+}
 export interface AwarenessSettings {
   opt_out: boolean;
   deployment_enabled: boolean;
@@ -872,6 +899,19 @@ export interface WikiClient {
     path: "/settings/awareness",
     options: ClientOptions & { method: "PUT"; body: AwarenessSettingsUpdate },
   ): Promise<AwarenessSettings>;
+  (path: "/settings/voice", options?: ClientOptions & { method?: "GET" }): Promise<VoiceSettings>;
+  (
+    path: "/settings/voice",
+    options: ClientOptions & { method: "PUT"; body: VoiceSettingsUpdate },
+  ): Promise<VoiceSettings>;
+  (
+    path: `/notes/${string}/transcribe`,
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<VoiceAvailability>;
+  (
+    path: `/notes/${string}/transcribe`,
+    options: ClientOptions & { method: "POST"; body: Blob },
+  ): Promise<VoiceTranscript>;
   (
     path: "/session" | "/login" | "/signup" | "/setup/bootstrap" | "/setup/owner",
     options?: ClientOptions,
