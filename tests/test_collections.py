@@ -334,6 +334,43 @@ class CollectionValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_item_values(existing, props)
 
+    def test_builtin_emptiness_filters_rejected_for_unsupported_fields(self):
+        props = validate_properties([
+            {"id": "status", "name": "Status", "type": "select",
+             "options": [{"value": "A", "color": "gray"}]},
+        ])
+        prop_map = {p["id"]: p for p in props}
+        for name in ("created", "updated", "position"):
+            for op in ("is_empty", "is_not_empty"):
+                with self.subTest(name=name, op=op):
+                    with self.assertRaises(ValueError):
+                        rules.validate_filter_clause(
+                            {"field": {"kind": "builtin", "name": name}, "op": op},
+                            prop_map,
+                        )
+                    views = [{
+                        "id": "v-bad", "name": "Bad", "kind": "table",
+                        "visible_properties": [],
+                        "widths": {},
+                        "filters": [
+                            {"field": {"kind": "builtin", "name": name}, "op": op}
+                        ],
+                        "sorts": [],
+                        "filter_match": "and",
+                        "group_by": None,
+                        "date_property_id": None,
+                    }]
+                    with self.assertRaises(ValueError):
+                        rules.validate_views(views, props)
+        # Title emptiness remains supported and validated.
+        self.assertEqual(
+            rules.validate_filter_clause(
+                {"field": {"kind": "builtin", "name": "title"}, "op": "is_empty"},
+                prop_map,
+            ),
+            {"field": {"kind": "builtin", "name": "title"}, "op": "is_empty", "value": None},
+        )
+
     def test_default_views_are_virtual_and_materialize_stable_ids(self):
         row = {
             'id': 'x', 'workspace_id': 'w', 'name': 'C', 'icon': 'i:table', 'description': '',

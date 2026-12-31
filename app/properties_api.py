@@ -105,6 +105,16 @@ def register_properties_api(app, current, write_guard):
                 # Owner-only global removal; authorize before probing any values.
                 scope.admin(c)
                 removed_list = sorted(removed)
+                view_rows = c.execute(
+                    "SELECT views FROM collections WHERE workspace_id=%s "
+                    "AND jsonb_typeof(views)='array'",
+                    (wid,),
+                ).fetchall()
+                if any(
+                    rules.views_reference_options(row['views'], prop_id, removed_list)
+                    for row in view_rows
+                ):
+                    raise HTTPException(409, 'option_remap_required')
                 used_notes = c.execute(
                     '''SELECT 1 FROM note_properties np
                        WHERE np.workspace_id=%s AND (

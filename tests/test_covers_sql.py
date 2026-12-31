@@ -224,6 +224,25 @@ class CoverAssetSQLTests(DatabaseSQLFixture):
         with self.db() as c:
             return c.execute('SELECT * FROM cover_assets WHERE id=%s', (asset_id,)).fetchone()
 
+    def seed_reporting_event(self, attempts, age_seconds, source_id):
+        asset_id, event_id = str(uuid.uuid4()), str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO cover_assets(id,workspace_id,creator_id,request_id,status,
+                          target_kind,target_id,provider,source_id)
+                   VALUES(%s,%s,%s,%s,'attached','note',%s,'unsplash',%s)""",
+                (asset_id, DEFAULT, self.editor_uid, str(uuid.uuid4()),
+                 str(uuid.uuid4()), source_id),
+            )
+            c.execute(
+                """INSERT INTO cover_reporting_events(id,asset_id,workspace_id,provider,
+                          event_kind,source_id,status,attempts,updated)
+                   VALUES(%s,%s,%s,'unsplash','download',%s,'pending',%s,
+                          clock_timestamp()-make_interval(secs=>%s))""",
+                (event_id, asset_id, DEFAULT, source_id, attempts, age_seconds),
+            )
+        return event_id
+
     # ---- tests --------------------------------------------------------
     def test_migration_fresh_and_v42_to_v43_replay_and_schema(self):
         with self.db() as c:
@@ -1021,6 +1040,12 @@ class CoverAssetSQLTests(DatabaseSQLFixture):
                 self.assertEqual(int(pending[0]['attempts']), 1)
             for _ in range(2):
                 with self.db() as c:
+                    # Simulate lease expiry between retry attempts.
+                    c.execute(
+                        """UPDATE cover_reporting_events
+                                  SET updated=clock_timestamp()-interval '5 minutes'
+                            WHERE status='pending'""",
+                    )
                     events = cover_store.pending_reporting_events(c)
                 commands.deliver_events(events)
             with self.db() as c:
@@ -1029,6 +1054,454 @@ class CoverAssetSQLTests(DatabaseSQLFixture):
                 self.assertGreaterEqual(int(failed[0]['attempts']), 3)
                 self.assertEqual(len(cover_store.pending_reporting_events(c)), 0)
 
+    def test_resolve_authorized_staged_draft_and_denies_other_or_expired(self):
+        gallery = self.gallery(self.editor_uid)
+        candidate = gallery['items'][0]['candidate_id']
+        nonce = str(uuid.uuid4())
+        selected = self.select(
+            self.editor_uid, {'kind': 'draft', 'nonce': nonce}, candidate)
+        self.assertEqual(selected.status_code, 200, selected.text)
+        handle = selected.json()['cover']
+        hex_id = handle.split(':', 1)[1]
+        target = {'kind': 'draft', 'nonce': nonce}
+        resolved = self.http(self.editor_uid, 'POST', '/api/covers/resolve', {
+            'entries': [{'target': target, 'cover': handle}]})
+        self.assertEqual(resolved.status_code, 200, resolved.text)
+        entries = resolved.json()['entries']
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]['cover'], handle)
+        self.assertEqual(entries[0]['target'], target)
+        self.assertEqual(entries[0]['media']['card'],
+                         f'/api/covers/media/{DEFAULT}/draft/{nonce}/{hex_id}/card')
+        self.assertEqual(entries[0]['credit']['provider'], 'curated')
+        # Non-creator (even another editor) gets no staged draft entry.
+        other_uid = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute("INSERT INTO app_users(id,username) VALUES(%s,%s)",
+                      (other_uid, 'other-' + uuid.uuid4().hex[:8]))
+            c.execute("INSERT INTO workspace_members VALUES(%s,%s,'editor')",
+                      (DEFAULT, other_uid))
+            other_entries = cover_store.resolve_entries(
+                c, AccessScope(Principal(other_uid, DEFAULT)),
+                [{'target': target, 'cover': handle}],
+            )
+        self.assertEqual(other_entries, [])
+        # Expired staged draft is omitted even for its creator.
+        asset_id = cover_store._asset_id_from_handle(handle)
+        with self.db() as c:
+            c.execute(
+                """UPDATE cover_assets SET lease_expires=now()-interval '1 hour',
+                          selection_expires=now()-interval '1 hour' WHERE id=%s""",
+                (asset_id,),
+            )
+        expired = self.http(self.editor_uid, 'POST', '/api/covers/resolve', {
+            'entries': [{'target': target, 'cover': handle}]})
+        self.assertEqual(expired.status_code, 200, expired.text)
+        self.assertEqual(expired.json()['entries'], [])
+
+    def test_reporting_retry_drain_backoff_dedup_and_bounds(self):
+        from app import worker
+        from app.infra.cover_providers import CoverProviders, ProviderSettings
+
+        class ReportingHttp:
+            def __init__(self):
+                self.calls = []
+                self.fail_report = False
+
+            def request(self, **kw):
+                self.calls.append((kw['provider'], kw['host'], kw['path']))
+                if kw['host'] == 'unsplash.com' and kw['path'].endswith('/download'):
+                    if self.fail_report:
+                        raise CoverHttpError('transport')
+                    return HttpResponse(
+                        200, (('content-type', 'application/json'),), b'{}', 'application/json')
+                raise CoverHttpError('transport')
+
+        def seed_event(attempts, age_seconds, source_id):
+            asset_id, event_id = str(uuid.uuid4()), str(uuid.uuid4())
+            with self.db() as c:
+                c.execute(
+                    """INSERT INTO cover_assets(id,workspace_id,creator_id,request_id,status,
+                              target_kind,target_id,provider,source_id)
+                       VALUES(%s,%s,%s,%s,'attached','note',%s,'unsplash',%s)""",
+                    (asset_id, DEFAULT, self.editor_uid, str(uuid.uuid4()),
+                     str(uuid.uuid4()), source_id),
+                )
+                c.execute(
+                    """INSERT INTO cover_reporting_events(id,asset_id,workspace_id,provider,
+                              event_kind,source_id,status,attempts,updated)
+                       VALUES(%s,%s,%s,'unsplash','download',%s,'pending',%s,
+                              now()-make_interval(secs=>%s))""",
+                    (event_id, asset_id, DEFAULT, source_id, attempts, age_seconds),
+                )
+            return event_id
+
+        http = ReportingHttp()
+        providers = CoverProviders(
+            settings=ProviderSettings(
+                unsplash_key='unsplash-sql-canary-SECRET-retry',
+                unsplash_self_hosting_approved=True),
+            http=http,
+        )
+        commands = cover_commands.CoverCommands(providers=providers, clock=self.clock)
+        with patch.object(cover_commands, '_DEFAULT_COMMANDS', commands):
+            # A due pending event is retried once and then protected from duplicate delivery.
+            retry_id = seed_event(1, 600, 'retryPhoto123')
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 1)
+            with self.db() as c:
+                row = c.execute('SELECT status, attempts FROM cover_reporting_events WHERE id=%s',
+                                (retry_id,)).fetchone()
+                self.assertEqual((row['status'], int(row['attempts'])), ('delivered', 2))
+            self.assertEqual(len(http.calls), 1)
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 0)
+            commands.deliver_events([
+                {'id': retry_id, 'provider': 'unsplash', 'source_id': 'retryPhoto123'},
+                {'id': retry_id, 'provider': 'unsplash', 'source_id': 'retryPhoto123'},
+            ])
+            self.assertEqual(len(http.calls), 1)
+            # Max-attempt bound: second failure becomes terminal; further drains skip it.
+            fail_id = seed_event(2, 600, 'failPhoto123')
+            http.fail_report = True
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 1)
+            with self.db() as c:
+                row = c.execute('SELECT status, attempts FROM cover_reporting_events WHERE id=%s',
+                                (fail_id,)).fetchone()
+                self.assertEqual((row['status'], int(row['attempts'])), ('failed', 3))
+            self.assertEqual(len(http.calls), 2)
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 0)
+            self.assertEqual(len(http.calls), 2)
+            http.fail_report = False
+            # Fresh failure waits for backoff before retrying.
+            backoff_id = seed_event(1, 0, 'backoffPhoto123')
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 0)
+            self.assertEqual(len(http.calls), 2)
+            with self.db() as c:
+                c.execute(
+                    """UPDATE cover_reporting_events
+                              SET updated=now()-interval '10 minutes' WHERE id=%s""",
+                    (backoff_id,),
+                )
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 1)
+            self.assertEqual(len(http.calls), 3)
+            with self.db() as c:
+                row = c.execute('SELECT status, attempts FROM cover_reporting_events WHERE id=%s',
+                                (backoff_id,)).fetchone()
+                self.assertEqual((row['status'], int(row['attempts'])), ('delivered', 2))
+
+        # Disabled/unconfigured providers fail quietly and never burn attempts.
+        disabled_id = seed_event(0, 600, 'disabledPhoto')
+        disabled = cover_commands.CoverCommands(
+            providers=CoverProviders(settings=ProviderSettings(), http=None),
+            clock=self.clock,
+        )
+        with patch.object(cover_commands, '_DEFAULT_COMMANDS', disabled):
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 0)
+        with self.db() as c:
+            row = c.execute('SELECT status, attempts FROM cover_reporting_events WHERE id=%s',
+                            (disabled_id,)).fetchone()
+            self.assertEqual((row['status'], int(row['attempts'])), ('pending', 0))
+        with patch.object(cover_commands, '_DEFAULT_COMMANDS', None), \
+                patch.object(cover_commands, '_DEFAULT_FACTORY', None):
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 0)
+
+    def _racing_reporting_providers(self, *, fail_report=False):
+        barrier = threading.Barrier(2)
+        calls = []
+        call_lock = threading.Lock()
+
+        class RacingHttp:
+            def request(self, **kw):
+                if kw['host'] == 'unsplash.com' and kw['path'].endswith('/download'):
+                    with call_lock:
+                        calls.append((kw['provider'], kw['host'], kw['path']))
+                    try:
+                        barrier.wait(timeout=0.25)
+                    except threading.BrokenBarrierError:
+                        pass
+                    if fail_report:
+                        raise CoverHttpError('transport')
+                    return HttpResponse(
+                        200, (('content-type', 'application/json'),), b'{}', 'application/json')
+                raise CoverHttpError('transport')
+
+        providers = CoverProviders(
+            settings=ProviderSettings(
+                unsplash_key='unsplash-sql-canary-SECRET-race',
+                unsplash_self_hosting_approved=True),
+            http=RacingHttp(),
+        )
+        return providers, calls
+
+    def _blocking_reporting_providers(self, outcomes):
+        entered = [threading.Event() for _ in outcomes]
+        release = [threading.Event() for _ in outcomes]
+        calls = []
+        call_lock = threading.Lock()
+
+        class BlockingHttp:
+            def request(self, **kw):
+                if kw['host'] != 'unsplash.com' or not kw['path'].endswith('/download'):
+                    raise CoverHttpError('transport')
+                with call_lock:
+                    index = len(calls)
+                    calls.append((kw['provider'], kw['host'], kw['path']))
+                if index >= len(outcomes):
+                    raise CoverHttpError('transport')
+                entered[index].set()
+                if not release[index].wait(timeout=10):
+                    raise CoverHttpError('transport')
+                if outcomes[index] == 'fail':
+                    raise CoverHttpError('transport')
+                return HttpResponse(
+                    200, (('content-type', 'application/json'),), b'{}', 'application/json')
+
+        providers = CoverProviders(
+            settings=ProviderSettings(
+                unsplash_key='unsplash-sql-canary-SECRET-staged',
+                unsplash_self_hosting_approved=True),
+            http=BlockingHttp(),
+        )
+        return providers, calls, entered, release
+
+    def _race_delivery(self, providers, event):
+        commands = [
+            cover_commands.CoverCommands(providers=providers, clock=self.clock)
+            for _ in range(2)
+        ]
+        start = threading.Barrier(2)
+        errors = []
+
+        def run(command):
+            try:
+                start.wait(timeout=2)
+                command.deliver_events([event])
+            except Exception as error:
+                errors.append(error)
+
+        threads = [threading.Thread(target=run, args=(command,)) for command in commands]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertFalse(any(thread.is_alive() for thread in threads))
+        self.assertEqual(errors, [])
+
+    def test_reporting_atomic_claim_two_instances_fresh_event(self):
+        event_id = self.seed_reporting_event(0, 0, 'freshPhoto123')
+        providers, calls = self._racing_reporting_providers()
+        self._race_delivery(providers, {
+            'id': event_id, 'provider': 'unsplash', 'source_id': 'freshPhoto123',
+        })
+        self.assertEqual(len(calls), 1)
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual(row['status'], 'delivered')
+        self.assertEqual(int(row['attempts']), 1)
+        self.assertIsNotNone(row['delivered'])
+
+    def test_reporting_atomic_claim_two_instances_final_attempt_failure(self):
+        event_id = self.seed_reporting_event(2, 300, 'finalPhoto123')
+        providers, calls = self._racing_reporting_providers(fail_report=True)
+        self._race_delivery(providers, {
+            'id': event_id, 'provider': 'unsplash', 'source_id': 'finalPhoto123',
+        })
+        self.assertEqual(len(calls), 1)
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual(row['status'], 'failed')
+        self.assertEqual(int(row['attempts']), 3)
+        self.assertLessEqual(int(row['attempts']), cover_commands.REPORTING_MAX_ATTEMPTS)
+        self.assertIsNone(row['delivered'])
+
+    def test_reporting_atomic_claim_expired_lease_recovery(self):
+        event_id = self.seed_reporting_event(0, 0, 'leasePhoto123')
+        event = {'id': event_id, 'provider': 'unsplash', 'source_id': 'leasePhoto123'}
+        with self.db() as c:
+            first = cover_store.claim_reporting_event(c, event_id)
+            self.assertIsNotNone(first)
+            self.assertEqual((first['status'], int(first['attempts'])), ('pending', 1))
+        # An active lease blocks another claim and hides the event from the drain.
+        with self.db() as c:
+            self.assertIsNone(cover_store.claim_reporting_event(c, event_id))
+            self.assertEqual(cover_store.pending_reporting_events(c), [])
+        # Expired lease becomes selectable and reclaimable for the next attempt.
+        with self.db() as c:
+            c.execute(
+                """UPDATE cover_reporting_events
+                          SET updated=clock_timestamp()-interval '5 minutes'
+                        WHERE id=%s""",
+                (event_id,),
+            )
+        with self.db() as c:
+            pending = cover_store.pending_reporting_events(c)
+            self.assertEqual([str(row['id']) for row in pending], [event_id])
+        providers, calls = self._racing_reporting_providers()
+        self._race_delivery(providers, event)
+        self.assertEqual(len(calls), 1)
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual((row['status'], int(row['attempts'])), ('delivered', 2))
+        # A delivered event is terminal and cannot be delivered again.
+        commands = cover_commands.CoverCommands(providers=providers, clock=self.clock)
+        commands.deliver_events([event])
+        self.assertEqual(len(calls), 1)
+
+    def _run_staged_attempt(self, providers, event, errors):
+        try:
+            cover_commands.CoverCommands(
+                providers=providers, clock=self.clock).deliver_events([event])
+        except Exception as error:
+            errors.append(error)
+
+    def test_reporting_late_expired_attempt_failure_preserves_active_claim(self):
+        event_id = self.seed_reporting_event(1, 300, 'lateFailPhoto1')
+        event = {'id': event_id, 'provider': 'unsplash', 'source_id': 'lateFailPhoto1'}
+        providers, calls, entered, release = self._blocking_reporting_providers(['fail', 'ok'])
+        errors = []
+        stale = threading.Thread(
+            target=self._run_staged_attempt, args=(providers, event, errors))
+        stale.start()
+        self.assertTrue(entered[0].wait(timeout=5))
+        with self.db() as c:
+            c.execute(
+                """UPDATE cover_reporting_events
+                          SET updated=clock_timestamp()-interval '5 minutes'
+                        WHERE id=%s""",
+                (event_id,),
+            )
+        active = threading.Thread(
+            target=self._run_staged_attempt, args=(providers, event, errors))
+        active.start()
+        self.assertTrue(entered[1].wait(timeout=5))
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual((row['status'], int(row['attempts'])), ('pending', 3))
+        release[0].set()
+        stale.join(timeout=10)
+        self.assertFalse(stale.is_alive())
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual((row['status'], int(row['attempts']), row['delivered']),
+                         ('pending', 3, None))
+        release[1].set()
+        active.join(timeout=10)
+        self.assertFalse(active.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(calls), 2)
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual(row['status'], 'delivered')
+        self.assertEqual(int(row['attempts']), 3)
+        self.assertIsNotNone(row['delivered'])
+
+    def test_reporting_late_expired_attempt_success_cannot_deliver_active_claim(self):
+        event_id = self.seed_reporting_event(1, 300, 'lateOkPhoto123')
+        event = {'id': event_id, 'provider': 'unsplash', 'source_id': 'lateOkPhoto123'}
+        providers, calls, entered, release = self._blocking_reporting_providers(['ok', 'fail'])
+        errors = []
+        stale = threading.Thread(
+            target=self._run_staged_attempt, args=(providers, event, errors))
+        stale.start()
+        self.assertTrue(entered[0].wait(timeout=5))
+        with self.db() as c:
+            c.execute(
+                """UPDATE cover_reporting_events
+                          SET updated=clock_timestamp()-interval '5 minutes'
+                        WHERE id=%s""",
+                (event_id,),
+            )
+        active = threading.Thread(
+            target=self._run_staged_attempt, args=(providers, event, errors))
+        active.start()
+        self.assertTrue(entered[1].wait(timeout=5))
+        release[0].set()
+        stale.join(timeout=10)
+        self.assertFalse(stale.is_alive())
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual((row['status'], int(row['attempts']), row['delivered']),
+                         ('pending', 3, None))
+        release[1].set()
+        active.join(timeout=10)
+        self.assertFalse(active.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(len(calls), 2)
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual((row['status'], int(row['attempts']), row['delivered']),
+                         ('failed', 3, None))
+
+    def test_reporting_drain_finalizes_abandoned_exhausted_lease(self):
+        from app import worker
+
+        calls = []
+
+        class CountingHttp:
+            def request(self, **kw):
+                if kw['host'] == 'unsplash.com' and kw['path'].endswith('/download'):
+                    calls.append(kw['path'])
+                    return HttpResponse(
+                        200, (('content-type', 'application/json'),), b'{}', 'application/json')
+                raise CoverHttpError('transport')
+
+        providers = CoverProviders(
+            settings=ProviderSettings(
+                unsplash_key='unsplash-sql-canary-SECRET-abandoned',
+                unsplash_self_hosting_approved=True),
+            http=CountingHttp(),
+        )
+        commands = cover_commands.CoverCommands(providers=providers, clock=self.clock)
+        event_id = self.seed_reporting_event(3, 0, 'abandonPhoto1')
+        with patch.object(cover_commands, '_DEFAULT_COMMANDS', commands):
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 0)
+            with self.db() as c:
+                row = c.execute(
+                    'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                    (event_id,),
+                ).fetchone()
+            self.assertEqual((row['status'], int(row['attempts']), row['delivered']),
+                             ('pending', 3, None))
+            self.assertEqual(calls, [])
+            with self.db() as c:
+                c.execute(
+                    """UPDATE cover_reporting_events
+                              SET updated=clock_timestamp()-interval '5 minutes'
+                            WHERE id=%s""",
+                    (event_id,),
+                )
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 0)
+            with self.db() as c:
+                row = c.execute(
+                    'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                    (event_id,),
+                ).fetchone()
+            self.assertEqual((row['status'], int(row['attempts']), row['delivered']),
+                             ('failed', 3, None))
+            self.assertEqual(calls, [])
 
 
 if __name__ == '__main__':

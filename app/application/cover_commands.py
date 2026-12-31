@@ -23,6 +23,7 @@ logger = logging.getLogger('graphstead.covers')
 CANDIDATE_TTL_SECONDS = 600
 CANDIDATE_CACHE_BYTES = 32 * 1024 * 1024
 CANDIDATE_CACHE_MAX_ENTRIES = 8192
+REPORTING_MAX_ATTEMPTS = 3
 _CANDIDATE_ID_RE = re.compile(r'[0-9a-f]{32}', re.ASCII)
 _UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}', re.ASCII)
 
@@ -670,16 +671,10 @@ class CoverCommands:
             self._log(error.code, candidate.provider, started)
             _http_error(error.status, error.code, error.retry_after)
         except Exception as error:
-            if isinstance(error, (CoverCommandError, CoverImageErrorMapping)):
-                raise
             self._fail_asset(asset_id, workspace_id, user_id)
             self._log(getattr(error, 'code', 'invalid_upstream'), candidate.provider, started)
             mapped = _map_provider_error(error)
             _http_error(mapped.status, mapped.code, mapped.retry_after)
-        except Exception:
-            self._fail_asset(asset_id, workspace_id, user_id)
-            self._log('storage_unavailable', candidate.provider, started)
-            _http_error(503, 'cover_unavailable')
         self._log('ok', candidate.provider, started, len(banner) + len(card))
         return {
             'cover': 'cover:' + asset_hex,
@@ -833,20 +828,36 @@ class CoverCommands:
     # ---- reporting events -------------------------------------------
     def deliver_events(self, events):
         """Best-effort server-side Unsplash reporting after a committed binding."""
+        settings = getattr(self.providers, 'settings', None)
+        if settings is not None and not getattr(settings, 'unsplash_enabled', False):
+            return
         for event in events or ():
             if not event or event.get('provider') != 'unsplash':
                 continue
+            event_id = event.get('id')
+            if event_id is None:
+                continue
+            try:
+                with self._db() as c:
+                    claimed = cover_store.claim_reporting_event(
+                        c, event_id, max_attempts=REPORTING_MAX_ATTEMPTS)
+            except Exception:
+                continue
+            if not claimed:
+                continue
+            claimed_attempts = int(claimed['attempts'])
             try:
                 self.providers.report_download(event['source_id'], user_key='system')
             except Exception:
                 try:
+                    next_status = ('failed' if claimed_attempts >= REPORTING_MAX_ATTEMPTS
+                                   else 'pending')
                     with self._db() as c:
                         c.execute(
-                            """UPDATE cover_reporting_events SET attempts=attempts+1,
-                                      status=CASE WHEN attempts+1>=3 THEN 'failed' ELSE 'pending' END,
-                                      updated=now()
-                                WHERE id=%s AND status='pending'""",
-                            (event['id'],),
+                            """UPDATE cover_reporting_events
+                                      SET status=%s, updated=clock_timestamp()
+                                WHERE id=%s AND status='pending' AND attempts=%s""",
+                            (next_status, event_id, claimed_attempts),
                         )
                 except Exception:
                     pass
@@ -854,10 +865,11 @@ class CoverCommands:
             try:
                 with self._db() as c:
                     c.execute(
-                        """UPDATE cover_reporting_events SET status='delivered',
-                                  delivered=now(), attempts=attempts+1, updated=now()
-                            WHERE id=%s AND status='pending'""",
-                        (event['id'],),
+                        """UPDATE cover_reporting_events
+                                  SET status='delivered', delivered=clock_timestamp(),
+                                      updated=clock_timestamp()
+                            WHERE id=%s AND status='pending' AND attempts=%s""",
+                        (event_id, claimed_attempts),
                     )
             except Exception:
                 pass

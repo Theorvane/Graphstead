@@ -877,6 +877,8 @@ def validate_filter_clause(raw, prop_map):
     if op in ('is_empty', 'is_not_empty'):
         if has_value:
             raise ValueError('Filter does not take a value')
+        if ref['kind'] == 'builtin' and ref['name'] in ('created', 'updated', 'position'):
+            raise ValueError(f'Invalid filter operator for {ref["name"]}')
         return {'field': ref, 'op': op, 'value': None}
     if 'value' not in raw:
         raise ValueError('Filter requires a value')
@@ -1162,6 +1164,41 @@ def rewrite_item_values(values, removed_ids, option_maps, new_map):
                 if changed:
                     out[pid] = new_list
     return out
+
+
+def views_reference_options(views, prop_id, removed_values) -> bool:
+    """True if any saved view filter references a removed option for a property."""
+    if not isinstance(views, list):
+        return False
+    removed = {value for value in removed_values if isinstance(value, str)}
+    if not removed:
+        return False
+    for view in views:
+        if not isinstance(view, dict):
+            continue
+        filters = view.get('filters')
+        if not isinstance(filters, list):
+            continue
+        for clause in filters:
+            if not isinstance(clause, dict):
+                continue
+            ref = clause.get('field')
+            if not isinstance(ref, dict):
+                continue
+            kind = ref.get('kind', ref.get('source'))
+            ref_id = ref.get('id', ref.get('property_id'))
+            if kind != 'property' or ref_id != prop_id:
+                continue
+            op = clause.get('op')
+            value = clause.get('value')
+            if op in ('equals', 'not_equals'):
+                if isinstance(value, str) and value in removed:
+                    return True
+            elif op in ('in', 'any', 'all'):
+                if isinstance(value, list) and any(
+                        isinstance(item, str) and item in removed for item in value):
+                    return True
+    return False
 
 
 def rewrite_views_for_schema(views, old_props, new_props, option_maps):

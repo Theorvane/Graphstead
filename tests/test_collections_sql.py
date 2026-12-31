@@ -3331,3 +3331,180 @@ class GlobalNotePropertiesRound2Tests(DatabaseSQLFixture):
                 'SELECT content_rev FROM collections WHERE id=%s', (did,)
             ).fetchone()
             self.assertEqual(int(db_row['content_rev']), content_before + 1)
+
+    def test_round2_dense_visible_position_filters_and_visibility_scope(self):
+        created = self.create_db('Dense position')
+        did = created['id']
+        rows = [self.add_row(did, {'title': f'Row {i}', 'expected_collection_rev': 1})
+                for i in range(3)]
+        meta = self.db_meta(did)
+        self.routes['delete_item'](
+            did, rows[0]['id'],
+            {'expected_item_rev': 1, 'expected_collection_rev': int(meta['rev'])},
+            self.owner,
+        )
+        def pos(op, value):
+            return [{'field': {'kind': 'builtin', 'name': 'position'}, 'op': op, 'value': value}]
+
+        plain = self.query_collection(did, {}, self.viewer)
+        self.assertEqual([item['title'] for item in plain['items']], ['Row 1', 'Row 2'])
+        self.assertEqual([item['position'] for item in plain['items']], [0, 1])
+        eq = self.query_collection(did, {'filters': pos('equals', 0)}, self.viewer)
+        self.assertEqual((eq['matched_count'], eq['items'][0]['title'], eq['items'][0]['position']),
+                         (1, 'Row 1', 0))
+        between_zero = self.query_collection(
+            did, {'filters': pos('between', [0, 0])}, self.viewer)
+        self.assertEqual([item['title'] for item in between_zero['items']], ['Row 1'])
+        gt = self.query_collection(did, {'filters': pos('gt', 0)}, self.viewer)
+        self.assertEqual((gt['matched_count'], gt['items'][0]['title'], gt['items'][0]['position']),
+                         (1, 'Row 2', 1))
+        desc = self.query_collection(did, {
+            'filters': pos('between', [0, 1]),
+            'sorts': [{'field': {'kind': 'builtin', 'name': 'position'}, 'direction': 'desc'}],
+        }, self.viewer)
+        self.assertEqual([item['position'] for item in desc['items']], [1, 0])
+        # Hidden linked rows are excluded from visible_position numbering and filters.
+        hidden_note = self.make_note('Hidden position note', restricted=True)
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Hidden','{}'::jsonb,0)""",
+                (str(uuid.uuid4()), did, DEFAULT, hidden_note),
+            )
+        scoped = self.query_collection(did, {}, self.editor)
+        self.assertEqual([item['title'] for item in scoped['items']], ['Row 1', 'Row 2'])
+        self.assertEqual([item['position'] for item in scoped['items']], [0, 1])
+        hidden_eq = self.query_collection(did, {'filters': pos('equals', 0)}, self.editor)
+        self.assertEqual([item['title'] for item in hidden_eq['items']], ['Row 1'])
+        ranged = self.query_collection(did, {'filters': pos('between', [0, 1])}, self.editor)
+        self.assertEqual(ranged['matched_count'], 2)
+        self.assertEqual([item['position'] for item in ranged['items']], [0, 1])
+        page1 = self.query_collection(
+            did, {'filters': pos('between', [0, 1]), 'limit': 1}, self.editor)
+        page2 = self.query_collection(
+            did, {'filters': pos('between', [0, 1]), 'limit': 1, 'page': 2}, self.editor)
+        self.assertTrue(page1['has_more'])
+        self.assertEqual((page1['matched_count'], page2['matched_count']), (2, 2))
+        self.assertEqual([item['position'] for item in page1['items']], [0])
+        self.assertEqual([item['position'] for item in page2['items']], [1])
+        self.assertFalse(page2['has_more'])
+
+    def test_round2_saved_view_option_dependencies_block_global_removal(self):
+        cases = (
+            ('sel_eq', 'select', 'equals', 'A'),
+            ('sel_in', 'select', 'in', ['A']),
+            ('multi_any', 'multi_select', 'any', ['A']),
+            ('multi_all', 'multi_select', 'all', ['A']),
+        )
+        for pid, ptype, op, value in cases:
+            with self.subTest(pid=pid, op=op):
+                props = [{
+                    'id': pid, 'name': 'Options', 'type': ptype,
+                    'options': [
+                        {'value': 'A', 'color': 'gray'},
+                        {'value': 'B', 'color': 'blue'},
+                    ],
+                }]
+                db = self.create_db(f'View dep {pid}', props)
+                did = db['id']
+                views = [{
+                    'id': 'view-dep', 'name': 'Dep', 'kind': 'table',
+                    'visible_properties': [pid], 'widths': {},
+                    'filters': [{
+                        'field': {'kind': 'property', 'id': pid},
+                        'op': op, 'value': value,
+                    }],
+                    'filter_match': 'and', 'sorts': [], 'group_by': None,
+                    'date_property_id': None,
+                }]
+                saved = self.update_collection(did, {
+                    'views': views, 'default_view_id': 'view-dep',
+                    'expected_collection_rev': db['rev'],
+                }, self.owner)
+                self.assertEqual(saved['default_view_id'], 'view-dep')
+                with self.db() as c:
+                    self.assertEqual(
+                        c.execute(
+                            'SELECT count(*) AS n FROM collection_items WHERE collection_id=%s',
+                            (did,),
+                        ).fetchone()['n'], 0)
+                    rev = int(c.execute(
+                        'SELECT rev FROM property_definitions WHERE workspace_id=%s AND id=%s',
+                        (DEFAULT, pid),
+                    ).fetchone()['rev'])
+                with self.assertRaises(HTTPException) as err:
+                    self.routes['update_property'](
+                        pid,
+                        {'options': [{'value': 'B', 'color': 'blue'}], 'expected_rev': rev},
+                        self.owner,
+                    )
+                self.assertEqual(
+                    (err.exception.status_code, err.exception.detail),
+                    (409, 'option_remap_required'),
+                )
+                with self.db() as c:
+                    row = c.execute(
+                        'SELECT options, rev FROM property_definitions '
+                        'WHERE workspace_id=%s AND id=%s',
+                        (DEFAULT, pid),
+                    ).fetchone()
+                    self.assertEqual(
+                        [o['value'] for o in row['options']], ['A', 'B'])
+                    self.assertEqual(int(row['rev']), rev)
+        # Removing an option not referenced by any saved view still succeeds.
+        free_props = [{
+            'id': 'sel_free', 'name': 'Free', 'type': 'select',
+            'options': [
+                {'value': 'A', 'color': 'gray'},
+                {'value': 'B', 'color': 'blue'},
+            ],
+        }]
+        free_db = self.create_db('View free', free_props)
+        free_views = [{
+            'id': 'view-free', 'name': 'Free', 'kind': 'table',
+            'visible_properties': ['sel_free'], 'widths': {},
+            'filters': [{
+                'field': {'kind': 'property', 'id': 'sel_free'},
+                'op': 'equals', 'value': 'A',
+            }],
+            'filter_match': 'and', 'sorts': [], 'group_by': None,
+            'date_property_id': None,
+        }]
+        self.update_collection(free_db['id'], {
+            'views': free_views, 'default_view_id': 'view-free',
+            'expected_collection_rev': free_db['rev'],
+        }, self.owner)
+        with self.db() as c:
+            rev = int(c.execute(
+                "SELECT rev FROM property_definitions WHERE workspace_id=%s AND id='sel_free'",
+                (DEFAULT,),
+            ).fetchone()['rev'])
+        removed = self.routes['update_property'](
+            'sel_free',
+            {'options': [{'value': 'A', 'color': 'gray'}], 'expected_rev': rev},
+            self.owner,
+        )
+        self.assertEqual([o['value'] for o in removed['options']], ['A'])
+
+    def test_round2_builtin_emptiness_filters_rejected_for_query_and_views(self):
+        db = self.create_db('Builtin emptiness')
+        did = db['id']
+        for name in ('created', 'updated', 'position'):
+            for op in ('is_empty', 'is_not_empty'):
+                with self.subTest(name=name, op=op):
+                    clause = {'field': {'kind': 'builtin', 'name': name}, 'op': op}
+                    with self.assertRaises(ValueError):
+                        self.query_collection(did, {'filters': [clause]}, self.owner)
+                    view = {
+                        'id': 'view-bad', 'name': 'Bad', 'kind': 'table',
+                        'visible_properties': [], 'widths': {},
+                        'filters': [clause], 'filter_match': 'and',
+                        'sorts': [], 'group_by': None, 'date_property_id': None,
+                    }
+                    rev = int(self.db_meta(did)['rev'])
+                    with self.assertRaises(ValueError):
+                        self.update_collection(did, {
+                            'views': [view], 'default_view_id': 'view-bad',
+                            'expected_collection_rev': rev,
+                        }, self.owner)
+                    self.assertEqual(int(self.db_meta(did)['rev']), rev)
