@@ -472,12 +472,19 @@ def graph_view(row=Depends(current)):
 def backlinks(nid:str,row=Depends(current)):
     return read_service.backlinks(nid,row['scope'])
 @app.get('/api/search')
-def search(response:Response,q:str='',mode:str='keyword',row=Depends(current)):
-    result=read_service.search_notes(q,mode,row['scope'])
+def search(request:Request,response:Response,q:str='',mode:str='keyword',updated_after:str='',updated_before:str='',source:str='',parent_id:str='',collection_id:str='',row=Depends(current)):
+    if any(key not in {'q','mode','updated_after','updated_before','source','parent_id','collection_id'} for key in request.query_params.keys()):
+        raise HTTPException(400,'Invalid search filter')
+    try:
+        filters=read_service.parse_search_filters({'updated_after':updated_after,'updated_before':updated_before,'source':source,'parent_id':parent_id,'collection_id':collection_id})
+    except ValueError:
+        raise HTTPException(400,'Invalid search filter') from None
+    result=read_service.search_notes(q,mode,row['scope'],filters=filters)
     response.headers['X-Semantic-Available']='true' if result.semantic_available else 'false'
     return result
 
 _SEARCH_FIELDS = frozenset({'q','mode','expected_active','approval_id','model','external_query_confirmed'})
+_SEARCH_FILTER_FIELDS = frozenset(read_service.SEARCH_FILTER_KEYS)
 _SEARCH_MAX_BODY_BYTES = 8192
 _SEARCH_MODEL_RE = re.compile(r'^[A-Za-z0-9_./:-]{1,128}$')
 
@@ -514,7 +521,7 @@ def _canonical_search_uuid(value):
         return None
 
 def _parse_external_search_body(body:dict):
-    if type(body) is not dict or set(body) != _SEARCH_FIELDS:
+    if type(body) is not dict or not _SEARCH_FIELDS.issubset(body) or not set(body).issubset(_SEARCH_FIELDS | _SEARCH_FILTER_FIELDS):
         raise HTTPException(400, 'Invalid search request')
     confirmed = body['external_query_confirmed']
     if type(confirmed) is not bool:
@@ -535,7 +542,17 @@ def _parse_external_search_body(body:dict):
         raise HTTPException(400, 'Invalid search request')
     if confirmed is not True:
         raise HTTPException(403, 'External query confirmation required')
-    return q, mode, expected_active, approval_id, model
+    raw_filters = {}
+    for key in read_service.SEARCH_FILTER_KEYS:
+        if key in body:
+            if type(body[key]) is not str:
+                raise HTTPException(400, 'Invalid search filter')
+            raw_filters[key] = body[key]
+    try:
+        filters = read_service.parse_search_filters(raw_filters)
+    except ValueError:
+        raise HTTPException(400, 'Invalid search filter') from None
+    return q, mode, expected_active, approval_id, model, filters
 
 def _search_workspace_ids(c, scope, wid):
     scope.member(c)
@@ -564,16 +581,18 @@ def _check_external_search_binding(state, head, expected_active, approval_id, mo
             or state.config.model != model):
         raise HTTPException(409, 'External query changed; retry')
 
-def _rank_external_search(q, mode, scope, query_vector, model_version, expected_active, policy_epoch):
+def _rank_external_search(q, mode, scope, query_vector, model_version, expected_active, policy_epoch, filters=None):
     wid = scope.principal.workspace_id
     query_text = vector(query_vector)
     q_norm = read_service._norm(q).strip()
     tokens = read_service._search_tokens(q_norm)
+    filter_suffix, filter_params = read_service._search_filter_sql(filters)
+    nfilter_suffix, nfilter_params = read_service._search_filter_sql(filters, 'n')
     with db() as c:
         ids = _search_workspace_ids(c, scope, wid)
         live_map = read_service._live_allowed_map(c, ids)
     fallback_candidates = (
-        read_service._canonical_candidates(q, ids, live=live_map)
+        read_service._canonical_candidates(q, ids, live=live_map, filters=filters)
         if mode == 'hybrid' else []
     )
     heads = {wid: expected_active} if ids else {}
@@ -586,14 +605,14 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
             raise HTTPException(409, 'External query changed; retry')
         indexed_lexical = (
             read_service._indexed_lexical_candidates(
-                q, scope, suffix, params, query_text, model_version, heads, c, live=live_map,
+                q, scope, suffix, params, query_text, model_version, heads, c, live=live_map, filters=filters,
             ) if mode == 'hybrid' else []
         )
         rows = c.execute(
             'SELECT r.*, n.title, n.workspace_id FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id '
-            "WHERE NOT n.deleted AND r.rev=n.rev AND r.model_version=%s" + suffix +
+            "WHERE NOT n.deleted AND r.rev=n.rev AND r.model_version=%s" + suffix + nfilter_suffix +
             ' ORDER BY r.embedding <=> %s::vector LIMIT 50',
-            [model_version] + params + [query_text],
+            [model_version] + params + nfilter_params + [query_text],
         ).fetchall()
         rows = [row for row in rows if live_map.get(str(row['note_id'])) == row['rev']]
         lexical_merged = {}
@@ -644,7 +663,7 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
         suffix, params = read_service.allowed_sql(final_ids)
         live = {
             str(n['id']): n['rev']
-            for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted' + suffix, params)
+            for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted' + suffix + filter_suffix, params + filter_params)
         }
     result = read_service.SearchResults()
     result.semantic_available = True
@@ -659,7 +678,7 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
     result.extend(read_service._diversify(hits, 20))
     return result
 
-def _run_consented_search(q, mode, row, expected_active, approval_id, model, cancel_event=None):
+def _run_consented_search(q, mode, row, expected_active, approval_id, model, cancel_event=None, filters=None):
     scope = row['scope']
     wid = scope.principal.workspace_id
     with db() as c:
@@ -671,8 +690,9 @@ def _run_consented_search(q, mode, row, expected_active, approval_id, model, can
         policy_epoch = read_service._policy_epoch(c)
         if not read_service.generation_ready(c, ids, model_version):
             raise HTTPException(409, 'External query changed; retry')
+    filters = read_service.authorize_search_filters(scope, filters)
     if mode == 'keyword':
-        return read_service.search_notes(q, 'keyword', scope)
+        return read_service.search_notes(q, 'keyword', scope, filters=filters)
     query_vector = provider.embed_query_text(
         wid, q,
         user_id=scope.principal.user_id,
@@ -686,7 +706,7 @@ def _run_consented_search(q, mode, row, expected_active, approval_id, model, can
     if cancel_event is not None and cancel_event.is_set():
         raise SecurityError('transport')
     return _rank_external_search(
-        q, mode, scope, query_vector, model_version, expected_active, policy_epoch,
+        q, mode, scope, query_vector, model_version, expected_active, policy_epoch, filters=filters,
     )
 
 @app.post('/api/search')
@@ -695,7 +715,7 @@ async def search_external(request:Request,row=Depends(write_guard)):
         raise HTTPException(403, 'External query unavailable')
     try:
         body = await _read_search_json(request)
-        q, mode, expected_active, approval_id, model = _parse_external_search_body(body)
+        q, mode, expected_active, approval_id, model, filters = _parse_external_search_body(body)
     except HTTPException:
         raise
     except Exception:
@@ -703,7 +723,7 @@ async def search_external(request:Request,row=Depends(write_guard)):
     cancel_event = threading.Event()
     try:
         result = await asyncio.to_thread(
-            _run_consented_search, q, mode, row, expected_active, approval_id, model, cancel_event,
+            _run_consented_search, q, mode, row, expected_active, approval_id, model, cancel_event, filters=filters,
         )
     except asyncio.CancelledError:
         cancel_event.set()

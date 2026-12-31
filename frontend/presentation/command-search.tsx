@@ -1,10 +1,25 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import type { Citation, Note, NoteSummary, WikiClient } from "../contracts/wiki";
+import type { Citation, Note, NoteSummary, SearchFilters, WikiClient } from "../contracts/wiki";
 import { isComposing, errorMessage } from "./events";
 import { accessFailure, citationLink } from "./note-navigation";
 
 type Scope = "pages" | "content";
 export type Mode = "hybrid" | "keyword" | "semantic";
+type FilterChipKey = "updated" | "source" | "folder" | "collection";
+type FilterValues = Required<SearchFilters>;
+const emptyFilters: FilterValues = {
+  updated_after: "",
+  updated_before: "",
+  source: "",
+  parent_id: "",
+  collection_id: "",
+};
+const filterFields: Record<FilterChipKey, (keyof FilterValues)[]> = {
+  updated: ["updated_after", "updated_before"],
+  source: ["source"],
+  folder: ["parent_id"],
+  collection: ["collection_id"],
+};
 
 export type SearchSeed = { query: string; mode: Mode; scope?: Scope };
 const copyText = {
@@ -43,6 +58,25 @@ const copyText = {
     copyRag: "검색 RAG 컨텍스트 복사",
     stale: "검색 결과나 접근 권한이 변경되었습니다. 다시 검색하세요.",
     copying: "접근 권한 확인 중…",
+    filters: "검색 필터",
+    addFilter: "필터 추가",
+    filterUpdated: "수정일",
+    filterAfter: "이후",
+    filterBefore: "이전",
+    filterUpdatedAfter: "수정일 이후",
+    filterUpdatedBefore: "수정일 이전",
+    filterSource: "출처",
+    filterSourceValue: "출처 필터 값",
+    filterSourcePlaceholder: "예: local-wiki",
+    filterFolder: "폴더",
+    filterFolderValue: "폴더 필터",
+    filterAnyFolder: "모든 폴더",
+    filterCollection: "컬렉션",
+    filterCollectionValue: "컬렉션 ID",
+    filterCollectionPlaceholder: "컬렉션 UUID",
+    removeFilter: "필터 지우기",
+    filterError:
+      "검색 필터가 올바르지 않거나 더 이상 사용할 수 없습니다. 필터를 수정하거나 지우세요.",
   },
   en: {
     search: "Search",
@@ -79,6 +113,24 @@ const copyText = {
     copyRag: "Copy search RAG context",
     stale: "Results or access changed. Search again.",
     copying: "Checking access…",
+    filters: "Search filters",
+    addFilter: "Add filter",
+    filterUpdated: "Updated",
+    filterAfter: "From",
+    filterBefore: "To",
+    filterUpdatedAfter: "Updated after",
+    filterUpdatedBefore: "Updated before",
+    filterSource: "Source",
+    filterSourceValue: "Source filter value",
+    filterSourcePlaceholder: "e.g. local-wiki",
+    filterFolder: "Folder",
+    filterFolderValue: "Folder filter",
+    filterAnyFolder: "Any folder",
+    filterCollection: "Collection",
+    filterCollectionValue: "Collection ID",
+    filterCollectionPlaceholder: "Collection UUID",
+    removeFilter: "Remove filter",
+    filterError: "Search filter is invalid or no longer available. Adjust or remove the filter.",
   },
 };
 type Labels = typeof copyText.en;
@@ -141,7 +193,9 @@ export function CommandSearch({
     [copying, setCopying] = useState(false),
     [searched, setSearched] = useState(false),
     [error, setError] = useState(""),
-    [blocked, setBlocked] = useState(new Set<string>());
+    [blocked, setBlocked] = useState(new Set<string>()),
+    [filters, setFilters] = useState<FilterValues>(emptyFilters),
+    [activeFilters, setActiveFilters] = useState<FilterChipKey[]>([]);
   const generation = useRef(0),
     copyTicket = useRef(0),
     copyAbort = useRef<AbortController | null>(null),
@@ -154,6 +208,13 @@ export function CommandSearch({
     listId = id + "-results";
   const visibleIds = new Set(notes.map((note) => note.id)),
     previousIds = useRef(visibleIds);
+  const contextKey = getContextKey(),
+    previousContext = useRef(contextKey);
+  const parentIds = new Set(notes.map((note) => note.parent_id).filter(Boolean)),
+    folders = notes.filter((note) => parentIds.has(note.id));
+  const missingFolder = Boolean(
+    filters.parent_id && !folders.some((folder) => folder.id === filters.parent_id),
+  );
   const matchingPages = notes.filter(
     (n) =>
       !blocked.has(n.id) && n.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
@@ -172,6 +233,12 @@ export function CommandSearch({
     if ([...previousIds.current].some((noteId) => !visibleIds.has(noteId))) invalidate();
     previousIds.current = visibleIds;
   }, [notes]);
+  useEffect(() => {
+    if (previousContext.current !== contextKey) {
+      previousContext.current = contextKey;
+      invalidate();
+    }
+  }, [contextKey]);
   useEffect(() => {
     const option = document.getElementById(`${id}-option-${active}`),
       list = document.getElementById(listId);
@@ -204,6 +271,37 @@ export function CommandSearch({
     invalidate();
     setMode(value);
   }
+  function changeFilter(key: keyof FilterValues, value: string) {
+    invalidate();
+    setFilters((old) => ({ ...old, [key]: value }));
+  }
+  function addFilter(key: FilterChipKey) {
+    invalidate();
+    setActiveFilters((old) => (old.includes(key) ? old : [...old, key]));
+  }
+  function removeFilter(key: FilterChipKey) {
+    invalidate();
+    setActiveFilters((old) => old.filter((item) => item !== key));
+    setFilters((old) => {
+      const next = { ...old };
+      for (const field of filterFields[key]) next[field] = "";
+      return next;
+    });
+  }
+  function searchPath(q: string, searchMode: Mode, values: FilterValues) {
+    let path = `/search?q=${encodeURIComponent(q)}&mode=${searchMode}`;
+    for (const key of [
+      "updated_after",
+      "updated_before",
+      "source",
+      "parent_id",
+      "collection_id",
+    ] as const) {
+      const value = values[key].trim();
+      if (value) path += `&${key}=${encodeURIComponent(value)}`;
+    }
+    return path;
+  }
   function unavailable(e: unknown, noteId?: string) {
     setError(formatError(e));
     setSelected(null);
@@ -235,14 +333,19 @@ export function CommandSearch({
     setBusy(true);
     setSearched(true);
     try {
-      const found = await api<Citation[]>(`/search?q=${encodeURIComponent(query)}&mode=${mode}`);
+      const found = await api<Citation[]>(searchPath(query, mode, filters));
       if (current !== generation.current || context !== getContextKey()) return;
       // /notes is a bounded navigation list, not an exhaustive authorization set.
       // The scoped search response is authoritative; preview/open recheck live access.
       setResults(found);
       setActive(0);
     } catch (e) {
-      if (current === generation.current && context === getContextKey()) unavailable(e);
+      if (current === generation.current && context === getContextKey()) {
+        unavailable(e);
+        const status = Number((e as { status?: unknown }).status);
+        if (status === 400) setError(L.filterError);
+        else if (status === 409) setError(L.stale);
+      }
     } finally {
       if (current === generation.current && context === getContextKey()) setBusy(false);
     }
@@ -303,7 +406,8 @@ export function CommandSearch({
     const current = generation.current,
       context = getContextKey(),
       requestQuery = query,
-      requestMode = mode;
+      requestMode = mode,
+      requestFilters = { ...filters };
     const signature = (items: Citation[]) =>
       JSON.stringify(
         items
@@ -342,10 +446,9 @@ export function CommandSearch({
     };
     try {
       if (!(await contextReady())) return;
-      const fresh = await api<Citation[]>(
-        `/search?q=${encodeURIComponent(requestQuery)}&mode=${requestMode}`,
-        { signal: controller.signal },
-      );
+      const fresh = await api<Citation[]>(searchPath(requestQuery, requestMode, requestFilters), {
+        signal: controller.signal,
+      });
       if (!valid()) return;
       if (signature(fresh) !== snapshot) {
         invalidate();
@@ -380,7 +483,12 @@ export function CommandSearch({
       if (valid())
         onCopied(language === "ko" ? "검색 컨텍스트를 복사했습니다." : "Search context copied.");
     } catch (error) {
-      if (valid()) unavailable(error);
+      if (valid()) {
+        unavailable(error);
+        const status = Number((error as { status?: unknown }).status);
+        if (status === 400) setError(L.filterError);
+        else if (status === 409) setError(L.stale);
+      }
     } finally {
       if (ticket === copyTicket.current) {
         copyingRef.current = false;
@@ -533,6 +641,138 @@ export function CommandSearch({
           <p className="hint">{L.quickHint}</p>
         )}
       </div>
+      {scope === "content" && (
+        <div className="command-filters" role="group" aria-label={L.filters} lang={language}>
+          {activeFilters.map((key) => {
+            if (key === "updated")
+              return (
+                <div className="command-chip" data-filter="updated" key={key}>
+                  <span className="command-chip-label">{L.filterUpdated}</span>
+                  <label className="command-chip-field">
+                    <span aria-hidden="true">{L.filterAfter}</span>
+                    <input
+                      type="date"
+                      aria-label={L.filterUpdatedAfter}
+                      value={filters.updated_after}
+                      onChange={(event) => changeFilter("updated_after", event.target.value)}
+                    />
+                  </label>
+                  <label className="command-chip-field">
+                    <span aria-hidden="true">{L.filterBefore}</span>
+                    <input
+                      type="date"
+                      aria-label={L.filterUpdatedBefore}
+                      value={filters.updated_before}
+                      onChange={(event) => changeFilter("updated_before", event.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="command-chip-remove"
+                    aria-label={`${L.removeFilter}: ${L.filterUpdated}`}
+                    onClick={() => removeFilter("updated")}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            if (key === "source")
+              return (
+                <div className="command-chip" data-filter="source" key={key}>
+                  <span className="command-chip-label">{L.filterSource}</span>
+                  <input
+                    type="text"
+                    aria-label={L.filterSourceValue}
+                    lang={filters.source ? "" : language}
+                    placeholder={L.filterSourcePlaceholder}
+                    value={filters.source}
+                    onChange={(event) => changeFilter("source", event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="command-chip-remove"
+                    aria-label={`${L.removeFilter}: ${L.filterSource}`}
+                    onClick={() => removeFilter("source")}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            if (key === "folder")
+              return (
+                <div className="command-chip" data-filter="folder" key={key}>
+                  <span className="command-chip-label">{L.filterFolder}</span>
+                  <select
+                    aria-label={L.filterFolderValue}
+                    value={filters.parent_id}
+                    onChange={(event) => changeFilter("parent_id", event.target.value)}
+                  >
+                    <option value="">{L.filterAnyFolder}</option>
+                    {missingFolder && (
+                      <option value={filters.parent_id} lang="">
+                        {filters.parent_id}
+                      </option>
+                    )}
+                    {folders.map((folder) => (
+                      <option key={folder.id} value={folder.id} lang="">
+                        {folder.title || L.untitled}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="command-chip-remove"
+                    aria-label={`${L.removeFilter}: ${L.filterFolder}`}
+                    onClick={() => removeFilter("folder")}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            return (
+              <div className="command-chip" data-filter="collection" key={key}>
+                <span className="command-chip-label">{L.filterCollection}</span>
+                <input
+                  type="text"
+                  aria-label={L.filterCollectionValue}
+                  lang={filters.collection_id ? "" : language}
+                  placeholder={L.filterCollectionPlaceholder}
+                  value={filters.collection_id}
+                  onChange={(event) => changeFilter("collection_id", event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="command-chip-remove"
+                  aria-label={`${L.removeFilter}: ${L.filterCollection}`}
+                  onClick={() => removeFilter("collection")}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
+          <select
+            className="command-add-filter"
+            aria-label={L.addFilter}
+            value=""
+            disabled={activeFilters.length === 4}
+            onChange={(event) => {
+              const key = event.target.value as FilterChipKey;
+              if (key) addFilter(key);
+            }}
+          >
+            <option value="">{L.addFilter}</option>
+            {!activeFilters.includes("updated") && (
+              <option value="updated">{L.filterUpdated}</option>
+            )}
+            {!activeFilters.includes("source") && <option value="source">{L.filterSource}</option>}
+            {!activeFilters.includes("folder") && <option value="folder">{L.filterFolder}</option>}
+            {!activeFilters.includes("collection") && (
+              <option value="collection">{L.filterCollection}</option>
+            )}
+          </select>
+        </div>
+      )}
       <p className="hint command-state" role={error ? "alert" : "status"} aria-live="polite">
         {error ||
           (busy
