@@ -136,6 +136,7 @@ const copy = {
     savedInvalid: "저장 검색을 저장하지 못했습니다. 이름, 검색어, 필터를 확인하세요.",
     savedStale:
       "저장 검색이 다른 곳에서 변경되었습니다. 편집 내용을 유지했습니다. 목록을 새로고침한 뒤 다시 시도하세요.",
+    savedLimit: "저장 검색 한도(50개)에 도달했습니다.",
     savedUnreadable: "저장 검색 응답을 읽을 수 없습니다. 목록을 다시 불러오세요.",
     savedNotFound: "저장 검색을 찾을 수 없거나 더 이상 사용할 수 없습니다.",
     savedLoadError: "저장 검색을 불러오지 못했습니다.",
@@ -164,6 +165,7 @@ const copy = {
     savedInvalid: "Could not save the search. Check the name, query and filters.",
     savedStale:
       "This saved search changed elsewhere. Your edits are preserved; refresh the list and try again.",
+    savedLimit: "Saved search limit reached (50).",
     savedUnreadable: "Saved search response could not be read. Reload the list.",
     savedNotFound: "Saved search was not found or is no longer available.",
     savedLoadError: "Could not load saved searches.",
@@ -830,6 +832,95 @@ try {
       (await page.locator(".command-saved-open b").textContent()) === "Saved while loading" &&
       (await savedError.count()) === 0 &&
       (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length)) === lateSaveBefore + 1,
+  );
+
+  // Interrupted nonempty initial GET: 1 existing + create 2nd reconciles via
+  // a fresh context-guarded GET so both rows remain visible.
+  const existingRow = validatorRow({
+    id: "saved-existing-1",
+    name: "Existing one",
+    query_text: "기존",
+  });
+  await page.goto(origin);
+  await page.waitForFunction(() => typeof window.fixture?.remount === "function");
+  await page.evaluate((row) => {
+    window.fixture.savedByContext["workspace:fixture:alpha:0"] = [row];
+    window.fixture.savedOverrides.push({ method: "GET", path: "/saved-searches", mode: "pending" });
+    window.fixture.remount({ language: "en" });
+  }, existingRow);
+  await page.waitForFunction(() => window.fixture.savedPending.some((item) => item.method === "GET"));
+  await content();
+  await input.fill("토끼");
+  await savedCreateInput.fill("Second search");
+  const nonemptyGetBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length);
+  await savedCreateButton.click();
+  await page.waitForFunction(() => document.querySelectorAll(".command-saved-item").length === 2);
+  check(
+    "interrupted nonempty initial GET reconciles a create with a fresh GET showing both rows",
+    (await savedItems.count()) === 2 &&
+      (await page.locator(".command-saved-open b").allTextContents()).sort().join("|") === "Existing one|Second search" &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length)) === nonemptyGetBefore + 1 &&
+      (await page.evaluate(() => window.fixture.savedList().length)) === 2,
+  );
+  await page.evaluate((row) => {
+    const pendingItem = window.fixture.savedPending.find((item) => item.method === "GET");
+    pendingItem.resolve([row]);
+  }, existingRow);
+  await waitFrames();
+  check(
+    "late initial snapshot cannot remove the second row after reconciliation GET",
+    (await savedItems.count()) === 2 &&
+      (await page.locator(".command-saved-open b").allTextContents()).sort().join("|") === "Existing one|Second search",
+  );
+
+  // Interrupted full list: 50 existing + 409 limit rejection reconciles with
+  // a fresh GET so all 50 rows load and the user can delete one.
+  const capRows = Array.from({ length: 50 }, (_, index) =>
+    validatorRow({ id: `saved-cap-${index}`, name: `Cap ${index}`, query_text: `토끼 ${index}` }),
+  );
+  await page.goto(origin);
+  await page.waitForFunction(() => typeof window.fixture?.remount === "function");
+  await page.evaluate((rows) => {
+    window.fixture.savedByContext["workspace:fixture:alpha:0"] = rows;
+    window.fixture.savedOverrides.push({ method: "GET", path: "/saved-searches", mode: "pending" });
+    window.fixture.savedOverrides.push({
+      method: "POST",
+      path: "/saved-searches",
+      mode: "reject",
+      status: 409,
+      message: "Saved search limit reached",
+    });
+    window.fixture.remount({ language: "en" });
+  }, capRows);
+  await page.waitForFunction(() => window.fixture.savedPending.some((item) => item.method === "GET"));
+  await content();
+  await input.fill("토끼");
+  await savedCreateInput.fill("Over limit");
+  const capGetBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length);
+  const capPostBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length);
+  await savedCreateButton.click();
+  await page.waitForFunction(() => document.querySelectorAll(".command-saved-item").length === 50);
+  await waitFrames();
+  check(
+    "interrupted 50-row list reconciles a 409 limit rejection via one fresh GET without replay",
+    (await savedItems.count()) === 50 &&
+      (await savedError.textContent()) === copy.en.savedLimit &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length)) === capGetBefore + 1 &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length)) === capPostBefore + 1 &&
+      (await page.evaluate(() => window.fixture.savedList().length)) === 50,
+  );
+  await page.evaluate(() => {
+    const pendingItem = window.fixture.savedPending.find((item) => item.method === "GET");
+    pendingItem.resolve([]);
+  });
+  await waitFrames();
+  check("late empty initial snapshot cannot hide the 50 reconciled rows", (await savedItems.count()) === 50);
+  await page.locator(".command-saved-delete").first().click();
+  await page.waitForFunction(() => document.querySelectorAll(".command-saved-item").length === 49);
+  check(
+    "reconciled 50-row list lets the user delete one saved search",
+    (await savedItems.count()) === 49 &&
+      (await page.evaluate(() => window.fixture.savedList().length)) === 49,
   );
 
   // Mixed saved list with 251-emoji and exact 500-code-point queries loads;

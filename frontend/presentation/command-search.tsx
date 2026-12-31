@@ -429,6 +429,7 @@ export function CommandSearch({
       setSavedSearches([]);
       setSavedError(isUnreadableSavedSearch(e) ? L.savedUnreadable : L.savedLoadError);
     } finally {
+      if (savedLoadAbort.current === controller) savedLoadAbort.current = null;
       if (ticket === savedLoadGeneration.current && context === getContextKey())
         setSavedLoading(false);
     }
@@ -440,6 +441,7 @@ export function CommandSearch({
   ) {
     const ticket = ++savedOp.current;
     const context = getContextKey();
+    const interruptedLoad = savedLoadAbort.current !== null;
     savedLoadGeneration.current++;
     savedLoadAbort.current?.abort();
     savedLoadAbort.current = null;
@@ -447,18 +449,23 @@ export function CommandSearch({
     setError("");
     setSavedError("");
     setSavedBusy(true);
+    let reconcile = false;
     try {
       const payload = await request();
       if (ticket !== savedOp.current || context !== getContextKey()) return;
       const result = validate(payload);
       if (result === null) throw unreadableSavedSearch();
       apply(result);
+      if (interruptedLoad) reconcile = true;
     } catch (e) {
       if (ticket !== savedOp.current || context !== getContextKey()) return;
       setSavedError(savedErrorText(e));
-      if (isUnreadableSavedSearch(e)) void loadSavedSearches();
+      if (isUnreadableSavedSearch(e) || interruptedLoad) reconcile = true;
     } finally {
-      if (ticket === savedOp.current && context === getContextKey()) setSavedBusy(false);
+      if (ticket === savedOp.current && context === getContextKey()) {
+        setSavedBusy(false);
+        if (reconcile) void loadSavedSearches();
+      }
     }
   }
   function replaceSaved(updated: SavedSearch) {
