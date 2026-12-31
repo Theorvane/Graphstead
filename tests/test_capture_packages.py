@@ -169,7 +169,7 @@ class CapturePackagesContractTests(unittest.TestCase):
         self.assertIn('`404`', readme)
         self.assertIn('`401`', readme)
         self.assertIn('six read-only tools', readme_checks)
-        self.assertIn('`list_databases`', readme)
+        self.assertIn('`list_collections`', readme)
         self.assertIn('five capture-relevant read-only tools', readme_checks)
         self.assertNotIn('out-of-scope or revoked tokens fail with `401`', readme)
 
