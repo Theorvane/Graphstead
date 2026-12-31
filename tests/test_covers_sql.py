@@ -1504,5 +1504,234 @@ class CoverAssetSQLTests(DatabaseSQLFixture):
             self.assertEqual(calls, [])
 
 
+    def test_reporting_local_cooldown_defers_without_burning_attempts(self):
+        from app import worker
+
+        class CooldownHttp:
+            def __init__(self, clock):
+                self.clock = clock
+                self.until = {}
+                self.requests = []
+                self.resolver_calls = 0
+
+            def note_rate_limit(self, provider, retry_after=None):
+                seconds = retry_after if isinstance(retry_after, int) else 60
+                self.until[provider] = self.clock() + seconds
+                return seconds
+
+            def cooldown_remaining(self, provider):
+                return max(0.0, self.until.get(provider, 0.0) - self.clock())
+
+            def request(self, **kw):
+                self.requests.append((kw['provider'], kw['host'], kw['path']))
+                if self.cooldown_remaining(kw['provider']) > 0:
+                    raise CoverHttpError('rate_limited', retry_after=600)
+                self.resolver_calls += 1
+                if kw['host'] == 'unsplash.com' and kw['path'].endswith('/download'):
+                    return HttpResponse(
+                        200, (('content-type', 'application/json'),), b'{}', 'application/json')
+                raise CoverHttpError('transport')
+
+        http = CooldownHttp(self.clock)
+        providers = CoverProviders(
+            settings=ProviderSettings(
+                unsplash_key='unsplash-sql-canary-SECRET-cooldown',
+                unsplash_self_hosting_approved=True),
+            http=http,
+        )
+        commands = cover_commands.CoverCommands(providers=providers, clock=self.clock)
+        event_id = self.seed_reporting_event(0, 0, 'cooldownPhoto1')
+        with self.db() as c:
+            before = c.execute(
+                'SELECT status, attempts, updated FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertFalse(providers.is_cooling_down('unsplash'))
+        http.note_rate_limit('unsplash', 600)
+        self.assertTrue(providers.is_cooling_down('unsplash'))
+        self.assertGreater(providers.cooldown_remaining('unsplash'), 0)
+        with patch.object(cover_commands, '_DEFAULT_COMMANDS', commands):
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 1)
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts, updated FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual(row['status'], 'pending')
+        self.assertEqual(int(row['attempts']), 0)
+        self.assertEqual(row['updated'], before['updated'])
+        self.assertEqual(http.requests, [])
+        self.assertEqual(http.resolver_calls, 0)
+        self.clock.advance(601)
+        self.assertFalse(providers.is_cooling_down('unsplash'))
+        with patch.object(cover_commands, '_DEFAULT_COMMANDS', commands):
+            self.assertEqual(worker.drain_cover_reporting_events(limit=10), 1)
+        with self.db() as c:
+            row = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (event_id,),
+            ).fetchone()
+        self.assertEqual((row['status'], int(row['attempts'])), ('delivered', 1))
+        self.assertIsNotNone(row['delivered'])
+        self.assertEqual(http.requests, [
+            ('unsplash', 'unsplash.com', '/photos/cooldownPhoto1/download'),
+        ])
+        self.assertEqual(http.resolver_calls, 1)
+
+    def test_reporting_local_cooldown_skips_remaining_same_provider_batch(self):
+        class CooldownHttp:
+            def __init__(self, clock):
+                self.clock = clock
+                self.until = clock() + 600
+                self.requests = []
+
+            def cooldown_remaining(self, provider):
+                return max(0.0, self.until - self.clock())
+
+            def request(self, **kw):
+                self.requests.append((kw['provider'], kw['host'], kw['path']))
+                raise CoverHttpError('rate_limited', retry_after=600)
+
+        http = CooldownHttp(self.clock)
+        providers = CoverProviders(
+            settings=ProviderSettings(
+                unsplash_key='unsplash-sql-canary-SECRET-batch',
+                unsplash_self_hosting_approved=True),
+            http=http,
+        )
+        commands = cover_commands.CoverCommands(providers=providers, clock=self.clock)
+        first_id = self.seed_reporting_event(0, 0, 'batchPhoto001')
+        second_id = self.seed_reporting_event(0, 0, 'batchPhoto002')
+        with self.db() as c:
+            before = {
+                str(row['id']): (row['status'], int(row['attempts']), row['updated'])
+                for row in c.execute(
+                    'SELECT id, status, attempts, updated FROM cover_reporting_events'
+                ).fetchall()
+            }
+        commands.deliver_events([
+            {'id': first_id, 'provider': 'unsplash', 'source_id': 'batchPhoto001'},
+            {'id': second_id, 'provider': 'unsplash', 'source_id': 'batchPhoto002'},
+        ])
+        self.assertEqual(http.requests, [])
+        with self.db() as c:
+            after = {
+                str(row['id']): (row['status'], int(row['attempts']), row['updated'])
+                for row in c.execute(
+                    'SELECT id, status, attempts, updated FROM cover_reporting_events'
+                ).fetchall()
+            }
+        self.assertEqual(after[first_id], before[first_id])
+        self.assertEqual(after[second_id], before[second_id])
+        self.assertEqual(after[first_id][:2], ('pending', 0))
+        self.assertEqual(after[second_id][:2], ('pending', 0))
+
+    def test_reporting_local_cooldown_race_releases_claimed_attempt(self):
+        class RaceCooldownHttp:
+            def __init__(self, clock):
+                self.clock = clock
+                self.until = 0.0
+                self.requests = []
+
+            def cooldown_remaining(self, provider):
+                return max(0.0, self.until - self.clock())
+
+            def request(self, **kw):
+                self.requests.append((kw['provider'], kw['host'], kw['path']))
+                # Simulate a local cooldown triggered between the pre-check and call.
+                self.until = self.clock() + 600
+                raise CoverHttpError('rate_limited', retry_after=600, local_cooldown=True)
+
+        http = RaceCooldownHttp(self.clock)
+        providers = CoverProviders(
+            settings=ProviderSettings(
+                unsplash_key='unsplash-sql-canary-SECRET-race-cooldown',
+                unsplash_self_hosting_approved=True),
+            http=http,
+        )
+        commands = cover_commands.CoverCommands(providers=providers, clock=self.clock)
+        final_id = self.seed_reporting_event(2, 300, 'raceFinalPhoto1')
+        queued_id = self.seed_reporting_event(0, 0, 'raceQueuedPhoto2')
+        commands.deliver_events([
+            {'id': final_id, 'provider': 'unsplash', 'source_id': 'raceFinalPhoto1'},
+            {'id': queued_id, 'provider': 'unsplash', 'source_id': 'raceQueuedPhoto2'},
+        ])
+        self.assertEqual(len(http.requests), 1)
+        with self.db() as c:
+            final = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (final_id,),
+            ).fetchone()
+            queued = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (queued_id,),
+            ).fetchone()
+        self.assertEqual((final['status'], int(final['attempts']), final['delivered']),
+                         ('pending', 2, None))
+        self.assertEqual((queued['status'], int(queued['attempts']), queued['delivered']),
+                         ('pending', 0, None))
+
+    def test_reporting_upstream_http_429_exhausts_budget_and_defers_batch(self):
+        from app.infra.cover_http import CoverHttpClient
+        from test_cover_http import FakeRawSocket, FakeTLSContext, PUBLIC_IP, response_bytes
+
+        raw_429 = response_bytes(
+            b'', status='429 Too Many Requests',
+            headers=[('Retry-After', '600'), ('Content-Length', '0')],
+        )
+        resolver_calls = []
+        sockets = []
+
+        def resolver(host, port):
+            resolver_calls.append((host, port))
+            return [PUBLIC_IP]
+
+        class SocketFactory:
+            def __call__(self, version):
+                sock = FakeRawSocket(version)
+                sock.recv_script = [raw_429]
+                sockets.append(sock)
+                return sock
+
+        tls = FakeTLSContext()
+        http = CoverHttpClient(
+            resolver=resolver, socket_factory=SocketFactory(),
+            tls_context_factory=lambda: tls, clock=time.monotonic,
+        )
+        providers = CoverProviders(
+            settings=ProviderSettings(
+                unsplash_key='unsplash-sql-canary-SECRET-upstream-429',
+                unsplash_self_hosting_approved=True),
+            http=http,
+        )
+        commands = cover_commands.CoverCommands(providers=providers, clock=self.clock)
+        final_id = self.seed_reporting_event(2, 300, 'upstream429Photo1')
+        queued_id = self.seed_reporting_event(0, 0, 'upstream429Photo2')
+        commands.deliver_events([
+            {'id': final_id, 'provider': 'unsplash', 'source_id': 'upstream429Photo1'},
+            {'id': queued_id, 'provider': 'unsplash', 'source_id': 'upstream429Photo2'},
+        ])
+        self.assertEqual(resolver_calls, [('unsplash.com', 443)])
+        self.assertEqual(len(sockets), 1)
+        self.assertIn(
+            b'GET /photos/upstream429Photo1/download?force=true HTTP/1.1',
+            sockets[0].sent,
+        )
+        self.assertGreater(http.cooldown_remaining('unsplash'), 0)
+        with self.db() as c:
+            final = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (final_id,),
+            ).fetchone()
+            queued = c.execute(
+                'SELECT status, attempts, delivered FROM cover_reporting_events WHERE id=%s',
+                (queued_id,),
+            ).fetchone()
+        self.assertEqual((final['status'], int(final['attempts']), final['delivered']),
+                         ('failed', 3, None))
+        self.assertEqual((queued['status'], int(queued['attempts']), queued['delivered']),
+                         ('pending', 0, None))
+
+
 if __name__ == '__main__':
     unittest.main()

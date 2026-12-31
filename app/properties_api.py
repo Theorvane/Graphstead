@@ -137,6 +137,9 @@ def register_properties_api(app, current, write_guard):
                 ).fetchone()
                 if used_notes or used_items:
                     raise HTTPException(409, 'option_remap_required')
+            if new_values and new_values != old_values:
+                property_store.assert_options_compatible_with_saved_views(
+                    c, wid, prop_id, new_options)
             options_changed = not rules.json_equal(new_options, old_options)
             if validated['name'] == cur['name'] and not options_changed:
                 return _definition(cur)
