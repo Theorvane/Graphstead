@@ -23,22 +23,6 @@ SAFE_CSS_VAL_RE = re.compile(r'^[#a-zA-Z0-9(),.%\s_-]{1,64}$')
 
 MARKETPLACE_CATALOG = [
     {
-        'id': 'obsidian-daily-notes',
-        'version': '1.2.0',
-        'author': 'Graphstead Core',
-        'category': 'productivity',
-        'icon': 'i:calendar',
-        'verified': True,
-        'default_enabled': True,
-        'name': {'ko': '데일리 노트', 'en': 'Daily Notes'},
-        'description': {
-            'ko': '오늘 날짜(YYYY-MM-DD) 문서를 원클릭·단축키로 생성하고 일일 기록 템플릿을 자동 적용합니다.',
-            'en': 'Create or open today’s dated note (YYYY-MM-DD) with one click or command, using your daily template.',
-        },
-        'capabilities': ['sidebar_action', 'command_palette', 'note_creator'],
-        'default_settings': {'dateFormat': 'YYYY-MM-DD', 'prefix': ''},
-    },
-    {
         'id': 'obsidian-templates',
         'version': '1.1.0',
         'author': 'Graphstead Core',
@@ -153,6 +137,7 @@ MARKETPLACE_CATALOG = [
 ]
 
 CATALOG_BY_ID = {item['id']: item for item in MARKETPLACE_CATALOG}
+RETIRED_PLUGIN_IDS = frozenset({'obsidian-daily-notes'})
 
 
 def migrate_plugins(c):
@@ -210,7 +195,7 @@ def validate_custom_manifest(manifest: dict) -> dict:
         raise ValueError('Custom plugin manifest must be a JSON object')
     _validate_text(manifest)
     pid = validate_plugin_id(manifest.get('id', ''))
-    if pid in CATALOG_BY_ID:
+    if pid in CATALOG_BY_ID or pid in RETIRED_PLUGIN_IDS:
         raise ValueError('Custom plugin ID conflicts with a marketplace plugin')
     name = manifest.get('name')
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
@@ -334,10 +319,13 @@ def _workspace_plugins(scope):
         if not membership:
             raise HTTPException(403, 'Workspace membership required')
         _ensure_default_plugins(c, wid)
-        return c.execute(
+        rows = c.execute(
             'SELECT * FROM workspace_plugins WHERE workspace_id=%s ORDER BY installed_at ASC',
             (wid,),
         ).fetchall()
+        # Initialization runs first so historical markers remain authoritative;
+        # retired rows are hidden from every installed/marketplace result.
+        return [r for r in rows if r['plugin_id'] not in RETIRED_PLUGIN_IDS]
 
 
 def register_plugins_api(app, current, write_guard):
@@ -416,6 +404,8 @@ def register_plugins_api(app, current, write_guard):
     @app.put('/api/plugins/{plugin_id}')
     def update_plugin(plugin_id: str, body: dict, row=Depends(write_guard)):
         pid = validate_plugin_id(plugin_id)
+        if pid in RETIRED_PLUGIN_IDS:
+            raise HTTPException(404, 'Plugin not installed')
         scope = row['scope']
         wid = scope.principal.workspace_id
         if not isinstance(body, dict):

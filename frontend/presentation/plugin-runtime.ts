@@ -46,23 +46,15 @@ export const BUILTIN_TEMPLATES: TemplateDef[] = [
   },
 ];
 
-export function formatDailyTitle(format = "YYYY-MM-DD", prefix = "", date = new Date()): string {
-  const yyyy = String(date.getFullYear());
-  const mm = String(date.getMonth() + 1).padStart(2, "0");
-  const dd = String(date.getDate()).padStart(2, "0");
-  const base = (format || "YYYY-MM-DD")
-    .replace(/YYYY/g, yyyy)
-    .replace(/MM/g, mm)
-    .replace(/DD/g, dd);
-  return prefix ? `${prefix}${base}` : base;
-}
-
 export function renderTemplateString(
   template: string,
   vars: { title?: string; date?: Date } = {},
 ): string {
   const now = vars.date ?? new Date();
-  const dateStr = formatDailyTitle("YYYY-MM-DD", "", now);
+  const yyyy = String(now.getFullYear());
+  const mm = String(now.getMonth() + 1).padStart(2, "0");
+  const dd = String(now.getDate()).padStart(2, "0");
+  const dateStr = `${yyyy}-${mm}-${dd}`;
   const timeStr = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}`;
   return template
     .replace(/\{\{date\}\}/g, dateStr)

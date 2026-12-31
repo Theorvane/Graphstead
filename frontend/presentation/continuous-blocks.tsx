@@ -2,7 +2,7 @@ import * as MD from "../domain/markdown";
 import type { MarkdownBlock } from "../contracts/markdown";
 import type { NoteSummary, WikiClient } from "../contracts/wiki";
 import { isComposing } from "./events";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { replaceSlice } from "../domain/document";
 import {
@@ -13,13 +13,16 @@ import {
 } from "./block-session";
 import { Crepe, type CrepeLocale } from "@milkdown/crepe";
 import { editorViewCtx } from "@milkdown/kit/core";
+import { posToDOMRect } from "@milkdown/kit/prose";
+import type { Node as ProseNode } from "@milkdown/kit/prose/model";
+import type { EditorView } from "@milkdown/kit/prose/view";
 import { $inputRule } from "@milkdown/kit/utils";
 import { InputRule } from "@milkdown/kit/prose/inputrules";
 import { TextSelection } from "@milkdown/kit/prose/state";
 import { EditorView as CodeMirrorView } from "@codemirror/view";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
-import { flip, offset, shift, size } from "@floating-ui/dom";
+import { computePosition, flip, offset, shift, size } from "@floating-ui/dom";
 import { renderBlockMenu } from "./block-menu";
 import { citationLink } from "./note-navigation";
 import {
@@ -35,6 +38,12 @@ import "./block-editor.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import "@milkdown/crepe/theme/common/style.css";
 import "@milkdown/crepe/theme/frame.css";
+
+export type TemplateBlocksSnapshot = { body: string; touched: boolean } | { blocked: true };
+
+export interface TemplateBlocksHandle {
+  snapshot: () => TemplateBlocksSnapshot;
+}
 
 type BlockKindKey =
   | "p"
@@ -151,6 +160,8 @@ function placeCaretAtEdge(editor: HTMLElement, edge: "start" | "end") {
 
 function RichSegmentEditor({
   initialMarkdown,
+  sourceSlice,
+  slashHostRef,
   lineEnding,
   crepeLocale,
   placeholder,
@@ -168,6 +179,8 @@ function RichSegmentEditor({
   linkDocumentDescription,
 }: {
   initialMarkdown: string;
+  sourceSlice: string;
+  slashHostRef?: React.RefObject<HTMLElement | null>;
   lineEnding: "\n" | "\r\n";
   crepeLocale: Partial<CrepeLocale>;
   placeholder: string;
@@ -187,12 +200,14 @@ function RichSegmentEditor({
   const root = useRef<HTMLDivElement>(null);
   const changeRef = useRef(onChange);
   const initialRef = useRef(initialMarkdown);
+  const initialSliceRef = useRef(sourceSlice);
+  const initialDocRef = useRef<ProseNode | null>(null);
   const templateRef = useRef(
     /[\r\n]/.test(initialMarkdown)
       ? initialMarkdown
       : initialMarkdown + (lineEnding === "\r\n" ? "\r\n" : ""),
   );
-  const lastSyncedRef = useRef(initialMarkdown);
+  const lastSyncedRef = useRef(sourceSlice);
   const composingRef = useRef(false);
   const readOnlyRef = useRef(readOnly);
   const caretRef = useRef(onCaretMoved);
@@ -207,29 +222,33 @@ function RichSegmentEditor({
   linkRequestRef.current = onDocumentLink;
 
   useEffect(() => {
-    if (!root.current) return;
+    const rootEl = root.current;
+    if (!rootEl) return;
     let disposed = false;
     let ready = false;
-    let liveView: { composing: boolean } | null = null;
+    let liveView: EditorView | null = null;
+    let slashMenuElement: HTMLElement | null = null;
+    let hideSlashMenu: (() => void) | null = null;
+    let registeredHandle = false;
 
     // Rich node views live inside the language-neutral document. Give their
     // known English controls a local scope without assigning a language to data.
     const scopeControls = () => {
-      root.current
-        ?.querySelectorAll<HTMLElement>(
+      rootEl
+        .querySelectorAll<HTMLElement>(
           "button, .milkdown-code-block .tools, .milkdown-code-block .language-picker",
         )
         .forEach((control) => {
           control.lang = "en";
         });
-      root.current
-        ?.querySelectorAll<HTMLElement>(".language-list [data-language]")
+      rootEl
+        .querySelectorAll<HTMLElement>(".language-list [data-language]")
         .forEach((option) => option.setAttribute("role", "option"));
-      root.current
-        ?.querySelectorAll<HTMLElement>(".milkdown .editor")
+      rootEl
+        .querySelectorAll<HTMLElement>(".milkdown .editor")
         .forEach((editor) => editor.setAttribute("lang", ""));
       const editable = !readOnlyRef.current;
-      root.current?.querySelectorAll<HTMLElement>(".cm-content").forEach((content) => {
+      rootEl.querySelectorAll<HTMLElement>(".cm-content").forEach((content) => {
         const wanted = editable ? "true" : "false";
         if (content.getAttribute("contenteditable") !== wanted)
           content.setAttribute("contenteditable", wanted);
@@ -238,7 +257,7 @@ function RichSegmentEditor({
       });
     };
     const controlsObserver = new MutationObserver(scopeControls);
-    controlsObserver.observe(root.current, {
+    controlsObserver.observe(rootEl, {
       childList: true,
       subtree: true,
       attributes: true,
@@ -249,7 +268,7 @@ function RichSegmentEditor({
     // composition keys cannot be mistaken for slash-menu or shortcut commands.
     const guardComposition = (event: KeyboardEvent) => {
       if (
-        root.current?.contains(event.target as Node) &&
+        rootEl.contains(event.target as Node) &&
         (composingRef.current || isComposing(event)) &&
         [
           "Enter",
@@ -268,9 +287,69 @@ function RichSegmentEditor({
     };
     window.addEventListener("keydown", guardComposition, true);
 
+    const boundary =
+      rootEl.closest<HTMLElement>(".nt-editor-scroll, .nt-pane, .scroll") ?? undefined;
+    const slashRoot = slashHostRef?.current?.isConnected
+      ? (slashHostRef.current ?? undefined)
+      : undefined;
+    const slashMiddlewares = [
+      flip({ boundary, padding: 8 }),
+      offset(10),
+      shift({ boundary, padding: 8, crossAxis: true }),
+      size({
+        boundary,
+        padding: 8,
+        apply({ availableWidth, availableHeight, elements }) {
+          const menu = elements.floating;
+          const list = menu.querySelector<HTMLElement>(".block-command-list");
+          const hint = menu.querySelector<HTMLElement>(".block-command-hint");
+          const maxWidth = Math.max(0, Math.floor(availableWidth));
+          const maxHeight = Math.max(0, Math.floor(availableHeight));
+          menu.style.maxWidth = `${maxWidth}px`;
+          menu.style.maxHeight = `${maxHeight}px`;
+          if (list) {
+            const hintHeight = hint?.offsetHeight ?? 0;
+            const listHeight = Math.max(0, maxHeight - hintHeight - 2);
+            list.style.width = `${Math.max(0, Math.min(336, maxWidth))}px`;
+            list.style.maxWidth = `${maxWidth}px`;
+            list.style.maxHeight = `${Math.min(350, listHeight)}px`;
+          }
+        },
+      }),
+    ];
+    const slashReferenceVisible = (rect: DOMRect) => {
+      if (!boundary) return true;
+      const bounds = boundary.getBoundingClientRect();
+      return (
+        rect.bottom > bounds.top &&
+        rect.top < bounds.bottom &&
+        rect.right > bounds.left &&
+        rect.left < bounds.right
+      );
+    };
+    const positionSlashMenu = (menu: HTMLElement, x: number, y: number) => {
+      menu.style.left = `${x}px`;
+      menu.style.top = `${y}px`;
+      if (!boundary) return;
+      const padding = 8;
+      const bounds = boundary.getBoundingClientRect();
+      for (let pass = 0; pass < 2; pass += 1) {
+        const rect = menu.getBoundingClientRect();
+        let dx = 0;
+        let dy = 0;
+        if (rect.left < bounds.left + padding) dx = bounds.left + padding - rect.left;
+        else if (rect.right > bounds.right - padding) dx = bounds.right - padding - rect.right;
+        if (rect.top < bounds.top + padding) dy = bounds.top + padding - rect.top;
+        else if (rect.bottom > bounds.bottom - padding) dy = bounds.bottom - padding - rect.bottom;
+        if (!dx && !dy) break;
+        menu.style.left = `${(Number.parseFloat(menu.style.left) || 0) + dx}px`;
+        menu.style.top = `${(Number.parseFloat(menu.style.top) || 0) + dy}px`;
+      }
+    };
+
     const styleNonce = document.querySelector<HTMLMetaElement>('meta[name="style-nonce"]')?.content;
     const instance = new Crepe({
-      root: root.current,
+      root: rootEl,
       defaultValue: initialRef.current,
       preserveSource: true,
       ariaLabel,
@@ -293,13 +372,16 @@ function RichSegmentEditor({
       },
       featureConfigs: {
         [Crepe.Feature.BlockEdit]: {
-          renderMenu: (context) =>
-            renderBlockMenu(context, {
+          renderMenu: (context) => {
+            slashMenuElement = context.container;
+            hideSlashMenu = () => context.hide();
+            return renderBlockMenu(context, {
               label: (item) =>
                 item.key === LINK_DOCUMENT_KEY ? linkCopyRef.current.label : item.label,
               description: (item) =>
                 item.key === LINK_DOCUMENT_KEY ? linkCopyRef.current.description : undefined,
-            }),
+            });
+          },
           buildMenu: (builder) => {
             if (readOnlyRef.current || !linkRequestRef.current) return;
             builder.getGroup("text").addItem(LINK_DOCUMENT_KEY, {
@@ -312,34 +394,9 @@ function RichSegmentEditor({
             });
           },
           slashMenu: {
+            root: slashRoot,
             floatingUIOptions: {
-              middleware: [
-                flip({
-                  boundary: root.current.closest(".scroll") ?? undefined,
-                  padding: 8,
-                }),
-                offset(10),
-                shift({
-                  boundary: root.current.closest(".scroll") ?? undefined,
-                  padding: 8,
-                }),
-                size({
-                  boundary: root.current.closest(".scroll") ?? undefined,
-                  padding: 8,
-                  apply({ availableHeight, elements }) {
-                    const list =
-                      elements.floating.querySelector<HTMLElement>(".block-command-list");
-                    if (list)
-                      list.style.maxHeight = `${Math.max(
-                        40,
-                        Math.min(
-                          350,
-                          availableHeight - (elements.floating.offsetHeight - list.offsetHeight),
-                        ),
-                      )}px`;
-                  },
-                }),
-              ],
+              middleware: slashMiddlewares,
             },
           },
           textGroup: { label: "Text & structure" },
@@ -393,7 +450,10 @@ function RichSegmentEditor({
     instance.editor.use(taskListShortcut());
     crepeRef.current = instance;
 
-    const read = () => {
+    const currentText = () => {
+      if (liveView && initialDocRef.current && liveView.state.doc.eq(initialDocRef.current)) {
+        return initialSliceRef.current;
+      }
       const serialized = instance
         .getMarkdown()
         .replace(/\r?\n$/, "")
@@ -401,10 +461,16 @@ function RichSegmentEditor({
       return MD.applyLf(templateRef.current, serialized);
     };
 
+    const read = () => {
+      const next = currentText();
+      lastSyncedRef.current = next;
+      return next;
+    };
+
     const sync = (force = false) => {
       if (!ready || disposed || readOnlyRef.current) return;
       if (!force && (composingRef.current || liveView?.composing)) return;
-      const next = read();
+      const next = currentText();
       if (next === lastSyncedRef.current) return;
       lastSyncedRef.current = next;
       changeRef.current(next);
@@ -413,15 +479,17 @@ function RichSegmentEditor({
     const onCompositionStart = () => {
       sync(true);
       composingRef.current = true;
-      root.current?.closest(".rich-segment")?.classList.add("is-composing");
+      rootEl.closest(".rich-segment")?.classList.add("is-composing");
     };
     const onCompositionEnd = () => {
       composingRef.current = false;
-      root.current?.closest(".rich-segment")?.classList.remove("is-composing");
-      queueMicrotask(() => sync(true));
+      rootEl.closest(".rich-segment")?.classList.remove("is-composing");
+      queueMicrotask(() => {
+        if (!disposed) sync(true);
+      });
     };
-    root.current.addEventListener("compositionstart", onCompositionStart, true);
-    root.current.addEventListener("compositionend", onCompositionEnd, true);
+    rootEl.addEventListener("compositionstart", onCompositionStart, true);
+    rootEl.addEventListener("compositionend", onCompositionEnd, true);
 
     instance.on((listener) => {
       listener.markdownUpdated(() => {
@@ -435,39 +503,95 @@ function RichSegmentEditor({
       });
     });
 
-    instance.create().then(() => {
-      ready = true;
-      if (disposed) return;
-      instance.editor.action((ctx) => {
-        liveView = ctx.get(editorViewCtx);
-      });
-      instance.setReadonly(readOnlyRef.current);
-      scopeControls();
-      const editor = root.current?.querySelector<HTMLElement>(".milkdown .editor");
-      if (editor) editor.setAttribute("lang", "");
-      onHandle({
-        read,
-        isComposing: () => composingRef.current || Boolean(liveView?.composing),
-        focus: (edge = "end") => {
-          const target = root.current?.querySelector<HTMLElement>(".milkdown .editor");
-          if (target) placeCaretAtEdge(target, edge);
-        },
-      });
-      if (autoFocus && !readOnlyRef.current) {
-        const target = root.current?.querySelector<HTMLElement>(".milkdown .editor");
-        if (target) placeCaretAtEdge(target, "end");
+    const repositionSlash = () => {
+      if (!slashMenuElement || !liveView || disposed) return;
+      if (slashMenuElement.dataset.show !== "true") return;
+      const { ranges } = liveView.state.selection;
+      if (!ranges.length) return;
+      const from = Math.min(...ranges.map((range) => range.$from.pos));
+      const to = Math.max(...ranges.map((range) => range.$to.pos));
+      const view = liveView;
+      const menu = slashMenuElement;
+      const referenceRect = posToDOMRect(view, from, to);
+      if (!slashReferenceVisible(referenceRect)) {
+        hideSlashMenu?.();
+        return;
       }
-    });
+      const virtualEl = {
+        getBoundingClientRect: () => referenceRect,
+      };
+      computePosition(virtualEl, menu, {
+        placement: "bottom-start",
+        middleware: slashMiddlewares,
+      })
+        .then(({ x, y }) => {
+          if (disposed || menu.dataset.show !== "true") return;
+          const currentRanges = view.state.selection.ranges;
+          if (
+            currentRanges.length &&
+            !slashReferenceVisible(
+              posToDOMRect(
+                view,
+                Math.min(...currentRanges.map((range) => range.$from.pos)),
+                Math.max(...currentRanges.map((range) => range.$to.pos)),
+              ),
+            )
+          ) {
+            hideSlashMenu?.();
+            return;
+          }
+          positionSlashMenu(menu, x, y);
+        })
+        .catch(() => {});
+    };
+    boundary?.addEventListener("scroll", repositionSlash, { passive: true });
+    window.addEventListener("scroll", repositionSlash, { passive: true });
+
+    instance
+      .create()
+      .then(() => {
+        if (disposed || crepeRef.current !== instance) return;
+        instance.editor.action((ctx) => {
+          liveView = ctx.get(editorViewCtx);
+          initialDocRef.current = liveView?.state.doc ?? null;
+        });
+        if (disposed) return;
+        ready = true;
+        instance.setReadonly(readOnlyRef.current);
+        scopeControls();
+        const editor = rootEl.querySelector<HTMLElement>(".milkdown .editor");
+        if (editor) editor.setAttribute("lang", "");
+        onHandle({
+          read,
+          isComposing: () => composingRef.current || Boolean(liveView?.composing),
+          focus: (edge = "end") => {
+            const target = rootEl.querySelector<HTMLElement>(".milkdown .editor");
+            if (target) placeCaretAtEdge(target, edge);
+          },
+        });
+        registeredHandle = true;
+        if (autoFocus && !readOnlyRef.current) {
+          const target = rootEl.querySelector<HTMLElement>(".milkdown .editor");
+          if (target) placeCaretAtEdge(target, "end");
+        }
+      })
+      .catch(() => {
+        if (crepeRef.current === instance) crepeRef.current = null;
+      });
 
     return () => {
       disposed = true;
-      crepeRef.current = null;
-      onHandle(null);
+      if (crepeRef.current === instance) crepeRef.current = null;
+      if (registeredHandle) onHandle(null);
       window.removeEventListener("keydown", guardComposition, true);
-      root.current?.removeEventListener("compositionstart", onCompositionStart, true);
-      root.current?.removeEventListener("compositionend", onCompositionEnd, true);
+      boundary?.removeEventListener("scroll", repositionSlash);
+      window.removeEventListener("scroll", repositionSlash);
+      rootEl.removeEventListener("compositionstart", onCompositionStart, true);
+      rootEl.removeEventListener("compositionend", onCompositionEnd, true);
       controlsObserver.disconnect();
-      instance.destroy();
+      try {
+        void Promise.resolve(instance.destroy()).catch(() => {});
+      } catch {}
     };
   }, []);
 
@@ -632,6 +756,8 @@ export function Blocks({
   readOnly = false,
   notes = [],
   onSection,
+  embeddedRef,
+  slashHostRef,
 }: {
   raw: string;
   setRaw: (value: string) => void;
@@ -640,12 +766,18 @@ export function Blocks({
   readOnly?: boolean;
   notes?: NoteSummary[];
   onSection?: (value: string) => void;
+  embeddedRef?: React.Ref<TemplateBlocksHandle>;
+  slashHostRef?: React.RefObject<HTMLElement | null>;
 }) {
   const { t, i18n } = useTranslation();
+  const embedded = embeddedRef != null;
   const [epoch, setEpoch] = useState(0);
   const rawRef = useRef(raw);
+  const baselineRawRef = useRef(raw);
   const readOnlyRef = useRef(readOnly);
   readOnlyRef.current = readOnly;
+  const setRawRef = useRef(setRaw);
+  setRawRef.current = setRaw;
   const segmentsRef = useRef<DocumentSegment[]>(
     buildSegments(raw, MD.parse(raw), supported, MD.eol(raw)),
   );
@@ -747,8 +879,10 @@ export function Blocks({
   const prevDocRef = useRef(documentKey);
   useEffect(() => {
     if (prevDocRef.current !== documentKey || raw !== rawRef.current) {
+      const docChanged = prevDocRef.current !== documentKey;
       prevDocRef.current = documentKey;
       rawRef.current = raw;
+      if (docChanged) baselineRawRef.current = raw;
       const nextSegments = buildSegments(raw, MD.parse(raw), supported, MD.eol(raw));
       segmentsRef.current = nextSegments;
       setSegments(nextSegments);
@@ -806,7 +940,7 @@ export function Blocks({
     rawRef.current = nextRaw;
     segmentsRef.current = nextSegments;
     setSegments(nextSegments);
-    setRaw(nextRaw);
+    setRawRef.current(nextRaw);
     return nextRaw;
   }
 
@@ -822,25 +956,60 @@ export function Blocks({
     segmentsRef.current = nextSegments;
     setSegments(nextSegments);
     setEpoch((e) => e + 1);
-    setRaw(nextRaw);
+    setRawRef.current(nextRaw);
   }
 
+  function flushGlobal() {
+    for (const seg of [...segmentsRef.current]) {
+      if (seg.kind !== "rich") continue;
+      const handle = handlesRef.current.get(seg.id);
+      if (!handle || handle.isComposing()) continue;
+      patchSegment(seg.id, handle.read());
+    }
+    return rawRef.current;
+  }
+
+  function flushEmbedded(): boolean {
+    if (readOnlyRef.current) return true;
+    if (canvasComposingRef.current) return false;
+    const current = segmentsRef.current;
+    for (const seg of current) {
+      if (seg.kind !== "rich") continue;
+      const handle = handlesRef.current.get(seg.id);
+      if (handle?.isComposing()) return false;
+    }
+    for (const seg of current) {
+      if (seg.kind !== "rich") continue;
+      const handle = handlesRef.current.get(seg.id);
+      if (!handle) continue;
+      patchSegment(seg.id, handle.read());
+    }
+    return true;
+  }
+
+  function snapshot(): TemplateBlocksSnapshot {
+    if (!flushEmbedded()) return { blocked: true };
+    const body = rawRef.current;
+    return { body, touched: body !== baselineRawRef.current };
+  }
+
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  const flushGlobalRef = useRef(flushGlobal);
+  flushGlobalRef.current = flushGlobal;
+
+  useImperativeHandle(embeddedRef, () => ({ snapshot: () => snapshotRef.current() }), [
+    embeddedRef,
+  ]);
+
   useEffect(() => {
-    if (readOnly) return;
-    const flush = () => {
-      for (const seg of [...segmentsRef.current]) {
-        if (seg.kind !== "rich") continue;
-        const handle = handlesRef.current.get(seg.id);
-        if (!handle || handle.isComposing()) continue;
-        patchSegment(seg.id, handle.read());
-      }
-      return rawRef.current;
-    };
+    if (readOnly || embedded) return;
+    const flush = () => flushGlobalRef.current();
     window.wikiFlushBlock = flush;
     return () => {
       if (window.wikiFlushBlock === flush) delete window.wikiFlushBlock;
     };
-  }, [readOnly]);
+  }, [readOnly, embedded]);
 
   function reportSectionFromSelection() {
     if (!onSection) return;
@@ -954,9 +1123,25 @@ export function Blocks({
     <div
       ref={canvasRef}
       className={"md notion-canvas" + (empty ? " empty-document" : "")}
-      id="blocks"
+      id={embedded ? undefined : "blocks"}
       data-readonly={readOnly ? "true" : undefined}
       aria-label={t("blocks.listAriaLabel")}
+      onClickCapture={(event) => {
+        if (!embedded) return;
+        const target = event.target as Element | null;
+        if (target?.closest?.("a")) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
+      onAuxClickCapture={(event) => {
+        if (!embedded) return;
+        const target = event.target as Element | null;
+        if (target?.closest?.("a")) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
       onCompositionStartCapture={() => {
         canvasComposingRef.current = true;
       }}
@@ -994,6 +1179,8 @@ export function Blocks({
             <RichSegmentEditor
               key={key}
               initialMarkdown={initialMarkdown}
+              sourceSlice={slice}
+              slashHostRef={slashHostRef}
               lineEnding={lineEnding}
               crepeLocale={crepeLocale}
               placeholder={t("blocks.placeholder")}
@@ -1032,8 +1219,9 @@ export function Blocks({
       })}
       <DocumentLinkDialog
         open={linkPickerOpen && !readOnly}
+        embedded={embedded}
         notes={notes}
-        currentId={documentKey}
+        currentId={embedded ? `template:${documentKey}` : documentKey}
         onSelect={(target) => finishDocumentLink(target)}
         onClose={() => finishDocumentLink()}
         onRestoreFocus={restoreLinkFocus}

@@ -4,7 +4,15 @@ import type { Collection } from "../contracts/collections";
 import type { CoverResolveEntry, CoverTarget } from "../contracts/covers";
 import { createCollectionsClient } from "../adapters/web/collections-client";
 import { createCoversClient } from "../adapters/web/covers-client";
+import { createNoteTemplatesClient } from "../adapters/web/note-templates-client";
 import { createPropertiesClient } from "../adapters/web/properties-client";
+import type { NoteTemplateDetail } from "../contracts/note-templates";
+import {
+  noteToTemplateDraft,
+  type SaveAsTemplateDraft,
+  resolvedBrowserTimeZone,
+} from "../domain/note-templates";
+import { freshTemplateRequestId } from "../application/note-template-commands";
 import {
   coverRequestGuard,
   coverTargetKey,
@@ -76,6 +84,15 @@ import { useChatSessions } from "./use-chat-sessions";
 import { CollectionSidebar } from "./collections/collection-sidebar";
 import { CollectionWorkspace } from "./collections/collection-workspace";
 import { CreateCollectionPanel } from "./collections/create-collection";
+import { NewPageMenu } from "./note-templates/new-page-menu";
+import {
+  SaveTemplateDialog,
+  TemplateManager,
+  TemplateTitleDialog,
+  isAmbiguousTemplateError,
+  templateErrorCode,
+  templateErrorText,
+} from "./note-templates/template-manager";
 import { NotePropertiesStrip } from "./properties/note-properties-strip";
 import { subscribeWorkspaceSync } from "../adapters/web/workspace-sync";
 import {
@@ -83,7 +100,6 @@ import {
   buildStructuredRagPrompt,
   collectWorkspaceTags,
   countMarkdownStats,
-  formatDailyTitle,
   renderTemplateString,
 } from "./plugin-runtime";
 import { WorkspaceSwitcher } from "./workspace-switcher";
@@ -509,6 +525,24 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       q?: string;
     }>({}),
     [createCollectionOpen, setCreateCollectionOpen] = useState(false),
+    [templateManagerOpen, setTemplateManagerOpen] = useState(false),
+    [templateManagerInitialId, setTemplateManagerInitialId] = useState<string | null>(null),
+    [templateManagerReturnFocus, setTemplateManagerReturnFocus] = useState<HTMLElement | null>(
+      null,
+    ),
+    [templateRefreshToken, setTemplateRefreshToken] = useState(0),
+    [saveTemplateDialog, setSaveTemplateDialog] = useState<{
+      draft: SaveAsTemplateDraft;
+      returnFocus: HTMLElement | null;
+      seedCollections: ReadonlyMap<string, string>;
+    } | null>(null),
+    [templateTitlePrompt, setTemplateTitlePrompt] = useState<{
+      detail: NoteTemplateDetail;
+      returnFocus: HTMLElement | null;
+    } | null>(null),
+    [templateTitleBusy, setTemplateTitleBusy] = useState(false),
+    [templateTitleError, setTemplateTitleError] = useState<string | null>(null),
+    [templateTitleAmbiguous, setTemplateTitleAmbiguous] = useState(false),
     [agentTrigger, setAgentTrigger] = useState<{
       seq: number;
       action: AgentActionType;
@@ -696,6 +730,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     collectionListSeq = useRef(0),
     selectionReplacementPending = useRef(false),
     pendingCollectionIds = useRef(new Set<string>()),
+    templateApplyPending = useRef<{
+      key: string;
+      requestId: string;
+      detail: NoteTemplateDetail;
+      title: string;
+      timezone: string;
+      parentId: string | null;
+    } | null>(null),
+    templateTitleAttempt = useRef<{
+      key: string;
+      requestId: string;
+      title: string;
+      timezone: string;
+    } | null>(null),
+    saveAsSeqRef = useRef(0),
+    saveAsAbortRef = useRef<AbortController | null>(null),
     statusRefreshSeq = useRef(0),
     adoptionSearchSeq = useRef(0),
     adoptionPreviewSeq = useRef(0),
@@ -791,6 +841,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const collectionsClient = useMemo(() => createCollectionsClient(api), [api]);
   const propertiesClient = useMemo(() => createPropertiesClient(api), [api]);
   const coversClient = useMemo(() => createCoversClient(api), [api]);
+  const noteTemplatesClient = useMemo(() => createNoteTemplatesClient(api), [api]);
   if (!pageCoverGuardRef.current) pageCoverGuardRef.current = coverRequestGuard();
   function clearDraftNonce() {
     draftNonceRef.current = null;
@@ -1104,6 +1155,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setActiveCollection(null);
     setCollectionEntryView({});
     setCreateCollectionOpen(false);
+    setTemplateManagerOpen(false);
+    setTemplateManagerInitialId(null);
+    setTemplateManagerReturnFocus(null);
+    setSaveTemplateDialog(null);
+    setTemplateTitlePrompt(null);
+    setTemplateTitleBusy(false);
+    setTemplateTitleError(null);
+    setTemplateTitleAmbiguous(false);
+    templateTitleAttempt.current = null;
+    saveAsAbortRef.current?.abort();
+    saveAsAbortRef.current = null;
+    saveAsSeqRef.current += 1;
+    templateApplyPending.current = null;
     setNavHistory({ stack: [], index: -1 });
     setAnnotations(null);
     setStatus(null);
@@ -1244,6 +1308,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setActiveCollection(null);
       setCollectionEntryView({});
       setCreateCollectionOpen(false);
+      setTemplateManagerOpen(false);
+      setTemplateManagerInitialId(null);
+      setTemplateManagerReturnFocus(null);
+      setSaveTemplateDialog(null);
+      setTemplateTitlePrompt(null);
+      setTemplateTitleBusy(false);
+      setTemplateTitleError(null);
+      setTemplateTitleAmbiguous(false);
+      templateTitleAttempt.current = null;
+      saveAsAbortRef.current?.abort();
+      saveAsAbortRef.current = null;
+      saveAsSeqRef.current += 1;
+      templateApplyPending.current = null;
       contextEpoch.current++;
       invalidateVoiceSession();
       clearVoiceNavigationPending();
@@ -2007,6 +2084,368 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       mutationInFlightRef.current = false;
     }
   }
+  const templateTr = (key: string, options?: Record<string, unknown>) =>
+    String(t(key as never, options as never));
+  function bumpTemplateRefresh() {
+    setTemplateRefreshToken((value) => value + 1);
+  }
+  function openTemplateManager(templateId: string | null, returnFocus: HTMLElement | null) {
+    if (!workspaceMember) return;
+    setDrawer(false);
+    setSheet(false);
+    setTemplateManagerInitialId(templateId);
+    setTemplateManagerReturnFocus(returnFocus);
+    setTemplateManagerOpen(true);
+  }
+  function showAppliedTemplateOpenAction(noteId: string, wsId: string | null) {
+    notify(templateTr("noteTemplates.appliedToastGeneric"), {
+      label: templateTr("noteTemplates.openPage"),
+      run: () => {
+        void (async () => {
+          if (!wsId || workspaceIdRef.current !== wsId) return;
+          try {
+            await refreshNotes();
+            await loadCollections();
+          } catch {}
+          if (workspaceIdRef.current !== wsId) return;
+          try {
+            await openNote(noteId);
+          } catch (e) {
+            notify(formatError(e));
+          }
+        })();
+      },
+    });
+  }
+  async function finishAppliedTemplate(
+    noteId: string,
+    start: {
+      wsId: string | null;
+      epoch: number;
+      raw: string;
+      noteId: string | null;
+      noteTitle: string | null;
+    },
+  ) {
+    let refreshed = true;
+    try {
+      await refreshNotes();
+      await loadCollections();
+      await reloadActiveCollection();
+    } catch {
+      refreshed = false;
+    }
+    if (workspaceIdRef.current !== start.wsId) return;
+    const editedDuring =
+      state.current.raw !== start.raw ||
+      (state.current.note?.id ?? null) !== start.noteId ||
+      (state.current.note?.title ?? null) !== start.noteTitle ||
+      conflictRef.current ||
+      savingRef.current ||
+      composingRef.current;
+    const sameContext = contextEpoch.current === start.epoch;
+    if (!refreshed || !sameContext || editedDuring) {
+      showAppliedTemplateOpenAction(noteId, start.wsId);
+      return;
+    }
+    setDirty(false);
+    setConflict(false);
+    state.current.dirty = false;
+    conflictRef.current = false;
+    try {
+      const opened = await openNote(noteId);
+      if (!opened) {
+        showAppliedTemplateOpenAction(noteId, start.wsId);
+        return;
+      }
+      if (workspaceIdRef.current === start.wsId) {
+        notify(templateTr("noteTemplates.appliedToastGeneric"));
+      }
+    } catch (error) {
+      if (workspaceIdRef.current === start.wsId) {
+        notify(formatError(error), {
+          label: templateTr("noteTemplates.retryOpen"),
+          run: () => {
+            void (async () => {
+              if (!start.wsId || workspaceIdRef.current !== start.wsId) return;
+              try {
+                await openNote(noteId);
+              } catch (e) {
+                notify(formatError(e));
+              }
+            })();
+          },
+        });
+      }
+    }
+  }
+  async function applyTemplate(
+    detail: NoteTemplateDetail,
+    options: { title?: string; timezone?: string; requestId?: string; parentId?: string | null },
+  ): Promise<{
+    ok: boolean;
+    cancelled?: boolean;
+    error?: unknown;
+    ambiguous?: boolean;
+    requestId?: string;
+  }> {
+    if (!workspaceMember || !canEditWorkspace || !workspaceIdRef.current) {
+      return { ok: false, error: new Error("template_forbidden") };
+    }
+    const previousRaw = state.current.raw;
+    let flushed = previousRaw;
+    try {
+      flushed = window.wikiFlushBlock?.() ?? previousRaw;
+    } catch {
+      notify(templateTr("noteTemplates.saveFirst"));
+      return { ok: false, cancelled: true };
+    }
+    if (
+      state.current.dirty ||
+      conflictRef.current ||
+      savingRef.current ||
+      composingRef.current ||
+      flushed !== previousRaw
+    ) {
+      if (!confirm(t("dialogs.discardBeforeNew"))) return { ok: false, cancelled: true };
+    }
+    const wsId = workspaceIdRef.current;
+    if (!wsId) return { ok: false, error: new Error("template_forbidden") };
+    const epoch = contextEpoch.current;
+    const start = {
+      wsId,
+      epoch,
+      raw: state.current.raw,
+      noteId: state.current.note?.id ?? null,
+      noteTitle: state.current.note?.title ?? null,
+    };
+    const requestId = options.requestId ?? freshTemplateRequestId();
+    const timezone = options.timezone || resolvedBrowserTimeZone();
+    try {
+      const receipt = await noteTemplatesClient.apply(detail.id, {
+        expected_rev: detail.rev,
+        request_id: requestId,
+        parent_id: options.parentId ?? null,
+        title: options.title ?? "",
+        timezone,
+      });
+      await finishAppliedTemplate(receipt.note_id, start);
+      return { ok: true, requestId };
+    } catch (error) {
+      return {
+        ok: false,
+        error,
+        ambiguous: isAmbiguousTemplateError(error),
+        requestId: templateErrorCode(error) === "template_request_reused" ? undefined : requestId,
+      };
+    }
+  }
+  async function runTemplateApply(
+    detail: NoteTemplateDetail,
+    options: { title: string; timezone: string; requestId: string; parentId: string | null },
+    handleErrors: boolean,
+  ) {
+    const outcome = await applyTemplate(detail, options);
+    if (outcome.ok) {
+      templateApplyPending.current = null;
+      return outcome;
+    }
+    if (outcome.cancelled) return outcome;
+    if (!handleErrors) return outcome;
+    const message = templateErrorText(outcome.error, templateTr);
+    if (outcome.ambiguous) {
+      templateApplyPending.current = {
+        key: `${detail.id}:${detail.rev}:${options.timezone}:${options.title}`,
+        requestId: options.requestId,
+        detail,
+        title: options.title,
+        timezone: options.timezone,
+        parentId: options.parentId,
+      };
+      notify(`${message} — ${templateTr("noteTemplates.ambiguousRetryHint")}`, {
+        label: templateTr("noteTemplates.retryApply"),
+        run: () => {
+          const pending = templateApplyPending.current;
+          if (!pending) return;
+          void runTemplateApply(
+            pending.detail,
+            {
+              title: pending.title,
+              timezone: pending.timezone,
+              requestId: pending.requestId,
+              parentId: pending.parentId,
+            },
+            true,
+          );
+        },
+      });
+    } else {
+      if (templateErrorCode(outcome.error) === "template_request_reused") {
+        templateApplyPending.current = null;
+      }
+      notify(message);
+    }
+    return outcome;
+  }
+  async function quickApplyTemplate(detail: NoteTemplateDetail, options: { requestId: string }) {
+    return runTemplateApply(
+      detail,
+      {
+        title: "",
+        timezone: resolvedBrowserTimeZone(),
+        requestId: options.requestId,
+        parentId: null,
+      },
+      true,
+    );
+  }
+  function openTemplateTitlePrompt(detail: NoteTemplateDetail, returnFocus: HTMLElement | null) {
+    if (!workspaceMember || !canEditWorkspace) return;
+    templateTitleAttempt.current = null;
+    setTemplateTitleBusy(false);
+    setTemplateTitleError(null);
+    setTemplateTitleAmbiguous(false);
+    setTemplateTitlePrompt({ detail, returnFocus });
+  }
+  async function submitTemplateTitle(title: string, timezone: string) {
+    const prompt = templateTitlePrompt;
+    if (!prompt || templateTitleBusy) return;
+    const key = `${prompt.detail.id}:${prompt.detail.rev}:${timezone}:${title}`;
+    const previous = templateTitleAttempt.current;
+    const requestId =
+      previous && previous.key === key ? previous.requestId : freshTemplateRequestId();
+    templateTitleAttempt.current = { key, requestId, title, timezone };
+    setTemplateTitleBusy(true);
+    setTemplateTitleError(null);
+    setTemplateTitleAmbiguous(false);
+    const outcome = await runTemplateApply(
+      prompt.detail,
+      { title, timezone, requestId, parentId: null },
+      false,
+    );
+    if (outcome.ok) {
+      if (templateTitleAttempt.current?.requestId === requestId) {
+        templateTitleAttempt.current = null;
+      }
+      setTemplateTitleBusy(false);
+      setTemplateTitlePrompt((current) =>
+        current && current.detail.id === prompt.detail.id ? null : current,
+      );
+      setTemplateTitleError(null);
+      setTemplateTitleAmbiguous(false);
+      return;
+    }
+    if (outcome.cancelled) {
+      setTemplateTitleBusy(false);
+      return;
+    }
+    if (templateErrorCode(outcome.error) === "template_request_reused") {
+      templateTitleAttempt.current = null;
+    }
+    setTemplateTitleBusy(false);
+    setTemplateTitleError(templateErrorText(outcome.error, templateTr));
+    setTemplateTitleAmbiguous(Boolean(outcome.ambiguous));
+  }
+  async function submitTemplateTitleAttempt(
+    detail: NoteTemplateDetail,
+    attempt: { key: string; requestId: string; title: string; timezone: string },
+  ) {
+    if (!templateTitlePrompt || templateTitleBusy) return;
+    templateTitleAttempt.current = attempt;
+    setTemplateTitleBusy(true);
+    setTemplateTitleError(null);
+    setTemplateTitleAmbiguous(false);
+    const outcome = await runTemplateApply(
+      detail,
+      {
+        title: attempt.title,
+        timezone: attempt.timezone,
+        requestId: attempt.requestId,
+        parentId: null,
+      },
+      false,
+    );
+    if (outcome.ok) {
+      if (templateTitleAttempt.current?.requestId === attempt.requestId) {
+        templateTitleAttempt.current = null;
+      }
+      setTemplateTitleBusy(false);
+      setTemplateTitlePrompt((current) =>
+        current && current.detail.id === detail.id ? null : current,
+      );
+      setTemplateTitleError(null);
+      setTemplateTitleAmbiguous(false);
+      return;
+    }
+    if (outcome.cancelled) {
+      setTemplateTitleBusy(false);
+      return;
+    }
+    if (templateErrorCode(outcome.error) === "template_request_reused") {
+      templateTitleAttempt.current = null;
+    }
+    setTemplateTitleBusy(false);
+    setTemplateTitleError(templateErrorText(outcome.error, templateTr));
+    setTemplateTitleAmbiguous(Boolean(outcome.ambiguous));
+  }
+  async function beginSaveAsTemplate(noteId: string) {
+    if (!workspaceMember || !canEditWorkspace) return;
+    if (mutationInFlightRef.current) return;
+    if (!ensureSafeBeforeMutation(noteId, true)) return;
+    const wsId = workspaceIdRef.current;
+    if (!wsId) return;
+    const epoch = contextEpoch.current;
+    const seq = ++saveAsSeqRef.current;
+    saveAsAbortRef.current?.abort();
+    const ctrl = new AbortController();
+    saveAsAbortRef.current = ctrl;
+    const returnFocus =
+      actionsReturnFocusRef.current ?? (document.activeElement as HTMLElement | null);
+    try {
+      const [sourceNote, props] = await Promise.all([
+        api<Note>(`/notes/${encodeURIComponent(noteId)}`, { signal: ctrl.signal }),
+        propertiesClient.getNote(noteId, ctrl.signal),
+      ]);
+      if (
+        ctrl.signal.aborted ||
+        seq !== saveAsSeqRef.current ||
+        epoch !== contextEpoch.current ||
+        wsId !== workspaceIdRef.current
+      ) {
+        return;
+      }
+      if (
+        !sourceNote ||
+        sourceNote.id !== noteId ||
+        sourceNote.deleted ||
+        !props ||
+        props.note_id !== noteId
+      ) {
+        notify(templateTr("noteTemplates.sourceChanged"));
+        return;
+      }
+      if (state.current.note?.id === noteId && state.current.note.rev !== sourceNote.rev) {
+        notify(templateTr("noteTemplates.sourceChanged"));
+        return;
+      }
+      const draft = noteToTemplateDraft(
+        {
+          id: sourceNote.id,
+          title: sourceNote.title,
+          body: sourceNote.body,
+          icon: sourceNote.icon,
+          cover: sourceNote.cover,
+        },
+        { properties: props.properties ?? {}, collections: props.collections ?? [] },
+      );
+      const seedCollections = new Map<string, string>();
+      for (const item of props.collections ?? []) seedCollections.set(item.id, item.name);
+      setSaveTemplateDialog({ draft, returnFocus, seedCollections });
+    } catch (error) {
+      if (ctrl.signal.aborted || seq !== saveAsSeqRef.current) return;
+      notify(formatError(error));
+    }
+  }
   function insertWikiLinkToNote(target: NoteSummary) {
     const link = `[[id:${target.id}|${target.title.replace(/[\\[\]]/g, "")}]]`;
     const current = window.wikiFlushBlock?.() ?? state.current.raw;
@@ -2608,6 +3047,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           'input,textarea,select,[contenteditable=""],[contenteditable="true"],[role="textbox"],.cm-editor,.ProseMirror',
         ),
       );
+      if (templateManagerOpen || saveTemplateDialog || templateTitlePrompt) {
+        const keyName = e.key.toLowerCase();
+        if (
+          mod &&
+          (keyName === "s" ||
+            keyName === "k" ||
+            keyName === "p" ||
+            keyName === "o" ||
+            keyName === "g" ||
+            keyName === "j")
+        ) {
+          e.preventDefault();
+        }
+        if (mod && keyName === "z" && !inEditable) e.preventDefault();
+        return;
+      }
       if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
         const isDesktopMac =
           /Mac/i.test(navigator.platform || "") &&
@@ -2749,6 +3204,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     wikiLinkOpen,
     workspaceRole,
     visibleNotes,
+    templateManagerOpen,
+    saveTemplateDialog,
+    templateTitlePrompt,
   ]);
   function clearHistoryUrl(noteId?: string, clearWorkspaceLink = false) {
     const params = new URLSearchParams(location.search);
@@ -3228,6 +3686,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           void safe(() => duplicatePage(target.noteId!))();
         }
         break;
+      case "page.saveAsTemplate":
+        if (target.noteId) {
+          setActionsTarget(null);
+          setDrawer(false);
+          void safe(() => beginSaveAsTemplate(target.noteId!))();
+        }
+        break;
       case "page.move":
         if (target.noteId) {
           const summary = visibleNotes.get(target.noteId);
@@ -3506,6 +3971,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   const activeWorkspace = workspaces.find((w) => w.id === workspaceId) ?? workspaces[0] ?? null;
   const activeWorkspaceName = activeWorkspace?.name || t("sidebar.workspaceRoot");
   const canEditWorkspace = workspaceRole === "owner" || workspaceRole === "editor";
+  const workspaceMember = Boolean(workspaceId && workspaceRole);
+  const templateWorkspaceKey = `${workspaceId ?? ""}:${clearEpochNum}`;
   const canEditNote =
     Boolean(csrf) &&
     (note?.id
@@ -3687,7 +4154,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     () => new Map(installedPlugins.filter((p) => p.enabled).map((p) => [p.id, p])),
     [installedPlugins],
   );
-  const pluginDailyNotes = activePluginMap.get("obsidian-daily-notes");
   const pluginTemplates = activePluginMap.get("obsidian-templates");
   const pluginWordCount = activePluginMap.get("obsidian-word-count");
   const pluginTagExplorer = activePluginMap.get("obsidian-tag-explorer");
@@ -3772,24 +4238,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       () => [] as InstalledPlugin[],
     );
     setInstalledPlugins(list);
-  }
-
-  async function openOrCreateDailyNote() {
-    const fmt = String(pluginDailyNotes?.settings?.dateFormat || "YYYY-MM-DD");
-    const prefix = String(pluginDailyNotes?.settings?.prefix || "");
-    const title = formatDailyTitle(fmt, prefix);
-    const existing = notes.find((n) => n.title === title);
-    if (existing) {
-      await openNote(existing.id);
-      return;
-    }
-    if (!startNote(title)) return;
-    const templateBody =
-      lang === "ko"
-        ? `## 오늘의 목표\n- [ ] \n\n## 메모 & 아이디어\n- \n\n## 회고\n- `
-        : `## Today's Focus\n- [ ] \n\n## Notes & Ideas\n- \n\n## Reflection\n- `;
-    setRaw(templateBody);
-    notify(t("plugins.dailyNoteCreatedToast"));
   }
 
   async function openRandomNote() {
@@ -4328,15 +4776,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         run: () => dispatchPageAction(action.id, paletteTarget),
       });
     }
-    if (pluginDailyNotes && canEditWorkspace) {
-      list.push({
-        id: "plugin.daily-note",
-        label: t("palette.cmdDailyNote"),
-        category: t("palette.catPlugin"),
-        icon: "calendar",
-        run: safe(openOrCreateDailyNote),
-      });
-    }
     if (pluginRandomNote) {
       list.push({
         id: "plugin.random-note",
@@ -4442,7 +4881,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     palettePermKey,
     palettePerms,
     canEditWorkspace,
-    pluginDailyNotes,
     pluginRandomNote,
     pluginFocusMode,
     pluginTemplates,
@@ -4485,6 +4923,40 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       >
         <Icon name="more" />
       </button>
+    );
+  }
+  function renderNewPageMenu(
+    variant: "icon" | "button" | "tab",
+    options: {
+      label?: string;
+      splitLabel?: string;
+      primaryLabel?: string;
+      primaryClassName?: string;
+    } = {},
+  ) {
+    return (
+      <NewPageMenu
+        client={noteTemplatesClient}
+        workspaceKey={templateWorkspaceKey}
+        getEpoch={() => contextEpoch.current}
+        isMember={workspaceMember}
+        canCreate={canEditWorkspace}
+        variant={variant}
+        label={options.label}
+        splitLabel={options.splitLabel ?? templateTr("noteTemplates.splitLabel")}
+        primaryLabel={options.primaryLabel}
+        primaryClassName={options.primaryClassName}
+        refreshToken={templateRefreshToken}
+        onBlank={create}
+        onManage={openTemplateManager}
+        onApplyQuick={quickApplyTemplate}
+        onPromptTitle={openTemplateTitlePrompt}
+        onNotify={notify}
+        onSelectIntent={() => {
+          setDrawer(false);
+          setSheet(false);
+        }}
+      />
     );
   }
   function navigation(prefix: "side" | "drawer") {
@@ -4559,20 +5031,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
             <Icon name="spark" />
             <span>{t("agent.sidebarLabel")}</span>
           </button>
-          {pluginDailyNotes && canEditWorkspace && (
-            <button
-              className="nav-quick-item"
-              onClick={safe(async () => {
-                setDrawer(false);
-                await openOrCreateDailyNote();
-              })}
-            >
-              <span className="page-emoji" aria-hidden="true">
-                <Icon name="calendar" />
-              </span>
-              <span>{t("plugins.dailyNoteAction")}</span>
-            </button>
-          )}
           {pluginRandomNote && (
             <button
               className="nav-quick-item"
@@ -4890,14 +5348,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         }}
                       />
                     )}
-                    {canEditWorkspace && (
-                      <Button
-                        icon="plus"
-                        label={t("sidebar.newPage")}
-                        className="icon section-icon-btn"
-                        onClick={create}
-                      />
-                    )}
+                    {workspaceMember &&
+                      renderNewPageMenu("icon", {
+                        primaryLabel: templateTr("noteTemplates.splitLabel"),
+                      })}
                   </div>
 
                   {notesRefreshError && (
@@ -5143,11 +5597,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     {!notes.length && !filter && (
                       <li className="tree-empty">
                         <p>{t("sidebar.emptyWorkspaceHint")}</p>
-                        {canEditWorkspace && (
-                          <Button className="line" icon="plus" onClick={create}>
-                            {t("sidebar.createFirstPage")}
-                          </Button>
-                        )}
+                        {workspaceMember &&
+                          renderNewPageMenu("button", {
+                            label: t("sidebar.createFirstPage"),
+                            primaryLabel: t("sidebar.createFirstPage"),
+                          })}
                       </li>
                     )}
                   </ul>
@@ -5348,6 +5802,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }
   function onAgentProposalApplied(preview: ProposalAppliedTarget) {
     const kind = preview.kind;
+    const templateMutation =
+      kind === "create_note_template" ||
+      kind === "update_note_template" ||
+      kind === "delete_note_template";
+    const templateApply = kind === "create_page_from_template";
     const noteId =
       kind === "update_page" || kind === "move_page" || kind === "trash_page"
         ? preview.target_id
@@ -5363,6 +5822,16 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         return;
       }
       if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return;
+      if (templateMutation) {
+        bumpTemplateRefresh();
+        return;
+      }
+      if (templateApply) {
+        await loadCollections();
+        await reloadActiveCollection().catch(() => {});
+        bumpTemplateRefresh();
+        return;
+      }
       if (collectionId && currentCollection.current === collectionId) {
         try {
           await openCollection(collectionId, true);
@@ -6681,17 +7150,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                       </div>
                     );
                   })}
-                  {canEditWorkspace && (
-                    <button
-                      type="button"
-                      className="doc-tab-add"
-                      title={t("agent.newTab")}
-                      aria-label={t("agent.newTab")}
-                      onClick={create}
-                    >
-                      <Icon name="plus" />
-                    </button>
-                  )}
+                  {workspaceMember &&
+                    renderNewPageMenu("tab", {
+                      label: t("agent.newTab"),
+                      primaryLabel: t("noteTemplates.splitLabel"),
+                    })}
                 </div>
               )}
               <div className="top">
@@ -7034,9 +7497,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                   <div className="page">
                     <h1>{t("editor.emptyHeading")}</h1>
                     <p className="none">{t("editor.emptyDescription")}</p>
-                    <Button className="pri" icon="plus" onClick={create}>
-                      {t("sidebar.newPage")}
-                    </Button>
+                    {workspaceMember &&
+                      renderNewPageMenu("button", {
+                        label: t("sidebar.newPage"),
+                        primaryClassName: "btn pri",
+                      })}
                   </div>
                 </div>
               ) : (
@@ -8049,6 +8514,67 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         coversClient={coversClient}
         onApply={(cover) => applyPageCover(cover)}
         onRemove={() => removePageCover()}
+      />
+      <TemplateManager
+        open={templateManagerOpen && Boolean(csrf) && workspaceMember}
+        onOpenChange={(next) => {
+          setTemplateManagerOpen(next);
+          if (!next) {
+            setTemplateManagerInitialId(null);
+          }
+        }}
+        client={noteTemplatesClient}
+        propertiesClient={propertiesClient}
+        collectionsClient={collectionsClient}
+        api={api}
+        notes={notes}
+        workspaceKey={templateWorkspaceKey}
+        canManage={canEditWorkspace}
+        initialTemplateId={templateManagerInitialId}
+        refreshToken={templateRefreshToken}
+        onNotify={notify}
+        onChanged={bumpTemplateRefresh}
+        returnFocus={templateManagerReturnFocus}
+      />
+      <SaveTemplateDialog
+        open={Boolean(saveTemplateDialog)}
+        onOpenChange={(next) => {
+          if (!next) setSaveTemplateDialog(null);
+        }}
+        draft={saveTemplateDialog?.draft ?? null}
+        client={noteTemplatesClient}
+        propertiesClient={propertiesClient}
+        collectionsClient={collectionsClient}
+        api={api}
+        workspaceKey={templateWorkspaceKey}
+        canManage={canEditWorkspace}
+        seedCollections={saveTemplateDialog?.seedCollections}
+        onSaved={() => bumpTemplateRefresh()}
+        onNotify={notify}
+        returnFocus={saveTemplateDialog?.returnFocus ?? null}
+      />
+      <TemplateTitleDialog
+        open={Boolean(templateTitlePrompt)}
+        onOpenChange={(next) => {
+          if (!next && templateTitleBusy) return;
+          if (!next) {
+            setTemplateTitlePrompt(null);
+            templateTitleAttempt.current = null;
+            setTemplateTitleError(null);
+            setTemplateTitleAmbiguous(false);
+          }
+        }}
+        templateName={templateTitlePrompt?.detail.name ?? ""}
+        pattern={templateTitlePrompt?.detail.title_pattern ?? ""}
+        onApply={(title, timezone) => void submitTemplateTitle(title, timezone)}
+        onRetry={() => {
+          const attempt = templateTitleAttempt.current;
+          const prompt = templateTitlePrompt;
+          if (attempt && prompt) void submitTemplateTitleAttempt(prompt.detail, attempt);
+        }}
+        busy={templateTitleBusy}
+        error={templateTitleError}
+        ambiguous={templateTitleAmbiguous}
       />
       <input
         id="file"

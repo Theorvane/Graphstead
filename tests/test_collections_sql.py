@@ -9,8 +9,8 @@ import psycopg
 from psycopg.rows import dict_row
 from fastapi import HTTPException, Response
 
-from app import (collection_store, collection_writes, collections_api, properties_api,
-                 property_store, store, workspace_api)
+from app import (collection_store, collection_writes, collections_api, note_templates_api,
+                 plugins_api, properties_api, property_store, store, workspace_api)
 from app.domain import collection_rules as rules
 from app.access import AccessScope
 from app.domain.access import Principal
@@ -32,7 +32,8 @@ class DatabaseSQLFixture(_KnowledgeDatabaseFixture):
         with patch.dict(os.environ, ORIGIN='https://example.invalid'):
             from app import main
         self.main = main
-        for module in (self.main, workspace_api, collection_writes, collections_api, properties_api, store):
+        for module in (self.main, workspace_api, collection_writes, collections_api, properties_api,
+                       note_templates_api, plugins_api, store):
             self.patches.enter_context(patch.object(module, 'db', self.db))
         self.routes = {r.name: r.endpoint for r in self.main.app.routes if hasattr(r, 'endpoint')}
         self.editor_uid = str(uuid.uuid4())
