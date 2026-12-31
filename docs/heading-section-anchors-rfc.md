@@ -57,8 +57,8 @@ overlapping claims or equally valid alignments before assigning any IDs.
 
 Unmatched new headings get new IDs. Preserve unresolved old IDs as ambiguous
 when removal cannot be proved. Show **Broken / ambiguous anchor — repair target**
-only to authorized readers. Repair changes one source binding after explicit
-selection. Never redirect other links or silently substitute nearest text.
+only to authorized readers. Source writers may remove the binding or explicitly
+choose a replacement. Never redirect sibling links or substitute nearest text.
 
 ## Persistence and commit order
 
@@ -98,10 +98,19 @@ historical mappings. Skip stale work and retry against the new head.
    atomically. Retries are idempotent. Never expose intermediate mappings as
    current. Missing history blocks continuity and requires a fresh baseline
    with old bindings unresolved. Return pending while behind, never stale labels.
-3. Link mutations take the same exclusive lock, lock endpoint rows in ID order,
-   recheck source write and both reads, compare expected revisions and link
-   version, and commit only against a live current mapping. Conflict requires
-   refresh. No note rewrite or change to citation revisions.
+3. Under exclusive `POLICY_LOCK`, load the existing binding by workspace,
+   source and link ID for PATCH or DELETE. Derive the old target from that row.
+   Lock all involved note rows in ID order. Recheck source read/write and read
+   access to each applicable target note (old and new) before reporting conflicts.
+   An inaccessible old target returns the same 404 as a missing binding, without
+   labels, state or revision details. Compare every involved note's current
+   revision and, for PATCH or DELETE, the binding's current link version against
+   the supplied preconditions. Reject stale authorized requests with 409.
+4. Only the destination of POST or PATCH must resolve to a live anchor at its
+   current revision. A deleted or ambiguous old heading permits both PATCH and
+   DELETE while its note remains readable. Atomically update and increment the
+   selected binding's version or remove that binding alone. No note rewrite,
+   sibling mutation or change to citation revisions.
 
 ### Collaborative editing
 
@@ -149,7 +158,9 @@ from session context. Use existing write guards and CSRF protection.
 | GET `/{note}/headings` | Current revision and ordered IDs, titles, levels and positions. Return 202 while reconciliation is pending. |
 | GET `/{note}/headings/{anchor}` | Current heading and section span, or 410 with deleted/ambiguous state for a known authorized tombstone. Otherwise 404 for unavailable resources. |
 | GET `/{note}/section-backlinks` | Groups by target A in document order, distinct readable source count and source entries ordered by ID. Page within a group using a cursor bound to scope, policy version and revision. |
-| POST `/{source}/section-links`, PATCH or DELETE `/{source}/section-links/{link}` | Create, explicitly retarget or remove. Supply source and target revisions, target key and label choice on create/repair, plus link version for edits. Require access to old and new targets for repair. Return 409 for stale authorized edits. |
+| POST `/{source}/section-links` | Supply source revision, live destination key and note revision, and label choice. Return the new link ID and version. |
+| PATCH `/{source}/section-links/{link}` | Retarget using the same destination fields as POST, plus source revision, old target note revision and link version. Return the updated version. |
+| DELETE `/{source}/section-links/{link}` | Supply source revision, old target note revision and link version. No destination or live heading required. |
 
 **Copy heading link** copies an authenticated deep link containing opaque
 note and anchor IDs only. Resolve against the loaded revision before scrolling
@@ -161,8 +172,9 @@ or accept a user-written static caption, never an automatic title snapshot.
 Keep #128's embedded template picker document-only and isolate its focus stack.
 
 Show incoming groups with expandable source rows. Put unresolved links in a
-separate authorized repair sheet showing the old state and proposed destination.
-Confirm before changing one link. On desktop support arrows, Enter, Escape
+separate authorized repair sheet showing the old state. Let writers confirm
+Remove link or preview and confirm a replacement for that link alone.
+On desktop support arrows, Enter, Escape
 one layer at a time and focus return to the invoking control or captured editor
 selection via `onRestoreFocus`. At 390×844 use a single scrolling sheet,
 44 CSS pixel minimum touch targets, visible selection and confirmation above
@@ -217,6 +229,9 @@ down migration. Paragraph support needs separate production review.
 | Two workspaces, known foreign IDs, note token allowing only one end, viewer/editor shares, restricted parent | No cross-tenant joins or inferred access. Adding hidden sources leaves visible pages, counts and snippets identical. |
 | Revoke membership, share or token during buffered read and test public workspace/note URLs | No stale bytes, badges or titles. Independent surviving grants work only for their own endpoints. |
 | Rename, reorder, identical siblings, split, merge, delete/retype, Trash and history restore | Assert exact IDs and spans for proven matches, explicit repair otherwise. Old citations retain original hash and revision. |
+| Deleted heading, two bindings to its tombstone, readable old note | On fresh fixtures, DELETE removes only the selected link and PATCH to a live heading changes only that link and its version. The sibling still points to the tombstone. |
+| Ambiguous heading, two bindings, readable old note | Repeat DELETE and PATCH independently. Only the selected binding is removed or retargeted. The sibling remains ambiguous. Reject an ambiguous or deleted replacement. |
+| Both states and both operations, stale note revision or link version, then revoked old-note read access | Vary each applicable revision and link version separately. Expect 409 while authorized, then indistinguishable 404 even with stale inputs after revocation. Disclose no old-target details and change neither binding. |
 | Folder move, duplicate and #128 template preview/copy under a less privileged account | Same-note ID survives move. Copies have disjoint IDs, no private bindings, labels or counts. |
 | Concurrent Yjs clients, replay, no-op update, rollback, worker crash and out-of-order delivery | One result per committed revision, no orphan intent, no stale resolution or double count. |
 | BOM, CRLF, NFD, Korean, fenced pseudo-headings and unsupported syntax | Verify byte slices and untouched Markdown round trip. No normalized title collisions. |
