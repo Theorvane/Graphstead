@@ -85,6 +85,7 @@ const copy = {
     addFilter: "필터 추가",
     filterError:
       "검색 필터가 올바르지 않거나 더 이상 사용할 수 없습니다. 필터를 수정하거나 지우세요.",
+    stale: "검색 결과나 접근 권한이 변경되었습니다. 다시 검색하세요.",
     removeSource: "필터 지우기: 출처",
   },
   en: {
@@ -95,6 +96,7 @@ const copy = {
     addFilter: "Add filter",
     filterError:
       "Search filter is invalid or no longer available. Adjust or remove the filter.",
+    stale: "Results or access changed. Search again.",
     removeSource: "Remove filter: Source",
   },
 };
@@ -272,6 +274,48 @@ try {
   await page.evaluate(() => window.fixture.resolve(0, ["alpha"]));
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   check("context switch discards pending filtered response", (await options.count()) === 0);
+
+  // RAG redaction failures clear stale filtered options, retain chips, and let Enter retry.
+  for (const language of ["ko", "en"]) {
+    for (const [status, expectedAlert] of [
+      [400, copy[language].filterError],
+      [409, copy[language].stale],
+    ]) {
+      const label = `${language} RAG ${status}`;
+      await reset(language, true);
+      await content();
+      await add("source");
+      await page.locator('[data-filter="source"] input').fill("local-wiki");
+      await input.fill("토끼");
+      await submit(1);
+      await page.evaluate(() => window.fixture.resolve(0, ["alpha"]));
+      await options.first().waitFor();
+      await page.locator(".command-rag-copy").click();
+      await page.waitForFunction(() => window.fixture.pending.length === 2);
+      await page.evaluate((status) => window.fixture.reject(1, status, "Synthetic RAG rejection"), status);
+      const alert = page.getByRole("alert");
+      await alert.waitFor();
+      check(`${label} shows localized alert`, (await alert.textContent()) === expectedAlert);
+      check(`${label} clears stale option and preview`, (await options.count()) === 0 && (await page.locator(".cite").count()) === 0);
+      check(
+        `${label} keeps chip and value`,
+        (await page.locator(".command-chip").count()) === 1 &&
+          (await page.locator('[data-filter="source"] input').inputValue()) === "local-wiki",
+      );
+      await input.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForFunction(() => window.fixture.pending.length === 3);
+      const retryPath = await page.evaluate(() => new URL(window.fixture.pending[2].path, "https://x.invalid"));
+      check(
+        `${label} Enter retries filtered search`,
+        retryPath.searchParams.get("q") === "토끼" &&
+          retryPath.searchParams.get("source") === "local-wiki",
+      );
+      await page.evaluate(() => window.fixture.resolve(2, ["alpha"]));
+      await options.first().waitFor();
+      check(`${label} retry recovers options`, (await options.first().getAttribute("data-note-id")) === "alpha");
+    }
+  }
 
   // Layout and keyboard accessibility across desktop/mobile, light/dark, EN/KO.
   for (const language of ["en", "ko"]) {

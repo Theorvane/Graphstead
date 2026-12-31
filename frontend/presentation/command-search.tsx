@@ -484,10 +484,13 @@ export function CommandSearch({
         onCopied(language === "ko" ? "검색 컨텍스트를 복사했습니다." : "Search context copied.");
     } catch (error) {
       if (valid()) {
-        unavailable(error);
         const status = Number((error as { status?: unknown }).status);
-        if (status === 400) setError(L.filterError);
-        else if (status === 409) setError(L.stale);
+        if (status === 400 || status === 409) {
+          invalidate();
+          setError(status === 400 ? L.filterError : L.stale);
+        } else {
+          unavailable(error);
+        }
       }
     } finally {
       if (ticket === copyTicket.current) {

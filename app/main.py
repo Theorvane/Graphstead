@@ -476,7 +476,7 @@ def search(request:Request,response:Response,q:str='',mode:str='keyword',updated
     if any(key not in {'q','mode','updated_after','updated_before','source','parent_id','collection_id'} for key in request.query_params.keys()):
         raise HTTPException(400,'Invalid search filter')
     try:
-        filters=read_service.parse_search_filters({'updated_after':updated_after,'updated_before':updated_before,'source':source,'parent_id':parent_id,'collection_id':collection_id})
+        filters=read_service.parse_search_filters({key:request.query_params[key] for key in read_service.SEARCH_FILTER_KEYS if key in request.query_params})
     except ValueError:
         raise HTTPException(400,'Invalid search filter') from None
     result=read_service.search_notes(q,mode,row['scope'],filters=filters)
@@ -540,8 +540,6 @@ def _parse_external_search_body(body:dict):
     model = body['model']
     if expected_active is None or approval_id is None or type(model) is not str or _SEARCH_MODEL_RE.fullmatch(model) is None:
         raise HTTPException(400, 'Invalid search request')
-    if confirmed is not True:
-        raise HTTPException(403, 'External query confirmation required')
     raw_filters = {}
     for key in read_service.SEARCH_FILTER_KEYS:
         if key in body:
@@ -552,6 +550,8 @@ def _parse_external_search_body(body:dict):
         filters = read_service.parse_search_filters(raw_filters)
     except ValueError:
         raise HTTPException(400, 'Invalid search filter') from None
+    if confirmed is not True:
+        raise HTTPException(403, 'External query confirmation required')
     return q, mode, expected_active, approval_id, model, filters
 
 def _search_workspace_ids(c, scope, wid):

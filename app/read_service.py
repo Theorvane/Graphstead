@@ -49,7 +49,7 @@ def _search_filter_time(value, end_of_day):
 
 
 def parse_search_filters(raw=None):
-    """Parse bounded typed search filters. Values are never logged or widened."""
+    """Parse bounded typed search filters. Omitted keys clear no predicate."""
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
@@ -57,10 +57,10 @@ def parse_search_filters(raw=None):
     out = {key: None for key in SEARCH_FILTER_KEYS}
     out['workspace_id'] = None
     for key in SEARCH_FILTER_KEYS:
-        value = raw.get(key)
-        if value is None or value == '':
+        if key not in raw:
             continue
-        if not isinstance(value, str):
+        value = raw[key]
+        if not isinstance(value, str) or not value.strip():
             raise ValueError('Invalid search filter')
         if key == 'updated_after':
             out[key] = _search_filter_time(value, False)
@@ -83,12 +83,22 @@ def _authorize_search_filters(c, ids, filters):
         return None
     if filters.get('parent_id') is None and filters.get('collection_id') is None:
         return filters
-    if hasattr(ids, 'ids'):
-        allowed = set(ids.ids(c, 'read'))
-    else:
-        allowed = set(ids or ())
     workspace_id = getattr(getattr(ids, 'principal', None), 'workspace_id', None)
+    if filters.get('collection_id') is not None:
+        if workspace_id is None or not hasattr(ids, 'member'):
+            raise HTTPException(403, 'Workspace membership required')
+        ids.member(c)
+        if not c.execute(
+            'SELECT 1 FROM collections WHERE id=%s AND workspace_id=%s LIMIT 1',
+            (filters['collection_id'], workspace_id),
+        ).fetchone():
+            raise HTTPException(400, 'Invalid search filter')
+        filters = dict(filters, workspace_id=str(workspace_id))
     if filters.get('parent_id') is not None:
+        if hasattr(ids, 'ids'):
+            allowed = set(ids.ids(c, 'read'))
+        else:
+            allowed = set(ids or ())
         if filters['parent_id'] not in allowed:
             raise HTTPException(400, 'Invalid search filter')
         if workspace_id is not None:
@@ -98,20 +108,6 @@ def _authorize_search_filters(c, ids, filters):
             ).fetchone()
             if not parent or str(parent['workspace_id']) != str(workspace_id):
                 raise HTTPException(400, 'Invalid search filter')
-    if filters.get('collection_id') is not None:
-        if workspace_id is None and allowed:
-            suffix, params = allowed_sql(list(allowed))
-            row = c.execute(
-                'SELECT workspace_id FROM notes WHERE NOT deleted' + suffix + ' LIMIT 1',
-                params,
-            ).fetchone()
-            workspace_id = str(row['workspace_id']) if row else None
-        if not workspace_id or not c.execute(
-            'SELECT 1 FROM collections WHERE id=%s AND workspace_id=%s LIMIT 1',
-            (filters['collection_id'], workspace_id),
-        ).fetchone():
-            raise HTTPException(400, 'Invalid search filter')
-        filters = dict(filters, workspace_id=str(workspace_id))
     return filters
 
 
@@ -834,12 +830,11 @@ def canonical_lexical(q, ids, filters=None):
     return result
 
 
-def _graph_guard_ok(c, ids, filters=None):
+def _graph_guard_ok(c, ids):
     suffix, params = allowed_sql(ids)
-    filter_suffix, filter_params = _search_filter_sql(filters)
     row = c.execute(
-        'SELECT count(*) AS n, coalesce(sum(octet_length(body)), 0) AS b FROM notes WHERE NOT deleted' + suffix + filter_suffix,
-        params + filter_params,
+        'SELECT count(*) AS n, coalesce(sum(octet_length(body)), 0) AS b FROM notes WHERE NOT deleted' + suffix,
+        params,
     ).fetchone()
     return bool(row and int(row['n']) <= _GRAPH_GUARD_NOTES and int(row['b']) <= _GRAPH_GUARD_BYTES)
 
@@ -1029,7 +1024,7 @@ def search_notes(q, mode='keyword', ids=None, expand=True, filters=None):
                     }
         if mode == 'hybrid' and expand and ranked:
             try:
-                if _graph_guard_ok(c, ids, filters):
+                if _graph_guard_ok(c, ids):
                     seeds = []
                     for entry in sorted(ranked.values(), key=lambda x: x['score'], reverse=True):
                         item = {'id': str(entry['hit']['id']), 'rev': entry['hit']['revision']}

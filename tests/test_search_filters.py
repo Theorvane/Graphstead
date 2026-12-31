@@ -103,6 +103,19 @@ class SearchFilterContractTests(unittest.TestCase):
             self.assertEqual(read_service._search_filter_sql(parsed, 'n'), ('', []))
         self.assertEqual(read_service._search_filter_sql(None), ('', []))
 
+    def test_omitted_filters_are_absent_but_explicit_empty_values_rejected(self):
+        omitted = read_service.parse_search_filters({})
+        self.assertEqual(read_service.parse_search_filters(None), omitted)
+        for key in read_service.SEARCH_FILTER_KEYS:
+            self.assertIsNone(omitted[key])
+            for value in ('', '   ', '\t'):
+                with self.subTest(key=key, value=value):
+                    with self.assertRaises(ValueError) as caught:
+                        read_service.parse_search_filters({key: value})
+                    self.assertEqual(str(caught.exception), 'Invalid search filter')
+            with self.assertRaises(ValueError):
+                read_service.parse_search_filters({key: None})
+
 
 if __name__ == '__main__':
     unittest.main()

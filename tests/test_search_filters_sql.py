@@ -270,12 +270,7 @@ class SearchFilterSQL(_KnowledgeDatabaseFixture):
 
         fake = FakeGraph()
 
-        @contextlib.contextmanager
-        def compat_db():
-            with self.db() as raw:
-                yield _VectorCompat(raw)
-
-        with patch.object(read_service, 'db', compat_db), \
+        with patch.object(read_service, 'db', self._compat_db), \
                 patch.object(read_service, 'embedding_version', return_value='fixture-model-v1'), \
                 patch.object(read_service, 'embed', return_value=[0.0] * 384), \
                 patch.object(read_service, 'graph', return_value=fake):
@@ -299,6 +294,164 @@ class SearchFilterSQL(_KnowledgeDatabaseFixture):
             hit['id'] in {self.beta, self.child_b, link_source} for hit in hits
         ))
 
+    def test_graph_guard_uses_full_authorized_corpus_with_narrow_filter(self):
+        bulk = [
+            self._insert(f'Bulk {index}', 'x' * 230000, source='bulk-source')
+            for index in range(9)
+        ]
+        target = self._insert('Tiny Target', '토끼 targetguarduq', source='local-wiki')
+        self._index_all()
+        with self.db() as c:
+            allowed_ids = self.scope.ids(c)
+            self.assertFalse(read_service._graph_guard_ok(c, allowed_ids))
+            total = c.execute(
+                'SELECT coalesce(sum(octet_length(body)),0) AS b FROM notes WHERE NOT deleted'
+            ).fetchone()['b']
+            self.assertGreater(int(total), read_service._GRAPH_GUARD_BYTES)
+            suffix, params = read_service.allowed_sql(allowed_ids)
+            filter_suffix, filter_params = read_service._search_filter_sql(
+                read_service.parse_search_filters({'source': 'local-wiki'}),
+            )
+            small = c.execute(
+                'SELECT coalesce(sum(octet_length(body)),0) AS b FROM notes WHERE NOT deleted'
+                + suffix + filter_suffix,
+                params + filter_params,
+            ).fetchone()['b']
+            self.assertLess(int(small), read_service._GRAPH_GUARD_BYTES)
+
+        class FakeGraph:
+            def __init__(self):
+                self.calls = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def execute_query(self, query, **kwargs):
+                self.calls.append(kwargs)
+                return [{'id': bulk[0]}], None, None
+
+        fake = FakeGraph()
+        with patch.object(read_service, 'db', self._compat_db), \
+                patch.object(read_service, 'embedding_version', return_value='fixture-model-v1'), \
+                patch.object(read_service, 'embed', return_value=[0.0] * 384), \
+                patch.object(read_service, 'graph', return_value=fake):
+            hits = read_service.search_notes(
+                'targetguarduq', 'hybrid', self.scope,
+                filters=read_service.parse_search_filters({
+                    'source': 'local-wiki', 'updated_after': '2026-12-01',
+                }),
+            )
+        self.assertTrue(any(hit['id'] == target for hit in hits))
+        self.assertEqual(fake.calls, [])
+
+    def test_collection_filter_requires_live_workspace_membership(self):
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO note_shares(note_id,user_id,role,created_by) VALUES(%s,%s,'viewer',%s)",
+                (self.beta, self.viewer_id, OWNER),
+            )
+        self.assertIn(self.beta, self._ids(scope=self.viewer))
+        with self.db() as c:
+            c.execute(
+                'DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                (DEFAULT, self.viewer_id),
+            )
+        # Ordinary direct-share search remains available without a collection filter.
+        self.assertEqual(self._ids(scope=self.viewer), {self.beta})
+        for collection_id in (self.collection_id, str(uuid.uuid4()), self.foreign_collection_id):
+            with self.subTest(collection_id=collection_id):
+                with self.assertRaises(HTTPException) as denied:
+                    self._search(filters={'collection_id': collection_id}, scope=self.viewer)
+                self.assertEqual(denied.exception.status_code, 403)
+                self.assertEqual(denied.exception.detail, 'Workspace membership required')
+        main, viewer_client = self._client(self.viewer_id)
+        plain = viewer_client.get('/api/search', params={'q': '토끼', 'mode': 'keyword'})
+        self.assertEqual(plain.status_code, 200, plain.text)
+        self.assertEqual({hit['id'] for hit in plain.json()}, {self.beta})
+        known = viewer_client.get('/api/search', params={
+            'q': '토끼', 'mode': 'keyword', 'collection_id': self.collection_id,
+        })
+        unknown = viewer_client.get('/api/search', params={
+            'q': '토끼', 'mode': 'keyword', 'collection_id': str(uuid.uuid4()),
+        })
+        self.assertEqual(known.status_code, 403, known.text)
+        self.assertEqual(unknown.status_code, 403, known.text)
+        self.assertEqual(known.json(), {'detail': 'Workspace membership required'})
+        self.assertEqual(unknown.json(), known.json())
+
+    def test_collection_filter_revoked_member_without_share_indistinguishable(self):
+        with self.db() as c:
+            c.execute(
+                'DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                (DEFAULT, self.viewer_id),
+            )
+        self.assertEqual(self._ids(scope=self.viewer), set())
+        known = self._client(self.viewer_id)[1].get('/api/search', params={
+            'q': '토끼', 'mode': 'keyword', 'collection_id': self.collection_id,
+        })
+        unknown = self._client(self.viewer_id)[1].get('/api/search', params={
+            'q': '토끼', 'mode': 'keyword', 'collection_id': str(uuid.uuid4()),
+        })
+        self.assertEqual(known.status_code, 403, known.text)
+        self.assertEqual(unknown.status_code, 403, known.text)
+        self.assertEqual(known.json(), {'detail': 'Workspace membership required'})
+        self.assertEqual(unknown.json(), known.json())
+        plain = self._ids(scope=self.viewer)
+        self.assertEqual(plain, set())
+
+    def test_explicit_empty_filters_rejected_and_omitted_accepted_on_get_and_post(self):
+        main, client = self._client()
+        all_ids = {self.alpha, self.beta, self.gamma, self.child, self.child_b, self.secret}
+        with patch.object(read_service, 'embed', side_effect=AssertionError('model called')), \
+                patch.object(read_service, 'embedding_version', side_effect=AssertionError('fingerprint called')), \
+                patch.object(provider, 'embed_query_text', side_effect=AssertionError('external query called')):
+            omitted = client.get('/api/search', params={'q': '토끼', 'mode': 'keyword'})
+            self.assertEqual(omitted.status_code, 200, omitted.text)
+            self.assertEqual({hit['id'] for hit in omitted.json()}, all_ids)
+            for key in read_service.SEARCH_FILTER_KEYS:
+                for value in ('', '   '):
+                    with self.subTest(key=key, value=value):
+                        response = client.get(
+                            '/api/search', params={'q': '토끼', 'mode': 'keyword', key: value},
+                        )
+                        self.assertEqual(response.status_code, 400, response.text)
+                        self.assertEqual(response.json(), {'detail': 'Invalid search filter'})
+        base = {
+            'q': '토끼',
+            'mode': 'semantic',
+            'expected_active': str(uuid.uuid4()),
+            'approval_id': str(uuid.uuid4()),
+            'model': 'synthetic-model',
+        }
+        with patch.dict(os.environ, {'LIVE_EMBEDDING_HTTP_ENABLED': '1'}), \
+                patch.object(provider, 'embed_query_text', side_effect=AssertionError('external query called')):
+            omitted_body = main._parse_external_search_body({
+                **base, 'external_query_confirmed': True,
+            })
+            self.assertEqual(omitted_body[5], read_service.parse_search_filters({}))
+            for key in read_service.SEARCH_FILTER_KEYS:
+                for value in ('', '   '):
+                    with self.subTest(key=key, value=value):
+                        body = {**base, key: value, 'external_query_confirmed': True}
+                        response = client.post('/api/search', json=body)
+                        self.assertEqual(response.status_code, 400, response.text)
+                        self.assertEqual(response.json(), {'detail': 'Invalid search filter'})
+                        self.assertNotIn('토끼', response.text)
+                with self.assertRaises(HTTPException) as caught:
+                    main._parse_external_search_body({
+                        **base, 'external_query_confirmed': True, key: '',
+                    })
+                self.assertEqual(caught.exception.status_code, 400)
+                self.assertEqual(caught.exception.detail, 'Invalid search filter')
+            unconsented_empty = client.post('/api/search', json={
+                **base, 'source': '', 'external_query_confirmed': False,
+            })
+            self.assertEqual(unconsented_empty.status_code, 400, unconsented_empty.text)
+            self.assertEqual(unconsented_empty.json(), {'detail': 'Invalid search filter'})
+
     def test_external_rank_applies_authorized_filters_before_ranking(self):
         with self.db() as c:
             c.execute('DELETE FROM note_shares')
@@ -313,18 +466,13 @@ class SearchFilterSQL(_KnowledgeDatabaseFixture):
             expected_active = str(head['generation_id'])
             policy_epoch = read_service._policy_epoch(c)
 
-        @contextlib.contextmanager
-        def compat_db():
-            with self.db() as raw:
-                yield _VectorCompat(raw)
-
         filters = read_service.authorize_search_filters(
             self.scope,
             read_service.parse_search_filters({
                 'source': 'workspace:source-b', 'updated_after': '2026-12-01',
             }),
         )
-        with patch.object(main, 'db', compat_db), patch.object(read_service, 'db', compat_db):
+        with patch.object(main, 'db', self._compat_db), patch.object(read_service, 'db', self._compat_db):
             hits = main._rank_external_search(
                 '토끼', 'hybrid', self.scope, [0.0] * 384, 'fixture-model-v1',
                 expected_active, policy_epoch, filters=filters,
@@ -336,7 +484,12 @@ class SearchFilterSQL(_KnowledgeDatabaseFixture):
         self.assertNotIn(self.alpha, result_ids)
         self.assertTrue(hits.semantic_available)
 
-    def _client(self):
+    @contextlib.contextmanager
+    def _compat_db(self):
+        with self.db() as raw:
+            yield _VectorCompat(raw)
+
+    def _client(self, user_id=OWNER):
         main = _load_main()
         self.patches.enter_context(patch.object(main, 'db', self.db))
         self.patches.enter_context(patch.object(access, 'db', lambda: self.db().connection))
@@ -344,7 +497,7 @@ class SearchFilterSQL(_KnowledgeDatabaseFixture):
         with self.db() as c:
             c.execute(
                 "INSERT INTO sessions(token,csrf,expires,user_id) VALUES(%s,%s,now()+interval '1 hour',%s)",
-                (main.digest(session_token), 'synthetic-csrf', OWNER),
+                (main.digest(session_token), 'synthetic-csrf', user_id),
             )
         client = TestClient(main.app, base_url=main.ORIGIN)
         self.addCleanup(client.close)
@@ -422,8 +575,8 @@ class SearchFilterSQL(_KnowledgeDatabaseFixture):
             for body, status, detail in [
                 ({**base, **filters, 'external_query_confirmed': False}, 403,
                  'External query confirmation required'),
-                ({**base, 'external_query_confirmed': False, 'updated_after': 'bad-date'}, 403,
-                 'External query confirmation required'),
+                ({**base, 'external_query_confirmed': False, 'updated_after': 'bad-date'}, 400,
+                 'Invalid search filter'),
                 ({**base, **filters, 'external_query_confirmed': True, 'updated_after': 'bad-date'}, 400,
                  'Invalid search filter'),
                 ({**base, **filters, 'external_query_confirmed': True, 'parent_id': 'bad'}, 400,
