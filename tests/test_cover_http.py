@@ -363,10 +363,12 @@ class CoverHttpTests(unittest.TestCase):
             self.request(client)
         self.assertEqual(ctx.exception.code, 'rate_limited')
         self.assertEqual(ctx.exception.retry_after, 7)
+        self.assertFalse(ctx.exception.local_cooldown)
         self.assertGreater(client.cooldown_remaining('pexels'), 0)
         with self.assertRaises(CoverHttpError) as ctx:
             self.request(client)
         self.assertEqual(ctx.exception.code, 'rate_limited')
+        self.assertTrue(ctx.exception.local_cooldown)
         self.assertEqual(ctx.exception.retry_after is None, False)
         # Cooldown short-circuits before DNS/socket.
         self.assertEqual(len(calls), 1)

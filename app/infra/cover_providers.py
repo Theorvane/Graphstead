@@ -39,10 +39,11 @@ class CoverProviderError(Exception):
         'rate_limited', 'timeout', 'busy', 'transport', 'not_found',
     })
 
-    def __init__(self, code='invalid_upstream', *, retry_after=None):
+    def __init__(self, code='invalid_upstream', *, retry_after=None, local_cooldown=False):
         safe = code if code in self.CODES else 'invalid_upstream'
         self.code = safe
         self.retry_after = retry_after if isinstance(retry_after, int) and 1 <= retry_after <= 3600 else None
+        self.local_cooldown = bool(local_cooldown) and safe == 'rate_limited'
         super().__init__(safe)
 
 
@@ -507,7 +508,10 @@ def _map_http_error(error):
     if isinstance(error, CoverHttpError):
         code = error.code
         if code == 'rate_limited':
-            return CoverProviderError('rate_limited', retry_after=error.retry_after)
+            return CoverProviderError(
+                'rate_limited', retry_after=error.retry_after,
+                local_cooldown=bool(getattr(error, 'local_cooldown', False)),
+            )
         if code in ('timeout',):
             return CoverProviderError('timeout')
         if code in ('busy',):
@@ -541,6 +545,25 @@ class CoverProviders:
 
     def available_ids(self):
         return [row['id'] for row in self.availability() if row['available']]
+
+    # ---- read-only cooldown queries ----------------------------------
+    def cooldown_remaining(self, provider):
+        http = self.http
+        if http is None:
+            return 0.0
+        check = getattr(http, 'cooldown_remaining', None)
+        if not callable(check):
+            return 0.0
+        try:
+            remaining = check(provider)
+        except Exception:
+            return 0.0
+        if isinstance(remaining, bool) or not isinstance(remaining, (int, float)):
+            return 0.0
+        return max(0.0, float(remaining))
+
+    def is_cooling_down(self, provider):
+        return self.cooldown_remaining(provider) > 0
 
     # ---- search -------------------------------------------------------
     def search(self, provider, query, *, category='all', page=1, lang='ko', user_key='anonymous'):

@@ -46,10 +46,11 @@ class CoverHttpError(Exception):
         'ssrf', 'transport', 'invalid_upstream', 'provider_unavailable',
     })
 
-    def __init__(self, code='transport', *, retry_after=None):
+    def __init__(self, code='transport', *, retry_after=None, local_cooldown=False):
         safe = code if code in self.CODES else 'transport'
         self.code = safe
         self.retry_after = retry_after if isinstance(retry_after, int) and 1 <= retry_after <= 3600 else None
+        self.local_cooldown = bool(local_cooldown) and safe == 'rate_limited'
         super().__init__(safe)
 
 
@@ -227,6 +228,9 @@ class CoverHttpClient:
         remaining = until - self._clock()
         return max(0.0, remaining)
 
+    def is_cooling_down(self, provider):
+        return self.cooldown_remaining(provider) > 0
+
     def note_rate_limit(self, provider, retry_after=None, *, default=60):
         seconds = retry_after if isinstance(retry_after, int) and 1 <= retry_after <= 3600 else default
         with self._cooldown_lock:
@@ -315,7 +319,10 @@ class CoverHttpClient:
 
         remaining = self.cooldown_remaining(provider)
         if remaining > 0:
-            raise CoverHttpError('rate_limited', retry_after=max(1, min(3600, math.ceil(remaining))))
+            raise CoverHttpError(
+                'rate_limited', retry_after=max(1, min(3600, math.ceil(remaining))),
+                local_cooldown=True,
+            )
 
         # App-owned query parameters: validated string pairs only.
         if params is None:

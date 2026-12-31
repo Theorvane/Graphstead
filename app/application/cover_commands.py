@@ -826,16 +826,57 @@ class CoverCommands:
         return data, 'image/webp'
 
     # ---- reporting events -------------------------------------------
+    def _provider_cooling_down(self, provider):
+        providers = self.providers
+        check = getattr(providers, 'is_cooling_down', None)
+        if callable(check):
+            try:
+                if check(provider):
+                    return True
+            except Exception:
+                pass
+        remaining = getattr(providers, 'cooldown_remaining', None)
+        if callable(remaining):
+            try:
+                value = remaining(provider)
+            except Exception:
+                return False
+            return (not isinstance(value, bool) and isinstance(value, (int, float))
+                    and value > 0)
+        http = getattr(providers, 'http', None)
+        check = getattr(http, 'cooldown_remaining', None)
+        if callable(check):
+            try:
+                value = check(provider)
+            except Exception:
+                return False
+            return (not isinstance(value, bool) and isinstance(value, (int, float))
+                    and value > 0)
+        return False
+
+    @staticmethod
+    def _is_local_cooldown_error(error):
+        return (getattr(error, 'code', None) == 'rate_limited'
+                and bool(getattr(error, 'local_cooldown', False)))
+
     def deliver_events(self, events):
         """Best-effort server-side Unsplash reporting after a committed binding."""
         settings = getattr(self.providers, 'settings', None)
         if settings is not None and not getattr(settings, 'unsplash_enabled', False):
             return
+        deferred_providers = set()
         for event in events or ():
             if not event or event.get('provider') != 'unsplash':
                 continue
+            provider = event.get('provider')
+            if provider in deferred_providers:
+                continue
             event_id = event.get('id')
             if event_id is None:
+                continue
+            if self._provider_cooling_down(provider):
+                # Local cooldown: defer without claiming or burning any attempts.
+                deferred_providers.add(provider)
                 continue
             try:
                 with self._db() as c:
@@ -848,17 +889,32 @@ class CoverCommands:
             claimed_attempts = int(claimed['attempts'])
             try:
                 self.providers.report_download(event['source_id'], user_key='system')
-            except Exception:
+            except Exception as error:
                 try:
-                    next_status = ('failed' if claimed_attempts >= REPORTING_MAX_ATTEMPTS
-                                   else 'pending')
-                    with self._db() as c:
-                        c.execute(
-                            """UPDATE cover_reporting_events
-                                      SET status=%s, updated=clock_timestamp()
-                                WHERE id=%s AND status='pending' AND attempts=%s""",
-                            (next_status, event_id, claimed_attempts),
-                        )
+                    is_rate_limited = getattr(error, 'code', None) == 'rate_limited'
+                    if is_rate_limited:
+                        deferred_providers.add(provider)
+                    if self._is_local_cooldown_error(error):
+                        # Race with a newly triggered pre-send local cooldown:
+                        # release the reserved attempt while preserving the fence.
+                        with self._db() as c:
+                            c.execute(
+                                """UPDATE cover_reporting_events
+                                          SET attempts=GREATEST(0, attempts - 1),
+                                              updated=clock_timestamp()
+                                    WHERE id=%s AND status='pending' AND attempts=%s""",
+                                (event_id, claimed_attempts),
+                            )
+                    else:
+                        next_status = ('failed' if claimed_attempts >= REPORTING_MAX_ATTEMPTS
+                                       else 'pending')
+                        with self._db() as c:
+                            c.execute(
+                                """UPDATE cover_reporting_events
+                                          SET status=%s, updated=clock_timestamp()
+                                    WHERE id=%s AND status='pending' AND attempts=%s""",
+                                (next_status, event_id, claimed_attempts),
+                            )
                 except Exception:
                     pass
                 continue

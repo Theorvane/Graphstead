@@ -1201,6 +1201,39 @@ def views_reference_options(views, prop_id, removed_values) -> bool:
     return False
 
 
+def views_reference_unavailable_options(views, prop_id, available_values) -> bool:
+    """True if any saved view filter references an option outside the available set."""
+    if not isinstance(views, list):
+        return False
+    available = {value for value in available_values if isinstance(value, str)}
+    for view in views:
+        if not isinstance(view, dict):
+            continue
+        filters = view.get('filters')
+        if not isinstance(filters, list):
+            continue
+        for clause in filters:
+            if not isinstance(clause, dict):
+                continue
+            ref = clause.get('field')
+            if not isinstance(ref, dict):
+                continue
+            kind = ref.get('kind', ref.get('source'))
+            ref_id = ref.get('id', ref.get('property_id'))
+            if kind != 'property' or ref_id != prop_id:
+                continue
+            op = clause.get('op')
+            value = clause.get('value')
+            if op in ('equals', 'not_equals'):
+                if isinstance(value, str) and value not in available:
+                    return True
+            elif op in ('in', 'any', 'all'):
+                if isinstance(value, list) and any(
+                        isinstance(item, str) and item not in available for item in value):
+                    return True
+    return False
+
+
 def rewrite_views_for_schema(views, old_props, new_props, option_maps):
     """Rewrite stored view references after a schema transition.
 

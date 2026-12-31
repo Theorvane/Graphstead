@@ -122,6 +122,23 @@ def assert_fresh_property_allowed(c, wid, pid, collection_id=None):
         raise HTTPException(409, 'property_id_in_use')
 
 
+def assert_options_compatible_with_saved_views(c, wid, prop_id, options):
+    """Reject a non-empty option set that invalidates any saved view filter."""
+    values = {
+        o.get('value') for o in (options or [])
+        if isinstance(o, dict) and isinstance(o.get('value'), str)
+    }
+    if not values:
+        return
+    rows = c.execute(
+        "SELECT views FROM collections WHERE workspace_id=%s AND jsonb_typeof(views)='array'",
+        (wid,),
+    ).fetchall()
+    if any(rules.views_reference_unavailable_options(row['views'], prop_id, values)
+           for row in rows):
+        raise HTTPException(409, 'option_remap_required')
+
+
 def sync_property_definitions(c, wid, props, previous_props=None, collection_id=None):
     """Register/merge validated collection fields into the workspace catalog."""
     changed_pids = set()
@@ -140,13 +157,16 @@ def sync_property_definitions(c, wid, props, previous_props=None, collection_id=
         ).fetchone()
         if not existing:
             assert_fresh_property_allowed(c, wid, pid, collection_id)
+            initial_options = raw_opts if ptype in ('select', 'multi_select') else []
+            if initial_options:
+                assert_options_compatible_with_saved_views(c, wid, pid, initial_options)
             inserted = c.execute(
                 """INSERT INTO property_definitions(workspace_id, id, name, type, options, rev)
                    VALUES(%s, %s, %s, %s, %s::jsonb, 1)
                    ON CONFLICT (workspace_id, id) DO NOTHING
                    RETURNING id, name, type, options, rev""",
                 (wid, pid, pname, ptype,
-                 json.dumps(raw_opts if ptype in ('select', 'multi_select') else [], ensure_ascii=False)),
+                 json.dumps(initial_options, ensure_ascii=False)),
             ).fetchone()
             if inserted:
                 continue
@@ -179,7 +199,10 @@ def sync_property_definitions(c, wid, props, previous_props=None, collection_id=
             raise HTTPException(409, 'option_limit_exceeded')
         if ptype not in ('select', 'multi_select'):
             ordered = []
-        if added or not rules.json_equal(ordered, existing['options']):
+        options_changed = added or not rules.json_equal(ordered, existing['options'])
+        if ordered and ptype in ('select', 'multi_select') and options_changed:
+            assert_options_compatible_with_saved_views(c, wid, pid, ordered)
+        if options_changed:
             c.execute(
                 'UPDATE property_definitions SET options=%s::jsonb, rev=rev+1, updated=now() '
                 'WHERE workspace_id=%s AND id=%s',

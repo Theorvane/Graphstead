@@ -3508,3 +3508,197 @@ class GlobalNotePropertiesRound2Tests(DatabaseSQLFixture):
                             'expected_collection_rev': rev,
                         }, self.owner)
                     self.assertEqual(int(self.db_meta(did)['rev']), rev)
+
+    def test_round3_first_nonempty_option_blocks_incompatible_saved_views(self):
+        cases = (
+            ('sel_eq', 'select', 'equals', 'A'),
+            ('sel_ne', 'select', 'not_equals', 'A'),
+            ('sel_in', 'select', 'in', ['A']),
+            ('multi_any', 'multi_select', 'any', ['A']),
+            ('multi_all', 'multi_select', 'all', ['A']),
+        )
+        for pid, ptype, op, value in cases:
+            with self.subTest(pid=pid, op=op):
+                created = self.routes['create_property']({
+                    'id': pid, 'name': 'Options', 'type': ptype, 'options': [],
+                }, self.owner)
+                self.assertEqual(created['options'], [])
+                db = self.create_db(f'First option {pid}', [{
+                    'id': pid, 'name': 'Options', 'type': ptype, 'options': [],
+                }])
+                did = db['id']
+                views = [{
+                    'id': 'view-dep', 'name': 'Dep', 'kind': 'table',
+                    'visible_properties': [pid], 'widths': {},
+                    'filters': [{
+                        'field': {'kind': 'property', 'id': pid},
+                        'op': op, 'value': value,
+                    }],
+                    'filter_match': 'and', 'sorts': [], 'group_by': None,
+                    'date_property_id': None,
+                }]
+                saved = self.update_collection(did, {
+                    'views': views, 'default_view_id': 'view-dep',
+                    'expected_collection_rev': db['rev'],
+                }, self.owner)
+                self.assertEqual(saved['default_view_id'], 'view-dep')
+                initial = self.query_collection(did, {'view_id': 'view-dep'}, self.viewer)
+                self.assertEqual((initial['matched_count'], initial['items']), (0, []))
+                with self.assertRaises(HTTPException) as err:
+                    self.routes['update_property'](pid, {
+                        'options': [{'value': 'B', 'color': 'blue'}],
+                        'expected_rev': created['rev'],
+                    }, self.owner)
+                self.assertEqual(
+                    (err.exception.status_code, err.exception.detail),
+                    (409, 'option_remap_required'),
+                )
+                with self.db() as c:
+                    row = c.execute(
+                        'SELECT options, rev FROM property_definitions '
+                        'WHERE workspace_id=%s AND id=%s',
+                        (DEFAULT, pid),
+                    ).fetchone()
+                    self.assertEqual(row['options'], [])
+                    self.assertEqual(int(row['rev']), created['rev'])
+                still = self.query_collection(did, {'view_id': 'view-dep'}, self.viewer)
+                self.assertEqual((still['matched_count'], still['items']), (0, []))
+
+    def test_round3_first_nonempty_option_preserving_saved_views_succeeds(self):
+        cases = (
+            ('keep_sel_eq', 'select', 'equals', 'A'),
+            ('keep_sel_ne', 'select', 'not_equals', 'A'),
+            ('keep_sel_in', 'select', 'in', ['A']),
+            ('keep_multi_any', 'multi_select', 'any', ['A']),
+            ('keep_multi_all', 'multi_select', 'all', ['A']),
+        )
+        for pid, ptype, op, value in cases:
+            with self.subTest(pid=pid, op=op):
+                created = self.routes['create_property']({
+                    'id': pid, 'name': 'Options', 'type': ptype, 'options': [],
+                }, self.owner)
+                db = self.create_db(f'Preserve option {pid}', [{
+                    'id': pid, 'name': 'Options', 'type': ptype, 'options': [],
+                }])
+                did = db['id']
+                views = [{
+                    'id': 'view-keep', 'name': 'Keep', 'kind': 'table',
+                    'visible_properties': [pid], 'widths': {},
+                    'filters': [{
+                        'field': {'kind': 'property', 'id': pid},
+                        'op': op, 'value': value,
+                    }],
+                    'filter_match': 'and', 'sorts': [], 'group_by': None,
+                    'date_property_id': None,
+                }]
+                self.update_collection(did, {
+                    'views': views, 'default_view_id': 'view-keep',
+                    'expected_collection_rev': db['rev'],
+                }, self.owner)
+                first = self.routes['update_property'](pid, {
+                    'options': [{'value': 'A', 'color': 'gray'}],
+                    'expected_rev': created['rev'],
+                }, self.editor)
+                self.assertEqual([o['value'] for o in first['options']], ['A'])
+                first_query = self.query_collection(did, {'view_id': 'view-keep'}, self.viewer)
+                self.assertEqual((first_query['matched_count'], first_query['items']), (0, []))
+                second = self.routes['update_property'](pid, {
+                    'options': [
+                        {'value': 'A', 'color': 'gray'},
+                        {'value': 'B', 'color': 'blue'},
+                    ],
+                    'expected_rev': first['rev'],
+                }, self.editor)
+                self.assertEqual([o['value'] for o in second['options']], ['A', 'B'])
+                second_query = self.query_collection(did, {'view_id': 'view-keep'}, self.viewer)
+                self.assertEqual((second_query['matched_count'], second_query['items']), (0, []))
+
+    def test_round3_catalog_merge_rejects_first_option_incompatible_with_views(self):
+        pid = 'merge_status'
+        props = [{'id': pid, 'name': 'Merge Status', 'type': 'select', 'options': []}]
+        created = self.routes['create_property']({
+            'id': pid, 'name': 'Merge Status', 'type': 'select', 'options': [],
+        }, self.owner)
+        holder = self.create_db('Merge view holder', props)
+        views = [{
+            'id': 'view-merge', 'name': 'Merge', 'kind': 'table',
+            'visible_properties': [pid], 'widths': {},
+            'filters': [{
+                'field': {'kind': 'property', 'id': pid},
+                'op': 'equals', 'value': 'A',
+            }],
+            'filter_match': 'and', 'sorts': [], 'group_by': None,
+            'date_property_id': None,
+        }]
+        self.update_collection(holder['id'], {
+            'views': views, 'default_view_id': 'view-merge',
+            'expected_collection_rev': holder['rev'],
+        }, self.owner)
+        updater = self.create_db('Merge updater', props)
+        before_collections = None
+        with self.db() as c:
+            before_collections = c.execute(
+                'SELECT count(*) AS n FROM collections WHERE workspace_id=%s', (DEFAULT,)
+            ).fetchone()['n']
+        with self.assertRaises(HTTPException) as merge_err:
+            self.update_collection(updater['id'], {
+                'properties': [{
+                    'id': pid, 'name': 'Merge Status', 'type': 'select',
+                    'options': [{'value': 'B', 'color': 'blue'}],
+                }],
+                'expected_collection_rev': updater['rev'],
+            }, self.editor)
+        self.assertEqual(
+            (merge_err.exception.status_code, merge_err.exception.detail),
+            (409, 'option_remap_required'),
+        )
+        meta = self.db_meta(updater['id'])
+        self.assertEqual([o['value'] for o in meta['properties'][0]['options']], [])
+        self.assertEqual(int(meta['rev']), int(updater['rev']))
+        with self.db() as c:
+            self.assertEqual(
+                c.execute('SELECT count(*) AS n FROM collections WHERE workspace_id=%s', (DEFAULT,)).fetchone()['n'],
+                before_collections,
+            )
+            row = c.execute(
+                'SELECT options, rev FROM property_definitions WHERE workspace_id=%s AND id=%s',
+                (DEFAULT, pid),
+            ).fetchone()
+            self.assertEqual(row['options'], [])
+            self.assertEqual(int(row['rev']), created['rev'])
+        with self.assertRaises(HTTPException) as create_err:
+            self.create_db('Merge conflict registrar', [{
+                'id': pid, 'name': 'Merge Status', 'type': 'select',
+                'options': [{'value': 'B', 'color': 'blue'}],
+            }])
+        self.assertEqual(
+            (create_err.exception.status_code, create_err.exception.detail),
+            (409, 'option_remap_required'),
+        )
+        with self.db() as c:
+            self.assertEqual(
+                c.execute('SELECT count(*) AS n FROM collections WHERE workspace_id=%s', (DEFAULT,)).fetchone()['n'],
+                before_collections,
+            )
+            row = c.execute(
+                'SELECT options, rev FROM property_definitions WHERE workspace_id=%s AND id=%s',
+                (DEFAULT, pid),
+            ).fetchone()
+            self.assertEqual(row['options'], [])
+            self.assertEqual(int(row['rev']), created['rev'])
+        compatible = self.create_db('Merge compatible registrar', [{
+            'id': pid, 'name': 'Merge Status', 'type': 'select',
+            'options': [
+                {'value': 'A', 'color': 'gray'},
+                {'value': 'B', 'color': 'blue'},
+            ],
+        }])
+        self.assertTrue(compatible['id'])
+        with self.db() as c:
+            row = c.execute(
+                'SELECT options FROM property_definitions WHERE workspace_id=%s AND id=%s',
+                (DEFAULT, pid),
+            ).fetchone()
+            self.assertEqual([o['value'] for o in row['options']], ['A', 'B'])
+        allowed_query = self.query_collection(holder['id'], {'view_id': 'view-merge'}, self.viewer)
+        self.assertEqual((allowed_query['matched_count'], allowed_query['items']), (0, []))
