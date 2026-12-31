@@ -10,6 +10,8 @@ import re
 import unicodedata
 import uuid
 from datetime import date
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
+from fractions import Fraction
 from urllib.parse import urlsplit
 
 PROP_TYPES = {'text', 'select', 'multi_select', 'number', 'date', 'checkbox', 'url'}
@@ -27,6 +29,11 @@ MAX_VIEWS = 20
 MAX_FILTERS = 12
 MAX_SORTS = 3
 MAX_REWRITE_ROWS = 500
+SUMMARY_OPS = {'sum', 'avg', 'populated_count'}
+SUMMARY_OPS_OPTIONAL = SUMMARY_OPS | {'none'}
+MAX_SUMMARIES = MAX_PROPERTIES * 4
+SUMMARY_AVG_PRECISION = 34
+SUMMARY_MAX_DIGITS = 4096
 BUILTIN_FIELDS = {'title', 'created', 'updated', 'position'}
 UNSET = object()
 
@@ -1015,6 +1022,119 @@ def validate_group_by(raw, prop_map):
     if prop_map[pid]['type'] not in ('select', 'checkbox'):
         raise ValueError('Grouping requires a select or checkbox field')
     return pid
+
+
+def validate_summaries(raw, prop_map):
+    """Validate optional per-property numeric summaries for collection queries.
+
+    Each item must be {"property_id": str, "op": str}. Only declared numeric
+    properties of the current collection are accepted; "none" disables a
+    summary entry without computing anything.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(raw) > MAX_SUMMARIES:
+        raise ValueError('Invalid summaries')
+    clean = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict) or set(item.keys()) != {'property_id', 'op'}:
+            raise ValueError('Invalid summary')
+        pid = item.get('property_id')
+        op = item.get('op')
+        if not isinstance(pid, str) or pid not in prop_map:
+            raise ValueError('Unknown summary property')
+        prop = prop_map[pid]
+        if not isinstance(prop, dict) or prop.get('type') != 'number':
+            raise ValueError('Summary property must be numeric')
+        if not isinstance(op, str) or op not in SUMMARY_OPS_OPTIONAL:
+            raise ValueError('Invalid summary operation')
+        key = (pid, op)
+        if key in seen:
+            raise ValueError('Duplicate summary')
+        seen.add(key)
+        if op != 'none':
+            clean.append({'property_id': pid, 'op': op})
+    return clean
+
+
+def canonical_decimal(value) -> str:
+    """Render a finite summary number as an exact canonical decimal string.
+
+    The supported wire representation is a plain base-10 fixed-point string
+    (never scientific notation) with no leading '+', no '-0', and no trailing
+    fractional zeros or bare '.'. Zero is "0". Results whose coefficient and
+    fixed-point exponent span exceed SUMMARY_MAX_DIGITS are rejected with
+    ValueError instead of allocating an unbounded string.
+    """
+    if isinstance(value, Decimal):
+        number = value
+    elif type(value) is int:
+        number = Decimal(value)
+    else:
+        raise ValueError('Invalid summary number')
+    if not number.is_finite():
+        raise ValueError('Invalid summary number')
+    if number == 0:
+        return '0'
+    sign, digits_tuple, exponent = number.as_tuple()
+    if not isinstance(exponent, int):
+        raise ValueError('Invalid summary number')
+    if len(digits_tuple) + abs(exponent) > SUMMARY_MAX_DIGITS:
+        raise ValueError('Summary exceeds supported decimal precision')
+    digits = ''.join(str(digit) for digit in digits_tuple)
+    if exponent >= 0:
+        text = digits + ('0' * exponent)
+    else:
+        point = len(digits) + exponent
+        if point > 0:
+            fraction = digits[point:].rstrip('0')
+            text = digits[:point] + ('.' + fraction if fraction else '')
+        else:
+            fraction = (('0' * (-point)) + digits).rstrip('0')
+            text = '0' + ('.' + fraction if fraction else '')
+    return ('-' + text) if sign else text
+
+
+def canonical_summary_average(total, populated_count) -> str:
+    """Exact terminating or bounded half-even average as canonical decimal string.
+
+    Uses exact Python Decimal/Fraction arithmetic from SQL numeric SUM and COUNT,
+    never PostgreSQL numeric avg() (which can round to integer scale). Exact
+    terminating expansions are preserved within SUMMARY_MAX_DIGITS; repeating
+    expansions are rounded to SUMMARY_AVG_PRECISION significant digits with
+    ROUND_HALF_EVEN. Results beyond SUMMARY_MAX_DIGITS raise ValueError.
+    """
+    if type(populated_count) is not int or populated_count <= 0:
+        raise ValueError('Invalid summary divisor')
+    if not isinstance(total, Decimal) or not total.is_finite():
+        raise ValueError('Invalid summary number')
+    canonical_decimal(total)
+    fraction = Fraction(total) / populated_count
+    denominator = fraction.denominator
+    twos = fives = 0
+    rest = denominator
+    while rest % 2 == 0:
+        rest //= 2
+        twos += 1
+    while rest % 5 == 0:
+        rest //= 5
+        fives += 1
+    if rest == 1:
+        scale = max(twos, fives)
+        if scale > SUMMARY_MAX_DIGITS:
+            raise ValueError('Summary exceeds supported decimal precision')
+        scaled = fraction.numerator * (2 ** (scale - twos)) * (5 ** (scale - fives))
+        if len(str(abs(scaled))) > SUMMARY_MAX_DIGITS:
+            raise ValueError('Summary exceeds supported decimal precision')
+        sign = 1 if scaled < 0 else 0
+        digits = tuple(int(ch) for ch in str(abs(scaled)))
+        return canonical_decimal(Decimal((sign, digits, -scale)))
+    with localcontext() as ctx:
+        ctx.prec = SUMMARY_AVG_PRECISION
+        ctx.rounding = ROUND_HALF_EVEN
+        rounded = total / Decimal(populated_count)
+    return canonical_decimal(rounded)
 
 
 def validate_date_property(raw, prop_map, *, required=False):
