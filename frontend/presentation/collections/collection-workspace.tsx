@@ -36,7 +36,11 @@ import { isCoverHandle } from "../../domain/cover";
 import { CoverPicker, type CoverApplyResult } from "../cover-picker";
 import { Icon } from "../icon";
 import { IconPickerMenu } from "../page-cover";
-import { translateCollectionError } from "../properties/use-catalog-draft";
+import {
+  CollectionAccessErrorContext,
+  isCollectionAccessDenied,
+  translateCollectionError,
+} from "../properties/use-catalog-draft";
 import { PropertyManagerDialog } from "../properties/property-manager";
 import { ActiveFilters } from "./active-filters";
 import { CollectionHeader } from "./collection-header";
@@ -167,29 +171,22 @@ export function CollectionWorkspace({
   const properties = collection.properties;
   const propMap = useMemo(() => new Map(properties.map((p) => [p.id, p])), [properties]);
   const summaryTriggerRef = useRef<HTMLButtonElement>(null);
-  const invalidateSummaryTotalsRef = useRef<(message?: string) => void>(() => {});
+  const invalidateQueryRef = useRef<(message?: string, discardRows?: boolean) => void>(() => {});
   const [queryNonce, setQueryNonce] = useState(0);
   const [queryPaused, setQueryPaused] = useState(false);
   const refreshGeneration = useRef(0);
   const reloadCollectionRef = useRef(onReloadCollection);
   reloadCollectionRef.current = onReloadCollection;
 
-  const pauseQuery = useCallback((message?: string) => {
+  const pauseQuery = useCallback((message?: string, discardRows = false) => {
     refreshGeneration.current += 1;
     setQueryPaused(true);
-    invalidateSummaryTotalsRef.current(message);
+    invalidateQueryRef.current(message, discardRows);
   }, []);
 
   const onAccessError = useCallback(
     (error: unknown, message: string) => {
-      // Protected collections can also return 404 to avoid disclosing existence.
-      if (
-        error &&
-        typeof error === "object" &&
-        "status" in error &&
-        [401, 403, 404].includes(Number(error.status))
-      )
-        pauseQuery(message);
+      if (isCollectionAccessDenied(error)) pauseQuery(message, true);
     },
     [pauseQuery],
   );
@@ -213,7 +210,10 @@ export function CollectionWorkspace({
         return fresh;
       } catch (error) {
         if (generation === refreshGeneration.current) {
-          pauseQuery(translateCollectionError(error, (key) => tRef.current(key as never)));
+          pauseQuery(
+            translateCollectionError(error, (key) => tRef.current(key as never)),
+            isCollectionAccessDenied(error),
+          );
         }
         throw error;
       }
@@ -420,7 +420,15 @@ export function CollectionWorkspace({
     onConflict: onQueryConflict,
     onApplied: (res) => edits.applyQuerySnapshot(res),
   });
-  invalidateSummaryTotalsRef.current = query.invalidateSummaries;
+  invalidateQueryRef.current = (message, discardRows) => {
+    query.invalidateQuery(message, discardRows);
+    if (!discardRows) return;
+    edits.clearItemSnapshots();
+    setPeekItemId(null);
+    setCoverPicker(null);
+    setCreatedHidden(null);
+    setConfirm((current) => (current?.kind === "deleteItem" ? null : current));
+  };
 
   useEffect(() => {
     const revalidate = () => {
@@ -576,8 +584,7 @@ export function CollectionWorkspace({
   const showLoading = query.queryState === "loading" && !queryResult;
   const showError = query.queryState === "error" && !queryResult;
   const ready =
-    query.queryState === "ready" ||
-    ((query.queryState === "loading" || queryPaused) && queryResult !== null);
+    query.queryState === "ready" || (query.queryState === "loading" && queryResult !== null);
   const showEmpty =
     ready && matchedCount === 0 && itemCount === 0 && !hasCriteria && !isBoardWithLanes;
   const showNoMatch =
@@ -1298,32 +1305,34 @@ export function CollectionWorkspace({
         onRemove={() => removeItemCover()}
       />
 
-      <LinkDocumentsDialog
-        open={linkDocsOpen}
-        onOpenChange={setLinkDocsOpen}
-        collectionId={collection.id}
-        collectionsClient={collectionsClient}
-        onAttach={async (noteIds) => {
-          const res = await edits.attachNotes(noteIds);
-          if (res.ok) setQueryNonce((n) => n + 1);
-          return { ok: res.ok, message: res.message, response: res.response };
-        }}
-      />
+      <CollectionAccessErrorContext.Provider value={onAccessError}>
+        <LinkDocumentsDialog
+          open={linkDocsOpen}
+          onOpenChange={setLinkDocsOpen}
+          collectionId={collection.id}
+          collectionsClient={collectionsClient}
+          onAttach={async (noteIds) => {
+            const res = await edits.attachNotes(noteIds);
+            if (res.ok) setQueryNonce((n) => n + 1);
+            return { ok: res.ok, message: res.message, response: res.response };
+          }}
+        />
 
-      <PropertyManagerDialog
-        open={propManagerOpen}
-        onOpenChange={setPropManagerOpen}
-        collection={collection}
-        collectionsClient={collectionsClient}
-        propertiesClient={propertiesClient}
-        refetchCollection={reloadCollection}
-        onSaved={(updated) => {
-          onCollectionUpdated(updated);
-          edits.resetEditors();
-          setQueryNonce((n) => n + 1);
-        }}
-        onNotify={onNotify}
-      />
+        <PropertyManagerDialog
+          open={propManagerOpen}
+          onOpenChange={setPropManagerOpen}
+          collection={collection}
+          collectionsClient={collectionsClient}
+          propertiesClient={propertiesClient}
+          refetchCollection={reloadCollection}
+          onSaved={(updated) => {
+            onCollectionUpdated(updated);
+            edits.resetEditors();
+            setQueryNonce((n) => n + 1);
+          }}
+          onNotify={onNotify}
+        />
+      </CollectionAccessErrorContext.Provider>
 
       <Dialog.Root
         open={settingsOpen}

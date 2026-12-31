@@ -788,6 +788,12 @@ export function useItemEdits({
           return next;
         }),
       clearAcknowledged: () => setAcknowledgedCells(new Map()),
+      clearItemSnapshots: () => {
+        latestRef.current.items.clear();
+        ackChainRef.current.clear();
+        ackTokensRef.current.clear();
+        setAcknowledgedCells(new Map());
+      },
       resetEditors: () => setResetToken((n) => n + 1),
       latestRef,
       senderRef,

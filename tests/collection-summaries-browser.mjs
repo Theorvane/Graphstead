@@ -19,7 +19,7 @@ const stats = {
   overflowChecks: 0,
 };
 const EXPECTED_CONSOLE_ERROR =
-  /Failed to load resource: the server responded with a status of (403|409|422|503)/;
+  /Failed to load resource: the server responded with a status of (403|404|409|422|503)/;
 
 async function waitForCondition(predicate, message = "condition", timeout = 7000) {
   const deadline = Date.now() + timeout;
@@ -871,6 +871,17 @@ async function assertNoTotals(page) {
   assert.equal(await page.locator(".col-summary-exact").count(), 0);
 }
 
+async function assertNoRowsOrTotals(page) {
+  assert.equal(await page.locator(".col-table tbody tr").count(), 0);
+  assert.equal(await page.locator('.col-cell[data-prop="points"] input').count(), 0);
+  await assertNoTotals(page);
+}
+
+async function assertAccessLost(page) {
+  await page.locator(".col-state-error .col-retry-btn").waitFor();
+  await assertNoRowsOrTotals(page);
+}
+
 async function releaseAbortedAverage(page, fixture) {
   assert.equal(await page.evaluate(() => window.heldSignal?.aborted), true);
   fixture.releaseHeldQueries();
@@ -1249,24 +1260,11 @@ try {
         await waitSummary(page, sheetValue(page, "points"), "8");
         fixture.controls.rejectNextCollectionGetStatus = { status: 403, detail: "Forbidden" };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-        await waitForCondition(
-          async () => {
-            const footerText = (
-              (await footerValue(page, "points").textContent().catch(() => "")) ?? ""
-            ).trim();
-            const sheetText = (
-              (await sheetValue(page, "points").textContent().catch(() => "")) ?? ""
-            ).trim();
-            return footerText !== "8" && sheetText !== "8";
-          },
-          "metadata 403 cleared footer and sheet totals",
-        );
-        assert.equal(await page.locator(".col-summary-row .col-summary-exact").count(), 0);
-        assert.equal(await page.locator(".col-summary-sheet .col-summary-exact").count(), 0);
-        await page.locator(".col-stale-notice").waitFor();
+        await assertAccessLost(page);
+        assert.notEqual((await sheetValue(page, "points").textContent()).trim(), "8");
         await page.getByRole("button", { name: "Close summaries", exact: true }).click();
         await page.locator(".col-summary-sheet").waitFor({ state: "hidden" });
-        await page.locator(".col-stale-notice .btn").click();
+        await page.locator(".col-retry-btn").click();
         await waitSummary(page, footerValue(page, "points"), "8");
         await page.locator(".col-summary-trigger").click();
         await page.locator(".col-summary-sheet").waitFor();
@@ -1290,24 +1288,97 @@ try {
         await waitForCondition(() => fixture.heldQueryCount() >= 1, "average query held");
         fixture.controls.rejectNextCollectionGetStatus = { status: 403, detail: "Forbidden" };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-        await page.locator(".col-stale-notice").waitFor();
-        fixture.releaseHeldQueries();
-        await new Promise((resolve) => setTimeout(resolve, 260));
-        assert.equal(await page.locator(".col-summary-row .col-summary-exact").count(), 0);
-        assert.equal(await page.locator(".col-summary-sheet .col-summary-exact").count(), 0);
-        const footerText = (
-          (await footerValue(page, "points").textContent().catch(() => "")) ?? ""
-        ).trim();
-        const sheetText = (
-          (await sheetValue(page, "points").textContent().catch(() => "")) ?? ""
-        ).trim();
-        assert.notEqual(footerText, "2.666666666666666666666666666666667");
-        assert.notEqual(sheetText, "2.666666666666666666666666666666667");
-        assert.notEqual(footerText, "8");
-        assert.notEqual(sheetText, "8");
+        await assertAccessLost(page);
+        await releaseAbortedAverage(page, fixture);
+        await assertNoRowsOrTotals(page);
       });
     },
   );
+
+  await scenario("access loss on metadata refresh clears the open item peek", async () => {
+    await withPage(browser, {}, async ({ page, fixture }) => {
+      await openRoadmapTable(page);
+      await chooseFooterOp(page, "points", "sum");
+      await waitSummary(page, footerValue(page, "points"), "8");
+      await page.locator(".col-title-link").filter({ hasText: "Review" }).first().click();
+      await page.locator(".col-peek").waitFor();
+      fixture.controls.rejectNextCollectionGetStatus = { status: 403, detail: "Forbidden" };
+      await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+      await assertAccessLost(page);
+      await page.locator(".col-peek").waitFor({ state: "hidden" });
+      await page.locator(".col-retry-btn").click();
+      await waitSummary(page, footerValue(page, "points"), "8");
+      assert.equal(await page.locator(".col-peek").count(), 0);
+    });
+  });
+
+  await scenario("access loss on query and Retry never restores cached rows", async () => {
+    await withPage(browser, {}, async ({ page, fixture }) => {
+      await openRoadmapTable(page);
+      await chooseFooterOp(page, "points", "sum");
+      await waitSummary(page, footerValue(page, "points"), "8");
+      assert.equal(await page.locator(".col-table tbody tr").count(), 5);
+      fixture.controls.rejectNextQueryStatus = { status: 403, detail: "Forbidden" };
+      await chooseFooterOp(page, "points", "avg");
+      await assertAccessLost(page);
+
+      const gate = Promise.withResolvers();
+      await page.route("**/api/collections/c1?*", async (route) => {
+        await gate.promise;
+        await route.fulfill({ status: 403, json: { detail: "Forbidden" } });
+      }, { times: 1 });
+      await page.locator(".col-retry-btn").click();
+      await page.locator(".col-state-loading").waitFor();
+      await assertNoRowsOrTotals(page);
+      gate.resolve();
+      await assertAccessLost(page);
+
+      fixture.controls.holdNextQuery = true;
+      await page.locator(".col-retry-btn").click();
+      await waitForCondition(() => fixture.heldQueryCount() === 1, "authorized query held");
+      await assertNoRowsOrTotals(page);
+      fixture.releaseHeldQueries();
+      await waitSummary(page, footerValue(page, "points"), "2.666666666666666666666666666666667");
+      assert.equal(await page.locator(".col-table tbody tr").count(), 5);
+    });
+  });
+
+  for (const dialog of ["Manage properties", "Link documents"]) {
+    await scenario(`access loss in ${dialog} clears rows, totals and pending averages`, async () => {
+      for (const pending of [false, true]) {
+        await withPage(browser, {}, async ({ page, fixture }) => {
+          await openRoadmapTable(page);
+          await chooseFooterOp(page, "points", "sum");
+          await waitSummary(page, footerValue(page, "points"), "8");
+          if (pending) await holdAverage(page, fixture);
+          if (dialog === "Manage properties") {
+            await page.getByRole("button", { name: "Properties", exact: true }).click();
+            await page.getByRole("button", { name: dialog }).click();
+            const form = page.locator(".col-add-prop-form");
+            await form.getByLabel("Property name").fill("Owner");
+            fixture.controls.failNextCollectionPut = { status: 403, detail: "Forbidden" };
+            await form.getByRole("button", { name: "Add property" }).click();
+          } else {
+            await page.route("**/api/collections/c1/attach-candidates?*", (route) =>
+              route.fulfill({ status: 404, json: { detail: "Collection not found" } }));
+            await page.getByRole("button", { name: "More actions" }).click();
+            await page.getByRole("menuitem", { name: dialog }).click();
+          }
+          await assertAccessLost(page);
+          await page.keyboard.press("Escape");
+          await page.locator(".col-prop-manager, .col-link-docs-dlg").waitFor({ state: "hidden" });
+          await page.locator(".col-summary-trigger").click();
+          await page.locator(".col-summary-sheet").waitFor();
+          if (pending) await releaseAbortedAverage(page, fixture);
+          await assertNoRowsOrTotals(page);
+          await page.keyboard.press("Escape");
+          await page.locator(".col-retry-btn").click();
+          await waitSummary(page, footerValue(page, "points"),
+            pending ? "2.666666666666666666666666666666667" : "8");
+        });
+      }
+    });
+  }
 
   await scenario("guarded initial Retry waits for metadata and never queries on denial", async () => {
     await withPage(browser, { fixtureOptions: { initialSum: true } }, async ({ page, fixture }) => {
@@ -1341,8 +1412,7 @@ try {
       const title = page.locator(".col-name-input");
       await title.fill("Updated roadmap");
       await title.press("Enter");
-      await page.locator(".col-stale-notice").waitFor();
-      await assertNoTotals(page);
+      await assertAccessLost(page);
       await releaseAbortedAverage(page, fixture);
     });
   });
@@ -1367,7 +1437,7 @@ try {
         if (!pending) await waitSummary(page, sheetValue(page, "points"), "8");
         gate.resolve();
         await page.locator(".col-conflict-banner").waitFor();
-        await assertNoTotals(page);
+        await assertAccessLost(page);
         if (pending) await releaseAbortedAverage(page, fixture);
       });
     }
@@ -1430,8 +1500,7 @@ try {
         assert.equal(fixture.summaryQueries.length, count, "query paused during metadata check");
         await assertNoTotals(page);
         gate.resolve();
-        await page.locator(".col-stale-notice").waitFor();
-        await assertNoTotals(page);
+        await assertAccessLost(page);
       });
     }
   });
@@ -1450,12 +1519,7 @@ try {
           .locator('.col-cell[data-prop="points"] input');
         await cell.fill("7");
         await cell.press("Enter");
-        await waitForCondition(
-          async () =>
-            ((await footerValue(page, "points").textContent().catch(() => "")) ?? "").trim() !== "8",
-          "rejected item edit hides stale total",
-        );
-        assert.equal(await page.locator(".col-summary-row .col-summary-exact").count(), 0);
+        await assertAccessLost(page);
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
         await waitSummary(page, footerValue(page, "points"), "8");
       });
@@ -1533,18 +1597,7 @@ try {
         await waitSummary(page, footerValue(page, "points"), "8");
         fixture.controls.rejectNextQueryStatus = { status: 403, detail: "Forbidden" };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-        await waitForCondition(
-          () => page.locator(".col-stale-notice").isVisible().catch(() => false),
-          "stale notice shown on dismissed permissions",
-        );
-        await waitForCondition(
-          async () => {
-            const text = ((await page.locator('.col-summary-row [data-summary-value="points"]').textContent().catch(() => "")) ?? "").trim();
-            return text !== "8";
-          },
-          "stale total cleared after 403",
-        );
-        assert.equal(await page.locator(".col-summary-row .col-summary-exact").count(), 0);
+        await assertAccessLost(page);
       });
     },
   );
@@ -1560,15 +1613,7 @@ try {
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
         await page.locator(".col-conflict-banner").waitFor();
         await page.locator(".col-stale-notice").waitFor();
-        await waitForCondition(
-          async () =>
-            ((await page
-              .locator('.col-summary-row [data-summary-value="points"]')
-              .textContent()
-              .catch(() => "")) ?? "").trim() !== "8",
-          "stale total cleared after 409",
-        );
-        assert.equal(await page.locator(".col-summary-row .col-summary-exact").count(), 0);
+        await assertNoTotals(page);
       });
     },
   );

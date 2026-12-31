@@ -175,6 +175,7 @@ export function useCollectionQuery({
         if (controller.signal.aborted || seq !== seqRef.current) return;
         if ((error as { name?: string })?.name === "AbortError") return;
         const message = translateCollectionError(error, (key) => tRef.current(key as never));
+        onAccessError(error, message);
         setQueryError(message);
         setResultKey(null);
         setQueryState("error");
@@ -248,10 +249,15 @@ export function useCollectionQuery({
     config.nonce,
   ]);
 
-  const invalidateSummaries = useCallback((message?: string) => {
+  const invalidateQuery = useCallback((message?: string, discardRows = false) => {
     seqRef.current += 1;
     controllerRef.current?.abort();
     controllerRef.current = null;
+    if (discardRows) {
+      setQueryResult(null);
+      setUndatedItems([]);
+      setUndatedHasMore(false);
+    }
     setResultKey(null);
     setQueryError(message ?? "");
     setQueryState(message ? "error" : "loading");
@@ -263,7 +269,7 @@ export function useCollectionQuery({
   return {
     queryResult,
     summaries,
-    invalidateSummaries,
+    invalidateQuery,
     undatedItems,
     undatedHasMore,
     queryState,
