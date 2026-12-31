@@ -1,4 +1,5 @@
 /** Shared wire data. IDs are opaque; Markdown is an unnormalized UTF-8 string. */
+import type { PublicCoverCredit } from "./covers";
 export interface NoteSummary {
   id: string;
   workspace_id?: string;
@@ -10,6 +11,7 @@ export interface NoteSummary {
   parent_id?: string | null;
   icon?: string;
   cover?: string;
+  cover_credit?: PublicCoverCredit | null;
 }
 export interface Note extends NoteSummary {
   body: string;
@@ -82,6 +84,95 @@ export interface Citation {
   model_version: string;
   retrieval: string[];
   url: string;
+}
+export interface SearchFilters {
+  updated_after?: string;
+  updated_before?: string;
+  source?: string;
+  parent_id?: string;
+  collection_id?: string;
+}
+export type SavedSearchMode = "keyword" | "hybrid" | "semantic";
+export const SAVED_SEARCH_MODES: readonly SavedSearchMode[] = ["keyword", "hybrid", "semantic"];
+export const SEARCH_FILTER_KEYS = [
+  "updated_after",
+  "updated_before",
+  "source",
+  "parent_id",
+  "collection_id",
+] as const;
+export interface SavedSearch {
+  id: string;
+  name: string;
+  query_text: string;
+  mode: SavedSearchMode;
+  filters: SearchFilters;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+export interface SavedSearchCreate {
+  name: string;
+  query_text: string;
+  mode: SavedSearchMode;
+  filters: SearchFilters;
+}
+export interface SavedSearchUpdate {
+  expected_version: number;
+  name?: string;
+  query_text?: string;
+  mode?: SavedSearchMode;
+  filters?: SearchFilters;
+}
+export interface SavedSearchDelete {
+  id: string;
+  deleted: true;
+}
+const savedSearchFilterKeys: ReadonlySet<string> = new Set(SEARCH_FILTER_KEYS);
+export function unicodeLength(value: string) {
+  return Array.from(value).length;
+}
+export function isSavedSearchFilters(value: unknown): value is SearchFilters {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value as Record<string, unknown>).every(
+    ([key, item]) =>
+      savedSearchFilterKeys.has(key) &&
+      typeof item === "string" &&
+      item.trim().length > 0 &&
+      unicodeLength(item) <= 200,
+  );
+}
+export function isSavedSearch(value: unknown): value is SavedSearch {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  return (
+    typeof item.id === "string" &&
+    item.id.length > 0 &&
+    unicodeLength(item.id) <= 64 &&
+    typeof item.name === "string" &&
+    item.name.trim().length > 0 &&
+    unicodeLength(item.name) <= 100 &&
+    typeof item.query_text === "string" &&
+    item.query_text.trim().length > 0 &&
+    unicodeLength(item.query_text) <= 500 &&
+    typeof item.mode === "string" &&
+    (SAVED_SEARCH_MODES as readonly string[]).includes(item.mode) &&
+    isSavedSearchFilters(item.filters) &&
+    Number.isSafeInteger(item.version) &&
+    (item.version as number) >= 1 &&
+    typeof item.created_at === "string" &&
+    item.created_at.length > 0 &&
+    typeof item.updated_at === "string" &&
+    item.updated_at.length > 0
+  );
+}
+export function isSavedSearchList(value: unknown): value is SavedSearch[] {
+  return Array.isArray(value) && value.every(isSavedSearch);
+}
+export function isSavedSearchDelete(value: unknown, id: string): value is SavedSearchDelete {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  return item.id === id && item.deleted === true;
 }
 export interface ManualAnnotations {
   rev: number;
@@ -206,7 +297,7 @@ export interface VersionRestoreResult {
   rev: number;
   restored_from: number;
 }
-export type SectionId = "favorites" | "recent" | "shared" | "databases" | "pages";
+export type SectionId = "favorites" | "recent" | "shared" | "collections" | "pages";
 export interface NavigationPreferences {
   rev: number;
   updated_at: string | null;
@@ -267,6 +358,7 @@ export interface PublicShareNote {
   title: string;
   icon?: string;
   cover?: string;
+  cover_credit?: PublicCoverCredit | null;
   rev: number;
   updated: string;
   html: string;
@@ -355,7 +447,7 @@ export type AgentStepKind =
   | "list"
   | "tree"
   | "graph"
-  | "database"
+  | "collection"
   | "tasks"
   | "propose"
   | "reasoning"
@@ -453,21 +545,33 @@ export type ProposalKind =
   | "update_page"
   | "move_page"
   | "trash_page"
-  | "create_database"
-  | "add_database_property"
-  | "create_database_row"
-  | "update_database_row"
-  | "delete_database_row";
+  | "create_collection"
+  | "add_collection_property"
+  | "create_collection_item"
+  | "update_collection_item"
+  | "delete_collection_item"
+  | "create_note_template"
+  | "update_note_template"
+  | "delete_note_template"
+  | "create_page_from_template";
 export interface ProposalAppliedTarget {
   kind: ProposalKind;
   target_id: string;
-  database: { id: string; name: string } | null;
+  collection: { id: string; name: string } | null;
+}
+export interface ProposalCollectionRef {
+  id: string;
+  name: string;
+  rev?: number;
+  content_rev?: number;
 }
 export interface ProposalPreview {
   kind: ProposalKind;
   workspace: { id: string; name: string };
   target_id: string;
-  database: { id: string; name: string } | null;
+  collection: { id: string; name: string } | null;
+  collections?: ProposalCollectionRef[] | null;
+  template?: Record<string, unknown> | null;
   from_path: { id: string; title: string; rev: number }[] | null;
   to_path: { id: string; title: string; rev: number }[] | null;
   expected_rev: number | null;
@@ -585,134 +689,6 @@ export type AgentModelChoice =
       model: string;
       reasoning_effort?: ReasoningEffort | null;
     };
-export type DatabasePropertyType =
-  "text" | "select" | "multi_select" | "number" | "date" | "checkbox" | "url";
-export type DatabaseViewType = "table" | "board" | "gallery" | "list";
-export type DatabaseViewKind = DatabaseViewType | "calendar";
-export type DatabaseOptionColor =
-  "gray" | "blue" | "green" | "yellow" | "red" | "purple" | "pink" | "orange";
-export interface DatabaseSelectOption {
-  value: string;
-  color: DatabaseOptionColor;
-}
-export interface DatabaseProperty {
-  id: string;
-  name: string;
-  type: DatabasePropertyType;
-  options?: DatabaseSelectOption[];
-}
-export type DatabaseFieldRef =
-  | { kind: "property"; id: string }
-  | { kind: "builtin"; name: "title" | "created" | "updated" | "position" };
-export type DatabaseFilterOp =
-  | "contains"
-  | "equals"
-  | "not_equals"
-  | "gt"
-  | "gte"
-  | "lt"
-  | "lte"
-  | "between"
-  | "in"
-  | "any"
-  | "all"
-  | "is_empty"
-  | "is_not_empty";
-export interface DatabaseFilterClause {
-  field: DatabaseFieldRef;
-  op: DatabaseFilterOp;
-  value: unknown;
-}
-export interface DatabaseFilters {
-  match: "and" | "or";
-  clauses: DatabaseFilterClause[];
-}
-export interface DatabaseSort {
-  field: DatabaseFieldRef;
-  direction: "asc" | "desc";
-}
-export interface DatabaseView {
-  id: string;
-  name: string;
-  kind: DatabaseViewKind;
-  visible_properties: string[];
-  widths: Record<string, number>;
-  filters: DatabaseFilterClause[];
-  filter_match?: "and" | "or";
-  sorts: DatabaseSort[];
-  group_by: string | null;
-  date_property_id: string | null;
-}
-export interface DatabaseSummary {
-  id: string;
-  workspace_id: string;
-  name: string;
-  icon: string;
-  description: string;
-  properties: DatabaseProperty[];
-  default_view: DatabaseViewType;
-  default_view_id: string | null;
-  default_view_kind: DatabaseViewKind;
-  views: DatabaseView[];
-  rev: number;
-  content_rev: number;
-  row_count?: number;
-  created: string;
-  updated: string;
-}
-export interface DatabaseRow {
-  id: string;
-  database_id: string;
-  note_id: string | null;
-  title: string;
-  icon: string;
-  cover: string;
-  values: Record<string, unknown>;
-  position: number;
-  rev: number;
-  created: string;
-  updated: string;
-}
-export interface DatabaseDetail {
-  page: number;
-  database: DatabaseSummary;
-  rows: DatabaseRow[];
-}
-export interface DatabaseGroupTotal {
-  key: string | boolean | null;
-  count: number;
-}
-export interface DatabaseQueryRequest {
-  view_id?: string | null;
-  page?: number;
-  limit?: number;
-  q?: string;
-  filters?: DatabaseFilters | DatabaseFilterClause[];
-  filter_match?: "and" | "or";
-  sorts?: DatabaseSort[];
-  group_by?: string | null;
-  group_key?: string | boolean | null;
-  date_property_id?: string | null;
-  date_from?: string;
-  date_to?: string;
-  undated_only?: boolean;
-  expected_rev?: number;
-  expected_content_rev?: number;
-  lang?: "ko" | "en";
-}
-export interface DatabaseQueryResponse {
-  database: DatabaseSummary;
-  rows: DatabaseRow[];
-  page: number;
-  page_size: number;
-  limit: number;
-  row_count: number;
-  matched_count: number;
-  has_more: boolean;
-  group_totals: DatabaseGroupTotal[];
-  rev: number;
-  content_rev: number;
-}
 export interface AuthSettings {
   signup_enabled: boolean;
   rev: number;
@@ -1068,6 +1044,19 @@ export interface WikiClient {
     options?: ClientOptions & { method?: "GET" },
   ): Promise<SharedNoteSummary[]>;
   (path: "/workspaces", options?: ClientOptions & { method?: "GET" }): Promise<WorkspaceSummary[]>;
+  (path: "/saved-searches", options?: ClientOptions & { method?: "GET" }): Promise<SavedSearch[]>;
+  (
+    path: "/saved-searches",
+    options: ClientOptions & { method: "POST"; body: SavedSearchCreate },
+  ): Promise<SavedSearch>;
+  (
+    path: `/saved-searches/${string}`,
+    options: ClientOptions & { method: "PATCH"; body: SavedSearchUpdate },
+  ): Promise<SavedSearch>;
+  (
+    path: `/saved-searches/${string}`,
+    options: ClientOptions & { method: "DELETE" },
+  ): Promise<SavedSearchDelete>;
   (path: "/status", options?: ClientOptions): Promise<Status>;
   (path: "/organization/settings", options?: ClientOptions): Promise<Policy>;
   (path: "/jev/settings", options?: ClientOptions): Promise<JevPolicy>;

@@ -18,7 +18,8 @@ const secrets=join(root,"secrets"),tls=join(secrets,"tls");mkdirSync(tls,{recurs
 const fixtureSha256=createHash("sha256").update(readFileSync(new URL(import.meta.url))).digest("hex");
 const revision=execFileSync("git",["rev-parse","HEAD"],{encoding:"utf8"}).trim();
 const password=randomBytes(24).toString("base64url"),nonce=randomBytes(24).toString("base64url");
-const users=new Map([["owner",{username:"owner",password,role:"owner"}]]),sessions=new Map(),notes=new Map(),databases=new Map();
+const users=new Map([["owner",{username:"owner",password,role:"owner"}]]),sessions=new Map(),notes=new Map(),collections=new Map();
+const navPrefs={rev:0,updated_at:null,pinned_note_ids:[],recent_note_ids:[],recent_enabled:true,section_order:["favorites","recent","shared","collections","pages"],section_hidden:[],section_collapsed:[],landing_note_id:null};
 const trace=[],logins=[];let origin;
 const output="test-results/m3-search/controller-isolated";mkdirSync(output,{recursive:true});
 writeFileSync(join(tls,"ca.conf"),"[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=Isolated M3 controller fixture\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyEncipherment,keyCertSign\n",{mode:0o600});
@@ -80,11 +81,25 @@ const server=createServer({key:readFileSync(join(tls,"server.key")),cert:readFil
     if(["/api/shared-notes","/api/plugins/installed"].includes(path)){reply(200,[]);return;}
     if(path==="/api/knowledge/artifacts"){reply(404,{detail:"Not found"});return;}
     if(path.startsWith("/api/knowledge/adoptions/")){reply(404,{detail:"Adoption unavailable"});return;}
-    if(path==="/api/databases"){
-      if(req.method==="GET"){reply(200,[...databases.values()]);return;}
-      const id=randomUUID(),database={id,workspace_id:"fixture-workspace",name:body.name,icon:"table",description:"",properties:[],default_view:"table",row_count:0,created:"2026-12-27T00:00:00Z",updated:"2026-12-27T00:00:00Z"};databases.set(id,database);reply(200,database);return;
+    if(path==="/api/workspace/me/navigation"){
+      if(req.method==="PUT"){const {expected_rev,visit_note_id,clear_recent,...changes}=body;if(expected_rev!==navPrefs.rev){reply(409,{detail:"navigation_stale"});return;}Object.assign(navPrefs,changes);if(clear_recent)navPrefs.recent_note_ids=[];if(visit_note_id&&navPrefs.recent_enabled)navPrefs.recent_note_ids=[visit_note_id,...navPrefs.recent_note_ids.filter(id=>id!==visit_note_id)].slice(0,50);navPrefs.rev++;}
+      reply(200,navPrefs);return;
     }
-    if(path.startsWith("/api/databases/")){const database=databases.get(path.split('/')[3]);reply(database?200:404,database?{database,rows:[],page:1}:{detail:"Not found"});return;}
+    if(path==="/api/properties"){reply(200,[]);return;}
+    if(/^\/api\/notes\/[^/]+\/properties$/.test(path)){
+      const nid=path.split("/")[3];
+      if(req.method==="GET"){reply(200,{note_id:nid,properties_rev:0,properties:{},definitions:[],collections:[]});return;}
+      if(!Number.isInteger(body.expected_rev)||body.expected_rev<0){reply(400,{detail:"Invalid expected_rev"});return;}
+      if(body.expected_rev!==0){reply(409,{detail:"properties_changed"});return;}
+      reply(200,{note_id:nid,properties_rev:1,properties:body.properties||{},changed:false});return;
+    }
+    if(path==="/api/collections"){
+      const formatCollection=(collection,language="ko")=>{const kinds=["table","board","gallery","list"];const names=language==="en"?{table:"Table",board:"Board",gallery:"Gallery",list:"List"}:{table:"표",board:"보드",gallery:"갤러리",list:"목록"};const views=kinds.map(kind=>({id:"view-"+kind,name:names[kind],kind,visible_properties:[],widths:{},filters:[],filter_match:"and",sorts:[],group_by:null,date_property_id:null}));return {id:collection.id,workspace_id:"fixture-workspace",name:collection.name,icon:collection.icon,description:collection.description,properties:collection.properties,views,default_view_id:collection.default_view_id??"view-table",default_view_kind:"table",rev:collection.rev,content_rev:collection.content_rev,created:collection.created,updated:collection.updated,item_count:0,document_count:0};};
+      if(req.method==="GET"){const lang=url.searchParams.get("lang")==="en"?"en":"ko";reply(200,{collections:[...collections.values()].map(c=>formatCollection(c,lang)),has_more:false,next_offset:null});return;}
+      const id=randomUUID(),collection={id,workspace_id:"fixture-workspace",name:body.name,icon:"i:table",description:"",properties:[],views:[],default_view_id:null,rev:1,content_rev:1,created:"2026-12-27T00:00:00Z",updated:"2026-12-27T00:00:00Z"};collections.set(id,collection);reply(200,formatCollection(collection,body.lang==="en"?"en":"ko"));return;
+    }
+    const colMatch=path.match(/^\/api\/collections\/([^/]+)(?:\/(query))?$/);
+    if(colMatch){const collection=collections.get(colMatch[1]);if(!collection){reply(404,{detail:"Collection not found"});return;}const lang=(body.lang||url.searchParams.get("lang"))==="en"?"en":"ko";const formatCollection=()=>({id:collection.id,workspace_id:"fixture-workspace",name:collection.name,icon:collection.icon,description:collection.description,properties:collection.properties,views:["table","board","gallery","list"].map((kind,i)=>({id:"view-"+kind,name:["표","보드","갤러리","목록"][i],kind,visible_properties:[],widths:{},filters:[],filter_match:"and",sorts:[],group_by:null,date_property_id:null})),default_view_id:"view-table",default_view_kind:"table",rev:collection.rev,content_rev:collection.content_rev,created:collection.created,updated:collection.updated,item_count:0,document_count:0});if(colMatch[2]==="query"){reply(200,{collection:formatCollection(),items:[],page:1,page_size:50,item_count:0,document_count:0,matched_count:0,has_more:false,group_totals:[],rev:collection.rev,content_rev:collection.content_rev});return;}reply(200,{collection:formatCollection()});return;}
     if(path==="/api/agent/settings"){reply(200,{enabled:false,provider_id:null,config_id:null,base_url:"",model:"",has_api_key:false,reasoning_effort:null,providers:[]});return;}
     if(path==="/api/agent/models"){reply(200,{config_id:null,groups:[]});return;}
     if(path==="/api/status"){reply(200,{total:list(user).length,indexed:list(user).length,jobs:[],embedding:"injected fixture; no inference",revision});return;}

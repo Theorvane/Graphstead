@@ -2,6 +2,7 @@
 import asyncio
 import os
 import time
+import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -52,7 +53,7 @@ class ToolSQL(_KnowledgeDatabaseFixture):
                 (self.uid, pid),
             )
             c.execute("INSERT INTO notes(id,title,body) VALUES(%s,'OffGraph','- [ ] Work')",(self.other,))
-            c.execute("INSERT INTO workspace_databases(id,workspace_id,name) VALUES(%s,%s,'Here'),(%s,%s,'Elsewhere')",
+            c.execute("INSERT INTO collections(id,workspace_id,name) VALUES(%s,%s,'Here'),(%s,%s,'Elsewhere')",
                       (uuid4(),DEFAULT,uuid4(),self.wid))
 
     def ctx(self,scope,mode='workspace'):
@@ -77,8 +78,8 @@ class ToolSQL(_KnowledgeDatabaseFixture):
             ctx=self.ctx(scope)
             info=self.invoke(ctx,'get_workspace_info')
             self.assertEqual(info['role'],role)
-            self.assertEqual(info['database_count'],1)
-            self.assertEqual([d['name'] for d in self.invoke(ctx,'list_databases')['databases']],[db])
+            self.assertEqual(info['collection_count'],1)
+            self.assertEqual([d['name'] for d in self.invoke(ctx,'list_collections')['collections']],[db])
         ctx=self.ctx(self.viewer)
         notes=self.invoke(ctx,'list_notes',query=None,limit=None)
         self.assertTrue(notes['metadata_only'])
@@ -114,7 +115,7 @@ class ToolSQL(_KnowledgeDatabaseFixture):
         for mode in ('note','graph'):
             ctx=self.ctx(self.viewer,mode)
             self.assertIn('error',self.invoke(ctx,'read_note',note_id=self.other))
-            self.assertIn('error',self.invoke(ctx,'list_databases'))
+            self.assertIn('error',self.invoke(ctx,'list_collections'))
             self.assertIn('beta',self.invoke(ctx,'read_note',note_id=self.nid)['body'])
 
     def test_natural(self):
@@ -328,85 +329,109 @@ class ToolSQL(_KnowledgeDatabaseFixture):
             did = str(uuid4())
             foreign_did = str(uuid4())
             hidden_note = str(uuid4())
+            visible_note = str(uuid4())
             c.execute(
                 """INSERT INTO notes(id,workspace_id,title,body,restricted) VALUES(%s,%s,'Hidden','secret',true)""",
                 (hidden_note, DEFAULT),
             )
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body) VALUES(%s,%s,'100%% done','visible')""",
+                (visible_note, DEFAULT),
+            )
             for dbid, wid, name in ((did, DEFAULT, 'Local DB'), (foreign_did, self.wid, 'Foreign DB')):
                 c.execute(
-                    """INSERT INTO workspace_databases(id,workspace_id,name,description,icon,properties,default_view)
+                    """INSERT INTO collections(id,workspace_id,name,description,icon,properties,fallback_view_kind)
                        VALUES(%s,%s,%s,'','i:table',%s::jsonb,'table')""",
                     (dbid, wid, name, json.dumps(props if wid == DEFAULT else [])),
                 )
             for idx, title in enumerate(['100% done', '100x done', 'Under_score']):
                 c.execute(
-                    """INSERT INTO database_rows(id,database_id,workspace_id,note_id,title,values,position)
+                    """INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,values,position)
                        VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s)""",
-                    (str(uuid4()), did, DEFAULT, hidden_note if idx == 0 else None, title,
+                    (str(uuid4()), did, DEFAULT, visible_note if idx == 0 else None, title,
                      json.dumps({'status': 'One', 'num': 0}), idx),
                 )
+            c.execute("INSERT INTO note_properties(workspace_id,note_id,properties,rev) VALUES(%s,%s,%s::jsonb,1)",
+                      (DEFAULT, visible_note, json.dumps({'status': 'One', 'num': 0})))
             c.execute(
-                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                """INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Hidden row',%s::jsonb,2)""",
+                (str(uuid4()), did, DEFAULT, hidden_note, json.dumps({'status': 'One', 'num': 0})),
+            )
+            c.execute(
+                """INSERT INTO collection_items(id,collection_id,workspace_id,title,values,position)
                    VALUES(%s,%s,%s,'Foreign row','{}'::jsonb,0)""",
                 (str(uuid4()), foreign_did, self.wid),
             )
         ctx = self.ctx(self.viewer)
-        schema = self.invoke(ctx, 'get_database_schema', database_id=did)
+        listed = self.invoke(ctx, 'list_collections')
+        local_db = next(d for d in listed['collections'] if d['id'] == did)
+        self.assertEqual(local_db['item_count'], 3)
+        schema = self.invoke(ctx, 'get_collection_schema', collection_id=did)
         self.assertEqual(schema['name'], 'Local DB')
         self.assertEqual(len(schema['schema_stamp']), 64)
-        self.assertEqual(self.invoke(ctx, 'get_database_schema', database_id=foreign_did)['error'], 'unavailable')
+        self.assertEqual(self.invoke(ctx, 'get_collection_schema', collection_id=foreign_did)['error'], 'unavailable')
         self.assertIsInstance(schema['rev'], int)
         self.assertIsInstance(schema['content_rev'], int)
         self.assertIn('views', schema)
-        rows = self.invoke(ctx, 'query_database_rows', database_id=did, query=None, q=None,
+        rows = self.invoke(ctx, 'query_collection_items', collection_id=did, q=None,
                            filters=None, sorts=None, group_by=None, limit=None, offset=None)
-        self.assertEqual([r['title'] for r in rows['rows']], ['100% done', '100x done', 'Under_score'])
+        self.assertEqual([r['title'] for r in rows['items']], ['100% done', '100x done', 'Under_score'])
         self.assertEqual(len(rows['schema_stamp']), 64)
         self.assertIsInstance(rows['rev'], int)
         self.assertIsInstance(rows['content_rev'], int)
         self.assertEqual(rows['matched_count'], 3)
-        for row in rows['rows']:
+        for row in rows['items']:
             self.assertNotIn('note_id', row)
             self.assertIsInstance(row['rev'], int)
-            self.assertEqual(len(row['row_stamp']), 64)
+            self.assertEqual(len(row['item_stamp']), 64)
         self.assertNotIn(hidden_note, json.dumps(rows))
+        self.assertNotIn(visible_note, json.dumps(rows))
+        self.assertNotIn('Hidden row', json.dumps(rows))
+        self.assertIn(visible_note, ctx.sources)
         self.assertNotIn(hidden_note, json.dumps(ctx.steps))
         # literal wildcard search
-        wild = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='%', q=None,
+        wild = self.invoke(self.ctx(self.viewer), 'query_collection_items', collection_id=did, q='%',
                            filters=None, sorts=None, group_by=None, limit=None, offset=None)
-        self.assertEqual([r['title'] for r in wild['rows']], ['100% done'])
-        under = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='_', q=None,
+        self.assertEqual([r['title'] for r in wild['items']], ['100% done'])
+        under = self.invoke(self.ctx(self.viewer), 'query_collection_items', collection_id=did, q='_',
                             filters=None, sorts=None, group_by=None, limit=None, offset=None)
-        self.assertEqual([r['title'] for r in under['rows']], ['Under_score'])
-        self.assertEqual(self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=foreign_did, query=None, q=None,
+        self.assertEqual([r['title'] for r in under['items']], ['Under_score'])
+        self.assertEqual(self.invoke(self.ctx(self.viewer), 'query_collection_items', collection_id=foreign_did, q=None,
                                      filters=None, sorts=None, group_by=None, limit=None, offset=None)['error'], 'unavailable')
         # structured query compatibility
         structured = self.invoke(
-            self.ctx(self.viewer), 'query_database_rows', database_id=did, query=None, q='100x done',
+            self.ctx(self.viewer), 'query_collection_items', collection_id=did, q='100x done',
             filters=[{'field': 'num', 'op': 'gte', 'value': 0}],
             sorts=[{'field': 'title', 'direction': 'desc'}],
             group_by='status', limit=None, offset=None,
         )
         self.assertEqual(structured['matched_count'], 1)
         self.assertEqual(structured['group_totals'], [{'key': 'One', 'count': 1}])
-        self.assertEqual([r['title'] for r in structured['rows']], ['100x done'])
+        self.assertEqual([r['title'] for r in structured['items']], ['100x done'])
         # pagination
-        p1 = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query=None, q=None,
+        p1 = self.invoke(self.ctx(self.viewer), 'query_collection_items', collection_id=did, q=None,
                          filters=None, sorts=None, group_by=None, limit=2, offset=None)
-        self.assertEqual(len(p1['rows']), 2)
+        self.assertEqual(len(p1['items']), 2)
         self.assertEqual(p1['next_offset'], 2)
-        # row stamp includes hidden note link internally and changes on value change
-        before = rows['rows'][0]['row_stamp']
+        # linked visible row stamp changes on canonical property value change
+        before = rows['items'][0]['item_stamp']
         with self.db() as c:
-            c.execute("UPDATE database_rows SET values='{\"num\": 5}'::jsonb WHERE database_id=%s AND title='100%% done'", (did,))
-        after = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=did, query='100%', q=None,
-                            filters=None, sorts=None, group_by=None, limit=None, offset=None)['rows'][0]['row_stamp']
-        self.assertNotEqual(before, after)
+            c.execute(
+                """UPDATE note_properties SET properties='{"num": 5}'::jsonb, rev=rev+1, updated=now()
+                   WHERE workspace_id=%s AND note_id=%s""",
+                (DEFAULT, visible_note),
+            )
+        after_ctx = self.ctx(self.viewer)
+        after_rows = self.invoke(after_ctx, 'query_collection_items', collection_id=did, q='100%',
+                                 filters=None, sorts=None, group_by=None, limit=None, offset=None)
+        self.assertNotEqual(before, after_rows['items'][0]['item_stamp'])
+        self.assertEqual(after_rows['items'][0]['values']['num'], 5)
         # membership loss blocks next read
         with self.db() as c:
             c.execute('DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s', (DEFAULT, self.uid))
         with self.assertRaises(HTTPException):
-            self.invoke(self.ctx(self.viewer), 'get_database_schema', database_id=did)
+            self.invoke(self.ctx(self.viewer), 'get_collection_schema', collection_id=did)
         # large payload returns explicit result_too_large rather than partial row/schema
         with self.db() as c:
             c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer')", (DEFAULT, self.uid))
@@ -415,16 +440,16 @@ class ToolSQL(_KnowledgeDatabaseFixture):
                 big_props.append({'id': f'm{i}', 'name': f'M{i}', 'type': 'multi_select', 'options': []})
             big_did = str(uuid4())
             c.execute(
-                """INSERT INTO workspace_databases(id,workspace_id,name,properties) VALUES(%s,%s,'Big',%s::jsonb)""",
+                """INSERT INTO collections(id,workspace_id,name,properties) VALUES(%s,%s,'Big',%s::jsonb)""",
                 (big_did, DEFAULT, json.dumps(big_props)),
             )
             big_vals = {f'm{i}': [('x' * 60) + str(j) for j in range(20)] for i in range(30)}
             c.execute(
-                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                """INSERT INTO collection_items(id,collection_id,workspace_id,title,values,position)
                    VALUES(%s,%s,%s,'Big row',%s::jsonb,0)""",
                 (str(uuid4()), big_did, DEFAULT, json.dumps(big_vals)),
             )
-        out = self.invoke(self.ctx(self.viewer), 'query_database_rows', database_id=big_did, query=None, q=None,
+        out = self.invoke(self.ctx(self.viewer), 'query_collection_items', collection_id=big_did, q=None,
                           filters=None, sorts=None, group_by=None, limit=None, offset=None)
         self.assertEqual(out.get('error'), 'result_too_large')
 
@@ -845,3 +870,258 @@ class ToolSQL(_KnowledgeDatabaseFixture):
             agent._check_stream_frame(scope, marked)
         self.assertEqual((deleted.exception.status_code, deleted.exception.detail),
                          (404, 'Session not found'))
+
+    def test_round2_database_sources_cover_counts_groups_and_off_page_rows(self):
+        did = str(uuid4())
+        n1, n2, hidden = str(uuid4()), str(uuid4()), str(uuid4())
+        props = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}]
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body) VALUES
+                   (%s,%s,'Round2 one','a'),(%s,%s,'Round2 two','b'),(%s,%s,'Round2 hidden','c')""",
+                (n1, DEFAULT, n2, DEFAULT, hidden, DEFAULT),
+            )
+            c.execute('UPDATE notes SET restricted=true WHERE id=%s', (hidden,))
+            c.execute(
+                """INSERT INTO collections(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'Source counts',%s::jsonb)""",
+                (did, DEFAULT, json.dumps(props)),
+            )
+            for pos, (nid, title, status) in enumerate((('x', 'Row one', 'A'), ('x', 'Row two', 'B'), (hidden, 'Hidden row', 'A'))):
+                note_id = n1 if pos == 0 else (n2 if pos == 1 else hidden)
+                c.execute(
+                    """INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,values,position)
+                       VALUES(%s,%s,%s,%s,%s,'{}'::jsonb,%s)""",
+                    (str(uuid4()), did, DEFAULT, note_id, title, pos),
+                )
+                c.execute(
+                    """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                       VALUES(%s,%s,%s::jsonb,1)
+                       ON CONFLICT (workspace_id,note_id) DO NOTHING""",
+                    (DEFAULT, note_id, json.dumps({'status': status})),
+                )
+        ctx = self.ctx(self.viewer)
+        listed = self.invoke(ctx, 'list_collections')
+        item = next(d for d in listed['collections'] if d['id'] == did)
+        self.assertEqual(item['item_count'], 2)
+        self.assertTrue({n1, n2} <= ctx.sources)
+        self.assertNotIn(hidden, ctx.sources)
+        public = json.dumps(listed)
+        for nid in (n1, n2, hidden):
+            self.assertNotIn(nid, public)
+        ctx2 = self.ctx(self.viewer)
+        queried = self.invoke(
+            ctx2, 'query_collection_items', collection_id=did, q=None,
+            filters=None, sorts=None, group_by='status', limit=1, offset=0,
+        )
+        self.assertEqual(queried['item_count'], 2)
+        self.assertEqual(queried['matched_count'], 2)
+        self.assertEqual(queried['group_totals'], [{'key': 'A', 'count': 1}, {'key': 'B', 'count': 1}])
+        self.assertEqual(len(queried['items']), 1)
+        self.assertTrue({n1, n2} <= ctx2.sources)
+        self.assertNotIn(hidden, ctx2.sources)
+        public = json.dumps(queried)
+        for nid in (n1, n2, hidden):
+            self.assertNotIn(nid, public)
+        # A filtered query still records every off-page row contributing to the exposed DB count.
+        ctx3 = self.ctx(self.viewer)
+        filtered = self.invoke(
+            ctx3, 'query_collection_items', collection_id=did, q='Round2 one',
+            filters=None, sorts=[{'field': 'title', 'direction': 'asc'}], group_by=None,
+            limit=1, offset=0,
+        )
+        self.assertEqual(filtered['matched_count'], 1)
+        self.assertTrue({n1, n2} <= ctx3.sources)
+
+    def _hooked_tool_db(self, match, action):
+        class Hooked:
+            def __init__(self, inner):
+                self.inner = inner
+                self.fired = False
+
+            def execute(self, sql, args=None):
+                result = self.inner.execute(sql, args)
+                if not self.fired and match(sql):
+                    self.fired = True
+                    action()
+                return result
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+            def __enter__(self):
+                self.inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.inner.__exit__(*args)
+
+        holder = Hooked(self.db())
+        return holder, lambda: holder
+
+    def _database_snapshot_setup(self):
+        did = str(uuid4())
+        n1, n2 = str(uuid4()), str(uuid4())
+        props = [{'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+            {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]}]
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO notes(id,workspace_id,title,body) VALUES
+                   (%s,%s,'Snapshot one','a'),(%s,%s,'Snapshot two','b')""",
+                (n1, DEFAULT, n2, DEFAULT),
+            )
+            c.execute(
+                """INSERT INTO collections(id,workspace_id,name,properties)
+                   VALUES(%s,%s,'Snapshot DB',%s::jsonb)""",
+                (did, DEFAULT, json.dumps(props)),
+            )
+            item_id = str(uuid4())
+            c.execute(
+                """INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Snapshot one','{}'::jsonb,0)""",
+                (item_id, did, DEFAULT, n1),
+            )
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, n1, json.dumps({'status': 'A'})),
+            )
+        return did, n1, n2, item_id
+
+    def test_round3_concurrent_detach_during_list_keeps_consistent_sources(self):
+        did, n1, _n2, item_id = self._database_snapshot_setup()
+        def detach():
+            with self.db() as c2:
+                c2.execute('DELETE FROM collection_items WHERE id=%s', (item_id,))
+        holder, factory = self._hooked_tool_db(
+            lambda sql: 'FROM collections d' in sql and 'AS item_count' in sql,
+            detach,
+        )
+        ctx = self.ctx(self.viewer)
+        with patch.object(tools, 'db', factory):
+            listed = self.invoke(ctx, 'list_collections')
+        self.assertTrue(holder.fired)
+        item = next(d for d in listed['collections'] if d['id'] == did)
+        self.assertEqual(item['item_count'], 1)
+        self.assertIn(n1, ctx.sources)
+
+    def test_round3_concurrent_attach_during_query_keeps_counts_groups_and_sources(self):
+        did, n1, n2, _item_id = self._database_snapshot_setup()
+        def attach():
+            with self.db() as c2:
+                c2.execute(
+                    """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                       VALUES(%s,%s,%s::jsonb,1)""",
+                    (DEFAULT, n2, json.dumps({'status': 'B'})),
+                )
+                c2.execute(
+                    """INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,values,position)
+                       VALUES(%s,%s,%s,%s,'Snapshot two','{}'::jsonb,1)""",
+                    (str(uuid4()), did, DEFAULT, n2),
+                )
+        holder, factory = self._hooked_tool_db(
+            lambda sql: 'SELECT DISTINCT r.note_id FROM effective_rows' in sql,
+            attach,
+        )
+        ctx = self.ctx(self.viewer)
+        with patch.object(tools, 'db', factory):
+            queried = self.invoke(
+                ctx, 'query_collection_items', collection_id=did, q=None,
+                filters=None, sorts=None, group_by='status', limit=1, offset=0,
+            )
+        self.assertTrue(holder.fired)
+        self.assertEqual(queried['item_count'], 1)
+        self.assertEqual(queried['matched_count'], 1)
+        self.assertEqual(queried['group_totals'], [{'key': 'A', 'count': 1}])
+        self.assertEqual(len(queried['items']), 1)
+        self.assertEqual(ctx.sources, {n1})
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_note_template_read_tools_scope_budget_sources_and_membership(self):
+        from app import note_template_store
+        tid1 = str(uuid4())
+        tid2 = str(uuid4())
+        long_body = 'start\r\nCafe\u0301\r\n' + ('a' * 9000) + '\nend'
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO note_templates(
+                     workspace_id,id,name,description,title_pattern,body,icon,cover,
+                     properties,created_by,rev,updated)
+                   VALUES(%s,%s,'Long','desc one','{{date}} {{title}}',%s,'i:pen',
+                          'gradient-mist','{}'::jsonb,%s,3,now()-interval '2 minutes'),
+                         (%s,%s,'Short','desc two','', 'short body','','',
+                          '{}'::jsonb,%s,1,now())""",
+                (DEFAULT, tid1, long_body, OWNER, DEFAULT, tid2, OWNER),
+            )
+        ctx = self.ctx(self.viewer)
+        listed = self.invoke(ctx, 'list_note_templates', offset=None, limit=1)
+        self.assertEqual(listed['count'], 1)
+        self.assertEqual(listed['next_offset'], 1)
+        self.assertTrue(listed['has_more'])
+        self.assertTrue(listed['truncated'])
+        self.assertEqual(listed['templates'][0]['id'], tid2)
+        self.assertNotIn('body', listed['templates'][0])
+        self.assertNotIn('properties', listed['templates'][0])
+        page2 = self.invoke(ctx, 'list_note_templates', offset=1, limit=1)
+        self.assertEqual(page2['templates'][0]['id'], tid1)
+        self.assertIsNone(page2['next_offset'])
+        self.assertFalse(page2['has_more'])
+        self.assertEqual(ctx.sources, set())
+        # Template UUIDs never become note sources, even after reading bodies.
+        pieces = []
+        offset = None
+        for _ in range(4):
+            detail = self.invoke(ctx, 'get_note_template', template_id=tid1, offset=offset)
+            self.assertNotIn('error', detail)
+            self.assertLessEqual(
+                len(json.dumps(detail, ensure_ascii=False, separators=(',', ':')).encode('utf-8')),
+                tools.MAX_RESULT_BYTES,
+            )
+            pieces.append(detail['body'])
+            self.assertEqual(detail['id'], tid1)
+            self.assertEqual(detail['rev'], 3)
+            if not detail['truncated']:
+                self.assertIsNone(detail['next_offset'])
+                break
+            self.assertIsNotNone(detail['next_offset'])
+            self.assertGreater(detail['next_offset'], offset or 0)
+            offset = detail['next_offset']
+        self.assertEqual(''.join(pieces), long_body)
+        self.assertEqual(ctx.sources, set())
+        self.assertNotIn(tid1, ctx.sources)
+        # Example/note/graph scope matrices do not widen template reads.
+        for mode in ('note', 'graph'):
+            narrow = self.ctx(self.viewer, mode)
+            self.assertIn('error', self.invoke(narrow, 'list_note_templates', offset=None, limit=None))
+            self.assertIn('error', self.invoke(narrow, 'get_note_template', template_id=tid1, offset=None))
+        missing = self.invoke(ctx, 'get_note_template', template_id=str(uuid4()), offset=None)
+        self.assertIn('error', missing)
+        # Membership revoked before exposure raises 403.
+        with self.db() as c:
+            c.execute('DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                      (DEFAULT, self.uid))
+        with self.assertRaises(HTTPException) as revoked:
+            ctx.execute('list_note_templates', json.dumps({'offset': None, 'limit': None}))
+        self.assertEqual(revoked.exception.status_code, 403)
+        with self.db() as c:
+            c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer')", (DEFAULT, self.uid))
+        # Revocation between DB read and result exposure is caught by the live recheck.
+        original = note_template_store.list_templates
+        fired = {'done': False}
+        def revoke_after_read(c, scope):
+            result = original(c, scope)
+            if not fired['done']:
+                fired['done'] = True
+                with self.db() as c2:
+                    c2.execute('DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                               (DEFAULT, self.uid))
+            return result
+        live_ctx = self.ctx(self.viewer)
+        with patch.object(note_template_store, 'list_templates', side_effect=revoke_after_read):
+            with self.assertRaises(HTTPException) as live_revoked:
+                live_ctx.execute('list_note_templates', json.dumps({'offset': None, 'limit': None}))
+        self.assertEqual(live_revoked.exception.status_code, 403)
+        with self.db() as c:
+            c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer') ON CONFLICT DO NOTHING",
+                      (DEFAULT, self.uid))

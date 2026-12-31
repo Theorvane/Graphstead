@@ -18,7 +18,7 @@ README = ROOT / 'docs' / 'capture-skill' / 'README.md'
 SURFACE = ROOT / 'app' / 'mcp_surface.py'
 GUARD = ROOT / 'scripts' / 'capture_guard.py'
 
-REAL_TOOLS = {'list_notes', 'search', 'read', 'backlinks', 'links', 'list_databases'}
+REAL_TOOLS = {'list_notes', 'search', 'read', 'backlinks', 'links', 'list_collections'}
 CAPTURE_ALLOWLIST = ['list_notes', 'search', 'read', 'backlinks', 'links']
 
 
@@ -126,7 +126,7 @@ class CapturePackagesContractTests(unittest.TestCase):
         self.assertTrue(collected <= real_tools)
         for tool in collected:
             self.assertIn(tool, real_tools)
-        self.assertNotIn('list_databases', collected)
+        self.assertNotIn('list_collections', collected)
         self.assertEqual(collected, set(CAPTURE_ALLOWLIST))
         for path in sorted(TEMPLATES.iterdir()):
             if path.name.startswith('._'):
@@ -169,7 +169,7 @@ class CapturePackagesContractTests(unittest.TestCase):
         self.assertIn('`404`', readme)
         self.assertIn('`401`', readme)
         self.assertIn('six read-only tools', readme_checks)
-        self.assertIn('`list_databases`', readme)
+        self.assertIn('`list_collections`', readme)
         self.assertIn('five capture-relevant read-only tools', readme_checks)
         self.assertNotIn('out-of-scope or revoked tokens fail with `401`', readme)
 

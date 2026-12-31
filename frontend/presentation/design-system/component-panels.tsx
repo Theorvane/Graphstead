@@ -136,7 +136,7 @@ export function ComponentsPanel() {
           ))}
         </div>
       </Section>
-      <Section title="Tags and options" description="Database options use eight quiet hues.">
+      <Section title="Tags and options" description="Collection options use eight quiet hues.">
         <div className="ds-tag-groups">
           <div>
             <h3>Tags</h3>
@@ -155,7 +155,7 @@ export function ComponentsPanel() {
             <h3>Options</h3>
             <p>
               {OPTION_COLORS.map((color) => (
-                <span key={color} className={`db-pill color-${color}`}>
+                <span key={color} className={`property-option color-${color}`}>
                   {color[0].toUpperCase() + color.slice(1)}
                 </span>
               ))}
@@ -181,19 +181,19 @@ const STATUS_COLOR: Record<string, string> = {
 };
 const PRIORITY_COLOR: Record<string, string> = { High: "red", Medium: "yellow", Low: "gray" };
 const Status = ({ value }: { value: string }) => (
-  <span className={`db-pill color-${STATUS_COLOR[value]}`}>{value}</span>
+  <span className={`property-option color-${STATUS_COLOR[value]}`}>{value}</span>
 );
 const Priority = ({ value }: { value: string }) => (
-  <span className={`db-pill color-${PRIORITY_COLOR[value]}`}>{value}</span>
+  <span className={`property-option color-${PRIORITY_COLOR[value]}`}>{value}</span>
 );
 
-function DatabasePattern() {
+function CollectionPattern() {
   return (
-    <Tabs.Root defaultValue="table" className="ds-frame db-shell">
-      <div className="db-header">
-        <h3 className="db-title-input">Product roadmap</h3>
-        <div className="db-toolbar">
-          <Tabs.List className="db-view-tabs" aria-label="Database view">
+    <Tabs.Root defaultValue="table" className="ds-frame col-shell ds-col-shell">
+      <div className="col-header">
+        <h3 className="col-title-input">Product roadmap</h3>
+        <div className="col-tabbar">
+          <Tabs.List className="col-view-tabs" aria-label="Collection view">
             {(
               [
                 ["table", "Table", "table"],
@@ -201,7 +201,7 @@ function DatabasePattern() {
                 ["list", "List", "list"],
               ] as const
             ).map(([value, label, icon]) => (
-              <Tabs.Trigger key={value} value={value} className="db-view-tab">
+              <Tabs.Trigger key={value} value={value} className="col-view-tab">
                 <Icon name={icon} />
                 {label}
               </Tabs.Trigger>
@@ -209,12 +209,12 @@ function DatabasePattern() {
           </Tabs.List>
         </div>
       </div>
-      <Tabs.Content value="table" className="db-canvas">
-        <div className="db-table-wrap" role="region" aria-label="Roadmap table" tabIndex={0}>
-          <table className="db-table">
+      <Tabs.Content value="table" className="col-canvas">
+        <div className="col-table-wrap" role="region" aria-label="Roadmap table" tabIndex={0}>
+          <table className="col-table">
             <thead>
               <tr>
-                <th className="db-col-title">Name</th>
+                <th className="col-col-title">Name</th>
                 <th>Status</th>
                 <th>Priority</th>
                 <th>Owner</th>
@@ -232,31 +232,31 @@ function DatabasePattern() {
                     <Priority value={priority} />
                   </td>
                   <td>{owner}</td>
-                  <td className="db-num">{due}</td>
+                  <td className="col-num">{due}</td>
                 </tr>
               ))}
             </tbody>
           </table>
         </div>
       </Tabs.Content>
-      <Tabs.Content value="board" className="db-canvas">
-        <div className="db-board" role="region" aria-label="Roadmap board" tabIndex={0}>
+      <Tabs.Content value="board" className="col-canvas">
+        <div className="col-board" role="region" aria-label="Roadmap board" tabIndex={0}>
           {Object.keys(STATUS_COLOR).map((status) => {
             const cards = ROWS.filter((row) => row[1] === status);
             return (
-              <section className="db-board-col" key={status} aria-label={status}>
-                <div className="db-board-col-head">
+              <section className="col-board-col" key={status} aria-label={status}>
+                <div className="col-board-col-head">
                   <Status value={status} />
                   <span>{cards.length}</span>
                 </div>
-                <div className="db-board-cards">
+                <div className="col-board-cards">
                   {cards.map(([title, , priority, owner, due]) => (
-                    <article className="db-card" key={title}>
+                    <article className="col-card" key={title}>
                       <b>{title}</b>
-                      <div className="db-card-props">
+                      <div className="col-card-props">
                         <Priority value={priority} />
                         <span>{owner}</span>
-                        <span className="db-num">{due}</span>
+                        <span className="col-num">{due}</span>
                       </div>
                     </article>
                   ))}
@@ -266,14 +266,14 @@ function DatabasePattern() {
           })}
         </div>
       </Tabs.Content>
-      <Tabs.Content value="list" className="db-canvas">
-        <ul className="db-list">
+      <Tabs.Content value="list" className="col-canvas">
+        <ul className="col-list">
           {ROWS.map(([title, status, , , due]) => (
-            <li className="db-list-row" key={title}>
-              <span className="db-list-title">{title}</span>
-              <span className="db-list-meta">
+            <li className="col-list-row" key={title}>
+              <span className="col-list-title">{title}</span>
+              <span className="col-list-meta">
                 <Status value={status} />
-                <span className="db-num">{due}</span>
+                <span className="col-num">{due}</span>
               </span>
             </li>
           ))}
@@ -381,10 +381,10 @@ export function PatternsPanel() {
   return (
     <>
       <Section
-        title="Database"
-        description="Sample data. Switch views to compare how the same rows read."
+        title="Collections"
+        description="Sample data. Switch views to compare how the same items read."
       >
-        <DatabasePattern />
+        <CollectionPattern />
       </Section>
       <Section
         title="Assistant"

@@ -85,6 +85,7 @@ async function check(width, ko) {
 }
 try {
   for(const width of [1280,390]) for(const ko of [true,false]) { await check(width,ko); await proposalCheck(width,ko); }
+  for(const width of [1440,390]) for(const ko of [true,false]) await templateProposalCheck(width,ko);
   for(const width of [1440,390]) for(const ko of [true,false]) for(const theme of ["light","dark"])
     await activityCheck(width,ko,theme);
   for(const width of [1440,390]) for(const ko of [true,false]) for(const theme of ["light","dark"])
@@ -118,7 +119,7 @@ async function proposalCheck(width, ko) {
     "/status": { jobs: [], indexed: 0, total: 0 },
     "/organization/settings": { enabled: false },
     "/setup/status": { enabled: false },
-    "/databases": [],
+    "/collections": { collections: [], has_more: false, next_offset: null },
     "/agent/settings": { enabled: true, provider_id: "p1", config_id: "cfg", base_url: "https://fixture.invalid", model: "one", reasoning_effort: null, has_api_key: true, providers: [{ provider_id: "p1", provider_rev: "r1", kind: "custom", name: "Fixture", base_url: "https://fixture.invalid", has_api_key: true }] },
     "/agent/models": { config_id: "cfg", groups: [{ provider_id: "p1", provider_rev: "r1", name: "Fixture", items: [{ id: "one", label: "One", efforts: [], default_effort: null }], error: null }] },
   });
@@ -242,7 +243,7 @@ async function proposalCheck(width, ko) {
     kind: "update_page",
     workspace: { id: "w", name: "Alpha" },
     target_id: "a",
-    database: null,
+    collection: null,
     from_path: [{ id: "00000000-0000-4000-8000-000000000001", title: "Root <img src=\"https://evil.invalid/r.png\">", rev: 1 }],
     to_path: null,
     expected_rev: 1,
@@ -466,11 +467,11 @@ async function proposalCheck(width, ko) {
 
     // 7. Database property + permanent row delete previews: options, cells, warnings, destructive styling, inert URLs.
     const prop = { id: "priority", name: "Priority <b>x</b>", type: "select", options: [{ value: "High", color: "red" }, { value: "<img src=\"https://evil.invalid/o.png\">", color: "blue" }] };
-    const dbBefore = { name: "Tasks", description: "Desc", icon: "i:table", default_view: "table", properties: [{ id: "title", name: "Title", type: "text" }] };
+    const dbBefore = { name: "Tasks", description: "Desc", icon: "i:table", default_view_kind: "table", properties: [{ id: "title", name: "Title", type: "text" }] };
     const dbAfter = { ...dbBefore, properties: [{ id: "title", name: "Title", type: "text" }, prop] };
     const p7 = await sendProposal("proposal property", {
-      kind: "add_database_property", workspace: { id: "w", name: "Alpha" }, target_id: "db1",
-      database: { id: "db1", name: "Tasks" }, from_path: null, to_path: null, expected_rev: null, mode: null,
+      kind: "add_collection_property", workspace: { id: "w", name: "Alpha" }, target_id: "db1",
+      collection: { id: "db1", name: "Tasks" }, from_path: null, to_path: null, expected_rev: null, mode: null,
       before: dbBefore, after: dbAfter, warnings: [],
     });
     const answer7 = "Proposal answer 8";
@@ -495,9 +496,9 @@ async function proposalCheck(width, ko) {
       ],
     };
     const p8 = await sendProposal("proposal delete row", {
-      kind: "delete_database_row", workspace: { id: "w", name: "Alpha" }, target_id: "row1",
-      database: { id: "db1", name: "Tasks" }, from_path: null, to_path: null, expected_rev: null, mode: null,
-      before: rowBefore, after: null, warnings: ["permanent_row_delete", "linked_page_unchanged"],
+      kind: "delete_collection_item", workspace: { id: "w", name: "Alpha" }, target_id: "row1",
+      collection: { id: "db1", name: "Tasks" }, from_path: null, to_path: null, expected_rev: null, mode: null,
+      before: rowBefore, after: null, warnings: ["permanent_item_delete", "linked_document_unchanged"],
     });
     const answer8 = "Proposal answer 9";
     card = cardFor(answer8);
@@ -505,8 +506,8 @@ async function proposalCheck(width, ko) {
     await card.locator(".agent-proposal-warning.is-destructive").waitFor();
     assert.equal(await card.evaluate((el) => el.classList.contains("is-destructive")), true);
     const deleteText = await card.innerText();
-    assert.ok(deleteText.includes(ko ? "이 행은 영구 삭제됩니다. 연결된 문서는 유지됩니다." : "This row will be permanently deleted."));
-    assert.ok(deleteText.includes(ko ? "연결된 문서는 변경되지 않습니다." : "The linked page will not change."));
+    assert.ok(deleteText.includes(ko ? "독립 항목이 영구 삭제됩니다." : "The standalone item will be permanently deleted."));
+    assert.ok(deleteText.includes(ko ? "연결된 문서는 유지됩니다." : "The linked document will not change."));
     assert.ok(deleteText.includes("U+202E"));
     assert.ok(deleteText.includes("https://evil.invalid/cell"));
     assert.equal(await card.locator("a, img").count(), 0);
@@ -532,22 +533,22 @@ async function proposalCheck(width, ko) {
       cells: [{ property_id: "big", name: "Big", type: "number", value: "9007199254740993" }],
     });
     const bigBase = {
-      workspace: { id: "w", name: "Alpha" }, database: { id: "db1", name: "Tasks" },
+      workspace: { id: "w", name: "Alpha" }, collection: { id: "db1", name: "Tasks" },
       from_path: null, to_path: null, expected_rev: null, mode: null,
     };
     for (const [prompt, preview] of [
       ["proposal big create", {
-        kind: "create_database_row", ...bigBase, target_id: "row-big-create",
+        kind: "create_collection_item", ...bigBase, target_id: "row-big-create",
         before: null, after: bigRow("Big create", 3), warnings: [],
       }],
       ["proposal big update", {
-        kind: "update_database_row", ...bigBase, target_id: "row-big-update",
+        kind: "update_collection_item", ...bigBase, target_id: "row-big-update",
         before: bigRow("Big update", 4), after: bigRow("Big update next", 4), warnings: [],
       }],
       ["proposal big delete", {
-        kind: "delete_database_row", ...bigBase, target_id: "row-big-delete",
+        kind: "delete_collection_item", ...bigBase, target_id: "row-big-delete",
         before: bigRow("Big delete", 5), after: null,
-        warnings: ["permanent_row_delete", "linked_page_unchanged"],
+        warnings: ["permanent_item_delete", "linked_document_unchanged"],
       }],
     ]) {
       await sendProposal(prompt, preview);
@@ -819,6 +820,257 @@ async function proposalCheck(width, ko) {
 }
 
 
+async function templateProposalCheck(width, ko) {
+  const page = await browser.newPage({
+    locale: ko ? "ko-KR" : "en-US",
+    viewport: { width, height: width === 390 ? 844 : 900 },
+  });
+  await page.addInitScript((theme) => localStorage.setItem("wiki-theme", theme), ko ? "light" : "dark");
+  page.setDefaultTimeout(9000);
+  const errors = [], consoleErrors = [], nav = navigationFixture();
+  const notes = ["a", "b"].map((id) => ({ id, title: "Page " + id, body: "Fixture", rev: 1, workspace_id: "w", indexed: 1 }));
+  let noteListReads = 0;
+  let pendingSpec = null;
+  let lastProposal = null;
+  let lastAnswer = "";
+  const data = () => ({
+    "/session": { csrf: "fixture", workspace_id: "w", role: "owner", user: { id: "admin", display_name: "User", is_admin: true } },
+    "/workspaces": [{ id: "w", role: "owner", name: "Alpha" }],
+    "/notes/a": { ...notes[0] },
+    "/notes/b": { ...notes[1] },
+    "/graph": { nodes: [], edges: [] },
+    "/status": { jobs: [], indexed: 0, total: 0 },
+    "/organization/settings": { enabled: false },
+    "/setup/status": { enabled: false },
+    "/collections": { collections: [], has_more: false, next_offset: null },
+    "/agent/settings": { enabled: true, provider_id: "p1", config_id: "cfg", base_url: "https://fixture.invalid", model: "one", reasoning_effort: null, has_api_key: true, providers: [{ provider_id: "p1", provider_rev: "r1", kind: "custom", name: "Fixture", base_url: "https://fixture.invalid", has_api_key: true }] },
+    "/agent/models": { config_id: "cfg", groups: [{ provider_id: "p1", provider_rev: "r1", name: "Fixture", items: [{ id: "one", label: "One", efforts: [], default_effort: null }], error: null }] },
+  });
+  page.on("pageerror", (e) => errors.push(e.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") consoleErrors.push(msg.text());
+  });
+  const chats = chatFixture();
+  const bytes = (value) => Buffer.byteLength(value, "utf8");
+  const answerCounter = { n: 0 };
+  await page.route("**/*", async (route) => {
+    const req = route.request(), path = new URL(req.url()).pathname, k = path.slice(4);
+    if (k.startsWith("/agent/sessions")) return chats.serve(route);
+    if (path === "/") return route.fulfill({ path: "app/static/index.html" });
+    if (path.startsWith("/static/")) {
+      const f = join(process.argv[2], basename(path));
+      return route.fulfill({ path: existsSync(f) ? f : join("app", path) });
+    }
+    if (k === "/workspace/me/navigation") return nav.serve(route);
+    if (k.endsWith("/annotations")) return route.fulfill({ json: { manual: { tags: [], categories: [], related: [] }, related: [], derived: null } });
+    if (k === "/preview-blocks") return route.fulfill({ json: { html: ["<p>Fixture</p>"] } });
+    if (k.endsWith("/permissions")) return route.fulfill({ json: { read: true, write: true, admin: true, parent_id: null, restricted: false, grants: [] } });
+    if (k === "/notes" && req.method() === "GET") {
+      noteListReads++;
+      return route.fulfill({ json: notes.map((n) => ({ ...n })) });
+    }
+    if (k === "/agent/run") {
+      const body = req.postDataJSON();
+      const answer = "Template proposal answer " + ++answerCounter.n;
+      const appended = chats.append(body, answer);
+      let p = null;
+      if (pendingSpec) {
+        const spec = pendingSpec;
+        pendingSpec = null;
+        p = chats.addProposal(appended.session.id, appended.turn_id, { preview: spec });
+        lastProposal = p;
+      }
+      const response = {
+        ...appended,
+        answer,
+        mode: "llm_rag",
+        action: "ask",
+        replace_allowed: false,
+        suggested_links: [],
+        tasks: [],
+        source_truncated: false,
+        insertable_markdown: "Result",
+        suggested_title: "",
+        citations: [],
+        steps: [
+          { tool: "list_note_templates", label: "List templates", detail: "1", status: "done", kind: "list", duration_ms: 1 },
+          { tool: "propose_note_template", label: "Proposal", detail: "1", status: "done", kind: "propose", duration_ms: 1 },
+        ],
+      };
+      if (p) response.proposal = chats.publicRef(p);
+      return route.fulfill({ json: response });
+    }
+    return route.fulfill({ json: data()[k] ?? [] });
+  });
+  const l = (s) => page.locator(s).first();
+  const cardFor = (answer) => page.locator(".agent-msg-assistant").filter({ hasText: answer }).locator(".agent-proposal");
+  const openAI = async () => {
+    await page.goto("https://example.invalid/?workspace=w&note=a");
+    await l("#note-title").waitFor();
+    if (width === 390) await l("[data-sidebar-toggle=true]:visible").click();
+    await page.locator(".nav-quick-item:visible").getByText(ko ? "AI 에이전트" : "AI agent", { exact: true }).click();
+    await l(".agent-composer-model:visible").getByText(/One/).waitFor();
+  };
+  const TEMPLATE_ID = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const COL_ID = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const templateBefore = {
+    id: TEMPLATE_ID,
+    rev: 2,
+    name: "Standup",
+    description: "Team sync",
+    title_pattern: "{{date}} {{title}}",
+    body: "## Agenda\r\n",
+    icon: "i:pen",
+    cover: "gradient-mist",
+    properties: { status: "Open" },
+    collection_ids: [COL_ID],
+    collections: [{ id: COL_ID, name: "Roadmap", rev: 1, content_rev: 1 }],
+    issues: [],
+  };
+  const templateAfter = { ...templateBefore, rev: 3, name: "Standup v3", body: "## Updated\r\n" };
+  const basePreview = (kind) => ({
+    kind,
+    workspace: { id: "w", name: "Alpha" },
+    target_id: TEMPLATE_ID,
+    collection: null,
+    from_path: null,
+    to_path: null,
+    expected_rev: 2,
+    mode: null,
+    before: null,
+    after: null,
+    warnings: [],
+  });
+  const sendProposal = async (prompt, spec) => {
+    const before = await page.locator(".agent-proposal").count();
+    pendingSpec = spec;
+    await l(".agent-composer-input:visible").fill(prompt);
+    await l(".agent-send-btn:visible").click();
+    await page.waitForFunction((n) => document.querySelectorAll(".agent-proposal").length > n, before);
+    lastAnswer = "Template proposal answer " + answerCounter.n;
+    return lastProposal;
+  };
+  try {
+    await openAI();
+    // Create template preview: before none, after template snapshot, workspace visibility warning.
+    const create = await sendProposal("create template", {
+      ...basePreview("create_note_template"),
+      target_id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      before: null,
+      after: { ...templateBefore, id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc", rev: 1 },
+      warnings: ["workspace_visibility"],
+    });
+    let card = cardFor(lastAnswer);
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-pre").first().waitFor();
+    assert.ok((await card.locator(".agent-proposal-title").innerText()).includes(ko ? "템플릿 만들기" : "Create template"));
+    assert.ok((await card.innerText()).includes(ko ? "이 템플릿은 본문과 링크를 포함해" : "readable by every member of this workspace"));
+    assert.ok((await card.innerText()).includes(ko ? "속성 기본값" : "Property defaults"));
+    assert.equal(chats.decisionBodies.length, 0);
+
+    // Update template preview: before/after, body, properties, linked collections, unchanged warning.
+    const update = await sendProposal("update template", {
+      ...basePreview("update_note_template"),
+      before: templateBefore,
+      after: templateAfter,
+      warnings: ["workspace_visibility", "existing_pages_unchanged"],
+    });
+    assert.equal(update.preview.kind, "update_note_template");
+    card = cardFor(lastAnswer);
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-pre").first().waitFor();
+    assert.ok((await card.locator(".agent-proposal-title").innerText()).includes(ko ? "템플릿 수정" : "Update template"));
+    const pres = card.locator(".agent-proposal-pre");
+    assert.equal(await pres.count(), 2);
+    assert.equal(await pres.nth(0).textContent(), "## Agenda\r\n");
+    assert.equal(await pres.nth(1).textContent(), "## Updated\r\n");
+    const updateText = await card.innerText();
+    assert.ok(updateText.includes("Standup"));
+    assert.ok(updateText.includes("Standup v3"));
+    assert.ok(updateText.includes(ko ? "이 템플릿으로 만든 기존 문서는 변경되지 않습니다" : "Existing pages created from this template stay unchanged"));
+    assert.ok(updateText.includes("Roadmap"));
+    assert.ok(updateText.includes("{{date}} {{title}}"));
+    assert.equal(await card.locator("a, img, script, iframe").count(), 0);
+    assert.equal(chats.decisionBodies.length, 0);
+
+    // Delete template preview: destructive styling and permanent warning; reject leaves no side effects.
+    await sendProposal("delete template", {
+      ...basePreview("delete_note_template"),
+      before: templateBefore,
+      after: null,
+      warnings: ["permanent_template_delete", "existing_pages_unchanged"],
+    });
+    card = cardFor(lastAnswer);
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-pre").first().waitFor();
+    assert.ok((await card.locator(".agent-proposal-title").innerText()).includes(ko ? "템플릿 삭제" : "Delete template"));
+    assert.equal(await card.getAttribute("class").then((v) => v.includes("is-destructive")), true);
+    assert.ok((await card.innerText()).includes(ko ? "템플릿이 영구적으로 삭제됩니다" : "permanently deletes the template"));
+    assert.ok((await card.innerText()).includes(ko ? "기존 문서는 변경되지 않습니다" : "Existing pages stay unchanged"));
+    const deleteApprove = card.locator(".agent-proposal-approve");
+    assert.equal((await deleteApprove.getAttribute("class")).includes("danger"), true);
+    await card.locator(".agent-proposal-reject").click();
+    await card.locator(".agent-proposal-status").filter({ hasText: ko ? "취소됨" : "Rejected" }).waitFor();
+
+    // Apply preview: template before, effective page after, parent path, inheritance warning, approve refreshes notes.
+    const noteBody = "## Agenda\r\n";
+    const apply = await sendProposal("apply template", {
+      ...basePreview("create_page_from_template"),
+      target_id: "new-note-1",
+      before: templateBefore,
+      template: templateBefore,
+      collections: [{ id: COL_ID, name: "Roadmap", rev: 1, content_rev: 1 }],
+      to_path: [{ id: "a", title: "Page a", rev: 1 }],
+      after: {
+        title: "2026-12-30 Weekly",
+        icon: "i:pen",
+        cover: "gradient-mist",
+        rev: 1,
+        parent_id: "a",
+        body: noteBody,
+        byte_count: bytes(noteBody),
+        properties: { status: "Open" },
+        collection_ids: [COL_ID],
+        template_id: TEMPLATE_ID,
+        template_rev: 2,
+      },
+      warnings: ["inherits_access"],
+    });
+    apply.onApprove = () => {
+      notes.push({ id: "new-note-1", title: "2026-12-30 Weekly", body: noteBody, rev: 1, workspace_id: "w", indexed: 1 });
+    };
+    card = cardFor(lastAnswer);
+    await card.locator(".agent-proposal-toggle").click();
+    await card.locator(".agent-proposal-pre").first().waitFor();
+    assert.ok((await card.locator(".agent-proposal-title").innerText()).includes(ko ? "템플릿으로 문서 만들기" : "Create page from template"));
+    const applyText = await card.innerText();
+    assert.ok(applyText.includes("Standup"));
+    assert.ok(applyText.includes("2026-12-30 Weekly"));
+    assert.ok(applyText.includes("Page a"));
+    assert.ok(applyText.includes("Roadmap"));
+    assert.ok(applyText.includes(ko ? "새 문서는 선택한 위치의 접근 권한을 상속합니다" : "The new page inherits access from its location"));
+    assert.equal(await card.locator(".agent-proposal-pre").count(), 2);
+    assert.equal(await card.locator(".agent-proposal-pre").nth(1).textContent(), noteBody);
+    const readsBefore = noteListReads;
+    await card.locator(".agent-proposal-approve").click();
+    await card.locator(".agent-proposal-status").filter({ hasText: ko ? "실행 완료" : "Applied" }).waitFor();
+    await page.waitForTimeout(300);
+    assert.ok(noteListReads > readsBefore, "approved apply refreshes notes");
+    assert.equal(chats.decisionBodies.filter((d) => d.proposal_id === apply.proposal_id).length, 1);
+    const refreshed = await page.evaluate(() => document.body.innerText);
+    assert.ok(refreshed.length > 0);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(consoleErrors, []);
+    console.log("PASS template proposal", width, ko ? "ko" : "en");
+  } catch (e) {
+    console.error("template proposal", width, ko, e.message, errors, consoleErrors, (await page.locator("body").innerText()).slice(-900));
+    process.exitCode = 1;
+  } finally {
+    await page.close();
+  }
+}
+
+
 async function activityCheck(width, ko, theme) {
   const page = await browser.newPage({
     locale: ko ? "ko-KR" : "en-US",
@@ -851,7 +1103,7 @@ async function activityCheck(width, ko, theme) {
     "/status": { jobs: [], indexed: 0, total: 0 },
     "/organization/settings": { enabled: false },
     "/setup/status": { enabled: false },
-    "/databases": [],
+    "/collections": { collections: [], has_more: false, next_offset: null },
     "/agent/settings": {
       enabled: true,
       provider_id: "p1",

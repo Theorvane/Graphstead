@@ -3,7 +3,8 @@ import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import type { PublicShareResponse, WikiClient } from "../contracts/wiki";
-import { PageCoverBanner } from "./page-cover";
+import { PageCoverBanner, type ResolvedPageCover } from "./page-cover";
+import { publicCoverMediaPath } from "../domain/cover";
 import { pageRows } from "./page-tree";
 import { currentLanguage, setLanguage } from "./i18n";
 import { errorMessage } from "./events";
@@ -251,6 +252,18 @@ export function PublicShareView({
   }
 
   const activeNote = data.scope_type === "note" ? data.note : data.active_note;
+  const publicCoverResolved: ResolvedPageCover | null = activeNote?.cover
+    ? {
+        cover: activeNote.cover,
+        credit: activeNote.cover_credit?.credit ?? null,
+        media: (() => {
+          const path = publicCoverMediaPath(token, activeNote.id, activeNote.cover);
+          return path ? { banner: path, card: path } : null;
+        })(),
+        width: activeNote.cover_credit?.width,
+        height: activeNote.cover_credit?.height,
+      }
+    : null;
 
   return (
     <div className="pub-shell">
@@ -373,7 +386,11 @@ export function PublicShareView({
             </div>
           ) : (
             <>
-              <PageCoverBanner cover={activeNote.cover} canEdit={false} onChangeCover={() => {}} />
+              <PageCoverBanner
+                cover={activeNote.cover}
+                canEdit={false}
+                resolved={publicCoverResolved}
+              />
               <article className="page pub-article">
                 <header className={"page-heading" + (activeNote.cover ? " has-cover" : "")}>
                   {activeNote.icon && (

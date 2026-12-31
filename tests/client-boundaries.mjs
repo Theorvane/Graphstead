@@ -1,4 +1,4 @@
-import {databaseRequests} from '../frontend/presentation/database-requests.ts';
+import {collectionRequests} from '../frontend/application/collection-requests.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createHttpClient, ApiError} from '../frontend/adapters/web/http-client.ts';
@@ -80,7 +80,7 @@ import "./agent-answer.mjs";
 import "./design-tokens.mjs";
 
 test('a slow database click cannot overwrite a later applied save reload', () => {
-  const start = databaseRequests();
+  const start = collectionRequests();
   const click = start('A', false);
   const reload = start('A', true);
   assert.equal(reload(), true);
@@ -92,7 +92,7 @@ test('a slow database click cannot overwrite a later applied save reload', () =>
 });
 
 test('refreshing A cannot cancel navigation to B and old navigation cannot win', () => {
-  const start = databaseRequests();
+  const start = collectionRequests();
   const oldClick = start('A', false);
   const clickB = start('B', false);
   const refreshA = start('A', true);

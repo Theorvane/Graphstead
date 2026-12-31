@@ -19,10 +19,10 @@ endpoint, verified TLS and scoped token; no credential is supplied here.
 ## Discovery contract (#53)
 
 The explicit tool allowlist is `list_notes`, `search`, `read`, `backlinks`,
-`links`, and `list_databases`. All declare read-only, non-destructive,
+`links`, and `list_collections`. All declare read-only, non-destructive,
 idempotent, closed-world annotations. Discovery is not a write grant.
 `list_notes` intersects current user permissions with the token allowlist;
-note-scoped tokens receive an empty `list_databases` result. Workspace-scoped
+note-scoped tokens receive an empty `list_collections` result. Workspace-scoped
 tokens remain bounded to their issuing workspace and current membership.
 
 The original M3 baseline expected exactly four names and failed without recording
@@ -41,11 +41,12 @@ initialize/list/tools-call protocol, including the final `PolicyBoundary`. It
 checks note-token narrowing, workspace isolation even with a foreign direct share,
 live restriction/grant changes, membership removal and permanent token revocation,
 expiry, disabled issuers, invalid/missing credentials, and no-store responses.
-Snapshots of notes, revisions, jobs, databases, rows and tokens verify that all
-six calls do not mutate those tables. Storage/embedding adapters remain fixture
-adapters; this is not real S3/Neo4j/model or TLS evidence. Workspace membership
-grants database listing at workspace scope; note tokens receive no database
-metadata even if their issuer owns the workspace.
+Snapshots of notes, revisions, jobs, collections, collection items, tokens and
+property metadata verify that all six calls do not mutate those tables.
+Storage/embedding adapters remain fixture adapters; this is not real
+S3/Neo4j/model or TLS evidence. Workspace membership grants collection listing at
+workspace scope; note tokens receive no collection metadata even if their issuer
+owns the workspace.
 
 The same-workspace allowlist regression first proves a nonrestricted excluded
 note is visible through the workspace token in list/read/keyword-search/link

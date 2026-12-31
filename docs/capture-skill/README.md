@@ -12,11 +12,12 @@ least-privilege MCP client templates for Claude Code, Codex, and Gemini CLI.
 ## Scope and authorization truth
 
 - The server's `app/mcp_surface.py` is **read-only**. Its real MCP tool names are
-  `list_notes`, `search`, `read`, `backlinks`, `links`, and `list_databases`.
+  `list_notes`, `search`, `read`, `backlinks`, `links`, and `list_collections`.
   No write MCP tool exists and none is configured here.
 - The client allowlists use the capture-relevant subset
   (`list_notes`, `search`, `read`, `backlinks`, `links`) and deliberately omit
-  `list_databases` for least privilege. Server token scope remains authoritative.
+  `list_collections` for least privilege. Server token scope remains
+  authoritative.
 - MCP tokens are read-only, user-owned, workspace- and note-scoped credentials.
   Mint or revoke them through Settings → MCP or, on an authorized installation,
   `scripts/mcp-token.py`; keep token files mode 600 and outside Git. Never broaden
@@ -95,8 +96,8 @@ workspace/folder, stop and report; never create a replacement note.
 ## Verify
 
 - The server discovery contract in `app/mcp_surface.py` lists six read-only tools:
-  `list_notes`, `search`, `read`, `backlinks`, `links`, and `list_databases`. The
-  capture client templates enable only the five capture-relevant read-only tools
+  `list_notes`, `search`, `read`, `backlinks`, `links`, and `list_collections`.
+  The capture client templates enable only the five capture-relevant read-only tools
   (`list_notes`, `search`, `read`, `backlinks`, `links`) and no write tool.
 - With a valid note-scoped token, `list_notes`/`search` succeed with filtered
   in-scope results that exclude out-of-scope notes, and permitted reads return

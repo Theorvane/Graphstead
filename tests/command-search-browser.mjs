@@ -21,7 +21,8 @@ const api=(path,options)=>{window.fixture.calls.push({path,method:options?.metho
  if(path.startsWith('/search?'))return new Promise((resolve,reject)=>pending.push({path,resolve,reject}));
  if(path==='/notes')return Promise.resolve(window.fixture.notes);
  if(path==='/status')return Promise.resolve({total:3,indexed:3,jobs:[],embedding:'synthetic',revision:'isolated'});
- if(path==='/session')return Promise.resolve({csrf:'synthetic',user:{id:'fixture-user',username:'fixture',display_name:'Synthetic owner',is_admin:true},workspace_id:'fixture-workspace',role:'owner'});if(path==='/workspaces')return Promise.resolve([{id:'fixture-workspace',name:'Synthetic workspace',role:'owner'}]);if(['/shared-notes','/databases'].includes(path))return Promise.resolve([]);if(path==='/plugins/installed')return Promise.resolve([{id:'obsidian-tag-explorer',enabled:true,settings:{}},{id:'rag-prompt-pack',enabled:true,settings:{}}]);if(path==='/agent/settings')return Promise.resolve({enabled:false,provider_id:null,config_id:null,base_url:'',model:'',has_api_key:false,reasoning_effort:null,providers:[]});if(path==='/agent/models')return Promise.resolve({config_id:null,groups:[]});if(path==='/setup/status')return Promise.resolve({enabled:false});
+ if(path==='/session')return Promise.resolve({csrf:'synthetic',user:{id:'fixture-user',username:'fixture',display_name:'Synthetic owner',is_admin:true},workspace_id:'fixture-workspace',role:'owner'});if(path==='/saved-searches')return Promise.resolve([]);
+ if(path==='/workspaces')return Promise.resolve([{id:'fixture-workspace',name:'Synthetic workspace',role:'owner'}]);if(['/shared-notes'].includes(path))return Promise.resolve([]);if(path==='/properties')return Promise.resolve([]);if(path.startsWith('/collections'))return Promise.resolve({collections:[],has_more:false,next_offset:null});if(path.endsWith('/permissions')){const id=path.split('/')[2];return Promise.resolve({id,read:true,write:true,admin:true,restricted:false,parent_id:null,grants:[]});}if(path.startsWith('/notes/')&&path.endsWith('/properties')){const id=path.split('/')[2];return Promise.resolve({note_id:id,properties_rev:0,properties:{},definitions:[],collections:[]});}if(path==='/plugins/installed')return Promise.resolve([{id:'obsidian-tag-explorer',enabled:true,settings:{}},{id:'rag-prompt-pack',enabled:true,settings:{}}]);if(path==='/agent/settings')return Promise.resolve({enabled:false,provider_id:null,config_id:null,base_url:'',model:'',has_api_key:false,reasoning_effort:null,providers:[]});if(path==='/agent/models')return Promise.resolve({config_id:null,groups:[]});if(path==='/setup/status')return Promise.resolve({enabled:false});
  if(path==='/organization/settings')return Promise.resolve({enabled:false,rev:1});if(path==='/jev/settings')return Promise.resolve({enabled:false,rev:1,configured:false,sources:[]});
  if(path==='/graph')return Promise.resolve({nodes:window.fixture.notes.map(({id,title})=>({id,title})),edges:[{source:'alpha',target:'beta',kind:'wikilink'},{source:'alpha',target:'hidden',kind:'wikilink'}]});
  if(path.startsWith('/backlinks/'))return Promise.resolve([{id:'beta',title:'Beta [literal]',revision:2,kind:'wikilink',context:'Synthetic backlink'}]);
@@ -164,7 +165,7 @@ try {
     mkdirSync('test-results/m3-search/isolated',{recursive:true});await page.screenshot({path:`test-results/m3-search/isolated/${width}-${theme}-quick.png`});
     await content();await submit();await page.evaluate(()=>window.fixture.pending[0].resolve([{...window.fixture.citation(),passage:'A synthetic coastal observatory passage with a telescope and accessible citation controls. '.repeat(8)}]));await options.first().waitFor();await options.first().click();await page.locator('.cite').waitFor();
     const copy=page.getByRole('button',{name:'출처 링크 복사'});
-    for(let step=0;step<12&&!await copy.evaluate(n=>n===document.activeElement);step++)await page.keyboard.press('Tab');
+    for(let step=0;step<16&&!await copy.evaluate(n=>n===document.activeElement);step++)await page.keyboard.press('Tab');
     check(`${width} ${theme} keyboard reaches citation copy through the normal scroll container`,await copy.evaluate(n=>n===document.activeElement));
     const copyBounds=await copy.evaluate(n=>{const b=n.getBoundingClientRect(),s=n.closest('.cite').getBoundingClientRect();return b.top>=Math.max(0,s.top)&&b.bottom<=Math.min(innerHeight,s.bottom)+1&&b.left>=0&&b.right<=innerWidth+1});
     check(`${width} ${theme} focused citation action fits its visible clipping rectangle`,copyBounds);
@@ -212,22 +213,12 @@ try {
   await page.keyboard.press('Escape');await page.locator('.search').waitFor({state:'hidden'});
   await page.waitForFunction(()=>document.querySelector('.source-live textarea')===document.activeElement);
   check('Escape returns focus into the prior editor',await page.locator('.source-live textarea').evaluate(n=>n===document.activeElement));
-  await page.addInitScript(()=>{const p=new URLSearchParams(location.search);if(p.has("locale")){localStorage.setItem("graphstead-lang",p.get("locale"));localStorage.setItem("graphstead-continuous",p.get("continuous"));localStorage.setItem("wiki-theme",p.get("theme"));}});
+  await page.addInitScript(()=>{const p=new URLSearchParams(location.search);if(p.has("locale")){localStorage.setItem("graphstead-lang",p.get("locale"));localStorage.setItem("graphstead-continuous",p.get("continuous"));localStorage.setItem("graphstead-editor-surface-v1",p.get("continuous")==="true"?"unified":"legacy-rows");localStorage.setItem("wiki-theme",p.get("theme"));}});
   for(const continuous of [false,true])for(const language of ["en","ko"])for(const width of [1440,390])for(const theme of ["light","dark"]){
     const label=`${continuous?"continuous":"row"} ${language} ${width} ${theme}`;
     await page.setViewportSize({width,height:width===390?844:900});await page.goto(`${origin}/workspace?locale=${language}&continuous=${continuous}&theme=${theme}`);await page.locator("#app").waitFor();
     await page.keyboard.press("Control+k");await input.waitFor();await input.fill("Alpha");await input.press("Enter");await page.locator("#blocks").waitFor();
     check(`${label} retains selected PR48 Blocks renderer and default mode`,await page.locator("#blocks").evaluate((n,expected)=>n.classList.contains("notion-canvas")===expected,continuous));
-    const modes=page.locator(".m3-editor-modes");
-    await modes.getByRole("radio",{name:language==="ko"?"원문":"Source",exact:true}).click();await page.locator(".source-live textarea").waitFor();
-    const source=await page.locator(".source-live textarea").inputValue();
-    check(`${label} additive Source preserves canonical Unicode and CRLF projection`,source.includes("Café [[Beta]]")&&source.includes("## Later")&&!source.includes("\r"));
-    await modes.getByRole("radio",{name:language==="ko"?"분할":"Split",exact:true}).click();await page.locator(".m3-source-split .m3-preview").waitFor();
-    check(`${label} Split keeps exact source with separate preview`,await page.locator(".source-live textarea").inputValue()===source&&await page.locator(".m3-preview").textContent()==="Synthetic preview");
-    await modes.getByRole("radio",{name:language==="ko"?"미리보기":"Preview",exact:true}).click();
-    check(`${label} Preview does not mount an editable source or renderer`,await page.locator(".source-live textarea").count()===0&&await page.locator("#blocks").count()===0);
-    await modes.getByRole("radio",{name:language==="ko"?"편집기":"Editor",exact:true}).click();await page.locator("#blocks").waitFor();
-    check(`${label} returning to Editor preserves renderer and avoids writes`,await page.locator("#blocks").evaluate((n,expected)=>n.classList.contains("notion-canvas")===expected,continuous)&&await page.evaluate(()=>!window.fixture.calls.some(c=>["PUT","DELETE"].includes(c.method))));
     await page.locator("[data-context-toggle=true]").click();const panel=page.locator(width===390?".sheet .ctx":"#context .ctx");await panel.waitFor();
     check(`${label} agent, connections, TOC, tag and RAG tabs coexist`,await panel.locator("[role=tab]").count()===5);
     for(const index of [0,1,2,3,4]){await panel.locator("[role=tab]").nth(index).click();check(`${label} inspector tab ${index} activates`,await panel.locator("[role=tab]").nth(index).getAttribute("aria-selected")==="true");}

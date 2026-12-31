@@ -88,8 +88,22 @@ def migrate(c):
         migrate_agent_settings(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(15)')
     if 16 not in done:
-        from .databases_api import migrate_databases
-        migrate_databases(c)
+        c.execute("""DO $$
+DECLARE present_target int; present_legacy int;
+BEGIN
+  SELECT count(*) INTO present_target FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('collections','collection_items','property_definitions');
+  SELECT count(*) INTO present_legacy FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('workspace_databases','database_rows','workspace_property_definitions');
+  IF present_target > 0 OR present_legacy > 0 THEN
+    RAISE EXCEPTION 'Migration 16 replay rejected: inconsistent collection relations (target=%, legacy=%)',
+      present_target, present_legacy;
+  END IF;
+END $$;""")
+        from .collection_migrations import migrate_v16
+        migrate_v16(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES(16)')
     if 18 not in done:
         c.execute("""
@@ -191,6 +205,8 @@ def migrate(c):
           );
           INSERT INTO schema_migrations(version) VALUES(24);
         """)
+        if 41 in done:
+            c.execute("ALTER TABLE workspace_navigation ALTER COLUMN section_order SET DEFAULT ARRAY['favorites','recent','shared','collections','pages']")
     if 25 not in done:
         c.execute("""
           CREATE TABLE IF NOT EXISTS user_agent_settings(
@@ -411,6 +427,20 @@ CREATE INDEX IF NOT EXISTS agent_action_expiry_idx
 INSERT INTO schema_migrations(version) VALUES(32) ON CONFLICT DO NOTHING;
 """)
     if 33 not in done:
+        c.execute("""DO $$
+DECLARE present_target int; present_legacy int;
+BEGIN
+  SELECT count(*) INTO present_target FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('collections','collection_items','property_definitions');
+  SELECT count(*) INTO present_legacy FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('workspace_databases','database_rows');
+  IF present_target > 0 OR present_legacy <> 2 THEN
+    RAISE EXCEPTION 'Migration 33 replay rejected: inconsistent collection relations (target=%, legacy=%)',
+      present_target, present_legacy;
+  END IF;
+END $$;""")
         c.execute("""
 ALTER TABLE workspace_databases
   ADD COLUMN IF NOT EXISTS rev bigint NOT NULL DEFAULT 1,
@@ -800,3 +830,564 @@ BEGIN
 END $$;
 INSERT INTO schema_migrations(version) VALUES (40) ON CONFLICT DO NOTHING;
 """)
+    if 41 not in done:
+        c.execute(r"""
+SELECT pg_advisory_xact_lock(1737001);
+-- Guard inconsistent 41/42 markers and renamed relations before historical DDL.
+DO $$
+DECLARE has42 boolean; present_target int; present_source int;
+BEGIN
+  SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version=42) INTO has42;
+  SELECT count(*) INTO present_target FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('collections','collection_items','property_definitions');
+  SELECT count(*) INTO present_source FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+   WHERE n.nspname=current_schema() AND c.relkind IN ('r','p')
+     AND c.relname IN ('workspace_databases','database_rows','workspace_property_definitions');
+  IF has42 OR present_target > 0 OR (present_source NOT IN (2,3)) THEN
+    RAISE EXCEPTION 'Migration 41 replay rejected: inconsistent markers or relations (target=%, source=%, marker42=%)',
+      present_target, present_source, has42;
+  END IF;
+END $$;
+-- An activated installation has already run the initial backfill; forced replay
+-- after removing only the version marker must never resurrect cleared values.
+DO $$
+DECLARE activated_count bigint;
+BEGIN
+  IF to_regclass('note_properties') IS NOT NULL
+     AND to_regclass('workspace_property_definitions') IS NOT NULL
+     AND to_regclass('workspace_property_migration_state') IS NOT NULL THEN
+    EXECUTE 'SELECT count(*) FROM workspace_property_migration_state' INTO activated_count;
+    IF activated_count > 0 THEN
+      RAISE EXCEPTION 'Migration 41 replay rejected: initial property backfill is already activated';
+    END IF;
+  END IF;
+END $$;
+CREATE TABLE IF NOT EXISTS workspace_property_definitions(
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  id text NOT NULL CHECK(id ~ '^[a-z0-9][a-z0-9_-]{0,47}$'),
+  name text NOT NULL,
+  type text NOT NULL CHECK(type IN ('text','select','multi_select','number','date','checkbox','url')),
+  options jsonb NOT NULL DEFAULT '[]'::jsonb CHECK(jsonb_typeof(options) = 'array'),
+  rev bigint NOT NULL DEFAULT 1 CHECK(rev > 0),
+  created timestamptz NOT NULL DEFAULT now(),
+  updated timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(workspace_id, id)
+);
+ALTER TABLE workspace_property_definitions ADD COLUMN IF NOT EXISTS rev bigint NOT NULL DEFAULT 1;
+ALTER TABLE workspace_property_definitions ADD COLUMN IF NOT EXISTS options jsonb NOT NULL DEFAULT '[]'::jsonb;
+CREATE TABLE IF NOT EXISTS note_properties(
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  note_id uuid NOT NULL,
+  properties jsonb NOT NULL DEFAULT '{}'::jsonb CHECK(jsonb_typeof(properties) = 'object'),
+  rev bigint NOT NULL DEFAULT 1 CHECK(rev > 0),
+  updated timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(workspace_id, note_id),
+  FOREIGN KEY(workspace_id, note_id) REFERENCES notes(workspace_id, id) ON DELETE CASCADE
+);
+-- Validate new table shapes and revisions on partial/retried installations.
+DO $$
+DECLARE bad_defs bigint; bad_note_props bigint; bad_note_fk bigint;
+BEGIN
+  SELECT count(*) INTO bad_defs FROM workspace_property_definitions
+  WHERE rev <= 0 OR jsonb_typeof(options) IS DISTINCT FROM 'array'
+     OR id !~ '^[a-z0-9][a-z0-9_-]{0,47}$'
+     OR name IS NULL OR length(btrim(name)) = 0
+     OR type NOT IN ('text','select','multi_select','number','date','checkbox','url')
+     OR EXISTS (
+       SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(options)='array' THEN options ELSE '[]'::jsonb END) o
+       WHERE jsonb_typeof(o) IS DISTINCT FROM 'object'
+          OR jsonb_typeof(o->'value') IS DISTINCT FROM 'string'
+          OR COALESCE(o->>'value','') = ''
+          OR length(o->>'value') > 60
+          OR o->>'value' <> btrim(o->>'value')
+          OR o->>'value' ~ '[[:cntrl:]]'
+          OR (o ? 'color' AND o->'color' <> 'null'::jsonb AND jsonb_typeof(o->'color') IS DISTINCT FROM 'string')
+          OR COALESCE(o->>'color','gray') NOT IN ('gray','blue','green','yellow','red','purple','pink','orange')
+     );
+  SELECT count(*) INTO bad_note_props FROM note_properties
+  WHERE rev <= 0 OR jsonb_typeof(properties) IS DISTINCT FROM 'object';
+  IF bad_defs > 0 OR bad_note_props > 0 THEN
+    RAISE EXCEPTION 'Migration 41 rejected malformed property tables: invalid_definitions=%, invalid_note_properties=%',
+      bad_defs, bad_note_props;
+  END IF;
+  SELECT count(*) INTO bad_note_fk
+  FROM pg_constraint c
+  WHERE c.conrelid='note_properties'::regclass
+    AND (
+      c.conname='note_properties_workspace_id_note_id_fkey'
+      OR (c.contype='f' AND EXISTS (
+        SELECT 1 FROM unnest(c.conkey) k
+        JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k
+        WHERE a.attname='note_id'
+      ))
+    )
+    AND NOT (
+      c.contype='f'
+      AND c.conname='note_properties_workspace_id_note_id_fkey'
+      AND c.convalidated
+      AND c.confrelid='notes'::regclass
+      AND c.confdeltype='c' AND c.confupdtype='a'
+      AND ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.conkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum
+        ORDER BY k.ord
+      ) = ARRAY['workspace_id','note_id']
+      AND ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.confkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.attnum
+        ORDER BY k.ord
+      ) = ARRAY['workspace_id','id']
+    );
+  IF bad_note_fk > 0 THEN
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: note_properties_workspace_id_note_id_fkey';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint c
+    WHERE c.conrelid='note_properties'::regclass
+      AND c.conname='note_properties_workspace_id_note_id_fkey'
+      AND c.contype='f'
+      AND c.convalidated
+      AND c.confrelid='notes'::regclass
+      AND c.confdeltype='c' AND c.confupdtype='a'
+      AND ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.conkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum
+        ORDER BY k.ord
+      ) = ARRAY['workspace_id','note_id']
+      AND ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.confkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.attnum
+        ORDER BY k.ord
+      ) = ARRAY['workspace_id','id']
+  ) THEN
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: note_properties_workspace_id_note_id_fkey';
+  END IF;
+END $$;
+-- Validate legacy shapes and parent workspaces before any mutation.
+DO $$
+DECLARE malformed_schemas bigint; bad_row_values bigint; bad_db_parents bigint; bad_note_parents bigint;
+BEGIN
+  SELECT count(*) INTO malformed_schemas
+  FROM workspace_databases d
+  WHERE jsonb_typeof(d.properties) IS DISTINCT FROM 'array'
+     OR EXISTS (
+       SELECT 1
+       FROM jsonb_array_elements(CASE WHEN jsonb_typeof(d.properties)='array' THEN d.properties ELSE '[]'::jsonb END) AS pe(p)
+       WHERE jsonb_typeof(pe.p) IS DISTINCT FROM 'object'
+          OR jsonb_typeof(pe.p->'id') IS DISTINCT FROM 'string'
+          OR COALESCE(pe.p->>'id','') !~ '^[a-z0-9][a-z0-9_-]{0,47}$'
+          OR jsonb_typeof(pe.p->'type') IS DISTINCT FROM 'string'
+          OR COALESCE(pe.p->>'type','') NOT IN ('text','select','multi_select','number','date','checkbox','url')
+          OR pe.p->'name' IS NULL OR jsonb_typeof(pe.p->'name') IS DISTINCT FROM 'string'
+          OR length(btrim(pe.p->>'name')) = 0
+          OR (pe.p->>'type' IN ('select','multi_select') AND (
+                (pe.p ? 'options' AND pe.p->'options' <> 'null'::jsonb AND jsonb_typeof(pe.p->'options') IS DISTINCT FROM 'array')
+                OR EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(CASE WHEN jsonb_typeof(pe.p->'options')='array' THEN pe.p->'options' ELSE '[]'::jsonb END) AS oe(o)
+                  WHERE jsonb_typeof(oe.o) IS DISTINCT FROM 'object'
+                     OR jsonb_typeof(oe.o->'value') IS DISTINCT FROM 'string'
+                     OR COALESCE(oe.o->>'value','') = ''
+                     OR length(oe.o->>'value') > 60
+                     OR oe.o->>'value' <> btrim(oe.o->>'value')
+                     OR oe.o->>'value' ~ '[[:cntrl:]]'
+                     OR (oe.o ? 'color' AND oe.o->'color' <> 'null'::jsonb AND jsonb_typeof(oe.o->'color') IS DISTINCT FROM 'string')
+                     OR COALESCE(oe.o->>'color','gray') NOT IN ('gray','blue','green','yellow','red','purple','pink','orange')
+                )
+                OR EXISTS (
+                  SELECT 1
+                  FROM jsonb_array_elements(CASE WHEN jsonb_typeof(pe.p->'options')='array' THEN pe.p->'options' ELSE '[]'::jsonb END) AS oe(o)
+                  GROUP BY oe.o->>'value' HAVING count(*) > 1
+                )
+              ))
+          OR (pe.p->>'type' NOT IN ('select','multi_select')
+              AND pe.p ? 'options' AND pe.p->'options' NOT IN ('null'::jsonb, '[]'::jsonb))
+     );
+  SELECT count(*) INTO bad_row_values
+  FROM database_rows r
+  WHERE jsonb_typeof(r.values) IS DISTINCT FROM 'object';
+  SELECT count(*) INTO bad_db_parents
+  FROM database_rows r
+  WHERE NOT EXISTS (
+    SELECT 1 FROM workspace_databases d
+    WHERE d.id=r.database_id AND d.workspace_id=r.workspace_id
+  );
+  SELECT count(*) INTO bad_note_parents
+  FROM database_rows r
+  WHERE r.note_id IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM notes n
+    WHERE n.id=r.note_id AND n.workspace_id=r.workspace_id
+  );
+  IF malformed_schemas > 0 OR bad_row_values > 0 OR bad_db_parents > 0 OR bad_note_parents > 0 THEN
+    RAISE EXCEPTION 'Migration 41 rejected legacy data: malformed_schemas=%, invalid_row_values=%, invalid_database_parents=%, invalid_note_parents=%',
+      malformed_schemas, bad_row_values, bad_db_parents, bad_note_parents;
+  END IF;
+END $$;
+-- Stage every valid linked value, including trashed notes, before deduplicating links.
+DROP TABLE IF EXISTS pg_temp.mig41_linked_values;
+CREATE TEMP TABLE mig41_linked_values ON COMMIT DROP AS
+SELECT r.workspace_id, r.note_id, kv.key, kv.value, r.updated AS row_updated, r.created AS row_created, r.id AS row_id
+FROM database_rows r
+JOIN notes n ON n.id=r.note_id AND n.workspace_id=r.workspace_id
+CROSS JOIN LATERAL jsonb_each(r.values) AS kv(key, value)
+WHERE r.note_id IS NOT NULL AND kv.value <> 'null'::jsonb;
+-- Build deterministic merged workspace property definitions.
+DROP TABLE IF EXISTS pg_temp.mig41_defs;
+CREATE TEMP TABLE mig41_defs ON COMMIT DROP AS
+SELECT d.workspace_id,
+       p->>'id' AS id,
+       COALESCE(NULLIF(btrim(p->>'name'), ''), p->>'id') AS name,
+       p->>'type' AS type,
+       CASE WHEN jsonb_typeof(p->'options') = 'array' THEN p->'options' ELSE '[]'::jsonb END AS options,
+       d.created AS db_created,
+       d.id AS db_id,
+       pe.ord AS prop_ord,
+       ROW_NUMBER() OVER (
+         PARTITION BY d.workspace_id, p->>'id'
+         ORDER BY d.created ASC, d.id ASC, pe.ord ASC
+       ) AS def_rank
+FROM workspace_databases d
+CROSS JOIN LATERAL jsonb_array_elements(d.properties) WITH ORDINALITY AS pe(p, ord)
+WHERE (p->>'id') ~ '^[a-z0-9][a-z0-9_-]{0,47}$'
+  AND (p->>'type') IN ('text','select','multi_select','number','date','checkbox','url');
+DROP TABLE IF EXISTS pg_temp.mig41_merged_defs;
+CREATE TEMP TABLE mig41_merged_defs ON COMMIT DROP AS
+WITH conflict_counts AS (
+  SELECT
+    (SELECT count(*) FROM (
+       SELECT workspace_id, id FROM mig41_defs GROUP BY workspace_id, id HAVING count(DISTINCT type) > 1
+       UNION
+       SELECT d.workspace_id, d.id FROM mig41_defs d
+       JOIN workspace_property_definitions w ON w.workspace_id=d.workspace_id AND w.id=d.id
+       WHERE w.type <> d.type
+     ) conflicts) AS incompatible_types,
+    (SELECT count(*) FROM (
+       SELECT k.workspace_id, k.id
+       FROM (SELECT DISTINCT workspace_id, id FROM mig41_defs) k
+       LEFT JOIN workspace_property_definitions w ON w.workspace_id=k.workspace_id AND w.id=k.id
+       CROSS JOIN LATERAL (
+         SELECT opt->>'value' AS val
+         FROM jsonb_array_elements(CASE WHEN jsonb_typeof(w.options)='array' THEN w.options ELSE '[]'::jsonb END) AS opt
+         UNION
+         SELECT opt->>'value'
+         FROM mig41_defs d
+         CROSS JOIN LATERAL jsonb_array_elements(d.options) AS opt
+         WHERE d.workspace_id=k.workspace_id AND d.id=k.id
+       ) vals
+       GROUP BY k.workspace_id, k.id HAVING count(*) > 40
+     ) overflows) AS option_overflows
+), heads AS (
+  SELECT DISTINCT ON (workspace_id, id) workspace_id, id, name, type
+  FROM mig41_defs
+  ORDER BY workspace_id, id, def_rank
+), keys AS (
+  SELECT DISTINCT workspace_id, id FROM mig41_defs
+), option_rows AS (
+  SELECT k.workspace_id, k.id, 0::bigint AS source_rank, oe.ord AS option_ord,
+         oe.opt->>'value' AS val, COALESCE(oe.opt->>'color', 'gray') AS color
+  FROM keys k
+  JOIN workspace_property_definitions w ON w.workspace_id=k.workspace_id AND w.id=k.id
+  CROSS JOIN LATERAL jsonb_array_elements(
+    CASE WHEN jsonb_typeof(w.options)='array' THEN w.options ELSE '[]'::jsonb END
+  ) WITH ORDINALITY AS oe(opt, ord)
+  WHERE w.type IN ('select','multi_select') AND jsonb_typeof(oe.opt)='object' AND oe.opt ? 'value'
+  UNION ALL
+  SELECT d.workspace_id, d.id, d.def_rank, oe.ord,
+         oe.opt->>'value', COALESCE(oe.opt->>'color', 'gray')
+  FROM mig41_defs d
+  JOIN keys k ON k.workspace_id=d.workspace_id AND k.id=d.id
+  CROSS JOIN LATERAL jsonb_array_elements(d.options) WITH ORDINALITY AS oe(opt, ord)
+  WHERE d.type IN ('select','multi_select') AND jsonb_typeof(oe.opt)='object' AND oe.opt ? 'value'
+), dedup_options AS (
+  SELECT DISTINCT ON (workspace_id, id, val) workspace_id, id, val, color, source_rank, option_ord
+  FROM option_rows
+  ORDER BY workspace_id, id, val, source_rank, option_ord
+), merged_options AS (
+  SELECT workspace_id, id,
+         jsonb_agg(jsonb_build_object('value', val, 'color', color) ORDER BY source_rank, option_ord) AS options
+  FROM dedup_options
+  GROUP BY workspace_id, id
+)
+SELECT k.workspace_id, k.id,
+       COALESCE(w.name, h.name) AS name,
+       COALESCE(w.type, h.type) AS type,
+       CASE WHEN COALESCE(w.type, h.type) IN ('select','multi_select')
+            THEN COALESCE(mo.options, '[]'::jsonb) ELSE '[]'::jsonb END AS options,
+       w.workspace_id IS NOT NULL AS existed,
+       cc.incompatible_types, cc.option_overflows
+FROM keys k
+LEFT JOIN workspace_property_definitions w ON w.workspace_id=k.workspace_id AND w.id=k.id
+LEFT JOIN heads h ON h.workspace_id=k.workspace_id AND h.id=k.id
+LEFT JOIN merged_options mo ON mo.workspace_id=k.workspace_id AND mo.id=k.id
+CROSS JOIN conflict_counts cc;
+DO $$
+DECLARE incompatible bigint; overflow bigint;
+BEGIN
+  SELECT COALESCE(max(incompatible_types), 0), COALESCE(max(option_overflows), 0)
+    INTO incompatible, overflow FROM mig41_merged_defs;
+  IF incompatible > 0 OR overflow > 0 THEN
+    RAISE EXCEPTION 'Migration 41 rejected property definitions: incompatible_types=%, option_overflows=%', incompatible, overflow;
+  END IF;
+END $$;
+INSERT INTO workspace_property_definitions(workspace_id, id, name, type, options, rev)
+SELECT workspace_id, id, name, type, options, 1
+FROM mig41_merged_defs
+WHERE NOT existed
+ON CONFLICT (workspace_id, id) DO NOTHING;
+UPDATE workspace_property_definitions wpd
+SET options = m.options, updated = now()
+FROM mig41_merged_defs m
+WHERE m.existed
+  AND wpd.workspace_id = m.workspace_id
+  AND wpd.id = m.id
+  AND wpd.options IS DISTINCT FROM m.options;
+-- Backfill the union of every valid linked value, preferring the latest row version per key,
+-- while never overwriting global keys already present on retry.
+WITH ranked AS (
+  SELECT workspace_id, note_id, key, value,
+         ROW_NUMBER() OVER (
+           PARTITION BY workspace_id, note_id, key
+           ORDER BY row_updated DESC, row_created DESC, row_id DESC
+         ) AS rn
+  FROM mig41_linked_values
+), merged AS (
+  SELECT workspace_id, note_id,
+         jsonb_object_agg(key, value ORDER BY key) AS props
+  FROM ranked
+  WHERE rn = 1
+  GROUP BY workspace_id, note_id
+)
+INSERT INTO note_properties(workspace_id, note_id, properties, rev)
+SELECT workspace_id, note_id, props, 1
+FROM merged
+WHERE props <> '{}'::jsonb
+ON CONFLICT (workspace_id, note_id) DO UPDATE
+SET properties = EXCLUDED.properties || note_properties.properties,
+    updated = now()
+WHERE note_properties.properties IS DISTINCT FROM (EXCLUDED.properties || note_properties.properties);
+-- Deduplicate link rows after staging, keeping the earliest valid created/id row.
+DELETE FROM database_rows a
+USING database_rows b
+WHERE a.note_id IS NOT NULL AND b.note_id IS NOT NULL
+  AND a.database_id = b.database_id AND a.note_id = b.note_id
+  AND (a.created > b.created OR (a.created = b.created AND a.id > b.id));
+-- Workspace-bound foreign keys and partial uniqueness.
+DO $$
+DECLARE idx_ok boolean; bad_constraints bigint;
+BEGIN
+  -- Validate any pre-existing managed constraints exactly, not just by name.
+  SELECT count(*) INTO bad_constraints
+  FROM pg_constraint c
+  WHERE c.conrelid='workspace_databases'::regclass
+    AND c.conname='workspace_databases_workspace_id_id_key'
+    AND NOT (
+      c.contype='u' AND c.convalidated
+      AND ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.conkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum
+        ORDER BY k.ord
+      ) = ARRAY['workspace_id','id']
+    );
+  IF bad_constraints > 0 THEN
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: workspace_databases_workspace_id_id_key';
+  END IF;
+  SELECT count(*) INTO bad_constraints
+  FROM pg_constraint c
+  WHERE c.conrelid='database_rows'::regclass
+    AND c.conname='database_rows_database_workspace_fkey'
+    AND NOT (
+      c.contype='f' AND c.convalidated
+      AND c.confrelid='workspace_databases'::regclass
+      AND c.confdeltype='c' AND c.confupdtype='a'
+      AND ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.conkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum
+        ORDER BY k.ord
+      ) = ARRAY['workspace_id','database_id']
+      AND ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.confkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.attnum
+        ORDER BY k.ord
+      ) = ARRAY['workspace_id','id']
+    );
+  IF bad_constraints > 0 THEN
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: database_rows_database_workspace_fkey';
+  END IF;
+  SELECT count(*) INTO bad_constraints
+  FROM pg_constraint c
+  WHERE c.conrelid='database_rows'::regclass
+    AND c.conname='database_rows_note_workspace_fkey'
+    AND NOT (
+      c.contype='f' AND c.convalidated
+      AND c.confrelid='notes'::regclass
+      AND c.confdeltype='c' AND c.confupdtype='a'
+      AND ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.conkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.attnum
+        ORDER BY k.ord
+      ) = ARRAY['workspace_id','note_id']
+      AND ARRAY(
+        SELECT a.attname::text
+        FROM unnest(c.confkey) WITH ORDINALITY k(attnum, ord)
+        JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.attnum
+        ORDER BY k.ord
+      ) = ARRAY['workspace_id','id']
+    );
+  IF bad_constraints > 0 THEN
+    RAISE EXCEPTION 'Migration 41 rejected invalid constraint: database_rows_note_workspace_fkey';
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid='workspace_databases'::regclass AND conname='workspace_databases_workspace_id_id_key'
+  ) THEN
+    ALTER TABLE workspace_databases ADD CONSTRAINT workspace_databases_workspace_id_id_key UNIQUE(workspace_id, id);
+  END IF;
+  ALTER TABLE database_rows DROP CONSTRAINT IF EXISTS database_rows_note_id_fkey;
+  ALTER TABLE database_rows DROP CONSTRAINT IF EXISTS database_rows_database_id_fkey;
+  ALTER TABLE database_rows DROP CONSTRAINT IF EXISTS database_rows_workspace_id_fkey;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid='note_properties'::regclass AND conname='note_properties_workspace_id_note_id_fkey'
+  ) THEN
+    ALTER TABLE note_properties ADD CONSTRAINT note_properties_workspace_id_note_id_fkey
+      FOREIGN KEY(workspace_id, note_id) REFERENCES notes(workspace_id, id) ON DELETE CASCADE;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid='database_rows'::regclass AND conname='database_rows_database_workspace_fkey'
+  ) THEN
+    ALTER TABLE database_rows ADD CONSTRAINT database_rows_database_workspace_fkey
+      FOREIGN KEY(workspace_id, database_id) REFERENCES workspace_databases(workspace_id, id) ON DELETE CASCADE;
+  END IF;
+  IF NOT EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conrelid='database_rows'::regclass AND conname='database_rows_note_workspace_fkey'
+  ) THEN
+    ALTER TABLE database_rows ADD CONSTRAINT database_rows_note_workspace_fkey
+      FOREIGN KEY(workspace_id, note_id) REFERENCES notes(workspace_id, id) ON DELETE CASCADE;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_class c JOIN pg_namespace ns ON ns.oid=c.relnamespace
+    WHERE ns.nspname=current_schema() AND c.relname='database_rows_db_note_uidx' AND c.relkind='i'
+  ) THEN
+    SELECT (i.indisunique AND i.indisvalid
+            AND pg_get_indexdef(i.indexrelid) LIKE '%(database_id, note_id)%'
+            AND pg_get_indexdef(i.indexrelid) LIKE '%WHERE (note_id IS NOT NULL)%')
+      INTO idx_ok
+    FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+    JOIN pg_namespace ns ON ns.oid=c.relnamespace
+    WHERE ns.nspname=current_schema() AND c.relname='database_rows_db_note_uidx';
+    IF NOT COALESCE(idx_ok, false) THEN
+      DROP INDEX database_rows_db_note_uidx;
+    END IF;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM pg_class c JOIN pg_namespace ns ON ns.oid=c.relnamespace
+    WHERE ns.nspname=current_schema() AND c.relname='database_rows_note_db_idx' AND c.relkind='i'
+  ) THEN
+    SELECT (i.indisvalid
+            AND pg_get_indexdef(i.indexrelid) LIKE '%(workspace_id, note_id, database_id)%'
+            AND pg_get_indexdef(i.indexrelid) LIKE '%WHERE (note_id IS NOT NULL)%')
+      INTO idx_ok
+    FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid
+    JOIN pg_namespace ns ON ns.oid=c.relnamespace
+    WHERE ns.nspname=current_schema() AND c.relname='database_rows_note_db_idx';
+    IF NOT COALESCE(idx_ok, false) THEN
+      DROP INDEX database_rows_note_db_idx;
+    END IF;
+  END IF;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS database_rows_db_note_uidx
+  ON database_rows(database_id, note_id) WHERE note_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS database_rows_note_db_idx
+  ON database_rows(workspace_id, note_id, database_id) WHERE note_id IS NOT NULL;
+-- Direct note edits invalidate linked database views unless a DB endpoint already bumped peers.
+CREATE OR REPLACE FUNCTION invalidate_linked_database_views() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF COALESCE(current_setting('graphstead.skip_note_db_bump', true), '') IN ('on','true','1') THEN
+    RETURN NULL;
+  END IF;
+  IF EXISTS (
+    SELECT 1
+    FROM new_notes n JOIN old_notes o ON o.id=n.id
+    WHERE (n.title IS DISTINCT FROM o.title OR n.icon IS DISTINCT FROM o.icon
+           OR n.cover IS DISTINCT FROM o.cover OR n.deleted IS DISTINCT FROM o.deleted
+           OR n.updated IS DISTINCT FROM o.updated)
+      AND EXISTS (SELECT 1 FROM database_rows r WHERE r.note_id=n.id AND r.workspace_id=n.workspace_id)
+  ) THEN
+    UPDATE workspace_databases d
+    SET content_rev=d.content_rev+1, updated=now()
+    WHERE EXISTS (
+      SELECT 1
+      FROM new_notes n JOIN old_notes o ON o.id=n.id
+      JOIN database_rows r ON r.note_id=n.id AND r.workspace_id=n.workspace_id
+      WHERE r.database_id=d.id AND r.workspace_id=d.workspace_id
+        AND (n.title IS DISTINCT FROM o.title OR n.icon IS DISTINCT FROM o.icon
+             OR n.cover IS DISTINCT FROM o.cover OR n.deleted IS DISTINCT FROM o.deleted
+             OR n.updated IS DISTINCT FROM o.updated)
+    );
+  END IF;
+  RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS linked_database_invalidation ON notes;
+CREATE TRIGGER linked_database_invalidation AFTER UPDATE ON notes
+  REFERENCING OLD TABLE AS old_notes NEW TABLE AS new_notes
+  FOR EACH STATEMENT EXECUTE FUNCTION invalidate_linked_database_views();
+DROP TABLE IF EXISTS pg_temp.mig41_linked_values;
+DROP TABLE IF EXISTS pg_temp.mig41_defs;
+DROP TABLE IF EXISTS pg_temp.mig41_merged_defs;
+CREATE TABLE IF NOT EXISTS workspace_property_migration_state(
+  id int PRIMARY KEY CHECK(id=1),
+  activated timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO workspace_property_migration_state(id) VALUES (1) ON CONFLICT (id) DO NOTHING;
+INSERT INTO schema_migrations(version) VALUES (41) ON CONFLICT DO NOTHING;
+""")
+    if 42 not in done:
+        from .collection_migrations import migrate_v42
+        migrate_v42(c, already=False)
+        c.execute('INSERT INTO schema_migrations(version) VALUES (42)')
+    else:
+        from .collection_migrations import migrate_v42
+        migrate_v42(c, already=True)
+    if 43 not in done:
+        from .cover_migrations import migrate_v43
+        migrate_v43(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES (43)')
+    if 44 not in done:
+        from .note_template_migrations import migrate_v44
+        migrate_v44(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES (44)')
+    if 45 not in done:
+        from .workspace_migration import POLICY_LOCK
+        c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+        c.execute('''-- Private saved search criteria only; never cached hits, titles or counts.
+CREATE TABLE IF NOT EXISTS saved_searches(
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  id uuid NOT NULL,
+  owner_user_id uuid NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+  name text NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 100),
+  query_text text NOT NULL CHECK (char_length(btrim(query_text)) BETWEEN 1 AND 500),
+  mode text NOT NULL CHECK (mode IN ('keyword','hybrid','semantic')),
+  filters jsonb NOT NULL DEFAULT '{}'::jsonb
+    CHECK (jsonb_typeof(filters)='object' AND octet_length(filters::text)<=4096
+      AND (filters - ARRAY['updated_after','updated_before','source',
+        'parent_id','collection_id']::text[]) = '{}'::jsonb),
+  version integer NOT NULL DEFAULT 1 CHECK (version BETWEEN 1 AND 2147483647),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(workspace_id,id)
+);
+CREATE INDEX IF NOT EXISTS saved_searches_owner_order
+  ON saved_searches(workspace_id,owner_user_id,updated_at DESC);
+''')
+        c.execute('INSERT INTO schema_migrations(version) VALUES (45)')

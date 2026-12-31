@@ -53,21 +53,21 @@ class AgentTools(unittest.TestCase):
 
     def test_schemas(self):
         default_defs = tools.responses_tools('workspace')
-        self.assertEqual(len(default_defs), 11)
-        self.assertEqual(len(tools.responses_tools('workspace', 'viewer', True)), 11)
-        self.assertEqual(len(tools.responses_tools('workspace', 'editor', True)), 19)
-        self.assertEqual(len(tools.responses_tools('workspace', 'owner', True)), 20)
-        self.assertEqual(len(tools.responses_tools('workspace', 'owner', False)), 11)
+        self.assertEqual(len(default_defs), 13)
+        self.assertEqual(len(tools.responses_tools('workspace', 'viewer', True)), 13)
+        self.assertEqual(len(tools.responses_tools('workspace', 'editor', True)), 25)
+        self.assertEqual(len(tools.responses_tools('workspace', 'owner', True)), 26)
+        self.assertEqual(len(tools.responses_tools('workspace', 'owner', False)), 13)
         self.assertFalse(tools.chat_completion_tools('chat'))
         self.assertEqual(set(tools.SCOPE_TOOLS['note']), {'read_note', 'extract_tasks'})
         self.assertEqual(set(tools.SCOPE_TOOLS['graph']), {
             'list_notes', 'read_note', 'search_notes', 'get_graph_neighbors',
             'get_backlinks', 'extract_tasks',
         })
-        self.assertNotIn('list_databases', tools.SCOPE_TOOLS['graph'])
+        self.assertNotIn('list_collections', tools.SCOPE_TOOLS['graph'])
         for mode, role, durable, count in [
-            ('workspace', None, False, 11), ('workspace', 'editor', True, 19),
-            ('workspace', 'owner', True, 20), ('note', 'owner', True, 2),
+            ('workspace', None, False, 13), ('workspace', 'editor', True, 25),
+            ('workspace', 'owner', True, 26), ('note', 'owner', True, 2),
             ('graph', 'owner', True, 6),
         ]:
             specs = tools.responses_tools(mode, role, durable)
@@ -79,16 +79,17 @@ class AgentTools(unittest.TestCase):
                 self._assert_closed(spec['parameters'])
         for name in ('approve', 'reject', 'execute', 'delete_note'):
             self.assertNotIn(name, tools.TOOL_BY_NAME)
-        self.assertEqual(len(tools.STEP_LABELS), 20)
+        self.assertEqual(len(tools.STEP_LABELS), 26)
         for name in tools.TOOL_BY_NAME:
             self.assertIn(name, tools.STEP_LABELS)
-        self.assertEqual(tools.STEP_LABELS['delete_database_row'], ('행 영구 삭제', 'Permanently delete row'))
-        self.assertEqual(len(tools.PROPOSAL_TOOL_NAMES), 9)
+        self.assertEqual(tools.STEP_LABELS['delete_collection_item'], ('항목 제거', 'Remove item'))
+        self.assertEqual(len(tools.PROPOSAL_TOOL_NAMES), 13)
         for name in tools.PROPOSAL_TOOL_NAMES:
             self.assertNotIn(name, {s['name'] for s in default_defs})
-        query_spec = tools.TOOL_BY_NAME['query_database_rows']['parameters']
+        query_spec = tools.TOOL_BY_NAME['query_collection_items']['parameters']
         self.assertTrue({'q', 'filters', 'sorts', 'group_by'} <= set(query_spec['required']))
-        self.assertEqual(len(tools.TOOL_DEFS), 20)
+        self.assertNotIn('query', query_spec['properties'])
+        self.assertEqual(len(tools.TOOL_DEFS), 26)
 
     def test_arguments(self):
         for raw in ['[]', '{"q":1,"q":2}', '{"x":{"a":1,"a":2}}', '{"x":NaN}', '{"x":Infinity}',

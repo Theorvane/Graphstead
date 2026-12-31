@@ -45,7 +45,7 @@ const oldDefaults = new Map([
   ["🕸️", "links"],
 ]);
 
-export function databaseIcon(value: string) {
+export function collectionIcon(value: string) {
   const name = oldDefaults.get(value);
   return name ? "i:" + name : value;
 }

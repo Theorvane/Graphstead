@@ -78,28 +78,45 @@ def links(note_id:str,ctx:Context)->CallToolResult:
     targets={e['target'] for e in data['edges'] if e['source']==note_id}
     return envelope([n for n in data['nodes'] if n['id'] in targets])
 @mcp.tool(annotations=annotations)
-def list_databases(ctx:Context)->CallToolResult:
-    """List structured Notion-style databases in the token's workspace (workspace-scoped tokens only)."""
-    from . import databases_api
+def list_collections(ctx:Context)->CallToolResult:
+    """List collections in the token's workspace (workspace-scoped tokens only)."""
+    from . import collection_store, property_store
+    from .domain import collection_rules as rules
     s=scope(ctx,'read')
     with db() as c:
+        c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
         tok=c.execute('SELECT scope_type FROM mcp_tokens WHERE id=%s',(s.principal.token_id,)).fetchone()
         if not tok or tok['scope_type']!='workspace':
             return envelope([],workspace_id=s.principal.workspace_id)
-        rows=c.execute('''SELECT d.id,d.name,d.icon,d.description,d.default_view,d.default_view_id,
-          d.properties,d.views,d.rev,d.content_rev,
-          (SELECT count(*) FROM database_rows r WHERE r.database_id=d.id AND r.workspace_id=d.workspace_id) AS row_count
-          FROM workspace_databases d WHERE d.workspace_id=%s ORDER BY d.updated DESC LIMIT 100''',
-          (s.principal.workspace_id,)).fetchall()
+        readable=sorted(collection_store.readable_note_ids(s,c))
+        wid=s.principal.workspace_id
+        catalog=property_store.catalog_defs(c,wid)
+        rows=c.execute('''SELECT d.*,
+          (SELECT count(*) FROM collection_items r
+           LEFT JOIN notes n ON n.id=r.note_id AND n.workspace_id=r.workspace_id AND NOT n.deleted
+           WHERE r.collection_id=d.id AND r.workspace_id=d.workspace_id
+             AND (r.note_id IS NULL OR (n.id IS NOT NULL AND r.note_id=ANY(%s::uuid[])))) AS item_count,
+          (SELECT count(*) FROM collection_items r
+           JOIN notes n ON n.id=r.note_id AND n.workspace_id=r.workspace_id AND NOT n.deleted
+           WHERE r.collection_id=d.id AND r.workspace_id=d.workspace_id
+             AND r.note_id IS NOT NULL AND r.note_id=ANY(%s::uuid[])) AS document_count
+          FROM collections d WHERE d.workspace_id=%s ORDER BY d.updated DESC, d.name, d.id LIMIT 100''',
+          (readable, readable, wid)).fetchall()
         data=[]
         for row in rows:
-            _views, default_view_id = databases_api._effective_views(row)
+            props=property_store.canonical_properties(
+                c, wid, row['properties'] if isinstance(row['properties'], list) else [], catalog)
+            copy=dict(row); copy['properties']=props
+            views, default_view_id, default_view_kind=rules.effective_views(copy)
             data.append({
-                'id': row['id'], 'name': row['name'], 'icon': row['icon'],
-                'description': row['description'], 'default_view': row['default_view'],
+                'id': str(row['id']), 'name': row['name'], 'icon': row['icon'],
+                'description': row['description'],
+                'properties': props,
+                'views': views,
                 'default_view_id': default_view_id,
-                'default_view_kind': databases_api.effective_default_kind(row),
-                'properties': row['properties'], 'row_count': int(row['row_count']),
+                'default_view_kind': default_view_kind,
+                'item_count': int(row['item_count']),
+                'document_count': int(row['document_count']),
                 'rev': int(row['rev']), 'content_rev': int(row['content_rev']),
             })
     return envelope(data,workspace_id=s.principal.workspace_id)

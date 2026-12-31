@@ -18,6 +18,7 @@
 .block-command-option.active{background:var(--out-soft);color:var(--tv-accent-soft-fg);box-shadow:inset 3px 0 var(--out)}
 .block-command-icon{display:grid;place-items:center;width:32px;height:32px;flex:none;border:1px solid var(--line-control);border-radius:var(--r-control);background:var(--surface);color:var(--ink)}
 .block-command-icon svg{width:20px;height:20px;fill:currentColor}
+.block-command-icon svg.doc-link-icon{fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round}
 .block-command-option strong,.block-command-option small{display:block;font-family:var(--font)}
 .block-command-option strong{font-size:.875rem;font-weight:550;line-height:1.4}
 .block-command-option small{font-size:.75rem;line-height:1.5;color:var(--ink-2)}
@@ -54,5 +55,13 @@
   .block-gutter{opacity:1}
   .block-gutter button,.blk .block-gutter .kind{height:44px}
   .block-gutter .block-handle{display:none}
+}
+.doc-link-dialog{width:min(480px,calc(100vw - 32px))}
+.doc-link-dialog .move-panel{padding-top:4px}
+.doc-link-dialog .move-target,.doc-link-dialog .btn.icon,.doc-link-dialog .field{min-height:44px}
+.doc-link-dialog .btn.icon{min-width:44px}
+.doc-link-dialog .move-target:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+@media(pointer:coarse),(max-width:699px){
+  .doc-link-dialog .field{font-size:16px}
 }
 @media(prefers-reduced-motion:reduce){.block-gutter{transition:none}}

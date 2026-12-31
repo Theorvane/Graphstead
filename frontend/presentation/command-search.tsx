@@ -1,10 +1,87 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import type { Citation, Note, NoteSummary, WikiClient } from "../contracts/wiki";
+import type {
+  Citation,
+  Note,
+  NoteSummary,
+  SavedSearch,
+  SavedSearchCreate,
+  SavedSearchUpdate,
+  SearchFilters,
+  WikiClient,
+} from "../contracts/wiki";
+import {
+  isSavedSearch,
+  isSavedSearchDelete,
+  isSavedSearchList,
+  SEARCH_FILTER_KEYS,
+  unicodeLength,
+} from "../contracts/wiki.ts";
 import { isComposing, errorMessage } from "./events";
 import { accessFailure, citationLink } from "./note-navigation";
 
 type Scope = "pages" | "content";
 export type Mode = "hybrid" | "keyword" | "semantic";
+type FilterChipKey = "updated" | "source" | "folder" | "collection";
+type FilterValues = Required<SearchFilters>;
+const emptyFilters: FilterValues = {
+  updated_after: "",
+  updated_before: "",
+  source: "",
+  parent_id: "",
+  collection_id: "",
+};
+const filterFields: Record<FilterChipKey, (keyof FilterValues)[]> = {
+  updated: ["updated_after", "updated_before"],
+  source: ["source"],
+  folder: ["parent_id"],
+  collection: ["collection_id"],
+};
+function filterValuesFrom(filters: SearchFilters): FilterValues {
+  return {
+    updated_after: filters.updated_after || "",
+    updated_before: filters.updated_before || "",
+    source: filters.source || "",
+    parent_id: filters.parent_id || "",
+    collection_id: filters.collection_id || "",
+  };
+}
+function cleanFilterValues(values: FilterValues): SearchFilters {
+  const out: SearchFilters = {};
+  for (const key of SEARCH_FILTER_KEYS) {
+    const value = values[key].trim();
+    if (value) out[key] = value;
+  }
+  return out;
+}
+function clampSavedName(value: string) {
+  const points = Array.from(value);
+  return points.length > 100 ? points.slice(0, 100).join("") : value;
+}
+function chipKeysFor(filters: SearchFilters): FilterChipKey[] {
+  const keys: FilterChipKey[] = [];
+  if (filters.updated_after || filters.updated_before) keys.push("updated");
+  if (filters.source) keys.push("source");
+  if (filters.parent_id) keys.push("folder");
+  if (filters.collection_id) keys.push("collection");
+  return keys;
+}
+function hasAnyFilter(values: FilterValues) {
+  return SEARCH_FILTER_KEYS.some((key) => Boolean(values[key].trim()));
+}
+const savedUnreadableCode = "saved_search_response_unreadable";
+function unreadableSavedSearch() {
+  return Object.assign(new Error("Saved search response unreadable"), {
+    status: 502,
+    code: savedUnreadableCode,
+  });
+}
+function isUnreadableSavedSearch(error: unknown) {
+  return Boolean(
+    error &&
+      typeof error === "object" &&
+      (error as { code?: unknown }).code === savedUnreadableCode,
+  );
+}
 
 export type SearchSeed = { query: string; mode: Mode; scope?: Scope };
 const copyText = {
@@ -43,6 +120,46 @@ const copyText = {
     copyRag: "검색 RAG 컨텍스트 복사",
     stale: "검색 결과나 접근 권한이 변경되었습니다. 다시 검색하세요.",
     copying: "접근 권한 확인 중…",
+    filters: "검색 필터",
+    addFilter: "필터 추가",
+    filterUpdated: "수정일",
+    filterAfter: "이후",
+    filterBefore: "이전",
+    filterUpdatedAfter: "수정일 이후",
+    filterUpdatedBefore: "수정일 이전",
+    filterDatePlaceholder: "YYYY-MM-DD 또는 UTC ISO",
+    filterSource: "출처",
+    filterSourceValue: "출처 필터 값",
+    filterSourcePlaceholder: "예: local-wiki",
+    filterFolder: "폴더",
+    filterFolderValue: "폴더 필터",
+    filterAnyFolder: "모든 폴더",
+    filterCollection: "컬렉션",
+    filterCollectionValue: "컬렉션 ID",
+    filterCollectionPlaceholder: "컬렉션 UUID",
+    removeFilter: "필터 지우기",
+    filterError:
+      "검색 필터가 올바르지 않거나 더 이상 사용할 수 없습니다. 필터를 수정하거나 지우세요.",
+    saved: "비공개 저장 검색",
+    saveSearch: "검색 저장",
+    saveNameLabel: "저장 검색 이름",
+    saveNamePlaceholder: "이름을 입력하세요",
+    savedNameRequired: "저장 검색 이름을 입력하세요.",
+    savedEmpty: "저장된 검색이 없습니다.",
+    savedInvalid: "저장 검색을 저장하지 못했습니다. 이름, 검색어, 필터를 확인하세요.",
+    savedDenied: "이 세션 또는 작업 공간에서 저장 검색을 사용할 수 없습니다.",
+    savedStale:
+      "저장 검색이 다른 곳에서 변경되었습니다. 편집 내용을 유지했습니다. 목록을 새로고침한 뒤 다시 시도하세요.",
+    savedLimit: "저장 검색 한도(50개)에 도달했습니다.",
+    savedUnreadable: "저장 검색 응답을 읽을 수 없습니다. 목록을 다시 불러오세요.",
+    savedNotFound: "저장 검색을 찾을 수 없거나 더 이상 사용할 수 없습니다.",
+    savedLoadError: "저장 검색을 불러오지 못했습니다.",
+    reopenSaved: "저장 검색 열기",
+    renameSaved: "이름 변경",
+    updateSaved: "기준 업데이트",
+    deleteSaved: "삭제",
+    save: "저장",
+    cancel: "취소",
   },
   en: {
     search: "Search",
@@ -79,6 +196,45 @@ const copyText = {
     copyRag: "Copy search RAG context",
     stale: "Results or access changed. Search again.",
     copying: "Checking access…",
+    filters: "Search filters",
+    addFilter: "Add filter",
+    filterUpdated: "Updated",
+    filterAfter: "From",
+    filterBefore: "To",
+    filterUpdatedAfter: "Updated after",
+    filterUpdatedBefore: "Updated before",
+    filterDatePlaceholder: "YYYY-MM-DD or UTC ISO",
+    filterSource: "Source",
+    filterSourceValue: "Source filter value",
+    filterSourcePlaceholder: "e.g. local-wiki",
+    filterFolder: "Folder",
+    filterFolderValue: "Folder filter",
+    filterAnyFolder: "Any folder",
+    filterCollection: "Collection",
+    filterCollectionValue: "Collection ID",
+    filterCollectionPlaceholder: "Collection UUID",
+    removeFilter: "Remove filter",
+    filterError: "Search filter is invalid or no longer available. Adjust or remove the filter.",
+    saved: "Private saved searches",
+    saveSearch: "Save search",
+    saveNameLabel: "Saved search name",
+    saveNamePlaceholder: "Name this search",
+    savedNameRequired: "Enter a name for the saved search.",
+    savedEmpty: "No saved searches yet.",
+    savedInvalid: "Could not save the search. Check the name, query and filters.",
+    savedDenied: "Saved searches are not available in this session or workspace.",
+    savedStale:
+      "This saved search changed elsewhere. Your edits are preserved; refresh the list and try again.",
+    savedLimit: "Saved search limit reached (50).",
+    savedUnreadable: "Saved search response could not be read. Reload the list.",
+    savedNotFound: "Saved search was not found or is no longer available.",
+    savedLoadError: "Could not load saved searches.",
+    reopenSaved: "Open saved search",
+    renameSaved: "Rename",
+    updateSaved: "Update",
+    deleteSaved: "Delete",
+    save: "Save",
+    cancel: "Cancel",
   },
 };
 type Labels = typeof copyText.en;
@@ -141,7 +297,16 @@ export function CommandSearch({
     [copying, setCopying] = useState(false),
     [searched, setSearched] = useState(false),
     [error, setError] = useState(""),
-    [blocked, setBlocked] = useState(new Set<string>());
+    [blocked, setBlocked] = useState(new Set<string>()),
+    [filters, setFilters] = useState<FilterValues>(emptyFilters),
+    [activeFilters, setActiveFilters] = useState<FilterChipKey[]>([]),
+    [savedSearches, setSavedSearches] = useState<SavedSearch[]>([]),
+    [saveName, setSaveName] = useState(""),
+    [savedError, setSavedError] = useState(""),
+    [savedLoading, setSavedLoading] = useState(false),
+    [savedBusy, setSavedBusy] = useState(false),
+    [renameId, setRenameId] = useState<string | null>(null),
+    [renameValue, setRenameValue] = useState("");
   const generation = useRef(0),
     copyTicket = useRef(0),
     copyAbort = useRef<AbortController | null>(null),
@@ -149,29 +314,66 @@ export function CommandSearch({
     previewGeneration = useRef(0),
     input = useRef<HTMLInputElement>(null),
     composing = useRef(false),
-    composingKey = useRef(false);
+    composingKey = useRef(false),
+    savedLoadGeneration = useRef(0),
+    savedOp = useRef(0),
+    savedLoadAbort = useRef<AbortController | null>(null),
+    previousSavedContext = useRef<string | null>(null);
   const id = useId(),
     listId = id + "-results";
   const visibleIds = new Set(notes.map((note) => note.id)),
     previousIds = useRef(visibleIds);
+  const contextKey = getContextKey(),
+    previousContext = useRef(contextKey);
+  const parentIds = new Set(notes.map((note) => note.parent_id).filter(Boolean)),
+    folders = notes.filter((note) => parentIds.has(note.id));
+  const missingFolder = Boolean(
+    filters.parent_id && !folders.some((folder) => folder.id === filters.parent_id),
+  );
   const matchingPages = notes.filter(
     (n) =>
       !blocked.has(n.id) && n.title.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase()),
   );
   const pages = matchingPages.slice(0, 30);
   const count = scope === "pages" ? pages.length : results.length;
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    previousSavedContext.current = getContextKey();
+    void loadSavedSearches();
+    return () => {
       generation.current++;
       previewGeneration.current++;
       copyAbort.current?.abort();
-    },
-    [],
-  );
+      savedLoadGeneration.current++;
+      savedOp.current++;
+      savedLoadAbort.current?.abort();
+    };
+  }, []);
   useEffect(() => {
     if ([...previousIds.current].some((noteId) => !visibleIds.has(noteId))) invalidate();
     previousIds.current = visibleIds;
   }, [notes]);
+  useEffect(() => {
+    if (previousContext.current !== contextKey) {
+      previousContext.current = contextKey;
+      invalidate();
+    }
+  }, [contextKey]);
+  useEffect(() => {
+    if (previousSavedContext.current !== contextKey) {
+      previousSavedContext.current = contextKey;
+      savedOp.current++;
+      savedLoadGeneration.current++;
+      savedLoadAbort.current?.abort();
+      setSavedSearches([]);
+      setSaveName("");
+      setRenameId(null);
+      setRenameValue("");
+      setSavedError("");
+      setSavedBusy(false);
+      setSavedLoading(false);
+      void loadSavedSearches();
+    }
+  }, [contextKey]);
   useEffect(() => {
     const option = document.getElementById(`${id}-option-${active}`),
       list = document.getElementById(listId);
@@ -193,7 +395,191 @@ export function CommandSearch({
     setBusy(false);
     setSearched(false);
     setError("");
+    setSavedError("");
     setActive(0);
+  }
+  function savedErrorText(e: unknown, fallback = L.savedInvalid) {
+    if (isUnreadableSavedSearch(e)) return L.savedUnreadable;
+    const status = Number((e as { status?: unknown })?.status);
+    const detail =
+      typeof (e as { message?: unknown })?.message === "string"
+        ? (e as { message: string }).message
+        : "";
+    if (status === 409)
+      return detail.toLocaleLowerCase().includes("limit") ? L.savedLimit : L.savedStale;
+    if (status === 404) return L.savedNotFound;
+    if (status === 401 || status === 403) return L.savedDenied;
+    return fallback;
+  }
+  async function loadSavedSearches() {
+    const ticket = ++savedLoadGeneration.current;
+    const context = getContextKey();
+    savedLoadAbort.current?.abort();
+    const controller = new AbortController();
+    savedLoadAbort.current = controller;
+    setSavedLoading(true);
+    try {
+      const payload = await api<unknown>("/saved-searches", { signal: controller.signal });
+      if (ticket !== savedLoadGeneration.current || context !== getContextKey()) return;
+      if (!isSavedSearchList(payload)) throw unreadableSavedSearch();
+      setSavedSearches(payload);
+    } catch (e) {
+      if (ticket !== savedLoadGeneration.current || context !== getContextKey()) return;
+      if ((e as { name?: unknown })?.name === "AbortError") return;
+      setSavedSearches([]);
+      setSavedError(isUnreadableSavedSearch(e) ? L.savedUnreadable : L.savedLoadError);
+    } finally {
+      if (savedLoadAbort.current === controller) savedLoadAbort.current = null;
+      if (ticket === savedLoadGeneration.current && context === getContextKey())
+        setSavedLoading(false);
+    }
+  }
+  async function savedMutation<T>(
+    request: () => Promise<unknown>,
+    validate: (payload: unknown) => T | null,
+    apply: (result: T) => void,
+  ) {
+    const ticket = ++savedOp.current;
+    const context = getContextKey();
+    const interruptedLoad = savedLoadAbort.current !== null;
+    savedLoadGeneration.current++;
+    savedLoadAbort.current?.abort();
+    savedLoadAbort.current = null;
+    setSavedLoading(false);
+    setError("");
+    setSavedError("");
+    setSavedBusy(true);
+    let reconcile = false;
+    try {
+      const payload = await request();
+      if (ticket !== savedOp.current || context !== getContextKey()) return;
+      const result = validate(payload);
+      if (result === null) throw unreadableSavedSearch();
+      apply(result);
+      if (interruptedLoad) reconcile = true;
+    } catch (e) {
+      if (ticket !== savedOp.current || context !== getContextKey()) return;
+      setSavedError(savedErrorText(e));
+      if (isUnreadableSavedSearch(e) || interruptedLoad) reconcile = true;
+    } finally {
+      if (ticket === savedOp.current && context === getContextKey()) {
+        setSavedBusy(false);
+        if (reconcile) void loadSavedSearches();
+      }
+    }
+  }
+  function replaceSaved(updated: SavedSearch) {
+    setSavedSearches((old) => old.map((item) => (item.id === updated.id ? updated : item)));
+  }
+  async function saveCurrentSearch() {
+    const name = saveName.trim(),
+      q = query.trim();
+    if (!q) {
+      setSavedError(L.emptyQuery);
+      return;
+    }
+    if (!name) {
+      setSavedError(L.savedNameRequired);
+      return;
+    }
+    if (unicodeLength(name) > 100 || unicodeLength(q) > 500) {
+      setSavedError(L.savedInvalid);
+      return;
+    }
+    const body: SavedSearchCreate = {
+      name,
+      query_text: q,
+      mode,
+      filters: cleanFilterValues(filters),
+    };
+    await savedMutation(
+      () => api<unknown>("/saved-searches", { method: "POST", body }),
+      (payload) => (isSavedSearch(payload) ? payload : null),
+      (created) => {
+        setSavedSearches((old) => [created, ...old.filter((item) => item.id !== created.id)]);
+        setSaveName("");
+      },
+    );
+  }
+  async function renameSaved(saved: SavedSearch) {
+    const name = renameValue.trim();
+    if (!name) {
+      setSavedError(L.savedNameRequired);
+      return;
+    }
+    if (unicodeLength(name) > 100) {
+      setSavedError(L.savedInvalid);
+      return;
+    }
+    const body: SavedSearchUpdate = { name, expected_version: saved.version };
+    await savedMutation(
+      () =>
+        api<unknown>(`/saved-searches/${saved.id}`, {
+          method: "PATCH",
+          body,
+        }),
+      (payload) => (isSavedSearch(payload) && payload.id === saved.id ? payload : null),
+      (updated) => {
+        replaceSaved(updated);
+        setRenameId(null);
+        setRenameValue("");
+      },
+    );
+  }
+  async function updateSaved(saved: SavedSearch) {
+    const q = query.trim();
+    if (!q) {
+      setSavedError(L.emptyQuery);
+      return;
+    }
+    if (unicodeLength(q) > 500) {
+      setSavedError(L.savedInvalid);
+      return;
+    }
+    const body: SavedSearchUpdate = {
+      expected_version: saved.version,
+      query_text: q,
+      mode,
+      filters: cleanFilterValues(filters),
+    };
+    await savedMutation(
+      () =>
+        api<unknown>(`/saved-searches/${saved.id}`, {
+          method: "PATCH",
+          body,
+        }),
+      (payload) => (isSavedSearch(payload) && payload.id === saved.id ? payload : null),
+      (updated) => replaceSaved(updated),
+    );
+  }
+  async function deleteSaved(saved: SavedSearch) {
+    await savedMutation(
+      () => api<unknown>(`/saved-searches/${saved.id}`, { method: "DELETE" }),
+      (payload) => (isSavedSearchDelete(payload, saved.id) ? true : null),
+      () => {
+        setSavedSearches((old) => old.filter((item) => item.id !== saved.id));
+        if (renameId === saved.id) {
+          setRenameId(null);
+          setRenameValue("");
+        }
+      },
+    );
+  }
+  function reopenSaved(saved: SavedSearch) {
+    if (!isSavedSearch(saved)) {
+      setSavedError(L.savedUnreadable);
+      return;
+    }
+    const values = filterValuesFrom(saved.filters);
+    invalidate();
+    setSavedError("");
+    setScope("content");
+    setQuery(saved.query_text);
+    setMode(saved.mode);
+    setFilters(values);
+    setActiveFilters(chipKeysFor(saved.filters));
+    void runSearch(saved.query_text, saved.mode, values);
+    input.current?.focus();
   }
   function changeScope(value: Scope) {
     invalidate();
@@ -203,6 +589,37 @@ export function CommandSearch({
   function changeMode(value: Mode) {
     invalidate();
     setMode(value);
+  }
+  function changeFilter(key: keyof FilterValues, value: string) {
+    invalidate();
+    setFilters((old) => ({ ...old, [key]: value }));
+  }
+  function addFilter(key: FilterChipKey) {
+    invalidate();
+    setActiveFilters((old) => (old.includes(key) ? old : [...old, key]));
+  }
+  function removeFilter(key: FilterChipKey) {
+    invalidate();
+    setActiveFilters((old) => old.filter((item) => item !== key));
+    setFilters((old) => {
+      const next = { ...old };
+      for (const field of filterFields[key]) next[field] = "";
+      return next;
+    });
+  }
+  function searchPath(q: string, searchMode: Mode, values: FilterValues) {
+    let path = `/search?q=${encodeURIComponent(q)}&mode=${searchMode}`;
+    for (const key of [
+      "updated_after",
+      "updated_before",
+      "source",
+      "parent_id",
+      "collection_id",
+    ] as const) {
+      const value = values[key].trim();
+      if (value) path += `&${key}=${encodeURIComponent(value)}`;
+    }
+    return path;
   }
   function unavailable(e: unknown, noteId?: string) {
     setError(formatError(e));
@@ -224,9 +641,9 @@ export function CommandSearch({
       }
     }
   }
-  async function search() {
+  async function runSearch(qValue: string, searchMode: Mode, filterValues: FilterValues) {
     invalidate();
-    if (!query.trim()) {
+    if (!qValue.trim()) {
       setError(L.emptyQuery);
       return;
     }
@@ -235,17 +652,26 @@ export function CommandSearch({
     setBusy(true);
     setSearched(true);
     try {
-      const found = await api<Citation[]>(`/search?q=${encodeURIComponent(query)}&mode=${mode}`);
+      const found = await api<Citation[]>(searchPath(qValue, searchMode, filterValues));
       if (current !== generation.current || context !== getContextKey()) return;
       // /notes is a bounded navigation list, not an exhaustive authorization set.
       // The scoped search response is authoritative; preview/open recheck live access.
       setResults(found);
       setActive(0);
     } catch (e) {
-      if (current === generation.current && context === getContextKey()) unavailable(e);
+      if (current === generation.current && context === getContextKey()) {
+        unavailable(e);
+        const status = Number((e as { status?: unknown }).status);
+        if (status === 400 || (status === 403 && hasAnyFilter(filterValues))) {
+          setError(L.filterError);
+        } else if (status === 409) setError(L.stale);
+      }
     } finally {
       if (current === generation.current && context === getContextKey()) setBusy(false);
     }
+  }
+  function search() {
+    return runSearch(query, mode, filters);
   }
   async function preview(item: Citation) {
     const current = generation.current,
@@ -303,7 +729,8 @@ export function CommandSearch({
     const current = generation.current,
       context = getContextKey(),
       requestQuery = query,
-      requestMode = mode;
+      requestMode = mode,
+      requestFilters = { ...filters };
     const signature = (items: Citation[]) =>
       JSON.stringify(
         items
@@ -342,10 +769,9 @@ export function CommandSearch({
     };
     try {
       if (!(await contextReady())) return;
-      const fresh = await api<Citation[]>(
-        `/search?q=${encodeURIComponent(requestQuery)}&mode=${requestMode}`,
-        { signal: controller.signal },
-      );
+      const fresh = await api<Citation[]>(searchPath(requestQuery, requestMode, requestFilters), {
+        signal: controller.signal,
+      });
       if (!valid()) return;
       if (signature(fresh) !== snapshot) {
         invalidate();
@@ -380,7 +806,15 @@ export function CommandSearch({
       if (valid())
         onCopied(language === "ko" ? "검색 컨텍스트를 복사했습니다." : "Search context copied.");
     } catch (error) {
-      if (valid()) unavailable(error);
+      if (valid()) {
+        const status = Number((error as { status?: unknown }).status);
+        if (status === 400 || status === 409) {
+          invalidate();
+          setError(status === 400 ? L.filterError : L.stale);
+        } else {
+          unavailable(error);
+        }
+      }
     } finally {
       if (ticket === copyTicket.current) {
         copyingRef.current = false;
@@ -533,6 +967,268 @@ export function CommandSearch({
           <p className="hint">{L.quickHint}</p>
         )}
       </div>
+      {scope === "content" && (
+        <div className="command-filters" role="group" aria-label={L.filters} lang={language}>
+          {activeFilters.map((key) => {
+            if (key === "updated")
+              return (
+                <div className="command-chip" data-filter="updated" key={key}>
+                  <span className="command-chip-label">{L.filterUpdated}</span>
+                  <label className="command-chip-field">
+                    <span aria-hidden="true">{L.filterAfter}</span>
+                    <input
+                      type="text"
+                      aria-label={L.filterUpdatedAfter}
+                      placeholder={L.filterDatePlaceholder}
+                      value={filters.updated_after}
+                      onChange={(event) => changeFilter("updated_after", event.target.value)}
+                    />
+                  </label>
+                  <label className="command-chip-field">
+                    <span aria-hidden="true">{L.filterBefore}</span>
+                    <input
+                      type="text"
+                      aria-label={L.filterUpdatedBefore}
+                      placeholder={L.filterDatePlaceholder}
+                      value={filters.updated_before}
+                      onChange={(event) => changeFilter("updated_before", event.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="command-chip-remove"
+                    aria-label={`${L.removeFilter}: ${L.filterUpdated}`}
+                    onClick={() => removeFilter("updated")}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            if (key === "source")
+              return (
+                <div className="command-chip" data-filter="source" key={key}>
+                  <span className="command-chip-label">{L.filterSource}</span>
+                  <input
+                    type="text"
+                    aria-label={L.filterSourceValue}
+                    lang={filters.source ? "" : language}
+                    placeholder={L.filterSourcePlaceholder}
+                    value={filters.source}
+                    onChange={(event) => changeFilter("source", event.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="command-chip-remove"
+                    aria-label={`${L.removeFilter}: ${L.filterSource}`}
+                    onClick={() => removeFilter("source")}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            if (key === "folder")
+              return (
+                <div className="command-chip" data-filter="folder" key={key}>
+                  <span className="command-chip-label">{L.filterFolder}</span>
+                  <select
+                    aria-label={L.filterFolderValue}
+                    value={filters.parent_id}
+                    onChange={(event) => changeFilter("parent_id", event.target.value)}
+                  >
+                    <option value="">{L.filterAnyFolder}</option>
+                    {missingFolder && (
+                      <option value={filters.parent_id} lang="">
+                        {filters.parent_id}
+                      </option>
+                    )}
+                    {folders.map((folder) => (
+                      <option key={folder.id} value={folder.id} lang="">
+                        {folder.title || L.untitled}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="command-chip-remove"
+                    aria-label={`${L.removeFilter}: ${L.filterFolder}`}
+                    onClick={() => removeFilter("folder")}
+                  >
+                    ×
+                  </button>
+                </div>
+              );
+            return (
+              <div className="command-chip" data-filter="collection" key={key}>
+                <span className="command-chip-label">{L.filterCollection}</span>
+                <input
+                  type="text"
+                  aria-label={L.filterCollectionValue}
+                  lang={filters.collection_id ? "" : language}
+                  placeholder={L.filterCollectionPlaceholder}
+                  value={filters.collection_id}
+                  onChange={(event) => changeFilter("collection_id", event.target.value)}
+                />
+                <button
+                  type="button"
+                  className="command-chip-remove"
+                  aria-label={`${L.removeFilter}: ${L.filterCollection}`}
+                  onClick={() => removeFilter("collection")}
+                >
+                  ×
+                </button>
+              </div>
+            );
+          })}
+          <select
+            className="command-add-filter"
+            aria-label={L.addFilter}
+            value=""
+            disabled={activeFilters.length === 4}
+            onChange={(event) => {
+              const key = event.target.value as FilterChipKey;
+              if (key) addFilter(key);
+            }}
+          >
+            <option value="">{L.addFilter}</option>
+            {!activeFilters.includes("updated") && (
+              <option value="updated">{L.filterUpdated}</option>
+            )}
+            {!activeFilters.includes("source") && <option value="source">{L.filterSource}</option>}
+            {!activeFilters.includes("folder") && <option value="folder">{L.filterFolder}</option>}
+            {!activeFilters.includes("collection") && (
+              <option value="collection">{L.filterCollection}</option>
+            )}
+          </select>
+        </div>
+      )}
+      {(scope === "content" || savedSearches.length > 0 || savedLoading || savedError) && (
+        <section className="command-saved" aria-label={L.saved} lang={language}>
+          <div className="command-saved-head">
+            <span className="command-saved-title">{L.saved}</span>
+            {scope === "content" && (
+              <form
+                className="command-saved-create"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void saveCurrentSearch();
+                }}
+              >
+                <input
+                  type="text"
+                  aria-label={L.saveNameLabel}
+                  lang={saveName ? "" : language}
+                  placeholder={L.saveNamePlaceholder}
+                  value={saveName}
+                  onChange={(e) => {
+                    setSaveName(clampSavedName(e.target.value));
+                    if (savedError) setSavedError("");
+                  }}
+                />
+                <button type="submit" className="btn line" disabled={savedBusy}>
+                  {L.saveSearch}
+                </button>
+              </form>
+            )}
+          </div>
+          {savedSearches.length > 0 && (
+            <div className="command-saved-list" role="list" aria-busy={savedLoading}>
+              {savedSearches.map((saved) => (
+                <div
+                  className="command-saved-item"
+                  role="listitem"
+                  key={saved.id}
+                  data-saved-id={saved.id}
+                >
+                  {renameId === saved.id ? (
+                    <form
+                      className="command-saved-rename"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void renameSaved(saved);
+                      }}
+                    >
+                      <input
+                        type="text"
+                        aria-label={L.saveNameLabel}
+                        lang={renameValue ? "" : language}
+                        value={renameValue}
+                        onChange={(e) => setRenameValue(clampSavedName(e.target.value))}
+                      />
+                      <button type="submit" className="btn line" disabled={savedBusy}>
+                        {L.save}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn line"
+                        onClick={() => {
+                          setRenameId(null);
+                          setRenameValue("");
+                          setSavedError("");
+                        }}
+                      >
+                        {L.cancel}
+                      </button>
+                    </form>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="command-saved-open"
+                        aria-label={`${L.reopenSaved}: ${saved.name}`}
+                        disabled={savedBusy}
+                        onClick={() => reopenSaved(saved)}
+                      >
+                        <b lang="">{saved.name}</b>
+                      </button>
+                      <span className="command-saved-actions">
+                        <button
+                          type="button"
+                          className="btn line command-saved-rename-btn"
+                          aria-label={`${L.renameSaved}: ${saved.name}`}
+                          disabled={savedBusy}
+                          onClick={() => {
+                            setSavedError("");
+                            setRenameId(saved.id);
+                            setRenameValue(saved.name);
+                          }}
+                        >
+                          {L.renameSaved}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn line command-saved-update"
+                          aria-label={`${L.updateSaved}: ${saved.name}`}
+                          disabled={savedBusy}
+                          onClick={() => void updateSaved(saved)}
+                        >
+                          {L.updateSaved}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn line command-saved-delete"
+                          aria-label={`${L.deleteSaved}: ${saved.name}`}
+                          disabled={savedBusy}
+                          onClick={() => void deleteSaved(saved)}
+                        >
+                          {L.deleteSaved}
+                        </button>
+                      </span>
+                    </>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+          {!savedSearches.length && !savedLoading && !savedError && (
+            <p className="command-saved-empty">{L.savedEmpty}</p>
+          )}
+          {savedError && (
+            <p className="command-saved-error" role="alert" aria-live="polite">
+              {savedError}
+            </p>
+          )}
+        </section>
+      )}
       <p className="hint command-state" role={error ? "alert" : "status"} aria-live="polite">
         {error ||
           (busy

@@ -20,13 +20,20 @@ from . import plugins_api
 from . import agent_actions
 from . import agent_api
 from . import chat_outbox
-from . import databases_api
+from . import collections_api
+from . import properties_api
+from . import note_templates_api
+from . import covers_api
+from . import cover_store
+from .application import cover_commands
+from .domain import cover_rules
 from . import embedding_api
 from .infra import embedding_provider as provider
 from .llm.security import SecurityError
 from . import voice_api
 from . import meetings_api
 from . import awareness_api
+from . import saved_searches_api
 from . import knowledge_service
 from . import knowledge_adoption
 from .knowledge_artifacts import AdoptionPolicyError, DerivedArtifactError
@@ -68,27 +75,52 @@ awareness_runtime=create_awareness_runtime()
 OWNER_HASH=owner_setup.environment_hash()
 
 def digest(token): return hashlib.sha256(token.encode()).hexdigest()
-def current(request:Request):
+def _session_row(request:Request, workspace_override=None):
     token=request.cookies.get('__Host-wiki','')
     with db() as c:
         row=c.execute('SELECT s.*, u.username, u.display_name FROM sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token=%s AND s.expires>now() AND NOT u.disabled',(digest(token),)).fetchone()
         if not row: raise HTTPException(401,'Login required')
         header_wid=request.headers.get('x-workspace-id')
-        if request.url.path == '/api/export' and request.query_params.get('workspace'):
-            header_wid = request.query_params['workspace']
-        if header_wid:
-            wid=workspace(header_wid)
+        if workspace_override is not None:
+            # Media path workspace is a selector only; reject conflicting headers.
+            try:
+                path_wid=workspace(workspace_override)
+            except (ValueError, TypeError):
+                raise HTTPException(400,'cover_unavailable')
+            if str(path_wid)!=str(workspace_override):
+                raise HTTPException(400,'cover_unavailable')
+            if header_wid:
+                try:
+                    header_canonical=workspace(header_wid)
+                except (ValueError, TypeError):
+                    raise HTTPException(400,'cover_unavailable')
+                if header_canonical!=path_wid:
+                    raise HTTPException(400,'cover_unavailable')
+            wid=path_wid
         else:
-            mem=c.execute('''SELECT workspace_id FROM workspace_members WHERE user_id=%s
-              ORDER BY (workspace_id=%s) DESC, (role='owner') DESC, workspace_id LIMIT 1''',
-              (row['user_id'],DEFAULT)).fetchone()
-            wid=str(mem['workspace_id']) if mem else DEFAULT
+            if request.url.path == '/api/export' and request.query_params.get('workspace'):
+                header_wid = request.query_params['workspace']
+            if header_wid:
+                wid=workspace(header_wid)
+            else:
+                mem=c.execute('''SELECT workspace_id FROM workspace_members WHERE user_id=%s
+                  ORDER BY (workspace_id=%s) DESC, (role='owner') DESC, workspace_id LIMIT 1''',
+                  (row['user_id'],DEFAULT)).fetchone()
+                wid=str(mem['workspace_id']) if mem else DEFAULT
         role_row=c.execute('SELECT role FROM workspace_members WHERE workspace_id=%s AND user_id=%s',(wid,row['user_id'])).fetchone()
     row['workspace_id']=wid
     row['role']=role_row['role'] if role_row else None
     row['scope']=AccessScope(Principal(str(row['user_id']),wid),state=request.scope.setdefault('state',{}))
     request.state.auth_session=row['token']
     return row
+
+
+def current(request:Request):
+    return _session_row(request)
+
+
+def session_for_workspace(request:Request,workspace_override):
+    return _session_row(request,workspace_override)
 def write_guard(request:Request,session=Depends(current)):
     if request.headers.get('origin')!=ORIGIN or not secrets.compare_digest(request.headers.get('x-csrf',''),session['csrf']):
         raise HTTPException(403,'CSRF validation failed')
@@ -140,6 +172,11 @@ async def invalid_request(request,error):
     is_embedding_path = request.url.path == '/api/settings/embedding'
     is_awareness_path = request.url.path == '/api/settings/awareness'
     is_voice_path = voice_route(request)
+    is_cover_path = request.url.path.startswith('/api/covers/') or (
+        request.url.path.startswith('/api/public/share/') and '/cover/' in request.url.path
+    )
+    if is_cover_path:
+        return JSONResponse({'detail':'cover_unavailable'},400)
     is_meeting_path = meeting_route(request)
     if credential_route(request) or is_agent_path or is_embedding_path or is_awareness_path or is_voice_path or is_meeting_path:
         detail = (
@@ -160,7 +197,10 @@ async def bad_value(r,e):
         r.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run','/api/agent/desktop-oauth')
         or r.url.path.startswith('/api/agent/sessions')
     )
-    safe_msg = 'Invalid authentication request' if credential_route(r) else (
+    is_cover_path = r.url.path.startswith('/api/covers/') or (
+        r.url.path.startswith('/api/public/share/') and '/cover/' in r.url.path
+    )
+    safe_msg = 'cover_unavailable' if is_cover_path else 'Invalid authentication request' if credential_route(r) else (
         'Invalid meeting request' if meeting_route(r) else (
             'Invalid voice request' if voice_route(r) else (
                 'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
@@ -300,20 +340,57 @@ def delete(nid:str,body:dict,row=Depends(write_guard)):
 
 @app.put('/api/notes/{nid}/meta')
 def update_note_meta(nid:str,body:dict,row=Depends(write_guard)):
+    if not isinstance(body,dict): raise ValueError('Invalid cover')
     scope=row['scope']
     icon=body.get('icon')
-    cover=body.get('cover')
+    raw_cover=body.get('cover')
     if icon is not None and (not isinstance(icon,str) or '\x00' in icon or len(icon)>16):
         raise ValueError('Invalid icon')
-    if cover is not None and (not isinstance(cover,str) or '\x00' in cover or len(cover)>64):
-        raise ValueError('Invalid cover')
+    cover_requested = raw_cover is not None
+    new_cover = ''
+    if cover_requested:
+        new_cover = cover_rules.strict_cover(raw_cover)
+    expected_present = 'expected_cover' in body
+    expected_cover = None
+    if expected_present:
+        expected_cover = cover_rules.legacy_cover_value(body.get('expected_cover'))
+    draft_nonce = body.get('draft_nonce') if 'draft_nonce' in body else None
+    if draft_nonce is not None:
+        if not isinstance(draft_nonce,str) or len(draft_nonce)!=36:
+            raise ValueError('Invalid cover')
+        try:
+            parsed_nonce=uuid.UUID(draft_nonce)
+        except ValueError:
+            raise ValueError('Invalid cover') from None
+        if str(parsed_nonce)!=draft_nonce:
+            raise ValueError('Invalid cover')
+    events=[]
     with mutation(scope,False) as c:
         nid=scope.require(nid,'write',c)
-        cur=c.execute('SELECT icon,cover FROM notes WHERE id=%s AND NOT deleted',(nid,)).fetchone()
+        cur=c.execute('SELECT icon,cover,workspace_id FROM notes WHERE id=%s AND NOT deleted FOR UPDATE',(nid,)).fetchone()
         if not cur: raise LookupError('Note not found')
+        if expected_present and (cur['cover'] or '') != expected_cover:
+            raise HTTPException(409,'cover_changed')
         next_icon=cur['icon'] if icon is None else icon
-        next_cover=cur['cover'] if cover is None else cover
+        if cover_requested:
+            if cover_rules.is_cover_handle(new_cover):
+                if draft_nonce is not None and (cur['cover'] or '')!='':
+                    raise HTTPException(409,'cover_changed')
+                bound,event=cover_store.promote_cover(
+                    c,scope,workspace_id=str(cur['workspace_id']),
+                    target_kind='note',target_id=nid,collection_id=None,
+                    value=new_cover,draft_nonce=draft_nonce,
+                    current_cover=(cur['cover'] or ''),
+                )
+                if event: events.append(event)
+                next_cover=bound
+            else:
+                next_cover=new_cover
+                cover_store.touch_release(c,str(cur['workspace_id']),cur['cover'] or '')
+        else:
+            next_cover=cur['cover']
         c.execute('UPDATE notes SET icon=%s,cover=%s WHERE id=%s',(next_icon,next_cover,nid))
+    cover_commands.deliver_events_safely(events)
     return {'id':nid,'icon':next_icon,'cover':next_cover}
 
 @app.post('/api/notes/{nid}/duplicate')
@@ -363,8 +440,12 @@ def duplicate_note(nid:str,body:dict,row=Depends(write_guard)):
                         continue
                 else:
                     raise HTTPException(409,'Could not choose a unique copy title')
+                copied_cover=live_source['cover'] or ''
+                if cover_rules.is_cover_handle(copied_cover):
+                    cover_store.verify_copyable(
+                        c,scope,str(live_source['workspace_id']),copied_cover,extra_note_id=nid)
                 c.execute('UPDATE notes SET icon=%s,cover=%s,restricted=%s WHERE id=%s',
-                          (live_source['icon'],live_source['cover'],live_source['restricted'],new_id))
+                          (live_source['icon'],copied_cover,live_source['restricted'],new_id))
                 c.execute("""INSERT INTO note_grants(note_id,subject_kind,subject_id)
                              SELECT %s,subject_kind,subject_id FROM note_grants WHERE note_id=%s""",(new_id,nid))
                 commit_attempted=True
@@ -393,12 +474,19 @@ def graph_view(row=Depends(current)):
 def backlinks(nid:str,row=Depends(current)):
     return read_service.backlinks(nid,row['scope'])
 @app.get('/api/search')
-def search(response:Response,q:str='',mode:str='keyword',row=Depends(current)):
-    result=read_service.search_notes(q,mode,row['scope'])
+def search(request:Request,response:Response,q:str='',mode:str='keyword',updated_after:str='',updated_before:str='',source:str='',parent_id:str='',collection_id:str='',row=Depends(current)):
+    if any(key not in {'q','mode','updated_after','updated_before','source','parent_id','collection_id'} for key in request.query_params.keys()):
+        raise HTTPException(400,'Invalid search filter')
+    try:
+        filters=read_service.parse_search_filters({key:request.query_params[key] for key in read_service.SEARCH_FILTER_KEYS if key in request.query_params})
+    except ValueError:
+        raise HTTPException(400,'Invalid search filter') from None
+    result=read_service.search_notes(q,mode,row['scope'],filters=filters)
     response.headers['X-Semantic-Available']='true' if result.semantic_available else 'false'
     return result
 
 _SEARCH_FIELDS = frozenset({'q','mode','expected_active','approval_id','model','external_query_confirmed'})
+_SEARCH_FILTER_FIELDS = frozenset(read_service.SEARCH_FILTER_KEYS)
 _SEARCH_MAX_BODY_BYTES = 8192
 _SEARCH_MODEL_RE = re.compile(r'^[A-Za-z0-9_./:-]{1,128}$')
 
@@ -435,7 +523,7 @@ def _canonical_search_uuid(value):
         return None
 
 def _parse_external_search_body(body:dict):
-    if type(body) is not dict or set(body) != _SEARCH_FIELDS:
+    if type(body) is not dict or not _SEARCH_FIELDS.issubset(body) or not set(body).issubset(_SEARCH_FIELDS | _SEARCH_FILTER_FIELDS):
         raise HTTPException(400, 'Invalid search request')
     confirmed = body['external_query_confirmed']
     if type(confirmed) is not bool:
@@ -454,9 +542,19 @@ def _parse_external_search_body(body:dict):
     model = body['model']
     if expected_active is None or approval_id is None or type(model) is not str or _SEARCH_MODEL_RE.fullmatch(model) is None:
         raise HTTPException(400, 'Invalid search request')
+    raw_filters = {}
+    for key in read_service.SEARCH_FILTER_KEYS:
+        if key in body:
+            if type(body[key]) is not str:
+                raise HTTPException(400, 'Invalid search filter')
+            raw_filters[key] = body[key]
+    try:
+        filters = read_service.parse_search_filters(raw_filters)
+    except ValueError:
+        raise HTTPException(400, 'Invalid search filter') from None
     if confirmed is not True:
         raise HTTPException(403, 'External query confirmation required')
-    return q, mode, expected_active, approval_id, model
+    return q, mode, expected_active, approval_id, model, filters
 
 def _search_workspace_ids(c, scope, wid):
     scope.member(c)
@@ -485,16 +583,18 @@ def _check_external_search_binding(state, head, expected_active, approval_id, mo
             or state.config.model != model):
         raise HTTPException(409, 'External query changed; retry')
 
-def _rank_external_search(q, mode, scope, query_vector, model_version, expected_active, policy_epoch):
+def _rank_external_search(q, mode, scope, query_vector, model_version, expected_active, policy_epoch, filters=None):
     wid = scope.principal.workspace_id
     query_text = vector(query_vector)
     q_norm = read_service._norm(q).strip()
     tokens = read_service._search_tokens(q_norm)
+    filter_suffix, filter_params = read_service._search_filter_sql(filters)
+    nfilter_suffix, nfilter_params = read_service._search_filter_sql(filters, 'n')
     with db() as c:
         ids = _search_workspace_ids(c, scope, wid)
         live_map = read_service._live_allowed_map(c, ids)
     fallback_candidates = (
-        read_service._canonical_candidates(q, ids, live=live_map)
+        read_service._canonical_candidates(q, ids, live=live_map, filters=filters)
         if mode == 'hybrid' else []
     )
     heads = {wid: expected_active} if ids else {}
@@ -507,14 +607,14 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
             raise HTTPException(409, 'External query changed; retry')
         indexed_lexical = (
             read_service._indexed_lexical_candidates(
-                q, scope, suffix, params, query_text, model_version, heads, c, live=live_map,
+                q, scope, suffix, params, query_text, model_version, heads, c, live=live_map, filters=filters,
             ) if mode == 'hybrid' else []
         )
         rows = c.execute(
             'SELECT r.*, n.title, n.workspace_id FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id '
-            "WHERE NOT n.deleted AND r.rev=n.rev AND r.model_version=%s" + suffix +
+            "WHERE NOT n.deleted AND r.rev=n.rev AND r.model_version=%s" + suffix + nfilter_suffix +
             ' ORDER BY r.embedding <=> %s::vector LIMIT 50',
-            [model_version] + params + [query_text],
+            [model_version] + params + nfilter_params + [query_text],
         ).fetchall()
         rows = [row for row in rows if live_map.get(str(row['note_id'])) == row['rev']]
         lexical_merged = {}
@@ -565,7 +665,7 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
         suffix, params = read_service.allowed_sql(final_ids)
         live = {
             str(n['id']): n['rev']
-            for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted' + suffix, params)
+            for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted' + suffix + filter_suffix, params + filter_params)
         }
     result = read_service.SearchResults()
     result.semantic_available = True
@@ -580,7 +680,7 @@ def _rank_external_search(q, mode, scope, query_vector, model_version, expected_
     result.extend(read_service._diversify(hits, 20))
     return result
 
-def _run_consented_search(q, mode, row, expected_active, approval_id, model, cancel_event=None):
+def _run_consented_search(q, mode, row, expected_active, approval_id, model, cancel_event=None, filters=None):
     scope = row['scope']
     wid = scope.principal.workspace_id
     with db() as c:
@@ -592,8 +692,9 @@ def _run_consented_search(q, mode, row, expected_active, approval_id, model, can
         policy_epoch = read_service._policy_epoch(c)
         if not read_service.generation_ready(c, ids, model_version):
             raise HTTPException(409, 'External query changed; retry')
+    filters = read_service.authorize_search_filters(scope, filters)
     if mode == 'keyword':
-        return read_service.search_notes(q, 'keyword', scope)
+        return read_service.search_notes(q, 'keyword', scope, filters=filters)
     query_vector = provider.embed_query_text(
         wid, q,
         user_id=scope.principal.user_id,
@@ -607,7 +708,7 @@ def _run_consented_search(q, mode, row, expected_active, approval_id, model, can
     if cancel_event is not None and cancel_event.is_set():
         raise SecurityError('transport')
     return _rank_external_search(
-        q, mode, scope, query_vector, model_version, expected_active, policy_epoch,
+        q, mode, scope, query_vector, model_version, expected_active, policy_epoch, filters=filters,
     )
 
 @app.post('/api/search')
@@ -616,7 +717,7 @@ async def search_external(request:Request,row=Depends(write_guard)):
         raise HTTPException(403, 'External query unavailable')
     try:
         body = await _read_search_json(request)
-        q, mode, expected_active, approval_id, model = _parse_external_search_body(body)
+        q, mode, expected_active, approval_id, model, filters = _parse_external_search_body(body)
     except HTTPException:
         raise
     except Exception:
@@ -624,7 +725,7 @@ async def search_external(request:Request,row=Depends(write_guard)):
     cancel_event = threading.Event()
     try:
         result = await asyncio.to_thread(
-            _run_consented_search, q, mode, row, expected_active, approval_id, model, cancel_event,
+            _run_consented_search, q, mode, row, expected_active, approval_id, model, cancel_event, filters=filters,
         )
     except asyncio.CancelledError:
         cancel_event.set()
@@ -945,11 +1046,15 @@ agent_api.register_agent_api(app,current,write_guard)
 agent_actions.register_agent_actions(app,current,write_guard)
 from . import chat_api
 chat_api.register_chat_api(app,current,write_guard)
-databases_api.register_databases_api(app,current,write_guard)
+collections_api.register_collections_api(app,current,write_guard)
+properties_api.register_properties_api(app,current,write_guard)
+note_templates_api.register_note_templates_api(app,current,write_guard)
+covers_api.register_covers_api(app,current,write_guard,workspace_current=session_for_workspace)
 embedding_api.register_embedding_api(app,current,write_guard)
 voice_api.register_voice_api(app,current,write_guard)
 meetings_api.register_meetings_api(app,current,write_guard)
 awareness_api.register_awareness_api(app,current,write_guard,registry=awareness_runtime.registry)
+saved_searches_api.register_saved_searches_api(app,current,write_guard)
 from .trash_api import register_trash_api
 register_trash_api(app,current,write_guard)
 from .version_api import register_version_api

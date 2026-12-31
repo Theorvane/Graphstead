@@ -53,7 +53,7 @@ export const OPTION_COLORS = [
   "pink",
   "orange",
 ] as const;
-/** Must match .db-pill in app/static/workspace-patterns.css. */
+/** Must match .property-option in app/static/workspace-patterns.css. */
 export const optionInk = (name: string) =>
   `color-mix(in srgb, var(--opt-${name}) 54%, var(--tv-fg))`;
 export const optionFill = (name: string) =>

@@ -834,36 +834,72 @@ class PolicyLockLifetimePostgresTests(fixture._KnowledgeDatabaseFixture):
             self.assertEqual(row['object_key'], uploaded_keys[0])
 
     def test_real_pg_open_page_upload_does_not_hold_policy_lock(self):
-        from app import databases_api
+        from app import collection_writes
         did, rid = str(uuid.uuid4()), str(uuid.uuid4())
         with self.db() as c:
             c.execute(
-                "INSERT INTO workspace_databases(id,workspace_id,name,default_view) VALUES(%s,%s,'Open Page DB','table')",
+                "INSERT INTO collections(id,workspace_id,name,fallback_view_kind) VALUES(%s,%s,'Open Page DB','table')",
                 (did, DEFAULT),
             )
             c.execute(
-                """INSERT INTO database_rows(id,database_id,workspace_id,title,values,position)
+                """INSERT INTO collection_items(id,collection_id,workspace_id,title,values,position)
                    VALUES(%s,%s,%s,'Row Page','{}'::jsonb,0)""",
                 (rid, did, DEFAULT),
             )
         routes = {r.name: r.endpoint for r in self.main.app.routes if hasattr(r, 'endpoint')}
-        with patch.object(databases_api, 'db', self.db):
+        with patch.object(collection_writes, 'db', self.db):
             result = self._assert_policy_lock_free_during_stalled_upload(
-                lambda: routes['open_or_create_row_page'](
-                    did, rid, {'expected_rev': 1, 'expected_db_rev': 1}, {'scope': self.scope}
+                lambda: routes['open_document'](
+                    did, rid, {'expected_item_rev': 1, 'expected_collection_rev': 1}, {'scope': self.scope}
                 )
             )
         self.assertIn('note_id', result)
         with self.db() as c:
-            row = c.execute('SELECT note_id, rev FROM database_rows WHERE id=%s', (rid,)).fetchone()
+            row = c.execute('SELECT note_id, rev FROM collection_items WHERE id=%s', (rid,)).fetchone()
             self.assertEqual(str(row['note_id']), result['note_id'])
             self.assertEqual(int(row['rev']), 2)
-            db_row = c.execute('SELECT content_rev FROM workspace_databases WHERE id=%s', (did,)).fetchone()
+            db_row = c.execute('SELECT content_rev FROM collections WHERE id=%s', (did,)).fetchone()
             self.assertEqual(int(db_row['content_rev']), 2)
             note = c.execute('SELECT id FROM notes WHERE id=%s AND NOT deleted', (result['note_id'],)).fetchone()
             self.assertIsNotNone(note)
             job = c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (result['note_id'],)).fetchone()
             self.assertEqual(int(job['wanted']), 1)
+
+    def test_real_pg_update_row_linked_rename_does_not_hold_policy_lock_during_upload(self):
+        from app import collection_writes
+        did, rid, nid = str(uuid.uuid4()), str(uuid.uuid4()), str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                "INSERT INTO notes(id,workspace_id,title,body,icon,cover) VALUES(%s,%s,'Row title','body bytes','','')",
+                (nid, DEFAULT),
+            )
+            c.execute(
+                "INSERT INTO collections(id,workspace_id,name,fallback_view_kind) VALUES(%s,%s,'Rename DB','table')",
+                (did, DEFAULT),
+            )
+            c.execute(
+                """INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,values,position)
+                   VALUES(%s,%s,%s,%s,'Row title','{}'::jsonb,0)""",
+                (rid, did, DEFAULT, nid),
+            )
+        routes = {r.name: r.endpoint for r in self.main.app.routes if hasattr(r, 'endpoint')}
+        with patch.object(collection_writes, 'db', self.db):
+            result = self._assert_policy_lock_free_during_stalled_upload(
+                lambda: routes['update_item'](
+                    did, rid,
+                    {'title': 'Renamed Row', 'expected_item_rev': 1, 'expected_collection_rev': 1,
+                     'expected_content_rev': 1, 'expected_note_rev': 1},
+                    {'scope': self.scope},
+                )
+            )
+        self.assertEqual(result['item']['title'], 'Renamed Row')
+        with self.db() as c:
+            note = c.execute('SELECT title, body, rev FROM notes WHERE id=%s', (nid,)).fetchone()
+            self.assertEqual((note['title'], note['body'], int(note['rev'])), ('Renamed Row', 'body bytes', 2))
+            row = c.execute('SELECT title, rev FROM collection_items WHERE id=%s', (rid,)).fetchone()
+            self.assertEqual((row['title'], int(row['rev'])), ('Renamed Row', 2))
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM versions WHERE note_id=%s', (nid,)).fetchone()['n'], 1)
+            self.assertEqual(c.execute('SELECT wanted FROM jobs WHERE note_id=%s', (nid,)).fetchone()['wanted'], 2)
 
     def test_real_pg_idle_in_transaction_session_timeout_applied(self):
         timeout_ms = storage.idle_in_tx_timeout_ms()
@@ -895,7 +931,7 @@ class ProposalPolicyLockPostgresTests(fixture._KnowledgeDatabaseFixture):
         from cryptography.fernet import Fernet
         from fastapi import Request
         from fastapi.testclient import TestClient
-        from app import agent_actions, agent_api, agent_tools, chat_api, databases_api
+        from app import agent_actions, agent_api, agent_tools, chat_api, collection_writes, collections_api, properties_api
         self.json = json
         self.uuid4 = uuid4
         with patch.dict(os.environ, ORIGIN='https://example.invalid'):
@@ -903,7 +939,7 @@ class ProposalPolicyLockPostgresTests(fixture._KnowledgeDatabaseFixture):
         self.main_mod = main_mod
         self.patches.enter_context(patch.dict(os.environ, CHAT_OUTBOX_KEY=Fernet.generate_key().decode()))
         self.patches.enter_context(patch.dict(os.environ, AGENT_ENCRYPTION_KEY=Fernet.generate_key().decode()))
-        for module in (agent_actions, agent_api, agent_tools, chat_api, databases_api, main_mod, workspace_api):
+        for module in (agent_actions, agent_api, agent_tools, chat_api, collection_writes, collections_api, properties_api, main_mod, workspace_api):
             self.patches.enter_context(patch.object(module, 'db', self.db))
         self.patches.enter_context(patch.object(access, 'db', lambda: self.db().connection))
         self.patches.enter_context(patch.object(agent_api, '_discover_catalog', return_value=[
@@ -1013,6 +1049,69 @@ class ProposalPolicyLockPostgresTests(fixture._KnowledgeDatabaseFixture):
             row = c.execute('SELECT rev,body FROM notes WHERE id=%s', (self.target_id,)).fetchone()
             self.assertEqual(int(row['rev']), 2)
             self.assertEqual(row['body'], 'lock free body')
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1' and os.getenv('GRAPHSTEAD_TEST_REDIS') == '1', 'requires PostgreSQL and Redis')
+    def test_template_apply_proposal_upload_does_not_hold_policy_lock(self):
+        tid = str(self.uuid4())
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO note_templates(workspace_id,id,name,title_pattern,body,
+                                              icon,cover,properties,created_by)
+                   VALUES(%s,%s,'Lock Template','{{title}}','lock body','','','{}'::jsonb,%s)""",
+                (DEFAULT, tid, OWNER),
+            )
+        sid, ref, token = self._propose('create_page_from_template', dict(
+            template_id=tid, expected_rev=1, parent_id=None,
+            title='Lock Page', timezone='UTC',
+        ))
+        started = threading.Event()
+        release = threading.Event()
+        objects = self.objects
+
+        class StalledS3:
+            def put_object(inner, **kw):
+                started.set()
+                if not release.wait(10):
+                    raise AssertionError('upload release timeout')
+                objects[kw['Key']] = kw['Body']
+
+            def delete_object(inner, **kw):
+                objects.pop(kw['Key'], None)
+
+        result = []
+        errors = []
+
+        def approve():
+            try:
+                result.append(self.client.post(f'{self.base}/{sid}/proposals/{ref["proposal_id"]}', json={
+                    'decision': 'approve', 'turn_id': ref['turn_id'], 'review_token': token,
+                }))
+            except BaseException as exc:
+                errors.append(exc)
+
+        with patch.object(store, 's3', return_value=StalledS3()):
+            thread = threading.Thread(target=approve)
+            thread.start()
+            try:
+                self.assertTrue(started.wait(5), 'approval never reached S3 PUT')
+                self._assert_lock_free()
+            finally:
+                release.set()
+                thread.join(10)
+        self.assertFalse(errors, errors)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].status_code, 200, result[0].text)
+        with self.db() as c:
+            note = c.execute(
+                "SELECT title,body FROM notes WHERE workspace_id=%s AND title='Lock Page'", (DEFAULT,)
+            ).fetchone()
+            self.assertIsNotNone(note)
+            self.assertEqual(note['body'], 'lock body')
+            req = c.execute(
+                'SELECT result_id FROM note_template_requests WHERE request_id=%s',
+                (ref['proposal_id'],),
+            ).fetchone()
+            self.assertIsNotNone(req)
 
     def test_proposal_conflict_cleanup_does_not_hold_policy_lock(self):
         sid, ref, token = self._propose('update_page', dict(

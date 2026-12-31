@@ -2,44 +2,13 @@ import { ContentIcon, iconNames } from "./content-icon";
 import React from "react";
 import { useTranslation } from "react-i18next";
 import * as Menu from "@radix-ui/react-dropdown-menu";
+import type { CoverCredit, CoverMediaPaths } from "../contracts/covers";
+import { coverKind } from "../domain/cover";
+import { CoverCredit as CoverCreditView } from "./cover-credit";
+import { CoverVisual, coverStyle } from "./cover-visual";
 
-export const COVER_PRESETS: { id: string; bg: string }[] = [
-  {
-    id: "gradient-slate",
-    bg: "linear-gradient(135deg, var(--tv-obsidian-950) 0%, var(--tv-info) 100%)",
-  },
-  {
-    id: "gradient-dawn",
-    bg: "linear-gradient(135deg, var(--tv-warning) 0%, var(--tv-danger) 100%)",
-  },
-  {
-    id: "gradient-ocean",
-    bg: "linear-gradient(135deg, var(--tv-info) 0%, var(--tv-accent) 100%)",
-  },
-  {
-    id: "gradient-forest",
-    bg: "linear-gradient(135deg, var(--tv-success) 0%, var(--tv-obsidian-950) 100%)",
-  },
-  {
-    id: "gradient-lavender",
-    bg: "linear-gradient(135deg, var(--tv-accent) 0%, var(--tv-info) 100%)",
-  },
-  {
-    id: "gradient-mist",
-    bg: "linear-gradient(135deg, var(--tv-border) 0%, var(--tv-obsidian-950) 100%)",
-  },
-  {
-    id: "gradient-aurora",
-    bg: "linear-gradient(135deg, var(--tv-success) 0%, var(--tv-info) 50%, var(--tv-accent) 100%)",
-  },
-  { id: "solid-sand", bg: "color-mix(in srgb, var(--tv-warning) 35%, var(--tv-surface))" },
-  { id: "solid-blue", bg: "var(--tv-info)" },
-  { id: "solid-moss", bg: "var(--tv-success)" },
-  {
-    id: "solid-plum",
-    bg: "color-mix(in srgb, var(--tv-accent) 55%, var(--tv-obsidian-950))",
-  },
-];
+export { COVER_PRESETS } from "../domain/cover";
+export { coverStyle };
 
 export const EMOJI_PRESETS = [
   "📄",
@@ -68,52 +37,61 @@ export const EMOJI_PRESETS = [
   "🤖",
 ];
 
-export function coverStyle(cover?: string): React.CSSProperties | undefined {
-  if (!cover) return undefined;
-  const preset = COVER_PRESETS.find((c) => c.id === cover);
-  return preset ? { background: preset.bg } : undefined;
+export interface ResolvedPageCover {
+  cover: string;
+  credit?: CoverCredit | null;
+  media?: Partial<CoverMediaPaths> | null;
+  width?: number;
+  height?: number;
 }
 
 export function PageCoverBanner({
   cover,
   canEdit,
-  onChangeCover,
+  resolved,
+  onOpenPicker,
+  onRemoveCover,
 }: {
   cover?: string;
   canEdit: boolean;
-  onChangeCover: (cover: string) => void;
+  resolved?: ResolvedPageCover | null;
+  onOpenPicker?: () => void;
+  onRemoveCover?: () => void;
 }) {
   const { t } = useTranslation();
-  const style = coverStyle(cover);
-  if (!style) return null;
+  const kind = coverKind(cover);
+  if (kind === "none") return null;
+  const matching = resolved && cover && resolved.cover === cover ? resolved : null;
+  const mediaPath =
+    kind === "photo" ? (matching?.media?.banner ?? matching?.media?.card ?? null) : null;
 
   return (
-    <div className="notion-cover" style={style}>
+    <div className={"notion-cover notion-cover-" + kind} data-cover-kind={kind}>
+      <CoverVisual
+        cover={cover}
+        mediaPath={mediaPath}
+        size="banner"
+        eager
+        width={matching?.width}
+        height={matching?.height}
+      />
+      {matching?.credit && (
+        <div className="notion-cover-credit">
+          <CoverCreditView credit={matching.credit} variant="overlay" />
+        </div>
+      )}
       {canEdit && (
         <div className="notion-cover-actions">
-          <Menu.Root>
-            <Menu.Trigger className="notion-cover-btn">{t("notion.changeCover")}</Menu.Trigger>
-            <Menu.Portal>
-              <Menu.Content className="pop cover-picker" align="end" sideOffset={6}>
-                <Menu.Label className="lab">{t("notion.chooseCover")}</Menu.Label>
-                <div className="cover-grid">
-                  {COVER_PRESETS.map((preset) => (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={"cover-swatch" + (cover === preset.id ? " active" : "")}
-                      style={{ background: preset.bg }}
-                      aria-label={preset.id}
-                      onClick={() => onChangeCover(preset.id)}
-                    />
-                  ))}
-                </div>
-              </Menu.Content>
-            </Menu.Portal>
-          </Menu.Root>
-          <button type="button" className="notion-cover-btn" onClick={() => onChangeCover("")}>
-            {t("notion.removeCover")}
-          </button>
+          {onOpenPicker && (
+            <button type="button" className="notion-cover-btn" onClick={onOpenPicker}>
+              {t("notion.changeCover")}
+            </button>
+          )}
+          {onRemoveCover && (
+            <button type="button" className="notion-cover-btn" onClick={onRemoveCover}>
+              {t("notion.removeCover")}
+            </button>
+          )}
         </div>
       )}
     </div>
