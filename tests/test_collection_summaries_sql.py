@@ -567,6 +567,90 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
         self.assertEqual(values[('other_amount', 'avg')]['value'], '2.5')
         self.assertEqual(values[('other_amount', 'populated_count')]['value'], 1)
 
+    def test_saved_view_summary_preferences_persist_in_view_jsonb_and_rewrite(self):
+        props = [
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                {'value': 'A', 'color': 'gray'}, {'value': 'B', 'color': 'blue'}]},
+            {'id': 'amount', 'name': 'Amount', 'type': 'number'},
+            {'id': 'score', 'name': 'Score', 'type': 'number'},
+        ]
+        db = self.create_db('Saved summary prefs', props)
+        did = db['id']
+        self.add_row(did, 'A row', {'status': 'A', 'amount': 2, 'score': 3})
+        view = {
+            'id': 'saved-summary-view', 'name': 'Saved summary', 'kind': 'table',
+            'visible_properties': ['status', 'amount', 'score'], 'widths': {},
+            'filters': [], 'filter_match': 'and', 'sorts': [],
+            'group_by': 'status', 'date_property_id': None,
+            'summaries': [
+                {'property_id': 'amount', 'op': 'sum'},
+                {'property_id': 'score', 'op': 'none'},
+                {'property_id': 'score', 'op': 'avg'},
+            ],
+        }
+        saved = self.update_collection(did, {
+            'views': [view], 'default_view_id': 'saved-summary-view',
+            'expected_collection_rev': int(self.db_meta(did)['rev']),
+        }, self.owner)
+        self.assertEqual(saved['rev'], 2)
+        self.assertEqual(saved['views'][0]['summaries'], [
+            {'property_id': 'amount', 'op': 'sum'},
+            {'property_id': 'score', 'op': 'avg'},
+        ])
+        with self.db() as c:
+            stored = c.execute(
+                'SELECT views FROM collections WHERE id=%s', (did,)
+            ).fetchone()['views']
+        self.assertEqual(stored[0]['summaries'], [
+            {'property_id': 'amount', 'op': 'sum'},
+            {'property_id': 'score', 'op': 'avg'},
+        ])
+        loaded = self.routes['get_collection'](did, self.viewer)
+        self.assertEqual(loaded['collection']['views'][0]['summaries'], [
+            {'property_id': 'amount', 'op': 'sum'},
+            {'property_id': 'score', 'op': 'avg'},
+        ])
+        # Querying by saved view id honors the request summaries contract.
+        result = self.query_collection(did, {
+            'view_id': 'saved-summary-view',
+            'summaries': saved['views'][0]['summaries'],
+        }, self.viewer)
+        filtered = _summary_map(result['summaries']['filtered'])
+        self.assertEqual(filtered[('amount', 'sum')]['value'], '2')
+
+        # Invalid saved summary configs are rejected without any write.
+        bad_summaries = (
+            [{'property_id': 'status', 'op': 'sum'}],
+            [{'property_id': 'missing', 'op': 'sum'}],
+            [{'property_id': 'amount', 'op': 'SUM'}],
+            [{'property_id': 'amount', 'op': 'sum'}, {'property_id': 'amount', 'op': 'avg'}],
+            [{'property_id': 'amount', 'op': 'sum', 'formula': 'amount'}],
+        )
+        for bad in bad_summaries:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.update_collection(did, {
+                    'views': [dict(view, summaries=bad)],
+                    'expected_collection_rev': int(self.db_meta(did)['rev']),
+                }, self.owner)
+        with self.db() as c:
+            unchanged = c.execute(
+                'SELECT rev, views FROM collections WHERE id=%s', (did,)
+            ).fetchone()
+        self.assertEqual(int(unchanged['rev']), 2)
+        self.assertEqual(unchanged['views'][0]['summaries'], [
+            {'property_id': 'amount', 'op': 'sum'},
+            {'property_id': 'score', 'op': 'avg'},
+        ])
+
+        # Removing a numeric property rewrites away its saved summary preference.
+        cleaned = self.update_collection(did, {
+            'properties': [p for p in props if p['id'] != 'amount'],
+            'expected_collection_rev': int(self.db_meta(did)['rev']),
+        }, self.owner)
+        self.assertEqual(cleaned['views'][0]['summaries'], [
+            {'property_id': 'score', 'op': 'avg'},
+        ])
+
     def test_http_query_summaries_exact_decimal_strings_filtered_and_grouped(self):
         if not shutil.which('node'):
             self.skipTest('node is required for JSON.parse regression check')
@@ -679,6 +763,19 @@ process.stdout.write('ok');
                         self.assertEqual(bad.json(), {'detail': 'Invalid summary operation'})
                         self.assertEqual(bad.headers.get('cache-control'), 'no-store')
                         self.assertNotIn('sum(values)', bad.text)
+                        bad_view = client.put(f'/api/collections/{did}', json={
+                            'expected_collection_rev': int(meta['rev']),
+                            'views': [{
+                                'id': 'saved', 'name': 'Saved', 'kind': 'table',
+                                'visible_properties': ['status', 'amount'], 'widths': {},
+                                'filters': [], 'filter_match': 'and', 'sorts': [],
+                                'group_by': None, 'date_property_id': None,
+                                'summaries': [{'property_id': 'status', 'op': 'sum'}],
+                            }],
+                        })
+                        self.assertEqual(bad_view.status_code, 400)
+                        self.assertEqual(
+                            bad_view.json(), {'detail': 'Summary property must be numeric'})
             finally:
                 client.close()
 

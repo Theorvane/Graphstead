@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
   Collection,
+  CollectionSummarySelection,
   CollectionView,
   CollectionsPort,
   FilterClause,
@@ -16,6 +17,25 @@ import {
   sanitizeViewForProperties,
 } from "../../domain/collection-views";
 import { translateCollectionError } from "../properties/use-catalog-draft";
+import { viewSummarySpecs, withSummaryOp } from "./collection-summary-format";
+
+function cloneViewWithSummaries(view: CollectionView): CollectionView {
+  return { ...cloneView(view), summaries: viewSummarySpecs(view) };
+}
+
+function sanitizeViewWithSummaries(
+  view: CollectionView,
+  properties: Collection["properties"],
+): CollectionView {
+  const clean = sanitizeViewForProperties(view, properties);
+  const numeric = new Set(
+    properties.filter((prop) => prop.type === "number").map((prop) => prop.id),
+  );
+  return {
+    ...clean,
+    summaries: viewSummarySpecs(view).filter((spec) => numeric.has(spec.property_id)),
+  };
+}
 
 export function useViewDraft({
   collection,
@@ -37,7 +57,9 @@ export function useViewDraft({
   const { t } = useTranslation();
   const tRef = useRef(t);
   tRef.current = t;
-  const [views, setViews] = useState<CollectionView[]>(() => collection.views.map(cloneView));
+  const [views, setViews] = useState<CollectionView[]>(() =>
+    collection.views.map(cloneViewWithSummaries),
+  );
   const viewsRef = useRef(views);
   viewsRef.current = views;
   const [activeViewId, setActiveViewId] = useState<string>(() => {
@@ -67,7 +89,7 @@ export function useViewDraft({
     const key = `${collection.id}:${collection.rev}:${collection.content_rev}:${JSON.stringify(collection.views)}:${collection.default_view_id}`;
     if (lastCollectionKeyRef.current === key) return;
     lastCollectionKeyRef.current = key;
-    setViews(collection.views.map(cloneView));
+    setViews(collection.views.map(cloneViewWithSummaries));
     setActiveViewId((prev) => {
       if (collection.views.some((v) => v.id === prev)) return prev;
       if (initialViewId && collection.views.some((v) => v.id === initialViewId))
@@ -112,7 +134,7 @@ export function useViewDraft({
   }
 
   function sanitizeAll(source: CollectionView[]): CollectionView[] {
-    return source.map((view) => sanitizeViewForProperties(view, collectionRef.current.properties));
+    return source.map((view) => sanitizeViewWithSummaries(view, collectionRef.current.properties));
   }
 
   async function persistViews(
@@ -126,6 +148,10 @@ export function useViewDraft({
       return { ok: false, idMap: {} };
     }
     const materialized = materializeViews(clean, nextDefaultId);
+    const persistedViews = materialized.views.map((view, index) => ({
+      ...view,
+      summaries: viewSummarySpecs(clean[index] ?? view),
+    }));
     let defaultId = materialized.defaultViewId;
     if (!defaultId || !materialized.views.some((v) => v.id === defaultId)) {
       defaultId =
@@ -145,13 +171,13 @@ export function useViewDraft({
       const updated = await collectionsClient.update(collectionRef.current.id, {
         expected_collection_rev: base.rev,
         expected_content_rev: base.content_rev,
-        views: materialized.views,
+        views: persistedViews,
         default_view_id: defaultId,
         lang,
       });
       baseRevRef.current = null;
       setDirty(false);
-      setViews(updated.views.map(cloneView));
+      setViews(updated.views.map(cloneViewWithSummaries));
       const wantedActive = activeAfter ?? activeIdRef.current;
       const mapped = materialized.idMap[wantedActive] ?? wantedActive;
       const fallbackActive = updated.views.some((v) => v.id === mapped)
@@ -183,7 +209,7 @@ export function useViewDraft({
     baseRevRef.current = null;
     setDirty(false);
     setViewError(null);
-    setViews(collectionRef.current.views.map(cloneView));
+    setViews(collectionRef.current.views.map(cloneViewWithSummaries));
     setActiveViewId((prev) =>
       collectionRef.current.views.some((v) => v.id === prev)
         ? prev
@@ -213,7 +239,7 @@ export function useViewDraft({
     const existing = new Set(viewsRef.current.map((v) => v.id));
     const id = freshViewId(source.kind, existing);
     const copy: CollectionView = {
-      ...cloneView(source),
+      ...cloneViewWithSummaries(source),
       id,
       name: `${source.name} ${tRef.current("collections.copySuffix")}`,
     };
@@ -360,6 +386,9 @@ export function useViewDraft({
     const clamped = clampColumnWidth(propId, width);
     updateActiveView((view) => ({ ...view, widths: { ...view.widths, [propId]: clamped } }));
   }
+  function setPropertySummary(propId: string, op: CollectionSummarySelection) {
+    updateActiveView((view) => withSummaryOp(view, propId, op));
+  }
 
   return {
     views,
@@ -393,5 +422,6 @@ export function useViewDraft({
     toggleVisibleProp,
     reorderVisibleProp,
     setColumnWidth,
+    setPropertySummary,
   };
 }

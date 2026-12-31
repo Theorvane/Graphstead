@@ -4,6 +4,7 @@ import type {
   Collection,
   CollectionGroupTotal,
   CollectionItem,
+  CollectionQuerySummaries,
   CollectionView,
 } from "../../../contracts/collections";
 import type { CollectionField, PropertyOptionColor } from "../../../contracts/properties";
@@ -13,6 +14,9 @@ import { PropertyValue } from "../../properties/property-value";
 import { ItemMenu } from "../item-menu";
 import type { MutationResult } from "../use-item-edits";
 import { BoardLane } from "./board-lane";
+import { summaryCopy, summaryOpLabel } from "../collection-summary-copy";
+import { findSummaryEntry, viewSummarySpecs } from "../collection-summary-format";
+import { SummaryValue } from "../collection-summary-controls";
 
 export const BOARD_DRAG_TYPE = "application/x-graphstead-collection-item";
 
@@ -54,6 +58,8 @@ export function BoardView({
   onDeleteItem,
   onMoveCardToLane,
   onQuickAdd,
+  summaries,
+  lang,
 }: {
   collection: Collection;
   fields: CollectionField[];
@@ -69,8 +75,12 @@ export function BoardView({
   onDeleteItem: (item: CollectionItem) => void;
   onMoveCardToLane: (item: CollectionItem, key: string | boolean | null) => void;
   onQuickAdd: (values: Record<string, unknown>, title: string) => Promise<MutationResult>;
+  summaries: CollectionQuerySummaries | null;
+  lang: "ko" | "en";
 }) {
   const { t } = useTranslation();
+  const copy = summaryCopy(lang);
+  const summarySpecs = viewSummarySpecs(view);
   const [dragOver, setDragOver] = useState<string | null>(null);
 
   const columns = useMemo<BoardColumn[]>(() => {
@@ -164,6 +174,7 @@ export function BoardView({
 
   const cardFields = fields.filter((field) => field.id !== groupProp.id);
   const checkbox = groupProp.type === "checkbox";
+  const summaryGroups = summaries?.groups ?? [];
 
   return (
     <div className="col-board" data-board-group={groupProp.id}>
@@ -197,6 +208,53 @@ export function BoardView({
             if (column.key !== null && !column.unknown) values[groupProp.id] = column.key;
             return onQuickAdd(values, title);
           }}
+          summaryFooter={
+            summaries && !column.unknown && summarySpecs.length > 0
+              ? (() => {
+                  const group = summaryGroups.find((entry) => entry.key === column.key);
+                  return (
+                    <div className="col-board-summaries" data-board-summaries={column.laneKey}>
+                      {summarySpecs.map((spec) => {
+                        const field = collection.properties.find(
+                          (prop) => prop.id === spec.property_id && prop.type === "number",
+                        );
+                        if (!field) return null;
+                        return (
+                          <div
+                            key={spec.property_id}
+                            className="col-board-summary-row"
+                            data-summary-column={field.id}
+                          >
+                            <span className="col-board-summary-label">
+                              <span className="col-summary-scope" data-summary-scope="group">
+                                {copy.scopeGroup}
+                              </span>{" "}
+                              {field.name} · {summaryOpLabel(copy, spec.op)}
+                            </span>
+                            <SummaryValue
+                              field={field}
+                              entry={
+                                group
+                                  ? findSummaryEntry(group.summaries, spec.property_id, spec.op)
+                                  : {
+                                      property_id: spec.property_id,
+                                      op: spec.op,
+                                      value: spec.op === "populated_count" ? 0 : null,
+                                      populated_count: 0,
+                                    }
+                              }
+                              op={spec.op}
+                              scope="group"
+                              copy={copy}
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  );
+                })()
+              : null
+          }
         >
           {column.items.map((item) => {
             const shown = cardFields

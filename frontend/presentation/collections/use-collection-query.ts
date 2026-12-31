@@ -4,7 +4,9 @@ import type {
   Collection,
   CollectionItem,
   CollectionQueryResponse,
+  CollectionQuerySummaries,
   CollectionsPort,
+  CollectionSummaryPreference,
   FilterClause,
   SortSpec,
 } from "../../contracts/collections";
@@ -18,6 +20,7 @@ export interface CollectionQueryConfig {
   filterMatch: "and" | "or";
   sorts: SortSpec[];
   groupBy: string | null;
+  summaries: CollectionSummaryPreference[];
   datePropertyId: string | null;
   page: number;
   undatedPage: number;
@@ -51,6 +54,7 @@ export function useCollectionQuery({
   const tRef = useRef(t);
   tRef.current = t;
   const [queryResult, setQueryResult] = useState<CollectionQueryResponse | null>(null);
+  const [resultKey, setResultKey] = useState<string | null>(null);
   const [undatedItems, setUndatedItems] = useState<CollectionItem[]>([]);
   const [undatedHasMore, setUndatedHasMore] = useState(false);
   const [queryState, setQueryState] = useState<"loading" | "ready" | "error">("loading");
@@ -67,6 +71,7 @@ export function useCollectionQuery({
 
   useEffect(() => {
     setQueryResult(null);
+    setResultKey(null);
     setUndatedItems([]);
     setUndatedHasMore(false);
     setQueryState("loading");
@@ -76,11 +81,30 @@ export function useCollectionQuery({
   const collectionId = collection?.id ?? "";
   const collectionRev = collection?.rev ?? 0;
   const collectionContentRev = collection?.content_rev ?? 0;
+  const summarySpecs = config.summaries;
+  const resultKeyForConfig = JSON.stringify({
+    collectionId,
+    viewId: config.viewId,
+    kind: config.kind,
+    filters: config.filters,
+    filterMatch: config.filterMatch,
+    sorts: config.sorts,
+    groupBy: config.groupBy,
+    summaries: summarySpecs,
+    datePropertyId: config.datePropertyId,
+    page: config.page,
+    searchQ: config.searchQ,
+    lang: config.lang,
+    calYear: config.calYear,
+    calMonth: config.calMonth,
+    nonce: config.nonce,
+  });
 
   useEffect(() => {
     if (!collectionId || !collection) return;
     const controller = new AbortController();
     const seq = ++seqRef.current;
+    setResultKey(null);
     setQueryState("loading");
     setQueryError("");
     const limit =
@@ -107,7 +131,7 @@ export function useCollectionQuery({
       filters: config.filters,
       filterMatch: config.filterMatch,
       sorts: config.sorts,
-      groupBy: config.kind === "board" ? config.groupBy : undefined,
+      groupBy: config.groupBy !== null || config.kind === "board" ? config.groupBy : undefined,
       datePropertyId: isCalendar ? config.datePropertyId : undefined,
       dateFrom: isCalendar ? monthFrom : undefined,
       dateTo: isCalendar ? monthTo : undefined,
@@ -116,12 +140,19 @@ export function useCollectionQuery({
       lang: config.lang,
       ...tokens,
     });
+    if (summarySpecs.length > 0) {
+      mainPayload.summaries = summarySpecs.map((spec) => ({
+        property_id: spec.property_id,
+        op: spec.op,
+      }));
+    }
     collectionsClient
       .query(collectionId, mainPayload, controller.signal)
       .then((res) => {
         if (controller.signal.aborted || seq !== seqRef.current) return;
         onAppliedRef.current?.(res);
         setQueryResult(res);
+        setResultKey(resultKeyForConfig);
         setQueryState("ready");
         onItemsRef.current(res.items, false);
         if (
@@ -139,6 +170,7 @@ export function useCollectionQuery({
         if ((error as { name?: string })?.name === "AbortError") return;
         const message = translateCollectionError(error, (key) => tRef.current(key as never));
         setQueryError(message);
+        setResultKey(null);
         setQueryState("error");
         const status =
           error && typeof error === "object" && "status" in error
@@ -190,6 +222,7 @@ export function useCollectionQuery({
     config.filterMatch,
     JSON.stringify(config.sorts),
     config.groupBy,
+    JSON.stringify(config.summaries),
     config.datePropertyId,
     config.page,
     config.undatedPage,
@@ -200,14 +233,19 @@ export function useCollectionQuery({
     config.nonce,
   ]);
 
+  const summaries: CollectionQuerySummaries | null =
+    resultKey === resultKeyForConfig && queryResult?.summaries ? queryResult.summaries : null;
+
   return {
     queryResult,
+    summaries,
     undatedItems,
     undatedHasMore,
     queryState,
     queryError,
     resetQuery: () => {
       setQueryResult(null);
+      setResultKey(null);
       setQueryState("loading");
     },
   };

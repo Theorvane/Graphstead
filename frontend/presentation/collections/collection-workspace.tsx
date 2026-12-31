@@ -47,6 +47,8 @@ import { useItemEdits, type ItemPreconditions } from "./use-item-edits";
 import { useViewDraft } from "./use-view-draft";
 import { ViewTabs } from "./view-tabs";
 import { ViewTools } from "./view-tools";
+import { CollectionSummarySheet } from "./collection-summary-controls";
+import { viewSummarySpecs } from "./collection-summary-format";
 import { BoardView } from "./views/board-view";
 import { CalendarView } from "./views/calendar-view";
 import { GalleryView } from "./views/gallery-view";
@@ -214,6 +216,7 @@ export function CollectionWorkspace({
   const [viewDialogError, setViewDialogError] = useState<string | null>(null);
   const [headerMessage, setHeaderMessage] = useState<string | undefined>(undefined);
   const [toolPanelOpen, setToolPanelOpen] = useState(false);
+  const [summarySheetOpen, setSummarySheetOpen] = useState(false);
   const [createdHidden, setCreatedHidden] = useState<{ id: string; title: string } | null>(null);
   const [resolvedCovers, setResolvedCovers] = useState<Map<string, CoverResolveEntry>>(
     () => new Map(),
@@ -260,6 +263,14 @@ export function CollectionWorkspace({
       null
     );
   }, [activeKind, activeView?.group_by, boardCandidates]);
+  const summaryGroupProp = useMemo(() => {
+    if (activeKind === "board") return boardGroupProp;
+    if (!activeView?.group_by) return null;
+    return boardCandidates.find((p) => p.id === activeView.group_by) ?? null;
+  }, [activeKind, activeView?.group_by, boardGroupProp, boardCandidates]);
+  const summarySpecs = useMemo(() => viewSummarySpecs(activeView), [activeView]);
+  const queryGroupBy =
+    activeKind === "board" ? (boardGroupProp?.id ?? null) : (summaryGroupProp?.id ?? null);
   const calendarDateProp = useMemo(() => {
     if (activeKind !== "calendar") return null;
     return (
@@ -291,7 +302,8 @@ export function CollectionWorkspace({
       filters: completeFilters,
       filterMatch,
       sorts: existingSorts,
-      groupBy: activeKind === "board" ? (boardGroupProp?.id ?? null) : null,
+      groupBy: queryGroupBy,
+      summaries: summarySpecs,
       datePropertyId: activeKind === "calendar" ? (calendarDateProp?.id ?? null) : null,
       page,
       undatedPage,
@@ -307,7 +319,8 @@ export function CollectionWorkspace({
       completeFilters,
       filterMatch,
       existingSorts,
-      boardGroupProp?.id,
+      queryGroupBy,
+      summarySpecs,
       calendarDateProp?.id,
       page,
       undatedPage,
@@ -753,6 +766,7 @@ export function CollectionWorkspace({
           ? (properties.find((p) => p.type === "select" || p.type === "checkbox")?.id ?? null)
           : null,
       date_property_id: null,
+      summaries: [],
     };
     await viewDraft.addView(newView);
   }
@@ -787,6 +801,7 @@ export function CollectionWorkspace({
       sorts: [],
       group_by: null,
       date_property_id: viewDialog.datePropertyId,
+      summaries: [],
     });
     if (ok) setViewDialog(null);
     else setViewDialogError(viewDraft.viewError ?? t("errors.requestFailed"));
@@ -920,6 +935,9 @@ export function CollectionWorkspace({
             onReorderVisible={(id, delta) => viewDraft.reorderVisibleProp(id, delta)}
             onManageProperties={() => setPropManagerOpen(true)}
             onOpenPanelChange={setToolPanelOpen}
+            lang={lang}
+            summaryCount={summarySpecs.length}
+            onOpenSummaries={() => setSummarySheetOpen(true)}
           />
         )}
       </div>
@@ -1054,6 +1072,9 @@ export function CollectionWorkspace({
             onResize={(propId, width) => viewDraft.setColumnWidth(propId, width)}
             onCreateDocument={() => void createDocument()}
             hasMore={Boolean(queryResult?.has_more)}
+            summaries={query.summaries}
+            lang={lang}
+            onSummaryChange={(propId, op) => viewDraft.setPropertySummary(propId, op)}
           />
         )}
         {ready && !showEmpty && !showNoMatch && activeView && activeKind === "board" && (
@@ -1072,6 +1093,8 @@ export function CollectionWorkspace({
             onDeleteItem={askDeleteItem}
             onMoveCardToLane={(item, key) => void moveCardToLane(item, key)}
             onQuickAdd={quickAdd}
+            summaries={query.summaries}
+            lang={lang}
           />
         )}
         {ready && !showEmpty && !showNoMatch && activeView && activeKind === "gallery" && (
@@ -1101,6 +1124,9 @@ export function CollectionWorkspace({
             onDeleteItem={askDeleteItem}
             onMoveDirection={(item, direction) => void moveDirection(item, direction)}
             hasMore={Boolean(queryResult?.has_more)}
+            summaries={query.summaries}
+            lang={lang}
+            onSummaryChange={(propId, op) => viewDraft.setPropertySummary(propId, op)}
           />
         )}
         {ready && !showEmpty && !showNoMatch && activeView && activeKind === "calendar" && (
@@ -1183,6 +1209,17 @@ export function CollectionWorkspace({
         onDeleteItem={askDeleteItem}
         onMoveDirection={(item, direction) => void moveDirection(item, direction)}
         onManageProperties={() => setPropManagerOpen(true)}
+      />
+
+      <CollectionSummarySheet
+        open={summarySheetOpen}
+        onOpenChange={setSummarySheetOpen}
+        lang={lang}
+        properties={properties}
+        view={activeView}
+        summaries={query.summaries}
+        groupProp={summaryGroupProp}
+        onSummaryChange={(propId, op) => viewDraft.setPropertySummary(propId, op)}
       />
 
       <CoverPicker

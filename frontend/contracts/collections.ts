@@ -55,6 +55,31 @@ export interface SortSpec {
   direction: "asc" | "desc";
 }
 
+export type CollectionSummaryOp = "sum" | "avg" | "populated_count";
+export type CollectionSummarySelection = CollectionSummaryOp | "none";
+
+export interface CollectionSummaryPreference {
+  property_id: string;
+  op: CollectionSummaryOp;
+}
+
+export interface CollectionSummaryEntry {
+  property_id: string;
+  op: CollectionSummaryOp;
+  value: string | number | null;
+  populated_count: number;
+}
+
+export interface CollectionGroupSummaries {
+  key: string | boolean | null;
+  summaries: CollectionSummaryEntry[];
+}
+
+export interface CollectionQuerySummaries {
+  filtered: CollectionSummaryEntry[];
+  groups: CollectionGroupSummaries[];
+}
+
 export interface CollectionView {
   id: string;
   name: string;
@@ -66,6 +91,7 @@ export interface CollectionView {
   sorts: SortSpec[];
   group_by: string | null;
   date_property_id: string | null;
+  summaries?: CollectionSummaryPreference[];
 }
 
 export interface Collection {
@@ -167,6 +193,7 @@ export interface CollectionQueryRequest {
   lang?: "ko" | "en";
   expected_collection_rev?: number;
   expected_content_rev?: number;
+  summaries?: CollectionSummaryPreference[];
 }
 
 export interface CollectionGroupTotal {
@@ -184,6 +211,7 @@ export interface CollectionQueryResponse {
   matched_count: number;
   has_more: boolean;
   group_totals: CollectionGroupTotal[];
+  summaries?: CollectionQuerySummaries;
   rev: number;
   content_rev: number;
 }

@@ -1,6 +1,12 @@
 import React from "react";
 import { useTranslation } from "react-i18next";
-import type { Collection, CollectionItem, CollectionView } from "../../../contracts/collections";
+import type {
+  Collection,
+  CollectionItem,
+  CollectionQuerySummaries,
+  CollectionSummarySelection,
+  CollectionView,
+} from "../../../contracts/collections";
 import type { CollectionField } from "../../../contracts/properties";
 import { defaultColumnWidth } from "../../../domain/collection-views";
 import { ownValue } from "../../../domain/property-values";
@@ -10,6 +16,9 @@ import { ItemMenu } from "../item-menu";
 import { PropertyCellEditor } from "../../properties/property-picker";
 import { PropertyValue } from "../../properties/property-value";
 import type { useItemEdits } from "../use-item-edits";
+import { summaryCopy } from "../collection-summary-copy";
+import { findSummaryEntry, summaryOpFor } from "../collection-summary-format";
+import { SummarySelect, SummaryValue } from "../collection-summary-controls";
 import { ColumnResizer } from "./column-resizer";
 
 /** Table view: horizontal hairlines, 32px muted header, 40px rows, inline cell editors. */
@@ -28,6 +37,9 @@ export function TableView({
   onResize,
   onCreateDocument,
   hasMore,
+  summaries,
+  lang,
+  onSummaryChange,
 }: {
   collection: Collection;
   fields: CollectionField[];
@@ -43,8 +55,13 @@ export function TableView({
   onResize: (propId: string, width: number) => void;
   onCreateDocument: () => void;
   hasMore: boolean;
+  summaries: CollectionQuerySummaries | null;
+  lang: "ko" | "en";
+  onSummaryChange: (propId: string, op: CollectionSummarySelection) => void;
 }) {
   const { t } = useTranslation();
+  const copy = summaryCopy(lang);
+  const numericFields = fields.filter((field) => field.type === "number");
   const widths = view.widths ?? {};
   const ownWidth = (propId: string): number => {
     const value = ownValue(widths, propId);
@@ -166,6 +183,46 @@ export function TableView({
             </tr>
           ))}
         </tbody>
+        {numericFields.length > 0 && (
+          <tfoot>
+            <tr className="col-summary-row">
+              <th scope="row" className="col-summary-scope-cell">
+                <span className="col-summary-scope" data-summary-scope="filtered">
+                  {copy.scopeFiltered}
+                </span>
+              </th>
+              {fields.map((field) => {
+                if (field.type !== "number") return <td key={field.id} className="col-cell" />;
+                const op = summaryOpFor(view, field.id);
+                const entry = findSummaryEntry(summaries?.filtered, field.id, op);
+                return (
+                  <td
+                    key={field.id}
+                    className="col-cell col-summary-cell"
+                    data-summary-column={field.id}
+                  >
+                    <div className="col-summary-controls">
+                      <SummarySelect
+                        field={field}
+                        value={op}
+                        copy={copy}
+                        onChange={(next) => onSummaryChange(field.id, next)}
+                      />
+                      <SummaryValue
+                        field={field}
+                        entry={entry}
+                        op={op}
+                        scope="filtered"
+                        copy={copy}
+                      />
+                    </div>
+                  </td>
+                );
+              })}
+              <td className="col-col-act" />
+            </tr>
+          </tfoot>
+        )}
       </table>
       {collection.item_count === 0 && items.length === 0 && (
         <div className="col-state-note col-table-empty">{t("collections.noItemsYet")}</div>
