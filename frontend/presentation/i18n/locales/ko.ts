@@ -520,6 +520,14 @@ export const ko = {
     defaultBacklinkContext: "관련 문서 연결",
     noBacklinks: "아직 이 문서를 가리키는 문서가 없습니다.",
   },
+  headings: {
+    collapseNamed: "{{title}} 접기",
+    expandNamed: "{{title}} 펼치기",
+    focusNamed: "{{title}} 집중하기",
+    exitFocus: "뒤로 / 집중 종료",
+    focusBarLabel: "집중한 제목 경로",
+    focusCurrent: "집중한 제목",
+  },
   flow: {
     saveFirst: "문서를 저장하면 연결이 나타납니다.",
     incoming: "들어온 링크",
