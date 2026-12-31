@@ -295,6 +295,7 @@ function groupKeyFor(base, col, item, groupBy) {
 function createSummaryFixture(options = {}) {
   const base = createCollectionFixture(options);
   const summaryPrefs = new Map();
+  if (options.initialSum) summaryPrefs.set("c1:view-table", [{ property_id: "points", op: "sum" }]);
   const summaryQueries = [];
   const workspaceHeaders = new Set();
   const controls = base.controls;
@@ -732,6 +733,11 @@ async function withPage(browser, options, fn) {
   await context.addInitScript(
     ({ lang, theme }) => {
       if (location.origin !== "https://example.invalid") return;
+      const originalFetch = window.fetch;
+      window.fetch = (url, init) => {
+        if (String(url).endsWith("/collections/c1/query")) window.heldSignal = init.signal;
+        return originalFetch(url, init);
+      };
       localStorage.setItem("graphstead-lang", lang);
       localStorage.setItem("wiki-theme", theme);
     },
@@ -853,6 +859,23 @@ async function waitSummary(page, locator, expectedText, expectedTitle) {
     seen = `text=${JSON.stringify(text)} title=${JSON.stringify(title)}`;
     return text.includes(expectedText) && (expectedTitle === undefined || title === expectedTitle);
   }, `summary expected ${JSON.stringify(expectedText)} saw ${seen}`);
+}
+
+async function holdAverage(page, fixture) {
+  fixture.controls.holdNextQuery = true;
+  await chooseFooterOp(page, "points", "avg");
+  await waitForCondition(() => fixture.heldQueryCount() === 1, "average held");
+}
+
+async function assertNoTotals(page) {
+  assert.equal(await page.locator(".col-summary-exact").count(), 0);
+}
+
+async function releaseAbortedAverage(page, fixture) {
+  assert.equal(await page.evaluate(() => window.heldSignal?.aborted), true);
+  fixture.releaseHeldQueries();
+  await page.waitForTimeout(150);
+  await assertNoTotals(page);
 }
 
 /* --------------------------------- Scenarios ------------------------------- */
@@ -1285,6 +1308,133 @@ try {
       });
     },
   );
+
+  await scenario("guarded initial Retry waits for metadata and never queries on denial", async () => {
+    await withPage(browser, { fixtureOptions: { initialSum: true } }, async ({ page, fixture }) => {
+      fixture.controls.rejectNextQueryStatus = { status: 503, detail: "Unavailable" };
+      await openCollection(page, "Roadmap");
+      const retry = page.locator(".col-retry-btn");
+      await retry.waitFor();
+      fixture.controls.holdNextQuery = true;
+      fixture.controls.rejectNextCollectionGetStatus = { status: 403, detail: "Forbidden" };
+      const denied = page.waitForResponse((res) => res.status() === 403);
+      await retry.click();
+      await denied;
+      await retry.waitFor();
+      assert.equal(fixture.heldQueryCount(), 0, "no speculative query before authorization");
+      fixture.releaseHeldQueries();
+      await assertNoTotals(page);
+      fixture.controls.holdNextQuery = false;
+      await retry.click();
+      await waitSummary(page, footerValue(page, "points"), "8");
+    });
+  });
+
+  await scenario("guarded title conflict reload rejects late average after denial", async () => {
+    await withPage(browser, {}, async ({ page, fixture }) => {
+      await openRoadmapTable(page);
+      await chooseFooterOp(page, "points", "sum");
+      await waitSummary(page, footerValue(page, "points"), "8");
+      await holdAverage(page, fixture);
+      fixture.controls.failNextCollectionPut = { status: 409, detail: "collection_changed" };
+      fixture.controls.rejectNextCollectionGetStatus = { status: 403, detail: "Forbidden" };
+      const title = page.locator(".col-name-input");
+      await title.fill("Updated roadmap");
+      await title.press("Enter");
+      await page.locator(".col-stale-notice").waitFor();
+      await assertNoTotals(page);
+      await releaseAbortedAverage(page, fixture);
+    });
+  });
+
+  await scenario("guarded Save view denial clears displayed and pending totals", async () => {
+    for (const pending of [false, true]) {
+      await withPage(browser, {}, async ({ page, fixture }) => {
+        await openRoadmapTable(page);
+        await chooseFooterOp(page, "points", "sum");
+        await waitSummary(page, footerValue(page, "points"), "8");
+        if (pending) await holdAverage(page, fixture);
+        const gate = Promise.withResolvers();
+        await page.route("**/api/collections/c1", async (route) => {
+          assert.equal(route.request().method(), "PUT");
+          await gate.promise;
+          await route.fulfill({ status: 403, json: { detail: "Forbidden" } });
+        });
+        await page.locator(".col-view-tab-menu").click();
+        await page.locator(".col-view-menu").getByRole("menuitem", { name: "Save view" }).click();
+        await page.locator(".col-summary-trigger").click();
+        await page.locator(".col-summary-sheet").waitFor();
+        if (!pending) await waitSummary(page, sheetValue(page, "points"), "8");
+        gate.resolve();
+        await page.locator(".col-conflict-banner").waitFor();
+        await assertNoTotals(page);
+        if (pending) await releaseAbortedAverage(page, fixture);
+      });
+    }
+  });
+
+  for (const enabled of [false, true]) {
+    await scenario(`guarded Delta search survives 422 with summaries ${enabled ? "on" : "off"}`, async () => {
+      await withPage(browser, {}, async ({ page, fixture }) => {
+        await openRoadmapTable(page);
+        if (enabled) {
+          await chooseFooterOp(page, "points", "sum");
+          await waitSummary(page, footerValue(page, "points"), "8");
+        }
+        fixture.controls.holdNextQuery = true;
+        await page.locator(".col-search-toggle").click();
+        await page.locator(".col-search-input").fill("Delta");
+        await waitForCondition(() => fixture.heldQueryCount() === 1, "Delta search held");
+        fixture.controls.failNextItemPut = { status: 422, detail: "Invalid value" };
+        const row = page.locator(".col-table tbody tr").filter({ hasText: "Review" });
+        const cell = row.locator('.col-cell[data-prop="points"] input');
+        await cell.fill("7");
+        await cell.press("Enter");
+        await row.locator(".col-cell-retry").waitFor();
+        assert.equal(await page.locator(".col-canvas").getAttribute("aria-busy"), "true");
+        fixture.releaseHeldQueries();
+        await page.locator('.col-canvas[aria-busy="false"]').waitFor();
+        const rows = page.locator(".col-table tbody tr");
+        assert.equal(await rows.count(), 1);
+        assert.match(await rows.innerText(), /Legacy status row/);
+        if (enabled) await waitSummary(page, footerValue(page, "points"), "—");
+      });
+    });
+  }
+
+  await scenario("guarded focus hides totals throughout pending metadata revalidation", async () => {
+    for (const pending of [false, true]) {
+      await withPage(browser, {}, async ({ page, fixture }) => {
+        await openRoadmapTable(page);
+        await chooseFooterOp(page, "points", "sum");
+        await waitSummary(page, footerValue(page, "points"), "8");
+        if (pending) await holdAverage(page, fixture);
+        await page.locator(".col-summary-trigger").click();
+        await page.locator(".col-summary-sheet").waitFor();
+        if (!pending) await waitSummary(page, sheetValue(page, "points"), "8");
+        const gate = Promise.withResolvers();
+        await page.route("**/api/collections/c1**", async (route) => {
+          if (route.request().method() !== "GET") return route.fallback();
+          await gate.promise;
+          await route.fulfill({ status: 403, json: { detail: "Forbidden" } });
+        });
+        const started = page.waitForRequest((req) =>
+          req.method() === "GET" && new URL(req.url()).pathname === "/api/collections/c1");
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await started;
+        await assertNoTotals(page);
+        if (pending) await releaseAbortedAverage(page, fixture);
+        const count = fixture.summaryQueries.length;
+        await sheetSelect(page, "points").selectOption("populated_count");
+        await page.waitForTimeout(350);
+        assert.equal(fixture.summaryQueries.length, count, "query paused during metadata check");
+        await assertNoTotals(page);
+        gate.resolve();
+        await page.locator(".col-stale-notice").waitFor();
+        await assertNoTotals(page);
+      });
+    }
+  });
 
   await scenario(
     "rejected item edit hides totals until a fresh authorized query succeeds",

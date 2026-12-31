@@ -37,6 +37,8 @@ export function useCollectionQuery({
   collectionsClient,
   collection,
   config,
+  paused,
+  onAccessError,
   onItems,
   onCollectionSnapshot,
   onConflict,
@@ -45,6 +47,8 @@ export function useCollectionQuery({
   collectionsClient: CollectionsPort;
   collection: Collection | null;
   config: CollectionQueryConfig;
+  paused: boolean;
+  onAccessError: (error: unknown, message: string) => void;
   onItems: (items: CollectionItem[], undated: boolean) => void;
   onCollectionSnapshot: (collection: Collection) => void;
   onConflict: (message: string) => void;
@@ -61,8 +65,6 @@ export function useCollectionQuery({
   const [queryError, setQueryError] = useState("");
   const seqRef = useRef(0);
   const controllerRef = useRef<AbortController | null>(null);
-  const queryResultRef = useRef<CollectionQueryResponse | null>(queryResult);
-  queryResultRef.current = queryResult;
   const onItemsRef = useRef(onItems);
   onItemsRef.current = onItems;
   const onSnapshotRef = useRef(onCollectionSnapshot);
@@ -104,7 +106,7 @@ export function useCollectionQuery({
   });
 
   useEffect(() => {
-    if (!collectionId || !collection) return;
+    if (paused || !collectionId || !collection) return;
     const controller = new AbortController();
     controllerRef.current = controller;
     const seq = ++seqRef.current;
@@ -205,8 +207,12 @@ export function useCollectionQuery({
           setUndatedHasMore(res.has_more);
           onItemsRef.current(res.items, true);
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           if (controller.signal.aborted || seq !== seqRef.current) return;
+          onAccessError(
+            error,
+            translateCollectionError(error, (key) => tRef.current(key as never)),
+          );
           setUndatedItems([]);
           setUndatedHasMore(false);
         });
@@ -220,6 +226,8 @@ export function useCollectionQuery({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    paused,
+    onAccessError,
     collectionId,
     collectionRev,
     collectionContentRev,
@@ -245,11 +253,8 @@ export function useCollectionQuery({
     controllerRef.current?.abort();
     controllerRef.current = null;
     setResultKey(null);
-    if (message) setQueryError(message);
-    setQueryState((prev) => {
-      if (prev !== "loading") return prev;
-      return queryResultRef.current ? "ready" : "error";
-    });
+    setQueryError(message ?? "");
+    setQueryState(message ? "error" : "loading");
   }, []);
 
   const summaries: CollectionQuerySummaries | null =

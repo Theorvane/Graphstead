@@ -168,9 +168,60 @@ export function CollectionWorkspace({
   const propMap = useMemo(() => new Map(properties.map((p) => [p.id, p])), [properties]);
   const summaryTriggerRef = useRef<HTMLButtonElement>(null);
   const invalidateSummaryTotalsRef = useRef<(message?: string) => void>(() => {});
-  const invalidateSummaries = useCallback((message?: string) => {
+  const [queryNonce, setQueryNonce] = useState(0);
+  const [queryPaused, setQueryPaused] = useState(false);
+  const refreshGeneration = useRef(0);
+  const reloadCollectionRef = useRef(onReloadCollection);
+  reloadCollectionRef.current = onReloadCollection;
+
+  const pauseQuery = useCallback((message?: string) => {
+    refreshGeneration.current += 1;
+    setQueryPaused(true);
     invalidateSummaryTotalsRef.current(message);
   }, []);
+
+  const onAccessError = useCallback(
+    (error: unknown, message: string) => {
+      // Protected collections can also return 404 to avoid disclosing existence.
+      if (
+        error &&
+        typeof error === "object" &&
+        "status" in error &&
+        [401, 403, 404].includes(Number(error.status))
+      )
+        pauseQuery(message);
+    },
+    [pauseQuery],
+  );
+
+  const reloadCollection = useCallback(
+    async (conflict?: string) => {
+      pauseQuery(conflict);
+      const generation = refreshGeneration.current;
+      try {
+        const fresh = await reloadCollectionRef.current();
+        if (!fresh || generation !== refreshGeneration.current) return null;
+        // Avoid a retry loop when a conflicting query still has the same tokens.
+        if (
+          !conflict ||
+          fresh.rev !== collection.rev ||
+          fresh.content_rev !== collection.content_rev
+        ) {
+          setQueryPaused(false);
+          setQueryNonce((n) => n + 1);
+        }
+        return fresh;
+      } catch (error) {
+        if (generation === refreshGeneration.current) {
+          pauseQuery(translateCollectionError(error, (key) => tRef.current(key as never)));
+        }
+        throw error;
+      }
+    },
+    [pauseQuery, collection.rev, collection.content_rev],
+  );
+
+  const refresh = useCallback(() => reloadCollection().catch(() => null), [reloadCollection]);
 
   const edits = useItemEdits({
     collectionsClient,
@@ -180,10 +231,10 @@ export function CollectionWorkspace({
     canEdit,
     onCollectionUpdated,
     onCollectionRevisions,
-    onReloadCollection,
+    onReloadCollection: reloadCollection,
     onRefreshNotes,
     onNotify,
-    onInvalidateSummaries: invalidateSummaries,
+    onAccessError,
   });
 
   const viewDraft = useViewDraft({
@@ -191,6 +242,7 @@ export function CollectionWorkspace({
     collectionsClient,
     canEdit,
     initialViewId,
+    onAccessError,
     lang,
     onCollectionUpdated,
   });
@@ -204,7 +256,6 @@ export function CollectionWorkspace({
   const [searchComposing, setSearchComposing] = useState(false);
   const [page, setPage] = useState(1);
   const [undatedPage, setUndatedPage] = useState(1);
-  const [queryNonce, setQueryNonce] = useState(0);
   const [calYear, setCalYear] = useState(() => parseDateParts(todayLocalDate())?.year ?? 2026);
   const [calMonth, setCalMonth] = useState(() => parseDateParts(todayLocalDate())?.month ?? 1);
   const [peekItemId, setPeekItemId] = useState<string | null>(null);
@@ -354,17 +405,16 @@ export function CollectionWorkspace({
   const onQueryConflict = useCallback(
     (message: string) => {
       setHeaderMessage(message);
-      void onReloadCollection().catch((error: unknown) => {
-        const translated = translateCollectionError(error, (key) => tRef.current(key as never));
-        invalidateSummaryTotalsRef.current(translated);
-      });
+      void reloadCollection(message).catch(() => null);
     },
-    [onReloadCollection],
+    [reloadCollection],
   );
   const query = useCollectionQuery({
     collectionsClient,
     collection,
     config: queryConfig,
+    paused: queryPaused,
+    onAccessError,
     onItems: onQueryItems,
     onCollectionSnapshot: (snapshot) => onCollectionUpdated(snapshot),
     onConflict: onQueryConflict,
@@ -372,36 +422,26 @@ export function CollectionWorkspace({
   });
   invalidateSummaryTotalsRef.current = query.invalidateSummaries;
 
-  const reloadCollectionRef = useRef(onReloadCollection);
-  reloadCollectionRef.current = onReloadCollection;
   useEffect(() => {
-    const refresh = () => {
-      if (document.visibilityState === "hidden") return;
-      void Promise.resolve(reloadCollectionRef.current())
-        .then((fresh) => {
-          if (fresh) setQueryNonce((n) => n + 1);
-        })
-        .catch((error: unknown) => {
-          const message = translateCollectionError(error, (key) => tRef.current(key as never));
-          invalidateSummaryTotalsRef.current(message);
-        });
+    const revalidate = () => {
+      if (document.visibilityState !== "hidden") void refresh();
     };
     const unsubscribe = subscribeWorkspaceSync((msg) => {
       if (msg.sender === edits.senderRef.current) return;
       if (msg.workspaceId !== workspaceId) return;
-      refresh();
+      revalidate();
     });
-    window.addEventListener("focus", refresh);
-    window.addEventListener("online", refresh);
-    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", revalidate);
+    window.addEventListener("online", revalidate);
+    document.addEventListener("visibilitychange", revalidate);
     return () => {
-      window.removeEventListener("focus", refresh);
-      window.removeEventListener("online", refresh);
-      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", revalidate);
+      window.removeEventListener("online", revalidate);
+      document.removeEventListener("visibilitychange", revalidate);
       unsubscribe();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaceId, collection.id]);
+  }, [workspaceId, collection.id, refresh]);
 
   const queryResult = query.queryResult;
   const displayedSummaries = searchInput.trim() === searchQ ? query.summaries : null;
@@ -536,7 +576,8 @@ export function CollectionWorkspace({
   const showLoading = query.queryState === "loading" && !queryResult;
   const showError = query.queryState === "error" && !queryResult;
   const ready =
-    query.queryState === "ready" || (query.queryState === "loading" && queryResult !== null);
+    query.queryState === "ready" ||
+    ((query.queryState === "loading" || queryPaused) && queryResult !== null);
   const showEmpty =
     ready && matchedCount === 0 && itemCount === 0 && !hasCriteria && !isBoardWithLanes;
   const showNoMatch =
@@ -595,6 +636,7 @@ export function CollectionWorkspace({
       return true;
     } catch (err) {
       const message = translateCollectionError(err, (key) => t(key as never));
+      onAccessError(err, message);
       setHeaderMessage(message);
       onNotify(message);
       if (
@@ -603,7 +645,7 @@ export function CollectionWorkspace({
         "status" in err &&
         Number((err as { status?: unknown }).status) === 409
       ) {
-        void onReloadCollection().catch(() => null);
+        void refresh();
       }
       return false;
     }
@@ -625,7 +667,9 @@ export function CollectionWorkspace({
       setSettingsOpen(false);
       onNotify(t("collections.savedToast"));
     } catch (err) {
-      setSettingsError(translateCollectionError(err, (key) => t(key as never)));
+      const message = translateCollectionError(err, (key) => t(key as never));
+      onAccessError(err, message);
+      setSettingsError(message);
     } finally {
       setSettingsBusy(false);
     }
@@ -661,7 +705,9 @@ export function CollectionWorkspace({
           });
           before = anchorRes.items[0]?.id ?? null;
         } catch (err) {
-          onNotify(translateCollectionError(err, (key) => t(key as never)));
+          const message = translateCollectionError(err, (key) => t(key as never));
+          onAccessError(err, message);
+          onNotify(message);
           return;
         }
       } else {
@@ -750,7 +796,9 @@ export function CollectionWorkspace({
         if (!ok && viewDraft.viewError) onNotify(viewDraft.viewError);
       }
     } catch (err) {
-      setConfirmError(translateCollectionError(err, (key) => t(key as never)));
+      const message = translateCollectionError(err, (key) => t(key as never));
+      onAccessError(err, message);
+      setConfirmError(message);
     } finally {
       setConfirmBusy(false);
     }
@@ -849,18 +897,8 @@ export function CollectionWorkspace({
   async function refreshAll() {
     setHeaderMessage(undefined);
     edits.setConflict(null);
-    let failed: unknown = null;
-    const fresh = await onReloadCollection().catch((error: unknown) => {
-      failed = error;
-      return null;
-    });
-    if (failed !== null) {
-      const message = translateCollectionError(failed, (key) => tRef.current(key as never));
-      invalidateSummaryTotalsRef.current(message);
-      return;
-    }
+    const fresh = await refresh();
     if (fresh && !viewDraft.dirty) viewDraft.resetView();
-    setQueryNonce((n) => n + 1);
   }
 
   const items = liveItems;
@@ -1006,7 +1044,7 @@ export function CollectionWorkspace({
       {query.queryError && queryResult && (
         <div className="col-stale-notice" role="status">
           <span>{query.queryError}</span>
-          <button type="button" className="btn line" onClick={() => setQueryNonce((n) => n + 1)}>
+          <button type="button" className="btn line" onClick={() => void refresh()}>
             {t("common.retry")}
           </button>
         </div>
@@ -1030,14 +1068,7 @@ export function CollectionWorkspace({
           <div className="col-state col-state-error" role="alert">
             <b>{t("collections.loadFailed")}</b>
             <span>{query.queryError}</span>
-            <button
-              type="button"
-              className="btn line col-retry-btn"
-              onClick={() => {
-                setQueryNonce((n) => n + 1);
-                void onReloadCollection().catch(() => null);
-              }}
-            >
+            <button type="button" className="btn line col-retry-btn" onClick={() => void refresh()}>
               {t("common.retry")}
             </button>
           </div>
@@ -1285,7 +1316,7 @@ export function CollectionWorkspace({
         collection={collection}
         collectionsClient={collectionsClient}
         propertiesClient={propertiesClient}
-        refetchCollection={onReloadCollection}
+        refetchCollection={reloadCollection}
         onSaved={(updated) => {
           onCollectionUpdated(updated);
           edits.resetEditors();

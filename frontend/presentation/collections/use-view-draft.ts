@@ -58,6 +58,7 @@ export function useViewDraft({
   initialViewId,
   lang,
   onCollectionUpdated,
+  onAccessError,
   onSaved,
 }: {
   collection: Collection;
@@ -66,6 +67,7 @@ export function useViewDraft({
   initialViewId?: string | null;
   lang: "ko" | "en";
   onCollectionUpdated: (collection: Collection) => void;
+  onAccessError: (error: unknown, message: string) => void;
   onSaved?: (collection: Collection) => void;
 }) {
   const { t } = useTranslation();
@@ -223,7 +225,9 @@ export function useViewDraft({
       onSaved?.(updated);
       return { ok: true, idMap: materialized.idMap, views: updated.views };
     } catch (error) {
-      setViewError(translateCollectionError(error, (key) => tRef.current(key as never)));
+      const message = translateCollectionError(error, (key) => tRef.current(key as never));
+      onAccessError(error, message);
+      setViewError(message);
       return { ok: false, idMap: materialized.idMap };
     } finally {
       setSavingView(false);
