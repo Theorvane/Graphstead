@@ -1,9 +1,23 @@
 import * as MD from "../domain/markdown";
+import {
+  computeVisibleRanges,
+  type FoldState,
+  type HeadingEntry,
+  type SubtreeFocusState,
+} from "../domain/heading-outline";
 import type { MarkdownBlock } from "../contracts/markdown";
 import type { NoteSummary, WikiClient } from "../contracts/wiki";
 import { isComposing } from "./events";
-import React, { useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import React, {
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useTranslation } from "react-i18next";
+
 import { replaceSlice } from "../domain/document";
 import {
   buildSegments,
@@ -12,13 +26,14 @@ import {
   type DocumentSegment,
 } from "./block-session";
 import { Crepe, type CrepeLocale } from "@milkdown/crepe";
-import { editorViewCtx } from "@milkdown/kit/core";
+import { editorViewCtx, markdownSourceKey, sourceParserCtx } from "@milkdown/kit/core";
+import type { SourceBlock } from "@milkdown/kit/transformer";
 import { posToDOMRect } from "@milkdown/kit/prose";
 import type { Node as ProseNode } from "@milkdown/kit/prose/model";
-import type { EditorView } from "@milkdown/kit/prose/view";
-import { $inputRule } from "@milkdown/kit/utils";
+import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
+import { $inputRule, $prose } from "@milkdown/kit/utils";
 import { InputRule } from "@milkdown/kit/prose/inputrules";
-import { TextSelection } from "@milkdown/kit/prose/state";
+import { Plugin, PluginKey, TextSelection } from "@milkdown/kit/prose/state";
 import { EditorView as CodeMirrorView } from "@codemirror/view";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -35,6 +50,7 @@ import {
 } from "./document-link";
 import { DocumentLinkDialog } from "./document-link-dialog";
 import "./block-editor.css";
+import "./heading-fold.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import "@milkdown/crepe/theme/common/style.css";
 import "@milkdown/crepe/theme/frame.css";
@@ -141,7 +157,54 @@ function taskListShortcut() {
   );
 }
 
+export function editorBlockChildren(editor: HTMLElement) {
+  return [...editor.children].filter(
+    (child): child is HTMLElement =>
+      child instanceof HTMLElement &&
+      !child.matches(
+        ".ProseMirror-widget, .ProseMirror-trailingBreak, .prosemirror-virtual-cursor",
+      ),
+  );
+}
+
+// Use the parser that built this view. The general Markdown parser can group
+// several ProseMirror nodes (for example, adjacent bullet and ordered lists).
+type SourceLookup = (text: string) => readonly (SourceBlock | null)[] | null;
+const sourceLookups = new WeakMap<HTMLElement, SourceLookup>();
+
+export function editorSourceBlocks(editor: HTMLElement, text: string) {
+  return sourceLookups.get(editor)?.(text) ?? null;
+}
+
+// Map decorations through splits immediately, even while Markdown serialization
+// is debounced. A selection crossing a hidden node must never overwrite it.
+const hiddenBlocks = new PluginKey<DecorationSet>("hiddenHeadingBlocks");
+function headingVisibilityPlugin() {
+  return $prose(
+    () =>
+      new Plugin<DecorationSet>({
+        key: hiddenBlocks,
+        state: {
+          init: () => DecorationSet.empty,
+          apply: (tr, previous) => tr.getMeta(hiddenBlocks) ?? previous.map(tr.mapping, tr.doc),
+        },
+        props: { decorations: (state) => hiddenBlocks.getState(state) },
+        filterTransaction(tr, state) {
+          if (!tr.docChanged) return true;
+          return (hiddenBlocks.getState(state)?.find() ?? []).every(({ from }) => {
+            const mapped = tr.mapping.mapResult(from);
+            return !mapped.deleted && tr.doc.nodeAt(mapped.pos) === state.doc.nodeAt(from);
+          });
+        },
+      }),
+  );
+}
+
 interface SegmentHandle {
+  editor: HTMLElement;
+  setHidden: (indices: number[] | null) => void;
+  selectionIndex: () => number;
+  selectVisible: () => boolean;
   read: () => string;
   focus: (edge?: "start" | "end") => void;
   isComposing: () => boolean;
@@ -170,6 +233,8 @@ function RichSegmentEditor({
   readOnly,
   segmentIndex,
   segmentId,
+  sourceStart,
+  sourceEnd,
   onChange,
   onHandle,
   onFocusSegment,
@@ -189,6 +254,8 @@ function RichSegmentEditor({
   readOnly: boolean;
   segmentIndex: number;
   segmentId: string;
+  sourceStart: number;
+  sourceEnd: number;
   onChange: (value: string) => void;
   onHandle: (handle: SegmentHandle | null) => void;
   onFocusSegment?: () => void;
@@ -448,6 +515,7 @@ function RichSegmentEditor({
     instance.setReadonly(readOnlyRef.current);
     preserveWikilinksInMarkdown(instance.editor);
     instance.editor.use(taskListShortcut());
+    instance.editor.use(headingVisibilityPlugin());
     crepeRef.current = instance;
 
     const currentText = () => {
@@ -551,17 +619,69 @@ function RichSegmentEditor({
       .create()
       .then(() => {
         if (disposed || crepeRef.current !== instance) return;
-        instance.editor.action((ctx) => {
-          liveView = ctx.get(editorViewCtx);
-          initialDocRef.current = liveView?.state.doc ?? null;
-        });
+        const view = instance.editor.action((ctx) => ctx.get(editorViewCtx));
+        liveView = view;
+        initialDocRef.current = view.state.doc;
         if (disposed) return;
         ready = true;
         instance.setReadonly(readOnlyRef.current);
         scopeControls();
         const editor = rootEl.querySelector<HTMLElement>(".milkdown .editor");
         if (editor) editor.setAttribute("lang", "");
+        const parseSource = instance.editor.action((ctx) => ctx.get(sourceParserCtx));
+        let layout = markdownSourceKey.getState(view.state)?.current;
+        sourceLookups.set(view.dom, (text) => {
+          if (layout?.source !== text) layout = parseSource(text).source;
+          const doc = view.state.doc;
+          if (!layout?.blocks || layout.blocks.length !== doc.childCount) return null;
+          for (let i = 0; i < doc.childCount; i++) {
+            if (doc.child(i).type !== layout.doc.child(i).type) return null;
+          }
+          return layout.blocks;
+        });
         onHandle({
+          editor: view.dom,
+          setHidden(indices) {
+            const { state } = view;
+            const previous = hiddenBlocks.getState(state)?.find() ?? [];
+            // Keep mapped protection through transient splits. Without a prior
+            // mapping, protect the entire uncertain segment until it resolves.
+            if (indices === null && previous.length) return;
+            if (indices?.length === 0 && !previous.length) return;
+            const decorations: Decoration[] = [];
+            state.doc.forEach((node, pos, index) => {
+              if (indices === null || indices[decorations.length] === index)
+                decorations.push(
+                  Decoration.node(pos, pos + node.nodeSize, { class: "heading-fold-hidden" }),
+                );
+            });
+            if (
+              previous.length === decorations.length &&
+              previous.every((d, i) => d.from === decorations[i].from && d.to === decorations[i].to)
+            )
+              return;
+            view.dispatch(
+              state.tr.setMeta(hiddenBlocks, DecorationSet.create(state.doc, decorations)),
+            );
+          },
+          selectionIndex: () => view.state.selection.$head.index(0),
+          selectVisible() {
+            const { state } = view;
+            const hidden = hiddenBlocks.getState(state)?.find() ?? [];
+            if (!hidden.length) return false;
+            const head = state.selection.head;
+            let from = 0,
+              to = state.doc.content.size;
+            for (const block of hidden) {
+              if (block.to <= head) from = Math.max(from, block.to);
+              else if (block.from >= head) to = Math.min(to, block.from);
+              else return true;
+            }
+            const selection = TextSelection.between(state.doc.resolve(from), state.doc.resolve(to));
+            if (selection.from >= from && selection.to <= to)
+              view.dispatch(state.tr.setSelection(selection));
+            return true;
+          },
           read,
           isComposing: () => composingRef.current || Boolean(liveView?.composing),
           focus: (edge = "end") => {
@@ -582,6 +702,7 @@ function RichSegmentEditor({
     return () => {
       disposed = true;
       if (crepeRef.current === instance) crepeRef.current = null;
+      if (liveView) sourceLookups.delete(liveView.dom);
       if (registeredHandle) onHandle(null);
       window.removeEventListener("keydown", guardComposition, true);
       boundary?.removeEventListener("scroll", repositionSlash);
@@ -620,6 +741,8 @@ function RichSegmentEditor({
       className="notion-segment rich-segment block-editor-session"
       data-segment-id={segmentId}
       data-segment-index={segmentIndex}
+      data-source-start={sourceStart}
+      data-source-end={sourceEnd}
       data-kind="rich"
       data-readonly={readOnly ? "true" : undefined}
       lang="en"
@@ -636,20 +759,26 @@ function RichSegmentEditor({
 function RawSegmentBlock({
   slice,
   blockType,
+  hidden,
   previewHtml,
   readOnly,
   segmentIndex,
   segmentId,
+  sourceStart,
+  sourceEnd,
   onFocusSegment,
   onChange,
   onDelete,
 }: {
   slice: string;
   blockType?: string;
+  hidden: boolean;
   previewHtml?: string;
   readOnly: boolean;
   segmentIndex: number;
   segmentId: string;
+  sourceStart: number;
+  sourceEnd: number;
   onFocusSegment?: () => void;
   onChange: (next: string) => void;
   onDelete: () => void;
@@ -677,10 +806,12 @@ function RawSegmentBlock({
 
   return (
     <div
-      className="notion-segment raw-segment"
+      className={`notion-segment raw-segment${hidden ? " heading-fold-hidden" : ""}`}
       data-t={blockType || "raw"}
       data-segment-id={segmentId}
       data-segment-index={segmentIndex}
+      data-source-start={sourceStart}
+      data-source-end={sourceEnd}
       data-kind="raw"
       data-readonly={readOnly ? "true" : undefined}
     >
@@ -758,6 +889,10 @@ export function Blocks({
   onSection,
   embeddedRef,
   slashHostRef,
+  headingOutline,
+  headingFolded,
+  headingFocus,
+  onToggleHeadingFold,
 }: {
   raw: string;
   setRaw: (value: string) => void;
@@ -768,6 +903,10 @@ export function Blocks({
   onSection?: (value: string) => void;
   embeddedRef?: React.Ref<TemplateBlocksHandle>;
   slashHostRef?: React.RefObject<HTMLElement | null>;
+  headingOutline?: readonly HeadingEntry[];
+  headingFolded?: FoldState;
+  headingFocus?: SubtreeFocusState | null;
+  onToggleHeadingFold?: (headingId: string) => void;
 }) {
   const { t, i18n } = useTranslation();
   const embedded = embeddedRef != null;
@@ -789,6 +928,21 @@ export function Blocks({
   const pendingLinkRef = useRef<DocumentLinkTarget | null>(null);
   const restoreLinkFocusRef = useRef<(() => void) | null>(null);
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
+
+  const [headingControls, setHeadingControls] = useState<
+    Array<{
+      id: string;
+      level: number;
+      title: string;
+      top: number;
+      folded: boolean;
+    }>
+  >([]);
+  const headingControlSignatureRef = useRef("");
+  const headingFoldEnabled =
+    !embedded && headingOutline != null && headingFolded != null && onToggleHeadingFold != null;
+  const headingVisibilityActive =
+    headingFoldEnabled && ((headingFolded?.size ?? 0) > 0 || headingFocus != null);
 
   function requestDocumentLink(target: DocumentLinkTarget) {
     pendingLinkRef.current = target;
@@ -927,6 +1081,146 @@ export function Blocks({
     };
   }, [rawSignature, documentKey, epoch]);
 
+  const isVisibleInRanges = (
+    ranges: ReturnType<typeof computeVisibleRanges> | null,
+    start: number,
+    end: number,
+  ) => {
+    if (!ranges) return true;
+    return ranges.some((range) => start >= range.startOffset && end <= range.endOffset);
+  };
+
+  const visibleRanges = useMemo(
+    () =>
+      headingVisibilityActive && headingOutline && headingFolded
+        ? computeVisibleRanges(raw, headingOutline, headingFolded, headingFocus ?? null)
+        : null,
+    [raw, headingVisibilityActive, headingOutline, headingFolded, headingFocus],
+  );
+
+  const syncVisibility = (only?: string) => {
+    if (!headingFoldEnabled || rawRef.current !== raw) return;
+    for (const segment of segments) {
+      if (only && only !== segment.id) continue;
+      const handle = handlesRef.current.get(segment.id);
+      if (!handle) continue;
+      if (isVisibleInRanges(visibleRanges, segment.start, segment.end)) {
+        handle.setHidden([]);
+        continue;
+      }
+      const blocks = editorSourceBlocks(handle.editor, raw.slice(segment.start, segment.end));
+      handle.setHidden(
+        blocks?.flatMap((block, i) =>
+          block &&
+          isVisibleInRanges(visibleRanges, segment.start + block.from, segment.start + block.to)
+            ? []
+            : [i],
+        ) ?? null,
+      );
+    }
+  };
+  const syncVisibilityRef = useRef(syncVisibility);
+  syncVisibilityRef.current = syncVisibility;
+  useLayoutEffect(syncVisibility, [segments, visibleRanges, epoch, headingFoldEnabled]);
+
+  useLayoutEffect(() => {
+    const canvasEl = canvasRef.current;
+    if (!canvasEl) return;
+    if (!headingFoldEnabled || !headingOutline || !headingFolded) {
+      headingControlSignatureRef.current = "";
+      setHeadingControls((previous) => (previous.length ? [] : previous));
+      return;
+    }
+    let disposed = false;
+    const measure = () => {
+      if (disposed || rawRef.current !== raw) return;
+      const currentCanvas = canvasRef.current;
+      if (!currentCanvas) return;
+      const canvasRect = currentCanvas.getBoundingClientRect();
+      const byOffset = new Map(headingOutline.map((entry) => [entry.startOffset, entry]));
+      const items: Array<{
+        id: string;
+        level: number;
+        title: string;
+        top: number;
+        folded: boolean;
+      }> = [];
+      const segmentEls = [...currentCanvas.querySelectorAll<HTMLElement>("[data-segment-index]")];
+      for (const segmentEl of segmentEls) {
+        if (segmentEl.dataset.kind !== "rich") continue;
+        const start = Number(segmentEl.dataset.sourceStart);
+        const end = Number(segmentEl.dataset.sourceEnd);
+        if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+        const editor = segmentEl.querySelector<HTMLElement>(".milkdown .editor");
+        if (!editor) continue;
+        const children = editorBlockChildren(editor);
+        const blocks = editorSourceBlocks(editor, raw.slice(start, end));
+        if (!blocks || children.length !== blocks.length) continue;
+        children.forEach((child, childIndex) => {
+          const block = blocks[childIndex];
+          if (!block || !child.matches("h1,h2,h3,h4,h5,h6")) return;
+          const entry = byOffset.get(start + block.from);
+          if (!entry) return;
+          if (!isVisibleInRanges(visibleRanges, start + block.from, start + block.to)) return;
+          if (child.getClientRects().length === 0) return;
+          const rect = child.getBoundingClientRect();
+          items.push({
+            id: entry.id,
+            level: entry.level,
+            title: MD.plain(raw.slice(entry.startOffset, entry.endOffset)),
+            top: Math.round(rect.top - canvasRect.top),
+            folded: headingFolded.has(entry.id),
+          });
+        });
+      }
+      items.sort((a, b) => a.top - b.top || a.id.localeCompare(b.id));
+      const signature = JSON.stringify(items);
+      if (signature !== headingControlSignatureRef.current) {
+        headingControlSignatureRef.current = signature;
+        setHeadingControls(items);
+      }
+    };
+    measure();
+    const resizeObserver = new ResizeObserver(measure);
+    resizeObserver.observe(canvasEl);
+    const observer = new MutationObserver((mutations) => {
+      const relevant = mutations.some((mutation) => {
+        const target =
+          mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+        return !target?.closest(".heading-fold-controls, style");
+      });
+      if (relevant) measure();
+    });
+    observer.observe(canvasEl, { childList: true, subtree: true });
+    window.addEventListener("resize", measure);
+    let cancelled = false;
+    if (document.fonts?.ready) {
+      void document.fonts.ready
+        .then(() => {
+          if (!cancelled) measure();
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      cancelled = true;
+      observer.disconnect();
+      resizeObserver.disconnect();
+      window.removeEventListener("resize", measure);
+    };
+  }, [
+    documentKey,
+    epoch,
+    raw,
+    segments,
+    visibleRanges,
+    headingFoldEnabled,
+    headingVisibilityActive,
+    headingOutline,
+    headingFolded,
+    headingFocus,
+  ]);
+
   function patchSegment(segmentId: string, text: string) {
     if (readOnlyRef.current) return rawRef.current;
     const currentSegments = segmentsRef.current;
@@ -1058,11 +1352,41 @@ export function Blocks({
     textarea.setSelectionRange(pos, pos);
   }
 
-  function moveAcrossSegments(event: React.KeyboardEvent<HTMLDivElement>) {
+  function handleCanvasKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     if (event.defaultPrevented) return;
+    if (isComposing(event.nativeEvent) || canvasComposingRef.current) return;
+    if (
+      headingVisibilityActive &&
+      event.target instanceof HTMLElement &&
+      event.target.matches(".milkdown .editor")
+    ) {
+      const id = event.target.closest<HTMLElement>("[data-segment-id]")?.dataset.segmentId;
+      const handle = id && handlesRef.current.get(id);
+      if (
+        handle &&
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === "a" &&
+        handle.selectVisible()
+      ) {
+        event.preventDefault();
+        return;
+      }
+      if (handle && event.key === "Enter" && headingFolded?.size) {
+        const seg = segmentsRef.current.find((item) => item.id === id);
+        const block =
+          seg &&
+          editorSourceBlocks(handle.editor, raw.slice(seg.start, seg.end))?.[
+            handle.selectionIndex()
+          ];
+        const entry =
+          seg &&
+          block &&
+          headingOutline?.find((item) => item.startOffset === seg.start + block.from);
+        if (entry && headingFolded.has(entry.id)) onToggleHeadingFold?.(entry.id);
+      }
+    }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
-    if (isComposing(event.nativeEvent) || canvasComposingRef.current) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest(".cm-editor, .milkdown-code-block")) return;
     const segEl = target?.closest<HTMLElement>("[data-segment-index]");
@@ -1122,8 +1446,13 @@ export function Blocks({
   return (
     <div
       ref={canvasRef}
-      className={"md notion-canvas" + (empty ? " empty-document" : "")}
+      className={
+        "md notion-canvas" +
+        (empty ? " empty-document" : "") +
+        (headingFoldEnabled ? " heading-fold-canvas" : "")
+      }
       id={embedded ? undefined : "blocks"}
+      data-heading-fold={headingFoldEnabled ? "true" : undefined}
       data-readonly={readOnly ? "true" : undefined}
       aria-label={t("blocks.listAriaLabel")}
       onClickCapture={(event) => {
@@ -1148,7 +1477,7 @@ export function Blocks({
       onCompositionEndCapture={() => {
         canvasComposingRef.current = false;
       }}
-      onKeyDownCapture={moveAcrossSegments}
+      onKeyDownCapture={handleCanvasKeyDown}
       onFocusCapture={() => {
         queueMicrotask(reportSectionFromSelection);
       }}
@@ -1189,14 +1518,18 @@ export function Blocks({
               readOnly={readOnly}
               segmentIndex={index}
               segmentId={seg.id}
+              sourceStart={seg.start}
+              sourceEnd={seg.end}
               onFocusSegment={() => queueMicrotask(reportSectionFromSelection)}
               onCaretMoved={reportSectionFromSelection}
               onDocumentLink={requestDocumentLink}
               linkDocumentLabel={t("blocks.crepe.linkDocument")}
               linkDocumentDescription={t("blocks.crepe.linkDocumentDescription")}
               onHandle={(handle) => {
-                if (handle) handlesRef.current.set(seg.id, handle);
-                else handlesRef.current.delete(seg.id);
+                if (handle) {
+                  handlesRef.current.set(seg.id, handle);
+                  syncVisibilityRef.current(seg.id);
+                } else handlesRef.current.delete(seg.id);
               }}
               onChange={(nextText) => patchSegment(seg.id, nextText)}
             />
@@ -1206,17 +1539,51 @@ export function Blocks({
           <RawSegmentBlock
             key={key}
             slice={slice}
+            hidden={!isVisibleInRanges(visibleRanges, seg.start, seg.end)}
             blockType={seg.blockType}
             previewHtml={rawPreviews[seg.id]}
             readOnly={readOnly}
             segmentIndex={index}
             segmentId={seg.id}
+            sourceStart={seg.start}
+            sourceEnd={seg.end}
             onFocusSegment={() => queueMicrotask(reportSectionFromSelection)}
             onChange={(nextText) => patchSegment(seg.id, nextText)}
             onDelete={() => deleteSegment(seg.id)}
           />
         );
       })}
+      {headingFoldEnabled && headingControls.length > 0 && (
+        <div className="heading-fold-controls">
+          {headingControls.map((item) => {
+            const label = t(item.folded ? "headings.expandNamed" : "headings.collapseNamed", {
+              title: item.title,
+            });
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className="heading-fold-button"
+                data-heading-control="fold"
+                data-heading-id={item.id}
+                data-heading-level={item.level}
+                aria-expanded={!item.folded}
+                aria-label={label}
+                title={label}
+                style={{ top: `${item.top}px` }}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onToggleHeadingFold?.(item.id);
+                }}
+              >
+                <span className="heading-fold-chevron" aria-hidden="true">
+                  {item.folded ? "▸" : "▾"}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      )}
       <DocumentLinkDialog
         open={linkPickerOpen && !readOnly}
         embedded={embedded}

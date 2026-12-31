@@ -525,6 +525,14 @@ export const en: TranslationResources = {
     defaultBacklinkContext: "Connected note",
     noBacklinks: "No other pages link here yet.",
   },
+  headings: {
+    collapseNamed: "Collapse {{title}}",
+    expandNamed: "Expand {{title}}",
+    focusNamed: "Focus {{title}}",
+    exitFocus: "Back / Exit focus",
+    focusBarLabel: "Focused heading path",
+    focusCurrent: "Focused heading",
+  },
   flow: {
     saveFirst: "Save this page to see its connections.",
     incoming: "Incoming links",
