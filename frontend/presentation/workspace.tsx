@@ -457,16 +457,24 @@ function scrollToHeadingInBlocks(raw: string, offset: number) {
 
 // Mirror app/chunking.py: occurrence counts include hidden headings.
 function citationTarget(outline: readonly HeadingEntry[], raw: string, anchor: string) {
+  // Closed frontmatter may contain YAML comments that look like ATX headings.
+  const lines = raw.split(/\r\n?|\n/);
+  const metadataEnd =
+    lines[0].trim() === "---"
+      ? lines.findIndex((line, i) => i > 0 && ["---", "..."].includes(line.trim()))
+      : -1;
+  const headings =
+    metadataEnd < 0 ? outline : outline.filter((entry) => entry.lineStart > metadataEnd);
   const needle = anchor.replace(/^#/, "").normalize("NFC").toLowerCase();
-  if (needle === "introduction" && outline[0]?.lineStart !== 0)
+  if (needle === "introduction" && headings[0]?.lineStart !== 0)
     return {
       lineStart: 0,
       startOffset: 0,
-      endOffset: outline[0]?.startOffset ?? raw.length,
+      endOffset: headings[0]?.startOffset ?? raw.length,
       bodyStartOffset: 0,
     };
   const counts = new Map<string, number>();
-  for (const entry of outline) {
+  for (const entry of headings) {
     const base =
       entry.text
         .normalize("NFC")

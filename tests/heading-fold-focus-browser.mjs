@@ -380,6 +380,39 @@ async function waitForHiddenText(page, text, expectedDisplay = "none") {
   );
 }
 
+async function stableCaretSnapshot(page, expectedTop) {
+  let snapshot;
+  await waitForCondition(async () => {
+    snapshot = await page.evaluate(async (expected) => {
+      if (document.fonts.status === "loading") return null;
+      const scroll = document.querySelector("#main .scroll");
+      const selection = window.getSelection();
+      const anchor = selection?.anchorNode?.parentElement;
+      if (!scroll || !anchor?.closest("#blocks") || !document.activeElement?.closest("#blocks")) return null;
+      const { scrollTop, scrollHeight } = scroll;
+      const top = anchor.getBoundingClientRect().top;
+      // Restoration runs over four frames. Observe beyond its last scroll write.
+      for (let frame = 0; frame < 6; frame++) {
+        await new Promise(requestAnimationFrame);
+        if (
+          Math.abs(scroll.scrollTop - (expected ?? scrollTop)) > 1 ||
+          scroll.scrollHeight !== scrollHeight ||
+          Math.abs(anchor.getBoundingClientRect().top - top) > 1 ||
+          anchor !== selection.anchorNode?.parentElement
+        ) return null;
+      }
+      return {
+        scrollTop: scroll.scrollTop,
+        anchorText: anchor.textContent?.slice(0, 30) ?? "",
+        anchorOffset: selection.anchorOffset,
+        inEditor: Boolean(document.activeElement?.closest("#blocks")),
+      };
+    }, expectedTop);
+    return Boolean(snapshot);
+  }, `stable editor geometry at scrollTop ${expectedTop ?? "before focus"}`, 8000);
+  return snapshot;
+}
+
 async function headingAction(page, action, title) {
   await page.locator(`#context .toc [aria-label="${action} ${title}"]`).click();
 }
@@ -828,16 +861,7 @@ async function main() {
           await page.keyboard.press("Home");
           await page.keyboard.press("ArrowRight");
           await page.keyboard.press("ArrowRight");
-          await page.waitForTimeout(80);
-          const before = await page.evaluate(() => {
-            const selection = window.getSelection();
-            return {
-              scrollTop: document.querySelector("#main .scroll")?.scrollTop ?? 0,
-              anchorText: selection?.anchorNode?.parentElement?.textContent?.slice(0, 30) ?? "",
-              anchorOffset: selection?.anchorOffset ?? -1,
-              inEditor: Boolean(document.activeElement?.closest("#blocks")),
-            };
-          });
+          const before = await stableCaretSnapshot(page);
           assert.ok(before.scrollTop >= 0);
           assert.equal(before.inEditor, true);
           await page
@@ -889,16 +913,7 @@ async function main() {
             () => page.evaluate(() => !document.querySelector("[data-heading-focus-bar]")),
             "focus exit",
           );
-          await page.waitForTimeout(150);
-          const after = await page.evaluate(() => {
-            const selection = window.getSelection();
-            return {
-              scrollTop: document.querySelector("#main .scroll")?.scrollTop ?? 0,
-              anchorText: selection?.anchorNode?.parentElement?.textContent?.slice(0, 30) ?? "",
-              anchorOffset: selection?.anchorOffset ?? -1,
-              inEditor: Boolean(document.activeElement?.closest("#blocks")),
-            };
-          });
+          const after = await stableCaretSnapshot(page, before.scrollTop);
           assert.ok(Math.abs(after.scrollTop - before.scrollTop) <= 1, `scroll restored ${JSON.stringify({ before, after })}`);
           assert.equal(after.anchorText, before.anchorText, "caret text restored");
           assert.equal(after.anchorOffset, before.anchorOffset, "caret offset restored");
@@ -960,6 +975,9 @@ async function main() {
       ["alpha-1", "Leading prose", "prose"],
       ["alpha-1", "Intro\n=====", "Setext heading"],
       ["alpha-1", "> # Quoted", "quoted heading"],
+      ["alpha-1", "---\ntitle: Example\n# Alpha\n---", "YAML frontmatter"],
+      ["alpha-1", "\uFEFF---\r\ntitle: Example\r\n# Alpha\r\n...", "YAML frontmatter with an ellipsis closer"],
+      ["alpha-2", "---\ntitle: Example\n# Alpha", "unclosed YAML frontmatter"],
       ["introduction", "Leading prose", "prose"],
     ]) {
       await scenario(`citation ${anchor} after ${kind} reveals and scrolls past unrelated focus`, async () => {
