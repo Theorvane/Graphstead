@@ -3701,3 +3701,129 @@ class GlobalNotePropertiesRound2Tests(DatabaseSQLFixture):
             self.assertEqual([o['value'] for o in row['options']], ['A', 'B'])
         allowed_query = self.query_collection(holder['id'], {'view_id': 'view-merge'}, self.viewer)
         self.assertEqual((allowed_query['matched_count'], allowed_query['items']), (0, []))
+
+    def test_round3_incoming_create_views_validate_against_canonical_catalog(self):
+        cases = (
+            ('canon_sel_eq', 'select', 'equals', 'A', 'B'),
+            ('canon_sel_ne', 'select', 'not_equals', 'A', 'B'),
+            ('canon_sel_in', 'select', 'in', ['A'], ['B']),
+            ('canon_multi_any', 'multi_select', 'any', ['A'], ['B']),
+            ('canon_multi_all', 'multi_select', 'all', ['A'], ['B']),
+        )
+        for pid, ptype, op, bad_value, good_value in cases:
+            with self.subTest(pid=pid, op=op):
+                created = self.routes['create_property']({
+                    'id': pid, 'name': 'Options', 'type': ptype,
+                    'options': [{'value': 'B', 'color': 'blue'}],
+                }, self.owner)
+                props = [{'id': pid, 'name': 'Options', 'type': ptype, 'options': []}]
+                def view_for(view_id, value):
+                    return [{
+                        'id': view_id, 'name': 'Filter', 'kind': 'table',
+                        'visible_properties': [pid], 'widths': {},
+                        'filters': [{
+                            'field': {'kind': 'property', 'id': pid},
+                            'op': op, 'value': value,
+                        }],
+                        'filter_match': 'and', 'sorts': [], 'group_by': None,
+                        'date_property_id': None,
+                    }]
+                with self.db() as c:
+                    before_count = c.execute(
+                        'SELECT count(*) AS n FROM collections WHERE workspace_id=%s',
+                        (DEFAULT,),
+                    ).fetchone()['n']
+                with self.assertRaises(HTTPException) as err:
+                    self.create_db(f'Canonical reject {pid}', props,
+                                   views=view_for('view-bad', bad_value),
+                                   default_view_id='view-bad')
+                self.assertEqual(
+                    (err.exception.status_code, err.exception.detail),
+                    (409, 'option_remap_required'),
+                )
+                with self.db() as c:
+                    self.assertEqual(
+                        c.execute(
+                            'SELECT count(*) AS n FROM collections WHERE workspace_id=%s',
+                            (DEFAULT,),
+                        ).fetchone()['n'], before_count)
+                    row = c.execute(
+                        'SELECT options, rev FROM property_definitions '
+                        'WHERE workspace_id=%s AND id=%s',
+                        (DEFAULT, pid),
+                    ).fetchone()
+                    self.assertEqual([o['value'] for o in row['options']], ['B'])
+                    self.assertEqual(int(row['rev']), created['rev'])
+                allowed = self.create_db(f'Canonical allow {pid}', props,
+                                         views=view_for('view-good', good_value),
+                                         default_view_id='view-good')
+                self.assertEqual(
+                    [o['value'] for o in allowed['properties'][0]['options']], ['B'])
+                queried = self.query_collection(
+                    allowed['id'], {'view_id': 'view-good'}, self.viewer)
+                self.assertEqual((queried['matched_count'], queried['items']), (0, []))
+
+    def test_round3_combined_schema_and_view_update_uses_canonical_catalog(self):
+        cases = (
+            ('combo_sel_eq', 'select', 'equals', 'A', 'B'),
+            ('combo_sel_ne', 'select', 'not_equals', 'A', 'B'),
+            ('combo_sel_in', 'select', 'in', ['A'], ['B']),
+            ('combo_multi_any', 'multi_select', 'any', ['A'], ['B']),
+            ('combo_multi_all', 'multi_select', 'all', ['A'], ['B']),
+        )
+        for pid, ptype, op, bad_value, good_value in cases:
+            with self.subTest(pid=pid, op=op):
+                created = self.routes['create_property']({
+                    'id': pid, 'name': 'Options', 'type': ptype,
+                    'options': [{'value': 'B', 'color': 'blue'}],
+                }, self.owner)
+                props = [{'id': pid, 'name': 'Options', 'type': ptype, 'options': []}]
+                db = self.create_db(f'Combo holder {pid}', props)
+                did = db['id']
+                baseline = self.db_meta(did)
+                def view_for(view_id, value):
+                    return [{
+                        'id': view_id, 'name': 'Filter', 'kind': 'table',
+                        'visible_properties': [pid], 'widths': {},
+                        'filters': [{
+                            'field': {'kind': 'property', 'id': pid},
+                            'op': op, 'value': value,
+                        }],
+                        'filter_match': 'and', 'sorts': [], 'group_by': None,
+                        'date_property_id': None,
+                    }]
+                with self.assertRaises(HTTPException) as err:
+                    self.update_collection(did, {
+                        'properties': props,
+                        'views': view_for('view-bad', bad_value),
+                        'default_view_id': 'view-bad',
+                        'expected_collection_rev': int(baseline['rev']),
+                    }, self.editor)
+                self.assertEqual(
+                    (err.exception.status_code, err.exception.detail),
+                    (409, 'option_remap_required'),
+                )
+                after_reject = self.db_meta(did)
+                self.assertEqual(int(after_reject['rev']), int(baseline['rev']))
+                self.assertEqual(after_reject['views'], baseline['views'])
+                self.assertEqual(after_reject['properties'], baseline['properties'])
+                self.assertEqual(after_reject['default_view_id'], baseline['default_view_id'])
+                with self.db() as c:
+                    row = c.execute(
+                        'SELECT options, rev FROM property_definitions '
+                        'WHERE workspace_id=%s AND id=%s',
+                        (DEFAULT, pid),
+                    ).fetchone()
+                    self.assertEqual([o['value'] for o in row['options']], ['B'])
+                    self.assertEqual(int(row['rev']), created['rev'])
+                allowed = self.update_collection(did, {
+                    'properties': props,
+                    'views': view_for('view-good', good_value),
+                    'default_view_id': 'view-good',
+                    'expected_collection_rev': int(baseline['rev']),
+                }, self.editor)
+                self.assertEqual(int(allowed['rev']), int(baseline['rev']) + 1)
+                self.assertEqual(
+                    [o['value'] for o in allowed['properties'][0]['options']], ['B'])
+                queried = self.query_collection(did, {'view_id': 'view-good'}, self.viewer)
+                self.assertEqual((queried['matched_count'], queried['items']), (0, []))

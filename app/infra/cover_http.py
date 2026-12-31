@@ -228,9 +228,6 @@ class CoverHttpClient:
         remaining = until - self._clock()
         return max(0.0, remaining)
 
-    def is_cooling_down(self, provider):
-        return self.cooldown_remaining(provider) > 0
-
     def note_rate_limit(self, provider, retry_after=None, *, default=60):
         seconds = retry_after if isinstance(retry_after, int) and 1 <= retry_after <= 3600 else default
         with self._cooldown_lock:

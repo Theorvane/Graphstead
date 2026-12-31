@@ -59,6 +59,21 @@ def property_definition_compat(c, wid, props, previous_props=None, collection_id
     return merged_changes
 
 
+def canonical_write_properties(c, wid, props, *, lock=False):
+    """Resolve validated request properties to the canonical options they merge to."""
+    merged_changes = property_definition_compat(c, wid, props, lock=lock)
+    resolved = []
+    for prop in props or []:
+        if not isinstance(prop, dict):
+            continue
+        clean = json.loads(json.dumps(prop))
+        pid = clean.get('id')
+        if clean.get('type') in ('select', 'multi_select') and pid in merged_changes:
+            clean['options'] = [dict(option) for option in merged_changes[pid]]
+        resolved.append(clean)
+    return resolved
+
+
 def validate_catalog_option_order_color(c, wid, props, *, lock=False):
     suffix = ' FOR UPDATE' if lock else ''
     for prop in props or []:
