@@ -4,6 +4,12 @@ Query requests accept an optional ``summaries`` list of
 ``{"property_id": str, "op": "sum"|"avg"|"populated_count"|"none"}`` entries.
 When absent the query response shape is unchanged; when present it adds
 ``summaries: {"filtered": [...], "groups": [{"key", "summaries": [...]}]}``.
+Each summary entry is ``{"property_id", "op", "value", "populated_count"}``:
+``populated_count`` is a JSON integer; ``sum`` and ``avg`` values are canonical
+plain fixed-point decimal strings (exact terminating values within 4096 digits,
+repeating averages rounded to 34 significant digits with ROUND_HALF_EVEN), or
+``null`` when no finite numeric cells are populated. ``populated_count`` op
+returns the exact count as its integer ``value``.
 """
 import base64
 import json

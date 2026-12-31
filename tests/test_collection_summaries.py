@@ -1,5 +1,6 @@
-"""Pure validation coverage for collection numeric summary contracts."""
+"""Pure validation and canonical decimal coverage for collection numeric summaries."""
 import unittest
+from decimal import Decimal
 
 from app.domain import collection_rules as rules
 
@@ -65,6 +66,61 @@ class CollectionSummaryValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rules.validate_summaries(
                 [{'property_id': 'amount', 'op': 'sum'}], remaining)
+
+    def test_exact_canonical_decimal_sum_and_average_contract(self):
+        self.assertEqual(rules.SUMMARY_AVG_PRECISION, 34)
+        self.assertEqual(rules.SUMMARY_MAX_DIGITS, 4096)
+        self.assertEqual(
+            rules.canonical_decimal(Decimal('1000000000000000') + Decimal('0.01')),
+            '1000000000000000.01',
+        )
+        self.assertEqual(
+            rules.canonical_summary_average(Decimal('1000000000000000.01'), 2),
+            '500000000000000.005',
+        )
+        self.assertEqual(
+            rules.canonical_decimal(Decimal('1e308') + Decimal('1e308')),
+            '2' + ('0' * 308),
+        )
+        self.assertEqual(
+            rules.canonical_summary_average(Decimal('2e308'), 2),
+            '1' + ('0' * 308),
+        )
+        self.assertEqual(
+            rules.canonical_summary_average(Decimal(10 ** 20) + Decimal(1), 2),
+            '50000000000000000000.5',
+        )
+        self.assertEqual(
+            rules.canonical_summary_average(Decimal(4), 3),
+            '1.333333333333333333333333333333333',
+        )
+        for raw, expected in (
+            (Decimal('0.00'), '0'),
+            (Decimal('-0.0'), '0'),
+            (Decimal('0.00100'), '0.001'),
+            (Decimal('1000.00'), '1000'),
+            (Decimal('-12.50'), '-12.5'),
+            (Decimal('1E+2'), '100'),
+            (Decimal('1E-2'), '0.01'),
+        ):
+            with self.subTest(raw=raw):
+                self.assertEqual(rules.canonical_decimal(raw), expected)
+        for bad in (Decimal('NaN'), Decimal('Infinity'), Decimal('-Infinity'), None, True, 1.5):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                rules.canonical_decimal(bad)
+        for bad_total, bad_count in (
+            (Decimal('1E+5000'), 1),
+            (Decimal('1E-5000'), 1),
+            (Decimal('1'), 0),
+            (Decimal('1'), True),
+            (Decimal('NaN'), 1),
+        ):
+            with self.subTest(total=bad_total, count=bad_count), self.assertRaises(ValueError):
+                rules.canonical_summary_average(bad_total, bad_count)
+        with self.assertRaisesRegex(ValueError, 'supported decimal precision'):
+            rules.canonical_decimal(Decimal('1E+5000'))
+        with self.assertRaisesRegex(ValueError, 'supported decimal precision'):
+            rules.canonical_decimal(Decimal('1E-5000'))
 
     def test_rejects_malformed_shapes_duplicates_and_bounds(self):
         bad_payloads = (

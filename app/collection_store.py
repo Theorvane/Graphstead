@@ -1,7 +1,5 @@
 """SQL effective item queries, ACL-bound counts, ordering and membership reads."""
 import json
-import math
-from decimal import Decimal
 
 from .domain import collection_rules as rules
 from . import property_store
@@ -220,20 +218,12 @@ def _sort_expr(ref, prop_map):
     return f'lower({sql})', params, True
 
 
-def _wire_number(value):
-    if value is None:
-        return None
-    if isinstance(value, Decimal):
-        if not value.is_finite():
-            return None
-        if value == value.to_integral_value():
-            return int(value)
-        converted = float(value)
-        return converted if math.isfinite(converted) else str(value)
-    return value
-
-
 def _summary_entry(pid, op, row):
+    """Project one exact summary value from SQL numeric SUM/COUNT.
+
+    sum/avg wire values are canonical decimal strings (see collection_rules);
+    populated_count is a JSON integer. Empty populations use null/0 metadata.
+    """
     populated = (
         int(row['populated_count'])
         if row is not None and row.get('populated_count') is not None else 0
@@ -243,9 +233,9 @@ def _summary_entry(pid, op, row):
     elif populated == 0 or row is None:
         value = None
     elif op == 'sum':
-        value = _wire_number(row.get('sum_value'))
+        value = rules.canonical_decimal(row.get('sum_value'))
     else:
-        value = _wire_number(row.get('avg_value'))
+        value = rules.canonical_summary_average(row.get('sum_value'), populated)
     return {
         'property_id': pid,
         'op': op,
@@ -428,7 +418,7 @@ def run_collection_query(
             row = c.execute(
                 EFFECTIVE_ITEMS_CTE
                 + f", scoped AS (SELECT {expr} AS v FROM effective_rows r WHERE {base_sql}) "
-                "SELECT count(v) AS populated_count, sum(v) AS sum_value, avg(v) AS avg_value "
+                "SELECT count(v) AS populated_count, sum(v) AS sum_value "
                 "FROM scoped WHERE v::text NOT IN ('NaN', 'Infinity', '-Infinity')",
                 cte_params + expr_params + base_params,
             ).fetchone()
@@ -441,8 +431,7 @@ def run_collection_query(
                     f"FROM effective_rows r WHERE {base_sql}) "
                     "SELECT group_key, "
                     "count(v) FILTER (WHERE v::text NOT IN ('NaN', 'Infinity', '-Infinity')) AS populated_count, "
-                    "sum(v) FILTER (WHERE v::text NOT IN ('NaN', 'Infinity', '-Infinity')) AS sum_value, "
-                    "avg(v) FILTER (WHERE v::text NOT IN ('NaN', 'Infinity', '-Infinity')) AS avg_value "
+                    "sum(v) FILTER (WHERE v::text NOT IN ('NaN', 'Infinity', '-Infinity')) AS sum_value "
                     "FROM scoped GROUP BY group_key ORDER BY group_key NULLS LAST",
                     cte_params + gparams + expr_params + base_params,
                 ).fetchall()

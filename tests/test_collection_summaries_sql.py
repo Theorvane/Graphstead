@@ -1,12 +1,15 @@
 """Disposable PostgreSQL coverage for authorized collection numeric summaries."""
 import json
 import os
+import shutil
+import subprocess
 import uuid
 from unittest.mock import patch
 
 import psycopg
 from psycopg.rows import dict_row
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
+from fastapi.testclient import TestClient
 
 from app import (
     collection_store,
@@ -38,9 +41,26 @@ def _summary_map(summaries):
     return {(entry['property_id'], entry['op']): entry for entry in summaries}
 
 
+class ClosingSQLFixture(SQLFixture):
+    def close(self):
+        self.connection.close()
+
+    def commit(self):
+        self.connection.commit()
+
+    def rollback(self):
+        self.connection.rollback()
+
+    def __exit__(self, *args):
+        try:
+            return self.connection.__exit__(*args)
+        finally:
+            self.connection.close()
+
+
 class SummaryDatabaseFixture(_KnowledgeDatabaseFixture):
     def db(self):
-        return SQLFixture(psycopg.connect(
+        return ClosingSQLFixture(psycopg.connect(
             host=str(self.socket), port=15439, dbname='postgres',
             options=f'-c search_path={self.schema},public -c lock_timeout=5000 -c statement_timeout=60000',
             row_factory=dict_row,
@@ -196,11 +216,14 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
         filtered = _summary_map(page_one['summaries']['filtered'])
         self.assertEqual(filtered[('amount', 'populated_count')]['value'], 6)
         self.assertEqual(filtered[('amount', 'populated_count')]['populated_count'], 6)
-        self.assertAlmostEqual(filtered[('amount', 'sum')]['value'], 23.3, places=10)
-        self.assertAlmostEqual(filtered[('amount', 'avg')]['value'], 23.3 / 6, places=10)
+        self.assertEqual(filtered[('amount', 'sum')]['value'], '23.3')
+        self.assertEqual(filtered[('amount', 'avg')]['value'], '3.883333333333333333333333333333333')
         self.assertEqual(filtered[('score', 'populated_count')]['value'], 4)
-        self.assertAlmostEqual(filtered[('score', 'sum')]['value'], 13.5, places=10)
-        self.assertAlmostEqual(filtered[('score', 'avg')]['value'], 3.375, places=10)
+        self.assertEqual(filtered[('score', 'sum')]['value'], '13.5')
+        self.assertEqual(filtered[('score', 'avg')]['value'], '3.375')
+        for entry in filtered.values():
+            if entry['op'] in ('sum', 'avg'):
+                self.assertIsInstance(entry['value'], str)
         self.assertEqual(page_one['summaries']['groups'], [])
 
         # Exact totals are identical for every page size and page offset.
@@ -218,9 +241,9 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
         }, self.editor)
         zm = _summary_map(zero['summaries']['filtered'])
         self.assertEqual((zm[('amount', 'sum')]['value'], zm[('amount', 'avg')]['value'],
-                          zm[('amount', 'populated_count')]['value']), (0, 0, 1))
+                          zm[('amount', 'populated_count')]['value']), ('0', '0', 1))
         self.assertEqual((zm[('score', 'sum')]['value'], zm[('score', 'populated_count')]['value']),
-                         (0, 1))
+                         ('0', 1))
 
         # All-empty matched rows return null aggregates and a zero count, not 0 sums.
         empty = self.query_collection(did, {
@@ -256,11 +279,11 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
         }, self.editor)
         fa = _summary_map(filtered_a['summaries']['filtered'])
         self.assertEqual(fa[('amount', 'populated_count')]['value'], 5)
-        self.assertAlmostEqual(fa[('amount', 'sum')]['value'], 18.3, places=10)
-        self.assertAlmostEqual(fa[('amount', 'avg')]['value'], 18.3 / 5, places=10)
+        self.assertEqual(fa[('amount', 'sum')]['value'], '18.3')
+        self.assertEqual(fa[('amount', 'avg')]['value'], '3.66')
         self.assertEqual(fa[('score', 'populated_count')]['value'], 3)
-        self.assertAlmostEqual(fa[('score', 'sum')]['value'], 3.5, places=10)
-        self.assertAlmostEqual(fa[('score', 'avg')]['value'], 3.5 / 3, places=10)
+        self.assertEqual(fa[('score', 'sum')]['value'], '3.5')
+        self.assertEqual(fa[('score', 'avg')]['value'], '1.166666666666666666666666666666667')
 
         filtered_b = self.query_collection(did, {
             'filters': [{'field': {'kind': 'property', 'id': 'status'}, 'op': 'equals', 'value': 'B'}],
@@ -268,8 +291,8 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
         }, self.editor)
         fb = _summary_map(filtered_b['summaries']['filtered'])
         self.assertEqual(fb[('amount', 'populated_count')]['value'], 1)
-        self.assertEqual(fb[('amount', 'sum')]['value'], 5)
-        self.assertEqual(fb[('amount', 'avg')]['value'], 5)
+        self.assertEqual(fb[('amount', 'sum')]['value'], '5')
+        self.assertEqual(fb[('amount', 'avg')]['value'], '5')
         self.assertEqual(fb[('score', 'populated_count')]['value'], 1)
 
     def test_grouped_summaries_cover_filtered_authorized_rows(self):
@@ -287,17 +310,17 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
         groups = {g['key']: _summary_map(g['summaries']) for g in grouped['summaries']['groups']}
         a = groups['A']
         self.assertEqual(a[('amount', 'populated_count')]['value'], 5)
-        self.assertAlmostEqual(a[('amount', 'sum')]['value'], 18.3, places=10)
-        self.assertAlmostEqual(a[('amount', 'avg')]['value'], 18.3 / 5, places=10)
+        self.assertEqual(a[('amount', 'sum')]['value'], '18.3')
+        self.assertEqual(a[('amount', 'avg')]['value'], '3.66')
         self.assertEqual(a[('amount', 'avg')]['populated_count'], 5)
         self.assertEqual(a[('score', 'populated_count')]['value'], 3)
-        self.assertAlmostEqual(a[('score', 'sum')]['value'], 3.5, places=10)
+        self.assertEqual(a[('score', 'sum')]['value'], '3.5')
         b = groups['B']
         self.assertEqual(b[('amount', 'populated_count')]['value'], 1)
-        self.assertEqual(b[('amount', 'sum')]['value'], 5)
-        self.assertEqual(b[('amount', 'avg')]['value'], 5)
+        self.assertEqual(b[('amount', 'sum')]['value'], '5')
+        self.assertEqual(b[('amount', 'avg')]['value'], '5')
         self.assertEqual(b[('score', 'populated_count')]['value'], 1)
-        self.assertEqual(b[('score', 'sum')]['value'], 10)
+        self.assertEqual(b[('score', 'sum')]['value'], '10')
 
         # Selected group paging keeps group and filtered summary totals stable.
         selected = self.query_collection(did, {
@@ -319,7 +342,7 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
         }, self.editor)
         self.assertEqual([g['key'] for g in filtered['summaries']['groups']], ['B'])
         b_filtered = _summary_map(filtered['summaries']['groups'][0]['summaries'])
-        self.assertEqual(b_filtered[('amount', 'sum')]['value'], 5)
+        self.assertEqual(b_filtered[('amount', 'sum')]['value'], '5')
         self.assertEqual(b_filtered[('amount', 'populated_count')]['value'], 1)
 
     def test_duplicate_and_linked_effective_row_semantics(self):
@@ -352,8 +375,8 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
             result = self.query_collection(did, {'limit': limit, 'summaries': summaries}, self.owner)
             entries = _summary_map(result['summaries']['filtered'])
             self.assertEqual(entries[('amount', 'populated_count')]['value'], 3)
-            self.assertEqual(entries[('amount', 'sum')]['value'], 9)
-            self.assertEqual(entries[('amount', 'avg')]['value'], 3)
+            self.assertEqual(entries[('amount', 'sum')]['value'], '9')
+            self.assertEqual(entries[('amount', 'avg')]['value'], '3')
         # Updating the canonical linked note changes only its effective row.
         updated = self.routes['update_note_properties'](
             linked['note_id'], {'properties': {'amount': 10}, 'expected_rev': 1}, self.owner)
@@ -361,8 +384,8 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
         result = self.query_collection(did, {'summaries': summaries}, self.owner)
         entries = _summary_map(result['summaries']['filtered'])
         self.assertEqual(entries[('amount', 'populated_count')]['value'], 3)
-        self.assertEqual(entries[('amount', 'sum')]['value'], 16)
-        self.assertAlmostEqual(entries[('amount', 'avg')]['value'], 16 / 3, places=10)
+        self.assertEqual(entries[('amount', 'sum')]['value'], '16')
+        self.assertEqual(entries[('amount', 'avg')]['value'], '5.333333333333333333333333333333333')
 
     def test_acl_hidden_revoked_ancestor_share_and_cross_workspace_zero_leakage(self):
         db = self.create_db('ACL', [
@@ -408,32 +431,31 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
 
         editor_entries, editor_result = summary_for(self.editor)
         self.assertEqual(editor_entries[('amount', 'populated_count')]['value'], 3)
-        self.assertEqual(editor_entries[('amount', 'sum')]['value'], 65)
-        self.assertEqual(editor_entries[('amount', 'avg')]['value'], 65 / 3)
+        self.assertEqual(editor_entries[('amount', 'sum')]['value'], '65')
+        self.assertEqual(editor_entries[('amount', 'avg')]['value'], '21.66666666666666666666666666666667')
         self.assertEqual(editor_entries[('amount', 'avg')]['populated_count'], 3)
         self.assertEqual(editor_result['item_count'], 3)
         self.assertEqual([g['key'] for g in editor_result['group_totals']], ['A', 'B'])
         editor_groups = {
             g['key']: _summary_map(g['summaries']) for g in editor_result['summaries']['groups']
         }
-        self.assertEqual(editor_groups['A'][('amount', 'sum')]['value'], 15)
-        self.assertEqual(editor_groups['A'][('amount', 'populated_count')]['value'], 2)
-        self.assertEqual(editor_groups['B'][('amount', 'sum')]['value'], 50)
+        self.assertEqual(editor_groups['A'][('amount', 'sum')]['value'], '15')
+        self.assertEqual(editor_groups['B'][('amount', 'sum')]['value'], '50')
         self.assertEqual(editor_groups['B'][('amount', 'populated_count')]['value'], 1)
 
         viewer_entries, viewer_result = summary_for(self.viewer)
         # Viewer lacks the direct share and never sees restricted/ancestor/deleted rows.
         self.assertEqual(viewer_entries[('amount', 'populated_count')]['value'], 2)
-        self.assertEqual(viewer_entries[('amount', 'sum')]['value'], 15)
-        self.assertEqual(viewer_entries[('amount', 'avg')]['value'], 7.5)
+        self.assertEqual(viewer_entries[('amount', 'sum')]['value'], '15')
+        self.assertEqual(viewer_entries[('amount', 'avg')]['value'], '7.5')
         self.assertEqual(viewer_result['item_count'], 2)
         self.assertEqual([g['key'] for g in viewer_result['group_totals']], ['A'])
 
         owner_entries, _ = summary_for(self.owner)
         # Owner sees all non-deleted authorized rows; deleted rows never fall back.
         self.assertEqual(owner_entries[('amount', 'populated_count')]['value'], 5)
-        self.assertEqual(owner_entries[('amount', 'sum')]['value'], 1165)
-        self.assertEqual(owner_entries[('amount', 'avg')]['value'], 233)
+        self.assertEqual(owner_entries[('amount', 'sum')]['value'], '1165')
+        self.assertEqual(owner_entries[('amount', 'avg')]['value'], '233')
 
         # Revoking the direct share removes the row from summaries immediately.
         with self.db() as c:
@@ -443,8 +465,8 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
             )
         revoked_entries, revoked_result = summary_for(self.editor)
         self.assertEqual(revoked_entries[('amount', 'populated_count')]['value'], 2)
-        self.assertEqual(revoked_entries[('amount', 'sum')]['value'], 15)
-        self.assertEqual(revoked_entries[('amount', 'avg')]['value'], 7.5)
+        self.assertEqual(revoked_entries[('amount', 'sum')]['value'], '15')
+        self.assertEqual(revoked_entries[('amount', 'avg')]['value'], '7.5')
         self.assertEqual(revoked_result['item_count'], 2)
         self.assertEqual([g['key'] for g in revoked_result['group_totals']], ['A'])
 
@@ -541,9 +563,124 @@ class CollectionSummaryQueryTests(SummaryDatabaseFixture):
             ],
         }, self.viewer)
         values = _summary_map(other_result['summaries']['filtered'])
-        self.assertEqual(values[('other_amount', 'sum')]['value'], 2.5)
-        self.assertEqual(values[('other_amount', 'avg')]['value'], 2.5)
+        self.assertEqual(values[('other_amount', 'sum')]['value'], '2.5')
+        self.assertEqual(values[('other_amount', 'avg')]['value'], '2.5')
         self.assertEqual(values[('other_amount', 'populated_count')]['value'], 1)
+
+    def test_http_query_summaries_exact_decimal_strings_filtered_and_grouped(self):
+        if not shutil.which('node'):
+            self.skipTest('node is required for JSON.parse regression check')
+        summaries = [
+            {'property_id': 'amount', 'op': 'sum'},
+            {'property_id': 'amount', 'op': 'avg'},
+            {'property_id': 'amount', 'op': 'populated_count'},
+        ]
+        cases = [
+            ('cent', [1000000000000000, 0.01],
+             '1000000000000000.01', '500000000000000.005'),
+            ('huge-finite', [1e308, 1e308],
+             '2' + ('0' * 308), '1' + ('0' * 308)),
+            ('large-integer', [10 ** 20, 1],
+             '100000000000000000001', '50000000000000000000.5'),
+            ('repeating', [1, 1, 2],
+             '4', '1.' + ('3' * 33)),
+        ]
+
+        def override_current(request: Request):
+            return {
+                'csrf': 'ok',
+                'scope': AccessScope(
+                    Principal(self.editor_uid, DEFAULT),
+                    state=request.scope.get('state', {}),
+                ),
+            }
+
+        headers = {'origin': self.main.ORIGIN, 'x-csrf': 'ok'}
+        with patch.dict(self.main.app.dependency_overrides, {self.main.current: override_current}):
+            client = TestClient(self.main.app, base_url=self.main.ORIGIN, headers=headers)
+            try:
+                for name, values, expected_sum, expected_avg in cases:
+                    db = self.create_db(f'Exact {name}', [
+                        {'id': 'status', 'name': 'Status', 'type': 'select', 'options': [
+                            {'value': 'All', 'color': 'gray'}]},
+                        {'id': 'amount', 'name': 'Amount', 'type': 'number'},
+                    ])
+                    did = db['id']
+                    for index, value in enumerate(values):
+                        self.add_row(did, f'{name} {index}', {'status': 'All', 'amount': value})
+                    meta = self.db_meta(did)
+                    url = f'/api/collections/{did}/query'
+                    body = {
+                        'expected_collection_rev': int(meta['rev']),
+                        'expected_content_rev': int(meta['content_rev']),
+                        'summaries': summaries,
+                    }
+                    filtered_response = client.post(url, json={**body, 'limit': 1})
+                    self.assertEqual(filtered_response.status_code, 200, filtered_response.text)
+                    filtered_payload = filtered_response.json()
+                    filtered = _summary_map(filtered_payload['summaries']['filtered'])
+                    self.assertEqual(filtered[('amount', 'sum')]['value'], expected_sum)
+                    self.assertEqual(filtered[('amount', 'avg')]['value'], expected_avg)
+                    self.assertEqual(filtered[('amount', 'sum')]['populated_count'], 2 if len(values) == 2 else 3)
+                    self.assertEqual(filtered[('amount', 'avg')]['populated_count'], 2 if len(values) == 2 else 3)
+                    self.assertEqual(
+                        filtered[('amount', 'populated_count')]['value'], 2 if len(values) == 2 else 3)
+                    self.assertIsInstance(filtered[('amount', 'sum')]['value'], str)
+                    self.assertIsInstance(filtered[('amount', 'avg')]['value'], str)
+
+                    grouped_response = client.post(
+                        url, json={**body, 'group_by': 'status', 'limit': 1, 'page': 2})
+                    self.assertEqual(grouped_response.status_code, 200, grouped_response.text)
+                    grouped_payload = grouped_response.json()
+                    self.assertEqual(
+                        [g['key'] for g in grouped_payload['summaries']['groups']], ['All'])
+                    grouped = _summary_map(grouped_payload['summaries']['groups'][0]['summaries'])
+                    self.assertEqual(grouped[('amount', 'sum')]['value'], expected_sum)
+                    self.assertEqual(grouped[('amount', 'avg')]['value'], expected_avg)
+                    self.assertEqual(grouped[('amount', 'sum')]['populated_count'], len(values))
+                    self.assertEqual(grouped[('amount', 'populated_count')]['value'], len(values))
+                    if name == 'huge-finite':
+                        script = r"""
+const fs = require('fs');
+const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+const sum = '2' + '0'.repeat(308);
+const avg = '1' + '0'.repeat(308);
+function inspect(entries) {
+  const by = Object.fromEntries(entries.map((e) => [e.property_id + ':' + e.op, e]));
+  if (typeof by['amount:sum'].value !== 'string' || typeof by['amount:avg'].value !== 'string') {
+    throw new Error('summary values must parse as JSON strings');
+  }
+  if (by['amount:sum'].value !== sum) throw new Error('sum mismatch');
+  if (by['amount:avg'].value !== avg) throw new Error('avg mismatch');
+  if (by['amount:populated_count'].value !== 2) throw new Error('count mismatch');
+}
+inspect(data.summaries.filtered);
+if (data.summaries.groups.length !== 1 || data.summaries.groups[0].key !== 'All') {
+  throw new Error('group mismatch');
+}
+inspect(data.summaries.groups[0].summaries);
+process.stdout.write('ok');
+"""
+                        checked = subprocess.run(
+                            ['node', '-e', script],
+                            input=grouped_response.text,
+                            text=True,
+                            capture_output=True,
+                            check=False,
+                        )
+                        self.assertEqual(checked.returncode, 0, checked.stderr)
+                        self.assertEqual(checked.stdout, 'ok')
+                    if name == 'cent':
+                        bad = client.post(url, json={
+                            **body,
+                            'summaries': [{'property_id': 'amount', 'op': 'sum(values)'}],
+                        })
+                        self.assertEqual(bad.status_code, 400)
+                        self.assertEqual(bad.json(), {'detail': 'Invalid summary operation'})
+                        self.assertEqual(bad.headers.get('cache-control'), 'no-store')
+                        self.assertNotIn('sum(values)', bad.text)
+            finally:
+                client.close()
 
 
 if __name__ == '__main__':
