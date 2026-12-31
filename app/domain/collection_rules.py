@@ -40,7 +40,7 @@ UNSET = object()
 _PROPERTY_KEYS = {'id', 'name', 'type', 'options'}
 _VIEW_KEYS = {
     'id', 'name', 'kind', 'visible_properties', 'widths', 'filters', 'filter_match', 'sorts',
-    'group_by', 'date_property_id',
+    'group_by', 'date_property_id', 'summaries',
 }
 _FILTER_OPS = {
     'contains', 'equals', 'not_equals', 'gt', 'gte', 'lt', 'lte', 'between',
@@ -588,6 +588,7 @@ def derive_virtual_views(properties, fallback_view_kind, lang='ko'):
             'sorts': [],
             'group_by': None,
             'date_property_id': None,
+            'summaries': [],
         }
         for kind in ('table', 'board', 'gallery', 'list')
     ]
@@ -1058,6 +1059,23 @@ def validate_summaries(raw, prop_map):
     return clean
 
 
+def validate_view_summaries(raw, prop_map):
+    """Validate saved per-view numeric summary preferences.
+
+    Stores one active operation per numeric property; ``none`` removes the
+    preference, matching the query contract's allowlist.
+    """
+    clean = validate_summaries(raw, prop_map)
+    if clean is None:
+        return []
+    seen = set()
+    for item in clean:
+        if item['property_id'] in seen:
+            raise ValueError('Duplicate summary property')
+        seen.add(item['property_id'])
+    return clean
+
+
 def canonical_decimal(value) -> str:
     """Render a finite summary number as an exact canonical decimal string.
 
@@ -1214,6 +1232,7 @@ def validate_views(views, properties, lang='ko', *, check_options=True) -> list[
         date_property_id = validate_date_property(raw.get('date_property_id'), prop_map)
         if kind == 'calendar' and date_property_id is None:
             raise ValueError('Calendar view requires a date property')
+        summaries = validate_view_summaries(raw.get('summaries'), prop_map)
         clean.append({
             'id': vid,
             'name': name,
@@ -1225,6 +1244,7 @@ def validate_views(views, properties, lang='ko', *, check_options=True) -> list[
             'sorts': sorts,
             'group_by': group_by,
             'date_property_id': date_property_id,
+            'summaries': summaries,
         })
     return clean
 
@@ -1419,6 +1439,15 @@ def rewrite_views_for_schema(views, old_props, new_props, option_maps):
                 if v.get('kind') == 'calendar':
                     raise ValueError('view_dependency')
                 v['date_property_id'] = None
+        if 'summaries' in v:
+            raw_summaries = v.get('summaries')
+            v['summaries'] = [
+                item for item in raw_summaries
+                if isinstance(item, dict)
+                and isinstance(item.get('property_id'), str)
+                and item['property_id'] in new_map
+                and new_map[item['property_id']].get('type') == 'number'
+            ] if isinstance(raw_summaries, list) else []
         try:
             validated = validate_views([v], new_props)
         except ValueError:

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { Collection } from "../../contracts/collections";
 import type {
@@ -87,6 +87,16 @@ function errorStatus(error: unknown): number {
     : 0;
 }
 
+// Both collection dialogs are nested under the active workspace's access guard.
+export const CollectionAccessErrorContext = createContext<
+  (error: unknown, message: string) => void
+>(() => {});
+
+export function isCollectionAccessDenied(error: unknown): boolean {
+  // A protected collection may return 404 to avoid disclosing its existence.
+  return [401, 403, 404].includes(errorStatus(error));
+}
+
 function cloneFieldList(fields: CollectionField[]): CollectionField[] {
   return fields.map((field) => {
     const copy: CollectionField = { id: field.id, name: field.name, type: field.type };
@@ -113,6 +123,7 @@ export function useCatalogDraft({
   onNotify: (message: string) => void;
 }) {
   const { t } = useTranslation();
+  const onAccessError = useContext(CollectionAccessErrorContext);
   const [fields, setFields] = useState<CollectionField[]>(() =>
     cloneFieldList(collection.properties),
   );
@@ -167,9 +178,18 @@ export function useCatalogDraft({
         setGlobalDefs(fresh);
         return fresh;
       }
-    } catch {}
+    } catch (error) {
+      // This workspace endpoint's 404 does not identify a collection denial.
+      if ([401, 403].includes(errorStatus(error))) {
+        onAccessError(
+          error,
+          translateCollectionError(error, (key) => t(key as never)),
+        );
+        return [];
+      }
+    }
     return globalDefsRef.current;
-  }, [propertiesClient]);
+  }, [propertiesClient, onAccessError, t]);
 
   useEffect(() => {
     if (!open) return;
@@ -297,6 +317,7 @@ export function useCatalogDraft({
       }
       if (status === 409 && code === "property_id_in_use") await fetchGlobals();
       const message = translateCollectionError(err, (key) => t(key as never));
+      onAccessError(err, message);
       setError(message);
       return { ok: false, status, code, message };
     } finally {
@@ -365,7 +386,9 @@ export function useCatalogDraft({
         setCatalogConflict(field.name);
         await fetchGlobals();
       }
-      setError(translateCollectionError(err, (key) => t(key as never)));
+      const message = translateCollectionError(err, (key) => t(key as never));
+      if ([401, 403].includes(errorStatus(err))) onAccessError(err, message);
+      setError(message);
       return null;
     } finally {
       setBusy(false);

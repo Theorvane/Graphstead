@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useContext, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
   AttachCandidate,
@@ -6,6 +6,11 @@ import type {
   AttachNotesResponse,
   CollectionsPort,
 } from "../../contracts/collections";
+import {
+  CollectionAccessErrorContext,
+  isCollectionAccessDenied,
+  translateCollectionError,
+} from "../properties/use-catalog-draft";
 
 export const MAX_ATTACH_SELECTION = 100;
 
@@ -18,12 +23,6 @@ function dedupeCandidates(items: AttachCandidate[]): AttachCandidate[] {
     out.push(item);
   }
   return out;
-}
-
-function errorStatus(error: unknown): number {
-  return error && typeof error === "object" && "status" in error
-    ? Number((error as { status?: unknown }).status)
-    : 0;
 }
 
 /** Candidate search, cross-page selection preservation and ID revalidation. */
@@ -43,6 +42,7 @@ export function useLinkCandidates({
   }>;
 }) {
   const { t } = useTranslation();
+  const onAccessError = useContext(CollectionAccessErrorContext);
   const tRef = useRef(t);
   tRef.current = t;
   const [searchInput, setSearchInput] = useState("");
@@ -108,6 +108,15 @@ export function useLinkCandidates({
     setHasMore(false);
     updateSelected(new Map());
   }
+  function handleAccessError(error: unknown) {
+    if (!isCollectionAccessDenied(error)) return false;
+    clearCandidatesAndSelection();
+    onAccessError(
+      error,
+      translateCollectionError(error, (key) => tRef.current(key as never)),
+    );
+    return true;
+  }
   async function verifySelectedOutsideVisible(
     visibleItems: AttachCandidate[],
     controller: AbortController,
@@ -147,11 +156,7 @@ export function useLinkCandidates({
       } catch (err) {
         if (controller.signal.aborted || seq !== seqRef.current) return;
         if ((err as { name?: string })?.name === "AbortError") return;
-        const status = errorStatus(err);
-        if (status === 403 || status === 404) {
-          clearCandidatesAndSelection();
-          return;
-        }
+        if (handleAccessError(err)) return;
       }
     }
   }
@@ -214,8 +219,7 @@ export function useLinkCandidates({
       .catch((err: unknown) => {
         if (controller.signal.aborted || seq !== seqRef.current) return;
         if ((err as { name?: string })?.name === "AbortError") return;
-        const status = errorStatus(err);
-        if (status === 403 || status === 404) updateSelected(new Map());
+        handleAccessError(err);
         setLoadError(tRef.current("collections.linkDocumentsLoadFailed"));
         itemsRef.current = [];
         setItems([]);
@@ -285,8 +289,7 @@ export function useLinkCandidates({
     } catch (err) {
       if (controller.signal.aborted || seq !== seqRef.current) return;
       if ((err as { name?: string })?.name === "AbortError") return;
-      const status = errorStatus(err);
-      if (status === 403 || status === 404) clearCandidatesAndSelection();
+      handleAccessError(err);
       setLoadError(tRef.current("collections.linkDocumentsLoadFailed"));
     }
   }
@@ -334,8 +337,7 @@ export function useLinkCandidates({
     } catch (err) {
       if (controller.signal.aborted || seq !== seqRef.current) return;
       if ((err as { name?: string })?.name === "AbortError") return;
-      const status = errorStatus(err);
-      if (status === 403 || status === 404) clearCandidatesAndSelection();
+      handleAccessError(err);
       setLoadError(tRef.current("collections.linkDocumentsLoadFailed"));
     } finally {
       if (seq === seqRef.current) setLoadingMore(false);
@@ -400,6 +402,7 @@ export function useLinkCandidates({
       return false;
     } catch (err) {
       if (session !== sessionRef.current || !openRef.current) return false;
+      handleAccessError(err);
       setError(tRef.current("errors.requestFailed"));
       return false;
     } finally {
