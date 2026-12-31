@@ -6,7 +6,7 @@ export const DEFAULT_SECTION_ORDER: readonly SectionId[] = [
   "favorites",
   "recent",
   "shared",
-  "databases",
+  "collections",
   "pages",
 ];
 export const MAX_PINNED_NOTES = 100;

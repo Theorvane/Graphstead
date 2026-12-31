@@ -16,6 +16,8 @@ from .infra import embedding_provider as provider
 from . import meetings_api
 
 EXTERNAL_JOB_LEASE_SECONDS = max(30, int(provider.TOTAL_TIMEOUT * 6))
+COVER_REPORTING_INTERVAL_SECONDS = 30
+COVER_REPORTING_BATCH_LIMIT = 25
 
 
 def write_state(c, snapshot, model, embedded, reused):
@@ -469,6 +471,51 @@ def _external_tick():
         return holder.get('note_id') is not None
 
 
+def drain_cover_reporting_events(limit=COVER_REPORTING_BATCH_LIMIT):
+    """Bounded retry drain for failed Unsplash download reports; quiet if disabled."""
+    try:
+        from . import cover_store
+        from .application import cover_commands
+        try:
+            commands = cover_commands.get_default_commands()
+        except RuntimeError:
+            # Standalone worker process: import the API composition root once so
+            # the cover command factory is configured with pinned transport.
+            from . import covers_api  # noqa: F401
+            commands = cover_commands.get_default_commands()
+        providers = getattr(commands, 'providers', None)
+        settings = getattr(providers, 'settings', None)
+        if (settings is None or getattr(providers, 'http', None) is None
+                or not getattr(settings, 'unsplash_enabled', False)):
+            return 0
+        db_factory = getattr(commands, '_db', None)
+        if db_factory is None:
+            return 0
+        with db_factory() as c:
+            cover_store.expire_exhausted_reporting_events(
+                c, max_attempts=cover_commands.REPORTING_MAX_ATTEMPTS,
+            )
+            events = cover_store.pending_reporting_events(
+                c, limit=limit, max_attempts=cover_commands.REPORTING_MAX_ATTEMPTS,
+                due_only=True,
+            )
+        if not events:
+            return 0
+        commands.deliver_events(events)
+        return len(events)
+    except Exception:
+        return 0
+
+
+def _cover_reporting_loop():
+    while True:
+        try:
+            drain_cover_reporting_events()
+        except Exception:
+            pass
+        time.sleep(COVER_REPORTING_INTERVAL_SECONDS)
+
+
 def _meeting_loop(step):
     # Dedicated consumers keep SQL expiry independent of both remote services.
     while True:
@@ -498,6 +545,7 @@ if __name__ == '__main__':
             time.sleep(5)
     for step in (meetings_api.expire_meetings, meetings_api.delete_meeting_objects, None):
         threading.Thread(target=_meeting_loop, args=(step,), daemon=True).start()
+    threading.Thread(target=_cover_reporting_loop, daemon=True).start()
     while True:
         try:
             if not tick():

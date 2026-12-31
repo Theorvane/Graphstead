@@ -1,6 +1,6 @@
 import * as MD from "../domain/markdown";
 import type { MarkdownBlock } from "../contracts/markdown";
-import type { WikiClient } from "../contracts/wiki";
+import type { NoteSummary, WikiClient } from "../contracts/wiki";
 import { isComposing } from "./events";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -21,6 +21,16 @@ import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
 import { flip, offset, shift, size } from "@floating-ui/dom";
 import { renderBlockMenu } from "./block-menu";
+import { citationLink } from "./note-navigation";
+import {
+  beginDocumentLink,
+  LINK_DOCUMENT_KEY,
+  LINK_DOCUMENT_SEARCH_LABEL,
+  linkDocumentIcon,
+  preserveWikilinksInMarkdown,
+  type DocumentLinkTarget,
+} from "./document-link";
+import { DocumentLinkDialog } from "./document-link-dialog";
 import "./block-editor.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import "@milkdown/crepe/theme/common/style.css";
@@ -153,6 +163,9 @@ function RichSegmentEditor({
   onHandle,
   onFocusSegment,
   onCaretMoved,
+  onDocumentLink,
+  linkDocumentLabel,
+  linkDocumentDescription,
 }: {
   initialMarkdown: string;
   lineEnding: "\n" | "\r\n";
@@ -167,6 +180,9 @@ function RichSegmentEditor({
   onHandle: (handle: SegmentHandle | null) => void;
   onFocusSegment?: () => void;
   onCaretMoved?: () => void;
+  onDocumentLink?: (target: DocumentLinkTarget) => void;
+  linkDocumentLabel: string;
+  linkDocumentDescription: string;
 }) {
   const root = useRef<HTMLDivElement>(null);
   const changeRef = useRef(onChange);
@@ -180,11 +196,15 @@ function RichSegmentEditor({
   const composingRef = useRef(false);
   const readOnlyRef = useRef(readOnly);
   const caretRef = useRef(onCaretMoved);
+  const linkRequestRef = useRef(onDocumentLink);
+  const linkCopyRef = useRef({ label: linkDocumentLabel, description: linkDocumentDescription });
+  linkCopyRef.current = { label: linkDocumentLabel, description: linkDocumentDescription };
   const crepeRef = useRef<Crepe | null>(null);
   const [copyStatus, setCopyStatus] = useState("");
   changeRef.current = onChange;
   readOnlyRef.current = readOnly;
   caretRef.current = onCaretMoved;
+  linkRequestRef.current = onDocumentLink;
 
   useEffect(() => {
     if (!root.current) return;
@@ -273,7 +293,24 @@ function RichSegmentEditor({
       },
       featureConfigs: {
         [Crepe.Feature.BlockEdit]: {
-          renderMenu: renderBlockMenu,
+          renderMenu: (context) =>
+            renderBlockMenu(context, {
+              label: (item) =>
+                item.key === LINK_DOCUMENT_KEY ? linkCopyRef.current.label : item.label,
+              description: (item) =>
+                item.key === LINK_DOCUMENT_KEY ? linkCopyRef.current.description : undefined,
+            }),
+          buildMenu: (builder) => {
+            if (readOnlyRef.current || !linkRequestRef.current) return;
+            builder.getGroup("text").addItem(LINK_DOCUMENT_KEY, {
+              label: LINK_DOCUMENT_SEARCH_LABEL,
+              icon: linkDocumentIcon,
+              onRun: (ctx) => {
+                if (readOnlyRef.current) return;
+                beginDocumentLink(ctx, (target) => linkRequestRef.current?.(target));
+              },
+            });
+          },
           slashMenu: {
             floatingUIOptions: {
               middleware: [
@@ -352,6 +389,7 @@ function RichSegmentEditor({
       },
     });
     instance.setReadonly(readOnlyRef.current);
+    preserveWikilinksInMarkdown(instance.editor);
     instance.editor.use(taskListShortcut());
     crepeRef.current = instance;
 
@@ -592,6 +630,7 @@ export function Blocks({
   api,
   documentKey,
   readOnly = false,
+  notes = [],
   onSection,
 }: {
   raw: string;
@@ -599,6 +638,7 @@ export function Blocks({
   api: WikiClient;
   documentKey: string;
   readOnly?: boolean;
+  notes?: NoteSummary[];
   onSection?: (value: string) => void;
 }) {
   const { t, i18n } = useTranslation();
@@ -614,6 +654,47 @@ export function Blocks({
   const [rawPreviews, setRawPreviews] = useState<Record<string, string>>({});
   const canvasRef = useRef<HTMLDivElement>(null);
   const canvasComposingRef = useRef(false);
+  const pendingLinkRef = useRef<DocumentLinkTarget | null>(null);
+  const restoreLinkFocusRef = useRef<(() => void) | null>(null);
+  const [linkPickerOpen, setLinkPickerOpen] = useState(false);
+
+  function requestDocumentLink(target: DocumentLinkTarget) {
+    pendingLinkRef.current = target;
+    restoreLinkFocusRef.current = null;
+    setLinkPickerOpen(true);
+  }
+  function finishDocumentLink(target?: NoteSummary) {
+    const pending = pendingLinkRef.current;
+    pendingLinkRef.current = null;
+    setLinkPickerOpen(false);
+    if (!pending) return;
+    if (target) {
+      try {
+        const link = citationLink({ id: target.id, anchor: "", title: target.title });
+        restoreLinkFocusRef.current = () => {
+          if (!pending.insert(link)) pending.cancel();
+        };
+        return;
+      } catch {}
+    }
+    restoreLinkFocusRef.current = () => pending.cancel();
+  }
+  function restoreLinkFocus() {
+    const restore = restoreLinkFocusRef.current;
+    restoreLinkFocusRef.current = null;
+    restore?.();
+  }
+  useEffect(() => {
+    if (!readOnly) return;
+    pendingLinkRef.current = null;
+    restoreLinkFocusRef.current = null;
+    setLinkPickerOpen(false);
+  }, [readOnly]);
+  useEffect(() => {
+    pendingLinkRef.current = null;
+    restoreLinkFocusRef.current = null;
+    setLinkPickerOpen(false);
+  }, [documentKey]);
 
   const crepeLocale = useMemo<Partial<CrepeLocale>>(
     () => ({
@@ -923,6 +1004,9 @@ export function Blocks({
               segmentId={seg.id}
               onFocusSegment={() => queueMicrotask(reportSectionFromSelection)}
               onCaretMoved={reportSectionFromSelection}
+              onDocumentLink={requestDocumentLink}
+              linkDocumentLabel={t("blocks.crepe.linkDocument")}
+              linkDocumentDescription={t("blocks.crepe.linkDocumentDescription")}
               onHandle={(handle) => {
                 if (handle) handlesRef.current.set(seg.id, handle);
                 else handlesRef.current.delete(seg.id);
@@ -946,6 +1030,14 @@ export function Blocks({
           />
         );
       })}
+      <DocumentLinkDialog
+        open={linkPickerOpen && !readOnly}
+        notes={notes}
+        currentId={documentKey}
+        onSelect={(target) => finishDocumentLink(target)}
+        onClose={() => finishDocumentLink()}
+        onRestoreFocus={restoreLinkFocus}
+      />
     </div>
   );
 }

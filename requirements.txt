@@ -13,3 +13,4 @@ mcp==1.30.0
 pycrdt==0.14.13
 websockets==17.4
 redis==6.4.0
+pillow==13.0.0

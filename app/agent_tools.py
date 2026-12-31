@@ -9,8 +9,10 @@ from uuid import UUID, uuid4
 
 from fastapi import HTTPException
 
-from . import chat_outbox, databases_api, read_service
+from .domain import cover_rules
+from . import chat_outbox, collection_store, property_store, read_service
 from .chunking import tasks as markdown_tasks
+from .domain import collection_rules as rules
 from .infra.storage import db
 
 MAX_ARG_BYTES = 4_096
@@ -150,7 +152,7 @@ TASK_RE = re.compile(r'^\s*[-*]\s+\[([ xX])\]\s+(.+)$', re.MULTILINE)
 TOOL_DEFS = [
     {
         'name': 'get_workspace_info',
-        'description': 'Return the active workspace ID, name, caller role, and counts of visible local notes and workspace databases.',
+        'description': 'Return the active workspace ID, name, caller role, and counts of visible local notes and workspace collections.',
         'parameters': {
             'type': 'object',
             'properties': {},
@@ -243,8 +245,8 @@ TOOL_DEFS = [
         },
     },
     {
-        'name': 'list_databases',
-        'description': 'List databases in the active workspace with name, description, row count, and default view.',
+        'name': 'list_collections',
+        'description': 'List collections in the active workspace with name, description, item counts, and default view.',
         'parameters': {
             'type': 'object',
             'properties': {},
@@ -293,28 +295,22 @@ TOOL_DEFS = [
         },
     },
     {
-        'name': 'get_database_schema',
-        'description': 'Inspect one workspace database schema and its opaque schema stamp.',
+        'name': 'get_collection_schema',
+        'description': 'Inspect one workspace collection schema and its opaque schema stamp.',
         'parameters': {
             'type': 'object',
-            'properties': {'database_id': _UUID_SCHEMA},
-            'required': ['database_id'],
+            'properties': {'collection_id': _UUID_SCHEMA},
+            'required': ['collection_id'],
             'additionalProperties': False,
         },
     },
     {
-        'name': 'query_database_rows',
-        'description': 'Query workspace database rows with literal search, typed filters, sorts, grouping and bounded pagination.',
+        'name': 'query_collection_items',
+        'description': 'Query workspace collection items with literal search, typed filters, sorts, grouping and bounded pagination.',
         'parameters': {
             'type': 'object',
             'properties': {
-                'database_id': _UUID_SCHEMA,
-                'query': {
-                    'anyOf': [
-                        {'type': 'string', 'minLength': 1, 'maxLength': 240},
-                        {'type': 'null'},
-                    ],
-                },
+                'collection_id': _UUID_SCHEMA,
                 'q': {
                     'anyOf': [
                         {'type': 'string', 'minLength': 1, 'maxLength': 240},
@@ -342,7 +338,7 @@ TOOL_DEFS = [
                 'limit': {'anyOf': [{'type': 'integer', 'minimum': 1, 'maximum': 50}, {'type': 'null'}]},
                 'offset': {'anyOf': [{'type': 'integer', 'minimum': 0, 'maximum': 10000}, {'type': 'null'}]},
             },
-            'required': ['database_id', 'query', 'q', 'filters', 'sorts', 'group_by', 'limit', 'offset'],
+            'required': ['collection_id', 'q', 'filters', 'sorts', 'group_by', 'limit', 'offset'],
             'additionalProperties': False,
         },
     },
@@ -418,8 +414,8 @@ TOOL_DEFS = [
         },
     },
     {
-        'name': 'create_database',
-        'description': 'Propose creating one explicit workspace database with no sample rows; requires explicit human approval.',
+        'name': 'create_collection',
+        'description': 'Propose creating one explicit workspace collection with no sample items; requires explicit human approval.',
         'parameters': {
             'type': 'object',
             'properties': {
@@ -436,7 +432,7 @@ TOOL_DEFS = [
                         {'type': 'null'},
                     ],
                 },
-                'default_view': {'type': 'string', 'enum': ['table', 'board', 'gallery', 'list']},
+                'default_view_kind': {'type': 'string', 'enum': ['table', 'board', 'gallery', 'list']},
                 'properties': {
                     'type': 'array',
                     'items': _PROPERTY_SCHEMA,
@@ -444,31 +440,31 @@ TOOL_DEFS = [
                     'maxItems': 30,
                 },
             },
-            'required': ['name', 'description', 'icon', 'default_view', 'properties'],
+            'required': ['name', 'description', 'icon', 'default_view_kind', 'properties'],
             'additionalProperties': False,
         },
     },
     {
-        'name': 'add_database_property',
-        'description': 'Propose appending one property to a database schema; requires explicit human approval.',
+        'name': 'add_collection_property',
+        'description': 'Propose appending one property to a collection schema; requires explicit human approval.',
         'parameters': {
             'type': 'object',
             'properties': {
-                'database_id': _UUID_SCHEMA,
+                'collection_id': _UUID_SCHEMA,
                 'expected_schema': _STAMP_SCHEMA,
                 'property': _PROPERTY_SCHEMA,
             },
-            'required': ['database_id', 'expected_schema', 'property'],
+            'required': ['collection_id', 'expected_schema', 'property'],
             'additionalProperties': False,
         },
     },
     {
-        'name': 'create_database_row',
-        'description': 'Propose creating one database row; requires explicit human approval.',
+        'name': 'create_collection_item',
+        'description': 'Propose creating one collection item; requires explicit human approval.',
         'parameters': {
             'type': 'object',
             'properties': {
-                'database_id': _UUID_SCHEMA,
+                'collection_id': _UUID_SCHEMA,
                 'expected_schema': _STAMP_SCHEMA,
                 'title': {'type': 'string', 'minLength': 1, 'maxLength': 200},
                 'icon': {
@@ -479,26 +475,28 @@ TOOL_DEFS = [
                 },
                 'cover': {
                     'anyOf': [
-                        {'type': 'string', 'minLength': 0, 'maxLength': 64},
+                        {'type': 'string', 'minLength': 0, 'maxLength': 64,
+                         'description': 'Empty, an existing preset ID, or an authorized cover:<32 hex> handle. Never a URL or CSS.'},
                         {'type': 'null'},
                     ],
                 },
                 'values': {'type': 'array', 'items': _CELL_SCHEMA, 'minItems': 0, 'maxItems': 30},
+                'create_document': {'type': 'boolean'},
             },
-            'required': ['database_id', 'expected_schema', 'title', 'icon', 'cover', 'values'],
+            'required': ['collection_id', 'expected_schema', 'title', 'icon', 'cover', 'values', 'create_document'],
             'additionalProperties': False,
         },
     },
     {
-        'name': 'update_database_row',
-        'description': 'Propose updating one database row; requires explicit human approval.',
+        'name': 'update_collection_item',
+        'description': 'Propose updating one collection item; requires explicit human approval.',
         'parameters': {
             'type': 'object',
             'properties': {
-                'database_id': _UUID_SCHEMA,
+                'collection_id': _UUID_SCHEMA,
                 'expected_schema': _STAMP_SCHEMA,
-                'row_id': _UUID_SCHEMA,
-                'expected_row': _STAMP_SCHEMA,
+                'item_id': _UUID_SCHEMA,
+                'expected_item': _STAMP_SCHEMA,
                 'title': {
                     'anyOf': [
                         {'type': 'string', 'minLength': 1, 'maxLength': 200},
@@ -513,31 +511,32 @@ TOOL_DEFS = [
                 },
                 'cover': {
                     'anyOf': [
-                        {'type': 'string', 'minLength': 0, 'maxLength': 64},
+                        {'type': 'string', 'minLength': 0, 'maxLength': 64,
+                         'description': 'Empty, an existing preset ID, or an authorized cover:<32 hex> handle. Never a URL or CSS.'},
                         {'type': 'null'},
                     ],
                 },
                 'values': {'type': 'array', 'items': _CELL_SCHEMA, 'minItems': 0, 'maxItems': 30},
             },
             'required': [
-                'database_id', 'expected_schema', 'row_id', 'expected_row',
+                'collection_id', 'expected_schema', 'item_id', 'expected_item',
                 'title', 'icon', 'cover', 'values',
             ],
             'additionalProperties': False,
         },
     },
     {
-        'name': 'delete_database_row',
-        'description': 'Propose permanently deleting one database row while leaving its linked page intact; requires explicit human approval.',
+        'name': 'delete_collection_item',
+        'description': 'Propose removing one collection item, keeping a linked document or permanently deleting a standalone item; requires explicit human approval.',
         'parameters': {
             'type': 'object',
             'properties': {
-                'database_id': _UUID_SCHEMA,
+                'collection_id': _UUID_SCHEMA,
                 'expected_schema': _STAMP_SCHEMA,
-                'row_id': _UUID_SCHEMA,
-                'expected_row': _STAMP_SCHEMA,
+                'item_id': _UUID_SCHEMA,
+                'expected_item': _STAMP_SCHEMA,
             },
-            'required': ['database_id', 'expected_schema', 'row_id', 'expected_row'],
+            'required': ['collection_id', 'expected_schema', 'item_id', 'expected_item'],
             'additionalProperties': False,
         },
     },
@@ -547,18 +546,18 @@ TOOL_BY_NAME = {t['name']: t for t in TOOL_DEFS}
 ALL_TOOL_NAMES = tuple(TOOL_BY_NAME.keys())
 WORKSPACE_READ_TOOL_NAMES = (
     'get_workspace_info', 'list_notes', 'read_note', 'search_notes',
-    'get_graph_neighbors', 'get_backlinks', 'list_databases', 'extract_tasks',
-    'get_page_tree', 'get_database_schema', 'query_database_rows',
+    'get_graph_neighbors', 'get_backlinks', 'list_collections', 'extract_tasks',
+    'get_page_tree', 'get_collection_schema', 'query_collection_items',
 )
 PROPOSAL_TOOL_NAMES = (
     'create_page', 'update_page', 'move_page', 'trash_page',
-    'create_database', 'add_database_property', 'create_database_row',
-    'update_database_row', 'delete_database_row',
+    'create_collection', 'add_collection_property', 'create_collection_item',
+    'update_collection_item', 'delete_collection_item',
 )
 EDITOR_TOOL_NAMES = WORKSPACE_READ_TOOL_NAMES + (
     'create_page', 'update_page', 'trash_page',
-    'create_database', 'add_database_property', 'create_database_row',
-    'update_database_row', 'delete_database_row',
+    'create_collection', 'add_collection_property', 'create_collection_item',
+    'update_collection_item', 'delete_collection_item',
 )
 OWNER_TOOL_NAMES = WORKSPACE_READ_TOOL_NAMES + PROPOSAL_TOOL_NAMES
 
@@ -576,22 +575,29 @@ STEP_LABELS = {
     'search_notes': ('문서 검색', 'Search notes'),
     'get_graph_neighbors': ('그래프 이웃 확인', 'Inspect graph neighbors'),
     'get_backlinks': ('역링크 확인', 'Inspect backlinks'),
-    'list_databases': ('데이터베이스 목록 조회', 'List databases'),
+    'list_collections': ('컬렉션 목록 조회', 'List collections'),
     'extract_tasks': ('할 일 추출', 'Extract tasks'),
     'get_page_tree': ('문서 트리 조회', 'Browse page tree'),
-    'get_database_schema': ('데이터베이스 구조 조회', 'Inspect database schema'),
-    'query_database_rows': ('데이터베이스 행 조회', 'Query database rows'),
+    'get_collection_schema': ('컬렉션 구조 확인', 'Inspect collection schema'),
+    'query_collection_items': ('컬렉션 항목 조회', 'Query collection items'),
     'create_page': ('문서 만들기', 'Create page'),
     'update_page': ('문서 수정', 'Update page'),
     'move_page': ('문서 이동', 'Move page'),
     'trash_page': ('휴지통으로 이동', 'Move page to Trash'),
-    'create_database': ('데이터베이스 만들기', 'Create database'),
-    'add_database_property': ('속성 추가', 'Add property'),
-    'create_database_row': ('행 만들기', 'Create row'),
-    'update_database_row': ('행 수정', 'Update row'),
-    'delete_database_row': ('행 영구 삭제', 'Permanently delete row'),
+    'create_collection': ('컬렉션 만들기', 'Create collection'),
+    'add_collection_property': ('속성 추가', 'Add property'),
+    'create_collection_item': ('항목 만들기', 'Create item'),
+    'update_collection_item': ('항목 수정', 'Update item'),
+    'delete_collection_item': ('항목 제거', 'Remove item'),
 }
 
+
+
+def validate_cover_argument(value):
+    """Closed-shape validation for agent-supplied covers; never performs I/O."""
+    if value is None:
+        return ''
+    return cover_rules.strict_cover(value)
 
 def _workspace_tool_names(role=None, durable=False):
     if durable is True and role == 'owner':
@@ -741,7 +747,7 @@ def _fit_json(data: dict, limit: int = MAX_RESULT_BYTES) -> str:
                 hi = mid - 1
         if best is not None:
             return _compact_json(best)
-    for list_key in ('notes', 'hits', 'edges', 'backlinks', 'databases', 'tasks', 'children', 'rows'):
+    for list_key in ('notes', 'hits', 'edges', 'backlinks', 'collections', 'tasks', 'children', 'items'):
         if list_key in slim and isinstance(slim[list_key], list) and slim[list_key]:
             items = slim[list_key]
             for n in range(len(items) - 1, -1, -1):
@@ -798,30 +804,12 @@ def _iso_stamp(value) -> str:
     return parsed.strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
-def _schema_stamp(row) -> str:
-    props = row['properties'] if isinstance(row['properties'], list) else []
-    views = row.get('views') if hasattr(row, 'get') else row['views']
-    payload = [
-        str(row['workspace_id']), str(row['id']), row['name'], row['icon'],
-        row['description'], row['default_view'], props,
-        int(row.get('rev') or 1), int(row.get('content_rev') or 1),
-        views if isinstance(views, list) else [],
-        row.get('default_view_id'), _iso_stamp(row['updated']),
-    ]
-    import hashlib
-    return hashlib.sha256(_canonical_json(payload).encode('utf-8')).hexdigest()
+def _schema_stamp(row, properties=None) -> str:
+    return rules.effective_collection_stamp(row, properties)
 
 
-def _row_stamp(row) -> str:
-    values = row['values'] if isinstance(row['values'], dict) else {}
-    payload = [
-        str(row['workspace_id']), str(row['database_id']), str(row['id']),
-        row['title'], row['icon'], row['cover'], values, int(row['position']),
-        int(row.get('rev') or 1),
-        str(row['note_id']) if row['note_id'] else None, _iso_stamp(row['updated']),
-    ]
-    import hashlib
-    return hashlib.sha256(_canonical_json(payload).encode('utf-8')).hexdigest()
+def _item_stamp(row, properties=None) -> str:
+    return rules.effective_item_stamp(row, properties)
 
 
 class ToolContext:
@@ -1213,7 +1201,7 @@ class ToolContext:
                 self._record_step(name, 'error', 'invalid_arguments')
                 return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
             for req in spec['parameters']['required']:
-                if req not in args:
+                if req not in args and not (name == 'create_collection_item' and req == 'create_document'):
                     self._record_step(name, 'error', 'invalid_arguments')
                     return self._charge({'error': 'invalid_arguments'}, reserve=reserve)
 
@@ -1285,8 +1273,8 @@ class ToolContext:
                 ).fetchone()
                 if not ws:
                     raise HTTPException(403, 'Workspace access denied')
-                db_count = c.execute(
-                    'SELECT count(*) AS cnt FROM workspace_databases WHERE workspace_id=%s',
+                collection_count = c.execute(
+                    'SELECT count(*) AS cnt FROM collections WHERE workspace_id=%s',
                     (self.scope.principal.workspace_id,),
                 ).fetchone()['cnt']
             count = len(allowed_ids)
@@ -1299,7 +1287,7 @@ class ToolContext:
                 'name': ws['name'],
                 'role': ws['role'],
                 'note_count': count,
-                'database_count': int(db_count),
+                'collection_count': int(collection_count),
             }
 
         if name == 'list_notes':
@@ -1678,44 +1666,78 @@ class ToolContext:
                 )
                 return data
 
-        if name == 'list_databases':
+        if name == 'list_collections':
             with db() as c:
-                self._current_bounds(c)
+                c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+                allowed_ids = self._current_bounds(c)
                 rows = c.execute(
-                    """SELECT d.id, d.name, d.description, d.default_view, d.default_view_id,
-                              d.views, d.rev, d.content_rev,
-                              (SELECT count(*) FROM database_rows r WHERE r.database_id=d.id AND r.workspace_id=d.workspace_id) AS row_count
-                       FROM workspace_databases d
+                    """SELECT d.id, d.name, d.description, d.icon, d.default_view_id,
+                              d.views, d.fallback_view_kind, d.properties, d.rev, d.content_rev,
+                              (SELECT count(*) FROM collection_items r
+                               LEFT JOIN notes n ON n.id=r.note_id AND n.workspace_id=r.workspace_id AND NOT n.deleted
+                               WHERE r.collection_id=d.id AND r.workspace_id=d.workspace_id
+                                 AND (r.note_id IS NULL OR (n.id IS NOT NULL AND r.note_id=ANY(%s::uuid[])))) AS item_count,
+                              (SELECT count(*) FROM collection_items r
+                               JOIN notes n ON n.id=r.note_id AND n.workspace_id=r.workspace_id AND NOT n.deleted
+                               WHERE r.collection_id=d.id AND r.workspace_id=d.workspace_id
+                                 AND r.note_id IS NOT NULL AND r.note_id=ANY(%s::uuid[])) AS document_count
+                       FROM collections d
                        WHERE d.workspace_id=%s
                        ORDER BY d.updated DESC, d.id LIMIT 30""",
-                    (self.scope.principal.workspace_id,),
+                    (allowed_ids, allowed_ids, self.scope.principal.workspace_id),
                 ).fetchall()
-            dbs = []
-            for r in rows:
-                _views, default_view_id = databases_api._effective_views(r)
-                dbs.append({
+                collection_ids = [str(r['id']) for r in rows]
+                collection_source_map = {}
+                catalog = property_store.catalog_defs(c, self.scope.principal.workspace_id)
+                if collection_ids:
+                    linked = c.execute(
+                        """SELECT DISTINCT r.collection_id, r.note_id
+                           FROM collection_items r
+                           JOIN notes n ON n.id=r.note_id AND n.workspace_id=r.workspace_id AND NOT n.deleted
+                           WHERE r.workspace_id=%s AND r.collection_id=ANY(%s::uuid[])
+                             AND r.note_id IS NOT NULL AND r.note_id=ANY(%s::uuid[])
+                           ORDER BY r.collection_id, r.note_id""",
+                        (self.scope.principal.workspace_id, collection_ids, allowed_ids),
+                    ).fetchall()
+                    for linked_row in linked:
+                        collection_source_map.setdefault(str(linked_row['collection_id']), set()).add(str(linked_row['note_id']))
+                prepared = []
+                for r in rows:
+                    copy = dict(r)
+                    copy['properties'] = property_store.canonical_properties(
+                        c, self.scope.principal.workspace_id,
+                        copy['properties'] if isinstance(copy['properties'], list) else [], catalog)
+                    _views, default_view_id, default_kind = rules.effective_views(copy)
+                    prepared.append((r, copy, default_view_id, default_kind))
+            collections = []
+            for r, copy, default_view_id, default_kind in prepared:
+                collections.append({
                     'id': str(r['id']),
                     'name': r['name'],
                     'description': _clamp_str(r['description'] or '', 300),
-                    'row_count': int(r['row_count']),
-                    'default_view': r['default_view'],
+                    'icon': r['icon'] or '',
+                    'item_count': int(r['item_count']),
+                    'document_count': int(r['document_count']),
                     'default_view_id': default_view_id,
-                    'default_view_kind': databases_api.effective_default_kind(r),
+                    'default_view_kind': default_kind,
                     'rev': int(r['rev']),
                     'content_rev': int(r['content_rev']),
                 })
-            base = {'databases': dbs, 'count': len(dbs), 'truncated': False}
-            data, cut = self._fit_list(base, 'databases', dbs)
+            base = {'collections': collections, 'count': len(collections), 'truncated': False}
+            data, cut = self._fit_list(base, 'collections', collections)
             if data is None:
                 self._record_step(name, 'error', 'result_too_large')
                 return {'error': 'result_too_large'}
-            count = len(data.get('databases') or [])
+            returned = data.get('collections') or []
+            for collection_item in returned:
+                self.sources.update(collection_source_map.get(str(collection_item.get('id')), set()))
+            count = len(returned)
             partial = bool(data.get('truncated'))
             if partial:
                 self.source_truncated = True
             self._record_step(
                 name, 'done',
-                f'{count}개' if self.lang == 'ko' else f'{count} db(s)',
+                f'{count}개' if self.lang == 'ko' else f'{count} collection(s)',
                 partial=partial,
             )
             return data
@@ -1916,30 +1938,30 @@ class ToolContext:
             )
             return data
 
-        if name == 'get_database_schema':
-            did = _strict_uuid(args['database_id'])
+        if name == 'get_collection_schema':
+            cid = _strict_uuid(args['collection_id'])
             with db() as c:
                 self._current_bounds(c)
                 wid = self.scope.principal.workspace_id
                 row = c.execute(
-                    """SELECT id, workspace_id, name, description, icon, default_view,
+                    """SELECT id, workspace_id, name, description, icon, fallback_view_kind,
                               default_view_id, properties, views, rev, content_rev, updated
-                       FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
-                    (did, wid),
+                       FROM collections WHERE id=%s AND workspace_id=%s""",
+                    (cid, wid),
                 ).fetchone()
                 if not row:
                     self._record_step(name, 'error', 'unavailable')
                     return {'error': 'unavailable'}
-                props = row['properties'] if isinstance(row['properties'], list) else []
-                stamp = _schema_stamp(row)
-                views, default_view_id = databases_api._effective_views(row)
-                kind = databases_api.effective_default_kind(row)
+                props = property_store.canonical_properties(
+                    c, wid, row['properties'] if isinstance(row['properties'], list) else [],
+                )
+                stamp = _schema_stamp(row, props)
+                views, default_view_id, kind = rules.effective_views(row)
             data = {
-                'database_id': did,
+                'collection_id': cid,
                 'name': row['name'],
                 'description': row['description'],
                 'icon': row['icon'],
-                'default_view': row['default_view'],
                 'default_view_id': default_view_id,
                 'default_view_kind': kind,
                 'views': views,
@@ -1957,23 +1979,18 @@ class ToolContext:
             )
             return data
 
-        if name == 'query_database_rows':
-            did = _strict_uuid(args['database_id'])
-            query = args.get('query')
-            q = args.get('q')
-            for value in (query, q):
-                if value is not None:
-                    if not isinstance(value, str) or not 1 <= len(value) <= 240:
-                        raise ValueError('Invalid query')
-                    if '\x00' in value:
-                        raise ValueError('Invalid query')
-                    try:
-                        value.encode('utf-8')
-                    except UnicodeEncodeError:
-                        raise ValueError('Invalid query') from None
-            if query is not None and q is not None and query != q:
-                raise ValueError('Conflicting query arguments')
-            term = q if q is not None else query
+        if name == 'query_collection_items':
+            cid = _strict_uuid(args['collection_id'])
+            term = args.get('q')
+            if term is not None:
+                if not isinstance(term, str) or not 1 <= len(term) <= 240:
+                    raise ValueError('Invalid query')
+                if '\x00' in term:
+                    raise ValueError('Invalid query')
+                try:
+                    term.encode('utf-8')
+                except UnicodeEncodeError:
+                    raise ValueError('Invalid query') from None
             limit = args.get('limit')
             if limit is None:
                 limit = 20
@@ -1994,53 +2011,66 @@ class ToolContext:
             if group_by is not None and not isinstance(group_by, str):
                 raise ValueError('Invalid group_by')
             with db() as c:
-                self._current_bounds(c)
+                c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+                allowed_ids = self._current_bounds(c)
                 wid = self.scope.principal.workspace_id
                 drow = c.execute(
-                    """SELECT id, workspace_id, name, description, icon, default_view,
+                    """SELECT id, workspace_id, name, description, icon, fallback_view_kind,
                               default_view_id, properties, views, rev, content_rev, updated
-                       FROM workspace_databases WHERE id=%s AND workspace_id=%s""",
-                    (did, wid),
+                       FROM collections WHERE id=%s AND workspace_id=%s""",
+                    (cid, wid),
                 ).fetchone()
                 if not drow:
                     self._record_step(name, 'error', 'unavailable')
                     return {'error': 'unavailable'}
-                stamp = _schema_stamp(drow)
-                result = databases_api.run_database_query(
-                    c, self.scope, drow,
+                props = property_store.canonical_properties(
+                    c, wid, drow['properties'] if isinstance(drow['properties'], list) else [],
+                )
+                dcopy = dict(drow)
+                dcopy['properties'] = props
+                stamp = _schema_stamp(dcopy, props)
+                result = collection_store.run_collection_query(
+                    c, self.scope, dcopy,
                     q=term, filters=filters, sorts=sorts, group_by=group_by,
                     limit=limit, offset=offset, lang=self.lang,
+                    allowed_note_ids=allowed_ids, collect_sources=True,
                 )
-            rows = result['rows']
+            self.sources.update(result.get('source_note_ids') or [])
+            rows = result['items']
             more = result['has_more']
             if more and offset + len(rows) > 10000:
                 self._record_step(name, 'error', 'limit_exceeded')
                 return {'error': 'limit_exceeded'}
             props = result['properties']
+            linked_sources = []
             items = []
             for row in rows:
+                if row.get('note_id'):
+                    linked_sources.append(str(row['note_id']))
                 items.append({
-                    'row_id': str(row['id']),
+                    'item_id': str(row['id']),
                     'title': row['title'],
                     'icon': row['icon'],
                     'cover': row['cover'],
-                    'values': databases_api._visible_values(row['values'], props),
-                    'position': int(row['position']),
+                    'values': rules.visible_values(row['values'], props),
+                    'position': int(row.get('visible_position') if row.get('visible_position') is not None else row['position']),
                     'rev': int(row['rev']),
-                    'row_stamp': _row_stamp(row),
+                    'item_stamp': _item_stamp(row, props),
                 })
+            self.sources.update(linked_sources)
             base = {
-                'database_id': did,
+                'collection_id': cid,
                 'schema_stamp': stamp,
                 'rev': int(drow['rev']),
                 'content_rev': int(drow['content_rev']),
-                'row_count': result['row_count'],
+                'item_count': result['item_count'],
+                'document_count': result['document_count'],
                 'matched_count': result['matched_count'],
                 'group_totals': result['group_totals'],
                 'next_offset': None,
                 'truncated': bool(more),
             }
-            data, cut = self._fit_list(base, 'rows', items, offset=offset, has_more=more)
+            data, cut = self._fit_list(base, 'items', items, offset=offset, has_more=more)
             if data is None:
                 self._record_step(name, 'error', 'result_too_large')
                 return {'error': 'result_too_large'}
@@ -2049,7 +2079,7 @@ class ToolContext:
                 self.source_truncated = True
             self._record_step(
                 name, 'done',
-                f"{len(data.get('rows') or [])}건" if self.lang == 'ko' else f"{len(data.get('rows') or [])} row(s)",
+                f"{len(data.get('items') or [])}건" if self.lang == 'ko' else f"{len(data.get('items') or [])} item(s)",
                 partial=partial,
             )
             return data
@@ -2076,7 +2106,7 @@ class ToolContext:
                 if name == 'move_page' and live_role != 'owner':
                     self._record_step(name, 'error', 'not_allowed')
                     return {'error': 'tool_unavailable'}
-                new_entity_id = str(uuid4()) if name in ('create_page', 'create_database', 'create_database_row') else None
+                new_entity_id = str(uuid4()) if name in ('create_page', 'create_collection', 'create_collection_item') else None
                 from . import agent_actions
                 try:
                     plan = agent_actions.prepare_action(c, self.scope, name, args, new_entity_id)

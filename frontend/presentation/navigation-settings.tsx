@@ -43,8 +43,8 @@ export function NavigationSettingsSection({
         return t("navigation.recent");
       case "shared":
         return t("sidebar.sharedWithMe");
-      case "databases":
-        return t("database.sidebarHeading");
+      case "collections":
+        return t("collections.sidebarHeading");
       case "pages":
         return t("sidebar.pagesHeading");
     }
