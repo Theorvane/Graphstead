@@ -147,6 +147,46 @@ _SORT_SCHEMA = {
     'additionalProperties': False,
 }
 
+_TEMPLATE_CELL_SCHEMA = {
+    'type': 'object',
+    'properties': {
+        'id': _PID_SCHEMA,
+        'value': {
+            'anyOf': [
+                {'type': 'string', 'minLength': 1, 'maxLength': 300},
+                {'type': 'number'},
+                {'type': 'boolean'},
+                {
+                    'type': 'array',
+                    'items': {'type': 'string', 'minLength': 1, 'maxLength': 60},
+                    'minItems': 0,
+                    'maxItems': 20,
+                },
+            ],
+        },
+    },
+    'required': ['id', 'value'],
+    'additionalProperties': False,
+}
+_TEMPLATE_PROPERTIES_SCHEMA = {
+    'anyOf': [
+        {'type': 'array', 'items': _TEMPLATE_CELL_SCHEMA, 'minItems': 0, 'maxItems': 30},
+        {'type': 'null'},
+    ],
+}
+_TEMPLATE_COLLECTIONS_SCHEMA = {
+    'anyOf': [
+        {'type': 'array', 'items': _UUID_SCHEMA, 'minItems': 0, 'maxItems': 20},
+        {'type': 'null'},
+    ],
+}
+_TEMPLATE_NULLABLE_TEXT = lambda minimum, maximum: {
+    'anyOf': [
+        {'type': 'string', 'minLength': minimum, 'maxLength': maximum},
+        {'type': 'null'},
+    ],
+}
+
 TASK_RE = re.compile(r'^\s*[-*]\s+\[([ xX])\]\s+(.+)$', re.MULTILINE)
 
 TOOL_DEFS = [
@@ -291,6 +331,32 @@ TOOL_DEFS = [
                 'offset': {'anyOf': [{'type': 'integer', 'minimum': 0, 'maximum': 10000}, {'type': 'null'}]},
             },
             'required': ['parent_id', 'path', 'limit', 'offset'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'list_note_templates',
+        'description': 'List shared workspace note templates (id, revision, name, description, icon, updated) without bodies. Workspace scope only; requires live workspace membership.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'offset': {'anyOf': [{'type': 'integer', 'minimum': 0, 'maximum': 10000}, {'type': 'null'}]},
+                'limit': {'anyOf': [{'type': 'integer', 'minimum': 1, 'maximum': 50}, {'type': 'null'}]},
+            },
+            'required': ['offset', 'limit'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'get_note_template',
+        'description': 'Read one shared workspace note template by UUID with a bounded Markdown body excerpt from the supplied character offset. Reports truncated and next_offset; template UUIDs are not note sources.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'template_id': _UUID_SCHEMA,
+                'offset': {'anyOf': [{'type': 'integer', 'minimum': 0, 'maximum': 262144}, {'type': 'null'}]},
+            },
+            'required': ['template_id', 'offset'],
             'additionalProperties': False,
         },
     },
@@ -540,6 +606,82 @@ TOOL_DEFS = [
             'additionalProperties': False,
         },
     },
+    {
+        'name': 'create_note_template',
+        'description': 'Propose creating one shared workspace note template, or saving a template by copying an existing template or readable note by reference; requires explicit human approval. Content fields are null when either source UUID is used.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'name': {'type': 'string', 'minLength': 1, 'maxLength': 100},
+                'description': _TEMPLATE_NULLABLE_TEXT(0, 500),
+                'title_pattern': _TEMPLATE_NULLABLE_TEXT(0, 512),
+                'body': _TEMPLATE_NULLABLE_TEXT(0, 4096),
+                'icon': _TEMPLATE_NULLABLE_TEXT(0, 16),
+                'cover': _TEMPLATE_NULLABLE_TEXT(0, 64),
+                'properties': _TEMPLATE_PROPERTIES_SCHEMA,
+                'collection_ids': _TEMPLATE_COLLECTIONS_SCHEMA,
+                'source_template_id': {'anyOf': [_UUID_SCHEMA, {'type': 'null'}]},
+                'source_note_id': {'anyOf': [_UUID_SCHEMA, {'type': 'null'}]},
+                'expected_rev': {'anyOf': [_REV_SCHEMA, {'type': 'null'}]},
+            },
+            'required': [
+                'name', 'description', 'title_pattern', 'body', 'icon', 'cover',
+                'properties', 'collection_ids', 'source_template_id',
+                'source_note_id', 'expected_rev',
+            ],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'update_note_template',
+        'description': 'Propose replacing all fields of one shared workspace note template with expected revision locking; existing pages stay unchanged. Requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'template_id': _UUID_SCHEMA,
+                'expected_rev': _REV_SCHEMA,
+                'name': {'type': 'string', 'minLength': 1, 'maxLength': 100},
+                'description': _TEMPLATE_NULLABLE_TEXT(0, 500),
+                'title_pattern': _TEMPLATE_NULLABLE_TEXT(0, 512),
+                'body': _TEMPLATE_NULLABLE_TEXT(0, 4096),
+                'icon': _TEMPLATE_NULLABLE_TEXT(0, 16),
+                'cover': _TEMPLATE_NULLABLE_TEXT(0, 64),
+                'properties': _TEMPLATE_PROPERTIES_SCHEMA,
+                'collection_ids': _TEMPLATE_COLLECTIONS_SCHEMA,
+            },
+            'required': [
+                'template_id', 'expected_rev', 'name', 'description', 'title_pattern',
+                'body', 'icon', 'cover', 'properties', 'collection_ids',
+            ],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'delete_note_template',
+        'description': 'Propose permanently deleting one shared workspace note template; existing pages stay unchanged. Requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {'template_id': _UUID_SCHEMA, 'expected_rev': _REV_SCHEMA},
+            'required': ['template_id', 'expected_rev'],
+            'additionalProperties': False,
+        },
+    },
+    {
+        'name': 'create_page_from_template',
+        'description': 'Propose creating one new page from a shared workspace note template; renders the title once at proposal time and requires explicit human approval.',
+        'parameters': {
+            'type': 'object',
+            'properties': {
+                'template_id': _UUID_SCHEMA,
+                'expected_rev': _REV_SCHEMA,
+                'parent_id': {'anyOf': [_UUID_SCHEMA, {'type': 'null'}]},
+                'title': {'anyOf': [{'type': 'string', 'minLength': 0, 'maxLength': 180}, {'type': 'null'}]},
+                'timezone': {'anyOf': [{'type': 'string', 'minLength': 1, 'maxLength': 64}, {'type': 'null'}]},
+            },
+            'required': ['template_id', 'expected_rev', 'parent_id', 'title', 'timezone'],
+            'additionalProperties': False,
+        },
+    },
 ]
 
 TOOL_BY_NAME = {t['name']: t for t in TOOL_DEFS}
@@ -547,17 +689,22 @@ ALL_TOOL_NAMES = tuple(TOOL_BY_NAME.keys())
 WORKSPACE_READ_TOOL_NAMES = (
     'get_workspace_info', 'list_notes', 'read_note', 'search_notes',
     'get_graph_neighbors', 'get_backlinks', 'list_collections', 'extract_tasks',
-    'get_page_tree', 'get_collection_schema', 'query_collection_items',
+    'get_page_tree', 'list_note_templates', 'get_note_template',
+    'get_collection_schema', 'query_collection_items',
 )
 PROPOSAL_TOOL_NAMES = (
     'create_page', 'update_page', 'move_page', 'trash_page',
     'create_collection', 'add_collection_property', 'create_collection_item',
     'update_collection_item', 'delete_collection_item',
+    'create_note_template', 'update_note_template', 'delete_note_template',
+    'create_page_from_template',
 )
 EDITOR_TOOL_NAMES = WORKSPACE_READ_TOOL_NAMES + (
     'create_page', 'update_page', 'trash_page',
     'create_collection', 'add_collection_property', 'create_collection_item',
     'update_collection_item', 'delete_collection_item',
+    'create_note_template', 'update_note_template', 'delete_note_template',
+    'create_page_from_template',
 )
 OWNER_TOOL_NAMES = WORKSPACE_READ_TOOL_NAMES + PROPOSAL_TOOL_NAMES
 
@@ -589,6 +736,12 @@ STEP_LABELS = {
     'create_collection_item': ('항목 만들기', 'Create item'),
     'update_collection_item': ('항목 수정', 'Update item'),
     'delete_collection_item': ('항목 제거', 'Remove item'),
+    'list_note_templates': ('템플릿 목록 조회', 'List templates'),
+    'get_note_template': ('템플릿 읽기', 'Read template'),
+    'create_note_template': ('템플릿 만들기', 'Create template'),
+    'update_note_template': ('템플릿 수정', 'Update template'),
+    'delete_note_template': ('템플릿 삭제', 'Delete template'),
+    'create_page_from_template': ('템플릿으로 문서 만들기', 'Create page from template'),
 }
 
 
@@ -747,7 +900,7 @@ def _fit_json(data: dict, limit: int = MAX_RESULT_BYTES) -> str:
                 hi = mid - 1
         if best is not None:
             return _compact_json(best)
-    for list_key in ('notes', 'hits', 'edges', 'backlinks', 'collections', 'tasks', 'children', 'items'):
+    for list_key in ('notes', 'hits', 'edges', 'backlinks', 'collections', 'tasks', 'children', 'items', 'templates'):
         if list_key in slim and isinstance(slim[list_key], list) and slim[list_key]:
             items = slim[list_key]
             for n in range(len(items) - 1, -1, -1):
@@ -1938,6 +2091,101 @@ class ToolContext:
             )
             return data
 
+        if name == 'list_note_templates':
+            offset = args.get('offset')
+            if offset is None:
+                offset = 0
+            elif type(offset) is not int or offset < 0 or offset > 10000:
+                raise ValueError('Invalid offset')
+            limit = args.get('limit')
+            if limit is None:
+                limit = 20
+            elif type(limit) is not int or limit < 1 or limit > MAX_LIST_LIMIT:
+                raise ValueError('Invalid limit')
+            from . import note_template_store
+            with db() as c:
+                c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+                self._current_bounds(c)
+                result = note_template_store.list_templates(c, self.scope)
+            # Re-check live workspace membership at result exposure.
+            with db() as c:
+                self._current_bounds(c)
+            all_templates = result.get('templates') or []
+            sliced = all_templates[offset:offset + limit]
+            has_more = offset + len(sliced) < len(all_templates)
+            base = {
+                'templates': sliced,
+                'count': len(sliced),
+                'has_more': has_more,
+                'next_offset': None,
+                'truncated': False,
+            }
+            data, cut = self._fit_list(base, 'templates', sliced, offset=offset, has_more=has_more)
+            if data is None:
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            returned = data.get('templates') or []
+            partial = bool(data.get('truncated') or data.get('has_more'))
+            if partial:
+                self.source_truncated = True
+            count = len(returned)
+            self._record_step(
+                name, 'done',
+                f'{count}개' if self.lang == 'ko' else f'{count} item(s)',
+                partial=partial,
+            )
+            return data
+
+        if name == 'get_note_template':
+            tid = _strict_uuid(args['template_id'])
+            offset = args.get('offset')
+            if offset is None:
+                offset = 0
+            elif type(offset) is not int or offset < 0 or offset > 262144:
+                raise ValueError('Invalid offset')
+            from . import note_template_store
+            with db() as c:
+                c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+                self._current_bounds(c)
+                detail = note_template_store.get_template(c, self.scope, tid)
+            # Re-check live workspace membership at result exposure.
+            with db() as c:
+                self._current_bounds(c)
+            full_body = detail.get('body') or ''
+            body_slice = full_body[offset:] if offset < len(full_body) else ''
+            base = {
+                'id': detail['id'],
+                'rev': detail['rev'],
+                'name': detail['name'],
+                'description': detail['description'],
+                'title_pattern': detail['title_pattern'],
+                'icon': detail['icon'],
+                'cover': detail['cover'],
+                'properties': detail['properties'],
+                'collection_ids': detail['collection_ids'],
+                'issues': detail['issues'],
+                'offset': offset,
+                'next_offset': offset + MAX_BODY_CHARS + 1,
+                'body': '',
+                'truncated': False,
+            }
+            if _encoded_bytes(base) > self._result_budget():
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            data, truncated = self._fit_body(base, body_slice, max_chars=MAX_BODY_CHARS)
+            if data is None:
+                self._record_step(name, 'error', 'result_too_large')
+                return {'error': 'result_too_large'}
+            consumed = len(data.get('body') or '')
+            partial = bool(truncated or len(body_slice) > consumed)
+            data['truncated'] = partial
+            data['next_offset'] = offset + consumed if partial else None
+            if partial:
+                self.source_truncated = True
+            detail_text = f"v{detail['rev']}" + (' (truncated)' if partial else '')
+            self._record_step(name, 'done', detail_text, partial=partial)
+            return data
+
         if name == 'get_collection_schema':
             cid = _strict_uuid(args['collection_id'])
             with db() as c:
@@ -2106,7 +2354,19 @@ class ToolContext:
                 if name == 'move_page' and live_role != 'owner':
                     self._record_step(name, 'error', 'not_allowed')
                     return {'error': 'tool_unavailable'}
-                new_entity_id = str(uuid4()) if name in ('create_page', 'create_collection', 'create_collection_item') else None
+                if any(k.startswith('_') for k in args):
+                    self._record_step(name, 'error', 'invalid_arguments')
+                    return {'error': 'invalid_arguments'}
+                if name == 'create_page_from_template':
+                    from datetime import datetime, timezone
+                    args = dict(args)
+                    args['_render_instant'] = datetime.now(timezone.utc).strftime(
+                        '%Y-%m-%dT%H:%M:%S.%fZ'
+                    )
+                new_entity_id = str(uuid4()) if name in (
+                    'create_page', 'create_collection', 'create_collection_item',
+                    'create_note_template', 'create_page_from_template',
+                ) else None
                 from . import agent_actions
                 try:
                     plan = agent_actions.prepare_action(c, self.scope, name, args, new_entity_id)

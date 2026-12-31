@@ -46,6 +46,10 @@ const PROPOSAL_ICONS: Record<string, string> = {
   create_collection_item: "plus",
   update_collection_item: "pen",
   delete_collection_item: "trash",
+  create_note_template: "source",
+  update_note_template: "pen",
+  delete_note_template: "trash",
+  create_page_from_template: "note",
 };
 const PROPOSAL_WARNINGS: Record<string, string> = {
   inherits_access: "agent.warningInheritsAccess",
@@ -60,6 +64,10 @@ const PROPOSAL_WARNINGS: Record<string, string> = {
   linked_page_unchanged: "agent.warningLinkedDocumentUnchanged",
   creates_linked_page: "agent.warningCreatesLinkedDocument",
   updates_linked_page: "agent.warningUpdatesLinkedDocument",
+  workspace_visibility: "agent.warningWorkspaceVisibility",
+  excluded_photo: "agent.warningExcludedPhoto",
+  existing_pages_unchanged: "agent.warningExistingPagesUnchanged",
+  permanent_template_delete: "agent.warningPermanentTemplateDelete",
 };
 const COLLECTION_VIEW_KEYS: Record<string, string> = {
   table: "collections.viewNames.table",
@@ -89,6 +97,10 @@ const PROPOSAL_KINDS = new Set([
   "create_collection_item",
   "update_collection_item",
   "delete_collection_item",
+  "create_note_template",
+  "update_note_template",
+  "delete_note_template",
+  "create_page_from_template",
 ]);
 function shortId(value: string): string {
   return value.length > 12 ? value.slice(0, 8) : value;
@@ -138,6 +150,8 @@ const STEP_TOOL_META: Record<string, { kind: AgentStepKind; labelKey: string }> 
   list_collections: { kind: "collection", labelKey: "agent.stepToolListCollections" },
   get_collection_schema: { kind: "collection", labelKey: "agent.stepToolGetCollectionSchema" },
   query_collection_items: { kind: "collection", labelKey: "agent.stepToolQueryCollectionItems" },
+  list_note_templates: { kind: "list", labelKey: "agent.stepToolListNoteTemplates" },
+  get_note_template: { kind: "read", labelKey: "agent.stepToolGetNoteTemplate" },
   extract_tasks: { kind: "tasks", labelKey: "agent.stepToolExtractTasks" },
   create_page: { kind: "propose", labelKey: "agent.stepToolCreatePage" },
   update_page: { kind: "propose", labelKey: "agent.stepToolUpdatePage" },
@@ -148,6 +162,10 @@ const STEP_TOOL_META: Record<string, { kind: AgentStepKind; labelKey: string }> 
   create_collection_item: { kind: "propose", labelKey: "agent.stepToolCreateCollectionItem" },
   update_collection_item: { kind: "propose", labelKey: "agent.stepToolUpdateCollectionItem" },
   delete_collection_item: { kind: "propose", labelKey: "agent.stepToolDeleteCollectionItem" },
+  create_note_template: { kind: "propose", labelKey: "agent.stepToolCreateNoteTemplate" },
+  update_note_template: { kind: "propose", labelKey: "agent.stepToolUpdateNoteTemplate" },
+  delete_note_template: { kind: "propose", labelKey: "agent.stepToolDeleteNoteTemplate" },
+  create_page_from_template: { kind: "propose", labelKey: "agent.stepToolCreatePageFromTemplate" },
   reasoning: { kind: "reasoning", labelKey: "agent.stepToolReasoning" },
   llm_synthesis: { kind: "synth", labelKey: "agent.stepToolLlmSynthesis" },
   tools_fallback: { kind: "fallback", labelKey: "agent.stepToolToolsFallback" },
@@ -3112,7 +3130,16 @@ export function AgentPanel({
             "update_collection_item",
             "delete_collection_item",
           ].includes(kind);
-          const destructive = kind === "trash_page" || kind === "delete_collection_item";
+          const isTemplate = [
+            "create_note_template",
+            "update_note_template",
+            "delete_note_template",
+          ].includes(kind);
+          const isTemplateApply = kind === "create_page_from_template";
+          const destructive =
+            kind === "trash_page" ||
+            kind === "delete_collection_item" ||
+            kind === "delete_note_template";
           const operationLabel =
             kind && PROPOSAL_KINDS.has(kind)
               ? t(`agent.operations.${kind}`)
@@ -3374,6 +3401,35 @@ export function AgentPanel({
                                 </span>
                               </div>
                             )}
+                            {preview.template && typeof preview.template.name === "string" && (
+                              <div className="agent-proposal-field">
+                                <span className="agent-proposal-label">
+                                  {t("agent.proposalTemplate")}
+                                </span>
+                                <span className="agent-proposal-value">
+                                  <bdi>{preview.template.name}</bdi>{" "}
+                                  <code
+                                    className="agent-proposal-id"
+                                    title={
+                                      typeof preview.template.id === "string"
+                                        ? preview.template.id
+                                        : undefined
+                                    }
+                                    aria-label={
+                                      typeof preview.template.id === "string"
+                                        ? preview.template.id
+                                        : undefined
+                                    }
+                                  >
+                                    {shortId(
+                                      typeof preview.template.id === "string"
+                                        ? preview.template.id
+                                        : "",
+                                    )}
+                                  </code>
+                                </span>
+                              </div>
+                            )}
                             {revisionText && (
                               <div className="agent-proposal-field">
                                 <span className="agent-proposal-label">
@@ -3492,10 +3548,54 @@ export function AgentPanel({
                                 s && Array.isArray(s.properties)
                                   ? (s.properties as CollectionField[])
                                   : [];
+                              const templatePropertyEntries =
+                                s &&
+                                s.properties &&
+                                typeof s.properties === "object" &&
+                                !Array.isArray(s.properties)
+                                  ? Object.entries(s.properties as Record<string, unknown>)
+                                  : [];
+                              const templateCollections =
+                                s && Array.isArray(s.collections)
+                                  ? (s.collections as Record<string, unknown>[])
+                                  : [];
+                              const templateCollectionIds =
+                                s && Array.isArray(s.collection_ids)
+                                  ? (s.collection_ids as unknown[])
+                                  : [];
+                              const previewCollections =
+                                isTemplateApply &&
+                                side === "after" &&
+                                Array.isArray(preview?.collections)
+                                  ? (preview.collections as unknown as Record<string, unknown>[])
+                                  : [];
+                              const templateSnap =
+                                isTemplate || (isTemplateApply && side === "before");
+                              const applyPage = isTemplateApply && side === "after";
                               const cells =
                                 s && Array.isArray(s.cells)
                                   ? (s.cells as Record<string, unknown>[])
                                   : [];
+                              const displayPropertyValue = (value: unknown): string => {
+                                if (value === null || value === undefined) {
+                                  return t("agent.proposalNoValue");
+                                }
+                                if (typeof value === "boolean") {
+                                  return t(value ? "agent.proposalYes" : "agent.proposalNo");
+                                }
+                                if (Array.isArray(value)) {
+                                  return value
+                                    .map((item) => visibleContent(String(item)))
+                                    .join(", ");
+                                }
+                                if (typeof value === "string") {
+                                  return visibleContent(value);
+                                }
+                                if (typeof value === "object") {
+                                  return visibleContent(JSON.stringify(value));
+                                }
+                                return String(value);
+                              };
                               return (
                                 <div className="agent-proposal-pane" key={side}>
                                   <div className="agent-proposal-pane-head">
@@ -3517,7 +3617,179 @@ export function AgentPanel({
                                       <span className="agent-proposal-empty">
                                         {t("agent.proposalNotApplicable")}
                                       </span>
-                                    ) : isPage ? (
+                                    ) : templateSnap ? (
+                                      <>
+                                        {typeof s.name === "string" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalName")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              <bdi>{s.name}</bdi>
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"description" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalDescription")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.description === "string" &&
+                                              s.description ? (
+                                                <bdi>{s.description}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"title_pattern" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalTitlePattern")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.title_pattern === "string" &&
+                                              s.title_pattern ? (
+                                                <code className="agent-proposal-id">
+                                                  {visibleContent(s.title_pattern)}
+                                                </code>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"icon" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalIcon")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.icon === "string" && s.icon ? (
+                                                <bdi>{s.icon}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"cover" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalCover")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.cover === "string" && s.cover ? (
+                                                <bdi>{s.cover}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {typeof s.rev === "number" && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalRevision")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {t("agent.proposalRevisionValue", { rev: s.rev })}
+                                            </span>
+                                          </div>
+                                        )}
+                                        <div className="agent-proposal-field">
+                                          <span className="agent-proposal-label">
+                                            {t("agent.proposalPropertyDefaults")}
+                                          </span>
+                                          {templatePropertyEntries.length === 0 ? (
+                                            <span className="agent-proposal-empty">
+                                              {t("agent.proposalNoValue")}
+                                            </span>
+                                          ) : (
+                                            <ul className="agent-proposal-properties">
+                                              {templatePropertyEntries.map(([pid, value]) => (
+                                                <li key={pid} className="agent-proposal-property">
+                                                  <div className="agent-proposal-property-head">
+                                                    <code
+                                                      className="agent-proposal-id"
+                                                      title={pid}
+                                                      aria-label={pid}
+                                                    >
+                                                      {shortId(pid)}
+                                                    </code>
+                                                  </div>
+                                                  <div className="agent-proposal-cell-value">
+                                                    <bdi>{displayPropertyValue(value)}</bdi>
+                                                  </div>
+                                                </li>
+                                              ))}
+                                            </ul>
+                                          )}
+                                        </div>
+                                        <div className="agent-proposal-field">
+                                          <span className="agent-proposal-label">
+                                            {t("agent.proposalLinkedCollections")}
+                                          </span>
+                                          {templateCollections.length === 0 &&
+                                          templateCollectionIds.length === 0 ? (
+                                            <span className="agent-proposal-empty">
+                                              {t("agent.proposalNoValue")}
+                                            </span>
+                                          ) : templateCollections.length > 0 ? (
+                                            <ul className="agent-proposal-properties">
+                                              {templateCollections.map((col, idx) => (
+                                                <li
+                                                  key={`${String(col.id ?? idx)}-${idx}`}
+                                                  className="agent-proposal-property"
+                                                >
+                                                  <bdi>
+                                                    {typeof col.name === "string"
+                                                      ? col.name
+                                                      : shortId(String(col.id ?? ""))}
+                                                  </bdi>{" "}
+                                                  <code
+                                                    className="agent-proposal-id"
+                                                    title={String(col.id ?? "")}
+                                                    aria-label={String(col.id ?? "")}
+                                                  >
+                                                    {shortId(String(col.id ?? ""))}
+                                                  </code>
+                                                </li>
+                                              ))}
+                                            </ul>
+                                          ) : (
+                                            <ul className="agent-proposal-properties">
+                                              {templateCollectionIds.map((cid, idx) => (
+                                                <li
+                                                  key={`${String(cid)}-${idx}`}
+                                                  className="agent-proposal-property"
+                                                >
+                                                  <code
+                                                    className="agent-proposal-id"
+                                                    title={String(cid)}
+                                                    aria-label={String(cid)}
+                                                  >
+                                                    {shortId(String(cid))}
+                                                  </code>
+                                                </li>
+                                              ))}
+                                            </ul>
+                                          )}
+                                        </div>
+                                        {body !== null && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalBody")}
+                                            </span>
+                                            <pre className="agent-proposal-pre" dir="ltr">
+                                              <bdi>{visibleContent(body)}</bdi>
+                                            </pre>
+                                          </div>
+                                        )}
+                                      </>
+                                    ) : isPage || applyPage ? (
                                       <>
                                         {typeof s.title === "string" && (
                                           <div className="agent-proposal-field">
@@ -3537,6 +3809,20 @@ export function AgentPanel({
                                             <span className="agent-proposal-value">
                                               {typeof s.icon === "string" && s.icon ? (
                                                 <bdi>{s.icon}</bdi>
+                                              ) : (
+                                                t("agent.proposalNoValue")
+                                              )}
+                                            </span>
+                                          </div>
+                                        )}
+                                        {"cover" in s && (
+                                          <div className="agent-proposal-field">
+                                            <span className="agent-proposal-label">
+                                              {t("agent.proposalCover")}
+                                            </span>
+                                            <span className="agent-proposal-value">
+                                              {typeof s.cover === "string" && s.cover ? (
+                                                <bdi>{s.cover}</bdi>
                                               ) : (
                                                 t("agent.proposalNoValue")
                                               )}
@@ -3607,6 +3893,117 @@ export function AgentPanel({
                                               <bdi>{visibleContent(body)}</bdi>
                                             </pre>
                                           </div>
+                                        )}
+                                        {applyPage && (
+                                          <>
+                                            <div className="agent-proposal-field">
+                                              <span className="agent-proposal-label">
+                                                {t("agent.proposalPropertyDefaults")}
+                                              </span>
+                                              {templatePropertyEntries.length === 0 ? (
+                                                <span className="agent-proposal-empty">
+                                                  {t("agent.proposalNoValue")}
+                                                </span>
+                                              ) : (
+                                                <ul className="agent-proposal-properties">
+                                                  {templatePropertyEntries.map(([pid, value]) => (
+                                                    <li
+                                                      key={pid}
+                                                      className="agent-proposal-property"
+                                                    >
+                                                      <div className="agent-proposal-property-head">
+                                                        <code
+                                                          className="agent-proposal-id"
+                                                          title={pid}
+                                                          aria-label={pid}
+                                                        >
+                                                          {shortId(pid)}
+                                                        </code>
+                                                      </div>
+                                                      <div className="agent-proposal-cell-value">
+                                                        <bdi>{displayPropertyValue(value)}</bdi>
+                                                      </div>
+                                                    </li>
+                                                  ))}
+                                                </ul>
+                                              )}
+                                            </div>
+                                            <div className="agent-proposal-field">
+                                              <span className="agent-proposal-label">
+                                                {t("agent.proposalLinkedCollections")}
+                                              </span>
+                                              {previewCollections.length === 0 &&
+                                              templateCollectionIds.length === 0 ? (
+                                                <span className="agent-proposal-empty">
+                                                  {t("agent.proposalNoValue")}
+                                                </span>
+                                              ) : previewCollections.length > 0 ? (
+                                                <ul className="agent-proposal-properties">
+                                                  {previewCollections.map((col, idx) => (
+                                                    <li
+                                                      key={`${String(col.id ?? idx)}-${idx}`}
+                                                      className="agent-proposal-property"
+                                                    >
+                                                      <bdi>
+                                                        {typeof col.name === "string"
+                                                          ? col.name
+                                                          : shortId(String(col.id ?? ""))}
+                                                      </bdi>{" "}
+                                                      <code
+                                                        className="agent-proposal-id"
+                                                        title={String(col.id ?? "")}
+                                                        aria-label={String(col.id ?? "")}
+                                                      >
+                                                        {shortId(String(col.id ?? ""))}
+                                                      </code>
+                                                    </li>
+                                                  ))}
+                                                </ul>
+                                              ) : (
+                                                <ul className="agent-proposal-properties">
+                                                  {templateCollectionIds.map((cid, idx) => (
+                                                    <li
+                                                      key={`${String(cid)}-${idx}`}
+                                                      className="agent-proposal-property"
+                                                    >
+                                                      <code
+                                                        className="agent-proposal-id"
+                                                        title={String(cid)}
+                                                        aria-label={String(cid)}
+                                                      >
+                                                        {shortId(String(cid))}
+                                                      </code>
+                                                    </li>
+                                                  ))}
+                                                </ul>
+                                              )}
+                                            </div>
+                                            {typeof s.template_id === "string" && (
+                                              <div className="agent-proposal-field">
+                                                <span className="agent-proposal-label">
+                                                  {t("agent.proposalTemplate")}
+                                                </span>
+                                                <span className="agent-proposal-value">
+                                                  <code
+                                                    className="agent-proposal-id"
+                                                    title={s.template_id}
+                                                    aria-label={s.template_id}
+                                                  >
+                                                    {shortId(s.template_id)}
+                                                  </code>
+                                                  {typeof s.template_rev === "number" && (
+                                                    <>
+                                                      {" "}
+                                                      {t("agent.proposalTemplateRevision")}:{" "}
+                                                      {t("agent.proposalRevisionValue", {
+                                                        rev: s.template_rev,
+                                                      })}
+                                                    </>
+                                                  )}
+                                                </span>
+                                              </div>
+                                            )}
+                                          </>
                                         )}
                                       </>
                                     ) : isCollection ? (
@@ -3853,8 +4250,13 @@ export function AgentPanel({
                               {preview.warnings.map((warning, idx) => (
                                 <li
                                   key={`${warning}-${idx}`}
-                                  className={`agent-proposal-warning${warning === "permanent_item_delete" ? " is-destructive" : ""}`}
-                                  role={warning === "permanent_item_delete" ? "alert" : undefined}
+                                  className={`agent-proposal-warning${warning === "permanent_item_delete" || warning === "permanent_template_delete" ? " is-destructive" : ""}`}
+                                  role={
+                                    warning === "permanent_item_delete" ||
+                                    warning === "permanent_template_delete"
+                                      ? "alert"
+                                      : undefined
+                                  }
                                 >
                                   <Icon name="warn" />
                                   <span>

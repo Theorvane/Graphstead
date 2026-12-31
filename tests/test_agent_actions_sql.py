@@ -1594,3 +1594,452 @@ class AgentActionsSQL(_KnowledgeDatabaseFixture):
                     property={'id': 'orphan_agent', 'name': 'Orphan', 'type': 'text', 'options': None},
                 ), None)
         self.assertEqual((err.exception.status_code, err.exception.detail), (409, 'property_id_in_use'))
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_note_template_proposals_preview_approve_receipts_and_source_save_as(self):
+        self.set_identity(self.owner_id, DEFAULT)
+        cid = self.insert_database('Template Team')
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO property_definitions(workspace_id,id,name,type,options,rev)
+                   VALUES(%s,'status','Status','select',%s::jsonb,1),
+                         (%s,'done','Done','checkbox','[]'::jsonb,1),
+                         (%s,'count','Count','number','[]'::jsonb,1)""",
+                (DEFAULT, json.dumps([{'value': 'Open', 'color': 'blue'}]),
+                 DEFAULT, DEFAULT),
+            )
+        sid = self.create_session()
+        create_args = {
+            'name': 'Standup', 'description': 'Team sync',
+            'title_pattern': '{{date}} {{time}} {{title}}', 'body': '## Agenda\r\n',
+            'icon': 'i:pen', 'cover': 'gradient-mist',
+            'properties': [
+                {'id': 'status', 'value': 'Open'}, {'id': 'done', 'value': False},
+                {'id': 'count', 'value': 0},
+            ],
+            'collection_ids': [cid], 'source_template_id': None,
+            'source_note_id': None, 'expected_rev': None,
+        }
+        ref = self.propose(sid, 'create_note_template', create_args)
+        self.assertEqual(self.count('note_templates'), 0)
+        self.assertEqual(self.count('note_template_requests'), 0)
+        detail = self.fetch_preview(sid, ref['proposal_id'])
+        self.assertEqual(detail['status'], 'pending')
+        self.assertNotIn('guard', detail)
+        preview = detail['preview']
+        self.assertEqual(preview['kind'], 'create_note_template')
+        self.assertIsNone(preview['before'])
+        self.assertEqual(preview['after']['name'], 'Standup')
+        self.assertEqual(preview['after']['properties'], {
+            'status': 'Open', 'done': False, 'count': 0,
+        })
+        self.assertEqual(preview['after']['collection_ids'], [cid])
+        self.assertIn('workspace_visibility', preview['warnings'])
+        self.assertEqual(len(preview['target_id']), 36)
+        again = self.fetch_preview(sid, ref['proposal_id'])
+        self.assertEqual(again['preview'], preview)
+        approved = self.approve(sid, ref)
+        self.assertEqual(approved.status_code, 200, approved.text)
+        self.assertEqual(approved.json()['status'], 'approved')
+        with self.db() as c:
+            tpl = c.execute('SELECT * FROM note_templates WHERE workspace_id=%s', (DEFAULT,)).fetchone()
+            self.assertIsNotNone(tpl)
+            self.assertEqual(str(tpl['id']), preview['target_id'])
+            self.assertEqual(tpl['name'], 'Standup')
+            self.assertEqual(tpl['body'], '## Agenda\r\n')
+            self.assertEqual(tpl['properties'], {'status': 'Open', 'done': False, 'count': 0})
+            link = c.execute('SELECT * FROM note_template_collections WHERE template_id=%s', (tpl['id'],)).fetchone()
+            self.assertEqual(str(link['collection_id']), cid)
+            receipt = c.execute(
+                'SELECT * FROM note_template_requests WHERE request_id=%s', (ref['proposal_id'],)
+            ).fetchone()
+            self.assertIsNotNone(receipt)
+            self.assertEqual(str(receipt['result_id']), str(tpl['id']))
+            self.assertEqual(int(receipt['result_rev']), 1)
+            self.assertEqual(len(bytes(receipt['fingerprint'])), 32)
+        tid = preview['target_id']
+        repeated = self.approve(sid, ref, detail['review_token'])
+        self.assertEqual(repeated.status_code, 200)
+        self.assertEqual(self.count('note_templates'), 1)
+        self.assertEqual(self.count('note_template_requests'), 1)
+        # Reject leaves no template and no receipt.
+        reject_ref = self.propose(sid, 'create_note_template', {**create_args, 'name': 'Rejected'})
+        rejected = self.reject(sid, reject_ref)
+        self.assertEqual(rejected.status_code, 200)
+        self.assertEqual(self.count('note_templates'), 1)
+        self.assertEqual(self.count('note_template_requests'), 1)
+
+        # Apply creates exactly one page only after explicit approval; frozen instant
+        # keeps the rendered preview stable across preview fetches.
+        page_args = {
+            'template_id': tid, 'expected_rev': 1, 'parent_id': None,
+            'title': 'Team', 'timezone': 'Asia/Seoul',
+        }
+        page_ref = self.propose(sid, 'create_page_from_template', page_args)
+        self.assertEqual(self.count('notes', 'title LIKE %s', ('%Team%',)), 0)
+        page_detail = self.fetch_preview(sid, page_ref['proposal_id'])
+        page_preview = page_detail['preview']
+        self.assertEqual(page_preview['kind'], 'create_page_from_template')
+        self.assertEqual(page_preview['template']['id'], tid)
+        self.assertEqual(page_preview['template']['body'], '## Agenda\r\n')
+        self.assertEqual(page_preview['after']['body'], '## Agenda\r\n')
+        self.assertRegex(page_preview['after']['title'], r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2} Team$')
+        self.assertEqual(page_preview['warnings'], ['inherits_access'])
+        page_detail2 = self.fetch_preview(sid, page_ref['proposal_id'])
+        self.assertEqual(page_detail2['preview'], page_preview)
+        self.assertEqual(self.count('notes', 'title LIKE %s', ('%Team%',)), 0)
+        page_ok = self.approve(sid, page_ref)
+        self.assertEqual(page_ok.status_code, 200, page_ok.text)
+        with self.db() as c:
+            note = c.execute(
+                "SELECT * FROM notes WHERE workspace_id=%s AND title LIKE %s", (DEFAULT, '%Team%')
+            ).fetchone()
+            self.assertIsNotNone(note)
+            self.assertEqual(note['body'], '## Agenda\r\n')
+            self.assertEqual(note['title'], page_preview['after']['title'])
+            self.assertEqual(note['icon'], 'i:pen')
+            self.assertEqual(note['cover'], 'gradient-mist')
+            self.assertEqual(int(note['rev']), 1)
+            props = c.execute('SELECT * FROM note_properties WHERE note_id=%s', (note['id'],)).fetchone()
+            self.assertEqual(props['properties'], {'status': 'Open', 'done': False, 'count': 0})
+            item = c.execute('SELECT * FROM collection_items WHERE note_id=%s', (note['id'],)).fetchone()
+            self.assertEqual(str(item['collection_id']), cid)
+            self.assertEqual(item['values'], {})
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM versions WHERE note_id=%s', (note['id'],)).fetchone()['n'], 1)
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM jobs WHERE note_id=%s', (note['id'],)).fetchone()['n'], 1)
+            receipt = c.execute(
+                'SELECT * FROM note_template_requests WHERE request_id=%s', (page_ref['proposal_id'],)
+            ).fetchone()
+            self.assertEqual(str(receipt['result_id']), str(note['id']))
+            self.assertEqual(int(receipt['result_rev']), 1)
+            note_id = str(note['id'])
+        repeated_page = self.approve(sid, page_ref, page_detail['review_token'])
+        self.assertEqual(repeated_page.status_code, 200)
+        self.assertEqual(self.count('notes', 'title LIKE %s', ('%Team%',)), 1)
+        self.assertEqual(self.count('note_template_requests'), 2)
+
+        # Update proposal replaces fields; existing pages stay unchanged.
+        update_args = {
+            'template_id': tid, 'expected_rev': 1, 'name': 'Standup 2',
+            'description': '' , 'title_pattern': '{{title}}', 'body': 'new body',
+            'icon': None, 'cover': None,
+            'properties': [{'id': 'status', 'value': 'Open'}],
+            'collection_ids': [cid],
+        }
+        update_ref = self.propose(sid, 'update_note_template', update_args)
+        update_detail = self.fetch_preview(sid, update_ref['proposal_id'])
+        self.assertEqual(update_detail['preview']['before']['name'], 'Standup')
+        self.assertEqual(update_detail['preview']['after']['name'], 'Standup 2')
+        self.assertIn('existing_pages_unchanged', update_detail['preview']['warnings'])
+        update_ok = self.approve(sid, update_ref)
+        self.assertEqual(update_ok.status_code, 200, update_ok.text)
+        with self.db() as c:
+            tpl = c.execute('SELECT * FROM note_templates WHERE id=%s', (tid,)).fetchone()
+            self.assertEqual(tpl['name'], 'Standup 2')
+            self.assertEqual(tpl['body'], 'new body')
+            self.assertEqual(int(tpl['rev']), 2)
+            self.assertEqual(c.execute('SELECT body FROM notes WHERE id=%s', (note_id,)).fetchone()['body'],
+                             '## Agenda\r\n')
+            receipt = c.execute(
+                'SELECT * FROM note_template_requests WHERE request_id=%s', (update_ref['proposal_id'],)
+            ).fetchone()
+            self.assertEqual(str(receipt['result_id']), tid)
+            self.assertEqual(int(receipt['result_rev']), 2)
+
+        # Stale expected revision blocks approval without writes.
+        stale_args = {**update_args, 'expected_rev': 2, 'name': 'Stale'}
+        stale_ref = self.propose(sid, 'update_note_template', stale_args)
+        stale_detail = self.fetch_preview(sid, stale_ref['proposal_id'])
+        with self.db() as c:
+            c.execute('UPDATE note_templates SET rev=3 WHERE id=%s', (tid,))
+        stale_ok = self.approve(sid, stale_ref, stale_detail['review_token'])
+        self.assertEqual(stale_ok.status_code, 409, stale_ok.text)
+        with self.db() as c:
+            self.assertEqual(c.execute('SELECT name FROM note_templates WHERE id=%s', (tid,)).fetchone()['name'],
+                             'Standup 2')
+
+        # Duplicate by template reference resolves current source on server.
+        dup_args = {
+            'name': 'Copy', 'description': None, 'title_pattern': None, 'body': None,
+            'icon': None, 'cover': None, 'properties': None, 'collection_ids': None,
+            'source_template_id': tid, 'source_note_id': None, 'expected_rev': 3,
+        }
+        dup_ref = self.propose(sid, 'create_note_template', dup_args)
+        dup_detail = self.fetch_preview(sid, dup_ref['proposal_id'])
+        self.assertEqual(dup_detail['preview']['before']['id'], tid)
+        self.assertEqual(dup_detail['preview']['after']['name'], 'Copy')
+        self.assertEqual(dup_detail['preview']['after']['body'], 'new body')
+        dup_ok = self.approve(sid, dup_ref)
+        self.assertEqual(dup_ok.status_code, 200, dup_ok.text)
+        with self.db() as c:
+            copies = c.execute(
+                "SELECT * FROM note_templates WHERE workspace_id=%s AND name='Copy'", (DEFAULT,)
+            ).fetchall()
+            self.assertEqual(len(copies), 1)
+            copy = copies[0]
+            self.assertEqual(copy['body'], 'new body')
+            self.assertEqual(int(copy['rev']), 1)
+            item = c.execute(
+                'SELECT * FROM note_template_collections WHERE template_id=%s', (copy['id'],)
+            ).fetchone()
+            self.assertEqual(str(item['collection_id']), cid)
+            copy_id = str(copy['id'])
+
+        # Delete proposal is destructive for the template only; pages stay.
+        del_ref = self.propose(sid, 'delete_note_template', {
+            'template_id': copy_id, 'expected_rev': 1,
+        })
+        del_detail = self.fetch_preview(sid, del_ref['proposal_id'])
+        self.assertIsNone(del_detail['preview']['after'])
+        self.assertIn('permanent_template_delete', del_detail['preview']['warnings'])
+        del_ok = self.approve(sid, del_ref)
+        self.assertEqual(del_ok.status_code, 200, del_ok.text)
+        with self.db() as c:
+            self.assertIsNone(c.execute('SELECT 1 FROM note_templates WHERE id=%s', (copy_id,)).fetchone())
+            self.assertIsNotNone(c.execute('SELECT 1 FROM notes WHERE id=%s', (note_id,)).fetchone())
+            receipt = c.execute(
+                'SELECT * FROM note_template_requests WHERE request_id=%s', (del_ref['proposal_id'],)
+            ).fetchone()
+            self.assertEqual(str(receipt['result_id']), copy_id)
+
+        # Save-as from a readable note: includes source id, exact body/title escape,
+        # false/0 properties, memberships, and explicit workspace/photo warnings.
+        source_id = self.insert_note(
+            'Source {{draft}}', 'source body\r\n',
+            icon='i:note', deleted=False,
+        )
+        with self.db() as c:
+            c.execute("UPDATE notes SET cover=%s WHERE id=%s", ('cover:' + 'a' * 32, source_id))
+            c.execute(
+                "INSERT INTO collection_items(id,collection_id,workspace_id,note_id,title,values,position) "
+                "VALUES(%s,%s,%s,%s,'Source row','{}'::jsonb,0)",
+                (str(uuid4()), cid, DEFAULT, source_id),
+            )
+            c.execute(
+                "INSERT INTO note_properties(workspace_id,note_id,properties,rev) VALUES(%s,%s,%s::jsonb,1)",
+                (DEFAULT, source_id, json.dumps({'done': False, 'count': 0})),
+            )
+        source_args = {
+            'name': 'From source', 'description': None, 'title_pattern': None,
+            'body': None, 'icon': None, 'cover': None, 'properties': None,
+            'collection_ids': None, 'source_template_id': None,
+            'source_note_id': source_id, 'expected_rev': 1,
+        }
+        source_ref = self.propose(sid, 'create_note_template', source_args)
+        source_detail = self.fetch_preview(sid, source_ref['proposal_id'])
+        source_preview = source_detail['preview']
+        self.assertEqual(source_preview['before']['id'], source_id)
+        self.assertIn('workspace_visibility', source_preview['warnings'])
+        self.assertIn('excluded_photo', source_preview['warnings'])
+        self.assertEqual(source_preview['after']['cover'], '')
+        self.assertEqual(source_preview['after']['title_pattern'], 'Source {{{{draft}}}}')
+        self.assertEqual(source_preview['after']['properties'], {'done': False, 'count': 0})
+        self.assertEqual(source_preview['after']['collection_ids'], [cid])
+        source_ok = self.approve(sid, source_ref)
+        self.assertEqual(source_ok.status_code, 200, source_ok.text)
+        with self.db() as c:
+            src_tpl = c.execute(
+                "SELECT * FROM note_templates WHERE workspace_id=%s AND name='From source'", (DEFAULT,)
+            ).fetchone()
+            self.assertEqual(src_tpl['body'], 'source body\r\n')
+            self.assertEqual(src_tpl['title_pattern'], 'Source {{{{draft}}}}')
+            self.assertEqual(src_tpl['cover'], '')
+            self.assertEqual(src_tpl['properties'], {'done': False, 'count': 0})
+        # Source deletion after proposal makes approval fail closed without writes.
+        source3 = self.insert_note('Ephemeral source', 'ephemeral')
+        ephemeral_ref = self.propose(sid, 'create_note_template', {
+            **source_args, 'name': 'Ephemeral template', 'source_note_id': source3,
+        })
+        ephemeral_detail = self.fetch_preview(sid, ephemeral_ref['proposal_id'])
+        with self.db() as c:
+            c.execute('UPDATE notes SET deleted=true WHERE id=%s', (source3,))
+        stale_source = self.approve(sid, ephemeral_ref, ephemeral_detail['review_token'])
+        self.assertIn(stale_source.status_code, (403, 404, 409), stale_source.text)
+        with self.db() as c:
+            self.assertIsNone(c.execute(
+                "SELECT 1 FROM note_templates WHERE workspace_id=%s AND name='Ephemeral template'", (DEFAULT,)
+            ).fetchone())
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_note_template_proposal_guards_track_referenced_definitions(self):
+        self.set_identity(self.owner_id, DEFAULT)
+        sid = self.create_session()
+        tid = str(uuid4())
+        source_id = self.insert_note('Definition source', 'source body')
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO property_definitions(workspace_id,id,name,type,options,rev)
+                   VALUES(%s,'status','Status','select',%s::jsonb,1),
+                         (%s,'unrelated','Unrelated','text','[]'::jsonb,1)""",
+                (DEFAULT, json.dumps([{'value': 'Open', 'color': 'blue'}]), DEFAULT),
+            )
+            c.execute(
+                """INSERT INTO note_templates(
+                     workspace_id,id,name,description,title_pattern,body,icon,cover,properties,created_by)
+                   VALUES(%s,%s,'Guarded','','','body','','',%s::jsonb,%s)""",
+                (DEFAULT, tid, json.dumps({'status': 'Open'}), self.owner_id),
+            )
+            c.execute(
+                """INSERT INTO note_properties(workspace_id,note_id,properties,rev)
+                   VALUES(%s,%s,%s::jsonb,1)""",
+                (DEFAULT, source_id, json.dumps({'status': 'Open'})),
+            )
+        scope = AccessScope(Principal(self.owner_id, DEFAULT))
+        create_args = {
+            'name': 'Guarded Copy', 'description': '', 'title_pattern': '',
+            'body': 'body', 'icon': None, 'cover': None,
+            'properties': [{'id': 'status', 'value': 'Open'}],
+            'collection_ids': [], 'source_template_id': None,
+            'source_note_id': None, 'expected_rev': None,
+        }
+        update_args = {
+            'template_id': tid, 'expected_rev': 1, 'name': 'Guarded Updated',
+            'description': '', 'title_pattern': '', 'body': 'body',
+            'icon': None, 'cover': None,
+            'properties': [{'id': 'status', 'value': 'Open'}],
+            'collection_ids': [],
+        }
+        new_id = str(uuid4())
+        with self.db() as c:
+            baseline_create = agent_actions.prepare_action(
+                c, scope, 'create_note_template', create_args, new_id,
+            )
+            baseline_update = agent_actions.prepare_action(
+                c, scope, 'update_note_template', update_args, None,
+            )
+        # Changing an unrelated definition leaves both digests identical and
+        # does not stale a pending creation approval.
+        create_ref = self.propose(sid, 'create_note_template', create_args)
+        create_detail = self.fetch_preview(sid, create_ref['proposal_id'])
+        with self.db() as c:
+            c.execute(
+                "UPDATE property_definitions SET rev=2, name='Unrelated 2' "
+                "WHERE workspace_id=%s AND id='unrelated'",
+                (DEFAULT,),
+            )
+            after_unrelated_create = agent_actions.prepare_action(
+                c, scope, 'create_note_template', create_args, new_id,
+            )
+            after_unrelated_update = agent_actions.prepare_action(
+                c, scope, 'update_note_template', update_args, None,
+            )
+        self.assertEqual(
+            agent_actions.plan_digest(baseline_create),
+            agent_actions.plan_digest(after_unrelated_create),
+        )
+        self.assertEqual(
+            agent_actions.plan_digest(baseline_update),
+            agent_actions.plan_digest(after_unrelated_update),
+        )
+        ok = self.approve(sid, create_ref, create_detail['review_token'])
+        self.assertEqual(ok.status_code, 200, ok.text)
+        self.assertEqual(self.count('note_templates'), 2)
+        self.assertEqual(self.count('note_template_requests'), 1)
+
+        # Changing a referenced select definition changes the digest and stales
+        # creation, copy-template, copy-note and update proposals before any write.
+        stale_create_ref = self.propose(
+            sid, 'create_note_template', {**create_args, 'name': 'Stale Create'},
+        )
+        stale_create_detail = self.fetch_preview(sid, stale_create_ref['proposal_id'])
+        stale_update_ref = self.propose(
+            sid, 'update_note_template', {**update_args, 'name': 'Stale Update'},
+        )
+        stale_update_detail = self.fetch_preview(sid, stale_update_ref['proposal_id'])
+        stale_dup_args = {
+            'name': 'Stale Copy Template', 'description': None, 'title_pattern': None,
+            'body': None, 'icon': None, 'cover': None, 'properties': None,
+            'collection_ids': None, 'source_template_id': tid,
+            'source_note_id': None, 'expected_rev': 1,
+        }
+        stale_dup_ref = self.propose(sid, 'create_note_template', stale_dup_args)
+        stale_dup_detail = self.fetch_preview(sid, stale_dup_ref['proposal_id'])
+        stale_note_args = {
+            'name': 'Stale Copy Note', 'description': None, 'title_pattern': None,
+            'body': None, 'icon': None, 'cover': None, 'properties': None,
+            'collection_ids': None, 'source_template_id': None,
+            'source_note_id': source_id, 'expected_rev': 1,
+        }
+        stale_note_ref = self.propose(sid, 'create_note_template', stale_note_args)
+        stale_note_detail = self.fetch_preview(sid, stale_note_ref['proposal_id'])
+        with self.db() as c:
+            create_before = agent_actions.prepare_action(
+                c, scope, 'create_note_template',
+                {**create_args, 'name': 'Stale Create'}, new_id,
+            )
+            update_before = agent_actions.prepare_action(
+                c, scope, 'update_note_template',
+                {**update_args, 'name': 'Stale Update'}, None,
+            )
+        with self.db() as c:
+            c.execute(
+                "UPDATE property_definitions SET rev=2, options=%s::jsonb "
+                "WHERE workspace_id=%s AND id='status'",
+                (json.dumps([
+                    {'value': 'Open', 'color': 'blue'},
+                    {'value': 'Closed', 'color': 'gray'},
+                ]), DEFAULT),
+            )
+            create_after = agent_actions.prepare_action(
+                c, scope, 'create_note_template',
+                {**create_args, 'name': 'Stale Create'}, new_id,
+            )
+            update_after = agent_actions.prepare_action(
+                c, scope, 'update_note_template',
+                {**update_args, 'name': 'Stale Update'}, None,
+            )
+        self.assertNotEqual(
+            agent_actions.plan_digest(create_before),
+            agent_actions.plan_digest(create_after),
+        )
+        self.assertNotEqual(
+            agent_actions.plan_digest(update_before),
+            agent_actions.plan_digest(update_after),
+        )
+        for ref, detail in (
+            (stale_create_ref, stale_create_detail),
+            (stale_update_ref, stale_update_detail),
+            (stale_dup_ref, stale_dup_detail),
+            (stale_note_ref, stale_note_detail),
+        ):
+            with self.subTest(proposal=ref['proposal_id']):
+                res = self.approve(sid, ref, detail['review_token'])
+                self.assertEqual(res.status_code, 409, res.text)
+                self.assertEqual(res.json()['detail'], 'proposal_stale')
+        with self.db() as c:
+            self.assertEqual(c.execute(
+                "SELECT count(*) AS n FROM note_templates WHERE workspace_id=%s", (DEFAULT,)
+            ).fetchone()['n'], 2)
+            self.assertEqual(c.execute(
+                "SELECT count(*) AS n FROM note_templates WHERE workspace_id=%s "
+                "AND name LIKE 'Stale%%'", (DEFAULT,)
+            ).fetchone()['n'], 0)
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM note_template_requests WHERE workspace_id=%s',
+                (DEFAULT,),
+            ).fetchone()['n'], 1)
+            tpl = c.execute(
+                'SELECT name, rev FROM note_templates WHERE workspace_id=%s AND id=%s',
+                (DEFAULT, tid),
+            ).fetchone()
+            self.assertEqual((tpl['name'], int(tpl['rev'])), ('Guarded', 1))
+
+        # An unrelated definition edit still lets a pending update approve.
+        unrelated_update_ref = self.propose(
+            sid, 'update_note_template', {**update_args, 'name': 'Guarded Updated'},
+        )
+        unrelated_update_detail = self.fetch_preview(sid, unrelated_update_ref['proposal_id'])
+        with self.db() as c:
+            c.execute(
+                "UPDATE property_definitions SET rev=3, name='Unrelated 3' "
+                "WHERE workspace_id=%s AND id='unrelated'",
+                (DEFAULT,),
+            )
+        res = self.approve(sid, unrelated_update_ref, unrelated_update_detail['review_token'])
+        self.assertEqual(res.status_code, 200, res.text)
+        with self.db() as c:
+            tpl = c.execute(
+                'SELECT name, rev FROM note_templates WHERE workspace_id=%s AND id=%s',
+                (DEFAULT, tid),
+            ).fetchone()
+            self.assertEqual((tpl['name'], int(tpl['rev'])), ('Guarded Updated', 2))

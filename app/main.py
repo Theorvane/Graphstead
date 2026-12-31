@@ -22,6 +22,7 @@ from . import agent_api
 from . import chat_outbox
 from . import collections_api
 from . import properties_api
+from . import note_templates_api
 from . import covers_api
 from . import cover_store
 from .application import cover_commands
@@ -1026,6 +1027,7 @@ from . import chat_api
 chat_api.register_chat_api(app,current,write_guard)
 collections_api.register_collections_api(app,current,write_guard)
 properties_api.register_properties_api(app,current,write_guard)
+note_templates_api.register_note_templates_api(app,current,write_guard)
 covers_api.register_covers_api(app,current,write_guard,workspace_current=session_for_workspace)
 embedding_api.register_embedding_api(app,current,write_guard)
 voice_api.register_voice_api(app,current,write_guard)

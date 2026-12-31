@@ -2,6 +2,7 @@
 import asyncio
 import os
 import time
+import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -1035,3 +1036,92 @@ class ToolSQL(_KnowledgeDatabaseFixture):
         self.assertEqual(queried['group_totals'], [{'key': 'A', 'count': 1}])
         self.assertEqual(len(queried['items']), 1)
         self.assertEqual(ctx.sources, {n1})
+
+    @unittest.skipUnless(os.getenv('GRAPHSTEAD_TEST_POSTGRES') == '1', 'requires PostgreSQL')
+    def test_note_template_read_tools_scope_budget_sources_and_membership(self):
+        from app import note_template_store
+        tid1 = str(uuid4())
+        tid2 = str(uuid4())
+        long_body = 'start\r\nCafe\u0301\r\n' + ('a' * 9000) + '\nend'
+        with self.db() as c:
+            c.execute(
+                """INSERT INTO note_templates(
+                     workspace_id,id,name,description,title_pattern,body,icon,cover,
+                     properties,created_by,rev,updated)
+                   VALUES(%s,%s,'Long','desc one','{{date}} {{title}}',%s,'i:pen',
+                          'gradient-mist','{}'::jsonb,%s,3,now()-interval '2 minutes'),
+                         (%s,%s,'Short','desc two','', 'short body','','',
+                          '{}'::jsonb,%s,1,now())""",
+                (DEFAULT, tid1, long_body, OWNER, DEFAULT, tid2, OWNER),
+            )
+        ctx = self.ctx(self.viewer)
+        listed = self.invoke(ctx, 'list_note_templates', offset=None, limit=1)
+        self.assertEqual(listed['count'], 1)
+        self.assertEqual(listed['next_offset'], 1)
+        self.assertTrue(listed['has_more'])
+        self.assertTrue(listed['truncated'])
+        self.assertEqual(listed['templates'][0]['id'], tid2)
+        self.assertNotIn('body', listed['templates'][0])
+        self.assertNotIn('properties', listed['templates'][0])
+        page2 = self.invoke(ctx, 'list_note_templates', offset=1, limit=1)
+        self.assertEqual(page2['templates'][0]['id'], tid1)
+        self.assertIsNone(page2['next_offset'])
+        self.assertFalse(page2['has_more'])
+        self.assertEqual(ctx.sources, set())
+        # Template UUIDs never become note sources, even after reading bodies.
+        pieces = []
+        offset = None
+        for _ in range(4):
+            detail = self.invoke(ctx, 'get_note_template', template_id=tid1, offset=offset)
+            self.assertNotIn('error', detail)
+            self.assertLessEqual(
+                len(json.dumps(detail, ensure_ascii=False, separators=(',', ':')).encode('utf-8')),
+                tools.MAX_RESULT_BYTES,
+            )
+            pieces.append(detail['body'])
+            self.assertEqual(detail['id'], tid1)
+            self.assertEqual(detail['rev'], 3)
+            if not detail['truncated']:
+                self.assertIsNone(detail['next_offset'])
+                break
+            self.assertIsNotNone(detail['next_offset'])
+            self.assertGreater(detail['next_offset'], offset or 0)
+            offset = detail['next_offset']
+        self.assertEqual(''.join(pieces), long_body)
+        self.assertEqual(ctx.sources, set())
+        self.assertNotIn(tid1, ctx.sources)
+        # Example/note/graph scope matrices do not widen template reads.
+        for mode in ('note', 'graph'):
+            narrow = self.ctx(self.viewer, mode)
+            self.assertIn('error', self.invoke(narrow, 'list_note_templates', offset=None, limit=None))
+            self.assertIn('error', self.invoke(narrow, 'get_note_template', template_id=tid1, offset=None))
+        missing = self.invoke(ctx, 'get_note_template', template_id=str(uuid4()), offset=None)
+        self.assertIn('error', missing)
+        # Membership revoked before exposure raises 403.
+        with self.db() as c:
+            c.execute('DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                      (DEFAULT, self.uid))
+        with self.assertRaises(HTTPException) as revoked:
+            ctx.execute('list_note_templates', json.dumps({'offset': None, 'limit': None}))
+        self.assertEqual(revoked.exception.status_code, 403)
+        with self.db() as c:
+            c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer')", (DEFAULT, self.uid))
+        # Revocation between DB read and result exposure is caught by the live recheck.
+        original = note_template_store.list_templates
+        fired = {'done': False}
+        def revoke_after_read(c, scope):
+            result = original(c, scope)
+            if not fired['done']:
+                fired['done'] = True
+                with self.db() as c2:
+                    c2.execute('DELETE FROM workspace_members WHERE workspace_id=%s AND user_id=%s',
+                               (DEFAULT, self.uid))
+            return result
+        live_ctx = self.ctx(self.viewer)
+        with patch.object(note_template_store, 'list_templates', side_effect=revoke_after_read):
+            with self.assertRaises(HTTPException) as live_revoked:
+                live_ctx.execute('list_note_templates', json.dumps({'offset': None, 'limit': None}))
+        self.assertEqual(live_revoked.exception.status_code, 403)
+        with self.db() as c:
+            c.execute("INSERT INTO workspace_members VALUES(%s,%s,'viewer') ON CONFLICT DO NOTHING",
+                      (DEFAULT, self.uid))

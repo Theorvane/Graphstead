@@ -54,6 +54,8 @@ class PluginSystemTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_custom_manifest({"id": first_builtin, "name": "Spoof"})
         with self.assertRaises(ValueError):
+            validate_custom_manifest({"id": "obsidian-daily-notes", "name": "Retired Spoof"})
+        with self.assertRaises(ValueError):
             validate_custom_manifest(
                 {"id": "bad-css", "name": "Bad CSS", "themeVars": {"--evil": "url(javascript:alert(1))"}}
             )
@@ -65,6 +67,17 @@ class PluginSystemTests(unittest.TestCase):
                     "commands": [{"id": "x1", "label": "Run", "action": "eval_js", "content": "alert(1)"}],
                 }
             )
+
+    def test_retired_daily_notes_removed_from_marketplace_catalog(self):
+        ids = {p["id"] for p in MARKETPLACE_CATALOG}
+        self.assertNotIn("obsidian-daily-notes", ids)
+        self.assertNotIn("obsidian-daily-notes", CATALOG_BY_ID)
+        self.assertIn("obsidian-templates", ids)
+        self.assertGreaterEqual(len(MARKETPLACE_CATALOG), 6)
+        # No retired settings leak into another catalog item's defaults.
+        for item in MARKETPLACE_CATALOG:
+            self.assertNotIn("dateFormat", item.get("default_settings", {}))
+            self.assertNotIn("prefix", item.get("default_settings", {}))
 
     def test_settings_size_bounded(self):
         self.assertEqual(validate_plugin_settings({"wpm": 250}), {"wpm": 250})

@@ -34,6 +34,13 @@ with patch.dict(os.environ, ORIGIN='https://fixture.invalid'):
 
 
 class DiscoveryContract(unittest.TestCase):
+    def test_exact_six_read_only_tools_and_no_template_tools(self):
+        tools = asyncio.run(surface.mcp.list_tools())
+        assert_discovery(tools)
+        names = {tool.name for tool in tools}
+        self.assertEqual(names, {'list_notes', 'search', 'read', 'backlinks', 'links', 'list_collections'})
+        self.assertFalse(any('template' in name for name in names))
+
     def test_exact_schemas_and_annotation_mutations(self):
         tools = asyncio.run(surface.mcp.list_tools())
         assert_discovery(tools)
