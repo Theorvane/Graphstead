@@ -22,6 +22,21 @@ import {
 import { coverErrorKey, isCoverHandle } from "../domain/cover";
 import * as MD from "../domain/markdown";
 import {
+  buildHeadingOutline,
+  computeFocusSubtree,
+  emptyHeadingViewState,
+  exitFocusSubtree,
+  pruneFoldState,
+  refreshFocusSubtree,
+  revealLineInFoldState,
+  revealOffsetInFoldState,
+  toggleFold,
+  type FocusSnapshot,
+  type FoldState,
+  type HeadingEntry,
+  type HeadingViewState,
+} from "../domain/heading-outline";
+import {
   accessFailure,
   citationLink,
   linkAction,
@@ -416,7 +431,7 @@ function scrollToHeadingInBlocks(target: { index?: number; text?: string; anchor
     ...document.querySelectorAll<HTMLElement>(
       "#blocks h1, #blocks h2, #blocks h3, #blocks h4, #blocks h5, #blocks h6, .m3-preview h1, .m3-preview h2, .m3-preview h3, .m3-preview h4, .m3-preview h5, .m3-preview h6",
     ),
-  ];
+  ].filter((heading) => heading.getClientRects().length > 0);
   if (!headingsEl.length) return false;
   let match: HTMLElement | undefined;
   if (typeof target.index === "number" && headingsEl[target.index]) {
@@ -435,11 +450,32 @@ function scrollToHeadingInBlocks(target: { index?: number; text?: string; anchor
     match = headingsEl.find((el) => slug(el.textContent || "") === needle);
   }
   if (match) {
-    match.scrollIntoView({ behavior: "smooth", block: "center" });
+    match.scrollIntoView({ behavior: "auto", block: "center" });
     return true;
   }
   return false;
 }
+function headingSlug(text: string) {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .replace(/\s+/g, "-");
+}
+
+function findOutlineHeadingByAnchor(
+  outline: readonly HeadingEntry[],
+  raw: string,
+  anchor: string,
+): HeadingEntry | null {
+  const needle = anchor.replace(/^#/, "").toLowerCase();
+  return (
+    outline.find(
+      (entry) => headingSlug(MD.plain(raw.slice(entry.startOffset, entry.endOffset))) === needle,
+    ) ?? null
+  );
+}
+
 export function App({ createClient }: { createClient: ClientFactory }) {
   const { t, i18n } = useTranslation();
   const lang = currentLanguage();
@@ -671,7 +707,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       () =>
         localStorage.getItem("wiki-theme") ||
         (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light"),
-    );
+    ),
+    [headingState, setHeadingView] = useState<HeadingViewState>(() => emptyHeadingViewState());
   const state = useRef<{
       note: EditorDocument | null;
       raw: string;
@@ -717,10 +754,19 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     shareOpenRef = useRef(false),
     composingRef = useRef(false),
     jump = useRef<string | null>(null),
+    headingOutlineRef = useRef<readonly HeadingEntry[]>([]),
+    headingFocusRef = useRef<HeadingViewState["focus"]>(null),
+    headingEnterFocusRef = useRef<(headingId: string) => void>(() => {}),
+    headingExitFocusRef = useRef<() => void>(() => {}),
+    headingCurrentEntryRef = useRef<() => HeadingEntry | null>(() => null),
     toastTimer = useRef<number | undefined>(undefined),
     history = useRef(emptyHistory()),
     titleFocus = useRef(false),
     draftNonceRef = useRef<string | null>(null),
+    headingPrevRef = useRef<{ key: string; outline: readonly HeadingEntry[] }>({
+      key: "",
+      outline: [],
+    }),
     pageCoverGuardRef = useRef<ReturnType<typeof coverRequestGuard> | null>(null),
     csrfRef = useRef(csrf),
     workspaceIdRef = useRef(workspaceId),
@@ -1031,7 +1077,6 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       clearInterval(timer);
     };
   }, [api, csrf, notePermissionKey, note?.id]);
-  const Blocks = continuous ? ContinuousBlocks : RowBlocks;
   const [compactSettings, setCompactSettings] = useState(
     () => matchMedia("(max-width: 699px)").matches,
   );
@@ -1137,6 +1182,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     pendingToc.current = null;
     setMode("block");
     setSearchOpen(false);
+    headingPrevRef.current = { key: "", outline: [] };
+    setHeadingView(emptyHeadingViewState());
     state.current = { note: null, raw: "", dirty: false };
     setNote(null);
     setRawState("");
@@ -2534,7 +2581,13 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const epoch = contextEpoch.current,
       id = note.id,
       anchor = jump.current;
-    const frame = requestAnimationFrame(() => {
+    const target = findOutlineHeadingByAnchor(headingOutline, raw, anchor);
+    const revealChanged = target
+      ? revealHeadingTarget(target.lineStart, target.bodyStartOffset)
+      : false;
+    let cancelled = false;
+    let nestedFrame = 0;
+    const run = () => {
       if (
         epoch !== contextEpoch.current ||
         id !== state.current.note?.id ||
@@ -2547,16 +2600,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           jump.current = null;
           return;
         }
-        const slug = (text: string) =>
-          text
-            .trim()
-            .toLowerCase()
-            .replace(/[^\p{L}\p{N}\s-]/gu, "")
-            .replace(/\s+/g, "-");
         const heading = MD.parse(raw).find(
           (block) =>
             /^h[1-6]$/.test(block.type) &&
-            slug(MD.plain(raw.slice(block.start, block.end))) ===
+            headingSlug(MD.plain(raw.slice(block.start, block.end))) ===
               anchor.replace(/^#/, "").toLowerCase(),
         );
         if (heading && source.current) {
@@ -2568,8 +2615,23 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           jump.current = null;
         }
       } else if (scrollToHeadingInBlocks({ anchor })) jump.current = null;
+    };
+    const frame = requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (revealChanged && mode !== "source") {
+        nestedFrame = requestAnimationFrame(() => {
+          if (cancelled) return;
+          nestedFrame = requestAnimationFrame(() => {
+            if (!cancelled) run();
+          });
+        });
+      } else run();
     });
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      if (nestedFrame) cancelAnimationFrame(nestedFrame);
+    };
   }, [mode, note, raw]);
   useEffect(() => {
     api("/setup/status")
@@ -2705,6 +2767,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setHistoryTarget(null);
       setPageCoverPickerOpen(false);
       clearDraftNonce();
+      if (state.current.note?.id !== n.id) {
+        headingPrevRef.current = { key: "", outline: [] };
+        setHeadingView(emptyHeadingViewState());
+      }
       setNote(n);
       setSessionTabs((prev) => openSessionTab(prev, n.id));
       const isLocalOpen = n.workspace_id
@@ -2917,6 +2983,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     invalidateVoiceSession();
     clearVoiceNavigationPending();
     setNote({ id: null, parent_id: parentId, title, rev: 0, indexed: 0 });
+    headingPrevRef.current = { key: "", outline: [] };
+    setHeadingView(emptyHeadingViewState());
     setRawState("");
     setDirty(!!title);
     setConflict(false);
@@ -3061,6 +3129,45 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           e.preventDefault();
         }
         if (mod && keyName === "z" && !inEditable) e.preventDefault();
+        return;
+      }
+      if (
+        !mod &&
+        e.altKey &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        e.key.toLowerCase() === "f" &&
+        !document.querySelector('[role="dialog"][data-state="open"]')
+      ) {
+        const entry = headingCurrentEntryRef.current();
+        if (entry) {
+          e.preventDefault();
+          headingEnterFocusRef.current(entry.id);
+        }
+        return;
+      }
+      if (
+        !mod &&
+        e.altKey &&
+        e.shiftKey &&
+        !e.ctrlKey &&
+        e.key.toLowerCase() === "x" &&
+        headingFocusRef.current &&
+        !document.querySelector('[role="dialog"][data-state="open"]')
+      ) {
+        e.preventDefault();
+        headingExitFocusRef.current();
+        return;
+      }
+      if (
+        e.key === "Escape" &&
+        headingFocusRef.current &&
+        !inEditable &&
+        !document.querySelector('[role="dialog"][data-state="open"]') &&
+        !document.querySelector('.milkdown-slash-menu[data-show="true"]')
+      ) {
+        e.preventDefault();
+        headingExitFocusRef.current();
         return;
       }
       if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
@@ -3985,6 +4092,325 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         )
       : Boolean(note) && canEditWorkspace);
   canEditNoteRef.current = canEditNote;
+  const canReadNote =
+    Boolean(csrf) &&
+    (note?.id
+      ? Boolean(
+          notePermissionKey &&
+            noteAccess.key === notePermissionKey &&
+            noteAccess.state === "ready" &&
+            noteAccess.perms?.read,
+        )
+      : Boolean(note));
+  const headingContextKey = [
+    csrf ? "auth" : "anon",
+    user?.id ?? "",
+    workspaceId ?? "",
+    note?.id ?? "new",
+    canReadNote ? "r" : "-",
+    canEditNote ? "w" : "-",
+    workspaceRole ?? "",
+  ].join(":");
+  const headingOutline = useMemo(() => buildHeadingOutline(raw), [raw]);
+  let headingView = headingState;
+  if (headingPrevRef.current.key !== headingContextKey) {
+    headingPrevRef.current = { key: headingContextKey, outline: headingOutline };
+    if (headingView.folded.size > 0 || headingView.focus) {
+      headingView = emptyHeadingViewState();
+      setHeadingView(headingView);
+    }
+  } else if (headingPrevRef.current.outline !== headingOutline) {
+    const previousOutline = headingPrevRef.current.outline;
+    headingPrevRef.current = { key: headingContextKey, outline: headingOutline };
+    const folded = pruneFoldState(headingView.folded, headingOutline, previousOutline);
+    const focus = refreshFocusSubtree(headingView.focus, headingOutline, previousOutline);
+    if (folded !== headingView.folded || focus !== headingView.focus) {
+      headingView = { folded, focus };
+      setHeadingView(headingView);
+    }
+  }
+  const headingFoldSet = headingView.folded;
+  const headingFocus = headingView.focus;
+  const headingByOffset = useMemo(
+    () => new Map(headingOutline.map((entry) => [entry.startOffset, entry])),
+    [headingOutline],
+  );
+  headingOutlineRef.current = headingOutline;
+  headingFocusRef.current = headingFocus;
+
+  function rawOffsetFromEditorSelection(rawValue: string): number | null {
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0) return null;
+    const range = selection.getRangeAt(0);
+    const node = range.startContainer;
+    let element: HTMLElement | null =
+      node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+    const blocksRoot = document.getElementById("blocks");
+    if (!element || !blocksRoot || !blocksRoot.contains(element)) return null;
+    const segment = element.closest<HTMLElement>("[data-segment-index]");
+    if (!segment) return null;
+    const start = Number(segment.dataset.sourceStart);
+    const end = Number(segment.dataset.sourceEnd);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+    if (segment.dataset.kind === "raw") {
+      const textarea = segment.querySelector<HTMLTextAreaElement>("textarea");
+      return textarea ? start + (textarea.selectionStart ?? 0) : start;
+    }
+    const editor = segment.querySelector<HTMLElement>(".milkdown .editor");
+    if (!editor || !editor.contains(node)) return null;
+    let child: HTMLElement | null = element;
+    while (child && child.parentElement !== editor) child = child.parentElement;
+    if (!child) return null;
+    const children = [...editor.children].filter(
+      (item): item is HTMLElement =>
+        item instanceof HTMLElement &&
+        !item.classList.contains("ProseMirror-widget") &&
+        !item.classList.contains("ProseMirror-trailingBreak") &&
+        !item.classList.contains("prosemirror-virtual-cursor"),
+    );
+    const index = children.indexOf(child);
+    if (index < 0) return null;
+    const block = MD.parse(rawValue.slice(start, end))[index];
+    if (!block) return null;
+    let textOffset = 0;
+    try {
+      const before = document.createRange();
+      before.selectNodeContents(child);
+      before.setEnd(range.startContainer, range.startOffset);
+      textOffset = before.toString().length;
+    } catch {
+      return null;
+    }
+    const rawBlock = rawValue.slice(start + block.start, start + block.end);
+    const prefix =
+      /^ {0,3}#{1,6}[ \t]+/.exec(rawBlock)?.[0].length ??
+      /^ {0,3}>[ \t]?/.exec(rawBlock)?.[0].length ??
+      0;
+    return Math.min(rawValue.length, start + block.start + prefix + textOffset);
+  }
+
+  function restoreRawOffset(offset: number, rawValue: string) {
+    const max = Math.max(0, Math.min(offset, rawValue.length));
+    if (modeRef.current === "source" && source.current) {
+      const textarea = source.current;
+      const position = Math.min(max, textarea.value.length);
+      textarea.focus({ preventScroll: true });
+      textarea.setSelectionRange(position, position);
+      return;
+    }
+    const blocksRoot = document.getElementById("blocks");
+    if (!blocksRoot) return;
+    for (const segment of blocksRoot.querySelectorAll<HTMLElement>("[data-segment-index]")) {
+      if (segment.classList.contains("heading-fold-hidden")) continue;
+      const start = Number(segment.dataset.sourceStart);
+      const end = Number(segment.dataset.sourceEnd);
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      if (max < start || max > end) continue;
+      if (segment.dataset.kind === "raw") {
+        const textarea = segment.querySelector<HTMLTextAreaElement>("textarea");
+        if (textarea) {
+          textarea.focus({ preventScroll: true });
+          const position = Math.min(max - start, textarea.value.length);
+          textarea.setSelectionRange(position, position);
+          return;
+        }
+      }
+      const editor = segment.querySelector<HTMLElement>(".milkdown .editor");
+      if (!editor) continue;
+      const blocks = MD.parse(rawValue.slice(start, end));
+      const children = [...editor.children].filter(
+        (item): item is HTMLElement =>
+          item instanceof HTMLElement &&
+          !item.classList.contains("ProseMirror-widget") &&
+          !item.classList.contains("ProseMirror-trailingBreak") &&
+          !item.classList.contains("prosemirror-virtual-cursor"),
+      );
+      if (!blocks.length || blocks.length !== children.length) continue;
+      let index = blocks.findIndex(
+        (block) => max >= start + block.start && max <= start + block.end,
+      );
+      if (index < 0) index = blocks.length - 1;
+      const block = blocks[index];
+      const child = children[index];
+      if (!block || !child) continue;
+      const rawBlock = rawValue.slice(start + block.start, start + block.end);
+      const prefix =
+        /^ {0,3}#{1,6}[ \t]+/.exec(rawBlock)?.[0].length ??
+        /^ {0,3}>[ \t]?/.exec(rawBlock)?.[0].length ??
+        0;
+      const target = Math.max(
+        0,
+        Math.min(max - (start + block.start + prefix), child.textContent?.length ?? 0),
+      );
+      const walker = document.createTreeWalker(child, NodeFilter.SHOW_TEXT);
+      let remaining = target;
+      let textNode = walker.nextNode();
+      editor.focus({ preventScroll: true });
+      const range = document.createRange();
+      let placed = false;
+      while (textNode) {
+        const length = textNode.textContent?.length ?? 0;
+        if (remaining <= length) {
+          try {
+            range.setStart(textNode, remaining);
+            range.collapse(true);
+            placed = true;
+          } catch {}
+          break;
+        }
+        remaining -= length;
+        textNode = walker.nextNode();
+      }
+      if (!placed) {
+        range.selectNodeContents(child);
+        range.collapse(false);
+      }
+      const selection = window.getSelection();
+      if (selection) {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      return;
+    }
+  }
+
+  function captureHeadingSnapshot(): FocusSnapshot {
+    const scroll = document.querySelector<HTMLElement>("#main .scroll");
+    const scrollTop = scroll?.scrollTop ?? 0;
+    let caretOffset = 0;
+    if (modeRef.current === "source" && source.current) {
+      caretOffset = source.current.selectionStart ?? 0;
+    } else {
+      caretOffset = rawOffsetFromEditorSelection(raw) ?? 0;
+    }
+    return { caretOffset, scrollTop };
+  }
+
+  function restoreHeadingSnapshot(snapshot: FocusSnapshot) {
+    let attempts = 0;
+    const apply = () => {
+      if (attempts === 0) {
+        if (modeRef.current === "source" && source.current) {
+          const position = Math.min(snapshot.caretOffset, source.current.value.length);
+          source.current.focus({ preventScroll: true });
+          source.current.setSelectionRange(position, position);
+        } else {
+          restoreRawOffset(snapshot.caretOffset, state.current.raw);
+        }
+      }
+      const scroll = document.querySelector<HTMLElement>("#main .scroll");
+      if (scroll) {
+        scroll.scrollTo({ top: snapshot.scrollTop, left: scroll.scrollLeft, behavior: "auto" });
+        scroll.scrollTop = snapshot.scrollTop;
+      }
+      attempts += 1;
+      if (attempts < 4) requestAnimationFrame(apply);
+    };
+    requestAnimationFrame(apply);
+  }
+
+  function toggleHeadingFold(headingId: string) {
+    setHeadingView((current) => ({
+      ...current,
+      folded: toggleFold(current.folded, headingId),
+    }));
+  }
+
+  function enterHeadingFocus(headingId: string) {
+    const entry = headingOutline.find((item) => item.id === headingId);
+    if (!entry) return;
+    const snapshot = headingView.focus ? headingView.focus.snapshot : captureHeadingSnapshot();
+    const focus = computeFocusSubtree(headingOutline, headingId, snapshot);
+    if (!focus) return;
+    let folded = revealLineInFoldState(headingView.folded, headingOutline, entry.lineStart);
+    folded = revealOffsetInFoldState(folded, headingOutline, entry.bodyStartOffset);
+    setHeadingView({ folded, focus });
+    if (modeRef.current === "source") changeMode("block");
+    const title = MD.plain(raw.slice(entry.startOffset, entry.endOffset));
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (document.querySelector("[data-heading-focus-bar]")) {
+          scrollToHeadingInBlocks({ text: title });
+        }
+      }),
+    );
+  }
+
+  function exitHeadingFocus() {
+    const current = headingView.focus;
+    if (!current) return;
+    const exited = exitFocusSubtree(current);
+    setHeadingView((previous) => ({ ...previous, focus: null }));
+    if (exited) restoreHeadingSnapshot(exited.snapshot);
+  }
+
+  function revealHeadingTarget(targetLine?: number, targetOffset?: number): boolean {
+    let folded = headingFoldSet;
+    if (targetLine !== undefined) {
+      folded = revealLineInFoldState(folded, headingOutline, targetLine);
+    }
+    if (targetOffset !== undefined) {
+      folded = revealOffsetInFoldState(folded, headingOutline, targetOffset);
+    }
+    let focus = headingFocus;
+    if (focus) {
+      const focusedId = focus.headingId;
+      const entry = headingOutline.find((item) => item.id === focusedId);
+      const inside = Boolean(
+        entry &&
+          (targetLine !== undefined
+            ? targetLine >= entry.lineStart && targetLine < entry.sectionEndLine
+            : targetOffset !== undefined
+              ? targetOffset >= entry.startOffset && targetOffset < entry.sectionEndOffset
+              : true),
+      );
+      if (!inside) focus = null;
+    }
+    if (folded === headingFoldSet && focus === headingFocus) return false;
+    setHeadingView({ folded, focus });
+    return true;
+  }
+
+  function focusHeadingFromToc(headingId: string) {
+    if (!headingOutline.some((entry) => entry.id === headingId)) return;
+    enterHeadingFocus(headingId);
+    setView("doc");
+    setSheet(false);
+  }
+
+  function currentHeadingAtCaret(): HeadingEntry | null {
+    let line: number | null = null;
+    if (modeRef.current === "source" && source.current) {
+      const textarea = source.current;
+      const position = textarea.selectionStart ?? 0;
+      const value = textarea.value.slice(0, position);
+      line = (value.match(/\r\n|\r|\n/g) || []).length;
+    } else {
+      const offset = rawOffsetFromEditorSelection(raw);
+      if (offset !== null) {
+        let cursor = 0;
+        const matches = raw.slice(0, offset).match(/\r\n|\r|\n/g);
+        cursor = matches ? matches.length : 0;
+        line = cursor;
+      }
+    }
+    if (line === null) return null;
+    for (const entry of [...headingOutlineRef.current].reverse()) {
+      if (entry.lineStart <= line && line < entry.sectionEndLine) return entry;
+    }
+    return null;
+  }
+  headingEnterFocusRef.current = enterHeadingFocus;
+  headingExitFocusRef.current = exitHeadingFocus;
+  headingCurrentEntryRef.current = currentHeadingAtCaret;
+
+  function headingActionKeyDown(event: React.KeyboardEvent, run: () => void) {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      run();
+    }
+  }
+
   const adoptionTargetNotes = useMemo(() => {
     const currentReadOnly =
       notePermissionKey !== "" &&
@@ -6005,26 +6431,84 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                 {headings.map((b) => {
                   const level = Math.max(0, Number(b.type.slice(1)) - 1);
                   const headingText = MD.plain(raw.slice(b.start, b.end));
+                  const entry = headingByOffset.get(b.start);
+                  const folded = entry ? headingFoldSet.has(entry.id) : false;
+                  const focused = Boolean(entry && headingFocus?.headingId === entry.id);
                   return (
                     <li key={b.start}>
-                      <button
-                        style={{ "--d": level } as React.CSSProperties}
-                        onClick={(event) => {
-                          pendingToc.current = {
-                            button: event.currentTarget,
-                            id: note?.id,
-                            epoch: contextEpoch.current,
-                            start: raw.slice(0, b.start).replace(/\r\n?/g, "\n").length,
-                            end: raw.slice(0, b.end).replace(/\r\n?/g, "\n").length,
-                          };
-                          changeMode("source");
-                          setView("doc");
-                          setSheet(false);
-                          if (!sheet) requestAnimationFrame(focusTocSelection);
-                        }}
-                      >
-                        {headingText}
-                      </button>
+                      <div className="toc-row">
+                        <button
+                          type="button"
+                          className="toc-heading-link"
+                          style={{ "--d": level } as React.CSSProperties}
+                          onClick={(event) => {
+                            if (entry) {
+                              revealHeadingTarget(entry.lineStart, entry.bodyStartOffset);
+                            }
+                            pendingToc.current = {
+                              button: event.currentTarget,
+                              id: note?.id,
+                              epoch: contextEpoch.current,
+                              start: raw.slice(0, b.start).replace(/\r\n?/g, "\n").length,
+                              end: raw.slice(0, b.end).replace(/\r\n?/g, "\n").length,
+                            };
+                            changeMode("source");
+                            setView("doc");
+                            setSheet(false);
+                            if (!sheet) requestAnimationFrame(focusTocSelection);
+                          }}
+                        >
+                          {headingText}
+                        </button>
+                        {entry && (
+                          <>
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              className="toc-heading-action toc-heading-fold"
+                              data-heading-control="fold"
+                              data-heading-id={entry.id}
+                              aria-expanded={!folded}
+                              aria-label={t(
+                                folded ? "headings.expandNamed" : "headings.collapseNamed",
+                                { title: headingText },
+                              )}
+                              title={t(folded ? "headings.expandNamed" : "headings.collapseNamed", {
+                                title: headingText,
+                              })}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                toggleHeadingFold(entry.id);
+                              }}
+                              onKeyDown={(event) =>
+                                headingActionKeyDown(event, () => toggleHeadingFold(entry.id))
+                              }
+                            >
+                              <span aria-hidden="true">{folded ? "▸" : "▾"}</span>
+                            </span>
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              className="toc-heading-action toc-heading-focus"
+                              data-heading-control="focus"
+                              data-heading-id={entry.id}
+                              data-focused={focused ? "true" : undefined}
+                              aria-current={focused ? "true" : undefined}
+                              aria-label={t("headings.focusNamed", { title: headingText })}
+                              title={t("headings.focusNamed", { title: headingText })}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                focusHeadingFromToc(entry.id);
+                              }}
+                              onKeyDown={(event) =>
+                                headingActionKeyDown(event, () => focusHeadingFromToc(entry.id))
+                              }
+                            >
+                              <span aria-hidden="true">◎</span>
+                            </span>
+                          </>
+                        )}
+                      </div>
                     </li>
                   );
                 })}
@@ -7526,6 +8010,45 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     data-full-width={fullWidth ? "true" : undefined}
                   >
                     {pageHeading()}
+                    {headingFocus && (
+                      <nav
+                        className="heading-focus-bar"
+                        data-heading-focus-bar="true"
+                        aria-label={t("headings.focusBarLabel")}
+                      >
+                        <button
+                          type="button"
+                          className="heading-focus-back"
+                          onClick={exitHeadingFocus}
+                        >
+                          {t("headings.exitFocus")}
+                        </button>
+                        <ol className="heading-focus-trail">
+                          {headingFocus.breadcrumb.map((entry, index) => {
+                            const last = index === headingFocus.breadcrumb.length - 1;
+                            const label = MD.plain(raw.slice(entry.startOffset, entry.endOffset));
+                            return (
+                              <li
+                                key={`${entry.id}:${index}`}
+                                aria-current={last ? "true" : undefined}
+                              >
+                                {last ? (
+                                  <span className="heading-focus-current">{label}</span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="heading-focus-crumb"
+                                    onClick={() => enterHeadingFocus(entry.id)}
+                                  >
+                                    {label}
+                                  </button>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ol>
+                      </nav>
+                    )}
                     {canEditWorkspace && (mode === "block" || mode === "source") && (
                       <VoiceDictation
                         key={`${workspaceId ?? ""}:${note.id ?? "new"}`}
@@ -7546,8 +8069,23 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                     )}
                     {mode === "source" ? (
                       sourceEditor
+                    ) : continuous ? (
+                      <ContinuousBlocks
+                        key={`${note.id || "new"}:${canEditNote ? "edit" : "read"}`}
+                        documentKey={note.id || "new"}
+                        raw={raw}
+                        setRaw={setRaw}
+                        api={api}
+                        readOnly={!canEditNote}
+                        notes={notes}
+                        onSection={setSection}
+                        headingOutline={headingOutline}
+                        headingFolded={headingFoldSet}
+                        headingFocus={headingFocus}
+                        onToggleHeadingFold={toggleHeadingFold}
+                      />
                     ) : (
-                      <Blocks
+                      <RowBlocks
                         key={`${note.id || "new"}:${canEditNote ? "edit" : "read"}`}
                         documentKey={note.id || "new"}
                         raw={raw}
