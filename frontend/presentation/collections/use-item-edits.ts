@@ -65,6 +65,7 @@ export function useItemEdits({
   collection,
   canEdit,
   onCollectionUpdated,
+  onAccessError,
   onCollectionRevisions,
   onReloadCollection,
   onRefreshNotes,
@@ -76,6 +77,7 @@ export function useItemEdits({
   collection: Collection;
   canEdit: boolean;
   onCollectionUpdated: (collection: Collection) => void;
+  onAccessError: (error: unknown, message: string) => void;
   onCollectionRevisions: (rev: number, contentRev: number) => void;
   onReloadCollection: () => Promise<Collection | null>;
   onRefreshNotes: (origin: { workspaceId: string; clearEpoch: number }) => Promise<void>;
@@ -269,11 +271,12 @@ export function useItemEdits({
         const code = errorCode(error);
         const message = messageFor(error);
         setSaveState({ state: "rejected", message });
+        onAccessError(error, message);
         if (status === 409 && code !== "collaboration_required" && code !== "restricted_source") {
           const next = { message };
           conflictRef.current = next;
           setConflict(next);
-          void onReloadCollection().catch(() => {});
+          void onReloadCollection().catch(() => null);
         }
         return { ok: false, status, message, code };
       }
@@ -746,9 +749,10 @@ export function useItemEdits({
     } catch (error) {
       const message = messageFor(error);
       setSaveState({ state: "rejected", message });
+      onAccessError(error, message);
       if (errorStatus(error) === 409) {
         setConflict({ message });
-        void onReloadCollection().catch(() => {});
+        void onReloadCollection().catch(() => null);
       }
       return { ok: false, message };
     }
@@ -784,6 +788,12 @@ export function useItemEdits({
           return next;
         }),
       clearAcknowledged: () => setAcknowledgedCells(new Map()),
+      clearItemSnapshots: () => {
+        latestRef.current.items.clear();
+        ackChainRef.current.clear();
+        ackTokensRef.current.clear();
+        setAcknowledgedCells(new Map());
+      },
       resetEditors: () => setResetToken((n) => n + 1),
       latestRef,
       senderRef,

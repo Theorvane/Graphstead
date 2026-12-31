@@ -1,10 +1,12 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
   Collection,
   CollectionItem,
   CollectionQueryResponse,
+  CollectionQuerySummaries,
   CollectionsPort,
+  CollectionSummaryPreference,
   FilterClause,
   SortSpec,
 } from "../../contracts/collections";
@@ -18,6 +20,7 @@ export interface CollectionQueryConfig {
   filterMatch: "and" | "or";
   sorts: SortSpec[];
   groupBy: string | null;
+  summaries: CollectionSummaryPreference[];
   datePropertyId: string | null;
   page: number;
   undatedPage: number;
@@ -34,6 +37,8 @@ export function useCollectionQuery({
   collectionsClient,
   collection,
   config,
+  paused,
+  onAccessError,
   onItems,
   onCollectionSnapshot,
   onConflict,
@@ -42,6 +47,8 @@ export function useCollectionQuery({
   collectionsClient: CollectionsPort;
   collection: Collection | null;
   config: CollectionQueryConfig;
+  paused: boolean;
+  onAccessError: (error: unknown, message: string) => void;
   onItems: (items: CollectionItem[], undated: boolean) => void;
   onCollectionSnapshot: (collection: Collection) => void;
   onConflict: (message: string) => void;
@@ -51,11 +58,13 @@ export function useCollectionQuery({
   const tRef = useRef(t);
   tRef.current = t;
   const [queryResult, setQueryResult] = useState<CollectionQueryResponse | null>(null);
+  const [resultKey, setResultKey] = useState<string | null>(null);
   const [undatedItems, setUndatedItems] = useState<CollectionItem[]>([]);
   const [undatedHasMore, setUndatedHasMore] = useState(false);
   const [queryState, setQueryState] = useState<"loading" | "ready" | "error">("loading");
   const [queryError, setQueryError] = useState("");
   const seqRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
   const onItemsRef = useRef(onItems);
   onItemsRef.current = onItems;
   const onSnapshotRef = useRef(onCollectionSnapshot);
@@ -67,6 +76,7 @@ export function useCollectionQuery({
 
   useEffect(() => {
     setQueryResult(null);
+    setResultKey(null);
     setUndatedItems([]);
     setUndatedHasMore(false);
     setQueryState("loading");
@@ -76,11 +86,31 @@ export function useCollectionQuery({
   const collectionId = collection?.id ?? "";
   const collectionRev = collection?.rev ?? 0;
   const collectionContentRev = collection?.content_rev ?? 0;
+  const summarySpecs = config.summaries;
+  const resultKeyForConfig = JSON.stringify({
+    collectionId,
+    viewId: config.viewId,
+    kind: config.kind,
+    filters: config.filters,
+    filterMatch: config.filterMatch,
+    sorts: config.sorts,
+    groupBy: config.groupBy,
+    summaries: summarySpecs,
+    datePropertyId: config.datePropertyId,
+    page: config.page,
+    searchQ: config.searchQ,
+    lang: config.lang,
+    calYear: config.calYear,
+    calMonth: config.calMonth,
+    nonce: config.nonce,
+  });
 
   useEffect(() => {
-    if (!collectionId || !collection) return;
+    if (paused || !collectionId || !collection) return;
     const controller = new AbortController();
+    controllerRef.current = controller;
     const seq = ++seqRef.current;
+    setResultKey(null);
     setQueryState("loading");
     setQueryError("");
     const limit =
@@ -107,7 +137,7 @@ export function useCollectionQuery({
       filters: config.filters,
       filterMatch: config.filterMatch,
       sorts: config.sorts,
-      groupBy: config.kind === "board" ? config.groupBy : undefined,
+      groupBy: config.groupBy !== null || config.kind === "board" ? config.groupBy : undefined,
       datePropertyId: isCalendar ? config.datePropertyId : undefined,
       dateFrom: isCalendar ? monthFrom : undefined,
       dateTo: isCalendar ? monthTo : undefined,
@@ -116,12 +146,19 @@ export function useCollectionQuery({
       lang: config.lang,
       ...tokens,
     });
+    if (summarySpecs.length > 0) {
+      mainPayload.summaries = summarySpecs.map((spec) => ({
+        property_id: spec.property_id,
+        op: spec.op,
+      }));
+    }
     collectionsClient
       .query(collectionId, mainPayload, controller.signal)
       .then((res) => {
         if (controller.signal.aborted || seq !== seqRef.current) return;
         onAppliedRef.current?.(res);
         setQueryResult(res);
+        setResultKey(resultKeyForConfig);
         setQueryState("ready");
         onItemsRef.current(res.items, false);
         if (
@@ -138,7 +175,9 @@ export function useCollectionQuery({
         if (controller.signal.aborted || seq !== seqRef.current) return;
         if ((error as { name?: string })?.name === "AbortError") return;
         const message = translateCollectionError(error, (key) => tRef.current(key as never));
+        onAccessError(error, message);
         setQueryError(message);
+        setResultKey(null);
         setQueryState("error");
         const status =
           error && typeof error === "object" && "status" in error
@@ -169,8 +208,12 @@ export function useCollectionQuery({
           setUndatedHasMore(res.has_more);
           onItemsRef.current(res.items, true);
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           if (controller.signal.aborted || seq !== seqRef.current) return;
+          onAccessError(
+            error,
+            translateCollectionError(error, (key) => tRef.current(key as never)),
+          );
           setUndatedItems([]);
           setUndatedHasMore(false);
         });
@@ -178,9 +221,14 @@ export function useCollectionQuery({
       setUndatedItems([]);
       setUndatedHasMore(false);
     }
-    return () => controller.abort();
+    return () => {
+      if (controllerRef.current === controller) controllerRef.current = null;
+      controller.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
+    paused,
+    onAccessError,
     collectionId,
     collectionRev,
     collectionContentRev,
@@ -190,6 +238,7 @@ export function useCollectionQuery({
     config.filterMatch,
     JSON.stringify(config.sorts),
     config.groupBy,
+    JSON.stringify(config.summaries),
     config.datePropertyId,
     config.page,
     config.undatedPage,
@@ -200,14 +249,34 @@ export function useCollectionQuery({
     config.nonce,
   ]);
 
+  const invalidateQuery = useCallback((message?: string, discardRows = false) => {
+    seqRef.current += 1;
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    if (discardRows) {
+      setQueryResult(null);
+      setUndatedItems([]);
+      setUndatedHasMore(false);
+    }
+    setResultKey(null);
+    setQueryError(message ?? "");
+    setQueryState(message ? "error" : "loading");
+  }, []);
+
+  const summaries: CollectionQuerySummaries | null =
+    resultKey === resultKeyForConfig && queryResult?.summaries ? queryResult.summaries : null;
+
   return {
     queryResult,
+    summaries,
+    invalidateQuery,
     undatedItems,
     undatedHasMore,
     queryState,
     queryError,
     resetQuery: () => {
       setQueryResult(null);
+      setResultKey(null);
       setQueryState("loading");
     },
   };

@@ -17,6 +17,7 @@ export function BoardLane({
   onDrop,
   onQuickAdd,
   optionId,
+  summaryFooter,
   children,
 }: {
   label: string;
@@ -31,6 +32,7 @@ export function BoardLane({
   onDrop: (laneKey: string, e: React.DragEvent) => void;
   onQuickAdd: (title: string) => Promise<{ ok: boolean; message?: string }>;
   optionId?: string;
+  summaryFooter?: React.ReactNode;
   children: React.ReactNode;
 }) {
   const { t } = useTranslation();
@@ -83,6 +85,7 @@ export function BoardLane({
         </span>
       </header>
       <div className="col-board-cards">{children}</div>
+      {summaryFooter}
       {canEdit &&
         (adding ? (
           <form

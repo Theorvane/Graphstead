@@ -138,6 +138,68 @@ class CollectionSummaryValidationTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     rules.validate_summaries(bad, self.props)
 
+    def test_saved_view_summary_preferences_validate_numeric_allowlist_and_none(self):
+        props = list(self.props.values())
+        base_view = {
+            'id': 'view-saved', 'name': 'Saved', 'kind': 'table',
+            'visible_properties': ['amount', 'score', 'status'],
+            'widths': {}, 'filters': [], 'filter_match': 'and', 'sorts': [],
+            'group_by': None, 'date_property_id': None,
+            'summaries': [
+                {'property_id': 'amount', 'op': 'sum'},
+                {'property_id': 'score', 'op': 'none'},
+                {'property_id': 'score', 'op': 'avg'},
+            ],
+        }
+        cleaned = rules.validate_views([base_view], props)
+        self.assertEqual(cleaned[0]['summaries'], [
+            {'property_id': 'amount', 'op': 'sum'},
+            {'property_id': 'score', 'op': 'avg'},
+        ])
+        self.assertIsNone(rules.validate_summaries(None, self.props))
+        self.assertEqual(rules.validate_view_summaries(None, self.props), [])
+        self.assertEqual(rules.validate_view_summaries(
+            [{'property_id': 'amount', 'op': 'none'}], self.props), [])
+        # Legacy stored views remain valid and default to no summaries.
+        legacy = dict(base_view)
+        legacy.pop('summaries')
+        legacy['id'] = 'view-legacy'
+        self.assertEqual(rules.validate_views([legacy], props)[0]['summaries'], [])
+
+        invalid = (
+            [{'property_id': 'amount', 'op': 'sum', 'formula': 'amount'}],
+            [{'property_id': 'status', 'op': 'sum'}],
+            [{'property_id': 'missing', 'op': 'sum'}],
+            [{'property_id': 'amount', 'op': 'SUM'}],
+            [{'property_id': 'amount', 'op': 'median'}],
+            [{'property_id': 'amount', 'op': 'sum'}, {'property_id': 'amount', 'op': 'avg'}],
+            [{'property_id': 'amount', 'op': 'sum'}] * 2,
+            'sum', {'amount': 'sum'},
+        )
+        for bad in invalid:
+            with self.subTest(bad=bad):
+                view = dict(base_view, summaries=bad)
+                with self.assertRaises(ValueError):
+                    rules.validate_views([view], props)
+
+        updated_props = [
+            {'id': 'score', 'name': 'Score', 'type': 'number'},
+            {'id': 'status', 'name': 'Status', 'type': 'select', 'options': []},
+        ]
+        rewritten = rules.rewrite_views_for_schema(
+            [dict(base_view, summaries=[
+                {'property_id': 'amount', 'op': 'sum'},
+                {'property_id': 'score', 'op': 'avg'},
+                {'property_id': 'status', 'op': 'populated_count'},
+            ])],
+            props,
+            updated_props,
+            {},
+        )
+        self.assertEqual(rewritten[0]['summaries'], [
+            {'property_id': 'score', 'op': 'avg'},
+        ])
+
 
 if __name__ == '__main__':
     unittest.main()

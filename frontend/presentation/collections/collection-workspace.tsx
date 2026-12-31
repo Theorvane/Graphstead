@@ -36,7 +36,11 @@ import { isCoverHandle } from "../../domain/cover";
 import { CoverPicker, type CoverApplyResult } from "../cover-picker";
 import { Icon } from "../icon";
 import { IconPickerMenu } from "../page-cover";
-import { translateCollectionError } from "../properties/use-catalog-draft";
+import {
+  CollectionAccessErrorContext,
+  isCollectionAccessDenied,
+  translateCollectionError,
+} from "../properties/use-catalog-draft";
 import { PropertyManagerDialog } from "../properties/property-manager";
 import { ActiveFilters } from "./active-filters";
 import { CollectionHeader } from "./collection-header";
@@ -47,6 +51,8 @@ import { useItemEdits, type ItemPreconditions } from "./use-item-edits";
 import { useViewDraft } from "./use-view-draft";
 import { ViewTabs } from "./view-tabs";
 import { ViewTools } from "./view-tools";
+import { CollectionSummarySheet } from "./collection-summary-controls";
+import { viewSummarySpecs } from "./collection-summary-format";
 import { BoardView } from "./views/board-view";
 import { CalendarView } from "./views/calendar-view";
 import { GalleryView } from "./views/gallery-view";
@@ -164,6 +170,58 @@ export function CollectionWorkspace({
   tRef.current = t;
   const properties = collection.properties;
   const propMap = useMemo(() => new Map(properties.map((p) => [p.id, p])), [properties]);
+  const summaryTriggerRef = useRef<HTMLButtonElement>(null);
+  const invalidateQueryRef = useRef<(message?: string, discardRows?: boolean) => void>(() => {});
+  const [queryNonce, setQueryNonce] = useState(0);
+  const [queryPaused, setQueryPaused] = useState(false);
+  const refreshGeneration = useRef(0);
+  const reloadCollectionRef = useRef(onReloadCollection);
+  reloadCollectionRef.current = onReloadCollection;
+
+  const pauseQuery = useCallback((message?: string, discardRows = false) => {
+    refreshGeneration.current += 1;
+    setQueryPaused(true);
+    invalidateQueryRef.current(message, discardRows);
+  }, []);
+
+  const onAccessError = useCallback(
+    (error: unknown, message: string) => {
+      if (isCollectionAccessDenied(error)) pauseQuery(message, true);
+    },
+    [pauseQuery],
+  );
+
+  const reloadCollection = useCallback(
+    async (conflict?: string) => {
+      pauseQuery(conflict);
+      const generation = refreshGeneration.current;
+      try {
+        const fresh = await reloadCollectionRef.current();
+        if (!fresh || generation !== refreshGeneration.current) return null;
+        // Avoid a retry loop when a conflicting query still has the same tokens.
+        if (
+          !conflict ||
+          fresh.rev !== collection.rev ||
+          fresh.content_rev !== collection.content_rev
+        ) {
+          setQueryPaused(false);
+          setQueryNonce((n) => n + 1);
+        }
+        return fresh;
+      } catch (error) {
+        if (generation === refreshGeneration.current) {
+          pauseQuery(
+            translateCollectionError(error, (key) => tRef.current(key as never)),
+            isCollectionAccessDenied(error),
+          );
+        }
+        throw error;
+      }
+    },
+    [pauseQuery, collection.rev, collection.content_rev],
+  );
+
+  const refresh = useCallback(() => reloadCollection().catch(() => null), [reloadCollection]);
 
   const edits = useItemEdits({
     collectionsClient,
@@ -173,9 +231,10 @@ export function CollectionWorkspace({
     canEdit,
     onCollectionUpdated,
     onCollectionRevisions,
-    onReloadCollection,
+    onReloadCollection: reloadCollection,
     onRefreshNotes,
     onNotify,
+    onAccessError,
   });
 
   const viewDraft = useViewDraft({
@@ -183,6 +242,7 @@ export function CollectionWorkspace({
     collectionsClient,
     canEdit,
     initialViewId,
+    onAccessError,
     lang,
     onCollectionUpdated,
   });
@@ -196,7 +256,6 @@ export function CollectionWorkspace({
   const [searchComposing, setSearchComposing] = useState(false);
   const [page, setPage] = useState(1);
   const [undatedPage, setUndatedPage] = useState(1);
-  const [queryNonce, setQueryNonce] = useState(0);
   const [calYear, setCalYear] = useState(() => parseDateParts(todayLocalDate())?.year ?? 2026);
   const [calMonth, setCalMonth] = useState(() => parseDateParts(todayLocalDate())?.month ?? 1);
   const [peekItemId, setPeekItemId] = useState<string | null>(null);
@@ -214,6 +273,7 @@ export function CollectionWorkspace({
   const [viewDialogError, setViewDialogError] = useState<string | null>(null);
   const [headerMessage, setHeaderMessage] = useState<string | undefined>(undefined);
   const [toolPanelOpen, setToolPanelOpen] = useState(false);
+  const [summarySheetOpen, setSummarySheetOpen] = useState(false);
   const [createdHidden, setCreatedHidden] = useState<{ id: string; title: string } | null>(null);
   const [resolvedCovers, setResolvedCovers] = useState<Map<string, CoverResolveEntry>>(
     () => new Map(),
@@ -260,6 +320,17 @@ export function CollectionWorkspace({
       null
     );
   }, [activeKind, activeView?.group_by, boardCandidates]);
+  const summaryGroupProp = useMemo(() => {
+    if (activeKind === "board") return boardGroupProp;
+    if (!activeView?.group_by) return null;
+    return boardCandidates.find((p) => p.id === activeView.group_by) ?? null;
+  }, [activeKind, activeView?.group_by, boardGroupProp, boardCandidates]);
+  const summarySpecs = useMemo(
+    () => viewSummarySpecs(activeView, properties),
+    [activeView, properties],
+  );
+  const queryGroupBy =
+    activeKind === "board" ? (boardGroupProp?.id ?? null) : (summaryGroupProp?.id ?? null);
   const calendarDateProp = useMemo(() => {
     if (activeKind !== "calendar") return null;
     return (
@@ -291,7 +362,8 @@ export function CollectionWorkspace({
       filters: completeFilters,
       filterMatch,
       sorts: existingSorts,
-      groupBy: activeKind === "board" ? (boardGroupProp?.id ?? null) : null,
+      groupBy: queryGroupBy,
+      summaries: summarySpecs,
       datePropertyId: activeKind === "calendar" ? (calendarDateProp?.id ?? null) : null,
       page,
       undatedPage,
@@ -307,7 +379,8 @@ export function CollectionWorkspace({
       completeFilters,
       filterMatch,
       existingSorts,
-      boardGroupProp?.id,
+      queryGroupBy,
+      summarySpecs,
       calendarDateProp?.id,
       page,
       undatedPage,
@@ -332,49 +405,54 @@ export function CollectionWorkspace({
   const onQueryConflict = useCallback(
     (message: string) => {
       setHeaderMessage(message);
-      void onReloadCollection().catch(() => null);
+      void reloadCollection(message).catch(() => null);
     },
-    [onReloadCollection],
+    [reloadCollection],
   );
   const query = useCollectionQuery({
     collectionsClient,
     collection,
     config: queryConfig,
+    paused: queryPaused,
+    onAccessError,
     onItems: onQueryItems,
     onCollectionSnapshot: (snapshot) => onCollectionUpdated(snapshot),
     onConflict: onQueryConflict,
     onApplied: (res) => edits.applyQuerySnapshot(res),
   });
+  invalidateQueryRef.current = (message, discardRows) => {
+    query.invalidateQuery(message, discardRows);
+    if (!discardRows) return;
+    edits.clearItemSnapshots();
+    setPeekItemId(null);
+    setCoverPicker(null);
+    setCreatedHidden(null);
+    setConfirm((current) => (current?.kind === "deleteItem" ? null : current));
+  };
 
-  const reloadCollectionRef = useRef(onReloadCollection);
-  reloadCollectionRef.current = onReloadCollection;
   useEffect(() => {
-    const refresh = () => {
-      if (document.visibilityState === "hidden") return;
-      void Promise.resolve(reloadCollectionRef.current())
-        .then((fresh) => {
-          if (fresh) setQueryNonce((n) => n + 1);
-        })
-        .catch(() => {});
+    const revalidate = () => {
+      if (document.visibilityState !== "hidden") void refresh();
     };
     const unsubscribe = subscribeWorkspaceSync((msg) => {
       if (msg.sender === edits.senderRef.current) return;
       if (msg.workspaceId !== workspaceId) return;
-      refresh();
+      revalidate();
     });
-    window.addEventListener("focus", refresh);
-    window.addEventListener("online", refresh);
-    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", revalidate);
+    window.addEventListener("online", revalidate);
+    document.addEventListener("visibilitychange", revalidate);
     return () => {
-      window.removeEventListener("focus", refresh);
-      window.removeEventListener("online", refresh);
-      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", revalidate);
+      window.removeEventListener("online", revalidate);
+      document.removeEventListener("visibilitychange", revalidate);
       unsubscribe();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workspaceId, collection.id]);
+  }, [workspaceId, collection.id, refresh]);
 
   const queryResult = query.queryResult;
+  const displayedSummaries = searchInput.trim() === searchQ ? query.summaries : null;
   const resultItems = queryResult?.items ?? [];
   const hasCriteria = searchQ.length > 0 || (activeView?.filters.length ?? 0) > 0;
   const canManualReorder =
@@ -565,6 +643,7 @@ export function CollectionWorkspace({
       return true;
     } catch (err) {
       const message = translateCollectionError(err, (key) => t(key as never));
+      onAccessError(err, message);
       setHeaderMessage(message);
       onNotify(message);
       if (
@@ -573,7 +652,7 @@ export function CollectionWorkspace({
         "status" in err &&
         Number((err as { status?: unknown }).status) === 409
       ) {
-        void onReloadCollection().catch(() => null);
+        void refresh();
       }
       return false;
     }
@@ -595,7 +674,9 @@ export function CollectionWorkspace({
       setSettingsOpen(false);
       onNotify(t("collections.savedToast"));
     } catch (err) {
-      setSettingsError(translateCollectionError(err, (key) => t(key as never)));
+      const message = translateCollectionError(err, (key) => t(key as never));
+      onAccessError(err, message);
+      setSettingsError(message);
     } finally {
       setSettingsBusy(false);
     }
@@ -631,7 +712,9 @@ export function CollectionWorkspace({
           });
           before = anchorRes.items[0]?.id ?? null;
         } catch (err) {
-          onNotify(translateCollectionError(err, (key) => t(key as never)));
+          const message = translateCollectionError(err, (key) => t(key as never));
+          onAccessError(err, message);
+          onNotify(message);
           return;
         }
       } else {
@@ -720,7 +803,9 @@ export function CollectionWorkspace({
         if (!ok && viewDraft.viewError) onNotify(viewDraft.viewError);
       }
     } catch (err) {
-      setConfirmError(translateCollectionError(err, (key) => t(key as never)));
+      const message = translateCollectionError(err, (key) => t(key as never));
+      onAccessError(err, message);
+      setConfirmError(message);
     } finally {
       setConfirmBusy(false);
     }
@@ -753,6 +838,7 @@ export function CollectionWorkspace({
           ? (properties.find((p) => p.type === "select" || p.type === "checkbox")?.id ?? null)
           : null,
       date_property_id: null,
+      summaries: [],
     };
     await viewDraft.addView(newView);
   }
@@ -787,6 +873,7 @@ export function CollectionWorkspace({
       sorts: [],
       group_by: null,
       date_property_id: viewDialog.datePropertyId,
+      summaries: [],
     });
     if (ok) setViewDialog(null);
     else setViewDialogError(viewDraft.viewError ?? t("errors.requestFailed"));
@@ -817,9 +904,8 @@ export function CollectionWorkspace({
   async function refreshAll() {
     setHeaderMessage(undefined);
     edits.setConflict(null);
-    const fresh = await onReloadCollection().catch(() => null);
+    const fresh = await refresh();
     if (fresh && !viewDraft.dirty) viewDraft.resetView();
-    setQueryNonce((n) => n + 1);
   }
 
   const items = liveItems;
@@ -920,6 +1006,10 @@ export function CollectionWorkspace({
             onReorderVisible={(id, delta) => viewDraft.reorderVisibleProp(id, delta)}
             onManageProperties={() => setPropManagerOpen(true)}
             onOpenPanelChange={setToolPanelOpen}
+            lang={lang}
+            summaryCount={summarySpecs.length}
+            onOpenSummaries={() => setSummarySheetOpen(true)}
+            summaryTriggerRef={summaryTriggerRef}
           />
         )}
       </div>
@@ -961,7 +1051,7 @@ export function CollectionWorkspace({
       {query.queryError && queryResult && (
         <div className="col-stale-notice" role="status">
           <span>{query.queryError}</span>
-          <button type="button" className="btn line" onClick={() => setQueryNonce((n) => n + 1)}>
+          <button type="button" className="btn line" onClick={() => void refresh()}>
             {t("common.retry")}
           </button>
         </div>
@@ -985,14 +1075,7 @@ export function CollectionWorkspace({
           <div className="col-state col-state-error" role="alert">
             <b>{t("collections.loadFailed")}</b>
             <span>{query.queryError}</span>
-            <button
-              type="button"
-              className="btn line col-retry-btn"
-              onClick={() => {
-                setQueryNonce((n) => n + 1);
-                void onReloadCollection().catch(() => null);
-              }}
-            >
+            <button type="button" className="btn line col-retry-btn" onClick={() => void refresh()}>
               {t("common.retry")}
             </button>
           </div>
@@ -1054,6 +1137,9 @@ export function CollectionWorkspace({
             onResize={(propId, width) => viewDraft.setColumnWidth(propId, width)}
             onCreateDocument={() => void createDocument()}
             hasMore={Boolean(queryResult?.has_more)}
+            summaries={displayedSummaries}
+            lang={lang}
+            onSummaryChange={(propId, op) => viewDraft.setPropertySummary(propId, op)}
           />
         )}
         {ready && !showEmpty && !showNoMatch && activeView && activeKind === "board" && (
@@ -1072,6 +1158,8 @@ export function CollectionWorkspace({
             onDeleteItem={askDeleteItem}
             onMoveCardToLane={(item, key) => void moveCardToLane(item, key)}
             onQuickAdd={quickAdd}
+            summaries={displayedSummaries}
+            lang={lang}
           />
         )}
         {ready && !showEmpty && !showNoMatch && activeView && activeKind === "gallery" && (
@@ -1101,6 +1189,9 @@ export function CollectionWorkspace({
             onDeleteItem={askDeleteItem}
             onMoveDirection={(item, direction) => void moveDirection(item, direction)}
             hasMore={Boolean(queryResult?.has_more)}
+            summaries={displayedSummaries}
+            lang={lang}
+            onSummaryChange={(propId, op) => viewDraft.setPropertySummary(propId, op)}
           />
         )}
         {ready && !showEmpty && !showNoMatch && activeView && activeKind === "calendar" && (
@@ -1185,6 +1276,18 @@ export function CollectionWorkspace({
         onManageProperties={() => setPropManagerOpen(true)}
       />
 
+      <CollectionSummarySheet
+        open={summarySheetOpen}
+        onOpenChange={setSummarySheetOpen}
+        lang={lang}
+        properties={properties}
+        view={activeView}
+        summaries={displayedSummaries}
+        groupProp={summaryGroupProp}
+        onSummaryChange={(propId, op) => viewDraft.setPropertySummary(propId, op)}
+        returnFocusRef={summaryTriggerRef}
+      />
+
       <CoverPicker
         open={coverPicker !== null}
         onOpenChange={(next) => {
@@ -1202,32 +1305,34 @@ export function CollectionWorkspace({
         onRemove={() => removeItemCover()}
       />
 
-      <LinkDocumentsDialog
-        open={linkDocsOpen}
-        onOpenChange={setLinkDocsOpen}
-        collectionId={collection.id}
-        collectionsClient={collectionsClient}
-        onAttach={async (noteIds) => {
-          const res = await edits.attachNotes(noteIds);
-          if (res.ok) setQueryNonce((n) => n + 1);
-          return { ok: res.ok, message: res.message, response: res.response };
-        }}
-      />
+      <CollectionAccessErrorContext.Provider value={onAccessError}>
+        <LinkDocumentsDialog
+          open={linkDocsOpen}
+          onOpenChange={setLinkDocsOpen}
+          collectionId={collection.id}
+          collectionsClient={collectionsClient}
+          onAttach={async (noteIds) => {
+            const res = await edits.attachNotes(noteIds);
+            if (res.ok) setQueryNonce((n) => n + 1);
+            return { ok: res.ok, message: res.message, response: res.response };
+          }}
+        />
 
-      <PropertyManagerDialog
-        open={propManagerOpen}
-        onOpenChange={setPropManagerOpen}
-        collection={collection}
-        collectionsClient={collectionsClient}
-        propertiesClient={propertiesClient}
-        refetchCollection={onReloadCollection}
-        onSaved={(updated) => {
-          onCollectionUpdated(updated);
-          edits.resetEditors();
-          setQueryNonce((n) => n + 1);
-        }}
-        onNotify={onNotify}
-      />
+        <PropertyManagerDialog
+          open={propManagerOpen}
+          onOpenChange={setPropManagerOpen}
+          collection={collection}
+          collectionsClient={collectionsClient}
+          propertiesClient={propertiesClient}
+          refetchCollection={reloadCollection}
+          onSaved={(updated) => {
+            onCollectionUpdated(updated);
+            edits.resetEditors();
+            setQueryNonce((n) => n + 1);
+          }}
+          onNotify={onNotify}
+        />
+      </CollectionAccessErrorContext.Provider>
 
       <Dialog.Root
         open={settingsOpen}

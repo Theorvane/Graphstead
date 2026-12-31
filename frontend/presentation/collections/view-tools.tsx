@@ -7,6 +7,7 @@ import { Icon } from "../icon";
 import { FilterEditor } from "./filter-editor";
 import { SortEditor } from "./sort-editor";
 import { GroupEditor, ViewSettingsPanel } from "./view-settings";
+import { summaryCopy } from "./collection-summary-copy";
 
 type Panel = "none" | "filters" | "sorts" | "group" | "columns";
 
@@ -30,6 +31,10 @@ export function ViewTools({
   onReorderVisible,
   onManageProperties,
   onOpenPanelChange,
+  lang,
+  summaryCount,
+  onOpenSummaries,
+  summaryTriggerRef,
 }: {
   properties: CollectionField[];
   view: CollectionView;
@@ -49,8 +54,13 @@ export function ViewTools({
   onReorderVisible: (propId: string, delta: -1 | 1) => void;
   onManageProperties: () => void;
   onOpenPanelChange?: (open: boolean) => void;
+  lang: "ko" | "en";
+  summaryCount: number;
+  onOpenSummaries: () => void;
+  summaryTriggerRef?: React.RefObject<HTMLButtonElement | null>;
 }) {
   const { t } = useTranslation();
+  const copy = summaryCopy(lang);
   const [panel, setPanel] = useState<Panel>("none");
   const [searchOpen, setSearchOpen] = useState(Boolean(searchInput));
   const searchRef = useRef<HTMLInputElement>(null);
@@ -134,6 +144,18 @@ export function ViewTools({
         >
           <Icon name="gear" />
           <span className="col-tool-label">{t("collections.properties")}</span>
+        </button>
+        <button
+          ref={summaryTriggerRef}
+          type="button"
+          className={"btn ghost col-summary-trigger" + (summaryCount > 0 ? " active" : "")}
+          aria-label={copy.summaries}
+          aria-haspopup="dialog"
+          onClick={onOpenSummaries}
+        >
+          <Icon name="hash" />
+          <span className="col-tool-label">{copy.summaries}</span>
+          {summaryCount > 0 && <span className="col-tool-badge">{summaryCount}</span>}
         </button>
         <Menu.Root>
           <Menu.Trigger asChild>
