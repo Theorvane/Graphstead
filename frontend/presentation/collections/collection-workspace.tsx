@@ -172,6 +172,7 @@ export function CollectionWorkspace({
   const propMap = useMemo(() => new Map(properties.map((p) => [p.id, p])), [properties]);
   const summaryTriggerRef = useRef<HTMLButtonElement>(null);
   const invalidateQueryRef = useRef<(message?: string, discardRows?: boolean) => void>(() => {});
+  const invalidateLinkCandidatesRef = useRef<() => void>(() => {});
   const [queryNonce, setQueryNonce] = useState(0);
   const [queryPaused, setQueryPaused] = useState(false);
   const refreshGeneration = useRef(0);
@@ -423,6 +424,7 @@ export function CollectionWorkspace({
   invalidateQueryRef.current = (message, discardRows) => {
     query.invalidateQuery(message, discardRows);
     if (!discardRows) return;
+    invalidateLinkCandidatesRef.current();
     edits.clearItemSnapshots();
     setPeekItemId(null);
     setCoverPicker(null);
@@ -1311,6 +1313,7 @@ export function CollectionWorkspace({
           onOpenChange={setLinkDocsOpen}
           collectionId={collection.id}
           collectionsClient={collectionsClient}
+          invalidateRef={invalidateLinkCandidatesRef}
           onAttach={async (noteIds) => {
             const res = await edits.attachNotes(noteIds);
             if (res.ok) setQueryNonce((n) => n + 1);

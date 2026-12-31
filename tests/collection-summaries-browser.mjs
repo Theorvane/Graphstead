@@ -1380,6 +1380,80 @@ try {
     });
   }
 
+  await scenario(
+    "metadata 403 cancels delayed link documents candidates",
+    async () => {
+      await withPage(
+        browser,
+        { fixtureOptions: { manyNotes: true } },
+        async ({ page, fixture }) => {
+          await openRoadmapTable(page);
+          const gate = Promise.withResolvers();
+          let held = false;
+          await page.route("**/api/collections/c1/attach-candidates?*", async (route) => {
+            if (held) return route.fallback();
+            held = true;
+            await gate.promise;
+            return route.fallback();
+          });
+          await page.getByRole("button", { name: "More actions" }).click();
+          await page.getByRole("menuitem", { name: "Link documents" }).click();
+          await page.locator(".col-link-docs-dlg").waitFor();
+          await waitForCondition(() => held, "attach candidates held");
+          fixture.controls.rejectNextCollectionGetStatus = { status: 403, detail: "Forbidden" };
+          await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+          await assertAccessLost(page);
+          gate.resolve();
+          await page.waitForTimeout(250);
+          assert.equal(
+            await page.locator(".col-link-docs-item").count(),
+            0,
+            "released delayed candidates never appear",
+          );
+          assert.match(
+            (await page.locator(".col-link-docs-selection").textContent()) ?? "",
+            /0 of 100 selected/,
+          );
+        },
+      );
+    },
+  );
+
+  await scenario(
+    "attach submission denial clears link documents candidates and selection",
+    async () => {
+      await withPage(
+        browser,
+        { fixtureOptions: { manyNotes: true } },
+        async ({ page }) => {
+          await openRoadmapTable(page);
+          await page.getByRole("button", { name: "More actions" }).click();
+          await page.getByRole("menuitem", { name: "Link documents" }).click();
+          await page.locator(".col-link-docs-dlg").waitFor();
+          await page.locator(".col-link-docs-item").first().waitFor();
+          assert.equal(await page.locator(".col-link-docs-item").count(), 50);
+          await page.getByRole("checkbox", { name: "Candidate 001" }).check();
+          await page.route("**/api/collections/c1/attach-notes", (route) =>
+            route.fulfill({ status: 403, json: { detail: "Forbidden" } }));
+          await page.locator('.col-link-docs-form button[type="submit"]').click();
+          await waitForCondition(
+            async () =>
+              (await page.locator(".col-link-docs-item").count()) === 0 &&
+              ((await page.locator(".col-link-docs-selection").textContent()) ?? "").includes(
+                "0 of 100 selected",
+              ),
+            "attach 403 cleared candidate rows and selection",
+          );
+          assert.equal(
+            await page.locator('.col-link-docs-form button[type="submit"]').isDisabled(),
+            true,
+            "empty selection disables submit",
+          );
+        },
+      );
+    },
+  );
+
   await scenario("guarded initial Retry waits for metadata and never queries on denial", async () => {
     await withPage(browser, { fixtureOptions: { initialSum: true } }, async ({ page, fixture }) => {
       fixture.controls.rejectNextQueryStatus = { status: 503, detail: "Unavailable" };

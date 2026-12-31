@@ -12,11 +12,13 @@ export function LinkDocumentsDialog({
   collectionId,
   collectionsClient,
   onAttach,
+  invalidateRef,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   collectionId: string;
   collectionsClient: CollectionsPort;
+  invalidateRef?: { current: () => void };
   onAttach: (noteIds: string[]) => Promise<{
     ok: boolean;
     message?: string;
@@ -24,7 +26,13 @@ export function LinkDocumentsDialog({
   }>;
 }) {
   const { t } = useTranslation();
-  const candidates = useLinkCandidates({ open, collectionId, collectionsClient, onAttach });
+  const candidates = useLinkCandidates({
+    open,
+    collectionId,
+    collectionsClient,
+    onAttach,
+    invalidateRef,
+  });
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
