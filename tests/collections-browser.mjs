@@ -9,6 +9,23 @@ const VIEW_NAMES = {
   ko: { table: "표", board: "보드", gallery: "갤러리", list: "목록", calendar: "캘린더" },
   en: { table: "Table", board: "Board", gallery: "Gallery", list: "List", calendar: "Calendar" },
 };
+const SAVED_VIEW_FIXTURE = {
+  c1DefaultViewId: "view-saved",
+  c1Views: [
+    {
+      id: "view-saved",
+      name: "Saved view",
+      kind: "table",
+      visible_properties: ["status", "due", "points", "done", "tags", "link", "note"],
+      widths: {},
+      filters: [{ field: { kind: "property", id: "note" }, op: "contains", value: "a" }],
+      filter_match: "and",
+      sorts: [{ field: { kind: "builtin", name: "title" }, direction: "desc" }],
+      group_by: null,
+      date_property_id: null,
+    },
+  ],
+};
 
 const results = [];
 const stats = {
@@ -824,6 +841,175 @@ try {
       await page.keyboard.press("Escape");
     });
   });
+
+  await scenario(
+    "saved view clearing final filter sends explicit empty filters before save",
+    async () => {
+      await withPage(browser, { fixtureOptions: SAVED_VIEW_FIXTURE }, async ({ page, fixture }) => {
+        await openCollection(page, "Roadmap");
+        await page.locator(".col-table").waitFor();
+        await waitForCondition(
+          async () => (await page.locator(".col-table tbody tr").count()) === 4,
+          "saved filter applied",
+        );
+        const before = fixture.queries.length;
+        await page.locator(".col-chip-clear").click();
+        await waitForCondition(
+          () =>
+            fixture.queries.slice(before).some(
+              (q) =>
+                q.id === "c1" &&
+                Object.prototype.hasOwnProperty.call(q.body, "filters") &&
+                Array.isArray(q.body.filters) &&
+                q.body.filters.length === 0 &&
+                Array.isArray(q.body.sorts) &&
+                q.body.sorts.length === 1,
+            ),
+          "explicit empty filters query",
+        );
+        await waitForCondition(
+          async () => (await page.locator(".col-table tbody tr").count()) === 5,
+          "cleared filter shows all rows",
+        );
+        await page.locator(".col-view-tab-menu").click();
+        await page.locator(".col-view-menu").getByRole("menuitem", { name: "Save view" }).click();
+        await waitForCondition(
+          () =>
+            fixture.mutations.some(
+              (m) => m.method === "PUT" && m.path === "/api/collections/c1",
+            ),
+          "save view PUT",
+        );
+        const saved = fixture.mutations
+          .filter((m) => m.method === "PUT" && m.path === "/api/collections/c1")
+          .at(-1);
+        const view = saved.body.views.find((v) => v.id === "view-saved");
+        assert.deepEqual(view.filters, []);
+        assert.equal(view.sorts.length, 1);
+      });
+    },
+  );
+
+  await scenario(
+    "saved view clearing final sort sends explicit empty sorts before save",
+    async () => {
+      await withPage(browser, { fixtureOptions: SAVED_VIEW_FIXTURE }, async ({ page, fixture }) => {
+        await openCollection(page, "Roadmap");
+        await page.locator(".col-table").waitFor();
+        await waitForCondition(
+          async () => (await page.locator(".col-table tbody tr").count()) === 4,
+          "saved filter applied",
+        );
+        const before = fixture.queries.length;
+        await page.getByRole("button", { name: "Sort", exact: true }).click();
+        await page.locator(".col-sorts-builder").waitFor();
+        await page.getByRole("button", { name: "Remove sort", exact: true }).click();
+        await waitForCondition(
+          () =>
+            fixture.queries.slice(before).some(
+              (q) =>
+                q.id === "c1" &&
+                Object.prototype.hasOwnProperty.call(q.body, "sorts") &&
+                Array.isArray(q.body.sorts) &&
+                q.body.sorts.length === 0 &&
+                Array.isArray(q.body.filters?.clauses) &&
+                q.body.filters.clauses.length === 1,
+            ),
+          "explicit empty sorts query",
+        );
+        await waitForCondition(
+          async () => (await page.locator(".col-table tbody tr").count()) === 4,
+          "filter still applied after sort clear",
+        );
+        await waitForCondition(
+          async () =>
+            ((await page.locator(".col-table tbody tr").first().textContent()) ?? "").includes(
+              "Kickoff",
+            ),
+          "default order restored",
+        );
+        await page.keyboard.press("Escape");
+        await page.locator(".col-sorts-builder").waitFor({ state: "hidden" });
+        await page.locator(".col-view-tab-menu").click();
+        await page.locator(".col-view-menu").getByRole("menuitem", { name: "Save view" }).click();
+        await waitForCondition(
+          () =>
+            fixture.mutations.some(
+              (m) => m.method === "PUT" && m.path === "/api/collections/c1",
+            ),
+          "save view PUT",
+        );
+        const saved = fixture.mutations
+          .filter((m) => m.method === "PUT" && m.path === "/api/collections/c1")
+          .at(-1);
+        const view = saved.body.views.find((v) => v.id === "view-saved");
+        assert.equal(view.filters.length, 1);
+        assert.deepEqual(view.sorts, []);
+      });
+    },
+  );
+
+  await scenario(
+    "viewer read-only preview clears final filter and sort with explicit empty arrays",
+    async () => {
+      await withPage(
+        browser,
+        { role: "viewer", fixtureOptions: SAVED_VIEW_FIXTURE },
+        async ({ page, fixture }) => {
+          await openCollection(page, "Roadmap");
+          await page.locator(".col-table").waitFor();
+          await page.locator(".col-readonly-badge").waitFor();
+          await waitForCondition(
+            async () => (await page.locator(".col-table tbody tr").count()) === 4,
+            "saved filter applied to viewer",
+          );
+          const before = fixture.queries.length;
+          await page.locator(".col-chip-clear").click();
+          await waitForCondition(
+            () =>
+              fixture.queries.slice(before).some(
+                (q) =>
+                  q.id === "c1" &&
+                  Object.prototype.hasOwnProperty.call(q.body, "filters") &&
+                  Array.isArray(q.body.filters) &&
+                  q.body.filters.length === 0 &&
+                  Array.isArray(q.body.sorts) &&
+                  q.body.sorts.length === 1,
+              ),
+            "viewer explicit empty filters query",
+          );
+          await waitForCondition(
+            async () => (await page.locator(".col-table tbody tr").count()) === 5,
+            "viewer sees all rows after filter clear",
+          );
+          const afterFilter = fixture.queries.length;
+          await page.getByRole("button", { name: "Sort", exact: true }).click();
+          await page.locator(".col-sorts-builder").waitFor();
+          await page.getByRole("button", { name: "Remove sort", exact: true }).click();
+          await waitForCondition(
+            () =>
+              fixture.queries.slice(afterFilter).some(
+                (q) =>
+                  q.id === "c1" &&
+                  Object.prototype.hasOwnProperty.call(q.body, "sorts") &&
+                  Array.isArray(q.body.sorts) &&
+                  q.body.sorts.length === 0 &&
+                  Array.isArray(q.body.filters) &&
+                  q.body.filters.length === 0,
+              ),
+            "viewer explicit empty sorts query",
+          );
+          assert.equal(
+            fixture.mutations.filter(
+              (m) => m.method === "PUT" && m.path === "/api/collections/c1",
+            ).length,
+            0,
+            "viewer preview never saves views",
+          );
+        },
+      );
+    },
+  );
 
   await scenario(
     "peek edits property and title with exact CAS tokens and Ack updates",

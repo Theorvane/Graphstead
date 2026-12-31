@@ -419,13 +419,13 @@ def resolve_entries(c, scope, entries):
         elif kind == 'draft':
             wid = scope.principal.workspace_id
             nonce = target['nonce']
-            asset = c.execute(
+            staged_asset = c.execute(
                 'SELECT * FROM cover_assets WHERE id=%s AND workspace_id=%s',
                 (asset_uuid, wid),
             ).fetchone()
-            if (not asset or str(asset['creator_id']) != str(scope.principal.user_id)
-                    or asset['target_kind'] != 'draft' or str(asset['target_id']) != nonce
-                    or asset['status'] != 'staged'):
+            if (not staged_asset or str(staged_asset['creator_id']) != str(scope.principal.user_id)
+                    or staged_asset['target_kind'] != 'draft' or str(staged_asset['target_id']) != nonce
+                    or staged_asset['status'] != 'staged'):
                 continue
             expired = c.execute(
                 """SELECT (lease_expires IS NOT NULL AND lease_expires<=now())
@@ -442,11 +442,14 @@ def resolve_entries(c, scope, entries):
             target_id = nonce
         else:
             continue
-        asset = c.execute(
-            """SELECT id, workspace_id, status, credit, width, height
-                 FROM cover_assets WHERE id=%s AND workspace_id=%s AND status='attached'""",
-            (asset_uuid, wid),
-        ).fetchone()
+        if kind == 'draft':
+            asset = staged_asset
+        else:
+            asset = c.execute(
+                """SELECT id, workspace_id, status, credit, width, height
+                     FROM cover_assets WHERE id=%s AND workspace_id=%s AND status='attached'""",
+                (asset_uuid, wid),
+            ).fetchone()
         if not asset:
             continue
         credit = safe_credit(asset['credit'])
@@ -528,10 +531,56 @@ def remove_deleted_row(c, asset_id):
     return row is not None
 
 
-def pending_reporting_events(c, *, limit=100):
+def claim_reporting_event(c, event_id, *, max_attempts=3, lease_seconds=60):
+    """Atomically reserve one delivery attempt for a pending reporting event.
+
+    A fresh event (attempts=0) is claimable immediately; later claims require
+    the lease to have expired so concurrent API/worker instances skip actively
+    leased events. The attempt is reserved before any external I/O.
+    """
+    row = c.execute(
+        """UPDATE cover_reporting_events
+              SET attempts = attempts + 1, updated = clock_timestamp()
+            WHERE id=%s AND status='pending' AND attempts < %s
+              AND (attempts = 0
+                   OR updated <= clock_timestamp() - make_interval(secs => %s))
+            RETURNING *""",
+        (event_id, int(max_attempts), int(lease_seconds)),
+    ).fetchone()
+    return dict(row) if row else None
+
+
+def expire_exhausted_reporting_events(c, *, max_attempts=3, lease_seconds=60):
+    """Terminalize abandoned final-attempt events after their lease expires."""
+    c.execute(
+        """UPDATE cover_reporting_events
+              SET status='failed',
+                  updated=clock_timestamp()
+            WHERE status='pending'
+              AND attempts >= %s
+              AND updated <= clock_timestamp() - make_interval(secs => %s)""",
+        (int(max_attempts), int(lease_seconds)),
+    )
+
+
+def pending_reporting_events(c, *, limit=100, max_attempts=3, due_only=False,
+                             lease_seconds=60):
+    where = [
+        "e.status='pending'",
+        'e.attempts < %s',
+        "(e.attempts = 0 OR e.updated <= clock_timestamp() - make_interval(secs => %s))",
+    ]
+    params = [int(max_attempts), int(lease_seconds)]
+    if due_only:
+        # Exponential retry backoff: immediate on first attempt, then 60s, 120s, ...
+        where.append(
+            "(e.attempts = 0 OR e.updated <= clock_timestamp() - make_interval("
+            "secs => LEAST(3600, 60 * power(2, LEAST(GREATEST(e.attempts - 1, 0), 5)))))"
+        )
+    params.append(int(limit))
     return [dict(row) for row in c.execute(
-        """SELECT e.*, a.workspace_id FROM cover_reporting_events e
+        f"""SELECT e.*, a.workspace_id FROM cover_reporting_events e
              JOIN cover_assets a ON a.id=e.asset_id
-            WHERE e.status='pending' ORDER BY e.created, e.id LIMIT %s""",
-        (limit,),
+            WHERE {' AND '.join(where)} ORDER BY e.created, e.id LIMIT %s""",
+        params,
     ).fetchall()]

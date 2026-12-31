@@ -459,6 +459,8 @@ export function createCollectionFixture(options = {}) {
     icon: "i:table",
     description: "Offline fixture roadmap",
     properties: c1Props,
+    views: options.c1Views ? clone(options.c1Views) : [],
+    default_view_id: options.c1DefaultViewId ?? null,
     fallback_view_kind: "table",
   });
   const c1Items = [

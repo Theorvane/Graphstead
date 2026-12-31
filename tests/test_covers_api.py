@@ -2,9 +2,11 @@ import asyncio
 import io
 import json
 import os
+import time
 import unittest
 from unittest.mock import patch
 
+import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from starlette.requests import Request as StarletteRequest
@@ -357,6 +359,139 @@ class CoverApiTransportTests(unittest.TestCase):
             resp3 = await main.bad_value(req3, ValueError('secret'))
             self.assertEqual(json.loads(resp3.body), {'detail': 'cover_unavailable'})
         asyncio.run(check())
+
+    def test_blocking_cover_commands_do_not_stall_event_loop(self):
+        original = {
+            name: getattr(self.h.commands, name)
+            for name in ('search', 'select', 'resolve')
+        }
+
+        def slow(fn):
+            def wrapper(*args, **kwargs):
+                time.sleep(0.08)
+                return fn(*args, **kwargs)
+            return wrapper
+
+        async def check():
+            transport = httpx.ASGITransport(app=self.h.app)
+            headers = {'origin': ORIGIN, 'x-csrf': 'csrf-token'}
+            target = {'kind': 'draft', 'nonce': '33333333-3333-4333-8333-333333333333'}
+            requests = (
+                ('search', '/api/covers/search', {'target': target, 'provider': 'curated', 'q': 'sea'}),
+                ('select', '/api/covers/select', {
+                    'target': target, 'candidate_id': 'a' * 32,
+                    'request_id': '44444444-4444-4444-8444-444444444444',
+                }),
+                ('resolve', '/api/covers/resolve', {'entries': []}),
+            )
+            async with httpx.AsyncClient(transport=transport, base_url=ORIGIN) as client:
+                for name, path, body in requests:
+                    setattr(self.h.commands, name, slow(original[name]))
+                    ready = asyncio.Event()
+                    timing = {}
+
+                    async def heartbeat():
+                        timing['start'] = time.monotonic()
+                        ready.set()
+                        await asyncio.sleep(0.005)
+                        timing['elapsed'] = time.monotonic() - timing['start']
+
+                    pulse = asyncio.create_task(heartbeat())
+                    await ready.wait()
+                    request_task = asyncio.create_task(
+                        client.post(path, json=body, headers=headers))
+                    await pulse
+                    response = await request_task
+                    setattr(self.h.commands, name, original[name])
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertLess(
+                        timing['elapsed'], 0.06,
+                        f'{name} blocked event loop for {timing["elapsed"]:.3f}s',
+                    )
+
+        asyncio.run(check())
+
+
+class CoverDefaultFactoryTests(unittest.TestCase):
+    def test_default_factory_wires_pinned_http_and_preserves_provider_gates(self):
+        from app.infra.cover_http import HttpResponse
+        from app.infra.cover_providers import CoverProviderError
+        try:
+            from test_cover_providers import (
+                CANARY_PEXELS, CANARY_UNSPLASH, PEXELS_PHOTO, UNSPLASH_PHOTO,
+            )
+        except ImportError:
+            from tests.test_cover_providers import (
+                CANARY_PEXELS, CANARY_UNSPLASH, PEXELS_PHOTO, UNSPLASH_PHOTO,
+            )
+
+        class OfflineTransport:
+            def __init__(self):
+                self.calls = []
+
+            def request(self, **kw):
+                self.calls.append((kw['provider'], kw['host'], kw['path']))
+                if kw['host'] == 'api.pexels.com' and kw['path'] == '/v1/search':
+                    payload = {'total_results': 1, 'photos': [PEXELS_PHOTO]}
+                elif kw['host'] == 'api.unsplash.com' and kw['path'] == '/search/photos':
+                    payload = {'total': 1, 'results': [UNSPLASH_PHOTO]}
+                else:
+                    return HttpResponse(404, (), b'', '')
+                return HttpResponse(
+                    200, (('content-type', 'application/json'),),
+                    json.dumps(payload).encode(), 'application/json',
+                )
+
+        transport = OfflineTransport()
+        env = {
+            'PEXELS_API_KEY': CANARY_PEXELS,
+            'UNSPLASH_ACCESS_KEY': CANARY_UNSPLASH,
+            'UNSPLASH_SELF_HOSTING_APPROVED': 'true',
+        }
+        with patch.dict(os.environ, env, clear=False), \
+                patch.object(covers_api, 'CoverHttpClient', lambda: transport):
+            commands = covers_api._build_default_commands()
+            availability = {
+                row['id']: row['available']
+                for row in commands.providers.availability()
+            }
+            self.assertTrue(availability['curated'])
+            self.assertTrue(availability['pexels'])
+            self.assertTrue(availability['unsplash'])
+            self.assertFalse(availability['commons'])
+            pexels = commands.providers.search(
+                'pexels', 'sunset', lang='en', user_key='factory-user')
+            self.assertEqual(pexels['items'][0]['provider'], 'pexels')
+            unsplash = commands.providers.search(
+                'unsplash', 'mountain', lang='en', user_key='factory-user')
+            self.assertEqual(unsplash['items'][0]['provider'], 'unsplash')
+            with self.assertRaises(CoverProviderError) as ctx:
+                commands.providers.search('commons', 'example', user_key='factory-user')
+            self.assertEqual(ctx.exception.code, 'provider_unavailable')
+            self.assertEqual(
+                [call for call in transport.calls if call[0] == 'commons'], [])
+
+        # Approval is exact lowercase 'true'; a key alone or other spelling stays hidden.
+        for approval in ('false', 'True', 'yes'):
+            hidden_transport = OfflineTransport()
+            hidden_env = {
+                'PEXELS_API_KEY': CANARY_PEXELS,
+                'UNSPLASH_ACCESS_KEY': CANARY_UNSPLASH,
+                'UNSPLASH_SELF_HOSTING_APPROVED': approval,
+            }
+            with patch.dict(os.environ, hidden_env, clear=False), \
+                    patch.object(covers_api, 'CoverHttpClient', lambda: hidden_transport):
+                hidden = covers_api._build_default_commands()
+                hidden_availability = {
+                    row['id']: row['available']
+                    for row in hidden.providers.availability()
+                }
+                self.assertFalse(hidden_availability['unsplash'], approval)
+                with self.assertRaises(CoverProviderError) as ctx:
+                    hidden.providers.search('unsplash', 'mountain', user_key='factory-user')
+                self.assertEqual(ctx.exception.code, 'provider_unavailable')
+                self.assertEqual(
+                    [call for call in hidden_transport.calls if call[0] == 'unsplash'], [])
 
 
 if __name__ == '__main__':

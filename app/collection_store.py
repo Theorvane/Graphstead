@@ -116,9 +116,9 @@ def _clause_sql(ref, op, value, prop_map):
         if name == 'position':
             ops = {'equals': '=', 'not_equals': '<>', 'gt': '>', 'gte': '>=', 'lt': '<', 'lte': '<='}
             if op in ops:
-                return f'r.position {ops[op]} %s', [value]
+                return f'r.visible_position {ops[op]} %s', [value]
             if op == 'between':
-                return 'r.position BETWEEN %s AND %s', [value[0], value[1]]
+                return 'r.visible_position BETWEEN %s AND %s', [value[0], value[1]]
         if name in ('created', 'updated'):
             col = f'r.{name}::date'
             ops = {'equals': '=', 'not_equals': '<>', 'gt': '>', 'gte': '>=', 'lt': '<', 'lte': '<='}
@@ -198,7 +198,7 @@ def _sort_expr(ref, prop_map):
         if name == 'title':
             return 'lower(r.title)', [], True
         if name == 'position':
-            return 'r.position', [], False
+            return 'r.visible_position', [], False
         return f'r.{name}', [], False
     pid = ref['id']
     ptype = prop_map[pid]['type']
@@ -416,7 +416,7 @@ def run_collection_query(
             expr = f'{expr} COLLATE "C"'
         order_parts.append(f'{expr} {direction} NULLS LAST')
         order_params.extend(params)
-    order_parts.extend(['r.position ASC', 'r.created ASC', 'r.id ASC'])
+    order_parts.extend(['r.visible_position ASC', 'r.position ASC', 'r.created ASC', 'r.id ASC'])
 
     rows = c.execute(
         EFFECTIVE_ITEMS_CTE + f'SELECT r.* FROM effective_rows r WHERE {final_sql} '

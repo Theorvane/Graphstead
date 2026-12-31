@@ -2,10 +2,12 @@
 import json
 
 from fastapi import Depends, HTTPException, Request, Response
+from starlette.concurrency import run_in_threadpool
 
 from .application import cover_commands
 from .domain import cover_rules
 from .infra import cover_images, cover_storage
+from .infra.cover_http import CoverHttpClient
 from .infra.cover_providers import CoverProviders
 from .infra.storage import db
 from .workspace_api import mutation as _mutation
@@ -120,7 +122,7 @@ def _image_response(data):
 
 def _build_default_commands():
     return cover_commands.CoverCommands(
-        providers=CoverProviders(),
+        providers=CoverProviders(http=CoverHttpClient()),
         storage=cover_storage,
         images=cover_images,
         db_factory=db,
@@ -163,7 +165,9 @@ def register_covers_api(app, current, write_guard, workspace_current=None):
             {'target', 'provider', 'q'},
         )
         session_id = row.get('token') or ''
-        return _call(commands().search, row['scope'], session_id, body)
+        return await run_in_threadpool(
+            _call, commands().search, row['scope'], session_id, body,
+        )
 
     @app.get('/api/covers/preview/{candidate_id}')
     def cover_preview(candidate_id: str, row=Depends(current)):
@@ -178,7 +182,9 @@ def register_covers_api(app, current, write_guard, workspace_current=None):
             {'target', 'candidate_id', 'request_id'},
         )
         session_id = row.get('token') or ''
-        return _call(commands().select, row['scope'], session_id, body)
+        return await run_in_threadpool(
+            _call, commands().select, row['scope'], session_id, body,
+        )
 
     @app.post('/api/covers/resolve')
     async def cover_resolve(request: Request, row=Depends(write_guard)):
@@ -198,7 +204,9 @@ def register_covers_api(app, current, write_guard, workspace_current=None):
                 parsed.append({'target': parse_target(entry.get('target')), 'cover': cover})
         except cover_commands.CoverCommandError:
             _bad()
-        return _call(commands().resolve, row['scope'], parsed)
+        return await run_in_threadpool(
+            _call, commands().resolve, row['scope'], parsed,
+        )
 
     @app.get('/api/covers/media/{wid}/{kind}/{target_id}/{asset_hex}/{size}')
     def cover_media(wid: str, kind: str, target_id: str, asset_hex: str, size: str,

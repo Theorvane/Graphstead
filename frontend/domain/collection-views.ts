@@ -190,15 +190,16 @@ export function buildQueryPayload(input: QueryInput): CollectionQueryRequest {
     op: clause.op,
     value: Array.isArray(clause.value) ? [...clause.value] : clause.value,
   }));
-  if (clauses.length > 0) {
-    payload.filters = { match: input.filterMatch === "or" ? "or" : "and", clauses };
+  if (input.filters !== undefined) {
+    payload.filters =
+      clauses.length > 0 ? { match: input.filterMatch === "or" ? "or" : "and", clauses } : [];
   }
   if (input.filterMatch === "or") payload.filter_match = "or";
   const sorts = (input.sorts ?? []).slice(0, 3).map((sort) => ({
     field: { ...sort.field },
     direction: sort.direction,
   }));
-  if (sorts.length > 0) payload.sorts = sorts;
+  if (input.sorts !== undefined) payload.sorts = sorts;
   if (input.groupBy !== undefined) payload.group_by = input.groupBy;
   if (input.groupKey !== undefined) payload.group_key = input.groupKey;
   if (input.datePropertyId !== undefined) payload.date_property_id = input.datePropertyId;

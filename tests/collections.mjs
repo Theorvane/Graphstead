@@ -523,6 +523,30 @@ test("query payload emits structured field refs, bounded clauses and S/B tokens"
   assert.equal(parseFieldRefKey("bogus"), null);
 });
 
+test("buildQueryPayload distinguishes explicit empty filters/sorts from inheritance", () => {
+  const clearFilter = buildQueryPayload({ viewId: "view-table", filters: [] });
+  assert.equal("filters" in clearFilter, true);
+  assert.deepEqual(clearFilter.filters, []);
+  assert.equal("sorts" in clearFilter, false);
+
+  const clearSort = buildQueryPayload({ viewId: "view-table", sorts: [] });
+  assert.equal("sorts" in clearSort, true);
+  assert.deepEqual(clearSort.sorts, []);
+  assert.equal("filters" in clearSort, false);
+
+  const clearBoth = buildQueryPayload({
+    viewId: "view-table",
+    filters: [],
+    sorts: [],
+  });
+  assert.deepEqual(clearBoth.filters, []);
+  assert.deepEqual(clearBoth.sorts, []);
+
+  const inherit = buildQueryPayload({ viewId: "view-table" });
+  assert.equal("filters" in inherit, false);
+  assert.equal("sorts" in inherit, false);
+});
+
 test("filter completeness matches field type and operator", () => {
   const props = new Map([
     ["status", { id: "status", name: "Status", type: "select", options: [] }],
