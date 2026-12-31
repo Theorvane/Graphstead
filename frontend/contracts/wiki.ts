@@ -85,6 +85,13 @@ export interface Citation {
   retrieval: string[];
   url: string;
 }
+export interface SearchFilters {
+  updated_after?: string;
+  updated_before?: string;
+  source?: string;
+  parent_id?: string;
+  collection_id?: string;
+}
 export interface ManualAnnotations {
   rev: number;
   tags: string[];

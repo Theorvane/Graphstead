@@ -2,6 +2,7 @@
 import math
 import re
 import unicodedata
+from datetime import datetime, timezone
 from uuid import UUID
 from fastapi import HTTPException
 from .store import db, graph, normalize, embed, vector, embedding_version
@@ -11,6 +12,146 @@ _GRAPH_GUARD_NOTES = 400
 _GRAPH_GUARD_BYTES = 2_000_000
 _TOKEN_CANDIDATES = 24
 _TERM_LIMIT = 16
+SEARCH_FILTER_KEYS = ('updated_after', 'updated_before', 'source', 'parent_id', 'collection_id')
+_SEARCH_FILTER_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
+_SEARCH_FILTER_TIMESTAMP_RE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$')
+_SEARCH_FILTER_SOURCE_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$')
+
+
+def _search_filter_uuid(value):
+    if not isinstance(value, str) or not value or len(value) > 64:
+        raise ValueError('Invalid search filter')
+    try:
+        return str(UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError('Invalid search filter') from None
+
+
+def _search_filter_time(value, end_of_day):
+    if not isinstance(value, str):
+        raise ValueError('Invalid search filter')
+    if _SEARCH_FILTER_DATE_RE.fullmatch(value):
+        try:
+            parsed = datetime.strptime(value, '%Y-%m-%d').replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise ValueError('Invalid search filter') from None
+        if end_of_day:
+            return parsed.replace(hour=23, minute=59, second=59, microsecond=999999)
+        return parsed
+    if _SEARCH_FILTER_TIMESTAMP_RE.fullmatch(value):
+        try:
+            core = value[:-1]
+            parsed = datetime.strptime(core, '%Y-%m-%dT%H:%M:%S.%f' if '.' in core else '%Y-%m-%dT%H:%M:%S')
+        except ValueError:
+            raise ValueError('Invalid search filter') from None
+        return parsed.replace(tzinfo=timezone.utc)
+    raise ValueError('Invalid search filter')
+
+
+def parse_search_filters(raw=None):
+    """Parse bounded typed search filters. Omitted keys clear no predicate."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError('Invalid search filter')
+    out = {key: None for key in SEARCH_FILTER_KEYS}
+    out['workspace_id'] = None
+    for key in SEARCH_FILTER_KEYS:
+        if key not in raw:
+            continue
+        value = raw[key]
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError('Invalid search filter')
+        if key == 'updated_after':
+            out[key] = _search_filter_time(value, False)
+        elif key == 'updated_before':
+            out[key] = _search_filter_time(value, True)
+        elif key == 'source':
+            if not _SEARCH_FILTER_SOURCE_RE.fullmatch(value):
+                raise ValueError('Invalid search filter')
+            out[key] = value
+        else:
+            out[key] = _search_filter_uuid(value)
+    if (out['updated_after'] is not None and out['updated_before'] is not None
+            and out['updated_after'] > out['updated_before']):
+        raise ValueError('Invalid search filter')
+    return out
+
+
+def _authorize_search_filters(c, ids, filters):
+    if filters is None:
+        return None
+    if filters.get('parent_id') is None and filters.get('collection_id') is None:
+        return filters
+    workspace_id = getattr(getattr(ids, 'principal', None), 'workspace_id', None)
+    if filters.get('collection_id') is not None:
+        if workspace_id is None or not hasattr(ids, 'member'):
+            raise HTTPException(403, 'Workspace membership required')
+        ids.member(c)
+        if not c.execute(
+            'SELECT 1 FROM collections WHERE id=%s AND workspace_id=%s LIMIT 1',
+            (filters['collection_id'], workspace_id),
+        ).fetchone():
+            raise HTTPException(400, 'Invalid search filter')
+        filters = dict(filters, workspace_id=str(workspace_id))
+    if filters.get('parent_id') is not None:
+        if hasattr(ids, 'ids'):
+            allowed = set(ids.ids(c, 'read'))
+        else:
+            allowed = set(ids or ())
+        if filters['parent_id'] not in allowed:
+            raise HTTPException(400, 'Invalid search filter')
+        if workspace_id is not None:
+            parent = c.execute(
+                'SELECT workspace_id FROM notes WHERE id=%s AND NOT deleted',
+                (filters['parent_id'],),
+            ).fetchone()
+            if not parent or str(parent['workspace_id']) != str(workspace_id):
+                raise HTTPException(400, 'Invalid search filter')
+    return filters
+
+
+def authorize_search_filters(ids, filters):
+    if filters is None:
+        return None
+    if filters.get('parent_id') is None and filters.get('collection_id') is None:
+        return filters
+    with db() as c:
+        return _authorize_search_filters(c, ids, filters)
+
+
+def _search_filter_sql(filters, column=''):
+    if not filters:
+        return '', []
+    prefix = column + '.' if column else 'notes.'
+    clauses = []
+    params = []
+    if filters.get('updated_after') is not None:
+        clauses.append(prefix + 'updated >= %s')
+        params.append(filters['updated_after'])
+    if filters.get('updated_before') is not None:
+        clauses.append(prefix + 'updated <= %s')
+        params.append(filters['updated_before'])
+    if filters.get('source') is not None:
+        clauses.append(prefix + 'source_id = %s')
+        params.append(filters['source'])
+    if filters.get('parent_id') is not None:
+        clauses.append(prefix + 'parent_id = %s::uuid')
+        params.append(filters['parent_id'])
+    if filters.get('collection_id') is not None:
+        if not filters.get('workspace_id'):
+            raise HTTPException(400, 'Invalid search filter')
+        clauses.append(
+            'EXISTS (SELECT 1 FROM collection_items ci WHERE ci.note_id=' + prefix + 'id'
+            ' AND ci.collection_id=%s::uuid AND ci.workspace_id=%s::uuid AND '
+            + prefix + 'workspace_id=%s::uuid)'
+        )
+        params.append(filters['collection_id'])
+        params.append(filters['workspace_id'])
+        params.append(filters['workspace_id'])
+    if not clauses:
+        return '', []
+    return ' AND ' + ' AND '.join(clauses), params
 
 
 def resolve_target(target, notes):
@@ -130,14 +271,15 @@ def backlinks(nid, ids=None):
     return result
 
 
-def baseline_search(q, mode='keyword', ids=None):
+def baseline_search(q, mode='keyword', ids=None, filters=None):
     q = normalize(q)
     if not q or len(q) > 500:
         raise ValueError('Search requires 1–500 characters')
     if mode not in ['keyword', 'semantic', 'hybrid']:
         raise ValueError('Unknown search mode')
+    filters = authorize_search_filters(ids, filters)
     if mode != 'keyword':
-        hits = search_notes(q, mode, ids, expand=False)
+        hits = search_notes(q, mode, ids, expand=False, filters=filters)
         unique = {}
         for hit in hits:
             if hit['id'] not in unique:
@@ -145,22 +287,24 @@ def baseline_search(q, mode='keyword', ids=None):
         return list(unique.values())
     results = {}
     suffix, params = allowed_sql(ids)
+    filter_suffix, filter_params = _search_filter_sql(filters)
     with db() as c:
         if mode in ['keyword', 'hybrid']:
             tokens = _search_tokens(q)
             patterns = [_like_pattern(t) for t in tokens] or [_like_pattern(q)]
             rows = c.execute(
-                "SELECT id,title FROM notes WHERE NOT deleted" + suffix +
+                "SELECT id,title FROM notes WHERE NOT deleted" + suffix + filter_suffix +
                 " AND (normalize(lower(title || ' ' || body), NFC) LIKE ANY(%s)"
                 " OR lower(title || ' ' || body) LIKE ANY(%s)) ORDER BY title LIMIT 50",
-                params + [patterns, patterns],
+                params + filter_params + [patterns, patterns],
             ).fetchall()
             for i, n in enumerate(rows):
                 results[str(n['id'])] = {'id': str(n['id']), 'title': n['title'], 'score': 1 / (61 + i)}
         if mode in ['semantic', 'hybrid']:
             nsuffix, nparams = allowed_sql(ids, 'n.id')
+            nfilter_suffix, nfilter_params = _search_filter_sql(filters, 'n')
             v = vector(embed(q, query=True))
-            rows = c.execute('SELECT n.id,n.title,max(1-(c.embedding <=> %s::vector)) AS score FROM chunks c JOIN notes n ON n.id=c.note_id WHERE NOT n.deleted' + nsuffix + ' GROUP BY n.id ORDER BY score DESC LIMIT 50', [v] + nparams).fetchall()
+            rows = c.execute('SELECT n.id,n.title,max(1-(c.embedding <=> %s::vector)) AS score FROM chunks c JOIN notes n ON n.id=c.note_id WHERE NOT n.deleted' + nsuffix + nfilter_suffix + ' GROUP BY n.id ORDER BY score DESC LIMIT 50', [v] + nparams + nfilter_params).fetchall()
             for i, n in enumerate(rows):
                 k = str(n['id'])
                 score = 1 / (61 + i) if mode == 'hybrid' else float(n['score'])
@@ -613,19 +757,20 @@ def _make_indexed_hit(row, q_norm, tokens, ids, heads):
     }
 
 
-def _canonical_candidates(q, ids, cap=120, live=None):
+def _canonical_candidates(q, ids, cap=120, live=None, filters=None):
     from .chunking import sections, has_prose as chunk_has_prose
     q_norm = _norm(q).strip()
     tokens = _search_tokens(q_norm)
     phrase = _query_phrase(q_norm, tokens)
     suffix, params = allowed_sql(ids)
+    filter_suffix, filter_params = _search_filter_sql(filters)
     term_patterns = [_like_pattern(t) for t in tokens] or [_like_pattern(q_norm)]
     title_patterns = term_patterns
     prefix_pattern = _like_prefix(phrase) if phrase else ''
     with db() as c:
         rows = c.execute(
             'WITH q AS (SELECT id,title,body,rev,workspace_id FROM notes WHERE NOT deleted'
-            + suffix + " AND (normalize(lower(title || ' ' || body), NFC) LIKE ANY(%s)"
+            + suffix + filter_suffix + " AND (normalize(lower(title || ' ' || body), NFC) LIKE ANY(%s)"
             " OR lower(title || ' ' || body) LIKE ANY(%s))) "
             'SELECT id,title,body,rev,workspace_id, CASE '
             'WHEN normalize(lower(title), NFC) = %s THEN 5 '
@@ -633,7 +778,7 @@ def _canonical_candidates(q, ids, cap=120, live=None):
             "WHEN %s <> '' AND position(%s IN normalize(lower(title), NFC)) > 0 THEN 3 "
             'WHEN normalize(lower(title), NFC) LIKE ANY(%s) THEN 2 ELSE 0 END AS title_priority '
             'FROM q ORDER BY title_priority DESC, id LIMIT 200',
-            params + [term_patterns, term_patterns, q_norm, phrase, prefix_pattern, phrase, phrase, title_patterns],
+            params + filter_params + [term_patterns, term_patterns, q_norm, phrase, prefix_pattern, phrase, phrase, title_patterns],
         ).fetchall()
         if live is None:
             live = _live_allowed_map(c, ids)
@@ -672,10 +817,10 @@ def _canonical_candidates(q, ids, cap=120, live=None):
     ]
 
 
-def canonical_lexical(q, ids):
+def canonical_lexical(q, ids, filters=None):
     """Cold-cache lexical fallback. Filter canonical sources before scoring."""
     q_norm = _norm(q).strip()
-    candidates = _canonical_candidates(q, ids)
+    candidates = _canonical_candidates(q, ids, filters=filters)
     hits = []
     for key, hit in candidates:
         hits.append({**hit, 'score': _key_score(key)})
@@ -694,13 +839,14 @@ def _graph_guard_ok(c, ids):
     return bool(row and int(row['n']) <= _GRAPH_GUARD_NOTES and int(row['b']) <= _GRAPH_GUARD_BYTES)
 
 
-def _indexed_lexical_candidates(q, ids, suffix, params, query_vector, version, heads, c, live=None):
+def _indexed_lexical_candidates(q, ids, suffix, params, query_vector, version, heads, c, live=None, filters=None):
     from .chunking import has_prose as chunk_has_prose
     q_norm = _norm(q).strip()
     tokens = _search_tokens(q_norm)
     phrase = _query_phrase(q_norm, tokens)
     term_patterns = [_like_pattern(t) for t in tokens] or [_like_pattern(q_norm)]
     prefix_pattern = _like_prefix(phrase) if phrase else ''
+    filter_suffix, filter_params = _search_filter_sql(filters, 'n')
     sql = (
         'SELECT * FROM ('
         'SELECT r.*, n.title, n.workspace_id, '
@@ -717,7 +863,7 @@ def _indexed_lexical_candidates(q, ids, suffix, params, query_vector, version, h
         'r.part) AS note_rank '
         'FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id '
         'WHERE NOT n.deleted AND r.rev=n.rev AND (%s::text IS NULL OR r.model_version=%s)'
-        + suffix +
+        + suffix + filter_suffix +
         " AND (normalize(lower(n.title || ' ' || coalesce(r.heading,'') || ' ' || r.content), NFC) LIKE ANY(%s)"
         " OR lower(n.title || ' ' || coalesce(r.heading,'') || ' ' || r.content) LIKE ANY(%s))"
         ') t ORDER BY t.title_priority DESC, t.note_rank ASC, t.note_id, t.part LIMIT 200'
@@ -726,7 +872,7 @@ def _indexed_lexical_candidates(q, ids, suffix, params, query_vector, version, h
         q_norm, phrase, prefix_pattern, phrase, phrase, term_patterns,
         q_norm, phrase, prefix_pattern, phrase, phrase, term_patterns,
         version, version,
-    ] + params + [term_patterns, term_patterns]
+    ] + params + filter_params + [term_patterns, term_patterns]
     rows = c.execute(sql, args).fetchall()
     if live is None:
         live = _live_allowed_map(c, ids)
@@ -760,20 +906,23 @@ def _indexed_lexical_candidates(q, ids, suffix, params, query_vector, version, h
     return _cap_with_note_diversity(_sort_candidates(candidates), 120)
 
 
-def search_notes(q, mode='keyword', ids=None, expand=True):
+def search_notes(q, mode='keyword', ids=None, expand=True, filters=None):
     q = normalize(q)
     if not q or len(q) > 500:
         raise ValueError('Search requires 1–500 characters')
     if mode not in ['keyword', 'semantic', 'hybrid']:
         raise ValueError('Unknown search mode')
+    filters = authorize_search_filters(ids, filters)
     if mode == 'keyword':
-        return canonical_lexical(q, ids)
+        return canonical_lexical(q, ids, filters=filters)
     q_norm = _norm(q).strip()
     tokens = _search_tokens(q_norm)
+    filter_suffix, filter_params = _search_filter_sql(filters)
+    nfilter_suffix, nfilter_params = _search_filter_sql(filters, 'n')
     with db() as c:
         initial_live = _live_allowed_map(c, ids)
     fallback_candidates = (
-        _canonical_candidates(q, ids, live=initial_live) if mode == 'hybrid' else []
+        _canonical_candidates(q, ids, live=initial_live, filters=filters) if mode == 'hybrid' else []
     )
     available = True
     try:
@@ -795,7 +944,7 @@ def search_notes(q, mode='keyword', ids=None, expand=True):
     except Exception:
         if mode == 'semantic':
             raise HTTPException(503, 'Local semantic index unavailable')
-        return canonical_lexical(q, ids)
+        return canonical_lexical(q, ids, filters=filters)
     suffix, params = allowed_sql(ids, 'n.id')
     ranked = {}
     with db() as c:
@@ -806,19 +955,19 @@ def search_notes(q, mode='keyword', ids=None, expand=True):
         ]
         if mode in ['keyword', 'hybrid']:
             indexed_lexical = _indexed_lexical_candidates(
-                q, ids, suffix, params, query_vector, version, heads, c, live=live_map,
+                q, ids, suffix, params, query_vector, version, heads, c, live=live_map, filters=filters,
             )
         else:
             indexed_lexical = []
         if mode in ['semantic', 'hybrid']:
             select = (
                 'SELECT r.*, n.title, n.workspace_id FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id '
-                "WHERE NOT n.deleted AND r.rev=n.rev AND (%s::text IS NULL OR r.model_version=%s)" + suffix
+                "WHERE NOT n.deleted AND r.rev=n.rev AND (%s::text IS NULL OR r.model_version=%s)" + suffix + nfilter_suffix
             )
             model_params = [version, version]
             rows = c.execute(
                 select + ' ORDER BY r.embedding <=> %s::vector LIMIT 50',
-                model_params + params + [query_vector],
+                model_params + params + nfilter_params + [query_vector],
             ).fetchall()
             rows = [
                 row for row in rows
@@ -884,7 +1033,7 @@ def search_notes(q, mode='keyword', ids=None, expand=True):
                         if len(seeds) == 5:
                             break
                     lsuffix, lparams = allowed_sql(ids)
-                    live = [{'id': str(n['id']), 'rev': n['rev']} for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted' + lsuffix, lparams)]
+                    live = [{'id': str(n['id']), 'rev': n['rev']} for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted' + lsuffix + filter_suffix, lparams + filter_params)]
                     resolved = scoped_wikilinks(visible_notes(c, ids))
                     with graph() as g:
                         ns, _, _ = g.execute_query(
@@ -898,11 +1047,11 @@ def search_notes(q, mode='keyword', ids=None, expand=True):
                     if neighbors:
                         select = (
                             'SELECT r.*, n.title, n.workspace_id FROM retrieval_chunks r JOIN notes n ON n.id=r.note_id '
-                            "WHERE NOT n.deleted AND r.rev=n.rev AND (%s::text IS NULL OR r.model_version=%s)" + suffix
+                            "WHERE NOT n.deleted AND r.rev=n.rev AND (%s::text IS NULL OR r.model_version=%s)" + suffix + nfilter_suffix
                         )
                         neighbor_rows = c.execute(
                             select + ' AND n.id=ANY(%s::uuid[]) ORDER BY r.embedding <=> %s::vector LIMIT 20',
-                            [version, version] + params + [neighbors, query_vector],
+                            [version, version] + params + nfilter_params + [neighbors, query_vector],
                         ).fetchall()
                         neighbor_rows = [
                             row for row in neighbor_rows
@@ -933,9 +1082,9 @@ def search_notes(q, mode='keyword', ids=None, expand=True):
                 or _policy_epoch(c) != policy_epoch):
             if mode == 'semantic':
                 raise HTTPException(503, 'Local semantic index unavailable')
-            return canonical_lexical(q, ids)
+            return canonical_lexical(q, ids, filters=filters)
         live_suffix, live_params = allowed_sql(ids)
-        live = {str(n['id']): n['rev'] for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted' + live_suffix, live_params)}
+        live = {str(n['id']): n['rev'] for n in c.execute('SELECT id,rev FROM notes WHERE NOT deleted' + live_suffix + filter_suffix, live_params + filter_params)}
     hits = []
     for citation_id, entry in sorted(ranked.items(), key=lambda kv: kv[1]['score'], reverse=True):
         hit = dict(entry['hit'])
