@@ -26,7 +26,8 @@ import {
   type DocumentSegment,
 } from "./block-session";
 import { Crepe, type CrepeLocale } from "@milkdown/crepe";
-import { editorViewCtx } from "@milkdown/kit/core";
+import { editorViewCtx, markdownSourceKey, sourceParserCtx } from "@milkdown/kit/core";
+import type { SourceBlock } from "@milkdown/kit/transformer";
 import { posToDOMRect } from "@milkdown/kit/prose";
 import type { Node as ProseNode } from "@milkdown/kit/prose/model";
 import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
@@ -166,6 +167,15 @@ export function editorBlockChildren(editor: HTMLElement) {
   );
 }
 
+// Use the parser that built this view. The general Markdown parser can group
+// several ProseMirror nodes (for example, adjacent bullet and ordered lists).
+type SourceLookup = (text: string) => readonly (SourceBlock | null)[] | null;
+const sourceLookups = new WeakMap<HTMLElement, SourceLookup>();
+
+export function editorSourceBlocks(editor: HTMLElement, text: string) {
+  return sourceLookups.get(editor)?.(text) ?? null;
+}
+
 // Map decorations through splits immediately, even while Markdown serialization
 // is debounced. A selection crossing a hidden node must never overwrite it.
 const hiddenBlocks = new PluginKey<DecorationSet>("hiddenHeadingBlocks");
@@ -191,7 +201,8 @@ function headingVisibilityPlugin() {
 }
 
 interface SegmentHandle {
-  setHidden: (indices: number[], blockCount?: number) => void;
+  editor: HTMLElement;
+  setHidden: (indices: number[] | null) => void;
   selectionIndex: () => number;
   selectVisible: () => boolean;
   read: () => string;
@@ -617,21 +628,29 @@ function RichSegmentEditor({
         scopeControls();
         const editor = rootEl.querySelector<HTMLElement>(".milkdown .editor");
         if (editor) editor.setAttribute("lang", "");
+        const parseSource = instance.editor.action((ctx) => ctx.get(sourceParserCtx));
+        let layout = markdownSourceKey.getState(view.state)?.current;
+        sourceLookups.set(view.dom, (text) => {
+          if (layout?.source !== text) layout = parseSource(text).source;
+          const doc = view.state.doc;
+          if (!layout?.blocks || layout.blocks.length !== doc.childCount) return null;
+          for (let i = 0; i < doc.childCount; i++) {
+            if (doc.child(i).type !== layout.doc.child(i).type) return null;
+          }
+          return layout.blocks;
+        });
         onHandle({
-          setHidden(indices, blockCount) {
+          editor: view.dom,
+          setHidden(indices) {
             const { state } = view;
-            // Keep mapped decorations during a split until source and view agree.
-            if (
-              blockCount !== undefined &&
-              (state.doc.childCount !== blockCount ||
-                editorBlockChildren(view.dom).length !== blockCount)
-            )
-              return;
             const previous = hiddenBlocks.getState(state)?.find() ?? [];
-            if (!indices.length && !previous.length) return;
+            // Keep mapped protection through transient splits. Without a prior
+            // mapping, protect the entire uncertain segment until it resolves.
+            if (indices === null && previous.length) return;
+            if (indices?.length === 0 && !previous.length) return;
             const decorations: Decoration[] = [];
             state.doc.forEach((node, pos, index) => {
-              if (indices[decorations.length] === index)
+              if (indices === null || indices[decorations.length] === index)
                 decorations.push(
                   Decoration.node(pos, pos + node.nodeSize, { class: "heading-fold-hidden" }),
                 );
@@ -683,6 +702,7 @@ function RichSegmentEditor({
     return () => {
       disposed = true;
       if (crepeRef.current === instance) crepeRef.current = null;
+      if (liveView) sourceLookups.delete(liveView.dom);
       if (registeredHandle) onHandle(null);
       window.removeEventListener("keydown", guardComposition, true);
       boundary?.removeEventListener("scroll", repositionSlash);
@@ -1067,10 +1087,7 @@ export function Blocks({
     end: number,
   ) => {
     if (!ranges) return true;
-    if (start === end) {
-      return ranges.some((range) => start >= range.startOffset && start <= range.endOffset);
-    }
-    return ranges.some((range) => start >= range.startOffset && start < range.endOffset);
+    return ranges.some((range) => start >= range.startOffset && end <= range.endOffset);
   };
 
   const visibleRanges = useMemo(
@@ -1087,18 +1104,18 @@ export function Blocks({
       if (only && only !== segment.id) continue;
       const handle = handlesRef.current.get(segment.id);
       if (!handle) continue;
-      if (!visibleRanges) {
+      if (isVisibleInRanges(visibleRanges, segment.start, segment.end)) {
         handle.setHidden([]);
         continue;
       }
-      const blocks = MD.parse(raw.slice(segment.start, segment.end));
+      const blocks = editorSourceBlocks(handle.editor, raw.slice(segment.start, segment.end));
       handle.setHidden(
-        blocks.flatMap((block, i) =>
-          isVisibleInRanges(visibleRanges, segment.start + block.start, segment.start + block.end)
+        blocks?.flatMap((block, i) =>
+          block &&
+          isVisibleInRanges(visibleRanges, segment.start + block.from, segment.start + block.to)
             ? []
             : [i],
-        ),
-        blocks.length,
+        ) ?? null,
       );
     }
   };
@@ -1137,14 +1154,14 @@ export function Blocks({
         const editor = segmentEl.querySelector<HTMLElement>(".milkdown .editor");
         if (!editor) continue;
         const children = editorBlockChildren(editor);
-        const blocks = MD.parse(raw.slice(start, end));
-        if (children.length !== blocks.length) continue;
+        const blocks = editorSourceBlocks(editor, raw.slice(start, end));
+        if (!blocks || children.length !== blocks.length) continue;
         children.forEach((child, childIndex) => {
           const block = blocks[childIndex];
-          if (!block || !/^h[1-6]$/.test(block.type)) return;
-          const entry = byOffset.get(start + block.start);
+          if (!block || !child.matches("h1,h2,h3,h4,h5,h6")) return;
+          const entry = byOffset.get(start + block.from);
           if (!entry) return;
-          if (!isVisibleInRanges(visibleRanges, start + block.start, start + block.end)) return;
+          if (!isVisibleInRanges(visibleRanges, start + block.from, start + block.to)) return;
           if (child.getClientRects().length === 0) return;
           const rect = child.getBoundingClientRect();
           items.push({
@@ -1356,11 +1373,15 @@ export function Blocks({
       }
       if (handle && event.key === "Enter" && headingFolded?.size) {
         const seg = segmentsRef.current.find((item) => item.id === id);
-        const block = seg && MD.parse(raw.slice(seg.start, seg.end))[handle.selectionIndex()];
+        const block =
+          seg &&
+          editorSourceBlocks(handle.editor, raw.slice(seg.start, seg.end))?.[
+            handle.selectionIndex()
+          ];
         const entry =
           seg &&
           block &&
-          headingOutline?.find((item) => item.startOffset === seg.start + block.start);
+          headingOutline?.find((item) => item.startOffset === seg.start + block.from);
         if (entry && headingFolded.has(entry.id)) onToggleHeadingFold?.(entry.id);
       }
     }

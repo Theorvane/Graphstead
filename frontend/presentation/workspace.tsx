@@ -86,7 +86,11 @@ import { CommandSearch, type Mode as SearchMode } from "./command-search";
 import { KnowledgeSection } from "./knowledge-section";
 import type { AdoptionConfirmOutcome } from "./knowledge-adoption-preview";
 import { Blocks as RowBlocks } from "./blocks";
-import { Blocks as ContinuousBlocks, editorBlockChildren } from "./continuous-blocks";
+import {
+  Blocks as ContinuousBlocks,
+  editorBlockChildren,
+  editorSourceBlocks,
+} from "./continuous-blocks";
 import { resetNoteScroll } from "./note-scroll";
 import { SidebarResize } from "./sidebar-resize";
 import { SharePanel } from "./share-modal";
@@ -426,16 +430,26 @@ function validateAdoptionArtifacts(value: unknown): DerivedArtifact[] | null {
   return artifacts;
 }
 
-function scrollToHeadingInBlocks(index: number) {
-  // Index the full outline, including folded siblings. -1 is leading prose.
-  const match =
-    index < 0
-      ? document.querySelector<HTMLElement>(
-          "#blocks .milkdown .editor > :first-child, #blocks .raw-segment, #blocks .blk, .m3-preview > :first-child",
-        )
-      : document.querySelectorAll<HTMLElement>(":is(#blocks, .m3-preview) :is(h1,h2,h3,h4,h5,h6)")[
-          index
-        ];
+function scrollToHeadingInBlocks(raw: string, offset: number) {
+  let match = document.querySelector<HTMLElement>(`#blocks .blk[data-start="${offset}"]`);
+  for (const segment of document.querySelectorAll<HTMLElement>("#blocks [data-segment-index]")) {
+    const start = Number(segment.dataset.sourceStart);
+    const end = Number(segment.dataset.sourceEnd);
+    if (offset < start || offset >= end) continue;
+    const editor = segment.querySelector<HTMLElement>(".milkdown .editor");
+    if (segment.dataset.kind === "raw") {
+      match = segment;
+    } else if (editor) {
+      const blocks = editorSourceBlocks(editor, raw.slice(start, end));
+      const index = blocks?.findIndex((block) => block && start + block.from === offset) ?? -1;
+      match = editorBlockChildren(editor)[index];
+    }
+    break;
+  }
+  if (!match && offset === 0)
+    match = document.querySelector<HTMLElement>(
+      "#blocks .milkdown .editor > :first-child, #blocks .raw-segment, #blocks .blk",
+    );
   if (!match?.getClientRects().length) return false;
   match.scrollIntoView({ behavior: "auto", block: "center" });
   return true;
@@ -446,14 +460,13 @@ function citationTarget(outline: readonly HeadingEntry[], raw: string, anchor: s
   const needle = anchor.replace(/^#/, "").normalize("NFC").toLowerCase();
   if (needle === "introduction" && outline[0]?.lineStart !== 0)
     return {
-      index: -1,
       lineStart: 0,
       startOffset: 0,
       endOffset: outline[0]?.startOffset ?? raw.length,
       bodyStartOffset: 0,
     };
   const counts = new Map<string, number>();
-  for (const [index, entry] of outline.entries()) {
+  for (const entry of outline) {
     const base =
       entry.text
         .normalize("NFC")
@@ -463,7 +476,7 @@ function citationTarget(outline: readonly HeadingEntry[], raw: string, anchor: s
         .replaceAll(" ", "-") || "section";
     const count = counts.get(base) ?? 0;
     counts.set(base, count + 1);
-    if (needle === (count ? `${base}-${count}` : base)) return { index, ...entry };
+    if (needle === (count ? `${base}-${count}` : base)) return entry;
   }
   return null;
 }
@@ -2603,7 +2616,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
           );
           jump.current = null;
         }
-      } else if (scrollToHeadingInBlocks(target.index)) jump.current = null;
+      } else if (scrollToHeadingInBlocks(raw, target.startOffset)) jump.current = null;
     };
     const retry = window.setTimeout(() => {
       if (jump.current === anchor) run();
@@ -4152,7 +4165,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     const children = editorBlockChildren(editor);
     const index = children.indexOf(child);
     if (index < 0) return null;
-    const block = MD.parse(rawValue.slice(start, end))[index];
+    const block = editorSourceBlocks(editor, rawValue.slice(start, end))?.[index];
     if (!block) return null;
     let textOffset = 0;
     try {
@@ -4163,12 +4176,12 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     } catch {
       return null;
     }
-    const rawBlock = rawValue.slice(start + block.start, start + block.end);
+    const rawBlock = rawValue.slice(start + block.from, start + block.to);
     const prefix =
       /^ {0,3}#{1,6}[ \t]+/.exec(rawBlock)?.[0].length ??
       /^ {0,3}>[ \t]?/.exec(rawBlock)?.[0].length ??
       0;
-    return Math.min(rawValue.length, start + block.start + prefix + textOffset);
+    return Math.min(rawValue.length, start + block.from + prefix + textOffset);
   }
 
   function restoreRawOffset(offset: number, rawValue: string) {
@@ -4199,24 +4212,24 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       }
       const editor = segment.querySelector<HTMLElement>(".milkdown .editor");
       if (!editor) continue;
-      const blocks = MD.parse(rawValue.slice(start, end));
+      const blocks = editorSourceBlocks(editor, rawValue.slice(start, end));
       const children = editorBlockChildren(editor);
-      if (!blocks.length || blocks.length !== children.length) continue;
+      if (!blocks?.length || blocks.length !== children.length) continue;
       let index = blocks.findIndex(
-        (block) => max >= start + block.start && max <= start + block.end,
+        (block) => block && max >= start + block.from && max <= start + block.to,
       );
       if (index < 0) index = blocks.length - 1;
       const block = blocks[index];
       const child = children[index];
       if (!block || !child) continue;
-      const rawBlock = rawValue.slice(start + block.start, start + block.end);
+      const rawBlock = rawValue.slice(start + block.from, start + block.to);
       const prefix =
         /^ {0,3}#{1,6}[ \t]+/.exec(rawBlock)?.[0].length ??
         /^ {0,3}>[ \t]?/.exec(rawBlock)?.[0].length ??
         0;
       const target = Math.max(
         0,
-        Math.min(max - (start + block.start + prefix), child.textContent?.length ?? 0),
+        Math.min(max - (start + block.from + prefix), child.textContent?.length ?? 0),
       );
       const walker = document.createTreeWalker(child, NodeFilter.SHOW_TEXT);
       let remaining = target;
@@ -4302,11 +4315,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     folded = revealOffsetInFoldState(folded, headingOutline, entry.bodyStartOffset);
     setHeadingView({ folded, focus });
     if (modeRef.current === "source") changeMode("block");
-    const index = headingOutline.indexOf(entry);
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         if (document.querySelector("[data-heading-focus-bar]")) {
-          scrollToHeadingInBlocks(index);
+          scrollToHeadingInBlocks(raw, entry.startOffset);
         }
       }),
     );

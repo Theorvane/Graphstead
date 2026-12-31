@@ -416,16 +416,24 @@ async function openSearchPassage(page, query) {
 async function main() {
   const browser = await chromium.launch({ headless: true });
   try {
-    for (const focused of [true, false]) {
-      const mode = focused ? "subtree focus" : "nested folds";
+    for (const [mode, body] of [
+      ["subtree focus", MAIN_BODY],
+      ["nested folds", MAIN_BODY],
+      ["focus with mixed lists", MAIN_BODY.replace("root body", "- a\n\n1. b")],
+    ]) {
+      const focused = mode !== "nested folds";
       for (const action of ["type", "Delete", "Backspace", "paste", "undo/redo"]) {
         await scenario(`Select All + ${action} preserves hidden bytes under ${mode}`, async () => {
-          await withPage(browser, {}, async ({ page, base }) => {
+          await withPage(browser, { setup(base) { base.notes.get("a").body = body; } }, async ({ page, base }) => {
             await waitForEditor(page);
             await openOutline(page, "en");
             if (focused) {
               await headingAction(page, "Focus", "Alpha");
-              await waitForHiddenText(page, "Beta");
+              for (const name of ["Root", "Beta", "Next"]) await waitForHiddenText(page, name);
+              if (body !== MAIN_BODY) {
+                assert.equal(await page.locator("#blocks .editor > :is(ul, ol)").count(), 2);
+                assert.equal(await page.locator("#blocks .editor > :is(ul, ol):visible").count(), 0);
+              }
             } else {
               await headingAction(page, "Collapse", "Deep");
               await headingAction(page, "Collapse", "Alpha");
@@ -448,15 +456,15 @@ async function main() {
               await page.keyboard.type("X");
             }
             const expected = focused
-              ? MAIN_BODY.replace("## Alpha\nalpha body\n\n### Deep\ndeep body", replacement ? `## ${replacement}` : "##")
-              : MAIN_BODY.replace("## Beta\nbeta body\n\n# Next\nnext body", replacement ? `## ${replacement}` : "##");
+              ? body.replace("## Alpha\nalpha body\n\n### Deep\ndeep body", replacement ? `## ${replacement}` : "##")
+              : body.replace("## Beta\nbeta body\n\n# Next\nnext body", replacement ? `## ${replacement}` : "##");
             if (action === "undo/redo") {
               await saveAndCheck(page, base, expected);
               await editor.getByText("X", { exact: true }).click();
               await page.keyboard.press("ControlOrMeta+z");
               const restored = editor.getByText(focused ? "alpha body" : "beta body", { exact: true });
               await restored.waitFor({ timeout: 3000 });
-              await saveAndCheck(page, base, MAIN_BODY);
+              await saveAndCheck(page, base, body);
               await restored.click();
               await page.keyboard.press("ControlOrMeta+Shift+z");
             }
@@ -465,7 +473,7 @@ async function main() {
         });
       }
       await scenario(`Enter keeps editor focus and insertion point under ${focused ? mode : "a folded heading"}`, async () => {
-        await withPage(browser, {}, async ({ page, base }) => {
+        await withPage(browser, { setup(base) { base.notes.get("a").body = body; } }, async ({ page, base }) => {
           await waitForEditor(page);
           await openOutline(page, "en");
           await headingAction(page, focused ? "Focus" : "Collapse", "Alpha");
@@ -477,7 +485,7 @@ async function main() {
           await page.waitForTimeout(350);
           assert.equal(await editor.evaluate((node) => node === document.activeElement), true);
           await page.keyboard.type("XYZ");
-          await saveAndCheck(page, base, MAIN_BODY.replace("## Alpha\nalpha body", focused ? "## Alpha\nalpha body\n\nXYZ" : "## Alpha\n\nXYZ\n\nalpha body"));
+          await saveAndCheck(page, base, body.replace("## Alpha\nalpha body", focused ? "## Alpha\nalpha body\n\nXYZ" : "## Alpha\n\nXYZ\n\nalpha body"));
         });
       });
     }
@@ -948,9 +956,13 @@ async function main() {
       );
     });
 
-    for (const anchor of ["alpha-1", "introduction"]) {
-      await scenario(`citation ${anchor} reveals and scrolls past unrelated focus`, async () => {
-        const prose = "Leading prose";
+    for (const [anchor, prose, kind] of [
+      ["alpha-1", "Leading prose", "prose"],
+      ["alpha-1", "Intro\n=====", "Setext heading"],
+      ["alpha-1", "> # Quoted", "quoted heading"],
+      ["introduction", "Leading prose", "prose"],
+    ]) {
+      await scenario(`citation ${anchor} after ${kind} reveals and scrolls past unrelated focus`, async () => {
         const body = `${prose}\n\n# Root\n\n## Alpha\n\n${"spacer\n\n".repeat(50)}## Alpha\n\nSecond passage\n\n# Next\n\nnext body\n`;
         await withPage(browser, { setup(base) { base.notes.get("a").body = body; } }, async ({ page, base, controls }) => {
           await waitForEditor(page);
@@ -965,7 +977,7 @@ async function main() {
           await headingAction(page, "Collapse", "Root");
           await waitForHiddenText(page, "Second passage");
           await headingAction(page, "Focus", "Next");
-          await waitForHiddenText(page, prose);
+          await waitForHiddenText(page, kind === "prose" ? prose : "Root");
           await openSearchPassage(page, passage);
           await page.locator("[data-heading-focus-bar]").waitFor({ state: "hidden", timeout: 3000 });
           const target = anchor === "introduction"
