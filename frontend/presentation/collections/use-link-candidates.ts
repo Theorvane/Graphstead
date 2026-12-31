@@ -31,10 +31,12 @@ export function useLinkCandidates({
   collectionId,
   collectionsClient,
   onAttach,
+  invalidateRef,
 }: {
   open: boolean;
   collectionId: string;
   collectionsClient: CollectionsPort;
+  invalidateRef?: { current: () => void };
   onAttach: (noteIds: string[]) => Promise<{
     ok: boolean;
     message?: string;
@@ -108,6 +110,20 @@ export function useLinkCandidates({
     setHasMore(false);
     updateSelected(new Map());
   }
+  function resetCandidates() {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
+    seqRef.current += 1;
+    clearCandidatesAndSelection();
+    setLoading(false);
+    setLoadingMore(false);
+    setLoadError(null);
+    setCapNotice(null);
+    setError(null);
+  }
+  if (invalidateRef) invalidateRef.current = resetCandidates;
   function handleAccessError(error: unknown) {
     if (!isCollectionAccessDenied(error)) return false;
     clearCandidatesAndSelection();
@@ -162,27 +178,11 @@ export function useLinkCandidates({
   }
 
   useEffect(() => {
-    if (!open) {
-      sessionRef.current += 1;
-      abortRef.current?.abort();
-      loadMoreAbortRef.current?.abort();
-      seqRef.current += 1;
-      return;
-    }
     sessionRef.current += 1;
-    seqRef.current += 1;
+    resetCandidates();
+    if (!open) return;
     setSearchInput("");
     setQuery("");
-    itemsRef.current = [];
-    setItems([]);
-    setNextCursor(null);
-    setHasMore(false);
-    setLoading(false);
-    setLoadingMore(false);
-    setLoadError(null);
-    updateSelected(new Map());
-    setCapNotice(null);
-    setError(null);
     setBusy(false);
     setComposing(false);
     composingRef.current = false;
