@@ -1,5 +1,6 @@
 /** Isolated command-search filter chip UI tests. Injected APIs are not persistence proof. */
 import assert from "node:assert/strict";
+import { isSavedSearch, isSavedSearchList } from "../frontend/contracts/wiki.ts";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -191,6 +192,39 @@ try {
   const options = page.locator("[role=option]");
   const addFilter = page.locator(".command-add-filter");
   const searchButton = page.locator(".opts > button.btn.line").first();
+  const emoji = "😀";
+  const validatorRow = (overrides = {}) => ({
+    id: "saved-validator",
+    name: "Validator",
+    query_text: "토끼",
+    mode: "keyword",
+    filters: {},
+    version: 1,
+    created_at: "2026-12-31T10:00:00.000000Z",
+    updated_at: "2026-12-31T10:00:00.000000Z",
+    ...overrides,
+  });
+  check(
+    "saved validator accepts mixed list with 251-emoji query and 100-emoji name",
+    isSavedSearchList([
+      validatorRow(),
+      validatorRow({
+        id: "saved-validator-emoji",
+        name: emoji.repeat(100),
+        query_text: emoji.repeat(251),
+      }),
+    ]),
+  );
+  check(
+    "saved validator accepts exact 500 code-point query and rejects 501",
+    isSavedSearch(validatorRow({ query_text: emoji.repeat(500) })) &&
+      !isSavedSearch(validatorRow({ query_text: emoji.repeat(501) })),
+  );
+  check(
+    "saved validator accepts exact 100 code-point name and rejects 101",
+    isSavedSearch(validatorRow({ name: emoji.repeat(100) })) &&
+      !isSavedSearch(validatorRow({ name: emoji.repeat(101) })),
+  );
   async function reset(language = "ko", rag = false) {
     await page.goto(origin);
     await page.waitForFunction(() => typeof window.fixture?.remount === "function");
@@ -252,8 +286,8 @@ try {
   await add("collection");
   check("all four typed filter chips can be added", (await page.locator(".command-chip").count()) === 4);
   check("add filter control disables when all chips are active", await addFilter.isDisabled());
-  await page.locator('[data-filter="updated"] input[type=date]').nth(0).fill("2026-12-01");
-  await page.locator('[data-filter="updated"] input[type=date]').nth(1).fill("2026-12-31");
+  await page.locator('[data-filter="updated"] input').nth(0).fill("2026-12-01");
+  await page.locator('[data-filter="updated"] input').nth(1).fill("2026-12-31");
   await page.locator('[data-filter="source"] input').fill("local-wiki");
   await page.locator('[data-filter="folder"] select').selectOption("folder");
   await page.locator('[data-filter="collection"] input').fill("11111111-1111-4111-8111-111111111111");
@@ -302,8 +336,8 @@ try {
   await add("updated");
   check(
     "removing a date chip clears both bounds",
-    (await page.locator('[data-filter="updated"] input[type=date]').nth(0).inputValue()) === "" &&
-      (await page.locator('[data-filter="updated"] input[type=date]').nth(1).inputValue()) === "",
+    (await page.locator('[data-filter="updated"] input').nth(0).inputValue()) === "" &&
+      (await page.locator('[data-filter="updated"] input').nth(1).inputValue()) === "",
   );
   check("filter state is never persisted to browser storage", await page.evaluate(() => localStorage.length === 0));
 
@@ -569,6 +603,7 @@ try {
     });
   }, originalId);
   const truncatedPatchBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "PATCH").length);
+  const truncatedPatchGetBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length);
   await page.locator(".command-saved-rename-btn").click();
   await page.locator(".command-saved-rename input").fill("Truncated");
   await page.locator(".command-saved-rename button[type=submit]").click();
@@ -579,7 +614,8 @@ try {
     (await savedError.textContent()) === copy.en.savedUnreadable &&
       (await page.locator(".command-saved-rename input").inputValue()) === "Truncated" &&
       (await page.evaluate(() => window.fixture.savedList()[0].name)) === "Original saved" &&
-      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "PATCH").length)) === truncatedPatchBefore + 1,
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "PATCH").length)) === truncatedPatchBefore + 1 &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length)) === truncatedPatchGetBefore + 1,
   );
   await page.locator(".command-saved-rename button").nth(1).click();
   await page.waitForFunction(() => document.querySelector(".command-saved-rename") === null);
@@ -592,15 +628,18 @@ try {
     });
   });
   const truncatedPostBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length);
+  const truncatedPostGetBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length);
   await savedCreateInput.fill("Broken save");
   await savedCreateButton.click();
   await page.waitForFunction((expected) => document.querySelector(".command-saved-error")?.textContent === expected, copy.en.savedUnreadable);
+  await page.waitForFunction((count) => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length === count, truncatedPostGetBefore + 1);
   await waitFrames();
   check(
-    "truncated 2xx save response never fakes success and never replays POST",
+    "truncated 2xx save response never fakes success, never replays POST, and runs a recovery GET",
     (await savedItems.count()) === 1 &&
       (await savedCreateInput.inputValue()) === "Broken save" &&
       (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length)) === truncatedPostBefore + 1 &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length)) === truncatedPostGetBefore + 1 &&
       (await page.evaluate(() => window.fixture.savedList().length)) === 1,
   );
   await page.evaluate((id) => {
@@ -612,14 +651,17 @@ try {
     });
   }, originalId);
   const truncatedDeleteBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "DELETE").length);
+  const truncatedDeleteGetBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length);
   await page.locator(".command-saved-delete").click();
   await page.waitForFunction((expected) => document.querySelector(".command-saved-error")?.textContent === expected, copy.en.savedUnreadable);
+  await page.waitForFunction((count) => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length === count, truncatedDeleteGetBefore + 1);
   await waitFrames();
   check(
-    "truncated 2xx delete response keeps the item, shows error, and never replays DELETE",
+    "truncated 2xx delete response keeps the item, takes a recovery GET, and never replays DELETE",
     (await savedItems.count()) === 1 &&
       (await savedError.textContent()) === copy.en.savedUnreadable &&
-      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "DELETE").length)) === truncatedDeleteBefore + 1,
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "DELETE").length)) === truncatedDeleteBefore + 1 &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "GET" && call.path === "/saved-searches").length)) === truncatedDeleteGetBefore + 1,
   );
 
   // Reopening a saved search whose collection/folder is gone fails closed with
@@ -763,6 +805,142 @@ try {
       (await savedCreateButton.isEnabled()),
   );
 
+  // A late same-context list GET cannot overwrite a completed save.
+  await page.goto(origin);
+  await page.waitForFunction(() => typeof window.fixture?.remount === "function");
+  await page.evaluate(() => {
+    window.fixture.savedOverrides.push({ method: "GET", path: "/saved-searches", mode: "pending" });
+  });
+  await page.evaluate(() => window.fixture.remount({ language: "en" }));
+  await page.waitForFunction(() => window.fixture.savedPending.some((item) => item.method === "GET"));
+  await content();
+  await input.fill("토끼");
+  await savedCreateInput.fill("Saved while loading");
+  const lateSaveBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length);
+  await savedCreateButton.click();
+  await savedItems.first().waitFor();
+  await page.evaluate(() => {
+    const pendingItem = window.fixture.savedPending.find((item) => item.method === "GET");
+    pendingItem.resolve([]);
+  });
+  await waitFrames();
+  check(
+    "late same-context list GET cannot overwrite a completed save",
+    (await savedItems.count()) === 1 &&
+      (await page.locator(".command-saved-open b").textContent()) === "Saved while loading" &&
+      (await savedError.count()) === 0 &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length)) === lateSaveBefore + 1,
+  );
+
+  // Mixed saved list with 251-emoji and exact 500-code-point queries loads;
+  // the save-name editor clamps by Unicode code points, not UTF-16 units.
+  const emojiRows = [
+    validatorRow({ id: "saved-emoji-251", name: "이모지 검색", query_text: emoji.repeat(251) }),
+    validatorRow({
+      id: "saved-emoji-500",
+      name: emoji.repeat(100),
+      query_text: emoji.repeat(500),
+      mode: "hybrid",
+      filters: { source: "local-wiki" },
+    }),
+    validatorRow({ id: "saved-normal", name: "Normal", query_text: "토끼" }),
+  ];
+  await page.goto(origin);
+  await page.waitForFunction(() => typeof window.fixture?.remount === "function");
+  await page.evaluate((rows) => {
+    window.fixture.savedByContext["workspace:fixture:alpha:0"] = rows;
+    window.fixture.remount({ language: "ko" });
+  }, emojiRows);
+  await page.waitForFunction(() => document.querySelectorAll(".command-saved-item").length === 3);
+  check(
+    "mixed 251-emoji and exact 500-code-point saved list remains readable",
+    (await savedItems.count()) === 3 && (await savedError.count()) === 0,
+  );
+  await content();
+  await savedCreateInput.fill(emoji.repeat(120));
+  check(
+    "saved name editor clamps at 100 Unicode code points",
+    Array.from(await savedCreateInput.inputValue()).length === 100,
+  );
+  const overQueryPostBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length);
+  await input.fill(emoji.repeat(501));
+  await savedCreateInput.fill("Over query");
+  await savedCreateButton.click();
+  await savedError.waitFor();
+  check(
+    "501-code-point query is rejected locally with localized error and no POST",
+    (await savedError.textContent()) === copy.ko.savedInvalid &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length)) === overQueryPostBefore,
+  );
+  await input.fill(emoji.repeat(500));
+  await savedCreateInput.fill("Exact 500");
+  await savedCreateButton.click();
+  await page.waitForFunction(() => document.querySelectorAll(".command-saved-item").length === 4);
+  const exactQueryCall = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").at(-1));
+  check(
+    "exact 500-code-point query saves through the editor",
+    exactQueryCall?.body?.query_text === emoji.repeat(500) && (await savedError.count()) === 0,
+  );
+
+  // Reopened UTC timestamp bounds stay visibly editable with full precision
+  // and displayed values exactly match executed search parameters.
+  for (const language of ["en", "ko"]) {
+    const timestampSaved = validatorRow({
+      id: "saved-stamped",
+      name: "Stamped search",
+      query_text: "토끼",
+      filters: {
+        updated_after: "2026-12-01T05:30:00Z",
+        updated_before: "2026-12-31T23:59:59.500000Z",
+      },
+    });
+    await page.goto(origin);
+    await page.waitForFunction(() => typeof window.fixture?.remount === "function");
+    await page.evaluate(({ language, timestampSaved }) => {
+      window.fixture.savedByContext["workspace:fixture:alpha:0"] = [timestampSaved];
+      window.fixture.remount({ language });
+    }, { language, timestampSaved });
+    await page.waitForFunction(() => document.querySelector(".command-saved-open b")?.textContent === "Stamped search");
+    const timestampBefore = await pendingCount();
+    await page.locator(".command-saved-open").click();
+    await page.waitForFunction((n) => window.fixture.pending.length === n, timestampBefore + 1);
+    await page.waitForFunction(() => document.querySelectorAll('[data-filter="updated"] input').length === 2);
+    const stampInputs = page.locator('[data-filter="updated"] input');
+    const shownAfter = await stampInputs.nth(0).inputValue();
+    const shownBefore = await stampInputs.nth(1).inputValue();
+    const firstStampPath = await page.evaluate((index) => new URL(window.fixture.pending[index].path, "https://x.invalid"), timestampBefore);
+    check(
+      `${language} reopened timestamp bounds display exact UTC values in editable text inputs`,
+      shownAfter === "2026-12-01T05:30:00Z" &&
+        shownBefore === "2026-12-31T23:59:59.500000Z" &&
+        (await stampInputs.nth(0).getAttribute("type")) === "text" &&
+        (await stampInputs.nth(1).getAttribute("type")) === "text",
+    );
+    check(
+      `${language} displayed and executed timestamp bounds agree for both bounds`,
+      firstStampPath.searchParams.get("updated_after") === shownAfter &&
+        firstStampPath.searchParams.get("updated_before") === shownBefore,
+    );
+    await page.evaluate((index) => window.fixture.resolve(index, ["alpha"]), timestampBefore);
+    await options.first().waitFor();
+    const editedThen = "2026-12-02T06:45:00.123456Z";
+    await stampInputs.nth(0).fill(editedThen);
+    check(
+      `${language} edited timestamp keeps full precision displayed`,
+      (await stampInputs.nth(0).inputValue()) === editedThen,
+    );
+    const editedSearchBefore = await pendingCount();
+    await searchButton.click();
+    await page.waitForFunction((n) => window.fixture.pending.length === n, editedSearchBefore + 1);
+    const editedStampPath = await page.evaluate((index) => new URL(window.fixture.pending[index].path, "https://x.invalid"), editedSearchBefore);
+    check(
+      `${language} edited timestamp and unchanged sibling bound execute exactly as displayed`,
+      editedStampPath.searchParams.get("updated_after") === editedThen &&
+        editedStampPath.searchParams.get("updated_before") === shownBefore,
+    );
+    await page.evaluate((index) => window.fixture.resolve(index, ["alpha"]), editedSearchBefore);
+  }
+
   // Layout and keyboard accessibility across desktop/mobile, light/dark, EN/KO.
   for (const language of ["en", "ko"]) {
     for (const width of [1440, 390]) {
@@ -776,8 +954,8 @@ try {
         await add("source");
         await add("folder");
         await add("collection");
-        await page.locator('[data-filter="updated"] input[type=date]').nth(0).fill("2026-12-01");
-        await page.locator('[data-filter="updated"] input[type=date]').nth(1).fill("2026-12-31");
+        await page.locator('[data-filter="updated"] input').nth(0).fill("2026-12-01");
+        await page.locator('[data-filter="updated"] input').nth(1).fill("2026-12-31");
         await page.locator('[data-filter="source"] input').fill("local-wiki");
         await page.locator('[data-filter="folder"] select').selectOption("folder");
         await page.locator('[data-filter="collection"] input').fill("11111111-1111-4111-8111-111111111111");

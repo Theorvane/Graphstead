@@ -129,6 +129,9 @@ export interface SavedSearchDelete {
   deleted: true;
 }
 const savedSearchFilterKeys: ReadonlySet<string> = new Set(SEARCH_FILTER_KEYS);
+export function unicodeLength(value: string) {
+  return Array.from(value).length;
+}
 export function isSavedSearchFilters(value: unknown): value is SearchFilters {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   return Object.entries(value as Record<string, unknown>).every(
@@ -136,7 +139,7 @@ export function isSavedSearchFilters(value: unknown): value is SearchFilters {
       savedSearchFilterKeys.has(key) &&
       typeof item === "string" &&
       item.trim().length > 0 &&
-      item.length <= 200,
+      unicodeLength(item) <= 200,
   );
 }
 export function isSavedSearch(value: unknown): value is SavedSearch {
@@ -145,13 +148,13 @@ export function isSavedSearch(value: unknown): value is SavedSearch {
   return (
     typeof item.id === "string" &&
     item.id.length > 0 &&
-    item.id.length <= 64 &&
+    unicodeLength(item.id) <= 64 &&
     typeof item.name === "string" &&
     item.name.trim().length > 0 &&
-    item.name.length <= 100 &&
+    unicodeLength(item.name) <= 100 &&
     typeof item.query_text === "string" &&
     item.query_text.trim().length > 0 &&
-    item.query_text.length <= 500 &&
+    unicodeLength(item.query_text) <= 500 &&
     typeof item.mode === "string" &&
     (SAVED_SEARCH_MODES as readonly string[]).includes(item.mode) &&
     isSavedSearchFilters(item.filters) &&

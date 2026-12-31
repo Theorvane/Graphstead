@@ -19,7 +19,7 @@ except ModuleNotFoundError:
 
 
 def _load_main():
-    with patch.dict(os.environ, {'ORIGIN': 'https://saved-searches.invalid'}):
+    with patch.dict(os.environ, {'ORIGIN': 'https://example.invalid'}):
         from app import main as main_mod
     return main_mod
 
@@ -455,6 +455,38 @@ class SavedSearchSQL(_KnowledgeDatabaseFixture):
         self.assertEqual(valid_empty.status_code, 200, valid_empty.text)
         self.assertEqual(valid_empty.json()['filters'], {})
         self.assertEqual(valid_empty.json()['version'], 2)
+
+    def test_unicode_code_point_bounds_and_mixed_saved_list(self):
+        owner = self.client(OWNER)
+        emoji = "😀"
+        await_251 = emoji * 251
+        exact_500 = emoji * 500
+        first = self.create_search(
+            owner, name=emoji * 100, query_text=await_251, mode="keyword",
+        )
+        self.assertEqual(first.status_code, 201, first.text)
+        self.assertEqual(first.json()["query_text"], await_251)
+        second = self.create_search(
+            owner, name="Normal search", query_text=exact_500, mode="keyword",
+        )
+        self.assertEqual(second.status_code, 201, second.text)
+        self.assertEqual(second.json()["query_text"], exact_500)
+        # Exact code-point boundaries: 501 query code points and 101 name
+        # code points are rejected even though UTF-16 lengths differ.
+        over_query = self.create_search(owner, name="Over query", query_text=emoji * 501)
+        self.assertEqual(over_query.status_code, 400, over_query.text)
+        self.assertEqual(over_query.json(), {"detail": "Invalid saved search query"})
+        over_name = self.create_search(
+            owner, name=emoji * 101, query_text="토끼", mode="keyword",
+        )
+        self.assertEqual(over_name.status_code, 400, over_name.text)
+        self.assertEqual(over_name.json(), {"detail": "Invalid saved search request"})
+        listed = owner.get("/api/saved-searches")
+        self.assertEqual(listed.status_code, 200, listed.text)
+        rows = listed.json()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row["query_text"] for row in rows}, {await_251, exact_500})
+        self.assertEqual({row["name"] for row in rows}, {emoji * 100, "Normal search"})
 
     # ---- filter authorization, revocation, live re-execution, egress -
     def test_revoked_filters_reject_without_cached_hits_or_widened_scope(self):

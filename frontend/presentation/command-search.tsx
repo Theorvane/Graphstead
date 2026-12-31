@@ -14,6 +14,7 @@ import {
   isSavedSearchDelete,
   isSavedSearchList,
   SEARCH_FILTER_KEYS,
+  unicodeLength,
 } from "../contracts/wiki.ts";
 import { isComposing, errorMessage } from "./events";
 import { accessFailure, citationLink } from "./note-navigation";
@@ -51,6 +52,10 @@ function cleanFilterValues(values: FilterValues): SearchFilters {
     if (value) out[key] = value;
   }
   return out;
+}
+function clampSavedName(value: string) {
+  const points = Array.from(value);
+  return points.length > 100 ? points.slice(0, 100).join("") : value;
 }
 function chipKeysFor(filters: SearchFilters): FilterChipKey[] {
   const keys: FilterChipKey[] = [];
@@ -122,6 +127,7 @@ const copyText = {
     filterBefore: "이전",
     filterUpdatedAfter: "수정일 이후",
     filterUpdatedBefore: "수정일 이전",
+    filterDatePlaceholder: "YYYY-MM-DD 또는 UTC ISO",
     filterSource: "출처",
     filterSourceValue: "출처 필터 값",
     filterSourcePlaceholder: "예: local-wiki",
@@ -197,6 +203,7 @@ const copyText = {
     filterBefore: "To",
     filterUpdatedAfter: "Updated after",
     filterUpdatedBefore: "Updated before",
+    filterDatePlaceholder: "YYYY-MM-DD or UTC ISO",
     filterSource: "Source",
     filterSourceValue: "Source filter value",
     filterSourcePlaceholder: "e.g. local-wiki",
@@ -433,6 +440,10 @@ export function CommandSearch({
   ) {
     const ticket = ++savedOp.current;
     const context = getContextKey();
+    savedLoadGeneration.current++;
+    savedLoadAbort.current?.abort();
+    savedLoadAbort.current = null;
+    setSavedLoading(false);
     setError("");
     setSavedError("");
     setSavedBusy(true);
@@ -464,7 +475,7 @@ export function CommandSearch({
       setSavedError(L.savedNameRequired);
       return;
     }
-    if (name.length > 100) {
+    if (unicodeLength(name) > 100 || unicodeLength(q) > 500) {
       setSavedError(L.savedInvalid);
       return;
     }
@@ -489,7 +500,7 @@ export function CommandSearch({
       setSavedError(L.savedNameRequired);
       return;
     }
-    if (name.length > 100) {
+    if (unicodeLength(name) > 100) {
       setSavedError(L.savedInvalid);
       return;
     }
@@ -512,6 +523,10 @@ export function CommandSearch({
     const q = query.trim();
     if (!q) {
       setSavedError(L.emptyQuery);
+      return;
+    }
+    if (unicodeLength(q) > 500) {
+      setSavedError(L.savedInvalid);
       return;
     }
     const body: SavedSearchUpdate = {
@@ -955,8 +970,9 @@ export function CommandSearch({
                   <label className="command-chip-field">
                     <span aria-hidden="true">{L.filterAfter}</span>
                     <input
-                      type="date"
+                      type="text"
                       aria-label={L.filterUpdatedAfter}
+                      placeholder={L.filterDatePlaceholder}
                       value={filters.updated_after}
                       onChange={(event) => changeFilter("updated_after", event.target.value)}
                     />
@@ -964,8 +980,9 @@ export function CommandSearch({
                   <label className="command-chip-field">
                     <span aria-hidden="true">{L.filterBefore}</span>
                     <input
-                      type="date"
+                      type="text"
                       aria-label={L.filterUpdatedBefore}
+                      placeholder={L.filterDatePlaceholder}
                       value={filters.updated_before}
                       onChange={(event) => changeFilter("updated_before", event.target.value)}
                     />
@@ -1094,10 +1111,9 @@ export function CommandSearch({
                   aria-label={L.saveNameLabel}
                   lang={saveName ? "" : language}
                   placeholder={L.saveNamePlaceholder}
-                  maxLength={100}
                   value={saveName}
                   onChange={(e) => {
-                    setSaveName(e.target.value);
+                    setSaveName(clampSavedName(e.target.value));
                     if (savedError) setSavedError("");
                   }}
                 />
@@ -1128,9 +1144,8 @@ export function CommandSearch({
                         type="text"
                         aria-label={L.saveNameLabel}
                         lang={renameValue ? "" : language}
-                        maxLength={100}
                         value={renameValue}
-                        onChange={(e) => setRenameValue(e.target.value)}
+                        onChange={(e) => setRenameValue(clampSavedName(e.target.value))}
                       />
                       <button type="submit" className="btn line" disabled={savedBusy}>
                         {L.save}
