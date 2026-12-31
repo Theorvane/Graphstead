@@ -23,16 +23,56 @@ const notes=[
   {id:'beta',title:'Beta [literal]',rev:2,indexed:2,updated:'2026-12-20',parent_id:'folder',body:'beta',workspace_id:'fixture-workspace',notebook:'문서'},
   {id:'gamma',title:'<script>inert</script>',rev:1,indexed:1,updated:'2026-12-30',parent_id:'folder',body:'gamma',workspace_id:'fixture-workspace',notebook:'문서'}
 ];
-const pending=[];window.fixture={notes,pending,calls:[],opened:[],copied:[],denied:[],contextKey:'workspace:fixture:alpha:0',language:'ko'};
+const pending=[];window.fixture={notes,pending,calls:[],opened:[],copied:[],denied:[],contextKey:'workspace:fixture:alpha:0',language:'ko',savedByContext:{},savedOverrides:[],savedPending:[],savedSeq:0,savedClock:0};
+const clone=value=>JSON.parse(JSON.stringify(value));
+window.fixture.savedList=()=>{const key=window.fixture.contextKey;if(!window.fixture.savedByContext[key])window.fixture.savedByContext[key]=[];return window.fixture.savedByContext[key];};
+window.fixture.bumpSaved=id=>{const item=window.fixture.savedList().find(x=>x.id===id);if(item){item.version+=1;item.name='Server changed '+item.version;}};
 Object.defineProperty(navigator,'clipboard',{configurable:true,value:{writeText:async value=>window.fixture.copied.push(value)}});
 window.fixture.citation=(id='alpha',snippet='Synthetic passage for 토끼 filter result')=>({id,title:notes.find(n=>n.id===id)?.title||id,score:1,snippet,passage:snippet,revision:1,anchor:'alpha',heading:'Heading',start_line:1,end_line:3,citation_id:id+'-citation',content_hash:'synthetic',model_version:'synthetic',retrieval:['lexical'],url:'/?note='+id});
 window.fixture.resolve=(index,ids=['alpha'])=>pending[index].resolve(ids.map(id=>window.fixture.citation(id)));
 window.fixture.reject=(index,status=400,message='Invalid search filter')=>pending[index].reject(Object.assign(new Error(message),{status}));
-const api=(path,options)=>{window.fixture.calls.push({path,method:options?.method||'GET'});
+const savedApi=(path,options,method)=>{
+ const override=window.fixture.savedOverrides.find(item=>!item.used&&item.method===method&&(!item.path||item.path===path));
+ if(override){override.used=true;
+  if(override.mode==='pending')return new Promise((resolve,reject)=>window.fixture.savedPending.push({path,method,resolve,reject}));
+  if(override.mode==='reject')return Promise.reject(Object.assign(new Error(override.message||'Saved search failed'),{status:override.status||409,code:override.code}));
+  if(override.mode==='raw')return Promise.resolve(clone(override.payload));
+  if(override.mode==='throw')return Promise.reject(override.error);
+ }
+ const list=window.fixture.savedList();
+ const stamp=()=>{window.fixture.savedClock+=1;return '2026-12-31T10:'+String(window.fixture.savedClock).padStart(2,'0')+':00.000000Z';};
+ if(method==='GET'&&path==='/saved-searches')return Promise.resolve(clone(list));
+ if(method==='POST'&&path==='/saved-searches'){
+  const body=options?.body||{};
+  const item={id:'saved-'+(++window.fixture.savedSeq),name:body.name,query_text:body.query_text,mode:body.mode,filters:clone(body.filters||{}),version:1,created_at:stamp(),updated_at:''};
+  item.updated_at=item.created_at;list.unshift(item);return Promise.resolve(clone(item));
+ }
+ if(method==='PATCH'&&path.startsWith('/saved-searches/')){
+  const id=path.slice('/saved-searches/'.length);const index=list.findIndex(x=>x.id===id);
+  if(index<0)return Promise.reject(Object.assign(new Error('Saved search not found'),{status:404}));
+  const body=options?.body||{};const item=list[index];
+  if(body.expected_version!==item.version)return Promise.reject(Object.assign(new Error('Saved search changed'),{status:409}));
+  for(const key of ['name','query_text','mode'])if(key in body)item[key]=body[key];
+  if('filters' in body)item.filters=clone(body.filters||{});
+  item.version+=1;item.updated_at=stamp();return Promise.resolve(clone(item));
+ }
+ if(method==='DELETE'&&path.startsWith('/saved-searches/')){
+  const id=path.slice('/saved-searches/'.length);const index=list.findIndex(x=>x.id===id);
+  if(index<0)return Promise.reject(Object.assign(new Error('Saved search not found'),{status:404}));
+  list.splice(index,1);return Promise.resolve({id,deleted:true});
+ }
+ return null;
+};
+const api=(path,options)=>{const method=options?.method||'GET';const call={path,method};
+ if(path.startsWith('/saved-searches')&&options?.body!==undefined)call.body=clone(options.body);
+ window.fixture.calls.push(call);
+ if(path.startsWith('/saved-searches')){const result=savedApi(path,options,method);if(result)return result;}
  if(path.startsWith('/search?'))return new Promise((resolve,reject)=>pending.push({path,resolve,reject}));
  if(path.startsWith('/notes/')){const id=path.slice(7);if(window.fixture.denied.includes(id))return Promise.reject(Object.assign(Error('Unavailable'),{status:404}));return Promise.resolve(notes.find(n=>n.id===id));}
  return Promise.reject(Error('Unexpected fixture route '+path));};
-function Fixture(){const[open,setOpen]=useState(true),[key,setKey]=useState(0),[language,setLanguage]=useState('ko'),[rag,setRag]=useState(false);
+function Fixture(){const[open,setOpen]=useState(true),[key,setKey]=useState(0),[language,setLanguage]=useState('ko'),[rag,setRag]=useState(false),[,setTick]=useState(0);
+ window.fixture.refresh=()=>setTick(x=>x+1);
+ window.fixture.setContext=(contextKey,saved=[])=>{window.fixture.contextKey=contextKey;window.fixture.savedByContext[contextKey]=clone(saved);setTick(x=>x+1);};
  window.fixture.remount=(options={})=>{setLanguage(options.language||'ko');window.fixture.language=options.language||'ko';setRag(Boolean(options.rag));setKey(x=>x+1);setOpen(true);};
  return <Dialog.Root open={open} onOpenChange={setOpen}><Dialog.Portal><Dialog.Overlay className="radix-overlay"/><Dialog.Content className="radix-content search" lang={language}><Dialog.Title className="vh">Search</Dialog.Title><Dialog.Description className="vh">Synthetic filter fixture</Dialog.Description>
  <CommandSearch key={key} api={api} notes={notes} language={language} enableRagCopy={rag} getContextKey={()=>window.fixture.contextKey} revalidateContext={async()=>{window.fixture.contextChecks=(window.fixture.contextChecks||0)+1;return !window.fixture.contextDenied}} onOpen={async(id,options)=>{window.fixture.opened.push({id,options})}} onClose={()=>setOpen(false)} onAccessDenied={()=>window.fixture.accessDenied=true} onCopied={message=>window.fixture.message=message} searchIcon={<span/>} closeIcon={<span>×</span>}/>
@@ -87,6 +127,23 @@ const copy = {
       "검색 필터가 올바르지 않거나 더 이상 사용할 수 없습니다. 필터를 수정하거나 지우세요.",
     stale: "검색 결과나 접근 권한이 변경되었습니다. 다시 검색하세요.",
     removeSource: "필터 지우기: 출처",
+    saved: "비공개 저장 검색",
+    saveSearch: "검색 저장",
+    savedNameLabel: "저장 검색 이름",
+    savedNameRequired: "저장 검색 이름을 입력하세요.",
+    savedEmpty: "저장된 검색이 없습니다.",
+    savedInvalid: "저장 검색을 저장하지 못했습니다. 이름, 검색어, 필터를 확인하세요.",
+    savedStale:
+      "저장 검색이 다른 곳에서 변경되었습니다. 편집 내용을 유지했습니다. 목록을 새로고침한 뒤 다시 시도하세요.",
+    savedUnreadable: "저장 검색 응답을 읽을 수 없습니다. 목록을 다시 불러오세요.",
+    savedNotFound: "저장 검색을 찾을 수 없거나 더 이상 사용할 수 없습니다.",
+    savedLoadError: "저장 검색을 불러오지 못했습니다.",
+    reopenSaved: "저장 검색 열기",
+    renameSaved: "이름 변경",
+    updateSaved: "기준 업데이트",
+    deleteSaved: "삭제",
+    save: "저장",
+    cancel: "취소",
   },
   en: {
     content: "Search content",
@@ -98,6 +155,23 @@ const copy = {
       "Search filter is invalid or no longer available. Adjust or remove the filter.",
     stale: "Results or access changed. Search again.",
     removeSource: "Remove filter: Source",
+    saved: "Private saved searches",
+    saveSearch: "Save search",
+    savedNameLabel: "Saved search name",
+    savedNameRequired: "Enter a name for the saved search.",
+    savedEmpty: "No saved searches yet.",
+    savedInvalid: "Could not save the search. Check the name, query and filters.",
+    savedStale:
+      "This saved search changed elsewhere. Your edits are preserved; refresh the list and try again.",
+    savedUnreadable: "Saved search response could not be read. Reload the list.",
+    savedNotFound: "Saved search was not found or is no longer available.",
+    savedLoadError: "Could not load saved searches.",
+    reopenSaved: "Open saved search",
+    renameSaved: "Rename",
+    updateSaved: "Update",
+    deleteSaved: "Delete",
+    save: "Save",
+    cancel: "Cancel",
   },
 };
 try {
@@ -147,6 +221,10 @@ try {
       const barBounds = bar.getBoundingClientRect();
       const controls = [...document.querySelectorAll(".command-chip input, .command-chip select, .command-chip-remove, .command-add-filter")]
         .map((node) => node.getBoundingClientRect());
+      const saved = document.querySelector(".command-saved");
+      const savedBounds = saved?.getBoundingClientRect();
+      const savedControls = [...document.querySelectorAll(".command-saved input, .command-saved button, .command-saved-item")]
+        .map((node) => node.getBoundingClientRect());
       return {
         dialog: dialog.left >= 0 && dialog.right <= width + 1 && dialog.top >= 0 && dialog.bottom <= innerHeight + 1,
         page: document.documentElement.scrollWidth <= width + 1 && scrollY === 0,
@@ -156,6 +234,10 @@ try {
           const rect = node.getBoundingClientRect();
           return rect.left >= 0 && rect.right <= width + 1 && rect.top >= 0;
         }),
+        saved: !saved || (
+          savedBounds.left >= 0 && savedBounds.right <= width + 1 && saved.scrollWidth <= saved.clientWidth + 1 &&
+          savedControls.every((rect) => rect.left >= 0 && rect.right <= width + 1 && rect.width > 0 && rect.height > 0)
+        ),
       };
     }, width);
   }
@@ -317,6 +399,370 @@ try {
     }
   }
 
+  // PR 2: persistent private saved searches (save, reopen, edit, rename, 409, delete).
+  async function pendingCount() {
+    return page.evaluate(() => window.fixture.pending.length);
+  }
+  async function waitFrames() {
+    await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+  const savedItems = page.locator(".command-saved-item");
+  const savedCreateInput = page.locator(".command-saved-create input");
+  const savedCreateButton = page.locator(".command-saved-create button");
+  const savedError = page.locator(".command-saved-error");
+  await reset("ko");
+  await content();
+  check(
+    "saved searches start empty with localized title",
+    (await page.locator(".command-saved-empty").textContent()) === copy.ko.savedEmpty &&
+      (await page.locator(".command-saved-title").textContent()) === copy.ko.saved,
+  );
+  await input.fill("토끼");
+  await add("source");
+  await page.locator('[data-filter="source"] input').fill("local-wiki");
+  await page.locator(".seg button").nth(1).click();
+  await savedCreateInput.fill("내 비공개 검색");
+  await savedCreateButton.click();
+  await savedItems.first().waitFor();
+  const savedCreateCall = await page.evaluate(() => window.fixture.calls.find((call) => call.method === "POST" && call.path === "/saved-searches"));
+  check(
+    "saving posts criteria only for the current query, mode and typed filter chips",
+    savedCreateCall?.body?.name === "내 비공개 검색" &&
+      savedCreateCall?.body?.query_text === "토끼" &&
+      savedCreateCall?.body?.mode === "keyword" &&
+      savedCreateCall?.body?.filters?.source === "local-wiki" &&
+      Object.keys(savedCreateCall?.body?.filters || {}).length === 1,
+  );
+  check(
+    "saved search is listed privately and never written to browser storage",
+    (await savedItems.count()) === 1 &&
+      (await page.locator(".command-saved-open b").textContent()) === "내 비공개 검색" &&
+      (await page.evaluate(() => localStorage.length)) === 0,
+  );
+  // Change query/mode/chips, then reopen to restore all criteria and run.
+  await input.fill("다른 질문");
+  await page.locator(".seg button").nth(0).click();
+  await page.locator('[data-filter="source"] .command-chip-remove').click();
+  const reopenBefore = await pendingCount();
+  await page.locator(".command-saved-open").click();
+  await page.waitForFunction((n) => window.fixture.pending.length === n, reopenBefore + 1);
+  await page.waitForFunction(() => document.querySelector(".q input")?.value === "토끼");
+  const reopenPath = await page.evaluate((index) => new URL(window.fixture.pending[index].path, "https://x.invalid"), reopenBefore);
+  check(
+    "reopening restores query, mode and filter chips before running",
+    (await page.locator(".q input").inputValue()) === "토끼" &&
+      (await page.locator(".seg button").nth(1).getAttribute("aria-pressed")) === "true" &&
+      (await page.locator('[data-filter="source"] input').inputValue()) === "local-wiki" &&
+      (await page.locator(".command-chip").count()) === 1 &&
+      reopenPath.searchParams.get("q") === "토끼" &&
+      reopenPath.searchParams.get("mode") === "keyword" &&
+      reopenPath.searchParams.get("source") === "local-wiki",
+  );
+  await page.evaluate((index) => window.fixture.resolve(index, ["alpha"]), reopenBefore);
+  await options.first().waitFor();
+  // Edit a filter chip after running; stale options clear and the new criteria run.
+  await page.locator('[data-filter="source"] input').fill("workspace:source-b");
+  check("editing a reopened chip clears stale filtered options", (await options.count()) === 0);
+  const chipSearchBefore = await pendingCount();
+  await searchButton.click();
+  await page.waitForFunction((n) => window.fixture.pending.length === n, chipSearchBefore + 1);
+  const chipSearchPath = await page.evaluate((index) => new URL(window.fixture.pending[index].path, "https://x.invalid"), chipSearchBefore);
+  check(
+    "edited chip is used for the next search without dropping siblings",
+    chipSearchPath.searchParams.get("q") === "토끼" &&
+      chipSearchPath.searchParams.get("source") === "workspace:source-b",
+  );
+  await page.evaluate((index) => window.fixture.resolve(index, ["beta"]), chipSearchBefore);
+  await options.first().waitFor();
+  // Update saved criteria from the edited current query/mode/chips.
+  await page.locator(".command-saved-update").click();
+  await page.waitForFunction(() => window.fixture.savedList()[0]?.version === 2);
+  const updateCall = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "PATCH" && call.path.startsWith("/saved-searches/")).at(-1));
+  check(
+    "updating saved criteria sends optimistic version and current typed values",
+    updateCall?.body?.expected_version === 1 &&
+      updateCall?.body?.query_text === "토끼" &&
+      updateCall?.body?.mode === "keyword" &&
+      updateCall?.body?.filters?.source === "workspace:source-b" &&
+      !("name" in (updateCall?.body || {})),
+  );
+  check(
+    "updated criteria keep private name and local-only storage",
+    (await page.locator(".command-saved-open b").textContent()) === "내 비공개 검색" &&
+      (await page.evaluate(() => localStorage.length)) === 0,
+  );
+  // Rename saved search inline.
+  await page.locator(".command-saved-rename-btn").click();
+  await page.locator(".command-saved-rename input").waitFor();
+  check("rename starts with current saved name", (await page.locator(".command-saved-rename input").inputValue()) === "내 비공개 검색");
+  await page.locator(".command-saved-rename input").fill("새 비공개 이름");
+  await page.locator(".command-saved-rename button[type=submit]").click();
+  await page.waitForFunction(() => document.querySelector(".command-saved-open b")?.textContent === "새 비공개 이름");
+  await page.waitForFunction(() => window.fixture.savedList()[0]?.version === 3);
+  check("rename persists and clears inline editor", (await page.locator(".command-saved-rename").count()) === 0 && (await savedError.count()) === 0);
+  // Stale version 409 preserves typed rename edits and does not fake success/retry.
+  const savedId = await page.evaluate(() => window.fixture.savedList()[0].id);
+  await page.evaluate((id) => window.fixture.bumpSaved(id), savedId);
+  const patchCountBeforeConflict = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "PATCH" && call.path.startsWith("/saved-searches/")).length);
+  await page.locator(".command-saved-rename-btn").click();
+  await page.locator(".command-saved-rename input").fill("보존할 이름 편집");
+  await page.locator(".command-saved-rename button[type=submit]").click();
+  await savedError.waitFor();
+  await waitFrames();
+  check(
+    "409 rename keeps typed edits and shows localized stale error",
+    (await savedError.textContent()) === copy.ko.savedStale &&
+      (await page.locator(".command-saved-rename input").inputValue()) === "보존할 이름 편집" &&
+      (await page.locator(".command-saved-open").count()) === 0,
+  );
+  check(
+    "409 rename never fakes success or replays automatically",
+    (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "PATCH" && call.path.startsWith("/saved-searches/")).length)) === patchCountBeforeConflict + 1 &&
+      (await page.evaluate(() => window.fixture.savedList()[0].name)) === "Server changed 4",
+  );
+  await page.locator(".command-saved-rename button").nth(1).click();
+  await page.waitForFunction(() => document.querySelector(".command-saved-rename") === null);
+  check(
+    "cancel restores the unchanged saved row without losing current query/chips",
+    (await page.locator(".command-saved-open b").textContent()) === "새 비공개 이름" &&
+      (await page.locator(".q input").inputValue()) === "토끼" &&
+      (await page.locator('[data-filter="source"] input').inputValue()) === "workspace:source-b",
+  );
+  // Stale version 409 on criteria update preserves current typed query/mode/chips.
+  await page.locator(".command-saved-update").click();
+  await savedError.waitFor();
+  await waitFrames();
+  check(
+    "409 criteria update preserves typed query/mode/chips with stale error",
+    (await savedError.textContent()) === copy.ko.savedStale &&
+      (await page.locator(".q input").inputValue()) === "토끼" &&
+      (await page.locator(".seg button").nth(1).getAttribute("aria-pressed")) === "true" &&
+      (await page.locator('[data-filter="source"] input').inputValue()) === "workspace:source-b",
+  );
+  // Delete removes the saved item and never replays.
+  const deleteBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "DELETE" && call.path.startsWith("/saved-searches/")).length);
+  await page.locator(".command-saved-delete").click();
+  await page.waitForFunction(() => document.querySelectorAll(".command-saved-item").length === 0);
+  await waitFrames();
+  check(
+    "delete removes saved search once and clears saved errors",
+    (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "DELETE" && call.path.startsWith("/saved-searches/")).length)) === deleteBefore + 1 &&
+      (await savedError.count()) === 0 &&
+      (await page.locator(".command-saved-empty").textContent()) === copy.ko.savedEmpty &&
+      (await page.evaluate(() => localStorage.length)) === 0,
+  );
+
+  // Unreadable/truncated 2xx responses never claim success or replay mutations.
+  await reset("en");
+  await content();
+  await input.fill("토끼");
+  await savedCreateInput.fill("Original saved");
+  await savedCreateButton.click();
+  await savedItems.first().waitFor();
+  const originalId = await page.evaluate(() => window.fixture.savedList()[0].id);
+  await page.evaluate((id) => {
+    window.fixture.savedOverrides.push({
+      method: "PATCH",
+      path: "/saved-searches/" + id,
+      mode: "raw",
+      payload: { id, name: "Truncated", query_text: "토끼", mode: "keyword", filters: {} },
+    });
+  }, originalId);
+  const truncatedPatchBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "PATCH").length);
+  await page.locator(".command-saved-rename-btn").click();
+  await page.locator(".command-saved-rename input").fill("Truncated");
+  await page.locator(".command-saved-rename button[type=submit]").click();
+  await page.waitForFunction((expected) => document.querySelector(".command-saved-error")?.textContent === expected, copy.en.savedUnreadable);
+  await waitFrames();
+  check(
+    "truncated 2xx rename response shows localized error and preserves edits without fake success",
+    (await savedError.textContent()) === copy.en.savedUnreadable &&
+      (await page.locator(".command-saved-rename input").inputValue()) === "Truncated" &&
+      (await page.evaluate(() => window.fixture.savedList()[0].name)) === "Original saved" &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "PATCH").length)) === truncatedPatchBefore + 1,
+  );
+  await page.locator(".command-saved-rename button").nth(1).click();
+  await page.waitForFunction(() => document.querySelector(".command-saved-rename") === null);
+  await page.evaluate(() => {
+    window.fixture.savedOverrides.push({
+      method: "POST",
+      path: "/saved-searches",
+      mode: "raw",
+      payload: { id: "broken" },
+    });
+  });
+  const truncatedPostBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length);
+  await savedCreateInput.fill("Broken save");
+  await savedCreateButton.click();
+  await page.waitForFunction((expected) => document.querySelector(".command-saved-error")?.textContent === expected, copy.en.savedUnreadable);
+  await waitFrames();
+  check(
+    "truncated 2xx save response never fakes success and never replays POST",
+    (await savedItems.count()) === 1 &&
+      (await savedCreateInput.inputValue()) === "Broken save" &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length)) === truncatedPostBefore + 1 &&
+      (await page.evaluate(() => window.fixture.savedList().length)) === 1,
+  );
+  await page.evaluate((id) => {
+    window.fixture.savedOverrides.push({
+      method: "DELETE",
+      path: "/saved-searches/" + id,
+      mode: "raw",
+      payload: { id, deleted: false },
+    });
+  }, originalId);
+  const truncatedDeleteBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "DELETE").length);
+  await page.locator(".command-saved-delete").click();
+  await page.waitForFunction((expected) => document.querySelector(".command-saved-error")?.textContent === expected, copy.en.savedUnreadable);
+  await waitFrames();
+  check(
+    "truncated 2xx delete response keeps the item, shows error, and never replays DELETE",
+    (await savedItems.count()) === 1 &&
+      (await savedError.textContent()) === copy.en.savedUnreadable &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "DELETE").length)) === truncatedDeleteBefore + 1,
+  );
+
+  // Reopening a saved search whose collection/folder is gone fails closed with
+  // localized sanitized EN/KO errors, clears stale options, and keeps the chip.
+  const staleCases = [
+    {
+      key: "collection",
+      filters: { collection_id: "11111111-1111-4111-8111-111111111111" },
+      status: 400,
+      message: "Invalid search filter",
+    },
+    {
+      key: "folder",
+      filters: { parent_id: "22222222-2222-4222-8222-222222222222" },
+      status: 400,
+      message: "Invalid search filter",
+    },
+    {
+      key: "membership",
+      filters: { collection_id: "11111111-1111-4111-8111-111111111111" },
+      status: 403,
+      message: "Workspace membership required",
+    },
+  ];
+  for (const language of ["en", "ko"]) {
+    for (const staleCase of staleCases) {
+      const staleSaved = {
+        id: "saved-stale-" + staleCase.key,
+        name: "Stale " + staleCase.key,
+        query_text: "토끼",
+        mode: "keyword",
+        filters: staleCase.filters,
+        version: 1,
+        created_at: "2026-12-31T10:00:00.000000Z",
+        updated_at: "2026-12-31T10:00:00.000000Z",
+      };
+      await page.goto(origin);
+      await page.waitForFunction(() => typeof window.fixture?.remount === "function");
+      await page.evaluate(({ language, staleSaved }) => {
+        window.fixture.savedByContext["workspace:fixture:alpha:0"] = [staleSaved];
+        window.fixture.remount({ language });
+      }, { language, staleSaved });
+      await page.waitForFunction(() => document.querySelector(".q input") && document.querySelectorAll(".command-saved-item").length === 1);
+      await content();
+      await input.fill("토끼");
+      const staleBefore = await pendingCount();
+      await searchButton.click();
+      await page.waitForFunction((n) => window.fixture.pending.length === n, staleBefore + 1);
+      await page.evaluate((index) => window.fixture.resolve(index, ["alpha"]), staleBefore);
+      await options.first().waitFor();
+      check(`${language} ${staleCase.key} stale saved search starts with visible options`, (await options.count()) === 1);
+      await page.locator(".command-saved-open").click();
+      await page.waitForFunction((n) => window.fixture.pending.length === n, staleBefore + 2);
+      check(
+        `${language} ${staleCase.key} reopening clears stale options and preserves stale chip`,
+        (await options.count()) === 0 && (await page.locator(".command-chip").count()) === 1,
+      );
+      const staleFilterKey = Object.keys(staleCase.filters)[0];
+      const staleFilterValue = staleCase.filters[staleFilterKey];
+      const stalePath = await page.evaluate((index) => new URL(window.fixture.pending[index].path, "https://x.invalid"), staleBefore + 1);
+      check(
+        `${language} ${staleCase.key} reopening never drops stale filter or widens scope`,
+        stalePath.searchParams.get("q") === "토끼" &&
+          stalePath.searchParams.get("mode") === "keyword" &&
+          stalePath.searchParams.get(staleFilterKey) === staleFilterValue &&
+          (staleCase.key === "folder"
+            ? (await page.locator('[data-filter="folder"] select').inputValue()) === staleFilterValue
+            : (await page.locator('[data-filter="collection"] input').inputValue()) === staleFilterValue),
+      );
+      await page.evaluate(({ index, status, message }) => window.fixture.reject(index, status, message), {
+        index: staleBefore + 1,
+        status: staleCase.status,
+        message: staleCase.message,
+      });
+      await page.waitForFunction((expected) => document.querySelector(".command-state")?.textContent === expected, copy[language].filterError);
+      check(
+        `${language} ${staleCase.key} stale saved filter shows sanitized localized error and keeps chip`,
+        (await page.locator(".command-state").textContent()) === copy[language].filterError &&
+          (await options.count()) === 0 &&
+          (await page.locator(".command-chip").count()) === 1 &&
+          (await page.locator(".q input").inputValue()) === "토끼" &&
+          (await page.locator(".seg button").nth(1).getAttribute("aria-pressed")) === "true",
+      );
+    }
+  }
+
+  // Workspace/session switch clears/reloads saved searches immediately and
+  // ignores stale out-of-order list and mutation responses.
+  await reset("en");
+  await content();
+  await input.fill("Context A query");
+  await savedCreateInput.fill("Search A");
+  await savedCreateButton.click();
+  await savedItems.first().waitFor();
+  const savedA = await page.evaluate(() => JSON.parse(JSON.stringify(window.fixture.savedList()[0])));
+  const savedB = { ...savedA, id: "saved-b", name: "Search B", query_text: "Context B query" };
+  const savedC = { ...savedA, id: "saved-c", name: "Search C", query_text: "Context C query" };
+  const savedD = { ...savedA, id: "saved-d", name: "Search D", query_text: "Context D query" };
+  await page.evaluate(() => {
+    window.fixture.savedOverrides.push({ method: "GET", path: "/saved-searches", mode: "pending" });
+  });
+  await page.evaluate((savedB) => window.fixture.setContext("workspace:other:beta:1", [savedB]), savedB);
+  await page.waitForFunction(() => document.querySelectorAll(".command-saved-item").length === 0);
+  check(
+    "workspace switch clears prior saved searches immediately while reloading",
+    (await savedItems.count()) === 0 &&
+      (await page.evaluate(() => window.fixture.savedPending.filter((item) => item.method === "GET").length)) === 1,
+  );
+  await page.evaluate((savedC) => window.fixture.setContext("workspace:third:gamma:2", [savedC]), savedC);
+  await page.waitForFunction(() => document.querySelector(".command-saved-open b")?.textContent === "Search C");
+  await page.evaluate((savedB) => {
+    const pendingItem = window.fixture.savedPending.find((item) => item.method === "GET");
+    pendingItem.resolve([savedB]);
+  }, savedB);
+  await waitFrames();
+  check(
+    "out-of-order saved list response cannot overwrite newer workspace list",
+    (await savedItems.count()) === 1 &&
+      (await page.locator(".command-saved-open b").textContent()) === "Search C",
+  );
+  await page.evaluate(() => {
+    window.fixture.savedOverrides.push({ method: "POST", path: "/saved-searches", mode: "pending" });
+  });
+  const stalePostBefore = await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length);
+  await savedCreateInput.fill("Old context save");
+  await savedCreateButton.click();
+  await page.waitForFunction(() => window.fixture.savedPending.some((item) => item.method === "POST"));
+  await page.evaluate((savedD) => window.fixture.setContext("workspace:fourth:delta:3", [savedD]), savedD);
+  await page.waitForFunction(() => document.querySelector(".command-saved-open b")?.textContent === "Search D");
+  await page.evaluate((savedA) => {
+    const pendingItem = window.fixture.savedPending.find((item) => item.method === "POST");
+    pendingItem.resolve(savedA);
+  }, savedA);
+  await waitFrames();
+  check(
+    "in-flight save from old context is ignored and never replayed after switch",
+    (await savedItems.count()) === 1 &&
+      (await page.locator(".command-saved-open b").textContent()) === "Search D" &&
+      (await savedError.count()) === 0 &&
+      (await page.evaluate(() => window.fixture.calls.filter((call) => call.method === "POST").length)) === stalePostBefore + 1 &&
+      (await savedCreateButton.isEnabled()),
+  );
+
   // Layout and keyboard accessibility across desktop/mobile, light/dark, EN/KO.
   for (const language of ["en", "ko"]) {
     for (const width of [1440, 390]) {
@@ -335,13 +781,19 @@ try {
         await page.locator('[data-filter="source"] input').fill("local-wiki");
         await page.locator('[data-filter="folder"] select').selectOption("folder");
         await page.locator('[data-filter="collection"] input').fill("11111111-1111-4111-8111-111111111111");
+        await input.fill(language === "ko" ? "레이아웃 검색" : "Layout search");
+        await page.locator(".command-saved-create input").fill(language === "ko" ? "레이아웃 저장" : "Layout saved");
+        await page.locator(".command-saved-create button").click();
+        await page.locator(".command-saved-item").waitFor();
         const fit = await noOverflow(width);
         const label = `${language} ${width} ${theme}`;
-        check(`${label} dialog and chips fit viewport without horizontal overflow`, fit.dialog && fit.page && fit.bar && fit.controls && fit.chips);
+        check(`${label} dialog, chips and saved searches fit viewport without horizontal overflow`, fit.dialog && fit.page && fit.bar && fit.controls && fit.chips && fit.saved);
         check(
-          `${label} localized chip labels and add control remain visible`,
+          `${label} localized chip and saved-search labels remain visible`,
           (await page.locator('[data-filter="source"] input').getAttribute("aria-label")) !== null &&
-            (await addFilter.getAttribute("aria-label")) === copy[language].addFilter,
+            (await addFilter.getAttribute("aria-label")) === copy[language].addFilter &&
+            (await page.locator(".command-saved-title").textContent()) === copy[language].saved &&
+            (await page.locator(".command-saved-open b").textContent()) === (language === "ko" ? "레이아웃 저장" : "Layout saved"),
         );
         await page.locator('[data-filter="source"] input').focus();
         check(`${label} chip input is keyboard focusable`, await page.locator('[data-filter="source"] input').evaluate((node) => node === document.activeElement));
