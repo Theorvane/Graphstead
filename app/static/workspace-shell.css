@@ -1209,6 +1209,23 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
 .command-search .opts .hint { padding: 0; margin: 0; }
 .command-search .command-state { min-height: 30px; }
 .command-search .command-no-preview { grid-template-columns: minmax(0, 1fr); }
+.command-search .command-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 0 16px 8px; min-width: 0; }
+.command-search .command-filters select { margin-left: 0; width: auto; max-width: 100%; min-width: 0; }
+.command-chip { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 4px 8px; border: 1px solid var(--line-control); border-radius: 12px; background: var(--ground); color: var(--ink); }
+.command-chip-label { font-size: 12px; font-weight: 650; color: var(--ink-2); }
+.command-chip-field { display: inline-flex; align-items: center; gap: 4px; min-width: 0; font-size: 12px; color: var(--ink-2); }
+.command-chip input, .command-chip select { height: 30px; min-width: 0; max-width: 100%; padding: 0 8px; border: 1px solid var(--line-control); border-radius: 8px; background: var(--raised); color: var(--ink); font: inherit; }
+.command-chip input[type=date] { width: 132px; }
+.command-chip input[type=text], .command-chip select { width: 148px; }
+.command-chip-remove { flex: none; min-width: 28px; min-height: 28px; padding: 0; border: 1px solid transparent; border-radius: 999px; color: var(--ink-2); line-height: 1; }
+.command-chip-remove:hover { color: var(--ink); background: var(--hover); }
+.command-search .command-filters select:focus-visible, .command-chip input:focus-visible, .command-chip select:focus-visible, .command-chip-remove:focus-visible { outline: 2px solid var(--out); outline-offset: 1px; }
+.command-search .command-add-filter { height: 34px; padding: 0 8px; border: 1px dashed var(--line-control); border-radius: 999px; background: var(--raised); color: var(--ink-2); }
+@media (max-width: 699px) {
+  .command-search .command-filters { padding: 0 12px 8px; }
+  .command-chip input[type=date] { width: 122px; }
+  .command-chip input[type=text], .command-chip select { width: 140px; }
+}
 .command-search .quick-page { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; }
 .quick-page b { min-width: 0; overflow-wrap: anywhere; }
 .quick-page > span { flex: none; color: var(--ink-2); font-size: 12px; }
