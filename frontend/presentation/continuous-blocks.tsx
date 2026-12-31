@@ -17,7 +17,7 @@ import React, {
   useState,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { createPortal } from "react-dom";
+
 import { replaceSlice } from "../domain/document";
 import {
   buildSegments,
@@ -29,10 +29,10 @@ import { Crepe, type CrepeLocale } from "@milkdown/crepe";
 import { editorViewCtx } from "@milkdown/kit/core";
 import { posToDOMRect } from "@milkdown/kit/prose";
 import type { Node as ProseNode } from "@milkdown/kit/prose/model";
-import type { EditorView } from "@milkdown/kit/prose/view";
-import { $inputRule } from "@milkdown/kit/utils";
+import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
+import { $inputRule, $prose } from "@milkdown/kit/utils";
 import { InputRule } from "@milkdown/kit/prose/inputrules";
-import { TextSelection } from "@milkdown/kit/prose/state";
+import { Plugin, PluginKey, TextSelection } from "@milkdown/kit/prose/state";
 import { EditorView as CodeMirrorView } from "@codemirror/view";
 import { HighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { tags } from "@lezer/highlight";
@@ -156,7 +156,44 @@ function taskListShortcut() {
   );
 }
 
+export function editorBlockChildren(editor: HTMLElement) {
+  return [...editor.children].filter(
+    (child): child is HTMLElement =>
+      child instanceof HTMLElement &&
+      !child.matches(
+        ".ProseMirror-widget, .ProseMirror-trailingBreak, .prosemirror-virtual-cursor",
+      ),
+  );
+}
+
+// Map decorations through splits immediately, even while Markdown serialization
+// is debounced. A selection crossing a hidden node must never overwrite it.
+const hiddenBlocks = new PluginKey<DecorationSet>("hiddenHeadingBlocks");
+function headingVisibilityPlugin() {
+  return $prose(
+    () =>
+      new Plugin<DecorationSet>({
+        key: hiddenBlocks,
+        state: {
+          init: () => DecorationSet.empty,
+          apply: (tr, previous) => tr.getMeta(hiddenBlocks) ?? previous.map(tr.mapping, tr.doc),
+        },
+        props: { decorations: (state) => hiddenBlocks.getState(state) },
+        filterTransaction(tr, state) {
+          if (!tr.docChanged) return true;
+          return (hiddenBlocks.getState(state)?.find() ?? []).every(({ from }) => {
+            const mapped = tr.mapping.mapResult(from);
+            return !mapped.deleted && tr.doc.nodeAt(mapped.pos) === state.doc.nodeAt(from);
+          });
+        },
+      }),
+  );
+}
+
 interface SegmentHandle {
+  setHidden: (indices: number[], blockCount?: number) => void;
+  selectionIndex: () => number;
+  selectVisible: () => boolean;
   read: () => string;
   focus: (edge?: "start" | "end") => void;
   isComposing: () => boolean;
@@ -467,6 +504,7 @@ function RichSegmentEditor({
     instance.setReadonly(readOnlyRef.current);
     preserveWikilinksInMarkdown(instance.editor);
     instance.editor.use(taskListShortcut());
+    instance.editor.use(headingVisibilityPlugin());
     crepeRef.current = instance;
 
     const currentText = () => {
@@ -570,10 +608,9 @@ function RichSegmentEditor({
       .create()
       .then(() => {
         if (disposed || crepeRef.current !== instance) return;
-        instance.editor.action((ctx) => {
-          liveView = ctx.get(editorViewCtx);
-          initialDocRef.current = liveView?.state.doc ?? null;
-        });
+        const view = instance.editor.action((ctx) => ctx.get(editorViewCtx));
+        liveView = view;
+        initialDocRef.current = view.state.doc;
         if (disposed) return;
         ready = true;
         instance.setReadonly(readOnlyRef.current);
@@ -581,6 +618,51 @@ function RichSegmentEditor({
         const editor = rootEl.querySelector<HTMLElement>(".milkdown .editor");
         if (editor) editor.setAttribute("lang", "");
         onHandle({
+          setHidden(indices, blockCount) {
+            const { state } = view;
+            // Keep mapped decorations during a split until source and view agree.
+            if (
+              blockCount !== undefined &&
+              (state.doc.childCount !== blockCount ||
+                editorBlockChildren(view.dom).length !== blockCount)
+            )
+              return;
+            const previous = hiddenBlocks.getState(state)?.find() ?? [];
+            if (!indices.length && !previous.length) return;
+            const decorations: Decoration[] = [];
+            state.doc.forEach((node, pos, index) => {
+              if (indices[decorations.length] === index)
+                decorations.push(
+                  Decoration.node(pos, pos + node.nodeSize, { class: "heading-fold-hidden" }),
+                );
+            });
+            if (
+              previous.length === decorations.length &&
+              previous.every((d, i) => d.from === decorations[i].from && d.to === decorations[i].to)
+            )
+              return;
+            view.dispatch(
+              state.tr.setMeta(hiddenBlocks, DecorationSet.create(state.doc, decorations)),
+            );
+          },
+          selectionIndex: () => view.state.selection.$head.index(0),
+          selectVisible() {
+            const { state } = view;
+            const hidden = hiddenBlocks.getState(state)?.find() ?? [];
+            if (!hidden.length) return false;
+            const head = state.selection.head;
+            let from = 0,
+              to = state.doc.content.size;
+            for (const block of hidden) {
+              if (block.to <= head) from = Math.max(from, block.to);
+              else if (block.from >= head) to = Math.min(to, block.from);
+              else return true;
+            }
+            const selection = TextSelection.between(state.doc.resolve(from), state.doc.resolve(to));
+            if (selection.from >= from && selection.to <= to)
+              view.dispatch(state.tr.setSelection(selection));
+            return true;
+          },
           read,
           isComposing: () => composingRef.current || Boolean(liveView?.composing),
           focus: (edge = "end") => {
@@ -657,6 +739,7 @@ function RichSegmentEditor({
 function RawSegmentBlock({
   slice,
   blockType,
+  hidden,
   previewHtml,
   readOnly,
   segmentIndex,
@@ -669,6 +752,7 @@ function RawSegmentBlock({
 }: {
   slice: string;
   blockType?: string;
+  hidden: boolean;
   previewHtml?: string;
   readOnly: boolean;
   segmentIndex: number;
@@ -702,7 +786,7 @@ function RawSegmentBlock({
 
   return (
     <div
-      className="notion-segment raw-segment"
+      className={`notion-segment raw-segment${hidden ? " heading-fold-hidden" : ""}`}
       data-t={blockType || "raw"}
       data-segment-id={segmentId}
       data-segment-index={segmentIndex}
@@ -824,7 +908,7 @@ export function Blocks({
   const pendingLinkRef = useRef<DocumentLinkTarget | null>(null);
   const restoreLinkFocusRef = useRef<(() => void) | null>(null);
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
-  const [headingRules, setHeadingRules] = useState("");
+
   const [headingControls, setHeadingControls] = useState<
     Array<{
       id: string;
@@ -977,9 +1061,6 @@ export function Blocks({
     };
   }, [rawSignature, documentKey, epoch]);
 
-  const headingStyleNonce =
-    document.querySelector<HTMLMetaElement>('meta[name="style-nonce"]')?.content || undefined;
-
   const isVisibleInRanges = (
     ranges: ReturnType<typeof computeVisibleRanges> | null,
     start: number,
@@ -992,101 +1073,38 @@ export function Blocks({
     return ranges.some((range) => start >= range.startOffset && start < range.endOffset);
   };
 
-  useLayoutEffect(() => {
-    const canvasEl = canvasRef.current;
-    if (!canvasEl) return;
-    if (!headingFoldEnabled || !headingOutline || !headingFolded) {
-      setHeadingRules((previous) => (previous ? "" : previous));
-      return;
-    }
-    let disposed = false;
-    const computeRules = () => {
-      if (disposed || rawRef.current !== raw) return;
-      const currentCanvas = canvasRef.current;
-      if (!currentCanvas) return;
-      const ranges = headingVisibilityActive
+  const visibleRanges = useMemo(
+    () =>
+      headingVisibilityActive && headingOutline && headingFolded
         ? computeVisibleRanges(raw, headingOutline, headingFolded, headingFocus ?? null)
-        : null;
-      if (!ranges) {
-        setHeadingRules((previous) => (previous ? "" : previous));
-        return;
+        : null,
+    [raw, headingVisibilityActive, headingOutline, headingFolded, headingFocus],
+  );
+
+  const syncVisibility = (only?: string) => {
+    if (!headingFoldEnabled || rawRef.current !== raw) return;
+    for (const segment of segments) {
+      if (only && only !== segment.id) continue;
+      const handle = handlesRef.current.get(segment.id);
+      if (!handle) continue;
+      if (!visibleRanges) {
+        handle.setHidden([]);
+        continue;
       }
-      const rules: string[] = [];
-      const prefix = ".heading-fold-canvas";
-      const segmentEls = [...currentCanvas.querySelectorAll<HTMLElement>("[data-segment-index]")];
-      for (const segmentEl of segmentEls) {
-        const index = segmentEl.dataset.segmentIndex;
-        const start = Number(segmentEl.dataset.sourceStart);
-        const end = Number(segmentEl.dataset.sourceEnd);
-        if (index === undefined || !Number.isFinite(start) || !Number.isFinite(end)) continue;
-        if (segmentEl.dataset.kind === "raw") {
-          if (!isVisibleInRanges(ranges, start, end)) {
-            rules.push(`${prefix} [data-segment-index="${index}"]{display:none}`);
-          }
-          continue;
-        }
-        const editor = segmentEl.querySelector<HTMLElement>(".milkdown .editor");
-        if (!editor) continue;
-        const allChildren = [...editor.children].filter(
-          (child): child is HTMLElement => child instanceof HTMLElement,
-        );
-        const children = allChildren.filter(
-          (child) =>
-            !child.classList.contains("ProseMirror-widget") &&
-            !child.classList.contains("ProseMirror-trailingBreak") &&
-            !child.classList.contains("prosemirror-virtual-cursor"),
-        );
-        const blocks = MD.parse(raw.slice(start, end));
-        if (children.length === blocks.length && blocks.length > 0) {
-          let anyVisible = false;
-          const hiddenNth: number[] = [];
-          children.forEach((child, childIndex) => {
-            const block = blocks[childIndex];
-            const show = isVisibleInRanges(ranges, start + block.start, start + block.end);
-            if (show) anyVisible = true;
-            else hiddenNth.push(allChildren.indexOf(child) + 1);
-          });
-          if (!anyVisible) {
-            rules.push(`${prefix} [data-segment-index="${index}"]{display:none}`);
-          } else if (hiddenNth.length > 0) {
-            for (const nth of hiddenNth) {
-              rules.push(
-                `${prefix} [data-segment-index="${index}"] .milkdown .editor>*:nth-child(${nth}){display:none}`,
-              );
-            }
-          }
-        } else if (blocks.length > 0 && !isVisibleInRanges(ranges, start, end)) {
-          rules.push(`${prefix} [data-segment-index="${index}"]{display:none}`);
-        }
-      }
-      const next = rules.join("\n");
-      setHeadingRules((previous) => (previous === next ? previous : next));
-    };
-    computeRules();
-    const observer = new MutationObserver((mutations) => {
-      const relevant = mutations.some((mutation) => {
-        const target =
-          mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
-        return !target?.closest(".heading-fold-controls, style");
-      });
-      if (relevant) computeRules();
-    });
-    observer.observe(canvasEl, { childList: true, subtree: true });
-    return () => {
-      disposed = true;
-      observer.disconnect();
-    };
-  }, [
-    documentKey,
-    epoch,
-    raw,
-    segments,
-    headingFoldEnabled,
-    headingVisibilityActive,
-    headingOutline,
-    headingFolded,
-    headingFocus,
-  ]);
+      const blocks = MD.parse(raw.slice(segment.start, segment.end));
+      handle.setHidden(
+        blocks.flatMap((block, i) =>
+          isVisibleInRanges(visibleRanges, segment.start + block.start, segment.start + block.end)
+            ? []
+            : [i],
+        ),
+        blocks.length,
+      );
+    }
+  };
+  const syncVisibilityRef = useRef(syncVisibility);
+  syncVisibilityRef.current = syncVisibility;
+  useLayoutEffect(syncVisibility, [segments, visibleRanges, epoch, headingFoldEnabled]);
 
   useLayoutEffect(() => {
     const canvasEl = canvasRef.current;
@@ -1101,9 +1119,6 @@ export function Blocks({
       if (disposed || rawRef.current !== raw) return;
       const currentCanvas = canvasRef.current;
       if (!currentCanvas) return;
-      const ranges = headingVisibilityActive
-        ? computeVisibleRanges(raw, headingOutline, headingFolded, headingFocus ?? null)
-        : null;
       const canvasRect = currentCanvas.getBoundingClientRect();
       const byOffset = new Map(headingOutline.map((entry) => [entry.startOffset, entry]));
       const items: Array<{
@@ -1121,13 +1136,7 @@ export function Blocks({
         if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
         const editor = segmentEl.querySelector<HTMLElement>(".milkdown .editor");
         if (!editor) continue;
-        const children = [...editor.children].filter(
-          (child): child is HTMLElement =>
-            child instanceof HTMLElement &&
-            !child.classList.contains("ProseMirror-widget") &&
-            !child.classList.contains("ProseMirror-trailingBreak") &&
-            !child.classList.contains("prosemirror-virtual-cursor"),
-        );
+        const children = editorBlockChildren(editor);
         const blocks = MD.parse(raw.slice(start, end));
         if (children.length !== blocks.length) continue;
         children.forEach((child, childIndex) => {
@@ -1135,7 +1144,7 @@ export function Blocks({
           if (!block || !/^h[1-6]$/.test(block.type)) return;
           const entry = byOffset.get(start + block.start);
           if (!entry) return;
-          if (!isVisibleInRanges(ranges, start + block.start, start + block.end)) return;
+          if (!isVisibleInRanges(visibleRanges, start + block.start, start + block.end)) return;
           if (child.getClientRects().length === 0) return;
           const rect = child.getBoundingClientRect();
           items.push({
@@ -1187,7 +1196,7 @@ export function Blocks({
     epoch,
     raw,
     segments,
-    headingRules,
+    visibleRanges,
     headingFoldEnabled,
     headingVisibilityActive,
     headingOutline,
@@ -1326,11 +1335,37 @@ export function Blocks({
     textarea.setSelectionRange(pos, pos);
   }
 
-  function moveAcrossSegments(event: React.KeyboardEvent<HTMLDivElement>) {
+  function handleCanvasKeyDown(event: React.KeyboardEvent<HTMLDivElement>) {
     if (event.defaultPrevented) return;
+    if (isComposing(event.nativeEvent) || canvasComposingRef.current) return;
+    if (
+      headingVisibilityActive &&
+      event.target instanceof HTMLElement &&
+      event.target.matches(".milkdown .editor")
+    ) {
+      const id = event.target.closest<HTMLElement>("[data-segment-id]")?.dataset.segmentId;
+      const handle = id && handlesRef.current.get(id);
+      if (
+        handle &&
+        (event.ctrlKey || event.metaKey) &&
+        event.key.toLowerCase() === "a" &&
+        handle.selectVisible()
+      ) {
+        event.preventDefault();
+        return;
+      }
+      if (handle && event.key === "Enter" && headingFolded?.size) {
+        const seg = segmentsRef.current.find((item) => item.id === id);
+        const block = seg && MD.parse(raw.slice(seg.start, seg.end))[handle.selectionIndex()];
+        const entry =
+          seg &&
+          block &&
+          headingOutline?.find((item) => item.startOffset === seg.start + block.start);
+        if (entry && headingFolded.has(entry.id)) onToggleHeadingFold?.(entry.id);
+      }
+    }
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) return;
-    if (isComposing(event.nativeEvent) || canvasComposingRef.current) return;
     const target = event.target as HTMLElement | null;
     if (target?.closest(".cm-editor, .milkdown-code-block")) return;
     const segEl = target?.closest<HTMLElement>("[data-segment-index]");
@@ -1421,7 +1456,7 @@ export function Blocks({
       onCompositionEndCapture={() => {
         canvasComposingRef.current = false;
       }}
-      onKeyDownCapture={moveAcrossSegments}
+      onKeyDownCapture={handleCanvasKeyDown}
       onFocusCapture={() => {
         queueMicrotask(reportSectionFromSelection);
       }}
@@ -1434,9 +1469,6 @@ export function Blocks({
         if (lastRich) handlesRef.current.get(lastRich.id)?.focus("end");
       }}
     >
-      {headingFoldEnabled &&
-        headingRules &&
-        createPortal(<style nonce={headingStyleNonce}>{headingRules}</style>, document.head)}
       {segments.map((seg, index) => {
         const key = `${documentKey}:${epoch}:${seg.id}`;
         const slice = rawRef.current.slice(seg.start, seg.end);
@@ -1473,8 +1505,10 @@ export function Blocks({
               linkDocumentLabel={t("blocks.crepe.linkDocument")}
               linkDocumentDescription={t("blocks.crepe.linkDocumentDescription")}
               onHandle={(handle) => {
-                if (handle) handlesRef.current.set(seg.id, handle);
-                else handlesRef.current.delete(seg.id);
+                if (handle) {
+                  handlesRef.current.set(seg.id, handle);
+                  syncVisibilityRef.current(seg.id);
+                } else handlesRef.current.delete(seg.id);
               }}
               onChange={(nextText) => patchSegment(seg.id, nextText)}
             />
@@ -1484,6 +1518,7 @@ export function Blocks({
           <RawSegmentBlock
             key={key}
             slice={slice}
+            hidden={!isVisibleInRanges(visibleRanges, seg.start, seg.end)}
             blockType={seg.blockType}
             previewHtml={rawPreviews[seg.id]}
             readOnly={readOnly}

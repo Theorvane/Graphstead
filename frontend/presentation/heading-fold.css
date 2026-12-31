@@ -211,3 +211,7 @@
     align-items: center;
   }
 }
+
+.heading-fold-canvas .heading-fold-hidden {
+  display: none !important;
+}

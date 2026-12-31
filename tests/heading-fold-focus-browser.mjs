@@ -322,7 +322,7 @@ async function headingState(page) {
       controls,
       focusBar: Boolean(document.querySelector("[data-heading-focus-bar]")),
       focusText: document.querySelector("[data-heading-focus-bar]")?.textContent ?? "",
-      rules: [...document.querySelectorAll("head style")].map((style) => style.textContent).join("\n"),
+      hiddenBlocks: editor?.querySelectorAll(".heading-fold-hidden").length ?? 0,
       canonicalText: editor?.textContent ?? "",
     };
   });
@@ -380,9 +380,128 @@ async function waitForHiddenText(page, text, expectedDisplay = "none") {
   );
 }
 
+async function headingAction(page, action, title) {
+  await page.locator(`#context .toc [aria-label="${action} ${title}"]`).click();
+}
+
+async function pasteText(editor, text) {
+  await editor.evaluate((node, value) => {
+    const clipboardData = new DataTransfer();
+    clipboardData.setData("text/plain", value);
+    node.dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  }, text);
+}
+
+async function saveAndCheck(page, base, expected) {
+  const count = base.noteWrites.length;
+  await page.locator(".save").click();
+  await waitForCondition(() => base.noteWrites.length > count, "captured canonical save");
+  assert.equal(base.noteWrites.at(-1).body.body, expected);
+}
+
+async function openSearchPassage(page, query) {
+  await page.keyboard.press("Control+k");
+  const input = page.locator(".q input");
+  await input.waitFor();
+  await page.getByRole("button", { name: label("en", "searchContent"), exact: true }).click();
+  await input.fill(query);
+  await input.press("Enter");
+  const result = page.locator(".res[role=option][data-note-id='a']");
+  await result.waitFor();
+  await result.click();
+  await page.getByRole("button", { name: label("en", "openPassage"), exact: true }).click();
+  await page.locator(".search").waitFor({ state: "hidden" });
+}
+
 async function main() {
   const browser = await chromium.launch({ headless: true });
   try {
+    for (const focused of [true, false]) {
+      const mode = focused ? "subtree focus" : "nested folds";
+      for (const action of ["type", "Delete", "Backspace", "paste", "undo/redo"]) {
+        await scenario(`Select All + ${action} preserves hidden bytes under ${mode}`, async () => {
+          await withPage(browser, {}, async ({ page, base }) => {
+            await waitForEditor(page);
+            await openOutline(page, "en");
+            if (focused) {
+              await headingAction(page, "Focus", "Alpha");
+              await waitForHiddenText(page, "Beta");
+            } else {
+              await headingAction(page, "Collapse", "Deep");
+              await headingAction(page, "Collapse", "Alpha");
+              await waitForHiddenText(page, "alpha body");
+            }
+            const editor = page.locator("#blocks .milkdown .editor");
+            await editor.getByText(focused ? "alpha body" : "beta body", { exact: true }).click();
+            await page.keyboard.press("ControlOrMeta+a");
+            const selection = await page.evaluate(() => window.getSelection().toString());
+            assert.ok(selection.includes(focused ? "deep body" : "next body"), selection);
+            assert.ok(!selection.includes(focused ? "Beta" : "alpha body"));
+            let replacement = "X";
+            if (action === "paste") {
+              replacement = "Pasted";
+              await pasteText(editor, replacement);
+            } else if (action === "Delete" || action === "Backspace") {
+              replacement = "";
+              await page.keyboard.press(action);
+            } else {
+              await page.keyboard.type("X");
+            }
+            const expected = focused
+              ? MAIN_BODY.replace("## Alpha\nalpha body\n\n### Deep\ndeep body", replacement ? `## ${replacement}` : "##")
+              : MAIN_BODY.replace("## Beta\nbeta body\n\n# Next\nnext body", replacement ? `## ${replacement}` : "##");
+            if (action === "undo/redo") {
+              await saveAndCheck(page, base, expected);
+              await editor.getByText("X", { exact: true }).click();
+              await page.keyboard.press("ControlOrMeta+z");
+              const restored = editor.getByText(focused ? "alpha body" : "beta body", { exact: true });
+              await restored.waitFor({ timeout: 3000 });
+              await saveAndCheck(page, base, MAIN_BODY);
+              await restored.click();
+              await page.keyboard.press("ControlOrMeta+Shift+z");
+            }
+            await saveAndCheck(page, base, expected);
+          });
+        });
+      }
+      await scenario(`Enter keeps editor focus and insertion point under ${focused ? mode : "a folded heading"}`, async () => {
+        await withPage(browser, {}, async ({ page, base }) => {
+          await waitForEditor(page);
+          await openOutline(page, "en");
+          await headingAction(page, focused ? "Focus" : "Collapse", "Alpha");
+          await waitForHiddenText(page, focused ? "Beta" : "alpha body");
+          const editor = page.locator("#blocks .milkdown .editor");
+          await editor.getByText(focused ? "alpha body" : "Alpha", { exact: true }).click();
+          await page.keyboard.press("End");
+          await page.keyboard.press("Enter");
+          await page.waitForTimeout(350);
+          assert.equal(await editor.evaluate((node) => node === document.activeElement), true);
+          await page.keyboard.type("XYZ");
+          await saveAndCheck(page, base, MAIN_BODY.replace("## Alpha\nalpha body", focused ? "## Alpha\nalpha body\n\nXYZ" : "## Alpha\n\nXYZ\n\nalpha body"));
+        });
+      });
+    }
+
+    await scenario("paste across a hidden section is rejected at the transaction boundary", async () => {
+      await withPage(browser, {}, async ({ page, base }) => {
+        await waitForEditor(page);
+        await openOutline(page, "en");
+        await headingAction(page, "Collapse", "Alpha");
+        await waitForHiddenText(page, "deep body");
+        const editor = page.locator("#blocks .milkdown .editor");
+        await editor.getByText("root body", { exact: true }).click();
+        await page.keyboard.press("End");
+        await page.keyboard.type("!");
+        await editor.evaluate((node) => {
+          const paragraphs = node.querySelectorAll("p");
+          window.getSelection().setBaseAndExtent(paragraphs[0].firstChild, 2, paragraphs[3].firstChild, 2);
+        });
+        await page.waitForFunction(() => window.getSelection().toString().includes("Beta"));
+        await pasteText(editor, "Forbidden");
+        await saveAndCheck(page, base, MAIN_BODY.replace("root body", "\nroot body!"));
+      });
+    });
+
     await scenario("fold and expand nested headings preserve canonical Markdown and local-only state", async () => {
       await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, base, controls }) => {
         await waitForEditor(page);
@@ -543,7 +662,7 @@ async function main() {
         assert.ok(written.body.body.includes(hiddenPrefix));
         assert.ok(written.body.body.includes("beta body folded-save"));
         const afterSave = await headingState(page);
-        assert.ok(afterSave.rules.length > 0, "folded visibility remains after save");
+        assert.ok(afterSave.hiddenBlocks > 0, "folded visibility remains after save");
       });
     });
 
@@ -662,7 +781,7 @@ async function main() {
           await waitForEditor(page);
           const after = await headingState(page);
           assert.equal(after.focusBar, false);
-          assert.equal(after.rules, "");
+          assert.equal(after.hiddenBlocks, 0);
           assert.deepEqual(
             after.headings.map((heading) => [heading.text, heading.visible]),
             [
@@ -829,6 +948,63 @@ async function main() {
       );
     });
 
+    for (const anchor of ["alpha-1", "introduction"]) {
+      await scenario(`citation ${anchor} reveals and scrolls past unrelated focus`, async () => {
+        const prose = "Leading prose";
+        const body = `${prose}\n\n# Root\n\n## Alpha\n\n${"spacer\n\n".repeat(50)}## Alpha\n\nSecond passage\n\n# Next\n\nnext body\n`;
+        await withPage(browser, { setup(base) { base.notes.get("a").body = body; } }, async ({ page, base, controls }) => {
+          await waitForEditor(page);
+          const passage = anchor === "introduction" ? prose : "Second passage";
+          controls.searchCitations = [{
+            id: "a", title: "Page a", score: 1, snippet: passage, passage,
+            revision: base.notes.get("a").rev, anchor, heading: anchor === "introduction" ? "Introduction" : "Alpha",
+            start_line: 1, end_line: 1, citation_id: "a-citation", content_hash: "synthetic",
+            model_version: "synthetic", retrieval: ["lexical"], url: "/?note=a",
+          }];
+          await openOutline(page, "en");
+          await headingAction(page, "Collapse", "Root");
+          await waitForHiddenText(page, "Second passage");
+          await headingAction(page, "Focus", "Next");
+          await waitForHiddenText(page, prose);
+          await openSearchPassage(page, passage);
+          await page.locator("[data-heading-focus-bar]").waitFor({ state: "hidden", timeout: 3000 });
+          const target = anchor === "introduction"
+            ? page.locator("#blocks p").filter({ hasText: prose })
+            : page.locator("#blocks h2").nth(1);
+          await waitForCondition(() => target.evaluate((el) => {
+            const bounds = document.querySelector("#main .scroll").getBoundingClientRect();
+            const rect = el.getBoundingClientRect();
+            return rect.height > 0 && rect.top >= bounds.top && rect.bottom <= bounds.bottom;
+          }), "canonical target in viewport");
+        });
+      });
+    }
+
+    await scenario("legacy rows clear focus and suppress controls and shortcuts", async () => {
+      await withPage(browser, {}, async ({ page }) => {
+        await waitForEditor(page);
+        await openOutline(page, "en");
+        await headingAction(page, "Focus", "Alpha");
+        await waitForHiddenText(page, "Beta");
+        const toggle = async () => {
+          await page.locator("[aria-label='Page menu']:visible").first().click();
+          await page.getByRole("switch", { name: "Continuous editing" }).click();
+          await page.keyboard.press("Escape");
+        };
+        await toggle();
+        await page.locator("#blocks .blk").first().waitFor();
+        assert.equal(await page.locator("#blocks .blk:visible").count(), 10);
+        assert.equal(await page.locator("#context .toc-heading-link").count(), 5);
+        assert.equal(await page.locator("[data-heading-control], [data-heading-focus-bar]").count(), 0);
+        await page.keyboard.press("Alt+Shift+f");
+        assert.equal(await page.locator("[data-heading-focus-bar]").count(), 0);
+        await toggle();
+        await waitForEditor(page);
+        await waitForHiddenText(page, "Beta", "block");
+        assert.equal(await page.locator("[data-heading-focus-bar]").count(), 0);
+      });
+    });
+
     await scenario("search and TOC jumps reveal folded ancestors and exit out-of-subtree focus", async () => {
       await withPage(browser, { width: 1440, lang: "en", theme: "light" }, async ({ page, base, controls }) => {
         await waitForEditor(page);
@@ -870,17 +1046,7 @@ async function main() {
         let state = await headingState(page);
         assert.equal(state.headings.find((heading) => heading.text === "Next").visible, true);
         assert.equal(state.headings.find((heading) => heading.text === "Beta").visible, false);
-        await page.keyboard.press("Control+k");
-        const input = page.locator(".q input");
-        await input.waitFor();
-        await page.getByRole("button", { name: label("en", "searchContent"), exact: true }).click();
-        await input.fill("beta");
-        await input.press("Enter");
-        const result = page.locator(".res[role=option][data-note-id='a']");
-        await result.waitFor();
-        await result.click();
-        await page.getByRole("button", { name: label("en", "openPassage"), exact: true }).click();
-        await page.locator(".search").waitFor({ state: "hidden" });
+        await openSearchPassage(page, "beta");
         await waitForCondition(
           () => page.evaluate(() => !document.querySelector("[data-heading-focus-bar]")),
           "search jump exits focus",
