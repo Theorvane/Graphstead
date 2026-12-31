@@ -285,9 +285,14 @@ test("offset reveal keeps visible CRLF characters folded and unfolds exact hidde
   assert.deepEqual(computeVisibleRanges(raw, outline, folded), [
     { startLine: 0, endLine: 1, startOffset: 0, endOffset: 5 },
   ]);
-  assert.equal(revealOffsetInFoldState(folded, outline, 4), folded);
+  for (const entries of [outline, outline.map((entry) => ({ ...entry }))]) {
+    const keys = new Set([entries[0].id]);
+    assert.equal(revealOffsetInFoldState(keys, entries, 3), keys);
+    assert.equal(revealOffsetInFoldState(keys, entries, 4), keys);
+    const revealed = revealOffsetInFoldState(keys, entries, 5);
+    assert.equal(revealed.has(entries[0].id), false);
+  }
   const revealed = revealOffsetInFoldState(folded, outline, 5);
-  assert.equal(revealed.has(outline[0].id), false);
   assert.deepEqual(computeVisibleRanges(raw, outline, revealed), [
     { startLine: 0, endLine: 2, startOffset: 0, endOffset: raw.length },
   ]);
@@ -512,7 +517,81 @@ test("remote edits prune obsolete keys and never hide unrelated content", () => 
     [[0, 4]],
   );
   const liveSet = new Set([title.id]);
-  assert.equal(pruneFoldState(liveSet, outline), liveSet);
+  assert.equal(pruneFoldState(liveSet, outline, outline), liveSet);
+  assert.equal(
+    pruneFoldState(liveSet, outline).size,
+    0,
+    "without previous context folds clear conservatively",
+  );
+});
+
+test("combined duplicate change and body edit drops both fold and focus", () => {
+  const snapshot = { caretOffset: 4, scrollTop: 20 };
+
+  const deletedOld = "# A\none\n# A\ntwo\n# B\ny\n";
+  const deletedOldOutline = buildHeadingOutline(deletedOld);
+  const deletedFold = toggleFold(emptyFoldState(), deletedOldOutline[0].id);
+  const deletedFocus = computeFocusSubtree(
+    deletedOldOutline,
+    deletedOldOutline[0].id,
+    snapshot,
+  );
+  const deletedNew = "# A\ntwo!\n# B\ny\n";
+  const deletedNewOutline = buildHeadingOutline(deletedNew);
+  const deletedPruned = pruneFoldState(deletedFold, deletedNewOutline, deletedOldOutline);
+  assert.equal(deletedPruned.size, 0);
+  assert.deepEqual(
+    computeVisibleRanges(deletedNew, deletedNewOutline, deletedPruned).map((range) => [
+      range.startLine,
+      range.endLine,
+    ]),
+    [[0, 4]],
+  );
+  assert.equal(refreshFocusSubtree(deletedFocus, deletedNewOutline, deletedOldOutline), null);
+
+  const insertedOld = "# A\ntwo\n# B\ny\n";
+  const insertedOldOutline = buildHeadingOutline(insertedOld);
+  const insertedFold = toggleFold(emptyFoldState(), insertedOldOutline[0].id);
+  const insertedFocus = computeFocusSubtree(
+    insertedOldOutline,
+    insertedOldOutline[0].id,
+    snapshot,
+  );
+  const insertedNew = "# A\none\n# A\ntwo!\n# B\ny\n";
+  const insertedNewOutline = buildHeadingOutline(insertedNew);
+  const insertedPruned = pruneFoldState(insertedFold, insertedNewOutline, insertedOldOutline);
+  assert.equal(insertedPruned.size, 0);
+  assert.deepEqual(
+    computeVisibleRanges(insertedNew, insertedNewOutline, insertedPruned).map((range) => [
+      range.startLine,
+      range.endLine,
+    ]),
+    [[0, 6]],
+  );
+  assert.equal(refreshFocusSubtree(insertedFocus, insertedNewOutline, insertedOldOutline), null);
+
+  const uniqueEditOld = "# A\ntwo\n";
+  const uniqueEditOldOutline = buildHeadingOutline(uniqueEditOld);
+  const uniqueEditFold = toggleFold(emptyFoldState(), uniqueEditOldOutline[0].id);
+  const uniqueEditFocus = computeFocusSubtree(
+    uniqueEditOldOutline,
+    uniqueEditOldOutline[0].id,
+    snapshot,
+  );
+  const uniqueEditNew = "# A\ntwo!\n";
+  const uniqueEditNewOutline = buildHeadingOutline(uniqueEditNew);
+  assert.deepEqual(
+    sorted(pruneFoldState(uniqueEditFold, uniqueEditNewOutline, uniqueEditOldOutline)),
+    [uniqueEditNewOutline[0].id],
+  );
+  const refreshedUnique = refreshFocusSubtree(
+    uniqueEditFocus,
+    uniqueEditNewOutline,
+    uniqueEditOldOutline,
+  );
+  assert.ok(refreshedUnique);
+  assert.equal(refreshedUnique.headingId, uniqueEditNewOutline[0].id);
+  assert.deepEqual(refreshedUnique.snapshot, snapshot);
 });
 
 test("duplicate section deletion and insertion never transfer a stale fold", () => {

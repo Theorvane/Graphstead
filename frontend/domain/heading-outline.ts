@@ -21,15 +21,16 @@ export interface HeadingEntry {
   lineEnd: number;
   /** Zero-based exclusive line index ending the heading's section. */
   sectionEndLine: number;
-  /**
-   * Inclusive character offset of the heading line (after a leading BOM on line 0).
-   * Slices through endOffset exclude the line ending.
-   */
+  /** Inclusive character offset of the heading line (after a leading BOM on line 0). */
   startOffset: number;
   /** Exclusive character offset of the heading line before its line ending. */
   endOffset: number;
+  /** Exact character offset where the next line starts after the heading line ending. */
+  bodyStartOffset: number;
   /** Exclusive character offset where the heading's section ends. */
   sectionEndOffset: number;
+  /** Local section-body fingerprint for edit continuity; never a durable anchor. */
+  bodyDigest: string;
   parentId: string | null;
   /** Zero-based depth in the heading tree. */
   depth: number;
@@ -74,9 +75,6 @@ export interface HeadingViewState {
   folded: FoldState;
   focus: SubtreeFocusState | null;
 }
-
-const bodyDigests = new WeakMap<HeadingEntry, string>();
-const hiddenStarts = new WeakMap<HeadingEntry, number>();
 
 function bodyFingerprint(raw: string, start: number, end: number): string {
   let first = 0x811c9dc5;
@@ -137,9 +135,8 @@ export function buildHeadingOutline(raw: string): HeadingEntry[] {
   const lines = scanLines(raw);
   const entries: Omit<
     HeadingEntry,
-    "sectionEndLine" | "sectionEndOffset" | "parentId" | "depth"
+    "sectionEndLine" | "sectionEndOffset" | "bodyDigest" | "parentId" | "depth"
   >[] = [];
-  const bodyStarts: number[] = [];
 
   let fence: { char: string; length: number } | null = null;
   for (let index = 0; index < lines.length; index++) {
@@ -177,14 +174,15 @@ export function buildHeadingOutline(raw: string): HeadingEntry[] {
       lineEnd: index + 1,
       startOffset: lineStartOffset(line, text),
       endOffset: line.contentEnd,
+      bodyStartOffset: line.next,
     });
-    bodyStarts.push(line.next);
   }
 
   const outline: HeadingEntry[] = entries.map((entry) => ({
     ...entry,
     sectionEndLine: lines.length,
     sectionEndOffset: raw.length,
+    bodyDigest: "",
     parentId: null,
     depth: 0,
   }));
@@ -223,9 +221,11 @@ export function buildHeadingOutline(raw: string): HeadingEntry[] {
   }
 
   for (let i = 0; i < outline.length; i++) {
-    const bodyStart = bodyStarts[i];
-    hiddenStarts.set(outline[i], bodyStart);
-    bodyDigests.set(outline[i], bodyFingerprint(raw, bodyStart, outline[i].sectionEndOffset));
+    outline[i].bodyDigest = bodyFingerprint(
+      raw,
+      outline[i].bodyStartOffset,
+      outline[i].sectionEndOffset,
+    );
   }
 
   return outline;
@@ -246,8 +246,12 @@ function sameHeadingIdentity(left: HeadingEntry, right: HeadingEntry): boolean {
   return left.level === right.level && left.text === right.text;
 }
 
-function hasDuplicateIdentity(outline: readonly HeadingEntry[], target: HeadingEntry): boolean {
-  return outline.some((entry) => entry.id !== target.id && sameHeadingIdentity(entry, target));
+function identityPopulation(outline: readonly HeadingEntry[], target: HeadingEntry): number {
+  let count = 0;
+  for (const entry of outline) {
+    if (sameHeadingIdentity(entry, target)) count++;
+  }
+  return count;
 }
 
 function headingContinues(
@@ -258,24 +262,34 @@ function headingContinues(
   currentById: ReadonlyMap<string, HeadingEntry>,
   previousById: ReadonlyMap<string, HeadingEntry>,
 ): boolean {
-  const oldDigest = bodyDigests.get(previous);
-  const newDigest = bodyDigests.get(current);
-  if (oldDigest === undefined || newDigest === undefined) {
+  const oldDigest = previous.bodyDigest;
+  const newDigest = current.bodyDigest;
+  if (!oldDigest || !newDigest) {
     return (
-      !hasDuplicateIdentity(previousOutline, previous) && !hasDuplicateIdentity(outline, current)
+      identityPopulation(previousOutline, previous) === 1 &&
+      identityPopulation(outline, current) === 1
     );
+  }
+
+  // If the duplicate-title population changed and the retained key's body also
+  // changed, a delete/insert plus edit is ambiguous; drop state conservatively.
+  if (
+    identityPopulation(previousOutline, previous) !== identityPopulation(outline, current) &&
+    oldDigest !== newDigest
+  ) {
+    return false;
   }
 
   // If the previous body now appears on an unexplained sibling with the same title,
   // the key was reassigned by an insertion or section move.
   for (const entry of outline) {
     if (entry.id === current.id || !sameHeadingIdentity(entry, previous)) continue;
-    if (bodyDigests.get(entry) !== oldDigest) continue;
+    if (entry.bodyDigest !== oldDigest) continue;
     const counterpart = previousById.get(entry.id);
     if (
       !counterpart ||
       !sameHeadingIdentity(counterpart, previous) ||
-      bodyDigests.get(counterpart) !== oldDigest
+      counterpart.bodyDigest !== oldDigest
     ) {
       return false;
     }
@@ -285,12 +299,12 @@ function headingContinues(
   // longer carries it, the surviving duplicate was mistaken for the folded one.
   for (const entry of previousOutline) {
     if (entry.id === previous.id || !sameHeadingIdentity(entry, current)) continue;
-    if (bodyDigests.get(entry) !== newDigest) continue;
+    if (entry.bodyDigest !== newDigest) continue;
     const counterpart = currentById.get(entry.id);
     if (
       !counterpart ||
       !sameHeadingIdentity(counterpart, current) ||
-      bodyDigests.get(counterpart) !== newDigest
+      counterpart.bodyDigest !== newDigest
     ) {
       return false;
     }
@@ -299,9 +313,12 @@ function headingContinues(
 }
 
 /**
- * Drop folded keys that no longer match a heading, preserving the rest. Passing
- * the previous outline snapshot additionally rejects duplicate-title transfers
- * caused by deleting or inserting a section, while keeping in-place body edits.
+ * Drop folded keys that no longer match a heading, preserving the rest.
+ *
+ * Callers MUST supply `previousOutline` when reconciling Markdown edits. Without
+ * it continuity cannot be proven, so all folds are cleared conservatively rather
+ * than risking a duplicate-title or edit transfer. With it, combined duplicate
+ * population changes and body edits are rejected while unique body edits stay folded.
  */
 export function pruneFoldState(
   folded: FoldState,
@@ -312,11 +329,7 @@ export function pruneFoldState(
   let changed = false;
   const next = new Set<string>();
   if (!previousOutline) {
-    for (const id of folded) {
-      if (currentById.has(id)) next.add(id);
-      else changed = true;
-    }
-    return changed ? next : folded;
+    return folded.size === 0 ? folded : new Set<string>();
   }
 
   const previousById = new Map(previousOutline.map((entry) => [entry.id, entry]));
@@ -387,8 +400,7 @@ export function revealOffsetInFoldState(
   const next = new Set(folded);
   for (const entry of outline) {
     if (!next.has(entry.id)) continue;
-    const hiddenStart = hiddenStarts.get(entry) ?? entry.endOffset;
-    if (offset >= hiddenStart && offset < entry.sectionEndOffset) {
+    if (offset >= entry.bodyStartOffset && offset < entry.sectionEndOffset) {
       next.delete(entry.id);
       removed = true;
     }
@@ -500,6 +512,11 @@ export function computeFocusSubtree(
 /**
  * Re-resolve retained focus against the current outline while preserving the
  * caller return snapshot. Missing or ambiguous headings clear focus.
+ *
+ * Callers MUST supply `previousOutline` when reconciling Markdown edits so
+ * duplicate-population changes combined with body edits clear focus
+ * conservatively. Without it, bounds are only re-resolved for an unchanged
+ * outline identity.
  */
 export function refreshFocusSubtree(
   focus: SubtreeFocusState | null,
