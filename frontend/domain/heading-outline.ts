@@ -75,6 +75,20 @@ export interface HeadingViewState {
   focus: SubtreeFocusState | null;
 }
 
+const bodyDigests = new WeakMap<HeadingEntry, string>();
+const hiddenStarts = new WeakMap<HeadingEntry, number>();
+
+function bodyFingerprint(raw: string, start: number, end: number): string {
+  let first = 0x811c9dc5;
+  let second = 0x9e3779b9;
+  for (let i = start; i < end; i++) {
+    const code = raw.charCodeAt(i);
+    first = Math.imul(first ^ code, 0x01000193) >>> 0;
+    second = Math.imul(second ^ code, 0x85ebca6b) >>> 0;
+  }
+  return `${end - start}:${first.toString(16)}:${second.toString(16)}`;
+}
+
 interface SourceLine {
   /** Physical start offset of the line, including a BOM on line 0. */
   start: number;
@@ -125,6 +139,7 @@ export function buildHeadingOutline(raw: string): HeadingEntry[] {
     HeadingEntry,
     "sectionEndLine" | "sectionEndOffset" | "parentId" | "depth"
   >[] = [];
+  const bodyStarts: number[] = [];
 
   let fence: { char: string; length: number } | null = null;
   for (let index = 0; index < lines.length; index++) {
@@ -137,7 +152,7 @@ export function buildHeadingOutline(raw: string): HeadingEntry[] {
       continue;
     }
 
-    const fenceMatch = text.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);
+    const fenceMatch = text.match(/^ {0,3}(`{3,}|~{3,})(.*)$/s);
     if (fenceMatch) {
       const marker = fenceMatch[1];
       const info = fenceMatch[2];
@@ -149,7 +164,7 @@ export function buildHeadingOutline(raw: string): HeadingEntry[] {
       }
     }
 
-    const headingMatch = text.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/);
+    const headingMatch = text.match(/^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$/s);
     if (!headingMatch) continue;
 
     const level = headingMatch[1].length as HeadingLevel;
@@ -163,6 +178,7 @@ export function buildHeadingOutline(raw: string): HeadingEntry[] {
       startOffset: lineStartOffset(line, text),
       endOffset: line.contentEnd,
     });
+    bodyStarts.push(line.next);
   }
 
   const outline: HeadingEntry[] = entries.map((entry) => ({
@@ -206,6 +222,12 @@ export function buildHeadingOutline(raw: string): HeadingEntry[] {
     ancestors.push(i);
   }
 
+  for (let i = 0; i < outline.length; i++) {
+    const bodyStart = bodyStarts[i];
+    hiddenStarts.set(outline[i], bodyStart);
+    bodyDigests.set(outline[i], bodyFingerprint(raw, bodyStart, outline[i].sectionEndOffset));
+  }
+
   return outline;
 }
 
@@ -220,14 +242,96 @@ export function toggleFold(folded: FoldState, headingId: string): FoldState {
   return next;
 }
 
-/** Drop folded keys that no longer match a heading, preserving the rest. */
-export function pruneFoldState(folded: FoldState, outline: readonly HeadingEntry[]): FoldState {
-  const live = new Set(outline.map((entry) => entry.id));
+function sameHeadingIdentity(left: HeadingEntry, right: HeadingEntry): boolean {
+  return left.level === right.level && left.text === right.text;
+}
+
+function hasDuplicateIdentity(outline: readonly HeadingEntry[], target: HeadingEntry): boolean {
+  return outline.some((entry) => entry.id !== target.id && sameHeadingIdentity(entry, target));
+}
+
+function headingContinues(
+  previous: HeadingEntry,
+  current: HeadingEntry,
+  outline: readonly HeadingEntry[],
+  previousOutline: readonly HeadingEntry[],
+  currentById: ReadonlyMap<string, HeadingEntry>,
+  previousById: ReadonlyMap<string, HeadingEntry>,
+): boolean {
+  const oldDigest = bodyDigests.get(previous);
+  const newDigest = bodyDigests.get(current);
+  if (oldDigest === undefined || newDigest === undefined) {
+    return (
+      !hasDuplicateIdentity(previousOutline, previous) && !hasDuplicateIdentity(outline, current)
+    );
+  }
+
+  // If the previous body now appears on an unexplained sibling with the same title,
+  // the key was reassigned by an insertion or section move.
+  for (const entry of outline) {
+    if (entry.id === current.id || !sameHeadingIdentity(entry, previous)) continue;
+    if (bodyDigests.get(entry) !== oldDigest) continue;
+    const counterpart = previousById.get(entry.id);
+    if (
+      !counterpart ||
+      !sameHeadingIdentity(counterpart, previous) ||
+      bodyDigests.get(counterpart) !== oldDigest
+    ) {
+      return false;
+    }
+  }
+
+  // If the current body matches a different previous duplicate whose own key no
+  // longer carries it, the surviving duplicate was mistaken for the folded one.
+  for (const entry of previousOutline) {
+    if (entry.id === previous.id || !sameHeadingIdentity(entry, current)) continue;
+    if (bodyDigests.get(entry) !== newDigest) continue;
+    const counterpart = currentById.get(entry.id);
+    if (
+      !counterpart ||
+      !sameHeadingIdentity(counterpart, current) ||
+      bodyDigests.get(counterpart) !== newDigest
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Drop folded keys that no longer match a heading, preserving the rest. Passing
+ * the previous outline snapshot additionally rejects duplicate-title transfers
+ * caused by deleting or inserting a section, while keeping in-place body edits.
+ */
+export function pruneFoldState(
+  folded: FoldState,
+  outline: readonly HeadingEntry[],
+  previousOutline?: readonly HeadingEntry[],
+): FoldState {
+  const currentById = new Map(outline.map((entry) => [entry.id, entry]));
   let changed = false;
   const next = new Set<string>();
+  if (!previousOutline) {
+    for (const id of folded) {
+      if (currentById.has(id)) next.add(id);
+      else changed = true;
+    }
+    return changed ? next : folded;
+  }
+
+  const previousById = new Map(previousOutline.map((entry) => [entry.id, entry]));
   for (const id of folded) {
-    if (live.has(id)) next.add(id);
-    else changed = true;
+    const current = currentById.get(id);
+    const previous = previousById.get(id);
+    if (
+      !current ||
+      !previous ||
+      !headingContinues(previous, current, outline, previousOutline, currentById, previousById)
+    ) {
+      changed = true;
+      continue;
+    }
+    next.add(id);
   }
   return changed ? next : folded;
 }
@@ -283,7 +387,8 @@ export function revealOffsetInFoldState(
   const next = new Set(folded);
   for (const entry of outline) {
     if (!next.has(entry.id)) continue;
-    if (offset > entry.endOffset && offset < entry.sectionEndOffset) {
+    const hiddenStart = hiddenStarts.get(entry) ?? entry.endOffset;
+    if (offset >= hiddenStart && offset < entry.sectionEndOffset) {
       next.delete(entry.id);
       removed = true;
     }
@@ -319,10 +424,20 @@ function mergedHiddenIntervals(
   return merged;
 }
 
+function focusRange(entry: HeadingEntry): VisibleRange {
+  return {
+    startLine: entry.lineStart,
+    endLine: entry.sectionEndLine,
+    startOffset: entry.startOffset,
+    endOffset: entry.sectionEndOffset,
+  };
+}
+
 /**
  * Visible half-open ranges of the canonical document after folding and optional
  * subtree focus. Folded heading lines stay visible; their hidden content is the
- * section after the heading line.
+ * section after the heading line. Focus bounds are always resolved from the
+ * current outline, never from a cached range snapshot.
  */
 export function computeVisibleRanges(
   raw: string,
@@ -331,13 +446,21 @@ export function computeVisibleRanges(
   focus: SubtreeFocusState | null = null,
 ): VisibleRange[] {
   const lines = scanLines(raw);
-  const baseStartLine = focus ? focus.range.startLine : 0;
-  const baseEndLine = focus ? focus.range.endLine : lines.length;
-  const baseStartOffset = focus ? focus.range.startOffset : 0;
-  const baseEndOffset = focus ? focus.range.endOffset : raw.length;
+  const focusedEntry = focus ? outline.find((entry) => entry.id === focus.headingId) : undefined;
+  const activeRange = focusedEntry ? focusRange(focusedEntry) : null;
+  const baseStartLine = activeRange ? activeRange.startLine : 0;
+  const baseEndLine = activeRange ? activeRange.endLine : lines.length;
+  const baseStartOffset = activeRange ? activeRange.startOffset : 0;
+  const baseEndOffset = activeRange ? activeRange.endOffset : raw.length;
   if (baseStartLine >= baseEndLine) return [];
 
-  const hidden = mergedHiddenIntervals(outline, folded, baseStartLine, baseEndLine, focus !== null);
+  const hidden = mergedHiddenIntervals(
+    outline,
+    folded,
+    baseStartLine,
+    baseEndLine,
+    activeRange !== null,
+  );
   const ranges: VisibleRange[] = [];
   const pushRange = (startLine: number, endLine: number) => {
     if (startLine >= endLine) return;
@@ -367,16 +490,35 @@ export function computeFocusSubtree(
   const ancestorPath = computeAncestorPath(outline, headingId);
   return {
     headingId,
-    range: {
-      startLine: entry.lineStart,
-      endLine: entry.sectionEndLine,
-      startOffset: entry.startOffset,
-      endOffset: entry.sectionEndOffset,
-    },
+    range: focusRange(entry),
     ancestorPath,
     breadcrumb: [...ancestorPath, entry],
     snapshot: { caretOffset: snapshot.caretOffset, scrollTop: snapshot.scrollTop },
   };
+}
+
+/**
+ * Re-resolve retained focus against the current outline while preserving the
+ * caller return snapshot. Missing or ambiguous headings clear focus.
+ */
+export function refreshFocusSubtree(
+  focus: SubtreeFocusState | null,
+  outline: readonly HeadingEntry[],
+  previousOutline?: readonly HeadingEntry[],
+): SubtreeFocusState | null {
+  if (!focus) return null;
+  const current = outline.find((entry) => entry.id === focus.headingId);
+  if (!current) return null;
+  if (previousOutline) {
+    const previous = previousOutline.find((entry) => entry.id === focus.headingId);
+    if (!previous) return null;
+    const currentById = new Map(outline.map((entry) => [entry.id, entry]));
+    const previousById = new Map(previousOutline.map((entry) => [entry.id, entry]));
+    if (!headingContinues(previous, current, outline, previousOutline, currentById, previousById)) {
+      return null;
+    }
+  }
+  return computeFocusSubtree(outline, focus.headingId, focus.snapshot);
 }
 
 export function exitFocusSubtree(focus: SubtreeFocusState | null): SubtreeFocusExit | null {

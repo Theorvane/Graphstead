@@ -10,6 +10,7 @@ import {
   emptyHeadingViewState,
   exitFocusSubtree,
   pruneFoldState,
+  refreshFocusSubtree,
   revealLineInFoldState,
   revealOffsetInFoldState,
   toggleFold,
@@ -127,6 +128,30 @@ test("fenced code pseudo-headings are ignored for backtick and tilde fences", ()
   );
   assert.equal(outline[0].sectionEndLine, 13);
   assert.equal(outline[0].sectionEndOffset, raw.indexOf("# After"));
+});
+
+test("Unicode line separators remain inside scanned lines for headings and fences", () => {
+  const headings = buildHeadingOutline("# a\u2028b\n# c\u2029d\n");
+  assert.deepEqual(
+    headings.map((entry) => entry.text),
+    ["a\u2028b", "c\u2029d"],
+  );
+  assert.deepEqual(
+    headings.map((entry) => [entry.level, entry.lineStart, entry.lineEnd]),
+    [
+      [1, 0, 1],
+      [1, 1, 2],
+    ],
+  );
+
+  for (const separator of ["\u2028", "\u2029"]) {
+    const raw = `~~~a${separator}b\n# code\n~~~\n# after\n`;
+    const outline = buildHeadingOutline(raw);
+    assert.deepEqual(
+      outline.map((entry) => [entry.level, entry.text, entry.lineStart]),
+      [[1, "after", 3]],
+    );
+  }
 });
 
 test("duplicate headings get distinct deterministic keys that never collide", () => {
@@ -253,6 +278,21 @@ test("nested fold/unfold hides content but keeps heading lines and nested keys",
   assert.equal(alpha.depth, 1);
 });
 
+test("offset reveal keeps visible CRLF characters folded and unfolds exact hidden content", () => {
+  const raw = "# A\r\nx";
+  const outline = buildHeadingOutline(raw);
+  const folded = new Set([outline[0].id]);
+  assert.deepEqual(computeVisibleRanges(raw, outline, folded), [
+    { startLine: 0, endLine: 1, startOffset: 0, endOffset: 5 },
+  ]);
+  assert.equal(revealOffsetInFoldState(folded, outline, 4), folded);
+  const revealed = revealOffsetInFoldState(folded, outline, 5);
+  assert.equal(revealed.has(outline[0].id), false);
+  assert.deepEqual(computeVisibleRanges(raw, outline, revealed), [
+    { startLine: 0, endLine: 2, startOffset: 0, endOffset: raw.length },
+  ]);
+});
+
 test("subtree focus limits visible ranges, returns breadcrumbs and restores snapshots", () => {
   const raw = [
     "# Root",
@@ -332,6 +372,60 @@ test("subtree focus limits visible ranges, returns breadcrumbs and restores snap
   assert.equal(computeFocusSubtree(outline, "missing-key"), null);
 });
 
+test("focus bounds follow current outline and refresh clears missing or ambiguous focus", () => {
+  const initial = "# A\nlong body\n# B\ny\n";
+  const initialOutline = buildHeadingOutline(initial);
+  const snapshot = { caretOffset: 12, scrollTop: 90 };
+  const focused = computeFocusSubtree(initialOutline, initialOutline[0].id, snapshot);
+  assert.ok(focused);
+
+  const shrunk = "# A\nx\n# B\ny\n";
+  const shrunkOutline = buildHeadingOutline(shrunk);
+  assert.deepEqual(
+    computeVisibleRanges(shrunk, shrunkOutline, emptyFoldState(), focused).map((range) => [
+      range.startLine,
+      range.endLine,
+    ]),
+    [[0, 2]],
+  );
+  const refreshedShrink = refreshFocusSubtree(focused, shrunkOutline, initialOutline);
+  assert.ok(refreshedShrink);
+  assert.equal(refreshedShrink.range.endLine, 2);
+  assert.deepEqual(refreshedShrink.snapshot, snapshot);
+
+  const grown = "# A\nx\nmore\n# B\ny\n";
+  const grownOutline = buildHeadingOutline(grown);
+  assert.deepEqual(
+    computeVisibleRanges(grown, grownOutline, emptyFoldState(), focused).map((range) => [
+      range.startLine,
+      range.endLine,
+    ]),
+    [[0, 3]],
+  );
+  const refreshedGrowth = refreshFocusSubtree(focused, grownOutline, initialOutline);
+  assert.ok(refreshedGrowth);
+  assert.equal(refreshedGrowth.range.endLine, 3);
+  assert.deepEqual(refreshedGrowth.snapshot, snapshot);
+
+  const deleted = "# B\ny\n";
+  const deletedOutline = buildHeadingOutline(deleted);
+  assert.equal(refreshFocusSubtree(focused, deletedOutline, initialOutline), null);
+  assert.deepEqual(
+    computeVisibleRanges(deleted, deletedOutline, emptyFoldState(), focused).map((range) => [
+      range.startLine,
+      range.endLine,
+    ]),
+    [[0, 2]],
+  );
+
+  const duplicated = "# A\none\n# A\ntwo\n";
+  const duplicatedOutline = buildHeadingOutline(duplicated);
+  const duplicateFocus = computeFocusSubtree(duplicatedOutline, duplicatedOutline[0].id, snapshot);
+  const survivor = "# A\ntwo\n";
+  const survivorOutline = buildHeadingOutline(survivor);
+  assert.equal(refreshFocusSubtree(duplicateFocus, survivorOutline, duplicatedOutline), null);
+});
+
 test("search jump reveal unfolds only folded sections enclosing a line or offset", () => {
   const raw = [
     "# A",
@@ -384,7 +478,7 @@ test("remote edits prune obsolete keys and never hide unrelated content", () => 
 
   const editedInside = "# Title\nintro\n## Child\nchild body edited\nmore\n";
   const editedOutline = buildHeadingOutline(editedInside);
-  const kept = pruneFoldState(folded, editedOutline);
+  const kept = pruneFoldState(folded, editedOutline, outline);
   assert.deepEqual(sorted(kept), [editedOutline[1].id]);
   assert.deepEqual(
     computeVisibleRanges(editedInside, editedOutline, kept).map((range) => [
@@ -393,11 +487,14 @@ test("remote edits prune obsolete keys and never hide unrelated content", () => 
     ]),
     [[0, 3]],
   );
-  assert.equal(computeVisibleRanges(editedInside, editedOutline, kept)[0].endOffset, editedInside.indexOf("child body"));
+  assert.equal(
+    computeVisibleRanges(editedInside, editedOutline, kept)[0].endOffset,
+    editedInside.indexOf("child body"),
+  );
 
   const deleted = "# Title\nintro\nchild body\n## Other\nother body\n";
   const deletedOutline = buildHeadingOutline(deleted);
-  const prunedDeleted = pruneFoldState(folded, deletedOutline);
+  const prunedDeleted = pruneFoldState(folded, deletedOutline, outline);
   assert.equal(prunedDeleted.size, 0);
   assert.deepEqual(computeVisibleRanges(deleted, deletedOutline, prunedDeleted), [
     { startLine: 0, endLine: 5, startOffset: 0, endOffset: deleted.length },
@@ -405,7 +502,7 @@ test("remote edits prune obsolete keys and never hide unrelated content", () => 
 
   const renamed = "# Title\nintro\n## Renamed\nchild body\n";
   const renamedOutline = buildHeadingOutline(renamed);
-  const prunedRenamed = pruneFoldState(folded, renamedOutline);
+  const prunedRenamed = pruneFoldState(folded, renamedOutline, outline);
   assert.equal(prunedRenamed.size, 0);
   assert.deepEqual(
     computeVisibleRanges(renamed, renamedOutline, prunedRenamed).map((range) => [
@@ -416,6 +513,73 @@ test("remote edits prune obsolete keys and never hide unrelated content", () => 
   );
   const liveSet = new Set([title.id]);
   assert.equal(pruneFoldState(liveSet, outline), liveSet);
+});
+
+test("duplicate section deletion and insertion never transfer a stale fold", () => {
+  const duplicated = "# A\none\n# A\ntwo\n";
+  const duplicatedOutline = buildHeadingOutline(duplicated);
+  const firstFolded = toggleFold(emptyFoldState(), duplicatedOutline[0].id);
+
+  const deletedFirst = "# A\ntwo\n";
+  const deletedFirstOutline = buildHeadingOutline(deletedFirst);
+  assert.equal(
+    pruneFoldState(firstFolded, deletedFirstOutline, duplicatedOutline).size,
+    0,
+    "deleting the first duplicate must not transfer its fold to the survivor",
+  );
+  assert.deepEqual(
+    computeVisibleRanges(
+      deletedFirst,
+      deletedFirstOutline,
+      pruneFoldState(firstFolded, deletedFirstOutline, duplicatedOutline),
+    ).map((range) => [range.startLine, range.endLine]),
+    [[0, 2]],
+  );
+
+  const deletedSecond = "# A\none\n";
+  const deletedSecondOutline = buildHeadingOutline(deletedSecond);
+  assert.deepEqual(
+    sorted(pruneFoldState(firstFolded, deletedSecondOutline, duplicatedOutline)),
+    [deletedSecondOutline[0].id],
+    "deleting a later duplicate keeps the unchanged first fold",
+  );
+
+  const unique = "# A\ntwo\n";
+  const uniqueOutline = buildHeadingOutline(unique);
+  const uniqueFolded = toggleFold(emptyFoldState(), uniqueOutline[0].id);
+  const insertedBefore = "# A\none\n# A\ntwo\n";
+  const insertedBeforeOutline = buildHeadingOutline(insertedBefore);
+  assert.equal(
+    pruneFoldState(uniqueFolded, insertedBeforeOutline, uniqueOutline).size,
+    0,
+    "inserting a duplicate before the folded heading drops the stale key",
+  );
+  assert.equal(pruneFoldState(uniqueFolded, insertedBeforeOutline, uniqueOutline).has(uniqueOutline[0].id), false);
+
+  const insertedAfter = "# A\ntwo\n# A\nthree\n";
+  const insertedAfterOutline = buildHeadingOutline(insertedAfter);
+  const insertedAfterFolded = pruneFoldState(uniqueFolded, insertedAfterOutline, uniqueOutline);
+  assert.deepEqual(sorted(insertedAfterFolded), [insertedAfterOutline[0].id]);
+  assert.deepEqual(
+    computeVisibleRanges(insertedAfter, insertedAfterOutline, insertedAfterFolded).map((range) => [
+      range.startLine,
+      range.endLine,
+    ]),
+    [
+      [0, 1],
+      [2, 4],
+    ],
+  );
+
+  const identical = "# A\nsame\n# A\nsame\n";
+  const identicalOutline = buildHeadingOutline(identical);
+  const identicalFolded = toggleFold(emptyFoldState(), identicalOutline[0].id);
+  const identicalSurvivor = buildHeadingOutline("# A\nsame\n");
+  assert.equal(
+    pruneFoldState(identicalFolded, identicalSurvivor, identicalOutline).size,
+    0,
+    "ambiguous identical duplicates drop rather than transfer",
+  );
 });
 
 test("clearing focus and fold state on access or context loss returns defaults", () => {
