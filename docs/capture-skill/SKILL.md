@@ -39,7 +39,7 @@ outside the configured workspace/folder.
    never bulk-edit, delete, move, or rename notes, and never touch notes outside
    the configured scope.
 2. **MCP is read-only.** The server's `app/mcp_surface.py` exposes only
-   `list_notes`, `search`, `read`, `backlinks`, `links`, and `list_databases`
+   `list_notes`, `search`, `read`, `backlinks`, `links`, and `list_collections`
    (read-only, scoped). There are no MCP write tools; never invent or claim one.
    Use MCP only for reading/duplicate lookup with the operator's scoped read token.
 3. **Authorized writer only.** A write is allowed only through an operator-approved
