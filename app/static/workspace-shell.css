@@ -1217,6 +1217,7 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
 .command-chip input, .command-chip select { height: 30px; min-width: 0; max-width: 100%; padding: 0 8px; border: 1px solid var(--line-control); border-radius: 8px; background: var(--raised); color: var(--ink); font: inherit; }
 .command-chip input[type=date] { width: 132px; }
 .command-chip input[type=text], .command-chip select { width: 148px; }
+.command-search .command-chip-field input[type=text] { width: 186px; }
 .command-chip-remove { flex: none; min-width: 28px; min-height: 28px; padding: 0; border: 1px solid transparent; border-radius: 999px; color: var(--ink-2); line-height: 1; }
 .command-chip-remove:hover { color: var(--ink); background: var(--hover); }
 .command-search .command-filters select:focus-visible, .command-chip input:focus-visible, .command-chip select:focus-visible, .command-chip-remove:focus-visible { outline: 2px solid var(--out); outline-offset: 1px; }
@@ -1225,6 +1226,26 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
   .command-search .command-filters { padding: 0 12px 8px; }
   .command-chip input[type=date] { width: 122px; }
   .command-chip input[type=text], .command-chip select { width: 140px; }
+  .command-search .command-chip-field input[type=text] { width: 166px; }
+}
+.command-search .command-saved { display: flex; flex-direction: column; gap: 6px; padding: 0 16px 8px; min-width: 0; }
+.command-search .command-saved-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
+.command-search .command-saved-title { font-size: 12px; font-weight: 650; color: var(--ink-2); }
+.command-search .command-saved-create, .command-search .command-saved-rename { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1 1 160px; min-width: 0; }
+.command-search .command-saved-create input, .command-search .command-saved-rename input { flex: 1 1 120px; min-width: 0; max-width: 100%; height: 32px; padding: 0 8px; border: 1px solid var(--line-control); border-radius: 8px; background: var(--raised); color: var(--ink); font: inherit; }
+.command-search .command-saved-create button, .command-search .command-saved-rename button, .command-search .command-saved-actions button { min-height: 30px; padding: 0 8px; font-size: 12px; }
+.command-search .command-saved-list { display: flex; flex-direction: column; gap: 4px; max-height: 104px; overflow-y: auto; overflow-x: hidden; min-width: 0; }
+.command-search .command-saved-item { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; padding: 4px 6px; border: 1px solid var(--line); border-radius: 8px; background: var(--ground); }
+.command-search .command-saved-open { flex: 1 1 120px; min-width: 0; max-width: 100%; padding: 2px 4px; border: 0; background: none; color: var(--ink); text-align: left; }
+.command-search .command-saved-open b { display: block; overflow-wrap: anywhere; }
+.command-search .command-saved-actions { display: inline-flex; flex-wrap: wrap; gap: 4px; min-width: 0; max-width: 100%; }
+.command-search .command-saved-empty, .command-search .command-saved-error { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.command-search .command-saved-empty { color: var(--ink-2); }
+.command-search .command-saved-error { color: var(--danger); }
+.command-search .command-saved button:focus-visible, .command-search .command-saved input:focus-visible { outline: 2px solid var(--out); outline-offset: 1px; }
+@media (max-width: 699px) {
+  .command-search .command-saved { padding: 0 12px 8px; }
+  .command-search .command-saved-list { max-height: 92px; }
 }
 .command-search .quick-page { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 52px; }
 .quick-page b { min-width: 0; overflow-wrap: anywhere; }

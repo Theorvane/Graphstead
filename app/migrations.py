@@ -1367,3 +1367,27 @@ INSERT INTO schema_migrations(version) VALUES (41) ON CONFLICT DO NOTHING;
         from .note_template_migrations import migrate_v44
         migrate_v44(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES (44)')
+    if 45 not in done:
+        from .workspace_migration import POLICY_LOCK
+        c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+        c.execute('''-- Private saved search criteria only; never cached hits, titles or counts.
+CREATE TABLE IF NOT EXISTS saved_searches(
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  id uuid NOT NULL,
+  owner_user_id uuid NOT NULL REFERENCES app_users(id) ON DELETE CASCADE,
+  name text NOT NULL CHECK (char_length(btrim(name)) BETWEEN 1 AND 100),
+  query_text text NOT NULL CHECK (char_length(btrim(query_text)) BETWEEN 1 AND 500),
+  mode text NOT NULL CHECK (mode IN ('keyword','hybrid','semantic')),
+  filters jsonb NOT NULL DEFAULT '{}'::jsonb
+    CHECK (jsonb_typeof(filters)='object' AND octet_length(filters::text)<=4096
+      AND (filters - ARRAY['updated_after','updated_before','source',
+        'parent_id','collection_id']::text[]) = '{}'::jsonb),
+  version integer NOT NULL DEFAULT 1 CHECK (version BETWEEN 1 AND 2147483647),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY(workspace_id,id)
+);
+CREATE INDEX IF NOT EXISTS saved_searches_owner_order
+  ON saved_searches(workspace_id,owner_user_id,updated_at DESC);
+''')
+        c.execute('INSERT INTO schema_migrations(version) VALUES (45)')

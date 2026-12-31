@@ -221,13 +221,14 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
     def test_latest_schema_shape_and_replay(self):
         with self.db() as c:
             versions = [r['version'] for r in c.execute('SELECT version FROM schema_migrations ORDER BY version')]
+            self.assertEqual(versions.count(45), 1)
             self.assertEqual(versions.count(44), 1)
             self.assertEqual(versions.count(43), 1)
             self.assertEqual(versions.count(42), 1)
             self.assertEqual(versions.count(41), 1)
             self.assertEqual(versions.count(40), 1)
             self.assertEqual(versions.count(33), 1)
-            self.assertEqual(versions[-5:], [40, 41, 42, 43, 44])
+            self.assertEqual(versions[-6:], [40, 41, 42, 43, 44, 45])
             self.assertEqual(
                 {r['relname'] for r in c.execute(
                     "SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace "
@@ -289,9 +290,10 @@ class CollectionMigrationSQL(_KnowledgeDatabaseFixture):
             migrate(c)
             migrate(c)
             versions = {r['version'] for r in c.execute('SELECT version FROM schema_migrations')}
-            self.assertTrue({40, 41, 42, 43, 44} <= versions, versions)
+            self.assertTrue({40, 41, 42, 43, 44, 45} <= versions, versions)
             self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=42').fetchone()['n'], 1)
             self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=44').fetchone()['n'], 1)
+            self.assertEqual(c.execute('SELECT count(*) AS n FROM schema_migrations WHERE version=45').fetchone()['n'], 1)
 
     def test_v16_extraction_in_isolated_schema(self):
         schema = 'v16_' + uuid.uuid4().hex[:8]

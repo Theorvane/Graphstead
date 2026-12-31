@@ -1,4 +1,5 @@
 import type { WikiClient, ClientOptions, SessionBindings } from "../../contracts/wiki";
+import { isSavedSearch, isSavedSearchDelete, isSavedSearchList } from "../../contracts/wiki.ts";
 import { AgentRunStreamError, readAgentRun } from "./agent-run-stream.ts";
 
 export class ApiError extends Error {
@@ -9,6 +10,22 @@ export class ApiError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+const savedSearchUnreadableCode = "saved_search_response_unreadable";
+function unreadableSavedSearch() {
+  return new ApiError("Saved search response unreadable", 502, savedSearchUnreadableCode);
+}
+function validSavedSearchPayload(path: string, method: string, payload: unknown) {
+  const suffix = path.slice("/saved-searches".length);
+  if (method === "GET" && suffix === "") return isSavedSearchList(payload);
+  if (method === "POST" && suffix === "") return isSavedSearch(payload);
+  if (method === "PATCH" && /^\/[^/]+$/.test(suffix)) {
+    return isSavedSearch(payload) && payload.id === suffix.slice(1);
+  }
+  if (method === "DELETE" && /^\/[^/]+$/.test(suffix)) {
+    return isSavedSearchDelete(payload, suffix.slice(1));
+  }
+  return false;
 }
 export interface HttpClientDependencies extends SessionBindings {
   fetch: typeof globalThis.fetch;
@@ -97,6 +114,18 @@ export function createHttpClient({
     }
     if (path.startsWith("/search"))
       onSemantic?.(response.headers.get("X-Semantic-Available") !== "false");
+    if (path === "/saved-searches" || path.startsWith("/saved-searches/")) {
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        throw unreadableSavedSearch();
+      }
+      if (!validSavedSearchPayload(path, (init.method || "GET").toUpperCase(), payload)) {
+        throw unreadableSavedSearch();
+      }
+      return payload as never;
+    }
     if (response.status === 204 || response.status === 205) return undefined;
     // Meeting mutations may have committed even
     // when a 2xx receipt is truncated. Let callers handle uncertainty.
