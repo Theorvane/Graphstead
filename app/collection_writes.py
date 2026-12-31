@@ -71,6 +71,22 @@ def _copy_cover(c, scope, wid, value, *, extra_note_id=None):
     return value
 
 
+def _validate_incoming_views(raw_views, local_props, canonical_props, lang):
+    """Validate incoming views against the resulting canonical workspace catalog."""
+    try:
+        return rules.validate_views(raw_views, canonical_props, lang)
+    except ValueError as exc:
+        if str(exc) != 'Unknown select option':
+            raise
+        # Preserve request-local validation errors when the request schema itself
+        # excludes the value; only canonical catalog conflicts map to the 409.
+        try:
+            rules.validate_views(raw_views, local_props, lang)
+        except ValueError:
+            raise exc from None
+        raise HTTPException(409, 'option_remap_required') from None
+
+
 def _collection_response(c, scope, rec, lang='ko'):
     canonical = property_store.canonical_properties(
         c, str(rec['workspace_id']), rec['properties'] if isinstance(rec['properties'], list) else [])
@@ -112,8 +128,10 @@ def create_collection(scope, body, lang=None):
     fallback_kind = tpl['default_view_kind']
     stored_views = []
     default_view_id = None
-    if 'views' in payload:
-        stored_views = rules.validate_views(payload.get('views'), properties, lang)
+    has_views = 'views' in payload
+    raw_views = payload.get('views') if has_views else None
+    if has_views:
+        stored_views = rules.validate_views(raw_views, properties, lang)
         if stored_views:
             if 'default_view_id' in payload and payload.get('default_view_id') is not None:
                 candidate = payload.get('default_view_id')
@@ -175,6 +193,13 @@ def create_collection(scope, body, lang=None):
             'vals': vals,
         })
 
+    def _canonical_views(c, *, lock):
+        if not has_views:
+            return None
+        canonical_props = property_store.canonical_write_properties(
+            c, wid, properties, lock=lock)
+        return _validate_incoming_views(raw_views, properties, canonical_props, lang)
+
     def _preflight(c):
         scope.authenticate(c)
         scope.can_create(c)
@@ -184,14 +209,17 @@ def create_collection(scope, body, lang=None):
             if isinstance(prop, dict) and isinstance(prop.get('id'), str):
                 if not property_store.definition_exists(c, wid, prop['id']):
                     property_store.assert_fresh_property_allowed(c, wid, prop['id'])
+        if has_views:
+            _canonical_views(c, lock=False)
 
     def _insert_collection(c):
+        insert_views = stored_views if not has_views else _canonical_views(c, lock=True)
         rec = c.execute(
             """INSERT INTO collections(id,workspace_id,name,icon,description,properties,
                                        fallback_view_kind,views,default_view_id,created_by)
                VALUES(%s,%s,%s,%s,%s,%s::jsonb,%s,%s::jsonb,%s,%s) RETURNING *""",
             (did, wid, name, icon, description, json.dumps(properties, ensure_ascii=False),
-             fallback_kind, json.dumps(stored_views, ensure_ascii=False), default_view_id,
+             fallback_kind, json.dumps(insert_views, ensure_ascii=False), default_view_id,
              scope.principal.user_id),
         ).fetchone()
         property_store.sync_property_definitions(c, wid, properties, collection_id=did)
@@ -261,7 +289,8 @@ def _plan_collection_update(c, cid, wid, cur, body, lang, *, lock, writable_note
     if 'properties' in body:
         next_props = rules.validate_properties(body['properties'])
         property_store.validate_catalog_option_order_color(c, wid, next_props, lock=lock)
-        property_store.property_definition_compat(c, wid, next_props, lock=lock)
+        canonical_props = property_store.canonical_write_properties(
+            c, wid, next_props, lock=lock)
         transition = property_store.prepare_schema_transition(
             c, cid, wid, old_props, next_props, body.get('option_remaps'), lock=lock,
             writable_note_ids=writable_note_ids,
@@ -270,13 +299,14 @@ def _plan_collection_update(c, cid, wid, cur, body, lang, *, lock, writable_note
         if 'option_remaps' in body:
             raise ValueError('option_remaps requires properties')
         next_props = old_props
+        canonical_props = old_props
         transition = {'removed_ids': [], 'option_maps': {}, 'rewrite_rows': [], 'rewrite_notes': []}
     stored = cur.get('views') if isinstance(cur.get('views'), list) else []
     if stored:
         if 'properties' in body and 'views' not in body:
             try:
                 rewritten = rules.rewrite_views_for_schema(
-                    stored, old_props, next_props, transition['option_maps'])
+                    stored, old_props, canonical_props, transition['option_maps'])
             except ValueError as exc:
                 code = str(exc)
                 if code in ('view_dependency', 'option_remap_required'):
@@ -288,8 +318,14 @@ def _plan_collection_update(c, cid, wid, cur, body, lang, *, lock, writable_note
         rewritten = []
     try:
         views, default_view_id, fallback_kind = rules.resolve_views_for_write(
-            cur, body, next_props, rewritten, lang)
-    except ValueError:
+            cur, body, canonical_props, rewritten, lang)
+    except ValueError as exc:
+        if 'views' in body and str(exc) == 'Unknown select option':
+            try:
+                rules.validate_views(body.get('views'), next_props, lang)
+            except ValueError:
+                raise exc from None
+            raise HTTPException(409, 'option_remap_required') from None
         raise
     return {
         'name': next_name,

@@ -827,37 +827,9 @@ class CoverCommands:
 
     # ---- reporting events -------------------------------------------
     def _provider_cooling_down(self, provider):
-        providers = self.providers
-        check = getattr(providers, 'is_cooling_down', None)
-        if callable(check):
-            try:
-                if check(provider):
-                    return True
-            except Exception:
-                pass
-        remaining = getattr(providers, 'cooldown_remaining', None)
-        if callable(remaining):
-            try:
-                value = remaining(provider)
-            except Exception:
-                return False
-            return (not isinstance(value, bool) and isinstance(value, (int, float))
-                    and value > 0)
-        http = getattr(providers, 'http', None)
-        check = getattr(http, 'cooldown_remaining', None)
-        if callable(check):
-            try:
-                value = check(provider)
-            except Exception:
-                return False
-            return (not isinstance(value, bool) and isinstance(value, (int, float))
-                    and value > 0)
-        return False
-
-    @staticmethod
-    def _is_local_cooldown_error(error):
-        return (getattr(error, 'code', None) == 'rate_limited'
-                and bool(getattr(error, 'local_cooldown', False)))
+        remaining = self.providers.cooldown_remaining(provider)
+        return (not isinstance(remaining, bool) and isinstance(remaining, (int, float))
+                and remaining > 0)
 
     def deliver_events(self, events):
         """Best-effort server-side Unsplash reporting after a committed binding."""
@@ -887,6 +859,7 @@ class CoverCommands:
             if not claimed:
                 continue
             claimed_attempts = int(claimed['attempts'])
+            claimed_updated = claimed['updated']
             try:
                 self.providers.report_download(event['source_id'], user_key='system')
             except Exception as error:
@@ -894,7 +867,7 @@ class CoverCommands:
                     is_rate_limited = getattr(error, 'code', None) == 'rate_limited'
                     if is_rate_limited:
                         deferred_providers.add(provider)
-                    if self._is_local_cooldown_error(error):
+                    if is_rate_limited and bool(getattr(error, 'local_cooldown', False)):
                         # Race with a newly triggered pre-send local cooldown:
                         # release the reserved attempt while preserving the fence.
                         with self._db() as c:
@@ -902,8 +875,9 @@ class CoverCommands:
                                 """UPDATE cover_reporting_events
                                           SET attempts=GREATEST(0, attempts - 1),
                                               updated=clock_timestamp()
-                                    WHERE id=%s AND status='pending' AND attempts=%s""",
-                                (event_id, claimed_attempts),
+                                    WHERE id=%s AND status='pending' AND attempts=%s
+                                      AND updated=%s""",
+                                (event_id, claimed_attempts, claimed_updated),
                             )
                     else:
                         next_status = ('failed' if claimed_attempts >= REPORTING_MAX_ATTEMPTS
@@ -912,8 +886,9 @@ class CoverCommands:
                             c.execute(
                                 """UPDATE cover_reporting_events
                                           SET status=%s, updated=clock_timestamp()
-                                    WHERE id=%s AND status='pending' AND attempts=%s""",
-                                (next_status, event_id, claimed_attempts),
+                                    WHERE id=%s AND status='pending' AND attempts=%s
+                                      AND updated=%s""",
+                                (next_status, event_id, claimed_attempts, claimed_updated),
                             )
                 except Exception:
                     pass
@@ -924,8 +899,9 @@ class CoverCommands:
                         """UPDATE cover_reporting_events
                                   SET status='delivered', delivered=clock_timestamp(),
                                       updated=clock_timestamp()
-                            WHERE id=%s AND status='pending' AND attempts=%s""",
-                        (event_id, claimed_attempts),
+                            WHERE id=%s AND status='pending' AND attempts=%s
+                              AND updated=%s""",
+                        (event_id, claimed_attempts, claimed_updated),
                     )
             except Exception:
                 pass

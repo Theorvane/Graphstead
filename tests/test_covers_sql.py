@@ -1732,6 +1732,102 @@ class CoverAssetSQLTests(DatabaseSQLFixture):
         self.assertEqual((queued['status'], int(queued['attempts']), queued['delivered']),
                          ('pending', 0, None))
 
+    def test_reporting_claim_fences_delivery_failure_and_refund_by_updated(self):
+        for index, outcome in enumerate(('ok', 'fail', 'local')):
+            with self.subTest(outcome=outcome):
+                class BlockingCooldownHttp:
+                    def __init__(self):
+                        self.lock = threading.Lock()
+                        self.calls = 0
+                        self.entered = threading.Event()
+                        self.release = threading.Event()
+
+                    def cooldown_remaining(self, provider):
+                        return 0.0
+
+                    def request(self, **kw):
+                        with self.lock:
+                            idx = self.calls
+                            self.calls += 1
+                        if idx == 0:
+                            self.entered.set()
+                            if not self.release.wait(timeout=10):
+                                raise CoverHttpError('transport')
+                            if outcome == 'ok':
+                                return HttpResponse(
+                                    200, (('content-type', 'application/json'),),
+                                    b'{}', 'application/json')
+                            if outcome == 'fail':
+                                raise CoverHttpError('transport')
+                            raise CoverHttpError(
+                                'rate_limited', retry_after=600, local_cooldown=True)
+                        # Attempt 2 hits a pre-send local cooldown race.
+                        raise CoverHttpError(
+                            'rate_limited', retry_after=600, local_cooldown=True)
+
+                http = BlockingCooldownHttp()
+                providers = CoverProviders(
+                    settings=ProviderSettings(
+                        unsplash_key='unsplash-sql-canary-SECRET-stale-fence',
+                        unsplash_self_hosting_approved=True),
+                    http=http,
+                )
+                source_id = f'staleFencePhoto{index}'
+                event_id = self.seed_reporting_event(0, 0, source_id)
+                event = {'id': event_id, 'provider': 'unsplash', 'source_id': source_id}
+                errors = []
+
+                def run_stale():
+                    try:
+                        cover_commands.CoverCommands(
+                            providers=providers, clock=self.clock,
+                        ).deliver_events([event])
+                    except Exception as error:
+                        errors.append(error)
+
+                stale = threading.Thread(target=run_stale)
+                stale.start()
+                self.assertTrue(http.entered.wait(timeout=5))
+                with self.db() as c:
+                    first = c.execute(
+                        'SELECT status, attempts, updated FROM cover_reporting_events WHERE id=%s',
+                        (event_id,),
+                    ).fetchone()
+                    self.assertEqual((first['status'], int(first['attempts'])), ('pending', 1))
+                    c.execute(
+                        """UPDATE cover_reporting_events
+                                  SET updated=clock_timestamp()-interval '5 minutes'
+                            WHERE id=%s""",
+                        (event_id,),
+                    )
+                cover_commands.CoverCommands(
+                    providers=providers, clock=self.clock,
+                ).deliver_events([event])
+                with self.db() as c:
+                    refunded = c.execute(
+                        'SELECT status, attempts, updated, delivered FROM cover_reporting_events WHERE id=%s',
+                        (event_id,),
+                    ).fetchone()
+                self.assertEqual(refunded['status'], 'pending')
+                self.assertEqual(int(refunded['attempts']), 1)
+                self.assertIsNone(refunded['delivered'])
+                self.assertNotEqual(refunded['updated'], first['updated'])
+                refunded_updated = refunded['updated']
+                http.release.set()
+                stale.join(timeout=10)
+                self.assertFalse(stale.is_alive())
+                self.assertEqual(errors, [])
+                with self.db() as c:
+                    final = c.execute(
+                        'SELECT status, attempts, updated, delivered FROM cover_reporting_events WHERE id=%s',
+                        (event_id,),
+                    ).fetchone()
+                self.assertEqual(
+                    (final['status'], int(final['attempts']), final['updated'], final['delivered']),
+                    ('pending', 1, refunded_updated, None),
+                )
+                self.assertEqual(http.calls, 2)
+
 
 if __name__ == '__main__':
     unittest.main()
