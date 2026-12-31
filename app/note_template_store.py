@@ -765,13 +765,3 @@ def lock_apply_inputs(c, scope, template_id, parent_id):
             (wid, parent_id),
         ).fetchone()
     return row
-
-
-def record_receipt(c, scope, request_id, fingerprint_bytes, result_id, result_rev):
-    """Write one request receipt row inside a transaction already holding the lock."""
-    wid = str(scope.principal.workspace_id)
-    uid = str(scope.principal.user_id)
-    request_id = rules.canonical_uuid(request_id)
-    if not isinstance(fingerprint_bytes, (bytes, bytearray)) or len(fingerprint_bytes) != 32:
-        raise HTTPException(400, 'template_invalid')
-    _insert_receipt(c, wid, uid, request_id, bytes(fingerprint_bytes), result_id, result_rev)

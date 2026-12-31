@@ -5,6 +5,7 @@ import math
 
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
+from starlette.concurrency import run_in_threadpool
 
 from . import note_template_store as template_store
 from .application import note_template_commands as commands
@@ -135,12 +136,6 @@ def _invoke(fn):
         raise error from None
 
 
-def _read_snapshot(fn):
-    with db() as c:
-        c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-        return fn(c)
-
-
 def _conflict_error(code):
     if code == 'template_parent_unavailable':
         return HTTPException(404, 'template_parent_unavailable')
@@ -179,145 +174,164 @@ def register_note_templates_api(app, current, write_guard):
         scope = row['scope']
         body = await _read_json(request)
 
-        def parse_command():
-            command = commands.parse_create_shape(body)
-            command['fingerprint'] = commands.fingerprint(
-                'POST', '/api/note-templates', '', body,
-            )
-            return command
-        command = _invoke(parse_command)
+        def mutate():
+            def parse_command():
+                command = commands.parse_create_shape(body)
+                command['fingerprint'] = commands.fingerprint(
+                    'POST', '/api/note-templates', '', body,
+                )
+                return command
+            command = _invoke(parse_command)
 
-        def run():
-            with mutation(scope, False) as c:
-                return template_store.write_template(c, scope, 'create', command)
+            def run():
+                with mutation(scope, False) as c:
+                    return template_store.write_template(c, scope, 'create', command)
 
-        receipt = _invoke(run)
+            return _invoke(run)
+
+        receipt = await run_in_threadpool(mutate)
         return JSONResponse(status_code=201, content=receipt)
 
     @app.put('/api/note-templates/{template_id}')
     async def update_note_template(template_id: str, request: Request, row=Depends(write_guard)):
         scope = row['scope']
-        tid = _template_id(template_id)
         body = await _read_json(request)
-        path = f'/api/note-templates/{tid}'
 
-        def parse_command():
-            command = commands.parse_update_shape(body)
-            command['template_id'] = tid
-            command['fingerprint'] = commands.fingerprint('PUT', path, tid, body)
-            return command
-        command = _invoke(parse_command)
+        def mutate():
+            tid = _template_id(template_id)
+            path = f'/api/note-templates/{tid}'
 
-        def run():
-            with mutation(scope, False) as c:
-                return template_store.write_template(c, scope, 'update', command)
+            def parse_command():
+                command = commands.parse_update_shape(body)
+                command['template_id'] = tid
+                command['fingerprint'] = commands.fingerprint('PUT', path, tid, body)
+                return command
+            command = _invoke(parse_command)
 
-        receipt = _invoke(run)
+            def run():
+                with mutation(scope, False) as c:
+                    return template_store.write_template(c, scope, 'update', command)
+
+            return _invoke(run)
+
+        receipt = await run_in_threadpool(mutate)
         return JSONResponse(status_code=200, content=receipt)
 
     @app.delete('/api/note-templates/{template_id}')
     async def delete_note_template(template_id: str, request: Request, row=Depends(write_guard)):
         scope = row['scope']
-        tid = _template_id(template_id)
         body = await _read_json(request)
-        path = f'/api/note-templates/{tid}'
 
-        def parse_command():
-            command = commands.parse_delete(body)
-            command['template_id'] = tid
-            command['fingerprint'] = commands.fingerprint('DELETE', path, tid, body)
-            return command
-        command = _invoke(parse_command)
+        def mutate():
+            tid = _template_id(template_id)
+            path = f'/api/note-templates/{tid}'
 
-        def run():
-            with mutation(scope, False) as c:
-                return template_store.write_template(c, scope, 'delete', command)
+            def parse_command():
+                command = commands.parse_delete(body)
+                command['template_id'] = tid
+                command['fingerprint'] = commands.fingerprint('DELETE', path, tid, body)
+                return command
+            command = _invoke(parse_command)
 
-        receipt = _invoke(run)
+            def run():
+                with mutation(scope, False) as c:
+                    return template_store.write_template(c, scope, 'delete', command)
+
+            return _invoke(run)
+
+        receipt = await run_in_threadpool(mutate)
         return JSONResponse(status_code=200, content=receipt)
 
     @app.post('/api/note-templates/{template_id}/duplicate')
     async def duplicate_note_template(template_id: str, request: Request, row=Depends(write_guard)):
         scope = row['scope']
-        tid = _template_id(template_id)
         body = await _read_json(request)
-        path = f'/api/note-templates/{tid}/duplicate'
 
-        def parse_command():
-            command = commands.parse_duplicate(body)
-            command['template_id'] = tid
-            command['fingerprint'] = commands.fingerprint('POST', path, tid, body)
-            return command
-        command = _invoke(parse_command)
+        def mutate():
+            tid = _template_id(template_id)
+            path = f'/api/note-templates/{tid}/duplicate'
 
-        def run():
-            with mutation(scope, False) as c:
-                return template_store.write_template(c, scope, 'duplicate', command)
+            def parse_command():
+                command = commands.parse_duplicate(body)
+                command['template_id'] = tid
+                command['fingerprint'] = commands.fingerprint('POST', path, tid, body)
+                return command
+            command = _invoke(parse_command)
 
-        receipt = _invoke(run)
+            def run():
+                with mutation(scope, False) as c:
+                    return template_store.write_template(c, scope, 'duplicate', command)
+
+            return _invoke(run)
+
+        receipt = await run_in_threadpool(mutate)
         return JSONResponse(status_code=201, content=receipt)
 
     @app.post('/api/note-templates/{template_id}/apply')
     async def apply_note_template(template_id: str, request: Request, row=Depends(write_guard)):
         scope = row['scope']
-        tid = _template_id(template_id)
         body = await _read_json(request)
-        path = f'/api/note-templates/{tid}/apply'
 
-        def parse_command():
-            command = commands.parse_apply(body)
-            command['template_id'] = tid
-            command['fingerprint'] = commands.fingerprint('POST', path, tid, body)
-            return command
+        def mutate():
+            tid = _template_id(template_id)
+            path = f'/api/note-templates/{tid}/apply'
 
-        command = _invoke(parse_command)
-        instant = datetime.now(timezone.utc)
+            def parse_command():
+                command = commands.parse_apply(body)
+                command['template_id'] = tid
+                command['fingerprint'] = commands.fingerprint('POST', path, tid, body)
+                return command
 
-        def preflight():
-            with db() as c:
-                c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-                return template_store.plan_apply(c, scope, command, instant, lock=False)
+            command = _invoke(parse_command)
+            instant = datetime.now(timezone.utc)
 
-        pre = _invoke(preflight)
-        if pre.get('replay') is not None:
-            return JSONResponse(status_code=201, content=pre['replay'])
-        note_id = pre['note_id']
-        uploads = []
-        commit_attempted = False
-        try:
-            try:
-                _client, key = upload_note_object(note_id, 1, pre['body'], ledger=uploads)
-            except Exception:
-                cleanup_note_objects(uploads)
-                raise HTTPException(503, 'template_unavailable') from None
-            command['note_id'] = note_id
-            replay = None
-            result = None
-
-            def locked_commit():
-                nonlocal replay, result, commit_attempted
+            def preflight():
                 with db() as c:
-                    c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
-                    locked = template_store.plan_apply(c, scope, command, instant, lock=True)
-                    if locked.get('replay') is not None:
-                        replay = locked['replay']
-                        return
-                    conflict = template_store.compare_apply_plans(pre, locked)
-                    if conflict:
-                        raise _conflict_error(conflict)
-                    result = template_store.commit_apply(c, scope, locked, note_id, key)
-                    # Set immediately before leaving the transaction: an
-                    # uncertain COMMIT must preserve the uploaded object.
-                    commit_attempted = True
+                    c.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
+                    return template_store.plan_apply(c, scope, command, instant, lock=False)
 
-            _invoke(locked_commit)
-            if replay is not None:
-                cleanup_note_objects(uploads)
-                return JSONResponse(status_code=201, content=replay)
-            return JSONResponse(status_code=201, content=result)
-        except BaseException:
-            if commit_attempted:
-                log_ambiguous_commit('policy_lock_template_apply')
-            else:
-                cleanup_note_objects(uploads)
-            raise
+            pre = _invoke(preflight)
+            if pre.get('replay') is not None:
+                return 201, pre['replay']
+            note_id = pre['note_id']
+            uploads = []
+            commit_attempted = False
+            try:
+                try:
+                    _client, key = upload_note_object(note_id, 1, pre['body'], ledger=uploads)
+                except Exception:
+                    raise HTTPException(503, 'template_unavailable') from None
+                command['note_id'] = note_id
+                replay = None
+                result = None
+
+                def locked_commit():
+                    nonlocal replay, result, commit_attempted
+                    with db() as c:
+                        c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+                        locked = template_store.plan_apply(c, scope, command, instant, lock=True)
+                        if locked.get('replay') is not None:
+                            replay = locked['replay']
+                            return
+                        conflict = template_store.compare_apply_plans(pre, locked)
+                        if conflict:
+                            raise _conflict_error(conflict)
+                        result = template_store.commit_apply(c, scope, locked, note_id, key)
+                        # Set immediately before leaving the transaction: an
+                        # uncertain COMMIT must preserve the uploaded object.
+                        commit_attempted = True
+
+                _invoke(locked_commit)
+                if replay is not None:
+                    cleanup_note_objects(uploads)
+                    return 201, replay
+                return 201, result
+            except BaseException:
+                if commit_attempted:
+                    log_ambiguous_commit('policy_lock_template_apply')
+                else:
+                    cleanup_note_objects(uploads)
+                raise
+
+        status_code, content = await run_in_threadpool(mutate)
+        return JSONResponse(status_code=status_code, content=content)

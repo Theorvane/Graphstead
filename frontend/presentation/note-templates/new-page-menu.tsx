@@ -30,14 +30,6 @@ export interface QuickApplyResult {
   requestId?: string;
 }
 
-export interface TemplateApplyOutcome {
-  ok: boolean;
-  cancelled?: boolean;
-  error?: unknown;
-  ambiguous?: boolean;
-  requestId?: string;
-}
-
 export function NewPageMenu({
   client,
   workspaceKey,

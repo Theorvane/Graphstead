@@ -503,6 +503,11 @@ def _template_guard_fields(definitions, raw_fields):
     return fields
 
 
+def _template_guard_definitions(definitions, fields):
+    snapshot = template_store._definition_snapshot(definitions, fields["properties"].keys())
+    return json.loads(_json_dump(snapshot))
+
+
 def _template_collections(c, wid, fields):
     return template_store._resolve_collections(c, wid, fields["collection_ids"])
 
@@ -1365,6 +1370,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
                 'source_snapshot': before,
                 'fields': json.loads(_json_dump(fields)),
                 'collections': json.loads(_json_dump(collections)),
+                'definitions': _template_guard_definitions(definitions, fields),
             }
             return {'preview': preview, 'guard': guard, 'source_ids': []}
 
@@ -1389,6 +1395,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
                 'source_snapshot': source_snapshot,
                 'fields': json.loads(_json_dump(fields)),
                 'collections': json.loads(_json_dump(collections)),
+                'definitions': _template_guard_definitions(definitions, fields),
             }
             return {'preview': preview, 'guard': guard, 'source_ids': [source_note_id]}
 
@@ -1406,6 +1413,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             'template_id': new_entity_id,
             'fields': json.loads(_json_dump(fields)),
             'collections': json.loads(_json_dump(collections)),
+            'definitions': _template_guard_definitions(definitions, fields),
         }
         return {'preview': preview, 'guard': guard, 'source_ids': []}
 
@@ -1451,6 +1459,7 @@ def prepare_action(c, scope, kind: str, args: dict, new_entity_id) -> dict:
             'before': before,
             'fields': json.loads(_json_dump(fields)),
             'collections': json.loads(_json_dump(collections)),
+            'definitions': _template_guard_definitions(definitions, fields),
         }
         return {'preview': preview, 'guard': guard, 'source_ids': []}
 

@@ -461,23 +461,3 @@ def page_from_template(fields, *, title, timezone, instant, definitions):
         'cover': cover,
         'properties': properties,
     }
-
-
-def apply_plan_snapshot(plan: dict) -> dict:
-    """Comparable subset of a plan across the upload window."""
-    return {
-        'template_id': plan.get('template_id'),
-        'template_rev': plan.get('template_rev'),
-        'template_fields': plan.get('template_fields'),
-        'definitions': plan.get('definitions'),
-        'collections': plan.get('collections'),
-        'parent_id': plan.get('parent_id'),
-        'parent_path': plan.get('parent_path'),
-        'title_input': plan.get('title_input'),
-        'timezone': plan.get('timezone'),
-        'rendered_title': plan.get('rendered_title'),
-        'body': plan.get('body'),
-        'icon': plan.get('icon'),
-        'cover': plan.get('cover'),
-        'properties': plan.get('properties'),
-    }

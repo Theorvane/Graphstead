@@ -2,10 +2,13 @@
 import asyncio
 import contextlib
 import json
+import threading
+import time
 import unittest
 import uuid
 from unittest.mock import patch
 
+import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
@@ -311,6 +314,207 @@ class NoteTemplatesApiUnit(unittest.TestCase):
             })
             self.assertEqual((replay.status_code, replay.json()), (201, {'note_id': nid, 'rev': 1}))
             upload.assert_not_called()
+
+    def test_apply_upload_does_not_block_event_loop(self):
+        app = FastAPI()
+        scope = type('Scope', (), {
+            'principal': type('P', (), {'workspace_id': str(uuid.uuid4())})(),
+        })()
+        api.register_note_templates_api(
+            app,
+            lambda: {'scope': scope},
+            lambda: {'scope': scope},
+        )
+        tid = str(uuid.uuid4())
+        nid = str(uuid.uuid4())
+
+        class FakeConn:
+            def execute(self, *args, **kwargs):
+                return None
+
+        fake_conn = FakeConn()
+
+        @contextlib.contextmanager
+        def fake_db():
+            yield fake_conn
+
+        plan = {'note_id': nid, 'body': 'body', 'replay': None}
+
+        def fake_plan(c, _scope, command, instant, *, lock=False):
+            if lock:
+                return {**plan, 'note_id': command['note_id']}
+            return plan
+
+        upload_started = threading.Event()
+        upload_finished = threading.Event()
+        upload_finished_at = []
+
+        def slow_upload(*args, **kwargs):
+            upload_started.set()
+            time.sleep(0.12)
+            upload_finished_at.append(time.monotonic())
+            upload_finished.set()
+            return (object(), 'notes/x')
+
+        async def scenario():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+                task = asyncio.create_task(client.post(
+                    f'/api/note-templates/{tid}/apply',
+                    json={'expected_rev': 1, 'request_id': str(uuid.uuid4())},
+                ))
+
+                async def wait_started():
+                    while not upload_started.is_set():
+                        if task.done():
+                            res = await task
+                            self.fail(f'apply finished before upload: {res.status_code} {res.text}')
+                        await asyncio.sleep(0.002)
+
+                try:
+                    await asyncio.wait_for(wait_started(), timeout=1.0)
+                    before = time.monotonic()
+                    await asyncio.sleep(0.01)
+                    elapsed = time.monotonic() - before
+                    self.assertFalse(upload_finished.is_set())
+                    self.assertLess(elapsed, 0.06)
+                    res = await asyncio.wait_for(task, timeout=1.0)
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
+            return res
+
+        with patch.object(api, 'db', fake_db), \
+                patch.object(api, 'upload_note_object', side_effect=slow_upload), \
+                patch.object(api, 'cleanup_note_objects'), \
+                patch.object(store, 'plan_apply', side_effect=fake_plan), \
+                patch.object(store, 'compare_apply_plans', return_value=None), \
+                patch.object(store, 'commit_apply', return_value={'note_id': nid, 'rev': 1}):
+            res = asyncio.run(scenario())
+        self.assertEqual((res.status_code, res.json()), (201, {'note_id': nid, 'rev': 1}))
+        self.assertTrue(upload_finished.is_set())
+        self.assertGreaterEqual(len(upload_finished_at), 1)
+
+    def test_template_write_lock_does_not_block_event_loop_response(self):
+        app = FastAPI()
+        scope = type('Scope', (), {
+            'principal': type('P', (), {'workspace_id': str(uuid.uuid4())})(),
+        })()
+        api.register_note_templates_api(
+            app,
+            lambda: {'scope': scope},
+            lambda: {'scope': scope},
+        )
+
+        @app.get('/test/async-ping')
+        async def ping():
+            return {'ok': True}
+
+        tid = str(uuid.uuid4())
+        lock_entered = threading.Event()
+        release_lock = threading.Event()
+
+        class FakeConn:
+            def execute(self, *args, **kwargs):
+                return None
+
+        fake_conn = FakeConn()
+
+        @contextlib.contextmanager
+        def fake_mutation(_scope, _admin):
+            lock_entered.set()
+            if not release_lock.wait(timeout=2.0):
+                raise RuntimeError('lock timeout')
+            yield fake_conn
+
+        def fake_write(c, _scope, operation, command):
+            return {'id': tid, 'rev': 1}
+
+        async def scenario():
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+                task = asyncio.create_task(client.post(
+                    '/api/note-templates',
+                    json={'name': 'A', 'request_id': str(uuid.uuid4())},
+                ))
+                try:
+                    async def wait_locked():
+                        while not lock_entered.is_set():
+                            if task.done():
+                                res = await task
+                                self.fail(f'write finished before lock: {res.status_code} {res.text}')
+                            await asyncio.sleep(0.002)
+
+                    await asyncio.wait_for(wait_locked(), timeout=1.0)
+                    started = time.monotonic()
+                    ping_res = await asyncio.wait_for(client.get('/test/async-ping'), timeout=0.5)
+                    elapsed = time.monotonic() - started
+                    self.assertEqual((ping_res.status_code, ping_res.json()), (200, {'ok': True}))
+                    self.assertLess(elapsed, 0.2)
+                    self.assertFalse(task.done())
+                finally:
+                    release_lock.set()
+                    if not task.done():
+                        try:
+                            await asyncio.wait_for(task, timeout=1.0)
+                        except Exception:
+                            pass
+                res = await asyncio.wait_for(task, timeout=1.0)
+            return res
+
+        with patch.object(api, 'mutation', fake_mutation), \
+                patch.object(store, 'write_template', side_effect=fake_write):
+            res = asyncio.run(scenario())
+        self.assertEqual((res.status_code, res.json()), (201, {'id': tid, 'rev': 1}))
+
+    def test_failed_upload_cleans_up_once(self):
+        app = FastAPI()
+        scope = type('Scope', (), {
+            'principal': type('P', (), {'workspace_id': str(uuid.uuid4())})(),
+        })()
+        api.register_note_templates_api(
+            app,
+            lambda: {'scope': scope},
+            lambda: {'scope': scope},
+        )
+        client = TestClient(app)
+        self.addCleanup(client.close)
+        tid = str(uuid.uuid4())
+        nid = str(uuid.uuid4())
+
+        class FakeConn:
+            def execute(self, *args, **kwargs):
+                return None
+
+        fake_conn = FakeConn()
+
+        @contextlib.contextmanager
+        def fake_db():
+            yield fake_conn
+
+        plan = {'note_id': nid, 'body': 'body', 'replay': None}
+
+        def failing_upload(_note_id, _rev, _body, ledger=None):
+            if ledger is not None:
+                ledger.append({'key': 'notes/x'})
+            raise RuntimeError('storage down')
+
+        with patch.object(api, 'db', fake_db), \
+                patch.object(store, 'plan_apply', return_value=plan), \
+                patch.object(api, 'upload_note_object', side_effect=failing_upload) as upload, \
+                patch.object(api, 'cleanup_note_objects') as cleanup:
+            res = client.post(
+                f'/api/note-templates/{tid}/apply',
+                json={'expected_rev': 1, 'request_id': str(uuid.uuid4())},
+            )
+        self.assertEqual((res.status_code, res.json()), (503, {'detail': 'template_unavailable'}))
+        self.assertEqual(upload.call_count, 1)
+        self.assertEqual(cleanup.call_count, 1)
+        self.assertEqual(cleanup.call_args[0][0], [{'key': 'notes/x'}])
 
     def test_registered_paths_and_methods(self):
         app = FastAPI()
