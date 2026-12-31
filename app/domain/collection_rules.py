@@ -856,15 +856,16 @@ def option_set(prop):
     return {o.get('value') for o in (prop.get('options') or []) if isinstance(o, dict) and isinstance(o.get('value'), str)}
 
 
-def _validate_option_value(prop, value, *, max_len=60):
+def _validate_option_value(prop, value, *, max_len=60, check_options=True):
     value = plain_text(value, maximum=max_len, label='option')
-    options = option_set(prop)
-    if options and value not in options:
-        raise ValueError('Unknown select option')
+    if check_options:
+        options = option_set(prop)
+        if options and value not in options:
+            raise ValueError('Unknown select option')
     return value
 
 
-def validate_filter_clause(raw, prop_map):
+def validate_filter_clause(raw, prop_map, *, check_options=True):
     if not isinstance(raw, dict) or set(raw.keys()) - {'field', 'op', 'value'}:
         raise ValueError('Invalid filter clause')
     if 'field' not in raw or 'op' not in raw:
@@ -920,13 +921,14 @@ def validate_filter_clause(raw, prop_map):
         return {'field': ref, 'op': op, 'value': plain_text(value, maximum=MAX_TEXT, label='filter value')}
     if ptype == 'select':
         if op in ('equals', 'not_equals'):
-            return {'field': ref, 'op': op, 'value': _validate_option_value(prop, value)}
+            return {'field': ref, 'op': op, 'value': _validate_option_value(
+                prop, value, check_options=check_options)}
         if op == 'in':
             if not isinstance(value, list) or not 1 <= len(value) <= MAX_OPTIONS:
                 raise ValueError('Invalid select list filter')
             vals = []
             for item in value:
-                val = _validate_option_value(prop, item)
+                val = _validate_option_value(prop, item, check_options=check_options)
                 if val not in vals:
                     vals.append(val)
             return {'field': ref, 'op': op, 'value': vals}
@@ -937,7 +939,7 @@ def validate_filter_clause(raw, prop_map):
                 raise ValueError('Invalid multi_select filter')
             vals = []
             for item in value:
-                val = _validate_option_value(prop, item)
+                val = _validate_option_value(prop, item, check_options=check_options)
                 if val not in vals:
                     vals.append(val)
             return {'field': ref, 'op': op, 'value': vals}
@@ -972,7 +974,7 @@ def validate_filter_clause(raw, prop_map):
     raise ValueError('Unsupported filter property')
 
 
-def validate_filters(raw, prop_map, *, match='and'):
+def validate_filters(raw, prop_map, *, match='and', check_options=True):
     if raw is None:
         return [], 'and'
     if isinstance(raw, dict):
@@ -984,7 +986,8 @@ def validate_filters(raw, prop_map, *, match='and'):
         raise ValueError('Filters must contain at most 12 clauses')
     if match not in ('and', 'or'):
         raise ValueError('Invalid filter match')
-    return [validate_filter_clause(clause, prop_map) for clause in raw], match
+    return [validate_filter_clause(clause, prop_map, check_options=check_options)
+            for clause in raw], match
 
 
 def validate_sorts(raw, prop_map):
@@ -1029,7 +1032,7 @@ def validate_date_property(raw, prop_map, *, required=False):
     return pid
 
 
-def validate_views(views, properties, lang='ko') -> list[dict]:
+def validate_views(views, properties, lang='ko', *, check_options=True) -> list[dict]:
     if not isinstance(views, list) or len(views) > MAX_VIEWS:
         raise ValueError('Views must be a list of at most 20 views')
     prop_map = {p['id']: p for p in properties if isinstance(p, dict) and isinstance(p.get('id'), str)}
@@ -1084,7 +1087,8 @@ def validate_views(views, properties, lang='ko') -> list[dict]:
         raw_filter_match = raw.get('filter_match', 'and')
         if raw_filter_match not in ('and', 'or'):
             raise ValueError('Invalid filter_match')
-        filters, match = validate_filters(raw.get('filters'), prop_map, match=raw_filter_match)
+        filters, match = validate_filters(
+            raw.get('filters'), prop_map, match=raw_filter_match, check_options=check_options)
         sorts = validate_sorts(raw.get('sorts'), prop_map)
         group_by = validate_group_by(raw.get('group_by'), prop_map)
         date_property_id = validate_date_property(raw.get('date_property_id'), prop_map)

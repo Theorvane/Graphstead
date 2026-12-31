@@ -3828,3 +3828,144 @@ class GlobalNotePropertiesRound2Tests(DatabaseSQLFixture):
                     [o['value'] for o in allowed['properties'][0]['options']], ['B'])
                 queried = self.query_collection(did, {'view_id': 'view-good'}, self.viewer)
                 self.assertEqual((queried['matched_count'], queried['items']), (0, []))
+
+    def test_round3_local_subset_views_validate_against_canonical_catalog_both_paths(self):
+        cases = (
+            ('sub_sel_eq', 'select', 'equals', 'B', 'C'),
+            ('sub_sel_ne', 'select', 'not_equals', 'B', 'C'),
+            ('sub_sel_in', 'select', 'in', ['B'], ['C']),
+            ('sub_multi_any', 'multi_select', 'any', ['B'], ['C']),
+            ('sub_multi_all', 'multi_select', 'all', ['B'], ['C']),
+        )
+        for pid, ptype, op, good_value, bad_value in cases:
+            with self.subTest(pid=pid, op=op):
+                self.routes['create_property']({
+                    'id': pid, 'name': 'Options', 'type': ptype,
+                    'options': [
+                        {'value': 'A', 'color': 'gray'},
+                        {'value': 'B', 'color': 'blue'},
+                    ],
+                }, self.owner)
+                props = [{
+                    'id': pid, 'name': 'Options', 'type': ptype,
+                    'options': [{'value': 'A', 'color': 'gray'}],
+                }]
+
+                def view_for(view_id, value, *, op=op, pid=pid):
+                    return [{
+                        'id': view_id, 'name': 'Filter', 'kind': 'table',
+                        'visible_properties': [pid], 'widths': {},
+                        'filters': [{
+                            'field': {'kind': 'property', 'id': pid},
+                            'op': op, 'value': value,
+                        }],
+                        'filter_match': 'and', 'sorts': [], 'group_by': None,
+                        'date_property_id': None,
+                    }]
+
+                def definition_state():
+                    with self.db() as c:
+                        row = c.execute(
+                            'SELECT options, rev FROM property_definitions '
+                            'WHERE workspace_id=%s AND id=%s',
+                            (DEFAULT, pid),
+                        ).fetchone()
+                        count = c.execute(
+                            'SELECT count(*) AS n FROM collections WHERE workspace_id=%s',
+                            (DEFAULT,),
+                        ).fetchone()['n']
+                    return [o['value'] for o in row['options']], int(row['rev']), count
+
+                # Create with a local subset succeeds when the filter uses the
+                # resulting merged canonical option B.
+                created_db = self.create_db(
+                    f'Subset create {pid}', props,
+                    views=view_for('view-good', good_value),
+                    default_view_id='view-good',
+                )
+                self.assertEqual(
+                    [o['value'] for o in created_db['properties'][0]['options']],
+                    ['A', 'B'],
+                )
+                queried = self.query_collection(
+                    created_db['id'], {'view_id': 'view-good'}, self.viewer)
+                self.assertEqual((queried['matched_count'], queried['items']), (0, []))
+
+                # Create rejecting an option outside the canonical catalog.
+                before = definition_state()
+                with self.assertRaises(HTTPException) as create_err:
+                    self.create_db(
+                        f'Subset create reject {pid}', props,
+                        views=view_for('view-bad', bad_value),
+                        default_view_id='view-bad',
+                    )
+                self.assertEqual(
+                    (create_err.exception.status_code, create_err.exception.detail),
+                    (409, 'option_remap_required'),
+                )
+                self.assertEqual(definition_state(), before)
+
+                # Combined schema+view update succeeds using canonical option B.
+                holder = self.create_db(f'Subset holder {pid}', props)
+                baseline = self.db_meta(holder['id'])
+                allowed = self.update_collection(holder['id'], {
+                    'properties': props,
+                    'views': view_for('view-good', good_value),
+                    'default_view_id': 'view-good',
+                    'expected_collection_rev': int(baseline['rev']),
+                }, self.editor)
+                self.assertEqual(int(allowed['rev']), int(baseline['rev']) + 1)
+                self.assertEqual(
+                    [o['value'] for o in allowed['properties'][0]['options']],
+                    ['A', 'B'],
+                )
+                queried_updated = self.query_collection(
+                    holder['id'], {'view_id': 'view-good'}, self.viewer)
+                self.assertEqual(
+                    (queried_updated['matched_count'], queried_updated['items']), (0, []))
+
+                # Combined schema+view update rejects an option outside the
+                # canonical catalog atomically without changing the collection.
+                before_update = self.db_meta(holder['id'])
+                before_update_def = definition_state()
+                with self.assertRaises(HTTPException) as update_err:
+                    self.update_collection(holder['id'], {
+                        'properties': props,
+                        'views': view_for('view-bad', bad_value),
+                        'default_view_id': 'view-bad',
+                        'expected_collection_rev': int(before_update['rev']),
+                    }, self.editor)
+                self.assertEqual(
+                    (update_err.exception.status_code, update_err.exception.detail),
+                    (409, 'option_remap_required'),
+                )
+                after_update = self.db_meta(holder['id'])
+                self.assertEqual(int(after_update['rev']), int(before_update['rev']))
+                self.assertEqual(after_update['views'], before_update['views'])
+                self.assertEqual(after_update['properties'], before_update['properties'])
+                self.assertEqual(after_update['default_view_id'], before_update['default_view_id'])
+                self.assertEqual(definition_state(), before_update_def)
+
+                # Malformed view structure stays a request validation error.
+                malformed = view_for('view-malformed', good_value)
+                malformed[0]['filters'][0]['op'] = 'bogus-op'
+                before_create_count = definition_state()
+                with self.assertRaises(ValueError):
+                    self.create_db(
+                        f'Subset malformed create {pid}', props,
+                        views=malformed, default_view_id='view-malformed',
+                    )
+                self.assertEqual(definition_state(), before_create_count)
+                before_malformed_update = self.db_meta(holder['id'])
+                with self.assertRaises(ValueError):
+                    self.update_collection(holder['id'], {
+                        'properties': props,
+                        'views': malformed,
+                        'default_view_id': 'view-malformed',
+                        'expected_collection_rev': int(before_malformed_update['rev']),
+                    }, self.editor)
+                after_malformed_update = self.db_meta(holder['id'])
+                self.assertEqual(
+                    int(after_malformed_update['rev']),
+                    int(before_malformed_update['rev']),
+                )
