@@ -92,6 +92,88 @@ export interface SearchFilters {
   parent_id?: string;
   collection_id?: string;
 }
+export type SavedSearchMode = "keyword" | "hybrid" | "semantic";
+export const SAVED_SEARCH_MODES: readonly SavedSearchMode[] = ["keyword", "hybrid", "semantic"];
+export const SEARCH_FILTER_KEYS = [
+  "updated_after",
+  "updated_before",
+  "source",
+  "parent_id",
+  "collection_id",
+] as const;
+export interface SavedSearch {
+  id: string;
+  name: string;
+  query_text: string;
+  mode: SavedSearchMode;
+  filters: SearchFilters;
+  version: number;
+  created_at: string;
+  updated_at: string;
+}
+export interface SavedSearchCreate {
+  name: string;
+  query_text: string;
+  mode: SavedSearchMode;
+  filters: SearchFilters;
+}
+export interface SavedSearchUpdate {
+  expected_version: number;
+  name?: string;
+  query_text?: string;
+  mode?: SavedSearchMode;
+  filters?: SearchFilters;
+}
+export interface SavedSearchDelete {
+  id: string;
+  deleted: true;
+}
+const savedSearchFilterKeys: ReadonlySet<string> = new Set(SEARCH_FILTER_KEYS);
+export function unicodeLength(value: string) {
+  return Array.from(value).length;
+}
+export function isSavedSearchFilters(value: unknown): value is SearchFilters {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  return Object.entries(value as Record<string, unknown>).every(
+    ([key, item]) =>
+      savedSearchFilterKeys.has(key) &&
+      typeof item === "string" &&
+      item.trim().length > 0 &&
+      unicodeLength(item) <= 200,
+  );
+}
+export function isSavedSearch(value: unknown): value is SavedSearch {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  return (
+    typeof item.id === "string" &&
+    item.id.length > 0 &&
+    unicodeLength(item.id) <= 64 &&
+    typeof item.name === "string" &&
+    item.name.trim().length > 0 &&
+    unicodeLength(item.name) <= 100 &&
+    typeof item.query_text === "string" &&
+    item.query_text.trim().length > 0 &&
+    unicodeLength(item.query_text) <= 500 &&
+    typeof item.mode === "string" &&
+    (SAVED_SEARCH_MODES as readonly string[]).includes(item.mode) &&
+    isSavedSearchFilters(item.filters) &&
+    Number.isSafeInteger(item.version) &&
+    (item.version as number) >= 1 &&
+    typeof item.created_at === "string" &&
+    item.created_at.length > 0 &&
+    typeof item.updated_at === "string" &&
+    item.updated_at.length > 0
+  );
+}
+export function isSavedSearchList(value: unknown): value is SavedSearch[] {
+  return Array.isArray(value) && value.every(isSavedSearch);
+}
+export function isSavedSearchDelete(value: unknown, id: string): value is SavedSearchDelete {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const item = value as Record<string, unknown>;
+  return item.id === id && item.deleted === true;
+}
 export interface ManualAnnotations {
   rev: number;
   tags: string[];
@@ -962,6 +1044,19 @@ export interface WikiClient {
     options?: ClientOptions & { method?: "GET" },
   ): Promise<SharedNoteSummary[]>;
   (path: "/workspaces", options?: ClientOptions & { method?: "GET" }): Promise<WorkspaceSummary[]>;
+  (path: "/saved-searches", options?: ClientOptions & { method?: "GET" }): Promise<SavedSearch[]>;
+  (
+    path: "/saved-searches",
+    options: ClientOptions & { method: "POST"; body: SavedSearchCreate },
+  ): Promise<SavedSearch>;
+  (
+    path: `/saved-searches/${string}`,
+    options: ClientOptions & { method: "PATCH"; body: SavedSearchUpdate },
+  ): Promise<SavedSearch>;
+  (
+    path: `/saved-searches/${string}`,
+    options: ClientOptions & { method: "DELETE" },
+  ): Promise<SavedSearchDelete>;
   (path: "/status", options?: ClientOptions): Promise<Status>;
   (path: "/organization/settings", options?: ClientOptions): Promise<Policy>;
   (path: "/jev/settings", options?: ClientOptions): Promise<JevPolicy>;
