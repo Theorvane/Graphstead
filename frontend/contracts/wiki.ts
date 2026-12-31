@@ -467,17 +467,29 @@ export type ProposalKind =
   | "add_collection_property"
   | "create_collection_item"
   | "update_collection_item"
-  | "delete_collection_item";
+  | "delete_collection_item"
+  | "create_note_template"
+  | "update_note_template"
+  | "delete_note_template"
+  | "create_page_from_template";
 export interface ProposalAppliedTarget {
   kind: ProposalKind;
   target_id: string;
   collection: { id: string; name: string } | null;
+}
+export interface ProposalCollectionRef {
+  id: string;
+  name: string;
+  rev?: number;
+  content_rev?: number;
 }
 export interface ProposalPreview {
   kind: ProposalKind;
   workspace: { id: string; name: string };
   target_id: string;
   collection: { id: string; name: string } | null;
+  collections?: ProposalCollectionRef[] | null;
+  template?: Record<string, unknown> | null;
   from_path: { id: string; title: string; rev: number }[] | null;
   to_path: { id: string; title: string; rev: number }[] | null;
   expected_rev: number | null;
