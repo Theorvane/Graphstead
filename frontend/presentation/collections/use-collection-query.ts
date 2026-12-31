@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
   Collection,
@@ -60,6 +60,9 @@ export function useCollectionQuery({
   const [queryState, setQueryState] = useState<"loading" | "ready" | "error">("loading");
   const [queryError, setQueryError] = useState("");
   const seqRef = useRef(0);
+  const controllerRef = useRef<AbortController | null>(null);
+  const queryResultRef = useRef<CollectionQueryResponse | null>(queryResult);
+  queryResultRef.current = queryResult;
   const onItemsRef = useRef(onItems);
   onItemsRef.current = onItems;
   const onSnapshotRef = useRef(onCollectionSnapshot);
@@ -103,6 +106,7 @@ export function useCollectionQuery({
   useEffect(() => {
     if (!collectionId || !collection) return;
     const controller = new AbortController();
+    controllerRef.current = controller;
     const seq = ++seqRef.current;
     setResultKey(null);
     setQueryState("loading");
@@ -210,7 +214,10 @@ export function useCollectionQuery({
       setUndatedItems([]);
       setUndatedHasMore(false);
     }
-    return () => controller.abort();
+    return () => {
+      if (controllerRef.current === controller) controllerRef.current = null;
+      controller.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     collectionId,
@@ -233,12 +240,25 @@ export function useCollectionQuery({
     config.nonce,
   ]);
 
+  const invalidateSummaries = useCallback((message?: string) => {
+    seqRef.current += 1;
+    controllerRef.current?.abort();
+    controllerRef.current = null;
+    setResultKey(null);
+    if (message) setQueryError(message);
+    setQueryState((prev) => {
+      if (prev !== "loading") return prev;
+      return queryResultRef.current ? "ready" : "error";
+    });
+  }, []);
+
   const summaries: CollectionQuerySummaries | null =
     resultKey === resultKeyForConfig && queryResult?.summaries ? queryResult.summaries : null;
 
   return {
     queryResult,
     summaries,
+    invalidateSummaries,
     undatedItems,
     undatedHasMore,
     queryState,

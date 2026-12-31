@@ -1,5 +1,5 @@
 /** Localized copy for collection numeric summary controls and the mobile sheet. */
-import type { CollectionSummaryOp, CollectionSummarySelection } from "../../contracts/collections";
+import type { CollectionSummarySelection } from "../../contracts/collections";
 
 export interface CollectionSummaryCopy {
   summaries: string;
@@ -84,15 +84,4 @@ export function summaryOpLabel(
   if (op === "avg") return copy.average;
   if (op === "populated_count") return copy.populatedCount;
   return copy.none;
-}
-
-export const SUMMARY_OP_OPTIONS: readonly CollectionSummarySelection[] = [
-  "none",
-  "sum",
-  "avg",
-  "populated_count",
-];
-
-export function isSummaryOp(value: unknown): value is CollectionSummaryOp {
-  return value === "sum" || value === "avg" || value === "populated_count";
 }

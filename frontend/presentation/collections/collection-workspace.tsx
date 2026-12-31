@@ -166,6 +166,11 @@ export function CollectionWorkspace({
   tRef.current = t;
   const properties = collection.properties;
   const propMap = useMemo(() => new Map(properties.map((p) => [p.id, p])), [properties]);
+  const summaryTriggerRef = useRef<HTMLButtonElement>(null);
+  const invalidateSummaryTotalsRef = useRef<(message?: string) => void>(() => {});
+  const invalidateSummaries = useCallback((message?: string) => {
+    invalidateSummaryTotalsRef.current(message);
+  }, []);
 
   const edits = useItemEdits({
     collectionsClient,
@@ -178,6 +183,7 @@ export function CollectionWorkspace({
     onReloadCollection,
     onRefreshNotes,
     onNotify,
+    onInvalidateSummaries: invalidateSummaries,
   });
 
   const viewDraft = useViewDraft({
@@ -268,7 +274,10 @@ export function CollectionWorkspace({
     if (!activeView?.group_by) return null;
     return boardCandidates.find((p) => p.id === activeView.group_by) ?? null;
   }, [activeKind, activeView?.group_by, boardGroupProp, boardCandidates]);
-  const summarySpecs = useMemo(() => viewSummarySpecs(activeView), [activeView]);
+  const summarySpecs = useMemo(
+    () => viewSummarySpecs(activeView, properties),
+    [activeView, properties],
+  );
   const queryGroupBy =
     activeKind === "board" ? (boardGroupProp?.id ?? null) : (summaryGroupProp?.id ?? null);
   const calendarDateProp = useMemo(() => {
@@ -345,7 +354,10 @@ export function CollectionWorkspace({
   const onQueryConflict = useCallback(
     (message: string) => {
       setHeaderMessage(message);
-      void onReloadCollection().catch(() => null);
+      void onReloadCollection().catch((error: unknown) => {
+        const translated = translateCollectionError(error, (key) => tRef.current(key as never));
+        invalidateSummaryTotalsRef.current(translated);
+      });
     },
     [onReloadCollection],
   );
@@ -358,6 +370,7 @@ export function CollectionWorkspace({
     onConflict: onQueryConflict,
     onApplied: (res) => edits.applyQuerySnapshot(res),
   });
+  invalidateSummaryTotalsRef.current = query.invalidateSummaries;
 
   const reloadCollectionRef = useRef(onReloadCollection);
   reloadCollectionRef.current = onReloadCollection;
@@ -368,7 +381,10 @@ export function CollectionWorkspace({
         .then((fresh) => {
           if (fresh) setQueryNonce((n) => n + 1);
         })
-        .catch(() => {});
+        .catch((error: unknown) => {
+          const message = translateCollectionError(error, (key) => tRef.current(key as never));
+          invalidateSummaryTotalsRef.current(message);
+        });
     };
     const unsubscribe = subscribeWorkspaceSync((msg) => {
       if (msg.sender === edits.senderRef.current) return;
@@ -388,6 +404,7 @@ export function CollectionWorkspace({
   }, [workspaceId, collection.id]);
 
   const queryResult = query.queryResult;
+  const displayedSummaries = searchInput.trim() === searchQ ? query.summaries : null;
   const resultItems = queryResult?.items ?? [];
   const hasCriteria = searchQ.length > 0 || (activeView?.filters.length ?? 0) > 0;
   const canManualReorder =
@@ -832,7 +849,16 @@ export function CollectionWorkspace({
   async function refreshAll() {
     setHeaderMessage(undefined);
     edits.setConflict(null);
-    const fresh = await onReloadCollection().catch(() => null);
+    let failed: unknown = null;
+    const fresh = await onReloadCollection().catch((error: unknown) => {
+      failed = error;
+      return null;
+    });
+    if (failed !== null) {
+      const message = translateCollectionError(failed, (key) => tRef.current(key as never));
+      invalidateSummaryTotalsRef.current(message);
+      return;
+    }
     if (fresh && !viewDraft.dirty) viewDraft.resetView();
     setQueryNonce((n) => n + 1);
   }
@@ -938,6 +964,7 @@ export function CollectionWorkspace({
             lang={lang}
             summaryCount={summarySpecs.length}
             onOpenSummaries={() => setSummarySheetOpen(true)}
+            summaryTriggerRef={summaryTriggerRef}
           />
         )}
       </div>
@@ -1072,7 +1099,7 @@ export function CollectionWorkspace({
             onResize={(propId, width) => viewDraft.setColumnWidth(propId, width)}
             onCreateDocument={() => void createDocument()}
             hasMore={Boolean(queryResult?.has_more)}
-            summaries={query.summaries}
+            summaries={displayedSummaries}
             lang={lang}
             onSummaryChange={(propId, op) => viewDraft.setPropertySummary(propId, op)}
           />
@@ -1093,7 +1120,7 @@ export function CollectionWorkspace({
             onDeleteItem={askDeleteItem}
             onMoveCardToLane={(item, key) => void moveCardToLane(item, key)}
             onQuickAdd={quickAdd}
-            summaries={query.summaries}
+            summaries={displayedSummaries}
             lang={lang}
           />
         )}
@@ -1124,7 +1151,7 @@ export function CollectionWorkspace({
             onDeleteItem={askDeleteItem}
             onMoveDirection={(item, direction) => void moveDirection(item, direction)}
             hasMore={Boolean(queryResult?.has_more)}
-            summaries={query.summaries}
+            summaries={displayedSummaries}
             lang={lang}
             onSummaryChange={(propId, op) => viewDraft.setPropertySummary(propId, op)}
           />
@@ -1217,9 +1244,10 @@ export function CollectionWorkspace({
         lang={lang}
         properties={properties}
         view={activeView}
-        summaries={query.summaries}
+        summaries={displayedSummaries}
         groupProp={summaryGroupProp}
         onSummaryChange={(propId, op) => viewDraft.setPropertySummary(propId, op)}
+        returnFocusRef={summaryTriggerRef}
       />
 
       <CoverPicker

@@ -34,6 +34,7 @@ export function ViewTools({
   lang,
   summaryCount,
   onOpenSummaries,
+  summaryTriggerRef,
 }: {
   properties: CollectionField[];
   view: CollectionView;
@@ -56,6 +57,7 @@ export function ViewTools({
   lang: "ko" | "en";
   summaryCount: number;
   onOpenSummaries: () => void;
+  summaryTriggerRef?: React.RefObject<HTMLButtonElement | null>;
 }) {
   const { t } = useTranslation();
   const copy = summaryCopy(lang);
@@ -144,6 +146,7 @@ export function ViewTools({
           <span className="col-tool-label">{t("collections.properties")}</span>
         </button>
         <button
+          ref={summaryTriggerRef}
           type="button"
           className={"btn ghost col-summary-trigger" + (summaryCount > 0 ? " active" : "")}
           aria-label={copy.summaries}

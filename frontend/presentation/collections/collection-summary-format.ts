@@ -6,11 +6,26 @@ import type {
   CollectionSummarySelection,
   CollectionView,
 } from "../../contracts/collections";
+import type { CollectionField } from "../../contracts/properties";
 import type { CollectionSummaryCopy } from "./collection-summary-copy";
-import { isSummaryOp } from "./collection-summary-copy";
 
 const CANONICAL_DECIMAL_RE = /^-?\d+(?:\.\d+)?$/;
 const MAX_FULL_DISPLAY = 40;
+
+export const SUMMARY_OP_OPTIONS: readonly CollectionSummarySelection[] = [
+  "none",
+  "sum",
+  "avg",
+  "populated_count",
+];
+
+export function isSummaryOp(value: unknown): value is CollectionSummaryOp {
+  return value === "sum" || value === "avg" || value === "populated_count";
+}
+
+function numericPropertyIds(properties: readonly CollectionField[]): Set<string> {
+  return new Set(properties.filter((prop) => prop.type === "number").map((prop) => prop.id));
+}
 
 export interface FormattedSummaryValue {
   display: string;
@@ -55,12 +70,15 @@ export function formatSummaryEntry(
 
 export function viewSummarySpecs(
   view: CollectionView | null | undefined,
+  properties?: readonly CollectionField[],
 ): CollectionSummaryPreference[] {
+  const numeric = properties ? numericPropertyIds(properties) : null;
   const seen = new Set<string>();
   const specs: CollectionSummaryPreference[] = [];
   for (const raw of view?.summaries ?? []) {
     if (!raw || typeof raw.property_id !== "string" || seen.has(raw.property_id)) continue;
     if (!isSummaryOp(raw.op)) continue;
+    if (numeric && !numeric.has(raw.property_id)) continue;
     seen.add(raw.property_id);
     specs.push({ property_id: raw.property_id, op: raw.op });
   }

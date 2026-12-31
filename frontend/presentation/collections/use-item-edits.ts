@@ -69,6 +69,7 @@ export function useItemEdits({
   onReloadCollection,
   onRefreshNotes,
   onNotify,
+  onInvalidateSummaries,
 }: {
   collectionsClient: CollectionsPort;
   workspaceId: string;
@@ -80,6 +81,7 @@ export function useItemEdits({
   onReloadCollection: () => Promise<Collection | null>;
   onRefreshNotes: (origin: { workspaceId: string; clearEpoch: number }) => Promise<void>;
   onNotify: (message: string) => void;
+  onInvalidateSummaries?: (message?: string) => void;
 }) {
   const { t } = useTranslation();
   const tRef = useRef(t);
@@ -88,6 +90,8 @@ export function useItemEdits({
   collectionRef.current = collection;
   const canEditRef = useRef(canEdit);
   canEditRef.current = canEdit;
+  const onInvalidateSummariesRef = useRef(onInvalidateSummaries);
+  onInvalidateSummariesRef.current = onInvalidateSummaries;
 
   const latestRef = useRef<{
     rev: number;
@@ -269,11 +273,14 @@ export function useItemEdits({
         const code = errorCode(error);
         const message = messageFor(error);
         setSaveState({ state: "rejected", message });
+        onInvalidateSummariesRef.current?.();
         if (status === 409 && code !== "collaboration_required" && code !== "restricted_source") {
           const next = { message };
           conflictRef.current = next;
           setConflict(next);
-          void onReloadCollection().catch(() => {});
+          void onReloadCollection().catch(() => {
+            onInvalidateSummariesRef.current?.();
+          });
         }
         return { ok: false, status, message, code };
       }
@@ -296,6 +303,7 @@ export function useItemEdits({
         const message = tRef.current("collections.refreshFailed", {
           message: messageFor(refreshError),
         });
+        onInvalidateSummariesRef.current?.();
         setSaveState({ state: "rejected", message });
         return { ok: true, message };
       }
@@ -736,7 +744,10 @@ export function useItemEdits({
       });
       registerAck(res.item, res.collection_rev, res.content_rev);
       onCollectionRevisions(res.collection_rev, res.content_rev);
-      await onReloadCollection().catch(() => null);
+      await onReloadCollection().catch((error) => {
+        onInvalidateSummariesRef.current?.(messageFor(error));
+        return null;
+      });
       void onRefreshNotes({ workspaceId, clearEpoch }).catch(() => {});
       publishWorkspaceSync(
         { workspaceId, collectionId: collectionRef.current.id, noteId: res.note_id, kind: "item" },
@@ -746,9 +757,12 @@ export function useItemEdits({
     } catch (error) {
       const message = messageFor(error);
       setSaveState({ state: "rejected", message });
+      onInvalidateSummariesRef.current?.();
       if (errorStatus(error) === 409) {
         setConflict({ message });
-        void onReloadCollection().catch(() => {});
+        void onReloadCollection().catch(() => {
+          onInvalidateSummariesRef.current?.();
+        });
       }
       return { ok: false, message };
     }

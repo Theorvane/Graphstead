@@ -8,16 +8,12 @@ import type {
 } from "../../contracts/collections";
 import type { CollectionField } from "../../contracts/properties";
 import { Icon } from "../icon";
-import {
-  summaryCopy,
-  summaryOpLabel,
-  SUMMARY_OP_OPTIONS,
-  isSummaryOp,
-  type CollectionSummaryCopy,
-} from "./collection-summary-copy";
+import { summaryCopy, summaryOpLabel, type CollectionSummaryCopy } from "./collection-summary-copy";
 import {
   findSummaryEntry,
   formatSummaryEntry,
+  isSummaryOp,
+  SUMMARY_OP_OPTIONS,
   summaryOpFor,
   viewSummarySpecs,
 } from "./collection-summary-format";
@@ -121,6 +117,7 @@ export function CollectionSummarySheet({
   summaries,
   groupProp,
   onSummaryChange,
+  returnFocusRef,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -130,10 +127,11 @@ export function CollectionSummarySheet({
   summaries: CollectionQuerySummaries | null;
   groupProp: CollectionField | null;
   onSummaryChange: (propertyId: string, op: CollectionSummarySelection) => void;
+  returnFocusRef?: React.RefObject<HTMLButtonElement | null>;
 }) {
   const copy = summaryCopy(lang);
   const numericProperties = properties.filter((prop) => prop.type === "number");
-  const specs = viewSummarySpecs(view);
+  const specs = viewSummarySpecs(view, properties);
   const groups = summaries?.groups ?? [];
   return (
     <Dialog.Root open={open} onOpenChange={onOpenChange}>
@@ -142,6 +140,11 @@ export function CollectionSummarySheet({
         <Dialog.Content
           className="radix-content dlg col-summary-sheet"
           data-collection-summary-sheet="true"
+          onCloseAutoFocus={(event) => {
+            if (!returnFocusRef?.current) return;
+            event.preventDefault();
+            returnFocusRef.current.focus();
+          }}
         >
           <header className="col-dlg-head">
             <Dialog.Title className="col-dlg-title">{copy.summariesTitle}</Dialog.Title>

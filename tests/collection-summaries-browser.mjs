@@ -296,8 +296,10 @@ function createSummaryFixture(options = {}) {
   const base = createCollectionFixture(options);
   const summaryPrefs = new Map();
   const summaryQueries = [];
+  const workspaceHeaders = new Set();
   const controls = base.controls;
   controls.rejectNextQueryStatus = null;
+  controls.rejectNextCollectionGetStatus = null;
   const overrides = new Map(
     Object.entries({
       "precise:sum": { value: "1000000000000000.01", populated_count: 2 },
@@ -353,6 +355,49 @@ function createSummaryFixture(options = {}) {
       }
     }
   }
+  base.collections.set("beta-col", {
+    id: "beta-col",
+    workspace_id: "w2",
+    name: "Beta roadmap",
+    icon: "i:table",
+    description: "",
+    properties: [{ id: "points", name: "Points", type: "number" }],
+    views: [
+      {
+        id: "beta-table",
+        name: "Table",
+        kind: "table",
+        visible_properties: ["points"],
+        widths: {},
+        filters: [],
+        filter_match: "and",
+        sorts: [],
+        group_by: null,
+        date_property_id: null,
+        summaries: [{ property_id: "points", op: "sum" }],
+      },
+    ],
+    default_view_id: "beta-table",
+    fallback_view_kind: "table",
+    rev: 1,
+    content_rev: 1,
+    created: "2026-01-01T00:00:00Z",
+    updated: "2026-01-01T00:00:00Z",
+    items: [
+      {
+        id: "beta-row",
+        title: "Beta row",
+        icon: "",
+        cover: "",
+        note_id: null,
+        values: { points: 42 },
+        rev: 1,
+        created: "2026-01-01T00:00:00Z",
+        updated: "2026-01-01T00:00:00Z",
+      },
+    ],
+  });
+
   function readable(item) {
     if (!item.note_id) return true;
     const note = base.notes.get(item.note_id);
@@ -460,6 +505,9 @@ function createSummaryFixture(options = {}) {
     const url = new URL(req.url());
     const path = url.pathname;
     const method = req.method();
+    const headers = req.headers();
+    const workspaceHeader = headers["x-workspace-id"] || "w";
+    if (headers["x-workspace-id"]) workspaceHeaders.add(headers["x-workspace-id"]);
     let rawBody = null;
     if (method !== "GET" && method !== "HEAD") {
       try {
@@ -467,6 +515,30 @@ function createSummaryFixture(options = {}) {
       } catch {
         rawBody = null;
       }
+    }
+    if (method === "GET" && path === "/api/workspaces") {
+      const role = base.role || "owner";
+      return route.fulfill({
+        json: [
+          { id: "w", role, name: "Alpha" },
+          { id: "w2", role, name: "Beta" },
+        ],
+      });
+    }
+    if (method === "GET" && path === "/api/notes") {
+      return base.serve({
+        request: () => req,
+        fulfill: async (fulfillOptions) => {
+          let out = fulfillOptions;
+          if ((out.status ?? 200) < 400 && Array.isArray(out.json)) {
+            out = {
+              ...out,
+              json: out.json.filter((note) => note.workspace_id === workspaceHeader),
+            };
+          }
+          return route.fulfill(out);
+        },
+      });
     }
     const queryMatch = /^\/api\/collections\/([^/]+)\/query$/.exec(path);
     if (queryMatch && method === "POST") {
@@ -563,7 +635,16 @@ function createSummaryFixture(options = {}) {
     }
 
     if (collectionMatch && method === "GET") {
+      if (controls.rejectNextCollectionGetStatus) {
+        const failure = controls.rejectNextCollectionGetStatus;
+        controls.rejectNextCollectionGetStatus = null;
+        return route.fulfill({ status: failure.status, json: { detail: failure.detail } });
+      }
       const colId = decodeURIComponent(collectionMatch[1]);
+      const col = base.col(colId);
+      if (col && col.workspace_id !== workspaceHeader) {
+        return route.fulfill({ status: 404, json: { detail: "Collection not found" } });
+      }
       return base.serve({
         request: () => req,
         fulfill: async (fulfillOptions) => {
@@ -585,10 +666,12 @@ function createSummaryFixture(options = {}) {
           let out = fulfillOptions;
           if ((out.status ?? 200) < 400 && Array.isArray(out.json?.collections)) {
             const data = clone(out.json);
-            data.collections = data.collections.map((collection) => ({
-              ...collection,
-              views: enrichViews(collection.views ?? [], collection.id),
-            }));
+            data.collections = data.collections
+              .filter((collection) => collection.workspace_id === workspaceHeader)
+              .map((collection) => ({
+                ...collection,
+                views: enrichViews(collection.views ?? [], collection.id),
+              }));
             out = { ...out, json: data };
           }
           return route.fulfill(out);
@@ -599,7 +682,7 @@ function createSummaryFixture(options = {}) {
     return base.serve(route);
   }
 
-  return { ...base, serve, controls, summaryQueries };
+  return { ...base, serve, controls, summaryQueries, workspaceHeaders };
 }
 
 /* ------------------------------ Browser helpers ---------------------------- */
@@ -888,6 +971,16 @@ try {
         await page.locator(".col-search-toggle").click();
         const search = page.locator(".col-search-input");
         await search.fill("Delta");
+        const immediateDebounceValue = (
+          (await footerValue(page, "points").textContent().catch(() => "")) ?? ""
+        ).trim();
+        assert.notEqual(immediateDebounceValue, "8", "stale total gated during search debounce");
+        await page.waitForTimeout(60);
+        assert.notEqual(
+          ((await footerValue(page, "points").textContent().catch(() => "")) ?? "").trim(),
+          "8",
+          "stale total stays gated during search debounce window",
+        );
         await waitSummary(page, footerValue(page, "points"), "—");
         assert.equal(await footerValue(page, "points").getAttribute("data-summary-empty"), "true");
         assert.equal(await footerValue(page, "points").getAttribute("title"), "No values");
@@ -1090,18 +1183,194 @@ try {
           await page.locator(".col-view-tab").filter({ hasText: "View A" }).click();
           await waitSummary(page, footerValue(page, "points"), "8");
 
-          // Switch workspace while an old c1 query is held; old response must not paint in c2.
+          // Switch to a different workspace while an old c1 query is held; the late c1
+          // response must not paint into the new workspace collection.
           fixture.controls.holdNextQuery = true;
           await page.locator(".col-search-toggle").click();
           await page.locator(".col-search-input").fill("Delta");
           await waitForCondition(() => fixture.heldQueryCount() >= 1, "c1 held before switch");
-          await openCollection(page, "Big table");
+          await page.locator(".ws-trigger").click();
+          await page.locator(".ws-menu .ws-item").filter({ hasText: "Beta" }).click();
+          await waitForCondition(
+            async () =>
+              (await page.locator(".nav-collection-row:visible").filter({ hasText: "Beta roadmap" }).count()) > 0,
+            "Beta workspace collections loaded",
+          );
+          await openCollection(page, "Beta roadmap");
           await page.locator(".col-table").waitFor();
+          await waitSummary(page, footerValue(page, "points"), "42");
+          assert.equal(
+            ((await page.locator(".ws-trigger-name").textContent()) ?? "").trim(),
+            "Beta",
+            "actual workspace switcher moved to Beta",
+          );
+          assert.ok(fixture.workspaceHeaders.has("w2"), "workspace-scoped requests used Beta");
           fixture.releaseHeldQueries();
-          await new Promise((resolve) => setTimeout(resolve, 220));
-          assert.equal(await page.locator(".col-summary-value").count(), 0);
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          await waitSummary(page, footerValue(page, "points"), "42");
+          assert.equal(await page.locator(".col-stale-notice").count(), 0);
         },
       );
+    },
+  );
+
+  await scenario(
+    "metadata 403 clears footer and open summary sheet totals until fresh query",
+    async () => {
+      await withPage(browser, {}, async ({ page, fixture }) => {
+        await openRoadmapTable(page);
+        await chooseFooterOp(page, "points", "sum");
+        await waitSummary(page, footerValue(page, "points"), "8");
+        await page.locator(".col-summary-trigger").click();
+        await page.locator(".col-summary-sheet").waitFor();
+        await waitSummary(page, sheetValue(page, "points"), "8");
+        fixture.controls.rejectNextCollectionGetStatus = { status: 403, detail: "Forbidden" };
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await waitForCondition(
+          async () => {
+            const footerText = (
+              (await footerValue(page, "points").textContent().catch(() => "")) ?? ""
+            ).trim();
+            const sheetText = (
+              (await sheetValue(page, "points").textContent().catch(() => "")) ?? ""
+            ).trim();
+            return footerText !== "8" && sheetText !== "8";
+          },
+          "metadata 403 cleared footer and sheet totals",
+        );
+        assert.equal(await page.locator(".col-summary-row .col-summary-exact").count(), 0);
+        assert.equal(await page.locator(".col-summary-sheet .col-summary-exact").count(), 0);
+        await page.locator(".col-stale-notice").waitFor();
+        await page.getByRole("button", { name: "Close summaries", exact: true }).click();
+        await page.locator(".col-summary-sheet").waitFor({ state: "hidden" });
+        await page.locator(".col-stale-notice .btn").click();
+        await waitSummary(page, footerValue(page, "points"), "8");
+        await page.locator(".col-summary-trigger").click();
+        await page.locator(".col-summary-sheet").waitFor();
+        await waitSummary(page, sheetValue(page, "points"), "8");
+      });
+    },
+  );
+
+  await scenario(
+    "late query success after metadata 403 is ignored",
+    async () => {
+      await withPage(browser, {}, async ({ page, fixture }) => {
+        await openRoadmapTable(page);
+        await chooseFooterOp(page, "points", "sum");
+        await waitSummary(page, footerValue(page, "points"), "8");
+        await page.locator(".col-summary-trigger").click();
+        await page.locator(".col-summary-sheet").waitFor();
+        await waitSummary(page, sheetValue(page, "points"), "8");
+        fixture.controls.holdNextQuery = true;
+        await sheetSelect(page, "points").selectOption("avg");
+        await waitForCondition(() => fixture.heldQueryCount() >= 1, "average query held");
+        fixture.controls.rejectNextCollectionGetStatus = { status: 403, detail: "Forbidden" };
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await page.locator(".col-stale-notice").waitFor();
+        fixture.releaseHeldQueries();
+        await new Promise((resolve) => setTimeout(resolve, 260));
+        assert.equal(await page.locator(".col-summary-row .col-summary-exact").count(), 0);
+        assert.equal(await page.locator(".col-summary-sheet .col-summary-exact").count(), 0);
+        const footerText = (
+          (await footerValue(page, "points").textContent().catch(() => "")) ?? ""
+        ).trim();
+        const sheetText = (
+          (await sheetValue(page, "points").textContent().catch(() => "")) ?? ""
+        ).trim();
+        assert.notEqual(footerText, "2.666666666666666666666666666666667");
+        assert.notEqual(sheetText, "2.666666666666666666666666666666667");
+        assert.notEqual(footerText, "8");
+        assert.notEqual(sheetText, "8");
+      });
+    },
+  );
+
+  await scenario(
+    "rejected item edit hides totals until a fresh authorized query succeeds",
+    async () => {
+      await withPage(browser, {}, async ({ page, fixture }) => {
+        await openRoadmapTable(page);
+        await chooseFooterOp(page, "points", "sum");
+        await waitSummary(page, footerValue(page, "points"), "8");
+        fixture.controls.failNextItemPut = { status: 403, detail: "Forbidden" };
+        const cell = page
+          .locator(".col-table tbody tr")
+          .filter({ hasText: "Review" })
+          .locator('.col-cell[data-prop="points"] input');
+        await cell.fill("7");
+        await cell.press("Enter");
+        await waitForCondition(
+          async () =>
+            ((await footerValue(page, "points").textContent().catch(() => "")) ?? "").trim() !== "8",
+          "rejected item edit hides stale total",
+        );
+        assert.equal(await page.locator(".col-summary-row .col-summary-exact").count(), 0);
+        await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+        await waitSummary(page, footerValue(page, "points"), "8");
+      });
+    },
+  );
+
+  await scenario(
+    "dirty view reconciles deleted or retyped numeric property summaries without losing other edits",
+    async () => {
+      for (const variant of ["retyped", "omitted"]) {
+        await withPage(browser, {}, async ({ page, fixture }) => {
+          await openRoadmapTable(page);
+          await page.getByRole("button", { name: "Sort", exact: true }).click();
+          await page.getByRole("button", { name: "Add sort", exact: true }).click();
+          await page.keyboard.press("Escape");
+          await page.locator(".col-sorts-builder").waitFor({ state: "hidden" });
+          await page.locator(".col-view-dirty-note").waitFor();
+          await chooseFooterOp(page, "points", "sum");
+          await waitSummary(page, footerValue(page, "points"), "8");
+          const c1 = fixture.col("c1");
+          if (variant === "retyped") {
+            const prop = c1.properties.find((entry) => entry.id === "points");
+            prop.type = "text";
+            const def = fixture.globalProps.get("points");
+            def.type = "text";
+            delete def.options;
+          } else {
+            c1.properties = c1.properties.filter((entry) => entry.id !== "points");
+            fixture.globalProps.delete("points");
+          }
+          c1.rev += 1;
+          c1.content_rev += 1;
+          const before = fixture.summaryQueries.length;
+          await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+          await waitForCondition(
+            () =>
+              fixture.summaryQueries
+                .slice(before)
+                .some((query) => query.id === "c1" && !query.body.summaries),
+            `${variant}: refreshed query sent without stale summaries`,
+          );
+          await page.waitForTimeout(120);
+          assert.equal(
+            await page.locator(".col-stale-notice").count(),
+            0,
+            `${variant}: no repeated 400 retry notice`,
+          );
+          assert.equal(
+            fixture.summaryQueries
+              .slice(before)
+              .some((query) =>
+                query.body.summaries?.some((spec) => spec.property_id === "points"),
+              ),
+            false,
+            `${variant}: stale points summary never requested`,
+          );
+          assert.equal(await footerSelect(page, "points").count(), 0);
+          assert.equal(await page.locator(".col-view-dirty-note").count(), 1);
+          await page.getByRole("button", { name: "Sort", exact: true }).click();
+          assert.ok(
+            (await page.locator(".col-sort-row").count()) >= 1,
+            `${variant}: unrelated dirty sort preserved`,
+          );
+        });
+      }
     },
   );
 
@@ -1223,12 +1492,17 @@ try {
   await scenario(
     "desktop and mobile light/dark EN/KO summary footer and sheet matrix have no overflow",
     async () => {
-      const cases = [
-        { width: 1440, height: 900, lang: "en", theme: "light" },
-        { width: 1440, height: 900, lang: "ko", theme: "dark" },
-        { width: 390, height: 844, lang: "en", theme: "light" },
-        { width: 390, height: 844, lang: "ko", theme: "dark" },
-      ];
+      const cases = [];
+      for (const [width, height] of [
+        [1440, 900],
+        [390, 844],
+      ]) {
+        for (const lang of ["en", "ko"]) {
+          for (const theme of ["light", "dark"]) {
+            cases.push({ width, height, lang, theme });
+          }
+        }
+      }
       for (const matrix of cases) {
         await withPage(
           browser,
@@ -1260,7 +1534,25 @@ try {
                 `${label} summary trigger`,
               );
             }
-            await trigger.click();
+            // Keyboard open -> Tab inside -> Escape must restore focus to the toolbar opener.
+            await trigger.focus();
+            await page.keyboard.press("Enter");
+            await page.locator(".col-summary-sheet").waitFor();
+            await page.keyboard.press("Tab");
+            await page.keyboard.press("Escape");
+            await page.locator(".col-summary-sheet").waitFor({ state: "hidden" });
+            await waitForCondition(
+              () =>
+                page.evaluate(() =>
+                  document.activeElement?.classList.contains("col-summary-trigger"),
+                ),
+              `${label}: Escape restored focus to Summaries trigger`,
+            );
+            assert.equal(
+              await page.evaluate(() => document.activeElement?.getAttribute("aria-label")),
+              copy.summaries,
+            );
+            await page.keyboard.press("Enter");
             await page.locator(".col-summary-sheet").waitFor();
             assert.match(
               (await page.locator(".col-summary-sheet [data-summary-scope='filtered']").first().textContent()) ?? "",
@@ -1298,6 +1590,13 @@ try {
             await page.getByRole("button", { name: copy.close, exact: true }).click();
             await page.locator(".col-summary-sheet").waitFor({ state: "hidden" });
             assert.equal(await page.locator(".col-summary-sheet").count(), 0);
+            await waitForCondition(
+              () =>
+                page.evaluate(() =>
+                  document.activeElement?.classList.contains("col-summary-trigger"),
+                ),
+              `${label}: close restored focus to Summaries trigger`,
+            );
           },
         );
       }

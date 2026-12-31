@@ -80,7 +80,7 @@ export function BoardView({
 }) {
   const { t } = useTranslation();
   const copy = summaryCopy(lang);
-  const summarySpecs = viewSummarySpecs(view);
+  const summarySpecs = viewSummarySpecs(view, collection.properties);
   const [dragOver, setDragOver] = useState<string | null>(null);
 
   const columns = useMemo<BoardColumn[]>(() => {
