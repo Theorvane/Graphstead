@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -105,4 +106,132 @@ test("known presentation error codes translate cleanly through errorMessage", ()
     errorMessage(thrown, (key) => (key === "errors.citationAnchorTooLong" ? ko.errors.citationAnchorTooLong : "")),
     ko.errors.citationAnchorTooLong,
   );
+});
+
+test("global property and collection view copy is complete in both locales", () => {
+  const noteKeys = [
+    "loading",
+    "noAccess",
+    "conflictHeading",
+    "conflictNotice",
+    "serverValue",
+    "localValue",
+    "useServerValue",
+    "applyMyChanges",
+    "saveError",
+    "invalidValue",
+    "invalidOption",
+    "maxMulti",
+    "unknownOption",
+    "invalidDate",
+    "invalidText",
+    "freeformPlaceholder",
+    "removeValue",
+    "addValue",
+    "addPropertyDescription",
+    "addPropertyModeLabel",
+    "idSuggestion",
+    "invalidId",
+    "idInUseReuse",
+    "idInUseConflict",
+    "idInUseRefetched",
+    "reuseExisting",
+    "duplicateOption",
+    "optionsLabel",
+    "loadMoreCollections",
+  ];
+  for (const key of noteKeys) {
+    assert.ok(en.noteProperties[key]?.trim(), `en.noteProperties.${key}`);
+    assert.ok(ko.noteProperties[key]?.trim(), `ko.noteProperties.${key}`);
+    assert.ok(en.noteProperties[key].includes("{{") === ko.noteProperties[key].includes("{{"));
+  }
+  const collectionKeys = [
+    "removeFromCollection",
+    "confirmDetachItem",
+    "deleteStandaloneItem",
+    "confirmDeleteStandalone",
+    "linkDocumentsLoading",
+    "linkDocumentsLoadMore",
+    "linkDocumentsSelected",
+    "linkDocumentsLimit",
+    "linkDocumentsLoadFailed",
+    "globalProperties",
+    "globalPropertiesHint",
+    "addGlobalProperty",
+    "optionValueInvalid",
+    "propertyNameInvalid",
+    "confirmDelete",
+    "newDocument",
+    "addStandaloneItem",
+    "documentCount",
+    "itemCount",
+    "mixedCount",
+  ];
+  for (const key of collectionKeys) {
+    assert.ok(en.collections[key]?.trim(), `en.collections.${key}`);
+    assert.ok(ko.collections[key]?.trim(), `ko.collections.${key}`);
+  }
+  for (const key of [
+    "optionLimitExceeded",
+    "collaborationRequired",
+    "restrictedSource",
+    "propertyIdInUse",
+    "optionRemapRequired",
+    "optionCatalogMismatch",
+    "propertiesChanged",
+    "definitionChanged",
+    "collectionChanged",
+    "contentChanged",
+    "itemChanged",
+    "noteChanged",
+  ]) {
+    assert.ok(en.collections.errors[key]?.trim(), `en.collections.errors.${key}`);
+    assert.ok(ko.collections.errors[key]?.trim(), `ko.collections.errors.${key}`);
+  }
+  assert.notEqual(en.collections.removeFromCollection, en.collections.deleteStandaloneItem);
+  assert.notEqual(ko.collections.removeFromCollection, ko.collections.deleteStandaloneItem);
+  assert.match(en.collections.confirmDelete, /Linked documents and workspace properties will remain/);
+  assert.match(ko.collections.confirmDelete, /전역 속성은 유지/);
+  assert.match(en.collections.confirmDelete, /Standalone items will be permanently deleted/);
+  assert.match(en.collections.linkDocumentsLimit, /\{\{max\}\}/);
+  assert.match(ko.noteProperties.maxMulti, /\{\{max\}\}/);
+  const flatKo = flatten(ko);
+  for (const [key, value] of Object.entries(flatKo)) {
+    assert.equal(value.includes("데이터베이스"), false, `ko.${key} still uses legacy database terminology`);
+  }
+  const flatEn = flatten(en);
+  for (const [key, value] of Object.entries(flatEn)) {
+    assert.equal(/\bdatabases?\b/i.test(value), false, `en.${key} still uses legacy database terminology`);
+  }
+});
+
+test("agent linked-page proposal warnings and stale proposals are mapped in both locales", () => {
+  for (const key of [
+    "warningLinkedDocumentUnchanged",
+    "warningCreatesLinkedDocument",
+    "warningUpdatesLinkedDocument",
+    "warningRemovesFromCollection",
+    "warningPermanentItemDelete",
+    "proposalWarningUnknown",
+    "stale",
+  ]) {
+    assert.ok(en.agent[key]?.trim(), `en.agent.${key}`);
+    assert.ok(ko.agent[key]?.trim(), `ko.agent.${key}`);
+  }
+  assert.notEqual(en.agent.warningCreatesLinkedDocument, en.agent.warningUpdatesLinkedDocument);
+  assert.notEqual(ko.agent.warningCreatesLinkedDocument, ko.agent.warningUpdatesLinkedDocument);
+  const panel = readFileSync(
+    resolve(root, "frontend/presentation/agent-panel.tsx"),
+    "utf8",
+  );
+  for (const pair of [
+    ['creates_linked_document: "agent.warningCreatesLinkedDocument"'],
+    ['updates_linked_document: "agent.warningUpdatesLinkedDocument"'],
+    ['linked_document_unchanged: "agent.warningLinkedDocumentUnchanged"'],
+    ['removes_from_collection: "agent.warningRemovesFromCollection"'],
+    ['permanent_item_delete: "agent.warningPermanentItemDelete"'],
+  ]) {
+    assert.ok(panel.includes(pair[0]), `agent-panel warning map ${pair[0]}`);
+  }
+  assert.ok(panel.includes('message === "proposal_stale"'), "proposal_stale maps to stale error");
 });

@@ -20,7 +20,12 @@ from . import plugins_api
 from . import agent_actions
 from . import agent_api
 from . import chat_outbox
-from . import databases_api
+from . import collections_api
+from . import properties_api
+from . import covers_api
+from . import cover_store
+from .application import cover_commands
+from .domain import cover_rules
 from . import embedding_api
 from .infra import embedding_provider as provider
 from .llm.security import SecurityError
@@ -68,27 +73,52 @@ awareness_runtime=create_awareness_runtime()
 OWNER_HASH=owner_setup.environment_hash()
 
 def digest(token): return hashlib.sha256(token.encode()).hexdigest()
-def current(request:Request):
+def _session_row(request:Request, workspace_override=None):
     token=request.cookies.get('__Host-wiki','')
     with db() as c:
         row=c.execute('SELECT s.*, u.username, u.display_name FROM sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token=%s AND s.expires>now() AND NOT u.disabled',(digest(token),)).fetchone()
         if not row: raise HTTPException(401,'Login required')
         header_wid=request.headers.get('x-workspace-id')
-        if request.url.path == '/api/export' and request.query_params.get('workspace'):
-            header_wid = request.query_params['workspace']
-        if header_wid:
-            wid=workspace(header_wid)
+        if workspace_override is not None:
+            # Media path workspace is a selector only; reject conflicting headers.
+            try:
+                path_wid=workspace(workspace_override)
+            except (ValueError, TypeError):
+                raise HTTPException(400,'cover_unavailable')
+            if str(path_wid)!=str(workspace_override):
+                raise HTTPException(400,'cover_unavailable')
+            if header_wid:
+                try:
+                    header_canonical=workspace(header_wid)
+                except (ValueError, TypeError):
+                    raise HTTPException(400,'cover_unavailable')
+                if header_canonical!=path_wid:
+                    raise HTTPException(400,'cover_unavailable')
+            wid=path_wid
         else:
-            mem=c.execute('''SELECT workspace_id FROM workspace_members WHERE user_id=%s
-              ORDER BY (workspace_id=%s) DESC, (role='owner') DESC, workspace_id LIMIT 1''',
-              (row['user_id'],DEFAULT)).fetchone()
-            wid=str(mem['workspace_id']) if mem else DEFAULT
+            if request.url.path == '/api/export' and request.query_params.get('workspace'):
+                header_wid = request.query_params['workspace']
+            if header_wid:
+                wid=workspace(header_wid)
+            else:
+                mem=c.execute('''SELECT workspace_id FROM workspace_members WHERE user_id=%s
+                  ORDER BY (workspace_id=%s) DESC, (role='owner') DESC, workspace_id LIMIT 1''',
+                  (row['user_id'],DEFAULT)).fetchone()
+                wid=str(mem['workspace_id']) if mem else DEFAULT
         role_row=c.execute('SELECT role FROM workspace_members WHERE workspace_id=%s AND user_id=%s',(wid,row['user_id'])).fetchone()
     row['workspace_id']=wid
     row['role']=role_row['role'] if role_row else None
     row['scope']=AccessScope(Principal(str(row['user_id']),wid),state=request.scope.setdefault('state',{}))
     request.state.auth_session=row['token']
     return row
+
+
+def current(request:Request):
+    return _session_row(request)
+
+
+def session_for_workspace(request:Request,workspace_override):
+    return _session_row(request,workspace_override)
 def write_guard(request:Request,session=Depends(current)):
     if request.headers.get('origin')!=ORIGIN or not secrets.compare_digest(request.headers.get('x-csrf',''),session['csrf']):
         raise HTTPException(403,'CSRF validation failed')
@@ -140,6 +170,11 @@ async def invalid_request(request,error):
     is_embedding_path = request.url.path == '/api/settings/embedding'
     is_awareness_path = request.url.path == '/api/settings/awareness'
     is_voice_path = voice_route(request)
+    is_cover_path = request.url.path.startswith('/api/covers/') or (
+        request.url.path.startswith('/api/public/share/') and '/cover/' in request.url.path
+    )
+    if is_cover_path:
+        return JSONResponse({'detail':'cover_unavailable'},400)
     is_meeting_path = meeting_route(request)
     if credential_route(request) or is_agent_path or is_embedding_path or is_awareness_path or is_voice_path or is_meeting_path:
         detail = (
@@ -160,7 +195,10 @@ async def bad_value(r,e):
         r.url.path in ('/api/agent/settings','/api/agent/test','/api/agent/models','/api/agent/selection','/api/agent/run','/api/agent/desktop-oauth')
         or r.url.path.startswith('/api/agent/sessions')
     )
-    safe_msg = 'Invalid authentication request' if credential_route(r) else (
+    is_cover_path = r.url.path.startswith('/api/covers/') or (
+        r.url.path.startswith('/api/public/share/') and '/cover/' in r.url.path
+    )
+    safe_msg = 'cover_unavailable' if is_cover_path else 'Invalid authentication request' if credential_route(r) else (
         'Invalid meeting request' if meeting_route(r) else (
             'Invalid voice request' if voice_route(r) else (
                 'Invalid embedding settings request' if r.url.path == '/api/settings/embedding' else (
@@ -300,20 +338,57 @@ def delete(nid:str,body:dict,row=Depends(write_guard)):
 
 @app.put('/api/notes/{nid}/meta')
 def update_note_meta(nid:str,body:dict,row=Depends(write_guard)):
+    if not isinstance(body,dict): raise ValueError('Invalid cover')
     scope=row['scope']
     icon=body.get('icon')
-    cover=body.get('cover')
+    raw_cover=body.get('cover')
     if icon is not None and (not isinstance(icon,str) or '\x00' in icon or len(icon)>16):
         raise ValueError('Invalid icon')
-    if cover is not None and (not isinstance(cover,str) or '\x00' in cover or len(cover)>64):
-        raise ValueError('Invalid cover')
+    cover_requested = raw_cover is not None
+    new_cover = ''
+    if cover_requested:
+        new_cover = cover_rules.strict_cover(raw_cover)
+    expected_present = 'expected_cover' in body
+    expected_cover = None
+    if expected_present:
+        expected_cover = cover_rules.legacy_cover_value(body.get('expected_cover'))
+    draft_nonce = body.get('draft_nonce') if 'draft_nonce' in body else None
+    if draft_nonce is not None:
+        if not isinstance(draft_nonce,str) or len(draft_nonce)!=36:
+            raise ValueError('Invalid cover')
+        try:
+            parsed_nonce=uuid.UUID(draft_nonce)
+        except ValueError:
+            raise ValueError('Invalid cover') from None
+        if str(parsed_nonce)!=draft_nonce:
+            raise ValueError('Invalid cover')
+    events=[]
     with mutation(scope,False) as c:
         nid=scope.require(nid,'write',c)
-        cur=c.execute('SELECT icon,cover FROM notes WHERE id=%s AND NOT deleted',(nid,)).fetchone()
+        cur=c.execute('SELECT icon,cover,workspace_id FROM notes WHERE id=%s AND NOT deleted FOR UPDATE',(nid,)).fetchone()
         if not cur: raise LookupError('Note not found')
+        if expected_present and (cur['cover'] or '') != expected_cover:
+            raise HTTPException(409,'cover_changed')
         next_icon=cur['icon'] if icon is None else icon
-        next_cover=cur['cover'] if cover is None else cover
+        if cover_requested:
+            if cover_rules.is_cover_handle(new_cover):
+                if draft_nonce is not None and (cur['cover'] or '')!='':
+                    raise HTTPException(409,'cover_changed')
+                bound,event=cover_store.promote_cover(
+                    c,scope,workspace_id=str(cur['workspace_id']),
+                    target_kind='note',target_id=nid,collection_id=None,
+                    value=new_cover,draft_nonce=draft_nonce,
+                    current_cover=(cur['cover'] or ''),
+                )
+                if event: events.append(event)
+                next_cover=bound
+            else:
+                next_cover=new_cover
+                cover_store.touch_release(c,str(cur['workspace_id']),cur['cover'] or '')
+        else:
+            next_cover=cur['cover']
         c.execute('UPDATE notes SET icon=%s,cover=%s WHERE id=%s',(next_icon,next_cover,nid))
+    cover_commands.deliver_events_safely(events)
     return {'id':nid,'icon':next_icon,'cover':next_cover}
 
 @app.post('/api/notes/{nid}/duplicate')
@@ -363,8 +438,12 @@ def duplicate_note(nid:str,body:dict,row=Depends(write_guard)):
                         continue
                 else:
                     raise HTTPException(409,'Could not choose a unique copy title')
+                copied_cover=live_source['cover'] or ''
+                if cover_rules.is_cover_handle(copied_cover):
+                    cover_store.verify_copyable(
+                        c,scope,str(live_source['workspace_id']),copied_cover,extra_note_id=nid)
                 c.execute('UPDATE notes SET icon=%s,cover=%s,restricted=%s WHERE id=%s',
-                          (live_source['icon'],live_source['cover'],live_source['restricted'],new_id))
+                          (live_source['icon'],copied_cover,live_source['restricted'],new_id))
                 c.execute("""INSERT INTO note_grants(note_id,subject_kind,subject_id)
                              SELECT %s,subject_kind,subject_id FROM note_grants WHERE note_id=%s""",(new_id,nid))
                 commit_attempted=True
@@ -945,7 +1024,9 @@ agent_api.register_agent_api(app,current,write_guard)
 agent_actions.register_agent_actions(app,current,write_guard)
 from . import chat_api
 chat_api.register_chat_api(app,current,write_guard)
-databases_api.register_databases_api(app,current,write_guard)
+collections_api.register_collections_api(app,current,write_guard)
+properties_api.register_properties_api(app,current,write_guard)
+covers_api.register_covers_api(app,current,write_guard,workspace_current=session_for_workspace)
 embedding_api.register_embedding_api(app,current,write_guard)
 voice_api.register_voice_api(app,current,write_guard)
 meetings_api.register_meetings_api(app,current,write_guard)

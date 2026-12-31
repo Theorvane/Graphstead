@@ -13,7 +13,7 @@ const output=process.env.GRAPHSTEAD_FOCUSED_REPORT_DIR||'test-results/m3-focused
 const report={head:execFileSync('git',['rev-parse','HEAD'],{encoding:'utf8'}).trim(),checks:[],cases:[],instrumentation:'Stale-query case delays a genuine server search response; no replacement status/body; not timing-neutral',authLogins:0,providerCalls:0,canonicalGetRetryCount:0};
 const check=(name,value)=>{assert.ok(value,name);report.checks.push(name);};
 async function bounded(promise,label){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error(label)),15000)})]);}finally{clearTimeout(timer);}}
-let databaseIds=[];
+let collectionIds=[];
 let cookie='',csrf='',authenticated=false,browser,proxyProcess,noteId,lastContext,lastPage;
 function isAuthorizedReadRetry(text){
  try{const parsed=JSON.parse(text);return parsed!==null&&typeof parsed==='object'&&!Array.isArray(parsed)&&Object.getPrototypeOf(parsed)===Object.prototype&&Object.hasOwn(parsed,'detail')&&parsed.detail==='Access changed; retry request';}catch{return false;}
@@ -53,7 +53,7 @@ try{
  check('derived artifacts remain default off',(await api('GET','/knowledge/artifacts',undefined,404)).detail==='Not found');
  for(const action of ['preview','confirm'])check('adoption '+action+' remains unavailable',(await api('POST','/knowledge/adoptions/'+action,{},404)).detail==='Adoption unavailable');
  const marker='M3FocusedNeedle'+randomBytes(6).toString('hex');
- for(const name of ['Synthetic order A','Synthetic order B'])databaseIds.push((await api('POST','/databases',{name,template:'blank'})).id);
+ for(const name of ['Synthetic order A','Synthetic order B'])collectionIds.push((await api('POST','/collections',{name,template:'blank'})).id);
  noteId=(await api('POST','/notes',{title:'Synthetic focused source',body:'\ufeff# Focused source\r\n\r\n'+marker+' Cafe\u0301 日本語 한국어.\r\n'})).id;
  proxyProcess=fork(root+'/tests/editor-proxy.mjs',[process.env.GRAPHSTEAD_ACCEPTANCE_RECEIPT],{stdio:['ignore','ignore','pipe','ipc']});const [ready]=await once(proxyProcess,'message');const proxy=ready.url;
  const {chromium}=await import(process.env.GRAPHSTEAD_PLAYWRIGHT_MODULE);browser=await chromium.launch({headless:true,executablePath:process.env.GRAPHSTEAD_CHROMIUM});
@@ -67,13 +67,13 @@ try{
   check('selected locale/theme/renderer',await page.evaluate(({locale,theme,continuous})=>document.documentElement.lang===locale&&document.documentElement.dataset.theme===theme&&document.querySelector('#blocks').classList.contains('notion-canvas')===continuous,{locale,theme,continuous}));
   if(locale==='en'&&!continuous){
    let releaseA,receivedA,finishedA;const gateA=new Promise(r=>releaseA=r),readyA=new Promise(r=>receivedA=r),doneA=new Promise(r=>finishedA=r);
-   const patternA='**/api/databases/'+databaseIds[0]+'?*';
+   const patternA='**/api/collections/'+collectionIds[0]+'?*';
    const slowA=async route=>{try{const response=await route.fetch();receivedA(response.status());await gateA;await route.fulfill({response});}finally{finishedA();}};
    await page.route(patternA,slowA);
-   await page.locator('#side .pinned-page').filter({hasText:'Synthetic order A'}).click();check('database A uses genuine successful response',await bounded(readyA,'database A response')===200);
-   await page.locator('#side .pinned-page').filter({hasText:'Synthetic order B'}).click();await page.waitForFunction(()=>document.querySelector('.db-title-input')?.value==='Synthetic order B');
+   await page.locator('#side .nav-collection-row').filter({hasText:'Synthetic order A'}).click();check('collection A uses genuine successful response',await bounded(readyA,'collection A response')===200);
+   await page.locator('#side .nav-collection-row').filter({hasText:'Synthetic order B'}).click();await page.waitForFunction(()=>document.querySelector('.col-name-input')?.value==='Synthetic order B');
    releaseA();await bounded(doneA,'database A delayed completion');await page.unroute(patternA,slowA);await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-   check('older database navigation cannot overwrite newer database',await page.locator('.db-title-input').inputValue()==='Synthetic order B');
+   check('older collection navigation cannot overwrite newer collection',await page.locator('.col-name-input').inputValue()==='Synthetic order B');
    await page.goto(proxy+'/?note='+noteId);await page.locator('#blocks').waitFor();
   }
   const before=await api('GET','/notes/'+noteId),projected=before.body.replace(/\r\n?/g,'\n')+'\n\nSaved '+locale+' '+continuous;

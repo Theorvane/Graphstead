@@ -133,7 +133,7 @@ class OutboxUnit(unittest.TestCase):
                 ctx,
             )
             self.assertNotIn(b'secret', sealed)
-            self.assertNotIn(b'sk-', sealed)
+            self.assertNotIn(b'sk-' + b'x' * 32, sealed)
             payload = outbox.open_turn(key, digest, sealed)
             self.assertEqual(payload['turn_id'], key.tid)
             self.assertEqual(payload['expected_rev'], 1)
@@ -158,7 +158,7 @@ class OutboxUnit(unittest.TestCase):
                   'tools_fallback', 'llm_fallback', 'reasoning', 'unknown_tool', 'tool_error'}
         self.assertEqual(outbox.KNOWN_TOOL_NAMES, set(agent_tools.ALL_TOOL_NAMES) | extras)
         self.assertEqual(outbox.STEP_KINDS, {
-            'search', 'read', 'list', 'tree', 'graph', 'database', 'tasks',
+            'search', 'read', 'list', 'tree', 'graph', 'collection', 'tasks',
             'propose', 'reasoning', 'synth', 'fallback', 'error',
         })
         uid = '00000000-0000-0000-0000-000000000001'

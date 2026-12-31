@@ -118,7 +118,7 @@ async function proposalCheck(width, ko) {
     "/status": { jobs: [], indexed: 0, total: 0 },
     "/organization/settings": { enabled: false },
     "/setup/status": { enabled: false },
-    "/databases": [],
+    "/collections": { collections: [], has_more: false, next_offset: null },
     "/agent/settings": { enabled: true, provider_id: "p1", config_id: "cfg", base_url: "https://fixture.invalid", model: "one", reasoning_effort: null, has_api_key: true, providers: [{ provider_id: "p1", provider_rev: "r1", kind: "custom", name: "Fixture", base_url: "https://fixture.invalid", has_api_key: true }] },
     "/agent/models": { config_id: "cfg", groups: [{ provider_id: "p1", provider_rev: "r1", name: "Fixture", items: [{ id: "one", label: "One", efforts: [], default_effort: null }], error: null }] },
   });
@@ -242,7 +242,7 @@ async function proposalCheck(width, ko) {
     kind: "update_page",
     workspace: { id: "w", name: "Alpha" },
     target_id: "a",
-    database: null,
+    collection: null,
     from_path: [{ id: "00000000-0000-4000-8000-000000000001", title: "Root <img src=\"https://evil.invalid/r.png\">", rev: 1 }],
     to_path: null,
     expected_rev: 1,
@@ -466,11 +466,11 @@ async function proposalCheck(width, ko) {
 
     // 7. Database property + permanent row delete previews: options, cells, warnings, destructive styling, inert URLs.
     const prop = { id: "priority", name: "Priority <b>x</b>", type: "select", options: [{ value: "High", color: "red" }, { value: "<img src=\"https://evil.invalid/o.png\">", color: "blue" }] };
-    const dbBefore = { name: "Tasks", description: "Desc", icon: "i:table", default_view: "table", properties: [{ id: "title", name: "Title", type: "text" }] };
+    const dbBefore = { name: "Tasks", description: "Desc", icon: "i:table", default_view_kind: "table", properties: [{ id: "title", name: "Title", type: "text" }] };
     const dbAfter = { ...dbBefore, properties: [{ id: "title", name: "Title", type: "text" }, prop] };
     const p7 = await sendProposal("proposal property", {
-      kind: "add_database_property", workspace: { id: "w", name: "Alpha" }, target_id: "db1",
-      database: { id: "db1", name: "Tasks" }, from_path: null, to_path: null, expected_rev: null, mode: null,
+      kind: "add_collection_property", workspace: { id: "w", name: "Alpha" }, target_id: "db1",
+      collection: { id: "db1", name: "Tasks" }, from_path: null, to_path: null, expected_rev: null, mode: null,
       before: dbBefore, after: dbAfter, warnings: [],
     });
     const answer7 = "Proposal answer 8";
@@ -495,9 +495,9 @@ async function proposalCheck(width, ko) {
       ],
     };
     const p8 = await sendProposal("proposal delete row", {
-      kind: "delete_database_row", workspace: { id: "w", name: "Alpha" }, target_id: "row1",
-      database: { id: "db1", name: "Tasks" }, from_path: null, to_path: null, expected_rev: null, mode: null,
-      before: rowBefore, after: null, warnings: ["permanent_row_delete", "linked_page_unchanged"],
+      kind: "delete_collection_item", workspace: { id: "w", name: "Alpha" }, target_id: "row1",
+      collection: { id: "db1", name: "Tasks" }, from_path: null, to_path: null, expected_rev: null, mode: null,
+      before: rowBefore, after: null, warnings: ["permanent_item_delete", "linked_document_unchanged"],
     });
     const answer8 = "Proposal answer 9";
     card = cardFor(answer8);
@@ -505,8 +505,8 @@ async function proposalCheck(width, ko) {
     await card.locator(".agent-proposal-warning.is-destructive").waitFor();
     assert.equal(await card.evaluate((el) => el.classList.contains("is-destructive")), true);
     const deleteText = await card.innerText();
-    assert.ok(deleteText.includes(ko ? "이 행은 영구 삭제됩니다. 연결된 문서는 유지됩니다." : "This row will be permanently deleted."));
-    assert.ok(deleteText.includes(ko ? "연결된 문서는 변경되지 않습니다." : "The linked page will not change."));
+    assert.ok(deleteText.includes(ko ? "독립 항목이 영구 삭제됩니다." : "The standalone item will be permanently deleted."));
+    assert.ok(deleteText.includes(ko ? "연결된 문서는 유지됩니다." : "The linked document will not change."));
     assert.ok(deleteText.includes("U+202E"));
     assert.ok(deleteText.includes("https://evil.invalid/cell"));
     assert.equal(await card.locator("a, img").count(), 0);
@@ -532,22 +532,22 @@ async function proposalCheck(width, ko) {
       cells: [{ property_id: "big", name: "Big", type: "number", value: "9007199254740993" }],
     });
     const bigBase = {
-      workspace: { id: "w", name: "Alpha" }, database: { id: "db1", name: "Tasks" },
+      workspace: { id: "w", name: "Alpha" }, collection: { id: "db1", name: "Tasks" },
       from_path: null, to_path: null, expected_rev: null, mode: null,
     };
     for (const [prompt, preview] of [
       ["proposal big create", {
-        kind: "create_database_row", ...bigBase, target_id: "row-big-create",
+        kind: "create_collection_item", ...bigBase, target_id: "row-big-create",
         before: null, after: bigRow("Big create", 3), warnings: [],
       }],
       ["proposal big update", {
-        kind: "update_database_row", ...bigBase, target_id: "row-big-update",
+        kind: "update_collection_item", ...bigBase, target_id: "row-big-update",
         before: bigRow("Big update", 4), after: bigRow("Big update next", 4), warnings: [],
       }],
       ["proposal big delete", {
-        kind: "delete_database_row", ...bigBase, target_id: "row-big-delete",
+        kind: "delete_collection_item", ...bigBase, target_id: "row-big-delete",
         before: bigRow("Big delete", 5), after: null,
-        warnings: ["permanent_row_delete", "linked_page_unchanged"],
+        warnings: ["permanent_item_delete", "linked_document_unchanged"],
       }],
     ]) {
       await sendProposal(prompt, preview);
@@ -851,7 +851,7 @@ async function activityCheck(width, ko, theme) {
     "/status": { jobs: [], indexed: 0, total: 0 },
     "/organization/settings": { enabled: false },
     "/setup/status": { enabled: false },
-    "/databases": [],
+    "/collections": { collections: [], has_more: false, next_offset: null },
     "/agent/settings": {
       enabled: true,
       provider_id: "p1",

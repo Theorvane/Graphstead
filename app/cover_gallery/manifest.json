@@ -1,0 +1,653 @@
+{
+  "version": 1,
+  "description": "Reviewed local cover gallery. All initial entries are Graphstead original works; no runtime downloads.",
+  "licensing": {
+    "allowed_provenance": [
+      "graphstead-original",
+      "cc0",
+      "public-domain",
+      "cc-by-4.0"
+    ],
+    "min_source_by_provenance": {
+      "graphstead-original": {
+        "width": 1280,
+        "height": 720
+      },
+      "cc0": {
+        "width": 2400,
+        "height": 1350
+      },
+      "public-domain": {
+        "width": 2400,
+        "height": 1350
+      },
+      "cc-by-4.0": {
+        "width": 2400,
+        "height": 1350
+      }
+    }
+  },
+  "entries": [
+    {
+      "id": "nature-nordic-pine",
+      "category": "nature",
+      "title": {
+        "ko": "북유럽 소나무 산맥",
+        "en": "Nordic Pine Mountains"
+      },
+      "tags": {
+        "ko": [
+          "자연",
+          "산",
+          "소나무",
+          "숲",
+          "숲속"
+        ],
+        "en": [
+          "nature",
+          "mountains",
+          "pine",
+          "forest",
+          "trees"
+        ]
+      },
+      "synonyms": {
+        "ko": [
+          "산맥",
+          "침엽수",
+          "안개"
+        ],
+        "en": [
+          "nordic",
+          "woods",
+          "landscape",
+          "evergreen"
+        ]
+      },
+      "provenance": "graphstead-original",
+      "source_dimensions": {
+        "width": 1344,
+        "height": 756
+      },
+      "variants": {
+        "banner": {
+          "path": "images/nature-nordic-pine-banner.webp",
+          "width": 1344,
+          "height": 756,
+          "bytes": 70276,
+          "sha256": "69da80f6cec2bf60c0753484ca3f79fb97068673053dd25178711fed2b21e54a"
+        },
+        "card": {
+          "path": "images/nature-nordic-pine-card.webp",
+          "width": 640,
+          "height": 360,
+          "bytes": 18236,
+          "sha256": "2a4ebe3d1a4e432139ae0a9b2fe4675b147f092a0089abf75c5eaf3b738e0df9"
+        }
+      },
+      "credit": {
+        "provider": "curated",
+        "creator": "Graphstead Original",
+        "license_name": "Graphstead Original Work",
+        "attribution_text": "Graphstead Original"
+      },
+      "verification": {
+        "date": "2026-12-30",
+        "rights": "Original synthetic cover generated for Graphstead; no third-party source.",
+        "method": "Fresh WebP re-encode without upscaling; metadata stripped."
+      }
+    },
+    {
+      "id": "nature-calm-ocean-dusk",
+      "category": "nature",
+      "title": {
+        "ko": "고요한 바다 노을",
+        "en": "Calm Ocean Dusk"
+      },
+      "tags": {
+        "ko": [
+          "자연",
+          "바다",
+          "노을",
+          "석양",
+          "바다안개"
+        ],
+        "en": [
+          "nature",
+          "ocean",
+          "dusk",
+          "sunset",
+          "sea"
+        ]
+      },
+      "synonyms": {
+        "ko": [
+          "일몰",
+          "해변",
+          "수평선"
+        ],
+        "en": [
+          "calm",
+          "horizon",
+          "evening",
+          "water"
+        ]
+      },
+      "provenance": "graphstead-original",
+      "source_dimensions": {
+        "width": 1344,
+        "height": 756
+      },
+      "variants": {
+        "banner": {
+          "path": "images/nature-calm-ocean-dusk-banner.webp",
+          "width": 1344,
+          "height": 756,
+          "bytes": 41254,
+          "sha256": "3aba8e206b17a2f634fe9d3d1fcf27ed77ffe74ea00c1f75dca89b81b9a1a8c5"
+        },
+        "card": {
+          "path": "images/nature-calm-ocean-dusk-card.webp",
+          "width": 640,
+          "height": 360,
+          "bytes": 8050,
+          "sha256": "a46025ea932639b71619c37c5687cdec7157b94709a15971e55d067fd861e8cd"
+        }
+      },
+      "credit": {
+        "provider": "curated",
+        "creator": "Graphstead Original",
+        "license_name": "Graphstead Original Work",
+        "attribution_text": "Graphstead Original"
+      },
+      "verification": {
+        "date": "2026-12-30",
+        "rights": "Original synthetic cover generated for Graphstead; no third-party source.",
+        "method": "Fresh WebP re-encode without upscaling; metadata stripped."
+      }
+    },
+    {
+      "id": "architecture-sunlit-concrete-gallery",
+      "category": "architecture",
+      "title": {
+        "ko": "햇살 드는 콘크리트 갤러리",
+        "en": "Sunlit Concrete Gallery"
+      },
+      "tags": {
+        "ko": [
+          "건축",
+          "콘크리트",
+          "갤러리",
+          "벽",
+          "공간"
+        ],
+        "en": [
+          "architecture",
+          "concrete",
+          "gallery",
+          "wall",
+          "space"
+        ]
+      },
+      "synonyms": {
+        "ko": [
+          "미니멀 건축",
+          "전시관",
+          "빛"
+        ],
+        "en": [
+          "sunlit",
+          "brutalist",
+          "interior",
+          "light"
+        ]
+      },
+      "provenance": "graphstead-original",
+      "source_dimensions": {
+        "width": 1344,
+        "height": 756
+      },
+      "variants": {
+        "banner": {
+          "path": "images/architecture-sunlit-concrete-gallery-banner.webp",
+          "width": 1344,
+          "height": 756,
+          "bytes": 47904,
+          "sha256": "e61d262204cb451e53188dc90659041e6c31c3749174eb243a946f3787951a51"
+        },
+        "card": {
+          "path": "images/architecture-sunlit-concrete-gallery-card.webp",
+          "width": 640,
+          "height": 360,
+          "bytes": 12070,
+          "sha256": "693c2559a385c119c481674c9d6628992901701d30407f98facb9f404c5ad7af"
+        }
+      },
+      "credit": {
+        "provider": "curated",
+        "creator": "Graphstead Original",
+        "license_name": "Graphstead Original Work",
+        "attribution_text": "Graphstead Original"
+      },
+      "verification": {
+        "date": "2026-12-30",
+        "rights": "Original synthetic cover generated for Graphstead; no third-party source.",
+        "method": "Fresh WebP re-encode without upscaling; metadata stripped."
+      }
+    },
+    {
+      "id": "architecture-japanese-cedar-pavilion",
+      "category": "architecture",
+      "title": {
+        "ko": "일본 삼나무 파빌리온",
+        "en": "Japanese Cedar Pavilion"
+      },
+      "tags": {
+        "ko": [
+          "건축",
+          "파빌리온",
+          "삼나무",
+          "목재",
+          "일본"
+        ],
+        "en": [
+          "architecture",
+          "pavilion",
+          "cedar",
+          "timber",
+          "japan"
+        ]
+      },
+      "synonyms": {
+        "ko": [
+          "목조 건축",
+          "정자",
+          "기둥"
+        ],
+        "en": [
+          "wood",
+          "shrine",
+          "structure",
+          "columns"
+        ]
+      },
+      "provenance": "graphstead-original",
+      "source_dimensions": {
+        "width": 1344,
+        "height": 756
+      },
+      "variants": {
+        "banner": {
+          "path": "images/architecture-japanese-cedar-pavilion-banner.webp",
+          "width": 1344,
+          "height": 756,
+          "bytes": 109534,
+          "sha256": "2cb50fb7912989a32686260e5485b523ef0e1c46f82b26f2e5aa71ed3d221697"
+        },
+        "card": {
+          "path": "images/architecture-japanese-cedar-pavilion-card.webp",
+          "width": 640,
+          "height": 360,
+          "bytes": 28214,
+          "sha256": "4acdb807b5807825bc8038827e8426bdc19a198dcace4eaf334a0efda29e296c"
+        }
+      },
+      "credit": {
+        "provider": "curated",
+        "creator": "Graphstead Original",
+        "license_name": "Graphstead Original Work",
+        "attribution_text": "Graphstead Original"
+      },
+      "verification": {
+        "date": "2026-12-30",
+        "rights": "Original synthetic cover generated for Graphstead; no third-party source.",
+        "method": "Fresh WebP re-encode without upscaling; metadata stripped."
+      }
+    },
+    {
+      "id": "abstract-pastel-silk-waves",
+      "category": "abstract",
+      "title": {
+        "ko": "파스텔 실크 물결",
+        "en": "Pastel Silk Waves"
+      },
+      "tags": {
+        "ko": [
+          "추상",
+          "물결",
+          "실크",
+          "파스텔",
+          "패턴"
+        ],
+        "en": [
+          "abstract",
+          "waves",
+          "silk",
+          "pastel",
+          "pattern"
+        ]
+      },
+      "synonyms": {
+        "ko": [
+          "곡선",
+          "배경",
+          "부드러운"
+        ],
+        "en": [
+          "flow",
+          "texture",
+          "soft",
+          "gradient"
+        ]
+      },
+      "provenance": "graphstead-original",
+      "source_dimensions": {
+        "width": 1344,
+        "height": 756
+      },
+      "variants": {
+        "banner": {
+          "path": "images/abstract-pastel-silk-waves-banner.webp",
+          "width": 1344,
+          "height": 756,
+          "bytes": 12868,
+          "sha256": "2fbf94b0e609a3424526cb31513afb389fa195b7d17f1aafc4e6ffcf27fb469c"
+        },
+        "card": {
+          "path": "images/abstract-pastel-silk-waves-card.webp",
+          "width": 640,
+          "height": 360,
+          "bytes": 4674,
+          "sha256": "5af1b434336b3c1b14a6e83a5772942ddc5ac29215ca09661f16aba26e1e5d1a"
+        }
+      },
+      "credit": {
+        "provider": "curated",
+        "creator": "Graphstead Original",
+        "license_name": "Graphstead Original Work",
+        "attribution_text": "Graphstead Original"
+      },
+      "verification": {
+        "date": "2026-12-30",
+        "rights": "Original synthetic cover generated for Graphstead; no third-party source.",
+        "method": "Fresh WebP re-encode without upscaling; metadata stripped."
+      }
+    },
+    {
+      "id": "abstract-frosted-glass-curves",
+      "category": "abstract",
+      "title": {
+        "ko": "프로스티드 글래스 곡선",
+        "en": "Frosted Glass Curves"
+      },
+      "tags": {
+        "ko": [
+          "추상",
+          "유리",
+          "곡선",
+          "블러",
+          "패턴"
+        ],
+        "en": [
+          "abstract",
+          "glass",
+          "curves",
+          "frosted",
+          "texture"
+        ]
+      },
+      "synonyms": {
+        "ko": [
+          "반투명",
+          "빛",
+          "흐림"
+        ],
+        "en": [
+          "blur",
+          "shape",
+          "minimal",
+          "waves"
+        ]
+      },
+      "provenance": "graphstead-original",
+      "source_dimensions": {
+        "width": 1344,
+        "height": 756
+      },
+      "variants": {
+        "banner": {
+          "path": "images/abstract-frosted-glass-curves-banner.webp",
+          "width": 1344,
+          "height": 756,
+          "bytes": 15326,
+          "sha256": "e7f9421118d0a79450b501e74c373ed8300e9f44b496c1c1b8817b2ae72a68dc"
+        },
+        "card": {
+          "path": "images/abstract-frosted-glass-curves-card.webp",
+          "width": 640,
+          "height": 360,
+          "bytes": 5358,
+          "sha256": "072c2f24f44ce0205979fd57f88d67e17ce3675523560ee9019e436557a0aaba"
+        }
+      },
+      "credit": {
+        "provider": "curated",
+        "creator": "Graphstead Original",
+        "license_name": "Graphstead Original Work",
+        "attribution_text": "Graphstead Original"
+      },
+      "verification": {
+        "date": "2026-12-30",
+        "rights": "Original synthetic cover generated for Graphstead; no third-party source.",
+        "method": "Fresh WebP re-encode without upscaling; metadata stripped."
+      }
+    },
+    {
+      "id": "minimal-ivory-desert-dunes",
+      "category": "minimal",
+      "title": {
+        "ko": "고요한 아이보리 사구",
+        "en": "Serene Ivory Dunes"
+      },
+      "tags": {
+        "ko": [
+          "미니멀",
+          "사구",
+          "사막",
+          "아이보리",
+          "모래"
+        ],
+        "en": [
+          "minimal",
+          "dunes",
+          "desert",
+          "ivory",
+          "sand"
+        ]
+      },
+      "synonyms": {
+        "ko": [
+          "고요함",
+          "여백",
+          "중성"
+        ],
+        "en": [
+          "serene",
+          "calm",
+          "neutral",
+          "landscape"
+        ]
+      },
+      "provenance": "graphstead-original",
+      "source_dimensions": {
+        "width": 1344,
+        "height": 756
+      },
+      "variants": {
+        "banner": {
+          "path": "images/minimal-ivory-desert-dunes-banner.webp",
+          "width": 1344,
+          "height": 756,
+          "bytes": 28328,
+          "sha256": "9bfdc564dc02c01a491d9eb24374ef91c6013780252c2a81c39132c15ed8a929"
+        },
+        "card": {
+          "path": "images/minimal-ivory-desert-dunes-card.webp",
+          "width": 640,
+          "height": 360,
+          "bytes": 6530,
+          "sha256": "cbbf9b84a38149bbf12a5b2089fe63bdd1d7e94bf5aa1b2e429dedf59a6ff761"
+        }
+      },
+      "credit": {
+        "provider": "curated",
+        "creator": "Graphstead Original",
+        "license_name": "Graphstead Original Work",
+        "attribution_text": "Graphstead Original"
+      },
+      "verification": {
+        "date": "2026-12-30",
+        "rights": "Original synthetic cover generated for Graphstead; no third-party source.",
+        "method": "Fresh WebP re-encode without upscaling; metadata stripped."
+      }
+    },
+    {
+      "id": "minimal-eucalyptus-wall-shadows",
+      "category": "minimal",
+      "title": {
+        "ko": "유칼립투스 벽 그림자",
+        "en": "Eucalyptus Wall Shadows"
+      },
+      "tags": {
+        "ko": [
+          "미니멀",
+          "유칼립투스",
+          "그림자",
+          "벽",
+          "식물"
+        ],
+        "en": [
+          "minimal",
+          "eucalyptus",
+          "shadows",
+          "wall",
+          "plant"
+        ]
+      },
+      "synonyms": {
+        "ko": [
+          "잎사귀",
+          "자연광",
+          "회벽"
+        ],
+        "en": [
+          "leaves",
+          "botanical",
+          "sunlight",
+          "plaster"
+        ]
+      },
+      "provenance": "graphstead-original",
+      "source_dimensions": {
+        "width": 1344,
+        "height": 756
+      },
+      "variants": {
+        "banner": {
+          "path": "images/minimal-eucalyptus-wall-shadows-banner.webp",
+          "width": 1344,
+          "height": 756,
+          "bytes": 83696,
+          "sha256": "335d1ed0965f23b986e3c9b28b8d757608e00956e8ab786bddd5a2d2836b4d52"
+        },
+        "card": {
+          "path": "images/minimal-eucalyptus-wall-shadows-card.webp",
+          "width": 640,
+          "height": 360,
+          "bytes": 17898,
+          "sha256": "3db01dcfab216f27a7a6f3b1982785545ad662bdadedf7dc91792478ced3c34c"
+        }
+      },
+      "credit": {
+        "provider": "curated",
+        "creator": "Graphstead Original",
+        "license_name": "Graphstead Original Work",
+        "attribution_text": "Graphstead Original"
+      },
+      "verification": {
+        "date": "2026-12-30",
+        "rights": "Original synthetic cover generated for Graphstead; no third-party source.",
+        "method": "Fresh WebP re-encode without upscaling; metadata stripped."
+      }
+    },
+    {
+      "id": "space-indigo-violet-nebula",
+      "category": "space",
+      "title": {
+        "ko": "인디고 바이올렛 성운",
+        "en": "Indigo Violet Nebula"
+      },
+      "tags": {
+        "ko": [
+          "우주",
+          "성운",
+          "별",
+          "인디고",
+          "보라"
+        ],
+        "en": [
+          "space",
+          "nebula",
+          "stars",
+          "indigo",
+          "violet"
+        ]
+      },
+      "synonyms": {
+        "ko": [
+          "은하",
+          "밤하늘",
+          "천체"
+        ],
+        "en": [
+          "galaxy",
+          "cosmos",
+          "night",
+          "astronomy"
+        ]
+      },
+      "provenance": "graphstead-original",
+      "source_dimensions": {
+        "width": 1344,
+        "height": 756
+      },
+      "variants": {
+        "banner": {
+          "path": "images/space-indigo-violet-nebula-banner.webp",
+          "width": 1344,
+          "height": 756,
+          "bytes": 24154,
+          "sha256": "ae81226aa9a711d698467d7acde8bdeb400f9d35297a3edefec937bcf799dc59"
+        },
+        "card": {
+          "path": "images/space-indigo-violet-nebula-card.webp",
+          "width": 640,
+          "height": 360,
+          "bytes": 5680,
+          "sha256": "a7bcc51662d536bf7ce1baa222736b18a8d2f6954b29828c9600c5182adf2fe9"
+        }
+      },
+      "credit": {
+        "provider": "curated",
+        "creator": "Graphstead Original",
+        "license_name": "Graphstead Original Work",
+        "attribution_text": "Graphstead Original"
+      },
+      "verification": {
+        "date": "2026-12-30",
+        "rights": "Original synthetic cover generated for Graphstead; no third-party source.",
+        "method": "Fresh WebP re-encode without upscaling; metadata stripped."
+      }
+    }
+  ]
+}

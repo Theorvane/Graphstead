@@ -44,7 +44,8 @@ const initial = [
   { id: "rowpending", workspace_id: "w", title: "Row pending", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "First paragraph." },
   { id: "rowseamlossless", workspace_id: "w", title: "Row seam", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "\ufeffFirst Cafe\u0301.\r\n\r\nSecond.\r\n\r\n[[Third|\ubcc4]]\r\n" },
   { id: "rowselect", workspace_id: "w", title: "Row select", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "First paragraph.\n\nSecond paragraph." },
-  { id: "rowlinks", workspace_id: "w", title: "Row links", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "Passage tail" }
+  { id: "rowlinks", workspace_id: "w", title: "Row links", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "Passage tail" },
+  { id: "linkescape", workspace_id: "w", title: "Target [draft]", rev: 1, indexed: 1, updated: "2026-12-29T00:00:00Z", parent_id: null, restricted: false, icon: "", cover: "", body: "" }
 ];
 let saved = null;
 try { saved = JSON.parse(sessionStorage.getItem(STORAGE) || "null"); } catch {}
@@ -66,7 +67,7 @@ window.fixture = {
 };
 const navPrefs = {
   rev: 0, updated_at: null, pinned_note_ids: [], recent_note_ids: [], recent_enabled: true,
-  section_order: ["favorites", "recent", "shared", "databases", "pages"],
+  section_order: ["favorites", "recent", "shared", "collections", "pages"],
   section_hidden: [], section_collapsed: [], landing_note_id: null
 };
 function esc(value) {
@@ -92,7 +93,13 @@ const api = (path, options) => {
   if (path === "/status") return Promise.resolve({ jobs: [], indexed: notes.length, total: notes.length, embedding: "synthetic", revision: "isolated" });
   if (path === "/organization/settings") return Promise.resolve({ enabled: false, rev: 1 });
   if (path === "/jev/settings") return Promise.resolve({ enabled: false, rev: 1, configured: false, sources: [] });
-  if (["/shared-notes", "/databases", "/plugins/installed"].includes(path)) return Promise.resolve([]);
+  if (["/shared-notes", "/plugins/installed"].includes(path)) return Promise.resolve([]);
+  if (path === "/properties" || path.startsWith("/properties?")) return Promise.resolve([]);
+  if (path === "/collections" || path.startsWith("/collections?")) return Promise.resolve({ collections: [], has_more: false, next_offset: null });
+  if (/^\/notes\/[^/]+\/properties$/.test(path)) {
+    const nid = path.split("/")[2];
+    return Promise.resolve({ note_id: nid, properties_rev: 0, properties: {}, definitions: [], collections: [] });
+  }
   if (path === "/agent/settings") return Promise.resolve({ enabled: false, provider_id: null, config_id: null, base_url: "", model: "", has_api_key: false, reasoning_effort: null, providers: [] });
   if (path === "/agent/models") return Promise.resolve({ config_id: null, groups: [] });
   if (path === "/setup/status") return Promise.resolve({ enabled: false });
@@ -177,6 +184,8 @@ for (const name of [
   "workspace-shell.css",
   "workspace-calm.css",
   "workspace-patterns.css",
+  "properties.css",
+  "collections.css",
   "design-system.css",
 ]) {
   assets.set(name, readFileSync(root + "app/static/" + name));
@@ -190,15 +199,15 @@ const server = createServer((request, response) => {
       '<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="style-nonce" content="fixture-nonce">' +
         '<link rel="stylesheet" href="/tokens.css"><link rel="stylesheet" href="/themes.css"><link rel="stylesheet" href="/components.css">' +
         '<link rel="stylesheet" href="/workspace.css"><link rel="stylesheet" href="/workspace-shell.css"><link rel="stylesheet" href="/workspace-calm.css">' +
-        '<link rel="stylesheet" href="/workspace-patterns.css"><link rel="stylesheet" href="/design-system.css"><link rel="stylesheet" href="/editor.css">' +
+        '<link rel="stylesheet" href="/workspace-patterns.css"><link rel="stylesheet" href="/properties.css"><link rel="stylesheet" href="/collections.css"><link rel="stylesheet" href="/design-system.css"><link rel="stylesheet" href="/editor.css">' +
         '<div id="root"></div><script src="/design-icons.js"></script><script type="module" src="/editor.js"></script>',
     );
   } else if (assets.has(name)) {
     response.setHeader("Content-Type", name.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8");
     response.end(assets.get(name));
-  } else if (name === "api/databases") {
+  } else if (name === "api/collections") {
     response.setHeader("Content-Type", "application/json");
-    response.end("[]");
+    response.end(JSON.stringify({ collections: [], has_more: false, next_offset: null }));
   } else response.writeHead(404).end();
 });
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -215,6 +224,10 @@ try {
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   page.setDefaultTimeout(12000);
   page.on("pageerror", (error) => failures.push(error.message));
+  page.on("console", (message) => {
+    if (message.type() === "error" && !message.text().startsWith("Failed to load resource"))
+      failures.push(message.text());
+  });
   await page.addInitScript(() => {
     try {
       localStorage.setItem("graphstead-lang", "en");
@@ -503,6 +516,170 @@ try {
   await page.keyboard.type("Slash");
   await page.waitForSelector("#blocks h1");
   check("slash command inserts live heading", (await raw()) === "# Slash");
+
+  // 7b. Slash "Link to document" command: picker, canonical insertion, cancel and guards.
+  await freshBlank();
+  await editor().click();
+  await page.keyboard.type("/");
+  await page.waitForSelector(".block-command-option");
+  check(
+    "slash menu exposes Link to document with link icon and description",
+    (await page.locator(".block-command-option").filter({ hasText: "Link to document" }).count()) === 1 &&
+      (await page.locator(".block-command-option .doc-link-icon").count()) === 1 &&
+      (await page.locator(".block-command-option").filter({ hasText: "Link to document" }).locator("small").textContent()) ===
+        "Insert a link to another document",
+  );
+  await page.keyboard.type("link");
+  await page.waitForFunction(
+    () =>
+      document.querySelectorAll(".block-command-option").length === 1 &&
+      document.querySelector(".block-command-option strong")?.textContent === "Link to document",
+  );
+  check("Link to document is searchable via /link", true);
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Backspace");
+  await page.keyboard.type("doc");
+  await page.waitForFunction(
+    () =>
+      document.querySelectorAll(".block-command-option").length === 1 &&
+      document.querySelector(".block-command-option strong")?.textContent === "Link to document",
+  );
+  check("Link to document is searchable via /doc", true);
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".doc-link-dialog .move-panel input");
+  check(
+    "selecting Link to document removes the slash query and opens the picker focused",
+    (await raw()) === "" &&
+      (await page.evaluate(() => document.activeElement?.matches(".doc-link-dialog input"))) &&
+      (await page.locator(".doc-link-dialog .move-target").count()) >= 2,
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForSelector(".doc-link-dialog", { state: "detached" });
+  await page.waitForTimeout(120);
+  check(
+    "Escape cancels the link picker without inserting a link and restores editor focus",
+    (await raw()) === "" &&
+      !(await page.locator("#blocks").textContent()).includes("[[") &&
+      (await page.evaluate(() => Boolean(document.activeElement?.closest('#blocks [contenteditable="true"]')))),
+  );
+  await page.keyboard.type("After");
+  await page.waitForFunction(() => window.wikiFlushBlock?.() === "After");
+  check("editor remains usable at the caret after cancelling the link picker", (await raw()) === "After");
+
+  await freshBlank();
+  await editor().click();
+  await page.keyboard.type("/link");
+  await page.waitForSelector(".block-command-option");
+  await editor().evaluate((node) => {
+    node.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "ㄴ" }));
+    node.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, isComposing: true, keyCode: 229 }),
+    );
+    node.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "ㄴ" }));
+  });
+  await page.waitForTimeout(180);
+  check(
+    "IME composition Enter never triggers the document-link command",
+    (await page.locator(".doc-link-dialog").count()) === 0 && (await raw()) === "/link",
+  );
+
+  await openFresh("rowseam");
+  const middleParagraph = page.locator("#blocks .rich-segment p").nth(1);
+  await middleParagraph.click();
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+ArrowLeft" : "Home");
+  await page.keyboard.press(process.platform === "darwin" ? "Meta+Shift+ArrowRight" : "Shift+End");
+  await page.keyboard.type("/link");
+  await page.waitForSelector(".block-command-option");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".doc-link-dialog .move-panel input");
+  await page.locator(".doc-link-dialog input").fill("Field notes");
+  await page.locator(".doc-link-dialog .move-target").first().click();
+  await page.waitForSelector(".doc-link-dialog", { state: "detached" });
+  await page.waitForFunction(() => window.wikiFlushBlock?.().includes("[[id:alpha|Field notes]]"));
+  await page.waitForTimeout(120);
+  const expectedInserted = "First.\n\n[[id:alpha|Field notes]]\n\nThird.";
+  check(
+    "picked document inserts canonical wikilink at the middle paragraph, not EOF",
+    (await raw()) === expectedInserted &&
+      (await page.evaluate(() => Boolean(document.activeElement?.closest('#blocks [contenteditable="true"]')))) &&
+      (await page.locator('button[aria-label="Save page"]').getAttribute("data-dirty")) === "true",
+  );
+  await page.keyboard.type(" tail");
+  await page.waitForFunction(() => window.wikiFlushBlock?.().includes("[[id:alpha|Field notes]] tail"));
+  check(
+    "continued typing after the link keeps canonical wikilinks serialized",
+    (await raw()) === "First.\n\n[[id:alpha|Field notes]] tail\n\nThird.",
+  );
+  check(
+    "saving after slash link insertion persists the canonical markdown",
+    (await save("rowseam")) === "First.\n\n[[id:alpha|Field notes]] tail\n\nThird.",
+  );
+
+  await freshBlank();
+  await editor().click();
+  await page.keyboard.type("/link");
+  await page.waitForSelector(".block-command-option");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".doc-link-dialog .move-panel input");
+  await page.locator(".doc-link-dialog input").fill("Target [draft]");
+  await page.locator(".doc-link-dialog .move-target").first().click();
+  await page.waitForSelector(".doc-link-dialog", { state: "detached" });
+  await page.waitForFunction(() => window.wikiFlushBlock?.().includes("[[id:linkescape|"));
+  check(
+    "slash link insertion reuses citationLink escaping for bracketed titles",
+    (await raw()) === "[[id:linkescape|Target \\[draft\\]]]",
+  );
+
+  await openFresh("alpha", "&role=viewer&write=0", false);
+  await page.waitForSelector("#blocks .rich-segment [contenteditable='false']");
+  await page.locator("#blocks .rich-segment [contenteditable='false']").first().click();
+  await page.keyboard.type("/link");
+  await page.waitForTimeout(180);
+  check(
+    "read-only mode exposes no document-link slash action or picker",
+    (await page.locator(".doc-link-dialog, .block-command-option").count()) === 0 &&
+      (await page.locator('#blocks [contenteditable="true"]').count()) === 0,
+  );
+
+  const koPage = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  koPage.setDefaultTimeout(12000);
+  koPage.on("pageerror", (error) => failures.push(error.message));
+  koPage.on("console", (message) => {
+    if (message.type() === "error" && !message.text().startsWith("Failed to load resource"))
+      failures.push(message.text());
+  });
+  await koPage.addInitScript(() => {
+    try {
+      localStorage.setItem("graphstead-lang", "ko");
+    } catch {}
+  });
+  await koPage.goto(`${origin}/?fresh=1&workspace=w&note=blank`);
+  await koPage.waitForSelector("#blocks .rich-segment [contenteditable='true']");
+  await koPage.locator('#blocks [contenteditable="true"]').first().click();
+  await koPage.keyboard.type("/");
+  await koPage.waitForSelector(".block-command-option");
+  check(
+    "Korean slash menu shows localized 문서 링크 label and description",
+    (await koPage.locator(".block-command-option").filter({ hasText: "문서 링크" }).count()) === 1 &&
+      (await koPage.locator(".block-command-option").filter({ hasText: "문서 링크" }).locator("small").textContent()) ===
+        "다른 문서로 연결되는 링크를 삽입합니다" &&
+      (await koPage.locator(".block-command-option .doc-link-icon").count()) === 1,
+  );
+  await koPage.keyboard.type("문서");
+  await koPage.waitForFunction(
+    () =>
+      document.querySelectorAll(".block-command-option").length === 1 &&
+      document.querySelector(".block-command-option strong")?.textContent === "문서 링크",
+  );
+  check("Link to document is searchable via /문서 in Korean", true);
+  for (let i = 0; i < 2; i++) await koPage.keyboard.press("Backspace");
+  await koPage.keyboard.type("링크");
+  await koPage.waitForFunction(
+    () =>
+      document.querySelectorAll(".block-command-option").length === 1 &&
+      document.querySelector(".block-command-option strong")?.textContent === "문서 링크",
+  );
+  check("Link to document is searchable via /링크 in Korean", true);
+  await koPage.close();
 
   // 8. Floating toolbar formatting and inline marks.
   await freshBlank();
@@ -996,6 +1173,27 @@ try {
         (await page.locator('#blocks [contenteditable="true"]').count()) === 0,
     );
   }
+
+  await openLegacy("rowseam");
+  await page.locator("#blocks .blk").nth(1).locator("[data-block-body]").click();
+  await waitLegacyEditorReady();
+  await page.locator('#blocks .blk.edit [contenteditable="true"]').click();
+  await page.keyboard.press("ControlOrMeta+A");
+  await page.keyboard.type("/link");
+  await page.waitForSelector(".block-command-option");
+  await page.keyboard.press("Enter");
+  await page.waitForSelector(".doc-link-dialog .move-panel input");
+  await page.locator(".doc-link-dialog input").fill("Field notes");
+  await page.locator(".doc-link-dialog .move-target").first().click();
+  await page.waitForSelector(".doc-link-dialog", { state: "detached" });
+  await page.waitForFunction(() => window.wikiFlushBlock?.() === "First.\n\n[[id:alpha|Field notes]]\n\nThird.");
+  check(
+    "legacy row slash Link to document inserts canonical wikilink in the active row",
+    (await raw()) === "First.\n\n[[id:alpha|Field notes]]\n\nThird." &&
+      (await page.evaluate(() => Boolean(document.activeElement?.closest('#blocks .blk.edit [contenteditable="true"]')))),
+  );
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => document.querySelectorAll('#blocks [contenteditable="true"]').length === 0);
 
   for (const href of ["javascript:alert(1)", "data:text/html,unsafe", "https://example.invalid/path?q=1#note"]) {
     await openLegacy("rowlinks");

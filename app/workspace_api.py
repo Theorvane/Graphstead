@@ -309,7 +309,7 @@ def register_workspace_api(app,current,write_guard,ph):
             c.execute('UPDATE mcp_tokens SET revoked=true WHERE id=%s',(tid,))
         return {'ok':True}
 
-    NAV_SECTIONS=('favorites','recent','shared','databases','pages')
+    NAV_SECTIONS=('favorites','recent','shared','collections','pages')
     NAV_SECTION_SET=set(NAV_SECTIONS)
     NAV_MAX_REV=9007199254740991
     NAV_EDITABLE={'pinned_note_ids','recent_enabled','section_order','section_collapsed','section_hidden','landing_note_id','visit_note_id','clear_recent'}

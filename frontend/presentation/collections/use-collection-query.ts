@@ -1,0 +1,214 @@
+import { useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import type {
+  Collection,
+  CollectionItem,
+  CollectionQueryResponse,
+  CollectionsPort,
+  FilterClause,
+  SortSpec,
+} from "../../contracts/collections";
+import { buildQueryPayload } from "../../domain/collection-views";
+import { translateCollectionError } from "../properties/use-catalog-draft";
+
+export interface CollectionQueryConfig {
+  viewId: string | null;
+  kind: "table" | "board" | "gallery" | "list" | "calendar";
+  filters: FilterClause[];
+  filterMatch: "and" | "or";
+  sorts: SortSpec[];
+  groupBy: string | null;
+  datePropertyId: string | null;
+  page: number;
+  undatedPage: number;
+  searchQ: string;
+  lang: "ko" | "en";
+  calYear: number;
+  calMonth: number;
+  nonce: number;
+}
+
+/** Runs the collection query (including calendar undated page) with strict
+ *  request generation and S+B tokens where the contract requires them. */
+export function useCollectionQuery({
+  collectionsClient,
+  collection,
+  config,
+  onItems,
+  onCollectionSnapshot,
+  onConflict,
+  onApplied,
+}: {
+  collectionsClient: CollectionsPort;
+  collection: Collection | null;
+  config: CollectionQueryConfig;
+  onItems: (items: CollectionItem[], undated: boolean) => void;
+  onCollectionSnapshot: (collection: Collection) => void;
+  onConflict: (message: string) => void;
+  onApplied?: (response: CollectionQueryResponse) => void;
+}) {
+  const { t } = useTranslation();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const [queryResult, setQueryResult] = useState<CollectionQueryResponse | null>(null);
+  const [undatedItems, setUndatedItems] = useState<CollectionItem[]>([]);
+  const [undatedHasMore, setUndatedHasMore] = useState(false);
+  const [queryState, setQueryState] = useState<"loading" | "ready" | "error">("loading");
+  const [queryError, setQueryError] = useState("");
+  const seqRef = useRef(0);
+  const onItemsRef = useRef(onItems);
+  onItemsRef.current = onItems;
+  const onSnapshotRef = useRef(onCollectionSnapshot);
+  onSnapshotRef.current = onCollectionSnapshot;
+  const onConflictRef = useRef(onConflict);
+  onConflictRef.current = onConflict;
+  const onAppliedRef = useRef(onApplied);
+  onAppliedRef.current = onApplied;
+
+  useEffect(() => {
+    setQueryResult(null);
+    setUndatedItems([]);
+    setUndatedHasMore(false);
+    setQueryState("loading");
+    setQueryError("");
+  }, [collection?.id]);
+
+  const collectionId = collection?.id ?? "";
+  const collectionRev = collection?.rev ?? 0;
+  const collectionContentRev = collection?.content_rev ?? 0;
+
+  useEffect(() => {
+    if (!collectionId || !collection) return;
+    const controller = new AbortController();
+    const seq = ++seqRef.current;
+    setQueryState("loading");
+    setQueryError("");
+    const limit =
+      config.kind === "board" || config.kind === "gallery"
+        ? 200
+        : config.kind === "calendar"
+          ? 500
+          : 50;
+    const isCalendar = config.kind === "calendar";
+    const needsTokens =
+      config.page > 1 || config.groupBy !== null || isCalendar || config.datePropertyId !== null;
+    const tokens = needsTokens
+      ? {
+          expectedCollectionRev: collectionRev,
+          expectedContentRev: collectionContentRev,
+        }
+      : {};
+    const monthFrom = `${config.calYear}-${String(config.calMonth).padStart(2, "0")}-01`;
+    const monthLastDay = new Date(config.calYear, config.calMonth, 0).getDate();
+    const monthTo = `${config.calYear}-${String(config.calMonth).padStart(2, "0")}-${String(monthLastDay).padStart(2, "0")}`;
+    const mainPayload = buildQueryPayload({
+      viewId: config.viewId,
+      q: config.searchQ,
+      filters: config.filters,
+      filterMatch: config.filterMatch,
+      sorts: config.sorts,
+      groupBy: config.kind === "board" ? config.groupBy : undefined,
+      datePropertyId: isCalendar ? config.datePropertyId : undefined,
+      dateFrom: isCalendar ? monthFrom : undefined,
+      dateTo: isCalendar ? monthTo : undefined,
+      page: config.page,
+      limit,
+      lang: config.lang,
+      ...tokens,
+    });
+    collectionsClient
+      .query(collectionId, mainPayload, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted || seq !== seqRef.current) return;
+        onAppliedRef.current?.(res);
+        setQueryResult(res);
+        setQueryState("ready");
+        onItemsRef.current(res.items, false);
+        if (
+          res.collection.rev !== collectionRev ||
+          res.collection.content_rev !== collectionContentRev ||
+          res.collection.item_count !== collection.item_count ||
+          res.collection.document_count !== collection.document_count ||
+          res.collection.name !== collection.name
+        ) {
+          onSnapshotRef.current(res.collection);
+        }
+      })
+      .catch((error: unknown) => {
+        if (controller.signal.aborted || seq !== seqRef.current) return;
+        if ((error as { name?: string })?.name === "AbortError") return;
+        const message = translateCollectionError(error, (key) => tRef.current(key as never));
+        setQueryError(message);
+        setQueryState("error");
+        const status =
+          error && typeof error === "object" && "status" in error
+            ? Number((error as { status?: unknown }).status)
+            : 0;
+        if (status === 409) onConflictRef.current(message);
+      });
+
+    if (isCalendar && config.datePropertyId) {
+      const undatedPayload = buildQueryPayload({
+        viewId: config.viewId,
+        q: config.searchQ,
+        filters: config.filters,
+        filterMatch: config.filterMatch,
+        sorts: config.sorts,
+        datePropertyId: config.datePropertyId,
+        undatedOnly: true,
+        page: config.undatedPage,
+        limit: 200,
+        lang: config.lang,
+        ...tokens,
+      });
+      collectionsClient
+        .query(collectionId, undatedPayload, controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted || seq !== seqRef.current) return;
+          setUndatedItems(res.items);
+          setUndatedHasMore(res.has_more);
+          onItemsRef.current(res.items, true);
+        })
+        .catch(() => {
+          if (controller.signal.aborted || seq !== seqRef.current) return;
+          setUndatedItems([]);
+          setUndatedHasMore(false);
+        });
+    } else {
+      setUndatedItems([]);
+      setUndatedHasMore(false);
+    }
+    return () => controller.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    collectionId,
+    collectionRev,
+    collectionContentRev,
+    config.viewId,
+    config.kind,
+    JSON.stringify(config.filters),
+    config.filterMatch,
+    JSON.stringify(config.sorts),
+    config.groupBy,
+    config.datePropertyId,
+    config.page,
+    config.undatedPage,
+    config.searchQ,
+    config.lang,
+    config.calYear,
+    config.calMonth,
+    config.nonce,
+  ]);
+
+  return {
+    queryResult,
+    undatedItems,
+    undatedHasMore,
+    queryState,
+    queryError,
+    resetQuery: () => {
+      setQueryResult(null);
+      setQueryState("loading");
+    },
+  };
+}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 export function navigationFixture(options = {}) {
   const prefs = {rev:0, updated_at:null, pinned_note_ids:[], recent_note_ids:[],
-    recent_enabled:true, section_order:["favorites","recent","shared","databases","pages"],
+    recent_enabled:true, section_order:["favorites","recent","shared","collections","pages"],
     section_hidden:[], section_collapsed:[], landing_note_id:null,...options};
   const writes=[];
   let reads=0;
