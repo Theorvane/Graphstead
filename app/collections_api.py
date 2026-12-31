@@ -1,4 +1,10 @@
-"""Collection and item REST contract; thin HTTP adapters over collection_writes/store."""
+"""Collection and item REST contract; thin HTTP adapters over collection_writes/store.
+
+Query requests accept an optional ``summaries`` list of
+``{"property_id": str, "op": "sum"|"avg"|"populated_count"|"none"}`` entries.
+When absent the query response shape is unchanged; when present it adds
+``summaries: {"filtered": [...], "groups": [{"key", "summaries": [...]}]}``.
+"""
 import base64
 import json
 
@@ -147,6 +153,7 @@ def register_collections_api(app, current, write_guard):
             'view_id', 'page', 'limit', 'q', 'filters', 'filter_match', 'sorts',
             'group_by', 'group_key', 'date_property_id', 'date_from', 'date_to',
             'undated_only', 'expected_collection_rev', 'expected_content_rev', 'lang',
+            'summaries',
         }
         if set(body.keys()) - allowed:
             raise ValueError('Unknown query field')
@@ -199,13 +206,14 @@ def register_collections_api(app, current, write_guard):
                 limit=limit,
                 offset=(page - 1) * limit,
                 lang=lang,
+                summaries=body.get('summaries'),
             )
             readable = collection_store.readable_note_ids(scope, c)
             props = result['properties']
             collection = rules.format_collection(
                 dcopy, result['item_count'], result['document_count'], lang)
             items = [rules.format_item(r, props, readable) for r in result['items']]
-        return {
+        payload = {
             'collection': collection,
             'items': items,
             'page': page,
@@ -218,6 +226,9 @@ def register_collections_api(app, current, write_guard):
             'rev': result['rev'],
             'content_rev': result['content_rev'],
         }
+        if 'summaries' in result:
+            payload['summaries'] = result['summaries']
+        return payload
 
     @app.post('/api/collections/{collection_id}/items')
     def create_item(collection_id: str, body: dict, row=Depends(write_guard)):

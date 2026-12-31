@@ -1,5 +1,7 @@
 """SQL effective item queries, ACL-bound counts, ordering and membership reads."""
 import json
+import math
+from decimal import Decimal
 
 from .domain import collection_rules as rules
 from . import property_store
@@ -218,6 +220,40 @@ def _sort_expr(ref, prop_map):
     return f'lower({sql})', params, True
 
 
+def _wire_number(value):
+    if value is None:
+        return None
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            return None
+        if value == value.to_integral_value():
+            return int(value)
+        converted = float(value)
+        return converted if math.isfinite(converted) else str(value)
+    return value
+
+
+def _summary_entry(pid, op, row):
+    populated = (
+        int(row['populated_count'])
+        if row is not None and row.get('populated_count') is not None else 0
+    )
+    if op == 'populated_count':
+        value = populated
+    elif populated == 0 or row is None:
+        value = None
+    elif op == 'sum':
+        value = _wire_number(row.get('sum_value'))
+    else:
+        value = _wire_number(row.get('avg_value'))
+    return {
+        'property_id': pid,
+        'op': op,
+        'value': value,
+        'populated_count': populated,
+    }
+
+
 def run_collection_query(
     c,
     scope,
@@ -239,6 +275,7 @@ def run_collection_query(
     lang='ko',
     allowed_note_ids=None,
     collect_sources=False,
+    summaries=None,
 ):
     cid = str(crow['id'])
     wid = str(crow['workspace_id'])
@@ -291,6 +328,7 @@ def run_collection_query(
         raise ValueError('undated_only cannot be combined with a date range')
     limit = rules.strict_int(limit, 'limit', minimum=1, maximum=500)
     offset = rules.strict_int(offset, 'offset', minimum=0)
+    summary_specs = rules.validate_summaries(summaries, prop_map)
 
     readable = readable_note_ids(scope, c)
     if allowed_note_ids is not None:
@@ -379,6 +417,54 @@ def run_collection_query(
         ).fetchall()
         group_totals = [{'key': r['key'], 'count': int(r['n'])} for r in grouped]
 
+    summaries_result = None
+    if summary_specs is not None:
+        base_sql = ' AND '.join(base_where)
+        pids = list(dict.fromkeys(spec['property_id'] for spec in summary_specs))
+        filtered_results = {}
+        grouped_results = {}
+        for pid in pids:
+            expr, expr_params = _number_expr(pid)
+            row = c.execute(
+                EFFECTIVE_ITEMS_CTE
+                + f", scoped AS (SELECT {expr} AS v FROM effective_rows r WHERE {base_sql}) "
+                "SELECT count(v) AS populated_count, sum(v) AS sum_value, avg(v) AS avg_value "
+                "FROM scoped WHERE v::text NOT IN ('NaN', 'Infinity', '-Infinity')",
+                cte_params + expr_params + base_params,
+            ).fetchone()
+            filtered_results[pid] = row
+            if gb_pid:
+                gexpr, gparams = _group_expr(gb_pid, prop_map)
+                group_rows = c.execute(
+                    EFFECTIVE_ITEMS_CTE
+                    + f", scoped AS (SELECT {gexpr} AS group_key, {expr} AS v "
+                    f"FROM effective_rows r WHERE {base_sql}) "
+                    "SELECT group_key, "
+                    "count(v) FILTER (WHERE v::text NOT IN ('NaN', 'Infinity', '-Infinity')) AS populated_count, "
+                    "sum(v) FILTER (WHERE v::text NOT IN ('NaN', 'Infinity', '-Infinity')) AS sum_value, "
+                    "avg(v) FILTER (WHERE v::text NOT IN ('NaN', 'Infinity', '-Infinity')) AS avg_value "
+                    "FROM scoped GROUP BY group_key ORDER BY group_key NULLS LAST",
+                    cte_params + gparams + expr_params + base_params,
+                ).fetchall()
+                grouped_results[pid] = {r['group_key']: r for r in group_rows}
+        filtered_entries = [
+            _summary_entry(spec['property_id'], spec['op'], filtered_results.get(spec['property_id']))
+            for spec in summary_specs
+        ]
+        group_entries = []
+        if gb_pid:
+            for total in group_totals:
+                key = total['key']
+                entries = [
+                    _summary_entry(
+                        spec['property_id'], spec['op'],
+                        grouped_results.get(spec['property_id'], {}).get(key),
+                    )
+                    for spec in summary_specs
+                ]
+                group_entries.append({'key': key, 'summaries': entries})
+        summaries_result = {'filtered': filtered_entries, 'groups': group_entries}
+
     final_where = list(base_where)
     final_params = list(base_params)
     if group_key is not UNSET:
@@ -444,4 +530,6 @@ def run_collection_query(
     }
     if collect_sources:
         result['source_note_ids'] = source_note_ids
+    if summaries_result is not None:
+        result['summaries'] = summaries_result
     return result

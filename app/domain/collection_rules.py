@@ -27,6 +27,9 @@ MAX_VIEWS = 20
 MAX_FILTERS = 12
 MAX_SORTS = 3
 MAX_REWRITE_ROWS = 500
+SUMMARY_OPS = {'sum', 'avg', 'populated_count'}
+SUMMARY_OPS_OPTIONAL = SUMMARY_OPS | {'none'}
+MAX_SUMMARIES = MAX_PROPERTIES * 4
 BUILTIN_FIELDS = {'title', 'created', 'updated', 'position'}
 UNSET = object()
 
@@ -1015,6 +1018,40 @@ def validate_group_by(raw, prop_map):
     if prop_map[pid]['type'] not in ('select', 'checkbox'):
         raise ValueError('Grouping requires a select or checkbox field')
     return pid
+
+
+def validate_summaries(raw, prop_map):
+    """Validate optional per-property numeric summaries for collection queries.
+
+    Each item must be {"property_id": str, "op": str}. Only declared numeric
+    properties of the current collection are accepted; "none" disables a
+    summary entry without computing anything.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or len(raw) > MAX_SUMMARIES:
+        raise ValueError('Invalid summaries')
+    clean = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, dict) or set(item.keys()) != {'property_id', 'op'}:
+            raise ValueError('Invalid summary')
+        pid = item.get('property_id')
+        op = item.get('op')
+        if not isinstance(pid, str) or pid not in prop_map:
+            raise ValueError('Unknown summary property')
+        prop = prop_map[pid]
+        if not isinstance(prop, dict) or prop.get('type') != 'number':
+            raise ValueError('Summary property must be numeric')
+        if not isinstance(op, str) or op not in SUMMARY_OPS_OPTIONAL:
+            raise ValueError('Invalid summary operation')
+        key = (pid, op)
+        if key in seen:
+            raise ValueError('Duplicate summary')
+        seen.add(key)
+        if op != 'none':
+            clean.append({'property_id': pid, 'op': op})
+    return clean
 
 
 def validate_date_property(raw, prop_map, *, required=False):
