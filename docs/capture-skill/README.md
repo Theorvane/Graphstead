@@ -140,10 +140,13 @@ python scripts/install_capture_package.py --client claude --base-url <approved-e
   are never altered or reassigned, and separator newlines are preserved when
   user content follows the block.
 - Apply stages and validates pending writes and directory writability before
-  publishing client changes. On any failure during apply or uninstall it rolls
-  back only that invocation's changes from validated snapshots, preserves
-  pre-existing user files and index bytes, and returns a structured non-zero
-  error without a traceback.
+  publishing client changes. On any failure or interruption (including Ctrl-C /
+  `KeyboardInterrupt`, with `SIGINT` shielded during the commit and rollback
+  critical sections) it rolls back only that invocation's changes from validated
+  snapshots, removes its own staged files and directories, preserves pre-existing
+  user files and index bytes, and returns a structured non-zero error without a
+  traceback reporting either rollback complete or rollback incomplete with the
+  residual cleanup paths.
 - Target-home symlinks and symlink ancestors are rejected before planning,
   including dry-run. On macOS (`sys.platform == "darwin"`) only the intended
   root-level OS aliases `/etc` to `/private/etc`, `/tmp` to `/private/tmp`, and

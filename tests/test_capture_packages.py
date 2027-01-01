@@ -1646,6 +1646,321 @@ class CapturePackageInstallerTests(unittest.TestCase):
             self.assertEqual(code, 0, errors)
             self.assertTrue(json.loads(output)['ok'])
 
+    def test_keyboard_interrupt_during_install_and_uninstall_rolls_back_all_clients(self):
+        for client in self.CLIENTS:
+            with self.subTest(client=client, operation='install'), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                self.seed_unrelated(home, client)
+                before = self.snapshot_tree(home)
+                install_args = [
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                real_replace = os.replace
+                calls = {'count': 0}
+
+                def interrupt_second_replace(source, destination):
+                    calls['count'] += 1
+                    if calls['count'] == 2:
+                        raise KeyboardInterrupt()
+                    return real_replace(source, destination)
+
+                with patch.object(self.installer.os, 'replace', side_effect=interrupt_second_replace):
+                    code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 130)
+                data = json.loads(output)
+                self.assertFalse(data['ok'])
+                self.assertIs(data['rollback_complete'], True)
+                self.assertEqual(data['rollback_errors'], [])
+                self.assertIn('rollback complete', data['error'])
+                self.assertNotIn('rollback incomplete', data['error'])
+                self.assertNotIn('Traceback', output + errors)
+                self.assertEqual(self.snapshot_tree(home), before)
+
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+                uninstall_args = [
+                    '--client', client, '--target-home', str(home), '--uninstall', '--apply', '--json',
+                ]
+                code, output, errors = self.run_installer(uninstall_args)
+                self.assertEqual(code, 0, errors)
+
+            with self.subTest(client=client, operation='uninstall'), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                self.seed_unrelated(home, client)
+                install_args = [
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+                before = self.snapshot_tree(home)
+                uninstall_args = [
+                    '--client', client, '--target-home', str(home), '--uninstall', '--apply', '--json',
+                ]
+                real_unlink = os.unlink
+                calls = {'count': 0}
+
+                def interrupt_second_unlink(path):
+                    calls['count'] += 1
+                    if calls['count'] == 2:
+                        raise KeyboardInterrupt()
+                    return real_unlink(path)
+
+                with patch.object(self.installer.os, 'unlink', side_effect=interrupt_second_unlink):
+                    code, output, errors = self.run_installer(uninstall_args)
+                self.assertEqual(code, 130)
+                data = json.loads(output)
+                self.assertFalse(data['ok'])
+                self.assertIs(data['rollback_complete'], True)
+                self.assertEqual(data['rollback_errors'], [])
+                self.assertIn('rollback complete', data['error'])
+                self.assertNotIn('rollback incomplete', data['error'])
+                self.assertNotIn('Traceback', output + errors)
+                self.assertEqual(self.snapshot_tree(home), before)
+
+                code, output, errors = self.run_installer(uninstall_args)
+                self.assertEqual(code, 0, errors)
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+
+    def test_second_keyboard_interrupt_during_rollback_still_restores_all_entries(self):
+        for client in self.CLIENTS:
+            with self.subTest(client=client, operation='install'), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                self.seed_unrelated(home, client)
+                before = self.snapshot_tree(home)
+                install_args = [
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                real_replace = os.replace
+                state = {'count': 0, 'interrupted': False, 'second': False}
+
+                def double_interrupt_replace(source, destination):
+                    if not state['interrupted']:
+                        state['count'] += 1
+                        if state['count'] == 2:
+                            state['interrupted'] = True
+                            raise KeyboardInterrupt()
+                        return real_replace(source, destination)
+                    if not state['second']:
+                        state['second'] = True
+                        raise KeyboardInterrupt()
+                    return real_replace(source, destination)
+
+                with patch.object(self.installer.os, 'replace', side_effect=double_interrupt_replace):
+                    code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 130)
+                data = json.loads(output)
+                self.assertIs(data['rollback_complete'], True)
+                self.assertEqual(data['rollback_errors'], [])
+                self.assertIn('rollback complete', data['error'])
+                self.assertNotIn('rollback incomplete', data['error'])
+                self.assertNotIn('Traceback', output + errors)
+                self.assertTrue(state['second'])
+                self.assertEqual(self.snapshot_tree(home), before)
+
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+
+            with self.subTest(client=client, operation='uninstall'), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                self.seed_unrelated(home, client)
+                install_args = [
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+                before = self.snapshot_tree(home)
+                uninstall_args = [
+                    '--client', client, '--target-home', str(home), '--uninstall', '--apply', '--json',
+                ]
+                real_unlink = os.unlink
+                real_replace = os.replace
+                state = {'unlink_count': 0, 'interrupted': False, 'second': False}
+
+                def first_interrupt_unlink(path):
+                    if not state['interrupted']:
+                        state['unlink_count'] += 1
+                        if state['unlink_count'] == 2:
+                            state['interrupted'] = True
+                            raise KeyboardInterrupt()
+                    return real_unlink(path)
+
+                def second_interrupt_replace(source, destination):
+                    if state['interrupted'] and not state['second']:
+                        state['second'] = True
+                        raise KeyboardInterrupt()
+                    return real_replace(source, destination)
+
+                with patch.object(self.installer.os, 'unlink', side_effect=first_interrupt_unlink), \
+                        patch.object(self.installer.os, 'replace', side_effect=second_interrupt_replace):
+                    code, output, errors = self.run_installer(uninstall_args)
+                self.assertEqual(code, 130)
+                data = json.loads(output)
+                self.assertIs(data['rollback_complete'], True)
+                self.assertEqual(data['rollback_errors'], [])
+                self.assertIn('rollback complete', data['error'])
+                self.assertNotIn('rollback incomplete', data['error'])
+                self.assertNotIn('Traceback', output + errors)
+                self.assertTrue(state['second'])
+                self.assertEqual(self.snapshot_tree(home), before)
+
+                code, output, errors = self.run_installer(uninstall_args)
+                self.assertEqual(code, 0, errors)
+
+    def test_chmod_failure_after_guard_scripts_mkdir_rolls_back_all_clients(self):
+        for client in self.CLIENTS:
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                before = self.snapshot_tree(home)
+                real_chmod = os.chmod
+
+                def fail_scripts_chmod(path, mode):
+                    if Path(path).name == 'scripts':
+                        raise PermissionError('synthetic chmod failure')
+                    return real_chmod(path, mode)
+
+                install_args = [
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                with patch.object(self.installer.os, 'chmod', side_effect=fail_scripts_chmod):
+                    code, output, errors = self.run_installer(install_args)
+                self.assertNotEqual(code, 0)
+                data = json.loads(output)
+                self.assertFalse(data['ok'])
+                self.assertIs(data['rollback_complete'], True)
+                self.assertEqual(data['rollback_errors'], [])
+                self.assertIn('rollback complete', data['error'])
+                self.assertNotIn('rollback incomplete', data['error'])
+                self.assertNotIn('Traceback', output + errors)
+                self.assertEqual(self.snapshot_tree(home), before)
+
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+
+    def test_exclusive_index_close_failure_rolls_back_index_and_directories(self):
+        for client in self.CLIENTS:
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                index_path = home / '.graphstead' / 'capture-keys.txt'
+                before = self.snapshot_tree(home)
+                real_close = os.close
+                raised = {'done': False}
+
+                def fail_index_close(descriptor):
+                    if index_path.exists() and not raised['done']:
+                        raised['done'] = True
+                        raise OSError('synthetic close failure')
+                    return real_close(descriptor)
+
+                install_args = [
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                with patch.object(self.installer.os, 'close', side_effect=fail_index_close):
+                    code, output, errors = self.run_installer(install_args)
+                self.assertTrue(raised['done'])
+                self.assertNotEqual(code, 0)
+                data = json.loads(output)
+                self.assertFalse(data['ok'])
+                self.assertIs(data['rollback_complete'], True)
+                self.assertEqual(data['rollback_errors'], [])
+                self.assertIn('rollback complete', data['error'])
+                self.assertNotIn('rollback incomplete', data['error'])
+                self.assertNotIn('Traceback', output + errors)
+                self.assertEqual(self.snapshot_tree(home), before)
+
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+
+    def test_failed_staged_temp_cleanup_reports_incomplete_rollback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            before = self.snapshot_tree(home)
+            real_replace = os.replace
+            replace_calls = {'count': 0}
+
+            def fail_second_replace(source, destination):
+                replace_calls['count'] += 1
+                if replace_calls['count'] == 2:
+                    raise PermissionError('synthetic publish failure')
+                return real_replace(source, destination)
+
+            real_unlink = os.unlink
+            unlink_state = {'failed': False}
+
+            def fail_one_temp_unlink(path):
+                if Path(path).name.startswith('.graphstead-tmp-') and not unlink_state['failed']:
+                    unlink_state['failed'] = True
+                    raise PermissionError('synthetic temp cleanup failure')
+                return real_unlink(path)
+
+            with patch.object(self.installer.os, 'replace', side_effect=fail_second_replace), \
+                    patch.object(self.installer.os, 'unlink', side_effect=fail_one_temp_unlink):
+                code, output, errors = self.run_installer([
+                    '--client', 'claude', '--target-home', str(home),
+                    '--base-url', self.BASE_URL, '--apply', '--json',
+                ])
+            self.assertNotEqual(code, 0)
+            data = json.loads(output)
+            self.assertFalse(data['ok'])
+            self.assertIs(data['rollback_complete'], False)
+            self.assertTrue(data['rollback_errors'])
+            self.assertIn('rollback incomplete', data['error'])
+            self.assertNotIn('rollback complete', data['error'])
+            self.assertNotIn('was rolled back', data['error'])
+            self.assertNotIn('Traceback', output + errors)
+
+            residual_temp = sorted(home.rglob('.graphstead-tmp-*'))
+            self.assertEqual(len(residual_temp), 1)
+            residual_path = residual_temp[0]
+            self.assertTrue(any(str(residual_path) in entry for entry in data['rollback_errors']))
+            self.assertIn(str(residual_path), data['error'])
+            after = self.snapshot_tree(home)
+            added = set(after) - set(before)
+            for relative in added:
+                path = home / relative
+                self.assertTrue(path.is_dir() or path == residual_path, relative)
+
+    def test_failed_undo_of_published_file_reports_only_incomplete_rollback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self.seed_unrelated(home, 'claude')
+            before = self.snapshot_tree(home)
+            real_replace = os.replace
+            calls = {'count': 0}
+
+            def fail_publish_and_undo(source, destination):
+                calls['count'] += 1
+                if calls['count'] in (2, 3):
+                    raise PermissionError('synthetic publish or undo failure')
+                return real_replace(source, destination)
+
+            with patch.object(self.installer.os, 'replace', side_effect=fail_publish_and_undo):
+                code, output, errors = self.run_installer([
+                    '--client', 'claude', '--target-home', str(home),
+                    '--base-url', self.BASE_URL, '--apply', '--json',
+                ])
+            self.assertNotEqual(code, 0)
+            data = json.loads(output)
+            self.assertFalse(data['ok'])
+            self.assertIs(data['rollback_complete'], False)
+            config_path = home / '.claude.json'
+            self.assertTrue(any(str(config_path) in entry for entry in data['rollback_errors']))
+            self.assertIn('rollback incomplete', data['error'])
+            self.assertNotIn('rollback complete', data['error'])
+            self.assertNotIn('was rolled back', data['error'])
+            self.assertNotIn('Traceback', output + errors)
+
+            after = self.snapshot_tree(home)
+            self.assertEqual(set(after), set(before))
+            changed = {relative for relative in before if before[relative] != after[relative]}
+            self.assertEqual(changed, {'.claude.json'})
+
     def test_root_alias_exception_is_narrow_and_documented(self):
         self.assertFalse(self.installer._is_allowed_root_alias(Path('/not-an-os-alias')))
         if sys.platform == 'darwin':

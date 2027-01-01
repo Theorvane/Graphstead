@@ -13,9 +13,11 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import sys
 import tempfile
+import threading
 import tomllib
 from pathlib import Path
 
@@ -40,9 +42,48 @@ GUARD_SOURCE = Path(__file__).resolve().parent / 'capture_guard.py'
 
 
 class InstallerError(Exception):
-    def __init__(self, message, code=2):
+    def __init__(self, message, code=2, rollback_complete=None, rollback_errors=None):
         super().__init__(message)
         self.code = code
+        self.rollback_complete = rollback_complete
+        self.rollback_errors = list(rollback_errors) if rollback_errors is not None else None
+
+
+class SigintGuard:
+    __slots__ = ('installed', 'previous', 'pending')
+
+    def __init__(self):
+        self.installed = False
+        self.previous = None
+        self.pending = False
+
+    def __enter__(self):
+        if threading.current_thread() is not threading.main_thread():
+            return self
+        try:
+            self.previous = signal.getsignal(signal.SIGINT)
+
+            def handler(signum, frame):
+                self.pending = True
+
+            signal.signal(signal.SIGINT, handler)
+            self.installed = True
+        except (ValueError, OSError):
+            self.installed = False
+        return self
+
+    def check(self):
+        if self.installed and self.pending:
+            self.pending = False
+            raise KeyboardInterrupt
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self.installed:
+            try:
+                signal.signal(signal.SIGINT, self.previous)
+            except (ValueError, OSError):
+                pass
+        return False
 
 
 class SafeArgumentParser(argparse.ArgumentParser):
@@ -1003,6 +1044,11 @@ def plan_uninstall(home, client):
     return changes
 
 
+def _record_cleanup_error(errors, path, error):
+    name = error if isinstance(error, str) else error.__class__.__name__
+    errors.append(str(path) + ' (' + name + ')')
+
+
 def _ensure_private_dirs(home, directory, created_dirs=None):
     relative = directory.relative_to(home)
     current = home
@@ -1012,52 +1058,72 @@ def _ensure_private_dirs(home, directory, created_dirs=None):
             info = os.lstat(current)
         except FileNotFoundError:
             os.mkdir(current, 0o700)
-            os.chmod(current, 0o700)
             if created_dirs is not None:
                 created_dirs.append(current)
+            os.chmod(current, 0o700)
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise InstallerError('unsafe directory during write: ' + str(relative), 3)
 
 
-def _stage_temp_file(home, path, content, created_dirs):
+def _stage_temp_file(home, path, content, created_dirs, cleanup_errors):
     _ensure_private_dirs(home, path.parent, created_dirs)
     descriptor, temporary = tempfile.mkstemp(prefix='.graphstead-tmp-', dir=str(path.parent))
+    descriptor_open = True
     try:
         os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, 'wb') as handle:
+        handle = os.fdopen(descriptor, 'wb')
+        descriptor_open = False
+        with handle:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
     except BaseException:
+        if descriptor_open:
+            try:
+                os.close(descriptor)
+            except BaseException:
+                pass
         try:
             os.unlink(temporary)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except BaseException as cleanup_error:
+            _record_cleanup_error(cleanup_errors, temporary, cleanup_error)
         raise
     return temporary
 
 
-def _restore_file(home, path, raw, mode):
+def _restore_file(home, path, raw, mode, cleanup_errors):
     _ensure_private_dirs(home, path.parent)
     descriptor, temporary = tempfile.mkstemp(prefix='.graphstead-restore-', dir=str(path.parent))
+    descriptor_open = True
     try:
         os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, 'wb') as handle:
+        handle = os.fdopen(descriptor, 'wb')
+        descriptor_open = False
+        with handle:
             handle.write(raw)
             handle.flush()
             os.fsync(handle.fileno())
             os.fchmod(handle.fileno(), mode)
         os.replace(temporary, path)
     except BaseException:
+        if descriptor_open:
+            try:
+                os.close(descriptor)
+            except BaseException:
+                pass
         try:
             os.unlink(temporary)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except BaseException as cleanup_error:
+            _record_cleanup_error(cleanup_errors, temporary, cleanup_error)
         raise
 
 
-def _create_empty_index_exclusive(home, path, created_dirs=None):
+def _create_empty_index_exclusive(home, path, created_dirs=None, cleanup_errors=None):
     _ensure_private_dirs(home, path.parent, created_dirs)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
@@ -1065,15 +1131,24 @@ def _create_empty_index_exclusive(home, path, created_dirs=None):
     except FileExistsError as error:
         raise InstallerError('duplicate-key index appeared during apply; refusing to overwrite', 3) from error
     try:
-        os.fchmod(descriptor, 0o600)
-    except BaseException:
+        try:
+            os.fchmod(descriptor, 0o600)
+        except BaseException:
+            try:
+                os.close(descriptor)
+            except BaseException:
+                pass
+            raise
         os.close(descriptor)
+    except BaseException:
         try:
             os.unlink(path)
-        except OSError:
+        except FileNotFoundError:
             pass
+        except BaseException as cleanup_error:
+            if cleanup_errors is not None:
+                _record_cleanup_error(cleanup_errors, path, cleanup_error)
         raise
-    os.close(descriptor)
 
 
 def _parent_writable(path):
@@ -1091,94 +1166,165 @@ def _rmdir_if_empty(path):
         pass
 
 
-def _rollback_applied(home, applied, created_dirs):
-    failure = None
-    for action, path, snapshot in reversed(applied):
+def _current_file_state(path):
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return False, None, None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return True, None, None
+    return True, Path(path).read_bytes(), stat.S_IMODE(info.st_mode)
+
+
+def _undo_journal_entry(home, entry, rollback_errors):
+    action, path, snapshot, expected = entry
+    for attempt in range(3):
         try:
-            if action == 'created':
+            if action == 'create_file':
                 try:
-                    os.unlink(path)
+                    info = os.lstat(path)
                 except FileNotFoundError:
-                    pass
-            else:
-                _restore_file(home, path, snapshot.raw, snapshot.mode)
-        except Exception as error:
-            if failure is None:
-                failure = error
+                    return
+                if stat.S_ISREG(info.st_mode) and Path(path).read_bytes() == expected:
+                    os.unlink(path)
+                    return
+                _record_cleanup_error(rollback_errors, path, 'unexpected residual file')
+                return
+            exists, raw, mode = _current_file_state(path)
+            if exists and raw == snapshot.raw and mode == snapshot.mode:
+                return
+            _restore_file(home, path, snapshot.raw, snapshot.mode, rollback_errors)
+            return
+        except KeyboardInterrupt:
+            continue
+        except BaseException as error:
+            _record_cleanup_error(rollback_errors, path, error)
+            return
+    _record_cleanup_error(rollback_errors, path, KeyboardInterrupt)
+
+
+def _cleanup_unlink(path, rollback_errors):
+    for attempt in range(3):
+        try:
+            os.unlink(path)
+            return
+        except FileNotFoundError:
+            return
+        except KeyboardInterrupt:
+            continue
+        except BaseException as error:
+            _record_cleanup_error(rollback_errors, path, error)
+            return
+    _record_cleanup_error(rollback_errors, path, KeyboardInterrupt)
+
+
+def _cleanup_rmdir(path, rollback_errors):
+    for attempt in range(3):
+        try:
+            os.rmdir(path)
+            return
+        except FileNotFoundError:
+            return
+        except KeyboardInterrupt:
+            continue
+        except BaseException as error:
+            _record_cleanup_error(rollback_errors, path, error)
+            return
+    _record_cleanup_error(rollback_errors, path, KeyboardInterrupt)
+
+
+def _rollback_transaction(home, journal, staged, created_dirs, rollback_errors):
+    for entry in reversed(journal):
+        _undo_journal_entry(home, entry, rollback_errors)
+    for temporary in list(staged.values()):
+        _cleanup_unlink(temporary, rollback_errors)
     for directory in reversed(created_dirs):
-        _rmdir_if_empty(directory)
-    return failure
+        _cleanup_rmdir(directory, rollback_errors)
 
 
 def apply_changes(home, client, changes):
     ordered = [change for change in changes if change['action'] in ('create', 'update', 'remove')]
     staged = {}
     created_dirs = []
-    applied = []
-    try:
-        for index, change in enumerate(ordered):
-            action = change['action']
-            relative = change['_relative']
-            expected = change['_snapshot']
-            path = _safe_target(home, relative)
-            current = _snapshot(home, relative)
-            if action == 'create':
-                if current.exists:
-                    raise InstallerError('target appeared during apply; refusing to overwrite: ' + relative, 3)
-                if change['kind'] == 'index':
+    journal = []
+    rollback_errors = []
+    guard = SigintGuard()
+    with guard:
+        try:
+            for index, change in enumerate(ordered):
+                guard.check()
+                action = change['action']
+                relative = change['_relative']
+                expected = change['_snapshot']
+                path = _safe_target(home, relative)
+                current = _snapshot(home, relative)
+                if action == 'create':
+                    if current.exists:
+                        raise InstallerError('target appeared during apply; refusing to overwrite: ' + relative, 3)
+                    if change['kind'] == 'index':
+                        if not _parent_writable(path):
+                            raise InstallerError('target parent directory is not writable: ' + relative, 3)
+                    else:
+                        staged[index] = _stage_temp_file(
+                            home, path, change['_content'], created_dirs, rollback_errors,
+                        )
+                elif action == 'update':
+                    if not current.exists or current.raw != expected.raw:
+                        raise InstallerError('target changed during apply; refusing to overwrite: ' + relative, 3)
+                    staged[index] = _stage_temp_file(
+                        home, path, change['_content'], created_dirs, rollback_errors,
+                    )
+                elif action == 'remove':
+                    if not current.exists or current.raw != expected.raw:
+                        raise InstallerError('target changed during apply; refusing to remove: ' + relative, 3)
                     if not _parent_writable(path):
                         raise InstallerError('target parent directory is not writable: ' + relative, 3)
-                else:
-                    staged[index] = _stage_temp_file(home, path, change['_content'], created_dirs)
-            elif action == 'update':
-                if not current.exists or current.raw != expected.raw:
-                    raise InstallerError('target changed during apply; refusing to overwrite: ' + relative, 3)
-                staged[index] = _stage_temp_file(home, path, change['_content'], created_dirs)
-            elif action == 'remove':
-                if not current.exists or current.raw != expected.raw:
-                    raise InstallerError('target changed during apply; refusing to remove: ' + relative, 3)
-                if not _parent_writable(path):
-                    raise InstallerError('target parent directory is not writable: ' + relative, 3)
-        for index, change in enumerate(ordered):
-            action = change['action']
-            path = _safe_target(home, change['_relative'])
-            if action == 'create':
-                if change['kind'] == 'index':
-                    _create_empty_index_exclusive(home, path, created_dirs)
-                    applied.append(('created', path, None))
-                else:
+                guard.check()
+            for index, change in enumerate(ordered):
+                guard.check()
+                action = change['action']
+                path = _safe_target(home, change['_relative'])
+                if action == 'create':
+                    if change['kind'] == 'index':
+                        journal.append(('create_file', path, None, b''))
+                        _create_empty_index_exclusive(home, path, created_dirs, rollback_errors)
+                    else:
+                        temporary = staged[index]
+                        journal.append(('create_file', path, None, change['_content']))
+                        os.replace(temporary, path)
+                        staged.pop(index)
+                elif action == 'update':
                     temporary = staged[index]
+                    journal.append(('update_file', path, change['_snapshot'], None))
                     os.replace(temporary, path)
                     staged.pop(index)
-                    applied.append(('created', path, None))
-            elif action == 'update':
-                temporary = staged[index]
-                os.replace(temporary, path)
-                staged.pop(index)
-                applied.append(('updated', path, change['_snapshot']))
-            elif action == 'remove':
-                os.unlink(path)
-                applied.append(('removed', path, change['_snapshot']))
-    except Exception as error:
-        for temporary in staged.values():
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-        rollback_failure = _rollback_applied(home, applied, created_dirs)
-        if isinstance(error, InstallerError):
-            message = str(error)
-        else:
-            message = 'apply failed and was rolled back: ' + error.__class__.__name__
-        if rollback_failure is not None:
-            message += '; rollback incomplete: ' + rollback_failure.__class__.__name__
-        if rollback_failure is None and isinstance(error, InstallerError):
-            raise
-        raise InstallerError(message, 3) from error
-    if any(change['action'] == 'remove' for change in changes):
-        skill_rel, guard_rel = _skill_paths(client)
-        _rmdir_if_empty(home / Path(guard_rel).parent)
-        _rmdir_if_empty(home / Path(skill_rel).parent)
+                elif action == 'remove':
+                    journal.append(('remove_file', path, change['_snapshot'], None))
+                    os.unlink(path)
+                guard.check()
+            guard.check()
+        except BaseException as error:
+            _rollback_transaction(home, journal, staged, created_dirs, rollback_errors)
+            rollback_errors = list(dict.fromkeys(rollback_errors))
+            rollback_complete = not rollback_errors
+            if isinstance(error, KeyboardInterrupt):
+                reason = 'interrupted'
+                code = 130
+            elif isinstance(error, InstallerError):
+                reason = str(error)
+                code = error.code
+            else:
+                reason = 'apply failed (' + error.__class__.__name__ + ')'
+                code = 3
+            if rollback_complete:
+                message = reason + '; rollback complete'
+            else:
+                message = reason + '; rollback incomplete: ' + ', '.join(rollback_errors)
+            raise InstallerError(message, code, rollback_complete, rollback_errors) from error
+        if any(change['action'] == 'remove' for change in changes):
+            skill_rel, guard_rel = _skill_paths(client)
+            _rmdir_if_empty(home / Path(guard_rel).parent)
+            _rmdir_if_empty(home / Path(skill_rel).parent)
 
 
 def public_actions(changes):
@@ -1241,10 +1387,21 @@ def main(argv=None):
     except InstallerError as error:
         message = str(error)
         if args.json:
-            print(json.dumps({'ok': False, 'error': message, 'client': args.client}, sort_keys=True))
+            payload = {'ok': False, 'error': message, 'client': args.client}
+            if error.rollback_complete is not None:
+                payload['rollback_complete'] = error.rollback_complete
+                payload['rollback_errors'] = list(error.rollback_errors or [])
+            print(json.dumps(payload, sort_keys=True))
         else:
             print('error: ' + message, file=sys.stderr)
         return error.code
+    except KeyboardInterrupt:
+        message = 'interrupted'
+        if args.json:
+            print(json.dumps({'ok': False, 'error': message, 'client': args.client}, sort_keys=True))
+        else:
+            print('error: ' + message, file=sys.stderr)
+        return 130
     except OSError as error:
         message = 'filesystem error: ' + error.__class__.__name__
         if args.json:
