@@ -49,6 +49,10 @@ class InstallerError(Exception):
         self.rollback_errors = list(rollback_errors) if rollback_errors is not None else None
 
 
+class IndexConflictError(InstallerError):
+    pass
+
+
 class SigintGuard:
     __slots__ = ('installed', 'previous', 'pending')
 
@@ -1049,6 +1053,11 @@ def _record_cleanup_error(errors, path, error):
     errors.append(str(path) + ' (' + name + ')')
 
 
+def _clear_cleanup_errors(errors, path):
+    prefix = str(path) + ' ('
+    errors[:] = [item for item in errors if not item.startswith(prefix)]
+
+
 def _ensure_private_dirs(home, directory, created_dirs=None):
     relative = directory.relative_to(home)
     current = home
@@ -1057,9 +1066,21 @@ def _ensure_private_dirs(home, directory, created_dirs=None):
         try:
             info = os.lstat(current)
         except FileNotFoundError:
-            os.mkdir(current, 0o700)
             if created_dirs is not None:
                 created_dirs.append(current)
+            try:
+                os.mkdir(current, 0o700)
+            except FileExistsError:
+                if created_dirs is not None and current in created_dirs:
+                    created_dirs.remove(current)
+                info = os.lstat(current)
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                    raise InstallerError('unsafe directory during write: ' + str(relative), 3)
+                continue
+            except BaseException:
+                if created_dirs is not None and current in created_dirs and not os.path.lexists(current):
+                    created_dirs.remove(current)
+                raise
             os.chmod(current, 0o700)
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
@@ -1123,13 +1144,19 @@ def _restore_file(home, path, raw, mode, cleanup_errors):
         raise
 
 
-def _create_empty_index_exclusive(home, path, created_dirs=None, cleanup_errors=None):
+def _create_empty_index_exclusive(home, path, created_dirs=None, cleanup_errors=None, intent=None):
     _ensure_private_dirs(home, path.parent, created_dirs)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
         descriptor = os.open(path, flags, 0o600)
     except FileExistsError as error:
-        raise InstallerError('duplicate-key index appeared during apply; refusing to overwrite', 3) from error
+        raise IndexConflictError('duplicate-key index appeared during apply; refusing to overwrite', 3) from error
+    if intent is not None:
+        intent['created'] = True
+        try:
+            intent['inode'] = os.fstat(descriptor).st_ino
+        except OSError:
+            intent['inode'] = None
     try:
         try:
             os.fchmod(descriptor, 0o600)
@@ -1144,7 +1171,8 @@ def _create_empty_index_exclusive(home, path, created_dirs=None, cleanup_errors=
         try:
             os.unlink(path)
         except FileNotFoundError:
-            pass
+            if cleanup_errors is not None:
+                _clear_cleanup_errors(cleanup_errors, path)
         except BaseException as cleanup_error:
             if cleanup_errors is not None:
                 _record_cleanup_error(cleanup_errors, path, cleanup_error)
@@ -1177,23 +1205,53 @@ def _current_file_state(path):
 
 
 def _undo_journal_entry(home, entry, rollback_errors):
-    action, path, snapshot, expected = entry
+    if not isinstance(entry, dict):
+        action, path, snapshot, expected = entry
+        if action == 'create_file':
+            if expected == b'':
+                entry = {'action': 'create_index', 'path': path, 'created': False, 'inode': None}
+            else:
+                entry = {'action': 'create_file', 'path': path, 'expected': expected}
+        else:
+            entry = {'action': action, 'path': path, 'snapshot': snapshot}
+    action = entry['action']
+    path = entry['path']
     for attempt in range(3):
         try:
             if action == 'create_file':
                 try:
                     info = os.lstat(path)
                 except FileNotFoundError:
+                    _clear_cleanup_errors(rollback_errors, path)
                     return
-                if stat.S_ISREG(info.st_mode) and Path(path).read_bytes() == expected:
+                if stat.S_ISREG(info.st_mode) and Path(path).read_bytes() == entry['expected']:
                     os.unlink(path)
+                    _clear_cleanup_errors(rollback_errors, path)
                     return
                 _record_cleanup_error(rollback_errors, path, 'unexpected residual file')
                 return
+            if action == 'create_index':
+                if not entry.get('created'):
+                    return
+                try:
+                    info = os.lstat(path)
+                except FileNotFoundError:
+                    _clear_cleanup_errors(rollback_errors, path)
+                    return
+                inode = entry.get('inode')
+                if not stat.S_ISREG(info.st_mode) or (inode is not None and info.st_ino != inode):
+                    _record_cleanup_error(rollback_errors, path, 'unexpected residual file')
+                    return
+                os.unlink(path)
+                _clear_cleanup_errors(rollback_errors, path)
+                return
+            snapshot = entry['snapshot']
             exists, raw, mode = _current_file_state(path)
             if exists and raw == snapshot.raw and mode == snapshot.mode:
+                _clear_cleanup_errors(rollback_errors, path)
                 return
             _restore_file(home, path, snapshot.raw, snapshot.mode, rollback_errors)
+            _clear_cleanup_errors(rollback_errors, path)
             return
         except KeyboardInterrupt:
             continue
@@ -1207,8 +1265,10 @@ def _cleanup_unlink(path, rollback_errors):
     for attempt in range(3):
         try:
             os.unlink(path)
+            _clear_cleanup_errors(rollback_errors, path)
             return
         except FileNotFoundError:
+            _clear_cleanup_errors(rollback_errors, path)
             return
         except KeyboardInterrupt:
             continue
@@ -1222,8 +1282,10 @@ def _cleanup_rmdir(path, rollback_errors):
     for attempt in range(3):
         try:
             os.rmdir(path)
+            _clear_cleanup_errors(rollback_errors, path)
             return
         except FileNotFoundError:
+            _clear_cleanup_errors(rollback_errors, path)
             return
         except KeyboardInterrupt:
             continue
@@ -1286,20 +1348,21 @@ def apply_changes(home, client, changes):
                 path = _safe_target(home, change['_relative'])
                 if action == 'create':
                     if change['kind'] == 'index':
-                        journal.append(('create_file', path, None, b''))
-                        _create_empty_index_exclusive(home, path, created_dirs, rollback_errors)
+                        intent = {'action': 'create_index', 'path': path, 'created': False, 'inode': None}
+                        journal.append(intent)
+                        _create_empty_index_exclusive(home, path, created_dirs, rollback_errors, intent)
                     else:
                         temporary = staged[index]
-                        journal.append(('create_file', path, None, change['_content']))
+                        journal.append({'action': 'create_file', 'path': path, 'expected': change['_content']})
                         os.replace(temporary, path)
                         staged.pop(index)
                 elif action == 'update':
                     temporary = staged[index]
-                    journal.append(('update_file', path, change['_snapshot'], None))
+                    journal.append({'action': 'update_file', 'path': path, 'snapshot': change['_snapshot']})
                     os.replace(temporary, path)
                     staged.pop(index)
                 elif action == 'remove':
-                    journal.append(('remove_file', path, change['_snapshot'], None))
+                    journal.append({'action': 'remove_file', 'path': path, 'snapshot': change['_snapshot']})
                     os.unlink(path)
                 guard.check()
             guard.check()

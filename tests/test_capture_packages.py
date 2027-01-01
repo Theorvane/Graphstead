@@ -1961,6 +1961,118 @@ class CapturePackageInstallerTests(unittest.TestCase):
             changed = {relative for relative in before if before[relative] != after[relative]}
             self.assertEqual(changed, {'.claude.json'})
 
+    def test_index_creation_refusal_preserves_preexisting_empty_and_populated_index(self):
+        for name, content in (
+            ('empty', b''),
+            ('populated', b'a' * 64 + b'\n'),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                index = home / '.graphstead' / 'capture-keys.txt'
+                index.parent.mkdir(parents=True)
+                index.write_bytes(content)
+                os.chmod(index, 0o600)
+                before = self.snapshot_tree(home)
+                rollback_errors = []
+                intent = {'action': 'create_index', 'path': index, 'created': False, 'inode': None}
+                journal = [intent]
+                with self.assertRaises(self.installer.IndexConflictError):
+                    self.installer._create_empty_index_exclusive(
+                        home, index, [], rollback_errors, intent,
+                    )
+                self.assertFalse(intent['created'])
+                self.installer._rollback_transaction(home, journal, {}, [], rollback_errors)
+                self.assertEqual(rollback_errors, [])
+                self.assertEqual(self.snapshot_tree(home), before)
+                self.assertEqual(index.read_bytes(), content)
+
+    def test_index_close_error_with_transient_unlink_failure_reports_complete_rollback(self):
+        for client in self.CLIENTS:
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                index_path = home / '.graphstead' / 'capture-keys.txt'
+                before = self.snapshot_tree(home)
+                real_close = os.close
+                close_raised = {'done': False}
+
+                def fail_index_close(descriptor):
+                    if index_path.exists() and not close_raised['done']:
+                        close_raised['done'] = True
+                        raise OSError('synthetic close failure')
+                    return real_close(descriptor)
+
+                real_unlink = os.unlink
+                unlink_raised = {'done': False}
+
+                def fail_first_index_unlink(path):
+                    if Path(path) == index_path.resolve() and not unlink_raised['done']:
+                        unlink_raised['done'] = True
+                        raise PermissionError('transient unlink failure')
+                    return real_unlink(path)
+
+                install_args = [
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                with patch.object(self.installer.os, 'close', side_effect=fail_index_close), \
+                        patch.object(self.installer.os, 'unlink', side_effect=fail_first_index_unlink):
+                    code, output, errors = self.run_installer(install_args)
+                self.assertTrue(close_raised['done'])
+                self.assertTrue(unlink_raised['done'])
+                self.assertNotEqual(code, 0)
+                data = json.loads(output)
+                self.assertFalse(data['ok'])
+                self.assertIs(data['rollback_complete'], True)
+                self.assertEqual(data['rollback_errors'], [])
+                self.assertIn('rollback complete', data['error'])
+                self.assertNotIn('rollback incomplete', data['error'])
+                self.assertNotIn('Traceback', output + errors)
+                self.assertEqual(self.snapshot_tree(home), before)
+
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+
+    def test_direct_keyboard_interrupt_after_first_mkdir_rolls_back_new_directory(self):
+        for client in self.CLIENTS:
+            for preexisting in (False, True):
+                with self.subTest(client=client, preexisting=preexisting), \
+                        tempfile.TemporaryDirectory() as directory:
+                    home = Path(directory)
+                    if preexisting:
+                        root = home / self.ROOTS[client]
+                        root.mkdir()
+                        (root / 'keep.txt').write_text('keep\n', encoding='utf-8')
+                    before = self.snapshot_tree(home)
+                    real_mkdir = os.mkdir
+                    state = {'done': False}
+
+                    def interrupt_first_mkdir(path, mode=0o777):
+                        if not state['done']:
+                            state['done'] = True
+                            real_mkdir(path, mode)
+                            raise KeyboardInterrupt()
+                        return real_mkdir(path, mode)
+
+                    install_args = [
+                        '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                        '--apply', '--json',
+                    ]
+                    with patch.object(self.installer.os, 'mkdir', side_effect=interrupt_first_mkdir):
+                        code, output, errors = self.run_installer(install_args)
+                    self.assertTrue(state['done'])
+                    self.assertEqual(code, 130)
+                    data = json.loads(output)
+                    self.assertFalse(data['ok'])
+                    self.assertIs(data['rollback_complete'], True)
+                    self.assertEqual(data['rollback_errors'], [])
+                    self.assertIn('rollback complete', data['error'])
+                    self.assertNotIn('rollback incomplete', data['error'])
+                    self.assertNotIn('Traceback', output + errors)
+                    self.assertEqual(self.snapshot_tree(home), before)
+
+                    code, output, errors = self.run_installer(install_args)
+                    self.assertEqual(code, 0, errors)
+
     def test_root_alias_exception_is_narrow_and_documented(self):
         self.assertFalse(self.installer._is_allowed_root_alias(Path('/not-an-os-alias')))
         if sys.platform == 'darwin':
