@@ -153,32 +153,48 @@ def _read_object_body(key):
         return None
     except ClientError as exc:
         code = str(((exc.response or {}).get('Error') or {}).get('Code', ''))
-        status = (exc.response or {}).get('ResponseMetadata', {}).get('HTTPStatusCode')
-        if code in ('NoSuchKey', 'NotFound', '404') or status == 404:
+        if code in ('NoSuchKey', '404', 'NotFound'):
             return None
         raise TransientStorageError('object read failed') from None
     except (BotoCoreError, OSError, TimeoutError):
-        raise TransientStorageError('object read failed') from None
-    except Exception:
         raise TransientStorageError('object read failed') from None
     if not isinstance(response, dict):
         raise TransientStorageError('object response invalid')
     body = response.get('Body')
     if body is None:
         raise TransientStorageError('object body unavailable')
+    declared = response.get('ContentLength')
     try:
-        raw = body.read(MAX_REVISION_BYTES + 1)
-    except Exception:
-        raise TransientStorageError('object read failed') from None
-    if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_REVISION_BYTES:
-        return None
+        if declared is not None and (
+            type(declared) is not int
+            or declared < 0
+            or declared > MAX_REVISION_BYTES
+        ):
+            raise TransientStorageError('object length invalid')
+        try:
+            raw = body.read(MAX_REVISION_BYTES + 1)
+        except (BotoCoreError, ClientError, OSError, TimeoutError):
+            raise TransientStorageError('object read failed') from None
+    finally:
+        close = getattr(body, 'close', None)
+        if callable(close):
+            try:
+                close()
+            except (OSError, TimeoutError):
+                pass
+    if not isinstance(raw, (bytes, bytearray)):
+        raise TransientStorageError('object body invalid')
     raw = bytes(raw)
+    if len(raw) > MAX_REVISION_BYTES:
+        raise TransientStorageError('object body too large')
+    if declared is not None and len(raw) != declared:
+        raise TransientStorageError('object read incomplete')
     try:
         raw.decode('utf-8')
     except UnicodeDecodeError:
-        return None
+        raise TransientStorageError('object body is not UTF-8') from None
     if b'\x00' in raw:
-        return None
+        raise TransientStorageError('object body contains NUL')
     return raw
 
 
@@ -281,12 +297,22 @@ def _backfill_batch(c, batch_size):
 
 def backfill_heading_anchor_intents(batch_size=None):
     """Seed current revisions for pre-existing notes in one bounded batch."""
+    with db() as c:
+        return continue_backfill_in_transaction(c, batch_size)
+
+
+def continue_backfill_in_transaction(c, batch_size=None):
+    """Run one short, restartable backfill batch on an existing connection."""
     size = BACKFILL_BATCH_SIZE if batch_size is None else batch_size
     if type(size) is not int or not 1 <= size <= BACKFILL_MAX_BATCH_SIZE:
         raise ValueError('Invalid heading anchor backfill batch size')
-    with db() as c:
-        c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
-        return _backfill_batch(c, size)
+    present = c.execute(
+        "SELECT to_regclass('note_heading_anchor_backfill') AS present"
+    ).fetchone()['present']
+    if present is None:
+        return None
+    c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+    return _backfill_batch(c, size)
 
 
 def _snapshot(wid, note_id, limit=DEFAULT_RECONCILE_LIMIT):
@@ -430,7 +456,7 @@ def _reconcile_once(wid, note_id):
             return 'progress'
         try:
             work_body = _read_object_body(work_key)
-        except Exception:
+        except (TransientStorageError, TimeoutError, OSError):
             return 'pending'
         if work_body is None:
             _remove_stale_intent(wid, note_id, work_rev)
@@ -445,7 +471,7 @@ def _reconcile_once(wid, note_id):
         if prev_key is not None:
             try:
                 prev_body = _read_object_body(prev_key)
-            except Exception:
+            except (TransientStorageError, TimeoutError, OSError):
                 return 'pending'
 
     decision = None
@@ -665,6 +691,12 @@ def _reconcile_once(wid, note_id):
 
 
 def reconcile_pending(wid, note_id, limit=DEFAULT_RECONCILE_LIMIT):
+    # Supported application continuation path: each request advances at most
+    # one bounded global backfill batch in its own short transaction.
+    try:
+        backfill_heading_anchor_intents()
+    except (TransientStorageError, TimeoutError, OSError, ValueError):
+        pass
     progress = 0
     retries = 16
     while progress < limit:

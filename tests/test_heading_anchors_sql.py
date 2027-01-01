@@ -7,6 +7,7 @@ import uuid
 from unittest.mock import patch
 
 import psycopg
+from botocore.exceptions import ClientError
 from psycopg.rows import dict_row
 from fastapi.testclient import TestClient
 
@@ -44,7 +45,23 @@ class HeadingFakeS3:
         key = kw.get('Key')
         if key not in self.objects:
             raise KeyError(key)
-        return {'Body': io.BytesIO(self.objects[key])}
+        data = self.objects[key]
+        return {'Body': io.BytesIO(data), 'ContentLength': len(data)}
+
+
+class ShortObjectStream:
+    def __init__(self, data, limit=4):
+        self.data = data
+        self.limit = limit
+        self.closed = False
+
+    def read(self, size=-1):
+        if size is None or size < 0:
+            return self.data[:self.limit]
+        return self.data[:min(size, self.limit)]
+
+    def close(self):
+        self.closed = True
 
 
 class HeadingAnchorSQL(DatabaseSQLFixture):
@@ -517,6 +534,104 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 'WHERE note_id=%s AND rev=1', (off_note,),
             ).fetchone()['n'], 1)
 
+    def test_migration_46_backfill_continuation_path_for_134_notes(self):
+        with self.db() as c:
+            self._drop_v46(c)
+        with self.db() as c:
+            current = int(c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'])
+            for index in range(max(0, 134 - current)):
+                c.execute(
+                    'INSERT INTO notes(id,workspace_id,title,body) '
+                    'VALUES(%s,%s,%s,%s)',
+                    (str(uuid.uuid4()), DEFAULT,
+                     self.unique_title(f'Bulk {index}'),
+                     f'# Bulk {index}\nbody\n'),
+                )
+            total = int(c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'])
+            self.assertGreaterEqual(total, 134)
+        with self.db() as c:
+            migrate(c)
+        with self.db() as c:
+            state = c.execute(
+                'SELECT completed FROM note_heading_anchor_backfill WHERE id=1'
+            ).fetchone()
+            self.assertFalse(state['completed'])
+            seeded = int(c.execute(
+                'SELECT count(*) AS n FROM note_heading_anchor_intents'
+            ).fetchone()['n'])
+            self.assertEqual(seeded, 128)
+        # Supported application continuation path: each replayable migration
+        # call runs one short transaction for the next bounded backfill batch.
+        with self.db() as c:
+            migrate(c)
+        with self.db() as c:
+            state = c.execute(
+                'SELECT completed FROM note_heading_anchor_backfill WHERE id=1'
+            ).fetchone()
+            self.assertTrue(state['completed'])
+            self.assertEqual(int(c.execute(
+                'SELECT count(*) AS n FROM note_heading_anchor_intents'
+            ).fetchone()['n']), total)
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM notes n '
+                'WHERE NOT EXISTS (SELECT 1 FROM note_heading_anchor_intents i '
+                'WHERE i.workspace_id=n.workspace_id AND i.note_id=n.id AND i.rev=n.rev)'
+            ).fetchone()['n'], 0)
+        # Replaying migration again does not reset completion or duplicate rows.
+        with self.db() as c:
+            migrate(c)
+            self.assertTrue(c.execute(
+                'SELECT completed FROM note_heading_anchor_backfill WHERE id=1'
+            ).fetchone()['completed'])
+            self.assertEqual(int(c.execute(
+                'SELECT count(*) AS n FROM note_heading_anchor_intents'
+            ).fetchone()['n']), total)
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM schema_migrations WHERE version=46'
+            ).fetchone()['n'], 1)
+
+    def test_migration_46_endpoint_continuation_after_migrate(self):
+        with self.db() as c:
+            self._drop_v46(c)
+        with self.db() as c:
+            for index in range(2):
+                c.execute(
+                    'INSERT INTO notes(id,workspace_id,title,body) '
+                    'VALUES(%s,%s,%s,%s)',
+                    (str(uuid.uuid4()), DEFAULT,
+                     self.unique_title(f'Endpoint Continuation {index}'),
+                     f'# Endpoint {index}\nbody\n'),
+                )
+            total = int(c.execute('SELECT count(*) AS n FROM notes').fetchone()['n'])
+            self.assertGreaterEqual(total, 3)
+            request_id = str(c.execute(
+                'SELECT id FROM notes ORDER BY workspace_id,id LIMIT 1'
+            ).fetchone()['id'])
+        with patch.object(heading_anchor_store, 'BACKFILL_BATCH_SIZE', 2):
+            with self.db() as c:
+                migrate(c)
+            with self.db() as c:
+                self.assertFalse(c.execute(
+                    'SELECT completed FROM note_heading_anchor_backfill WHERE id=1'
+                ).fetchone()['completed'])
+                self.assertEqual(int(c.execute(
+                    'SELECT count(*) AS n FROM note_heading_anchor_intents'
+                ).fetchone()['n']), 2)
+            response = self.http(OWNER, 'GET', f'/api/notes/{request_id}/headings')
+            self.assertEqual(response.status_code, 200, response.text)
+        with self.db() as c:
+            self.assertTrue(c.execute(
+                'SELECT completed FROM note_heading_anchor_backfill WHERE id=1'
+            ).fetchone()['completed'])
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM notes n '
+                'WHERE NOT EXISTS (SELECT 1 FROM note_heading_anchor_intents i '
+                'WHERE i.workspace_id=n.workspace_id AND i.note_id=n.id AND i.rev=n.rev) '
+                'AND NOT EXISTS (SELECT 1 FROM note_heading_anchor_status s '
+                'WHERE s.workspace_id=n.workspace_id AND s.note_id=n.id '
+                'AND s.evaluated_rev=n.rev)'
+            ).fetchone()['n'], 0)
+
     # ---- headings, gate, CSRF, offsets --------------------------------
     def test_headings_gate_csrf_korean_nfd_bom_crlf_duplicates_and_pending(self):
         body = (
@@ -967,6 +1082,47 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
             410,
         )
 
+        # Block reorder carrying a neighboring heading still retires rewritten A.
+        block = self.save_note('# B\nb\n# A\nold\n# C\nc\n# D\nd\n# E\ne\n')
+        old_block = {h['title']: h['anchor_id'] for h in self.get_headings(block)['headings']}
+        self.update_note(
+            block, '# C\nc\n# D\nd\n# B\nb\n# A\nunrelated\n# E\ne\n'
+        )
+        new_block = {h['title']: h['anchor_id'] for h in self.get_headings(block)['headings']}
+        self.assertNotEqual(new_block['A'], old_block['A'])
+        block_a = self.http(
+            OWNER, 'GET', f'/api/notes/{block}/headings/{old_block["A"]}',
+        )
+        self.assertEqual(block_a.status_code, 410)
+        self.assertEqual(block_a.json()['state'], 'ambiguous')
+
+        # A rewritten Child moving with its Group between parents also retires.
+        group_move = self.save_note(
+            '# Root\nroot\n# Left\nleft\n## Group\ngroup\n'
+            '### Child\nold child\n# Right\nright\n'
+        )
+        old_group_heads = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(group_move)['headings']
+        }
+        self.update_note(
+            group_move,
+            '# Root\nroot\n# Right\nright\n## Group\ngroup\n'
+            '### Child\nunrelated child\n',
+        )
+        new_group_heads = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(group_move)['headings']
+        }
+        self.assertNotEqual(new_group_heads['Group'], old_group_heads['Group'])
+        self.assertNotEqual(new_group_heads['Child'], old_group_heads['Child'])
+        for old_id in (old_group_heads['Group'], old_group_heads['Child']):
+            resp = self.http(
+                OWNER, 'GET', f'/api/notes/{group_move}/headings/{old_id}',
+            )
+            self.assertEqual(resp.status_code, 410)
+            self.assertEqual(resp.json()['state'], 'ambiguous')
+
         # Child-only split shifts a whole child subtree to a new peer parent.
         split = self.save_note(
             '# P\npbody\n## X\nxbody\n## Y\nybody\n'
@@ -999,6 +1155,60 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         for retired_id in (merge_heads['P'], merge_heads['Q']):
             retired = self.http(
                 OWNER, 'GET', f'/api/notes/{merge}/headings/{retired_id}',
+            )
+            self.assertEqual(retired.status_code, 410)
+            self.assertEqual(retired.json()['state'], 'ambiguous')
+
+        # Nested split/merge beneath a shared Root keeps branches distinct.
+        nested_split = self.save_note(
+            '# Root\nroot\n## P\np\n### X\nx\n### Y\ny\n'
+        )
+        nested_split_heads = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(nested_split)['headings']
+        }
+        self.update_note(
+            nested_split,
+            '# Root\nroot\n## P\np\n### X\nx\n## Q\nq\n### Y\ny\n',
+        )
+        nested_split_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(nested_split)['headings']
+        }
+        self.assertEqual(nested_split_after['Root'], nested_split_heads['Root'])
+        self.assertNotEqual(nested_split_after['P'], nested_split_heads['P'])
+        self.assertNotEqual(nested_split_after['Q'], nested_split_heads['P'])
+        self.assertEqual(nested_split_after['X'], nested_split_heads['X'])
+        self.assertEqual(nested_split_after['Y'], nested_split_heads['Y'])
+        nested_split_retired = self.http(
+            OWNER, 'GET',
+            f'/api/notes/{nested_split}/headings/{nested_split_heads["P"]}',
+        )
+        self.assertEqual(nested_split_retired.status_code, 410)
+        self.assertEqual(nested_split_retired.json()['state'], 'ambiguous')
+
+        nested_merge = self.save_note(
+            '# Root\nroot\n## P\np\n### X\nx\n## Q\nq\n### Y\ny\n'
+        )
+        nested_merge_heads = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(nested_merge)['headings']
+        }
+        self.update_note(
+            nested_merge,
+            '# Root\nroot\n## P\np\n### X\nx\n### Y\ny\n',
+        )
+        nested_merge_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(nested_merge)['headings']
+        }
+        self.assertEqual(nested_merge_after['Root'], nested_merge_heads['Root'])
+        self.assertNotEqual(nested_merge_after['P'], nested_merge_heads['P'])
+        self.assertEqual(nested_merge_after['X'], nested_merge_heads['X'])
+        self.assertEqual(nested_merge_after['Y'], nested_merge_heads['Y'])
+        for old_id in (nested_merge_heads['P'], nested_merge_heads['Q']):
+            retired = self.http(
+                OWNER, 'GET', f'/api/notes/{nested_merge}/headings/{old_id}',
             )
             self.assertEqual(retired.status_code, 410)
             self.assertEqual(retired.json()['state'], 'ambiguous')
@@ -1043,16 +1253,90 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
             200,
         )
 
+        # A bucket-level 404 is not confirmed key absence: keep pending and recover.
+        bucket = self.save_note('# B\nold\n')
+        old_b = self.anchor_for(bucket, 'B')
+        self.update_note(bucket, '# B\nnew\n')
+        bucket_error = ClientError(
+            {'Error': {'Code': 'NoSuchBucket'},
+             'ResponseMetadata': {'HTTPStatusCode': 404}},
+            'GetObject',
+        )
+        with patch.object(self.fake_s3, 'get_object', side_effect=bucket_error):
+            pending_bucket = self.http(
+                OWNER, 'GET', f'/api/notes/{bucket}/headings',
+            )
+        self.assertEqual(pending_bucket.status_code, 202, pending_bucket.text)
+        with self.db() as c:
+            self.assertEqual(int(c.execute(
+                'SELECT evaluated_rev FROM note_heading_anchor_status WHERE note_id=%s',
+                (bucket,),
+            ).fetchone()['evaluated_rev']), 1)
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM note_heading_anchor_intents '
+                'WHERE note_id=%s AND rev=2', (bucket,),
+            ).fetchone()['n'], 1)
+        recovered_bucket = self.http(OWNER, 'GET', f'/api/notes/{bucket}/headings')
+        self.assertEqual(recovered_bucket.status_code, 200, recovered_bucket.text)
+        self.assertEqual(
+            recovered_bucket.json()['headings'][0]['anchor_id'], old_b,
+        )
+
+        # A truncated stream is retryable too, closes its stream, and preserves ID.
+        short = self.save_note('# S\nold\n')
+        old_s = self.anchor_for(short, 'S')
+        self.update_note(short, '# S\nnew\n')
+        with self.db() as c:
+            short_key = c.execute(
+                'SELECT object_key FROM versions WHERE note_id=%s AND rev=1',
+                (short,),
+            ).fetchone()['object_key']
+        short_data = self.fake_s3.objects[short_key]
+        self.assertEqual(len(short_data), 8)
+        stream = ShortObjectStream(short_data, limit=4)
+        with patch.object(
+            self.fake_s3, 'get_object',
+            return_value={'Body': stream, 'ContentLength': len(short_data)},
+        ):
+            pending_short = self.http(
+                OWNER, 'GET', f'/api/notes/{short}/headings',
+            )
+        self.assertEqual(pending_short.status_code, 202, pending_short.text)
+        self.assertTrue(stream.closed)
+        with self.db() as c:
+            self.assertEqual(int(c.execute(
+                'SELECT evaluated_rev FROM note_heading_anchor_status WHERE note_id=%s',
+                (short,),
+            ).fetchone()['evaluated_rev']), 1)
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM note_heading_anchor_intents '
+                'WHERE note_id=%s AND rev=2', (short,),
+            ).fetchone()['n'], 1)
+            self.assertEqual(c.execute(
+                'SELECT state FROM note_heading_anchors WHERE note_id=%s AND anchor_id=%s',
+                (short, old_s),
+            ).fetchone()['state'], 'live')
+        recovered_short = self.http(OWNER, 'GET', f'/api/notes/{short}/headings')
+        self.assertEqual(recovered_short.status_code, 200, recovered_short.text)
+        self.assertEqual(
+            recovered_short.json()['headings'][0]['anchor_id'], old_s,
+        )
+        self.assertEqual(
+            self.http(OWNER, 'GET', f'/api/notes/{short}/headings/{old_s}').status_code,
+            200,
+        )
+
+        # Confirmed NoSuchKey loss establishes a fresh baseline retiring old IDs.
         missing = self.save_note('# M\nold\n')
         old_m = self.anchor_for(missing, 'M')
         self.update_note(missing, '# M\nnew\n')
-        with self.db() as c:
-            key = c.execute(
-                'SELECT object_key FROM versions WHERE note_id=%s AND rev=1',
-                (missing,),
-            ).fetchone()['object_key']
-        self.fake_s3.objects.pop(key, None)
-        response = self.http(OWNER, 'GET', f'/api/notes/{missing}/headings')
+        missing_error = ClientError(
+            {'Error': {'Code': 'NoSuchKey'},
+             'ResponseMetadata': {'HTTPStatusCode': 404}},
+            'GetObject',
+        )
+        with patch.object(self.fake_s3, 'get_object', side_effect=missing_error):
+            response = self.http(OWNER, 'GET', f'/api/notes/{missing}/headings')
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()['rev'], 2)
         self.assertNotEqual(response.json()['headings'][0]['anchor_id'], old_m)

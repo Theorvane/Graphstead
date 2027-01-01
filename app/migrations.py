@@ -1395,3 +1395,6 @@ CREATE INDEX IF NOT EXISTS saved_searches_owner_order
         from .heading_anchor_store import migrate_v46
         migrate_v46(c)
         c.execute('INSERT INTO schema_migrations(version) VALUES (46)')
+    else:
+        from .heading_anchor_store import continue_backfill_in_transaction
+        continue_backfill_in_transaction(c)

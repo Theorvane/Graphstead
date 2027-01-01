@@ -117,7 +117,7 @@ class HeadingLineageTests(unittest.TestCase):
         self.assertEqual([m.anchor_id for m in d2.new_headings], ['a1', 'a2'])
         self.assertEqual(
             [m.match_reason for m in d2.new_headings],
-            ['subtree', 'subtree'],
+            ['subtree', 'unchanged'],
         )
 
         # An unchanged heading at the same context keeps its ID across a body edit.
@@ -167,6 +167,98 @@ class HeadingLineageTests(unittest.TestCase):
             (old_child.anchor_id, 'ambiguous'),
             [(r.anchor_id, r.state) for r in moved.retired],
         )
+
+    def test_block_move_with_rewritten_heading_and_nested_child_retire(self):
+        old = parse_headings(
+            '# B\nb\n# A\nold\n# C\nc\n# D\nd\n# E\ne\n'
+        )
+        new = parse_headings(
+            '# C\nc\n# D\nd\n# B\nb\n# A\nunrelated\n# E\ne\n'
+        )
+        decision = reconcile_lineage(
+            old, anchors_for(old, ['b', 'a', 'c', 'd', 'e']), new,
+        )
+        by_title = {
+            new.headings[m.heading_index].title: m.anchor_id
+            for m in decision.new_headings
+        }
+        self.assertIsNone(by_title['A'])
+        self.assertEqual(by_title['E'], 'e')
+        self.assertIn(
+            ('a', 'ambiguous'),
+            [(r.anchor_id, r.state) for r in decision.retired],
+        )
+
+        root_old = parse_headings(
+            '# Root\nroot\n# Left\nleft\n## Group\ng\n### Child\nold\n# Right\nright\n'
+        )
+        root_new = parse_headings(
+            '# Root\nroot\n# Right\nright\n## Group\ng\n### Child\nunrelated\n'
+        )
+        root_decision = reconcile_lineage(
+            root_old,
+            anchors_for(root_old, ['root', 'left', 'group', 'child', 'right']),
+            root_new,
+        )
+        root_by_title = {
+            root_new.headings[m.heading_index].title: m.anchor_id
+            for m in root_decision.new_headings
+        }
+        self.assertIsNone(root_by_title['Group'])
+        self.assertIsNone(root_by_title['Child'])
+        retired = {(r.anchor_id, r.state) for r in root_decision.retired}
+        self.assertIn(('group', 'ambiguous'), retired)
+        self.assertIn(('child', 'ambiguous'), retired)
+
+    def test_nested_split_and_merge_below_shared_root(self):
+        old_split = parse_headings(
+            '# Root\nroot\n## P\np\n### X\nx\n### Y\ny\n'
+        )
+        new_split = parse_headings(
+            '# Root\nroot\n## P\np\n### X\nx\n## Q\nq\n### Y\ny\n'
+        )
+        split = reconcile_lineage(
+            old_split, anchors_for(old_split, ['root', 'p', 'x', 'y']),
+            new_split,
+        )
+        by_title = {
+            new_split.headings[m.heading_index].title: m.anchor_id
+            for m in split.new_headings
+        }
+        self.assertEqual(by_title['Root'], 'root')
+        self.assertIsNone(by_title['P'])
+        self.assertIsNone(by_title['Q'])
+        self.assertEqual(by_title['X'], 'x')
+        self.assertEqual(by_title['Y'], 'y')
+        self.assertIn(
+            ('p', 'ambiguous', 'split'),
+            [(r.anchor_id, r.state, r.reason) for r in split.retired],
+        )
+
+        old_merge = parse_headings(
+            '# Root\nroot\n## P\np\n### X\nx\n## Q\nq\n### Y\ny\n'
+        )
+        new_merge = parse_headings(
+            '# Root\nroot\n## P\np\n### X\nx\n### Y\ny\n'
+        )
+        merged = reconcile_lineage(
+            old_merge,
+            anchors_for(old_merge, ['root', 'p', 'x', 'q', 'y']),
+            new_merge,
+        )
+        merged_by_title = {
+            new_merge.headings[m.heading_index].title: m.anchor_id
+            for m in merged.new_headings
+        }
+        self.assertEqual(merged_by_title['Root'], 'root')
+        self.assertIsNone(merged_by_title['P'])
+        self.assertEqual(merged_by_title['X'], 'x')
+        self.assertEqual(merged_by_title['Y'], 'y')
+        retired = {
+            (r.anchor_id, r.state, r.reason) for r in merged.retired
+        }
+        self.assertIn(('p', 'ambiguous', 'merge'), retired)
+        self.assertIn(('q', 'ambiguous', 'merge'), retired)
 
     def test_child_only_split_and_merge_retire_parents_and_keep_children(self):
         old_split = parse_headings(

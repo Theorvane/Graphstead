@@ -301,13 +301,12 @@ def ancestor_plan(doc: ParsedDocument):
     return parents
 
 
-def _document_units(doc: ParsedDocument):
+def _document_units(doc: ParsedDocument, parents):
     """Return distinctive subtree lines and word tokens per heading.
 
     Repeated boilerplate shared by multiple headings is not transfer evidence.
     Ancestor subtree units include unique direct units from their descendants.
     """
-    parents = ancestor_plan(doc)
     lines_per_heading = []
     tokens_per_heading = []
     for heading in doc.headings:
@@ -356,21 +355,68 @@ def _document_units(doc: ParsedDocument):
     ]
 
 
-def _ancestor_indices(parents, index):
-    chain = []
-    current = parents[index]
+def _tree_info(doc: ParsedDocument):
+    parents = ancestor_plan(doc)
+    raw = [doc.heading_bytes(heading) for heading in doc.headings]
+    ordinals = {}
+    counts = {}
+    for heading in doc.headings:
+        parent = parents[heading.index]
+        ordinal = counts.get(parent, 0)
+        ordinals[heading.index] = ordinal
+        counts[parent] = ordinal + 1
+    paths = []
+    for heading in doc.headings:
+        chain = []
+        current = heading.index
+        while current is not None:
+            chain.append((
+                doc.headings[current].level,
+                raw[current],
+                ordinals[current],
+            ))
+            current = parents[current]
+        paths.append(tuple(reversed(chain)))
+    return parents, raw, paths
+
+
+def _lowest_common_ancestor(parents, indices):
+    if not indices:
+        return None
+    current = indices[0]
     while current is not None:
-        chain.append(current)
+        common = True
+        for index in indices[1:]:
+            walk = index
+            while walk is not None and walk != current:
+                walk = parents[walk]
+            if walk != current:
+                common = False
+                break
+        if common:
+            return current
         current = parents[current]
-    return chain
+    return None
 
 
-def _top_level(parents, indices):
-    chosen = set(indices)
-    return [
-        index for index in indices
-        if not any(ancestor in chosen for ancestor in _ancestor_indices(parents, index))
-    ]
+def _branch_roots(parents, indices, ancestor):
+    branches = set()
+    for index in indices:
+        if ancestor is not None and index == ancestor:
+            continue
+        current = index
+        if ancestor is None:
+            while parents[current] is not None:
+                current = parents[current]
+            branches.add(current)
+            continue
+        parent = parents[current]
+        while parent is not None and parent != ancestor:
+            current = parent
+            parent = parents[current]
+        if parent == ancestor:
+            branches.add(current)
+    return sorted(branches)
 
 
 def _old_anchor_map(
@@ -441,13 +487,40 @@ def reconcile_lineage(
     new_bodies = [new_doc.body_bytes(h) for h in new_doc.headings]
     old_raw = [old_doc.heading_bytes(h) for h in old_doc.headings]
     new_raw = [new_doc.heading_bytes(h) for h in new_doc.headings]
-    old_parents = ancestor_plan(old_doc)
-    new_parents = ancestor_plan(new_doc)
-    old_units = _document_units(old_doc)
-    new_units = _document_units(new_doc)
+    old_parents, old_raw, old_paths = _tree_info(old_doc)
+    new_parents, new_raw, new_paths = _tree_info(new_doc)
+    old_units = _document_units(old_doc, old_parents)
+    new_units = _document_units(new_doc, new_parents)
+    new_path_index = {path: index for index, path in enumerate(new_paths)}
+    old_path_index = {path: index for index, path in enumerate(old_paths)}
+    old_path_to_new = {
+        old_index: new_path_index[path]
+        for old_index, path in enumerate(old_paths)
+        if path in new_path_index
+    }
+    new_path_to_old = {
+        new_index: old_path_index[path]
+        for new_index, path in enumerate(new_paths)
+        if path in old_path_index
+    }
+    old_raw_groups = {}
+    for index, raw in enumerate(old_raw):
+        old_raw_groups.setdefault(raw, []).append(index)
+    new_raw_groups = {}
+    for index, raw in enumerate(new_raw):
+        new_raw_groups.setdefault(raw, []).append(index)
+    old_body_groups = {}
+    for index, body in enumerate(old_bodies):
+        if body.strip(b' \t\r\n'):
+            old_body_groups.setdefault(sha256(body).hexdigest(), []).append(index)
+    new_body_groups = {}
+    for index, body in enumerate(new_bodies):
+        if body.strip(b' \t\r\n'):
+            new_body_groups.setdefault(sha256(body).hexdigest(), []).append(index)
 
     # Detect one-to-many and many-to-one subtree transfers before ordinary
-    # matches. Affected parents become ambiguous; new receiver parents are fresh.
+    # matches. Compare distinct receiving/contributing branches below their
+    # common ancestor so shared roots do not collapse nested branches.
     split_old = set()
     merge_old = set()
     transfer_new = set()
@@ -461,12 +534,16 @@ def reconcile_lineage(
                 for new_index in range(new_count)
                 if old_set & new_units[new_index][unit_kind]
             ]
-            top_holders = _top_level(new_parents, holders)
-            if len(top_holders) >= 2 and not any(
-                old_set <= new_units[new_index][unit_kind] for new_index in holders
+            lca = _lowest_common_ancestor(new_parents, holders)
+            branches = _branch_roots(new_parents, holders, lca)
+            if len(branches) < 2 or any(
+                old_set <= new_units[branch][unit_kind] for branch in branches
             ):
-                split_old.add(old_index)
-                transfer_new.update(top_holders)
+                continue
+            if lca is not None and old_path_to_new.get(old_index) == lca:
+                continue
+            split_old.add(old_index)
+            transfer_new.update(branches)
     for new_index in range(new_count):
         for unit_kind in (0, 1):
             new_set = new_units[new_index][unit_kind]
@@ -477,28 +554,18 @@ def reconcile_lineage(
                 for old_index in range(old_count)
                 if new_set & old_units[old_index][unit_kind]
             ]
-            top_sources = _top_level(old_parents, sources)
-            if len(top_sources) >= 2 and not any(
-                new_set <= old_units[old_index][unit_kind] for old_index in sources
+            lca = _lowest_common_ancestor(old_parents, sources)
+            branches = _branch_roots(old_parents, sources, lca)
+            if len(branches) < 2 or any(
+                new_set <= old_units[branch][unit_kind] for branch in branches
             ):
-                merge_old.update(top_sources)
-                transfer_new.add(new_index)
+                continue
+            if lca is not None and new_path_to_old.get(new_index) == lca:
+                continue
+            merge_old.update(branches)
+            transfer_new.add(new_index)
 
     old_transfer = split_old | merge_old
-    old_context = [
-        (
-            old_raw[old_parents[index]] if old_parents[index] is not None else None,
-            old_raw[index - 1] if index > 0 else None,
-        )
-        for index in range(old_count)
-    ]
-    new_context = [
-        (
-            new_raw[new_parents[index]] if new_parents[index] is not None else None,
-            new_raw[index - 1] if index > 0 else None,
-        )
-        for index in range(new_count)
-    ]
 
     candidates_by_old = {}
 
@@ -507,28 +574,14 @@ def reconcile_lineage(
         chosen = existing or reason
         candidates_by_old[old_index][new_index] = chosen
 
-    old_raw_groups = {}
-    for index, raw in enumerate(old_raw):
-        old_raw_groups.setdefault(raw, []).append(index)
-    new_raw_groups = {}
-    for index, raw in enumerate(new_raw):
-        new_raw_groups.setdefault(raw, []).append(index)
     for raw, old_group in old_raw_groups.items():
         new_group = new_raw_groups.get(raw)
         if old_group and new_group and len(old_group) == 1 and len(new_group) == 1:
             old_index = old_group[0]
             new_index = new_group[0]
-            if old_context[old_index] == new_context[new_index]:
+            if old_paths[old_index] == new_paths[new_index]:
                 add_candidate(old_index, new_index, 'unchanged')
 
-    old_body_groups = {}
-    for index, body in enumerate(old_bodies):
-        if body.strip(b' \t\r\n'):
-            old_body_groups.setdefault(sha256(body).hexdigest(), []).append(index)
-    new_body_groups = {}
-    for index, body in enumerate(new_bodies):
-        if body.strip(b' \t\r\n'):
-            new_body_groups.setdefault(sha256(body).hexdigest(), []).append(index)
     for digest, old_group in old_body_groups.items():
         new_group = new_body_groups.get(digest)
         if (
