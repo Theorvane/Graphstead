@@ -1544,6 +1544,121 @@ class HeadingLineageTests(unittest.TestCase):
             {('p', 'ambiguous', 'merge'), ('q', 'ambiguous', 'merge')},
         )
 
+    def test_descendant_edit_does_not_hide_stationary_sibling_whole_line(self):
+        for wrappers in ([], ['Root']):
+            with self.subTest(wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                last_level = p_level + 1
+                old_doc = parse_headings(
+                    prefix
+                    + f'{"#" * p_level} P\nPhase 1\nPhase 2\n'
+                    + f'{"#" * p_level} Other\nPhase 2\n'
+                    + f'{"#" * last_level} Last\ncat\n'
+                )
+                split_doc = parse_headings(
+                    prefix
+                    + f'{"#" * p_level} P\nPhase 1\n'
+                    + f'{"#" * p_level} Q\nPhase 2\n'
+                    + f'{"#" * p_level} Other\nPhase 2\n'
+                    + f'{"#" * last_level} Last\ndog\n'
+                )
+                old_ids = [f'id-{h.title}' for h in old_doc.headings]
+                split = reconcile_lineage(
+                    old_doc, anchors_for(old_doc, old_ids), split_doc,
+                )
+                split_by_title = {
+                    split_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in split.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(split_by_title[name], f'id-{name}')
+                self.assertEqual(split_by_title['Other'], 'id-Other')
+                self.assertEqual(split_by_title['Last'], 'id-Last')
+                self.assertIsNone(split_by_title['P'])
+                self.assertIsNone(split_by_title['Q'])
+                self.assertEqual(
+                    [(r.anchor_id, r.state, r.reason) for r in split.retired],
+                    [('id-P', 'ambiguous', 'split')],
+                )
+
+                split_ids = [f'id-{h.title}' for h in split_doc.headings]
+                merged = reconcile_lineage(
+                    split_doc, anchors_for(split_doc, split_ids), old_doc,
+                )
+                merged_by_title = {
+                    old_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in merged.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(merged_by_title[name], f'id-{name}')
+                self.assertEqual(merged_by_title['Other'], 'id-Other')
+                self.assertEqual(merged_by_title['Last'], 'id-Last')
+                self.assertIsNone(merged_by_title['P'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state, r.reason) for r in merged.retired},
+                    {
+                        ('id-P', 'ambiguous', 'merge'),
+                        ('id-Q', 'ambiguous', 'merge'),
+                    },
+                )
+
+    def test_edited_retained_prose_reveals_whole_line_split_into_child(self):
+        for wrappers in ([], ['Root'], ['Book', 'Root']):
+            with self.subTest(wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                child_level = p_level + 1
+                old_doc = parse_headings(
+                    prefix + f'{"#" * p_level} P\nalpha\nbeta\n'
+                )
+                split_doc = parse_headings(
+                    prefix
+                    + f'{"#" * p_level} P\nalpha edited\n'
+                    + f'{"#" * child_level} New\nbeta\n'
+                )
+                old_ids = [f'id-{h.title}' for h in old_doc.headings]
+                split = reconcile_lineage(
+                    old_doc, anchors_for(old_doc, old_ids), split_doc,
+                )
+                split_by_title = {
+                    split_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in split.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(split_by_title[name], f'id-{name}')
+                self.assertIsNone(split_by_title['P'])
+                self.assertIsNone(split_by_title['New'])
+                self.assertEqual(
+                    [(r.anchor_id, r.state, r.reason) for r in split.retired],
+                    [('id-P', 'ambiguous', 'split')],
+                )
+
+                split_ids = [f'id-{h.title}' for h in split_doc.headings]
+                merged = reconcile_lineage(
+                    split_doc, anchors_for(split_doc, split_ids), old_doc,
+                )
+                merged_by_title = {
+                    old_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in merged.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(merged_by_title[name], f'id-{name}')
+                self.assertIsNone(merged_by_title['P'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state, r.reason) for r in merged.retired},
+                    {
+                        ('id-P', 'ambiguous', 'merge'),
+                        ('id-New', 'ambiguous', 'merge'),
+                    },
+                )
+
     def test_isolated_article_with_retained_text_does_not_transfer_prose(self):
         old_doc = parse_headings(
             '# Plan\nthe cat sleeps\n# Next\nbirds fly\n'

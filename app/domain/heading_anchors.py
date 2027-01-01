@@ -315,23 +315,6 @@ def _group_indexes(values):
     return groups
 
 
-def _aligned_flags(new_values):
-    prefix_max = []
-    maximum = -1
-    for value in new_values:
-        prefix_max.append(maximum)
-        maximum = max(maximum, value)
-    suffix_min = [maximum + 1] * len(new_values)
-    minimum = maximum + 1
-    for position in range(len(new_values) - 1, -1, -1):
-        suffix_min[position] = minimum
-        minimum = min(minimum, new_values[position])
-    return [
-        prefix_max[position] <= value and suffix_min[position] >= value
-        for position, value in enumerate(new_values)
-    ]
-
-
 def _has_ancestor(parents, node, ancestor):
     current = parents.get(node)
     while current is not None:
@@ -488,8 +471,22 @@ def reconcile_lineage(
             if old_parents[old_index] == old_parent
             and new_parents[new_index] == new_parent
         )
-        flags = _aligned_flags([anchor[2] for anchor in anchors])
-        aligned = [anchor for anchor, ok in zip(anchors, flags) if ok]
+        new_positions = [anchor[2] for anchor in anchors]
+        prefix_max = []
+        maximum = -1
+        for value in new_positions:
+            prefix_max.append(maximum)
+            maximum = max(maximum, value)
+        suffix_min = [maximum + 1] * len(new_positions)
+        minimum = maximum + 1
+        for position in range(len(new_positions) - 1, -1, -1):
+            suffix_min[position] = minimum
+            minimum = min(minimum, new_positions[position])
+        aligned = [
+            anchor for position, anchor in enumerate(anchors)
+            if prefix_max[position] <= anchor[2]
+            and suffix_min[position] >= anchor[2]
+        ]
         for left, right in zip(aligned, aligned[1:]):
             old_gap = old_siblings[left[0] + 1:right[0]]
             new_gap = new_siblings[left[2] + 1:right[2]]
@@ -567,11 +564,27 @@ def reconcile_lineage(
             ]
             candidate_old = {old_index for old_index, _new in candidates}
             elements = sorted(siblings + candidates, key=lambda pair: pair[0])
-            flags = _aligned_flags([new_index for _old, new_index in elements])
-            for ok, (old_index, new_index) in zip(flags, elements):
-                if ok and old_index in candidate_old:
-                    accepted_map[old_index] = new_index
-                    progress = True
+            new_values = [new_index for _old, new_index in elements]
+            prefix_max = []
+            maximum = -1
+            for value in new_values:
+                prefix_max.append(maximum)
+                maximum = max(maximum, value)
+            suffix_min = [maximum + 1] * len(new_values)
+            minimum = maximum + 1
+            for position in range(len(new_values) - 1, -1, -1):
+                suffix_min[position] = minimum
+                minimum = min(minimum, new_values[position])
+            for position, (old_index, new_index) in enumerate(elements):
+                if old_index not in candidate_old:
+                    continue
+                if (
+                    prefix_max[position] > new_index
+                    or suffix_min[position] < new_index
+                ):
+                    continue
+                accepted_map[old_index] = new_index
+                progress = True
         if not progress:
             break
 
@@ -587,36 +600,38 @@ def reconcile_lineage(
     # Post-match split/merge retirement over one combined ownership graph:
     # direct prose whole-line transfers plus ALL matched child pairs plus unique
     # transferred full child sections (even when duplicate body prevents ID
-    # matching). Exact unchanged matched sections settle first and are excluded
-    # from line ownership evidence, so an unchanged sibling sharing a line
-    # neither hides a real whole-line transfer nor retires itself. Direct prose
-    # destinations stay distinct from enclosing parents; promoted/demoted
-    # children receive distinct boundary tokens per section.
-    unchanged_old = set()
-    unchanged_new = set()
+    # matching). Matched owners whose direct prose lines stayed stationary are
+    # compared by their direct lines ONLY (never their descendant subtree) and
+    # settle first, so an unchanged sibling sharing a line neither hides a real
+    # whole-line transfer nor retires itself even when a descendant heading
+    # edits underneath it. Direct prose destinations stay distinct from
+    # enclosing parents; promoted/demoted children receive distinct boundary
+    # tokens per section.
+    stationary_old = set()
+    stationary_new = set()
     for old_index, new_index in matches.items():
-        if old_sections[old_index] == new_sections[new_index]:
-            unchanged_old.add(old_index)
-            unchanged_new.add(new_index)
+        if old_lines[old_index] == new_lines[new_index]:
+            stationary_old.add(old_index)
+            stationary_new.add(new_index)
 
     old_line_counts = {}
     for old_index, lines in enumerate(old_lines):
-        if old_index not in unchanged_old:
+        if old_index not in stationary_old:
             for line in lines:
                 old_line_counts[line] = old_line_counts.get(line, 0) + 1
     new_line_counts = {}
     new_line_owner = {}
     for new_index, lines in enumerate(new_lines):
-        if new_index not in unchanged_new:
+        if new_index not in stationary_new:
             for line in lines:
                 new_line_counts[line] = new_line_counts.get(line, 0) + 1
                 new_line_owner[line] = new_index
 
-    # Unique exact trimmed whole-line transfer among unmatched/changed owners.
+    # Unique exact trimmed whole-line transfer among non-stationary owners.
     prose_dest = [set() for _ in range(old_count)]
     prose_src = [set() for _ in range(new_count)]
     for old_index, lines in enumerate(old_lines):
-        if old_index in unchanged_old:
+        if old_index in stationary_old:
             continue
         for line in lines:
             owner = new_line_owner.get(line)
@@ -626,6 +641,20 @@ def reconcile_lineage(
             ):
                 prose_dest[old_index].add(owner)
                 prose_src[owner].add(old_index)
+    # A matched owner that still has any non-empty direct prose remains a
+    # direct receiver when its old whole line moved uniquely to a different
+    # heading; otherwise an edited retained direct line would hide a real
+    # split into a child. A destination merging 2+ old owners keeps its merge
+    # evidence instead of being reclassified as a split.
+    for old_index in range(old_count):
+        if old_index in stationary_old:
+            continue
+        new_match = matches.get(old_index)
+        if new_match is None or not new_lines[new_match]:
+            continue
+        for owner in list(prose_dest[old_index]):
+            if owner != new_match and len(prose_src[owner]) == 1:
+                prose_dest[old_index].add(new_match)
 
     child_edges = set(matches.items())
     for digest, old_group in old_section_groups.items():
