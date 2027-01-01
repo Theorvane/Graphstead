@@ -1783,6 +1783,227 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     f'/api/notes/{swap}/headings/{swap_before["Root"]}',
                 ).status_code, 200)
 
+    def test_round6_repeated_body_promotions_prose_split_duplicate_and_reversal_api(self):
+        def headings_by_title(nid):
+            return {
+                heading['title']: heading['anchor_id']
+                for heading in self.get_headings(nid)['headings']
+            }
+
+        def assert_retired_ambiguous(nid, anchor_id):
+            response = self.http(
+                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+            )
+            self.assertEqual(response.status_code, 410, response.text)
+            self.assertEqual(response.json()['state'], 'ambiguous')
+
+        def assert_live(nid, anchor_id):
+            response = self.http(
+                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        # P1.1: unrelated repeated body still exposes the split and merge.
+        old_body = '# P\n## X\nalpha\n## Y\nbeta\n# Other\nbeta\n'
+        split_body = (
+            '# P\n## X\nalpha\n# Q\nqbody\n'
+            '## Y\nbeta\n# Other\nbeta\n'
+        )
+        split_note = self.save_note(old_body)
+        split_before = headings_by_title(split_note)
+        self.update_note(split_note, split_body)
+        split_after = headings_by_title(split_note)
+        self.assertEqual(split_after['X'], split_before['X'])
+        self.assertEqual(split_after['Other'], split_before['Other'])
+        self.assertNotEqual(split_after['P'], split_before['P'])
+        self.assertNotEqual(split_after['Q'], split_before['P'])
+        self.assertNotEqual(split_after['Y'], split_before['Y'])
+        self.assertNotEqual(split_after['Y'], split_before['P'])
+        assert_live(split_note, split_before['X'])
+        assert_live(split_note, split_before['Other'])
+        assert_retired_ambiguous(split_note, split_before['P'])
+        assert_retired_ambiguous(split_note, split_before['Y'])
+
+        merge_note = self.save_note(split_body)
+        merge_before = headings_by_title(merge_note)
+        self.update_note(merge_note, old_body)
+        merge_after = headings_by_title(merge_note)
+        self.assertEqual(merge_after['X'], merge_before['X'])
+        self.assertEqual(merge_after['Other'], merge_before['Other'])
+        self.assertNotEqual(merge_after['P'], merge_before['P'])
+        self.assertNotEqual(merge_after['Y'], merge_before['Y'])
+        assert_live(merge_note, merge_before['X'])
+        assert_live(merge_note, merge_before['Other'])
+        for key in ('P', 'Q', 'Y'):
+            assert_retired_ambiguous(merge_note, merge_before[key])
+
+        # P1.2: both promoted/demoted children retire P, preserving X, Y, Root.
+        for wrappers in ([], ['Root'], ['Book', 'Root']):
+            with self.subTest(both_children=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                child_level = p_level + 1
+                old_body = (
+                    prefix + f'{"#" * p_level} P\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                    + f'{"#" * child_level} Y\nbeta\n'
+                )
+                promoted_body = (
+                    prefix + f'{"#" * p_level} P\nunrelated\n'
+                    + f'{"#" * p_level} X\nalpha\n'
+                    + f'{"#" * p_level} Y\nbeta\n'
+                )
+                promote_note = self.save_note(old_body)
+                promote_before = headings_by_title(promote_note)
+                self.update_note(promote_note, promoted_body)
+                promote_after = headings_by_title(promote_note)
+                for name in wrappers:
+                    self.assertEqual(promote_after[name], promote_before[name])
+                self.assertEqual(promote_after['X'], promote_before['X'])
+                self.assertEqual(promote_after['Y'], promote_before['Y'])
+                self.assertNotEqual(promote_after['P'], promote_before['P'])
+                assert_retired_ambiguous(promote_note, promote_before['P'])
+
+                demote_note = self.save_note(promoted_body)
+                demote_before = headings_by_title(demote_note)
+                self.update_note(demote_note, old_body)
+                demote_after = headings_by_title(demote_note)
+                for name in wrappers:
+                    self.assertEqual(demote_after[name], demote_before[name])
+                self.assertEqual(demote_after['X'], demote_before['X'])
+                self.assertEqual(demote_after['Y'], demote_before['Y'])
+                self.assertNotEqual(demote_after['P'], demote_before['P'])
+                assert_retired_ambiguous(demote_note, demote_before['P'])
+
+        # P1.3: direct prose split into a child retires P in both directions.
+        for wrappers in ([], ['Root']):
+            with self.subTest(prose_split=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                child_level = p_level + 1
+                old_body = prefix + f'{"#" * p_level} P\nalpha\nbeta\n'
+                split_body = (
+                    prefix + f'{"#" * p_level} P\nalpha\n'
+                    + f'{"#" * child_level} New\nbeta\n'
+                )
+                prose_note = self.save_note(old_body)
+                prose_before = headings_by_title(prose_note)
+                self.update_note(prose_note, split_body)
+                prose_after = headings_by_title(prose_note)
+                for name in wrappers:
+                    self.assertEqual(prose_after[name], prose_before[name])
+                self.assertNotEqual(prose_after['P'], prose_before['P'])
+                self.assertNotEqual(prose_after['New'], prose_before['P'])
+                assert_retired_ambiguous(prose_note, prose_before['P'])
+
+                prose_merge_note = self.save_note(split_body)
+                prose_merge_before = headings_by_title(prose_merge_note)
+                self.update_note(prose_merge_note, old_body)
+                prose_merge_after = headings_by_title(prose_merge_note)
+                for name in wrappers:
+                    self.assertEqual(
+                        prose_merge_after[name], prose_merge_before[name],
+                    )
+                self.assertNotEqual(
+                    prose_merge_after['P'], prose_merge_before['P'],
+                )
+                self.assertNotEqual(
+                    prose_merge_after['P'], prose_merge_before['New'],
+                )
+                for key in ('P', 'New'):
+                    assert_retired_ambiguous(
+                        prose_merge_note, prose_merge_before[key],
+                    )
+
+        # P2: duplicate title outside the matched parent keeps Left/Notes.
+        dup_old = (
+            '# Left\n## A\nfirst\n## Notes\none\n## B\nsecond\n'
+            '# Right\n## Notes\ntwo\n'
+        )
+        dup_new = (
+            '# Left\n## A\nfirst\n## Notes\none edited\n## B\nsecond\n'
+            '# Right\n## Notes\ntwo\n'
+        )
+        dup_note = self.save_note(dup_old)
+        dup_before = self.get_headings(dup_note)['headings']
+        self.update_note(dup_note, dup_new)
+        dup_after = self.get_headings(dup_note)['headings']
+        self.assertEqual(
+            [heading['title'] for heading in dup_after],
+            ['Left', 'A', 'Notes', 'B', 'Right', 'Notes'],
+        )
+        self.assertEqual(
+            [heading['anchor_id'] for heading in dup_after],
+            [heading['anchor_id'] for heading in dup_before],
+        )
+        for index in range(len(dup_before)):
+            assert_live(dup_note, dup_before[index]['anchor_id'])
+
+        # A genuine duplicate-title tie in the same parent scope stays ambiguous.
+        tie_old = (
+            '# Left\n## A\nfirst\n## Notes\none\n## Notes\ntwo\n'
+            '## B\nsecond\n'
+        )
+        tie_new = (
+            '# Left\n## A\nfirst\n## Notes\none edited\n'
+            '## Notes\ntwo edited\n## B\nsecond\n'
+        )
+        tie_note = self.save_note(tie_old)
+        tie_before = self.get_headings(tie_note)['headings']
+        self.update_note(tie_note, tie_new)
+        tie_after = self.get_headings(tie_note)['headings']
+        self.assertEqual(
+            [heading['title'] for heading in tie_after],
+            ['Left', 'A', 'Notes', 'Notes', 'B'],
+        )
+        for index in (0, 1, 4):
+            self.assertEqual(
+                tie_after[index]['anchor_id'], tie_before[index]['anchor_id'],
+            )
+        old_notes = {
+            tie_before[2]['anchor_id'], tie_before[3]['anchor_id'],
+        }
+        new_notes = {
+            tie_after[2]['anchor_id'], tie_after[3]['anchor_id'],
+        }
+        self.assertEqual(old_notes & new_notes, set())
+        for old_id in old_notes:
+            assert_retired_ambiguous(tie_note, old_id)
+
+        # P3: no-prose edited-X reversal relies on X's parent-scoped range match.
+        split_old = '# P\n## X\nalpha\n## Y\nbeta\n'
+        split_new = (
+            '# P\n## X\nalpha edited\n# Q\nqbody\n## Y\nbeta\n'
+        )
+        edited_note = self.save_note(split_old)
+        edited_before = headings_by_title(edited_note)
+        self.update_note(edited_note, split_new)
+        edited_after = headings_by_title(edited_note)
+        self.assertEqual(edited_after['X'], edited_before['X'])
+        self.assertEqual(edited_after['Y'], edited_before['Y'])
+        self.assertNotEqual(edited_after['P'], edited_before['P'])
+        self.assertNotEqual(edited_after['Q'], edited_before['P'])
+        assert_retired_ambiguous(edited_note, edited_before['P'])
+
+        reversal_note = self.save_note(split_new)
+        reversal_before = headings_by_title(reversal_note)
+        self.update_note(reversal_note, split_old)
+        reversal_after = headings_by_title(reversal_note)
+        self.assertEqual(reversal_after['X'], reversal_before['X'])
+        self.assertEqual(reversal_after['Y'], reversal_before['Y'])
+        self.assertNotEqual(reversal_after['P'], reversal_before['P'])
+        self.assertNotEqual(reversal_after['P'], reversal_before['Q'])
+        assert_live(reversal_note, reversal_before['X'])
+        assert_live(reversal_note, reversal_before['Y'])
+        for key in ('P', 'Q'):
+            assert_retired_ambiguous(reversal_note, reversal_before[key])
+
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):
         target = self.save_note('# Target One\nalpha\n# Target Two\nbeta\n')

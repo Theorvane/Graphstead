@@ -435,9 +435,6 @@ def reconcile_lineage(
     old_raw_groups = {}
     for index, raw in enumerate(old_raw):
         old_raw_groups.setdefault(raw, []).append(index)
-    new_raw_groups = {}
-    for index, raw in enumerate(new_raw):
-        new_raw_groups.setdefault(raw, []).append(index)
     old_body_groups = {}
     for index, body in enumerate(old_bodies):
         if body.strip(b' \t\r\n'):
@@ -446,15 +443,6 @@ def reconcile_lineage(
     for index, body in enumerate(new_bodies):
         if body.strip(b' \t\r\n'):
             new_body_groups.setdefault(sha256(body).hexdigest(), []).append(index)
-
-    raw_candidates = {}
-    for raw, old_group in old_raw_groups.items():
-        new_group = new_raw_groups.get(raw)
-        if old_group and new_group and len(old_group) == 1 and len(new_group) == 1:
-            raw_candidates[old_group[0]] = new_group[0]
-    raw_reverse = {
-        new_index: old_index for old_index, new_index in raw_candidates.items()
-    }
 
     strong_candidates = {}
     for digest, old_group in old_body_groups.items():
@@ -466,74 +454,105 @@ def reconcile_lineage(
         ):
             strong_candidates[old_group[0]] = new_group[0]
 
-    # Reject conflicting raw-line and subtree proofs instead of picking one.
-    conflict_old = set()
-    conflict_new = set()
-    for old_index, new_index in strong_candidates.items():
-        raw_new = raw_candidates.get(old_index)
-        if raw_new is not None and raw_new != new_index:
-            conflict_old.add(old_index)
-            conflict_new.update((new_index, raw_new))
-        competing = raw_reverse.get(new_index)
-        if competing is not None and competing != old_index:
-            conflict_old.update((old_index, competing))
-            conflict_new.add(new_index)
-
-    surviving_strong = {
-        old_index: new_index
-        for old_index, new_index in strong_candidates.items()
-        if old_index not in conflict_old and new_index not in conflict_new
-    }
+    old_section_groups = {}
+    old_sections = {}
+    for heading in old_doc.headings:
+        section = old_doc.source[heading.start:heading.section_end]
+        old_sections[heading.index] = section
+        old_section_groups.setdefault(sha256(section).hexdigest(), []).append(
+            heading.index
+        )
+    new_section_groups = {}
+    new_sections = {}
+    for heading in new_doc.headings:
+        section = new_doc.source[heading.start:heading.section_end]
+        new_sections[heading.index] = section
+        new_section_groups.setdefault(sha256(section).hexdigest(), []).append(
+            heading.index
+        )
 
     # Compute ALL candidate matches first: strong unchanged matches plus
-    # parent-scoped range-aligned edited matches. Sibling crossing checks only
-    # compare siblings within their matched parent scope, never ancestors.
-    accepted_map = dict(surviving_strong)
-    accepted_new_values = set(accepted_map.values())
-    pending_raw = {
-        old_index: new_index
-        for old_index, new_index in raw_candidates.items()
-        if old_index not in accepted_map
-        and old_index not in conflict_old
-        and new_index not in accepted_new_values
-        and new_index not in conflict_new
-    }
-    while pending_raw:
-        current_accepted = dict(accepted_map)
-        current_new_values = set(current_accepted.values())
-        scopes = {}
-        for old_index, new_index in list(pending_raw.items()):
-            if old_index in current_accepted or new_index in current_new_values:
-                del pending_raw[old_index]
+    # parent-scoped range-aligned edited matches. Raw heading line uniqueness
+    # and sibling crossing checks are evaluated only within each matched
+    # parent scope, never globally or across enclosing ancestors.
+    conflict_old = set()
+    conflict_new = set()
+    accepted_map = dict(strong_candidates)
+    old_children_by_parent = {}
+    new_children_by_parent = {}
+    for heading in old_doc.headings:
+        old_children_by_parent.setdefault(
+            old_parents.get(heading.index), []
+        ).append(heading.index)
+    for heading in new_doc.headings:
+        new_children_by_parent.setdefault(
+            new_parents.get(heading.index), []
+        ).append(heading.index)
+
+    while True:
+        progress = False
+        scopes = [(None, None)]
+        for old_parent in old_children_by_parent:
+            if old_parent is None:
                 continue
-            old_parent = old_parents.get(old_index)
-            new_parent = new_parents.get(new_index)
-            if old_parent is None and new_parent is None:
-                scopes.setdefault((None, None), []).append((old_index, new_index))
-            elif (
-                old_parent is not None and new_parent is not None
-                and current_accepted.get(old_parent) == new_parent
-            ):
-                scopes.setdefault((old_parent, new_parent), []).append(
-                    (old_index, new_index)
-                )
-        if not scopes:
-            break
-        for (old_parent, new_parent), candidates in scopes.items():
-            valid = [
-                (old_index, new_index)
-                for old_index, new_index in candidates
-                if old_index not in current_accepted
-                and new_index not in current_new_values
-            ]
-            valid_old = {old_index for old_index, _new in valid}
+            if old_parent in accepted_map:
+                scopes.append((old_parent, accepted_map[old_parent]))
+        scopes.sort(key=lambda pair: -1 if pair[0] is None else pair[0])
+        for old_parent, new_parent in scopes:
+            if old_parent is not None:
+                if accepted_map.get(old_parent) != new_parent:
+                    continue
+            old_siblings = old_children_by_parent.get(old_parent, [])
+            new_siblings = new_children_by_parent.get(new_parent, [])
+            if not old_siblings or not new_siblings:
+                continue
+            old_by_raw = {}
+            for index in old_siblings:
+                old_by_raw.setdefault(old_raw[index], []).append(index)
+            new_by_raw = {}
+            for index in new_siblings:
+                new_by_raw.setdefault(new_raw[index], []).append(index)
+            new_to_old = {
+                new_index: old_index
+                for old_index, new_index in accepted_map.items()
+            }
+            candidates = []
+            for raw, old_occurrences in old_by_raw.items():
+                new_occurrences = new_by_raw.get(raw, [])
+                if len(old_occurrences) != 1 or len(new_occurrences) != 1:
+                    continue
+                old_index = old_occurrences[0]
+                new_index = new_occurrences[0]
+                if old_index in conflict_old or new_index in conflict_new:
+                    continue
+                accepted_new = accepted_map.get(old_index)
+                accepted_old = new_to_old.get(new_index)
+                if accepted_new == new_index:
+                    continue
+                if accepted_new is not None or accepted_old is not None:
+                    if accepted_new is not None:
+                        conflict_old.add(old_index)
+                        conflict_new.add(accepted_new)
+                        conflict_new.add(new_index)
+                        accepted_map.pop(old_index, None)
+                        progress = True
+                    if accepted_old is not None:
+                        conflict_old.add(accepted_old)
+                        conflict_new.add(new_index)
+                        accepted_map.pop(accepted_old, None)
+                        progress = True
+                    continue
+                candidates.append((old_index, new_index))
+            if not candidates:
+                continue
             siblings = [
                 (old_index, new_index)
-                for old_index, new_index in current_accepted.items()
+                for old_index, new_index in accepted_map.items()
                 if old_parents.get(old_index) == old_parent
                 and new_parents.get(new_index) == new_parent
             ]
-            elements = sorted(siblings + valid, key=lambda pair: pair[0])
+            candidate_old = {old_index for old_index, _new in candidates}
+            elements = sorted(siblings + candidates, key=lambda pair: pair[0])
             new_values = [new_index for _old, new_index in elements]
             prefix_max = []
             maximum = -1
@@ -548,7 +567,7 @@ def reconcile_lineage(
                 if new_values[position] < minimum:
                     minimum = new_values[position]
             for position, (old_index, new_index) in enumerate(elements):
-                if old_index not in valid_old:
+                if old_index not in candidate_old:
                     continue
                 if (
                     prefix_max[position] > new_index
@@ -556,14 +575,24 @@ def reconcile_lineage(
                 ):
                     continue
                 accepted_map[old_index] = new_index
-            for old_index, _new in candidates:
-                pending_raw.pop(old_index, None)
+                progress = True
+        if not progress:
+            break
 
+    strong_final = {
+        old_index: new_index
+        for old_index, new_index in strong_candidates.items()
+        if accepted_map.get(old_index) == new_index
+        and old_index not in conflict_old
+        and new_index not in conflict_new
+    }
     matches = dict(accepted_map)
 
     # Post-match split/merge retirement over one combined ownership graph:
-    # direct prose lines/tokens plus ALL matched child pairs (including edited
-    # retained children and renamed children proven by unique bodies).
+    # direct prose lines/tokens plus ALL matched child pairs plus unique
+    # transferred full child sections (even when duplicate body prevents ID
+    # matching). Direct prose destinations stay distinct from enclosing parents;
+    # promoted/demoted children receive distinct boundary tokens per section.
     prose_dest = [set() for _ in range(old_count)]
     prose_src = [set() for _ in range(new_count)]
     for old_index in range(old_count):
@@ -575,57 +604,90 @@ def reconcile_lineage(
                 if old_set & new_units[new_index][unit_kind]:
                     prose_dest[old_index].add(new_index)
                     prose_src[new_index].add(old_index)
-    child_dest = [set() for _ in range(old_count)]
-    child_src = [set() for _ in range(new_count)]
-    for old_child, new_child in matches.items():
+    child_edges = set(matches.items())
+    for digest, old_group in old_section_groups.items():
+        new_group = new_section_groups.get(digest)
+        if (
+            old_group and new_group
+            and len(old_group) == 1 and len(new_group) == 1
+            and old_sections[old_group[0]] == new_sections[new_group[0]]
+        ):
+            child_edges.add((old_group[0], new_group[0]))
+    child_links = {}
+    child_inputs = {}
+    for old_child, new_child in child_edges:
         old_parent = old_parents.get(old_child)
         new_parent = new_parents.get(new_child)
         if old_parent is not None:
-            child_dest[old_parent].add(new_parent)
+            child_links.setdefault(old_parent, []).append(
+                (old_child, new_child, new_parent)
+            )
         if new_parent is not None:
-            child_src[new_parent].add(old_parent)
+            child_inputs.setdefault(new_parent, []).append(
+                (old_parent, old_child, new_child)
+            )
 
     split_old = set()
     transfer_new = set()
     for old_parent_index in range(old_count):
-        destinations = prose_dest[old_parent_index] | child_dest[old_parent_index]
-        if not destinations:
+        prose_receivers = prose_dest[old_parent_index]
+        children = child_links.get(old_parent_index, [])
+        if not prose_receivers and not children:
             continue
         new_match = matches.get(old_parent_index)
-        effective = set()
-        for destination in destinations:
-            if new_match is not None:
-                if destination == new_match or (
-                    destination is not None
-                    and _has_ancestor(new_parents, destination, new_match)
-                ):
-                    effective.add(new_match)
-                else:
-                    effective.add(destination)
-            else:
-                effective.add(destination)
-        if len(effective) < 2:
-            continue
-        split_old.add(old_parent_index)
-        if new_match is not None:
-            transfer_new.add(new_match)
-            for destination in effective:
-                if destination is None or destination == new_match:
-                    continue
-                if _has_ancestor(new_parents, new_match, destination):
-                    continue
-                transfer_new.add(destination)
-        else:
-            for destination in effective:
+        if new_match is None:
+            destinations = set(prose_receivers)
+            for _old_child, _new_child, new_parent in children:
+                destinations.add(new_parent)
+            if len(destinations) < 2:
+                continue
+            split_old.add(old_parent_index)
+            for destination in destinations:
                 if destination is not None:
                     transfer_new.add(destination)
+            continue
+        tokens = set(prose_receivers)
+        has_child_out = False
+        child_out_destinations = set()
+        for _old_child, new_child, new_parent in children:
+            if new_parent == new_match or (
+                new_parent is not None
+                and _has_ancestor(new_parents, new_parent, new_match)
+            ):
+                tokens.add(new_match)
+            else:
+                tokens.add(('child_out', new_child))
+                has_child_out = True
+                if new_parent is not None:
+                    child_out_destinations.add(new_parent)
+        if len(tokens) < 2 and not has_child_out:
+            continue
+        split_old.add(old_parent_index)
+        transfer_new.add(new_match)
+        for token in tokens:
+            if not isinstance(token, int):
+                continue
+            if _has_ancestor(new_parents, new_match, token):
+                continue
+            transfer_new.add(token)
+        for destination in child_out_destinations:
+            if (
+                destination == new_match
+                or _has_ancestor(new_parents, new_match, destination)
+                or _has_ancestor(new_parents, destination, new_match)
+            ):
+                continue
+            transfer_new.add(destination)
 
     new_to_old = {new_index: old_index for old_index, new_index in matches.items()}
     merge_old = set()
     for new_parent_index in range(new_count):
         old_match = new_to_old.get(new_parent_index)
-        owners = set(prose_src[new_parent_index])
-        for old_source in child_src[new_parent_index]:
+        prose_owners = set(prose_src[new_parent_index])
+        children = child_inputs.get(new_parent_index, [])
+        owners = set(prose_owners)
+        alien_child = False
+        for old_source, _old_child, _new_child in children:
             if (
                 old_match is not None
                 and old_source is not None
@@ -634,7 +696,9 @@ def reconcile_lineage(
             ):
                 continue
             owners.add(old_source)
-        if len(owners) < 2:
+            if old_source != old_match:
+                alien_child = True
+        if len(prose_owners) < 2 and not alien_child:
             continue
         if old_match is not None:
             merge_old.add(old_match)
@@ -659,10 +723,11 @@ def reconcile_lineage(
 
     accepted_old_to_new = {}
     for old_index, new_index in matches.items():
-        if surviving_strong.get(old_index) == new_index:
+        if strong_final.get(old_index) == new_index:
             reason = (
                 'unchanged'
-                if raw_candidates.get(old_index) == new_index else 'subtree'
+                if old_raw[old_index] == new_raw[new_index]
+                else 'subtree'
             )
         else:
             reason = 'unchanged'
