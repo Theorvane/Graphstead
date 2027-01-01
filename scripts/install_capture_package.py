@@ -10,6 +10,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import stat
@@ -29,6 +30,11 @@ CODEX_BLOCK_END = '# <<< graphstead-managed end <<<'
 MANIFEST_REL = '.graphstead/manifest.json'
 INDEX_REL = '.graphstead/capture-keys.txt'
 CLIENT_ROOTS = {'claude': '.claude', 'codex': '.codex', 'gemini': '.gemini'}
+DARWIN_ROOT_ALIASES = {
+    '/etc': '/private/etc',
+    '/tmp': '/private/tmp',
+    '/var': '/private/var',
+}
 SKILL_SOURCE = Path(__file__).resolve().parent.parent / 'docs' / 'capture-skill' / 'SKILL.md'
 GUARD_SOURCE = Path(__file__).resolve().parent / 'capture_guard.py'
 
@@ -126,6 +132,19 @@ def validate_token_env(value):
     return value
 
 
+def _is_allowed_root_alias(path):
+    if sys.platform != 'darwin':
+        return False
+    expected = DARWIN_ROOT_ALIASES.get(str(path))
+    if expected is None:
+        return False
+    try:
+        resolved = os.path.realpath(path)
+    except OSError:
+        return False
+    return resolved.rstrip('/') == expected.rstrip('/')
+
+
 def _resolve_home(raw_home):
     raw_path = Path.home() if raw_home is None else Path(raw_home)
     if any(part == '..' for part in raw_path.parts):
@@ -146,8 +165,7 @@ def _resolve_home(raw_home):
             continue
         if current == raw_path:
             raise InstallerError('target home must not be a symlink', 3)
-        # Permit only root-level OS path aliases such as /var on Darwin.
-        if current.parent != Path(current.anchor):
+        if not _is_allowed_root_alias(current):
             raise InstallerError('refusing target home with symlink ancestor', 3)
     try:
         info = os.lstat(raw_path)
@@ -210,15 +228,24 @@ def _snapshot(home, relative):
 
 
 def _json_text(data):
-    return (json.dumps(data, ensure_ascii=False, indent=2) + '\n').encode('utf-8')
+    return (json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2) + '\n').encode('utf-8')
 
 
 def _manifest_text(data):
-    return (json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + '\n').encode('utf-8')
+    return (
+        json.dumps(data, ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True) + '\n'
+    ).encode('utf-8')
 
 
 def _reject_json_constant(value):
     raise ValueError('nonstandard JSON constant')
+
+
+def _parse_json_float(value):
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError('non-finite JSON number')
+    return number
 
 
 def _reject_duplicate_keys(pairs):
@@ -234,6 +261,7 @@ def _strict_json_loads(text):
     return json.loads(
         text,
         parse_constant=_reject_json_constant,
+        parse_float=_parse_json_float,
         object_pairs_hook=_reject_duplicate_keys,
     )
 
@@ -279,8 +307,8 @@ def _plan_from_snapshot(snapshot, kind, content, mode='0600'):
     return _change('update', kind, snapshot, content, mode)
 
 
-def _plan_json_result(snapshot, kind, data):
-    if not data:
+def _plan_json_uninstall_result(snapshot, kind, data, file_preexisted):
+    if not data and not file_preexisted:
         return _change('remove', kind, snapshot)
     return _plan_from_snapshot(snapshot, kind, _json_text(data))
 
@@ -326,6 +354,15 @@ def _validate_manifest_hashes(record):
             raise InstallerError('malformed Graphstead manifest: invalid file ownership hash')
 
 
+def _validate_manifest_preexisting(record, expected_keys):
+    preexisting = record.get('preexisting')
+    if not isinstance(preexisting, dict) or set(preexisting) != expected_keys:
+        raise InstallerError('malformed Graphstead manifest: invalid pre-existing state record')
+    for key in expected_keys:
+        if type(preexisting[key]) is not bool:
+            raise InstallerError('malformed Graphstead manifest: invalid pre-existing state record')
+
+
 def _parse_codex_block(block, label):
     if not isinstance(block, str) or block.count(CODEX_BLOCK_START) != 1 or block.count(CODEX_BLOCK_END) != 1:
         raise InstallerError(label)
@@ -352,7 +389,9 @@ def _parse_codex_block(block, label):
 
 
 def _validate_manifest(data):
-    if not isinstance(data, dict) or set(data) != {'version', 'clients'} or data.get('version') != 1:
+    if not isinstance(data, dict) or set(data) != {'version', 'clients'}:
+        raise InstallerError('malformed Graphstead manifest: unsupported root schema')
+    if type(data.get('version')) is not int or data.get('version') != 1:
         raise InstallerError('malformed Graphstead manifest: unsupported root schema')
     clients = data.get('clients')
     if not isinstance(clients, dict):
@@ -365,6 +404,7 @@ def _validate_manifest(data):
                 'mcp_entry',
                 'owned_enabled_mcpjson_servers',
                 'owned_permissions_allow',
+                'preexisting',
                 'skill_sha256',
                 'guard_sha256',
             }
@@ -375,11 +415,20 @@ def _validate_manifest(data):
                 raise InstallerError('malformed Graphstead manifest: invalid Claude enablement ownership')
             if record['owned_permissions_allow'] != OWNED_PERMISSIONS:
                 raise InstallerError('malformed Graphstead manifest: invalid Claude permission ownership')
+            _validate_manifest_preexisting(record, {
+                'mcp_config_file',
+                'mcp_servers',
+                'settings_file',
+                'enabled_mcpjson_servers',
+                'permissions',
+                'permissions_allow',
+            })
             _validate_manifest_hashes(record)
         elif client == 'gemini':
-            if set(record) != {'mcp_entry', 'skill_sha256', 'guard_sha256'}:
+            if set(record) != {'mcp_entry', 'preexisting', 'skill_sha256', 'guard_sha256'}:
                 raise InstallerError('malformed Graphstead manifest: invalid Gemini record')
             _validate_manifest_gemini_entry(record['mcp_entry'])
+            _validate_manifest_preexisting(record, {'settings_file', 'mcp_servers'})
             _validate_manifest_hashes(record)
         else:
             expected = {
@@ -395,7 +444,7 @@ def _validate_manifest(data):
                 record['managed_block'],
                 'malformed Graphstead manifest: invalid Codex managed block',
             )
-            if not isinstance(record['config_preexisted'], bool) or not isinstance(record['added_leading_newline'], bool):
+            if type(record['config_preexisted']) is not bool or type(record['added_leading_newline']) is not bool:
                 raise InstallerError('malformed Graphstead manifest: invalid Codex metadata')
             _validate_manifest_hashes(record)
 
@@ -411,10 +460,6 @@ def _load_manifest(home):
         raise InstallerError('malformed Graphstead manifest JSON') from error
     _validate_manifest(data)
     return snapshot, data
-
-
-def _plan_manifest_install(snapshot, manifest_data):
-    return _plan_from_snapshot(snapshot, 'manifest', _manifest_text(manifest_data))
 
 
 def _plan_manifest_uninstall(snapshot, manifest_data):
@@ -530,17 +575,17 @@ def _plan_claude_install(home, record, base_url, token_env):
         raise InstallerError('managed Claude MCP config is missing: ' + mcp_rel)
     data = _parse_json_snapshot(mcp_snapshot, mcp_rel, 'Claude MCP')
     data = {} if data is None else data
+    mcp_servers_preexisted = 'mcpServers' in data
     servers = data.get('mcpServers')
-    if servers is None:
+    if not mcp_servers_preexisted:
         servers = {}
         data['mcpServers'] = servers
     if not isinstance(servers, dict):
         raise InstallerError('existing mcpServers must be an object in ' + mcp_rel)
-    existing = servers.get('graphstead')
-    if existing is not None:
+    if 'graphstead' in servers:
         if record is None:
             raise InstallerError('refusing to replace unowned graphstead entry in ' + mcp_rel)
-        if existing != record['mcp_entry']:
+        if servers['graphstead'] != record['mcp_entry']:
             raise InstallerError('locally modified graphstead entry in ' + mcp_rel)
     elif record is not None:
         raise InstallerError('managed graphstead entry is missing in ' + mcp_rel)
@@ -554,33 +599,59 @@ def _plan_claude_install(home, record, base_url, token_env):
         raise InstallerError('managed Claude settings are missing: ' + settings_rel)
     settings = _parse_json_snapshot(settings_snapshot, settings_rel, 'Claude settings')
     settings = {} if settings is None else settings
+    enabled_preexisted = 'enabledMcpjsonServers' in settings
+    permissions_preexisted = 'permissions' in settings
     enabled = _list_of_strings(settings, 'enabledMcpjsonServers', settings_rel)
-    owned_enabled = record['owned_enabled_mcpjson_servers'] if record is not None else []
-    if 'graphstead' in enabled and 'graphstead' not in owned_enabled:
-        raise InstallerError('conflicting pre-existing Graphstead enablement in ' + settings_rel)
     permissions = settings.get('permissions')
+    if 'permissions' in settings and not isinstance(permissions, dict):
+        raise InstallerError('existing permissions must be an object in ' + settings_rel)
+    allow_preexisted = isinstance(permissions, dict) and 'allow' in permissions
+    allow = _list_of_strings(permissions, 'allow', settings_rel) if isinstance(permissions, dict) else []
+    if record is None:
+        if 'graphstead' in enabled:
+            raise InstallerError('conflicting pre-existing Graphstead enablement in ' + settings_rel)
+        for item in allow:
+            if item.startswith('mcp__graphstead__'):
+                raise InstallerError('conflicting pre-existing Graphstead permission grant in ' + settings_rel)
+        enabled.append('graphstead')
+        settings['enabledMcpjsonServers'] = enabled
+        for entry in OWNED_PERMISSIONS:
+            allow.append(entry)
+    else:
+        if enabled.count('graphstead') != 1:
+            raise InstallerError('locally modified or duplicated Graphstead enablement in ' + settings_rel)
+        owned_allow = record['owned_permissions_allow']
+        for entry in owned_allow:
+            count = allow.count(entry)
+            if count == 0:
+                raise InstallerError('locally revoked Graphstead permission grant in ' + settings_rel)
+            if count != 1:
+                raise InstallerError('duplicated Graphstead permission grant in ' + settings_rel)
+        owned_set = set(owned_allow)
+        for item in allow:
+            if item.startswith('mcp__graphstead__') and item not in owned_set:
+                raise InstallerError('conflicting pre-existing Graphstead permission grant in ' + settings_rel)
     if permissions is None:
         permissions = {}
         settings['permissions'] = permissions
-    if not isinstance(permissions, dict):
-        raise InstallerError('existing permissions must be an object in ' + settings_rel)
-    allow = _list_of_strings(permissions, 'allow', settings_rel)
-    owned_allow = set(record['owned_permissions_allow']) if record is not None else set()
-    for item in allow:
-        if item.startswith('mcp__graphstead__') and item not in owned_allow:
-            raise InstallerError('conflicting pre-existing Graphstead permission grant in ' + settings_rel)
-    if 'graphstead' not in enabled:
-        enabled.append('graphstead')
-    settings['enabledMcpjsonServers'] = enabled
-    for entry in OWNED_PERMISSIONS:
-        if entry not in allow:
-            allow.append(entry)
     permissions['allow'] = allow
     changes.append(_plan_from_snapshot(settings_snapshot, 'client_settings', _json_text(settings)))
+    if record is not None:
+        preexisting = record['preexisting']
+    else:
+        preexisting = {
+            'mcp_config_file': mcp_snapshot.exists,
+            'mcp_servers': mcp_servers_preexisted,
+            'settings_file': settings_snapshot.exists,
+            'enabled_mcpjson_servers': enabled_preexisted,
+            'permissions': permissions_preexisted,
+            'permissions_allow': allow_preexisted,
+        }
     fields = {
         'mcp_entry': desired,
         'owned_enabled_mcpjson_servers': ['graphstead'],
         'owned_permissions_allow': list(OWNED_PERMISSIONS),
+        'preexisting': preexisting,
     }
     return changes, fields
 
@@ -592,24 +663,31 @@ def _plan_gemini_install(home, record, base_url, token_env):
         raise InstallerError('managed Gemini CLI settings are missing: ' + settings_rel)
     data = _parse_json_snapshot(snapshot, settings_rel, 'Gemini CLI settings')
     data = {} if data is None else data
+    mcp_servers_preexisted = 'mcpServers' in data
     servers = data.get('mcpServers')
-    if servers is None:
+    if not mcp_servers_preexisted:
         servers = {}
         data['mcpServers'] = servers
     if not isinstance(servers, dict):
         raise InstallerError('existing mcpServers must be an object in ' + settings_rel)
-    existing = servers.get('graphstead')
-    if existing is not None:
+    if 'graphstead' in servers:
         if record is None:
             raise InstallerError('refusing to replace unowned graphstead entry in ' + settings_rel)
-        if existing != record['mcp_entry']:
+        if servers['graphstead'] != record['mcp_entry']:
             raise InstallerError('locally modified graphstead entry in ' + settings_rel)
     elif record is not None:
         raise InstallerError('managed graphstead entry is missing in ' + settings_rel)
     desired = _gemini_entry(base_url, token_env)
     servers['graphstead'] = desired
     change = _plan_from_snapshot(snapshot, 'mcp_config', _json_text(data))
-    return [change], {'mcp_entry': desired}
+    if record is not None:
+        preexisting = record['preexisting']
+    else:
+        preexisting = {
+            'settings_file': snapshot.exists,
+            'mcp_servers': mcp_servers_preexisted,
+        }
+    return [change], {'mcp_entry': desired, 'preexisting': preexisting}
 
 
 def _plan_codex_install(home, record, base_url, token_env):
@@ -733,20 +811,25 @@ def _plan_claude_uninstall(home, record):
         servers = data.get('mcpServers')
         if servers is not None and not isinstance(servers, dict):
             raise InstallerError('existing mcpServers must be an object in ' + mcp_rel)
-        existing = servers.get('graphstead') if isinstance(servers, dict) else None
-        if existing is None:
+        has_graphstead = isinstance(servers, dict) and 'graphstead' in servers
+        if not has_graphstead:
             if record is not None:
                 raise InstallerError('managed graphstead entry is missing in ' + mcp_rel)
             changes.append(_change('unchanged', 'mcp_config', mcp_snapshot))
         else:
             if record is None:
                 raise InstallerError('refusing to remove unowned graphstead entry in ' + mcp_rel)
-            if existing != record['mcp_entry']:
+            if servers['graphstead'] != record['mcp_entry']:
                 raise InstallerError('locally modified graphstead entry in ' + mcp_rel)
             del servers['graphstead']
-            if not servers:
+            if not servers and not record['preexisting']['mcp_servers']:
                 data.pop('mcpServers', None)
-            changes.append(_plan_json_result(mcp_snapshot, 'mcp_config', data))
+            changes.append(_plan_json_uninstall_result(
+                mcp_snapshot,
+                'mcp_config',
+                data,
+                record['preexisting']['mcp_config_file'],
+            ))
 
     settings_rel = '.claude/settings.json'
     settings_snapshot = _snapshot(home, settings_rel)
@@ -759,7 +842,7 @@ def _plan_claude_uninstall(home, record):
     settings = {} if settings is None else settings
     enabled = _list_of_strings(settings, 'enabledMcpjsonServers', settings_rel)
     permissions = settings.get('permissions')
-    if permissions is not None and not isinstance(permissions, dict):
+    if 'permissions' in settings and not isinstance(permissions, dict):
         raise InstallerError('existing permissions must be an object in ' + settings_rel)
     allow = _list_of_strings(permissions, 'allow', settings_rel) if isinstance(permissions, dict) else []
     if record is None:
@@ -768,29 +851,39 @@ def _plan_claude_uninstall(home, record):
             raise InstallerError('refusing to remove unowned Graphstead settings in ' + settings_rel)
         changes.append(_change('unchanged', 'client_settings', settings_snapshot))
         return changes
-    changed = False
-    if 'graphstead' in enabled:
-        remaining_enabled = [item for item in enabled if item != 'graphstead']
-        changed = True
-        if remaining_enabled:
-            settings['enabledMcpjsonServers'] = remaining_enabled
-        else:
-            settings.pop('enabledMcpjsonServers', None)
-    if isinstance(permissions, dict):
-        owned = set(record['owned_permissions_allow'])
-        remaining_allow = [item for item in allow if item not in owned]
-        if remaining_allow != allow:
-            changed = True
-            if remaining_allow:
-                permissions['allow'] = remaining_allow
-            else:
-                permissions.pop('allow', None)
-        if not permissions:
-            settings.pop('permissions', None)
-    if changed:
-        changes.append(_plan_json_result(settings_snapshot, 'client_settings', settings))
+    if enabled.count('graphstead') != 1:
+        raise InstallerError('locally modified or duplicated Graphstead enablement in ' + settings_rel)
+    owned_allow = record['owned_permissions_allow']
+    for entry in owned_allow:
+        count = allow.count(entry)
+        if count == 0:
+            raise InstallerError('locally revoked Graphstead permission grant in ' + settings_rel)
+        if count != 1:
+            raise InstallerError('duplicated Graphstead permission grant in ' + settings_rel)
+    preexisting = record['preexisting']
+    remaining_enabled = [item for item in enabled if item != 'graphstead']
+    if remaining_enabled:
+        settings['enabledMcpjsonServers'] = remaining_enabled
+    elif preexisting['enabled_mcpjson_servers']:
+        settings['enabledMcpjsonServers'] = []
     else:
-        changes.append(_change('unchanged', 'client_settings', settings_snapshot))
+        settings.pop('enabledMcpjsonServers', None)
+    owned = set(owned_allow)
+    remaining_allow = [item for item in allow if item not in owned]
+    if remaining_allow:
+        permissions['allow'] = remaining_allow
+    elif preexisting['permissions_allow']:
+        permissions['allow'] = []
+    else:
+        permissions.pop('allow', None)
+    if not permissions and not preexisting['permissions']:
+        settings.pop('permissions', None)
+    changes.append(_plan_json_uninstall_result(
+        settings_snapshot,
+        'client_settings',
+        settings,
+        preexisting['settings_file'],
+    ))
     return changes
 
 
@@ -806,19 +899,24 @@ def _plan_gemini_uninstall(home, record):
     servers = data.get('mcpServers')
     if servers is not None and not isinstance(servers, dict):
         raise InstallerError('existing mcpServers must be an object in ' + settings_rel)
-    existing = servers.get('graphstead') if isinstance(servers, dict) else None
-    if existing is None:
+    has_graphstead = isinstance(servers, dict) and 'graphstead' in servers
+    if not has_graphstead:
         if record is not None:
             raise InstallerError('managed graphstead entry is missing in ' + settings_rel)
         return [_change('unchanged', 'mcp_config', snapshot)]
     if record is None:
         raise InstallerError('refusing to remove unowned graphstead entry in ' + settings_rel)
-    if existing != record['mcp_entry']:
+    if servers['graphstead'] != record['mcp_entry']:
         raise InstallerError('locally modified graphstead entry in ' + settings_rel)
     del servers['graphstead']
-    if not servers:
+    if not servers and not record['preexisting']['mcp_servers']:
         data.pop('mcpServers', None)
-    return [_plan_json_result(snapshot, 'mcp_config', data)]
+    return [_plan_json_uninstall_result(
+        snapshot,
+        'mcp_config',
+        data,
+        record['preexisting']['settings_file'],
+    )]
 
 
 def _plan_codex_uninstall(home, record):
@@ -846,8 +944,12 @@ def _plan_codex_uninstall(home, record):
     if not isinstance(current_entry, dict) or current_entry != stored_entry:
         raise InstallerError('locally modified graphstead Codex entry in ' + config_rel)
     before_non = _non_graphstead_settings(parsed)
-    remove_start = start - 1 if record['added_leading_newline'] and start > 0 and text[start - 1] == '\n' else start
-    remove_end = end + 1 if text[end:end + 1] == '\n' else end
+    following = text[end:]
+    has_following_content = bool(following[1:].strip()) if following.startswith('\n') else bool(following.strip())
+    remove_start = start
+    if record['added_leading_newline'] and start > 0 and text[start - 1] == '\n' and not has_following_content:
+        remove_start = start - 1
+    remove_end = end + 1 if following.startswith('\n') else end
     updated = text[:remove_start] + text[remove_end:]
     after = _parse_toml_updated(updated, config_rel)
     after_servers = _codex_servers(after, config_rel)
@@ -878,7 +980,7 @@ def plan_install(home, client, base_url, token_env):
     new_record['guard_sha256'] = _sha256(guard_bytes)
     updated_manifest = copy.deepcopy(manifest_data)
     updated_manifest['clients'][client] = new_record
-    changes.append(_plan_manifest_install(manifest_snapshot, updated_manifest))
+    changes.append(_plan_from_snapshot(manifest_snapshot, 'manifest', _manifest_text(updated_manifest)))
     changes.append(_plan_index(home, creating=True))
     return changes
 
@@ -901,7 +1003,7 @@ def plan_uninstall(home, client):
     return changes
 
 
-def _ensure_private_dirs(home, directory):
+def _ensure_private_dirs(home, directory, created_dirs=None):
     relative = directory.relative_to(home)
     current = home
     for part in relative.parts:
@@ -911,13 +1013,15 @@ def _ensure_private_dirs(home, directory):
         except FileNotFoundError:
             os.mkdir(current, 0o700)
             os.chmod(current, 0o700)
+            if created_dirs is not None:
+                created_dirs.append(current)
             continue
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
             raise InstallerError('unsafe directory during write: ' + str(relative), 3)
 
 
-def _atomic_write(home, path, content):
-    _ensure_private_dirs(home, path.parent)
+def _stage_temp_file(home, path, content, created_dirs):
+    _ensure_private_dirs(home, path.parent, created_dirs)
     descriptor, temporary = tempfile.mkstemp(prefix='.graphstead-tmp-', dir=str(path.parent))
     try:
         os.fchmod(descriptor, 0o600)
@@ -925,8 +1029,26 @@ def _atomic_write(home, path, content):
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return temporary
+
+
+def _restore_file(home, path, raw, mode):
+    _ensure_private_dirs(home, path.parent)
+    descriptor, temporary = tempfile.mkstemp(prefix='.graphstead-restore-', dir=str(path.parent))
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, 'wb') as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.fchmod(handle.fileno(), mode)
         os.replace(temporary, path)
-        os.chmod(path, 0o600)
     except BaseException:
         try:
             os.unlink(temporary)
@@ -935,8 +1057,8 @@ def _atomic_write(home, path, content):
         raise
 
 
-def _create_empty_index_exclusive(home, path):
-    _ensure_private_dirs(home, path.parent)
+def _create_empty_index_exclusive(home, path, created_dirs=None):
+    _ensure_private_dirs(home, path.parent, created_dirs)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
         descriptor = os.open(path, flags, 0o600)
@@ -944,8 +1066,22 @@ def _create_empty_index_exclusive(home, path):
         raise InstallerError('duplicate-key index appeared during apply; refusing to overwrite', 3) from error
     try:
         os.fchmod(descriptor, 0o600)
-    finally:
+    except BaseException:
         os.close(descriptor)
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    os.close(descriptor)
+
+
+def _parent_writable(path):
+    flags = os.W_OK | os.X_OK
+    try:
+        return os.access(str(path.parent), flags, effective_ids=True)
+    except (TypeError, NotImplementedError):
+        return os.access(str(path.parent), flags)
 
 
 def _rmdir_if_empty(path):
@@ -955,36 +1091,92 @@ def _rmdir_if_empty(path):
         pass
 
 
-def apply_changes(home, client, changes):
-    for change in changes:
-        action = change['action']
-        if action in ('unchanged', 'preserve'):
-            continue
-        relative = change['_relative']
-        expected = change['_snapshot']
-        path = _safe_target(home, relative)
-        current = _snapshot(home, relative)
-        if action == 'create':
-            if current.exists:
-                raise InstallerError('target appeared during apply; refusing to overwrite: ' + relative, 3)
-            if change['kind'] == 'index':
-                _create_empty_index_exclusive(home, path)
+def _rollback_applied(home, applied, created_dirs):
+    failure = None
+    for action, path, snapshot in reversed(applied):
+        try:
+            if action == 'created':
+                try:
+                    os.unlink(path)
+                except FileNotFoundError:
+                    pass
             else:
-                _atomic_write(home, path, change['_content'])
-        elif action == 'update':
-            if not current.exists or current.raw != expected.raw:
-                raise InstallerError('target changed during apply; refusing to overwrite: ' + relative, 3)
-            _atomic_write(home, path, change['_content'])
-        elif action == 'remove':
-            if not current.exists or current.raw != expected.raw:
-                raise InstallerError('target changed during apply; refusing to remove: ' + relative, 3)
-            try:
+                _restore_file(home, path, snapshot.raw, snapshot.mode)
+        except Exception as error:
+            if failure is None:
+                failure = error
+    for directory in reversed(created_dirs):
+        _rmdir_if_empty(directory)
+    return failure
+
+
+def apply_changes(home, client, changes):
+    ordered = [change for change in changes if change['action'] in ('create', 'update', 'remove')]
+    staged = {}
+    created_dirs = []
+    applied = []
+    try:
+        for index, change in enumerate(ordered):
+            action = change['action']
+            relative = change['_relative']
+            expected = change['_snapshot']
+            path = _safe_target(home, relative)
+            current = _snapshot(home, relative)
+            if action == 'create':
+                if current.exists:
+                    raise InstallerError('target appeared during apply; refusing to overwrite: ' + relative, 3)
+                if change['kind'] == 'index':
+                    if not _parent_writable(path):
+                        raise InstallerError('target parent directory is not writable: ' + relative, 3)
+                else:
+                    staged[index] = _stage_temp_file(home, path, change['_content'], created_dirs)
+            elif action == 'update':
+                if not current.exists or current.raw != expected.raw:
+                    raise InstallerError('target changed during apply; refusing to overwrite: ' + relative, 3)
+                staged[index] = _stage_temp_file(home, path, change['_content'], created_dirs)
+            elif action == 'remove':
+                if not current.exists or current.raw != expected.raw:
+                    raise InstallerError('target changed during apply; refusing to remove: ' + relative, 3)
+                if not _parent_writable(path):
+                    raise InstallerError('target parent directory is not writable: ' + relative, 3)
+        for index, change in enumerate(ordered):
+            action = change['action']
+            path = _safe_target(home, change['_relative'])
+            if action == 'create':
+                if change['kind'] == 'index':
+                    _create_empty_index_exclusive(home, path, created_dirs)
+                    applied.append(('created', path, None))
+                else:
+                    temporary = staged[index]
+                    os.replace(temporary, path)
+                    staged.pop(index)
+                    applied.append(('created', path, None))
+            elif action == 'update':
+                temporary = staged[index]
+                os.replace(temporary, path)
+                staged.pop(index)
+                applied.append(('updated', path, change['_snapshot']))
+            elif action == 'remove':
                 os.unlink(path)
-            except FileNotFoundError:
+                applied.append(('removed', path, change['_snapshot']))
+    except Exception as error:
+        for temporary in staged.values():
+            try:
+                os.unlink(temporary)
+            except OSError:
                 pass
+        rollback_failure = _rollback_applied(home, applied, created_dirs)
+        if isinstance(error, InstallerError):
+            message = str(error)
+        else:
+            message = 'apply failed and was rolled back: ' + error.__class__.__name__
+        if rollback_failure is not None:
+            message += '; rollback incomplete: ' + rollback_failure.__class__.__name__
+        if rollback_failure is None and isinstance(error, InstallerError):
+            raise
+        raise InstallerError(message, 3) from error
     if any(change['action'] == 'remove' for change in changes):
         skill_rel, guard_rel = _skill_paths(client)
-        _rmdir_if_empty(home / guard_rel)
         _rmdir_if_empty(home / Path(guard_rel).parent)
         _rmdir_if_empty(home / Path(skill_rel).parent)
 
@@ -1053,6 +1245,13 @@ def main(argv=None):
         else:
             print('error: ' + message, file=sys.stderr)
         return error.code
+    except OSError as error:
+        message = 'filesystem error: ' + error.__class__.__name__
+        if args.json:
+            print(json.dumps({'ok': False, 'error': message, 'client': args.client}, sort_keys=True))
+        else:
+            print('error: ' + message, file=sys.stderr)
+        return 3
     if args.json:
         print(json.dumps(summary, ensure_ascii=False, sort_keys=True))
     else:

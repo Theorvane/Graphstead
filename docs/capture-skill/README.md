@@ -124,19 +124,31 @@ python scripts/install_capture_package.py --client claude --base-url <approved-e
   when absent. New index creation uses create-only publication; an existing
   index must be single-link mode `0600` and is always preserved, never
   overwritten or truncated.
-- Ownership evidence for managed config entries, allowlist entries, and exact
-  skill/guard hashes is recorded in the private mode-`0600`
-  `.graphstead/manifest.json` file. Manually created, ambiguous, or locally
-  modified Graphstead entries or files fail closed with zero writes instead of
-  being replaced or deleted, and uninstall removes only permissions and
-  enablement entries the installer itself added.
+- Ownership evidence for managed config entries, allowlist entries, pre-existing
+  file/container presence, and exact skill/guard hashes is recorded in the
+  private mode-`0600` `.graphstead/manifest.json` file. Manually created,
+  ambiguous, duplicated, locally revoked, or locally modified Graphstead
+  entries or files fail closed with zero writes instead of being replaced or
+  deleted. Uninstall removes only permissions and enablement entries the
+  installer itself added and preserves unrelated grants plus pre-existing files
+  and empty containers such as `{"mcpServers": {}}`.
 - Newly created private configuration, manifest, skill, guard, and index files
-  use mode `0600`; new directories use mode `0700`. Symlink targets, symlink
-  target-home ancestors, path traversal, malformed existing JSON/TOML, and
-  conflicting non-managed `graphstead` entries fail closed with a non-zero exit
-  and zero writes. Codex managed block edits are verified against parsed
+  use mode `0600`; new directories use mode `0700`. Malformed existing JSON/TOML
+  and conflicting non-managed `graphstead` entries fail closed with a non-zero
+  exit and zero writes. Codex managed block edits are verified against parsed
   non-Graphstead settings before and after changes so unrelated tables and keys
-  are never altered or reassigned.
+  are never altered or reassigned, and separator newlines are preserved when
+  user content follows the block.
+- Apply stages and validates pending writes and directory writability before
+  publishing client changes. On any failure during apply or uninstall it rolls
+  back only that invocation's changes from validated snapshots, preserves
+  pre-existing user files and index bytes, and returns a structured non-zero
+  error without a traceback.
+- Target-home symlinks and symlink ancestors are rejected before planning,
+  including dry-run. On macOS (`sys.platform == "darwin"`) only the intended
+  root-level OS aliases `/etc` to `/private/etc`, `/tmp` to `/private/tmp`, and
+  `/var` to `/private/var` are accepted as symlink ancestors; every other
+  symlink target-home or ancestor is rejected.
 - Repeat installs are idempotent, preserve unrelated user MCP servers and
   settings plus existing index entries, and keep exactly the five-tool read-only
   allowlist (`list_notes`, `search`, `read`, `backlinks`, `links`) with no write

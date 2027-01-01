@@ -7,6 +7,7 @@ import os
 import re
 import socket
 import stat
+import sys
 import tempfile
 import tomllib
 import unittest
@@ -1360,6 +1361,304 @@ class CapturePackageInstallerTests(unittest.TestCase):
             )['mcpServers'])
             self.assertEqual(index.read_text(encoding='utf-8'), 'b' * 64 + '\n')
             self.assert_mode_600(index)
+
+
+    def test_partial_failure_rollback_and_recovery_with_readonly_graphstead_dir(self):
+        for client in self.CLIENTS:
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                graphstead = home / '.graphstead'
+                graphstead.mkdir()
+                os.chmod(graphstead, 0o500)
+                install_args = [
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                before_install_failure = self.snapshot_tree(home)
+                code, output, errors = self.run_installer(install_args)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(json.loads(output)['ok'])
+                self.assertNotIn('Traceback', output + errors)
+                self.assertEqual(self.snapshot_tree(home), before_install_failure)
+
+                os.chmod(graphstead, 0o700)
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+                self.assertTrue(json.loads(output)['ok'])
+                paths = self.client_paths(home, client)
+                self.assertTrue(paths['skill'].exists())
+                self.assertTrue(paths['guard'].exists())
+                self.assertTrue(paths['index'].exists())
+                self.assertTrue((home / '.graphstead' / 'manifest.json').exists())
+
+                os.chmod(graphstead, 0o500)
+                uninstall_args = [
+                    '--client', client, '--target-home', str(home), '--uninstall', '--apply', '--json',
+                ]
+                before_uninstall_failure = self.snapshot_tree(home)
+                code, output, errors = self.run_installer(uninstall_args)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(json.loads(output)['ok'])
+                self.assertNotIn('Traceback', output + errors)
+                self.assertEqual(self.snapshot_tree(home), before_uninstall_failure)
+
+                os.chmod(graphstead, 0o700)
+                code, output, errors = self.run_installer(uninstall_args)
+                self.assertEqual(code, 0, errors)
+                self.assertTrue(json.loads(output)['ok'])
+                self.assertFalse(paths['skill'].exists())
+                self.assertFalse(paths['guard'].exists())
+                self.assertFalse((home / '.graphstead' / 'manifest.json').exists())
+                self.assertTrue(paths['index'].exists())
+                if client == 'claude':
+                    self.assertFalse((home / '.claude.json').exists())
+                    self.assertFalse((home / '.claude' / 'settings.json').exists())
+                elif client == 'codex':
+                    self.assertFalse((home / '.codex' / 'config.toml').exists())
+                else:
+                    self.assertFalse((home / '.gemini' / 'settings.json').exists())
+
+    def test_claude_owned_grant_and_enablement_must_remain_exactly_once(self):
+        mutations = {
+            'removed grant': lambda settings: settings['permissions']['allow'].remove('mcp__graphstead__read'),
+            'removed enablement': lambda settings: settings['enabledMcpjsonServers'].remove('graphstead'),
+            'duplicated grant': lambda settings: settings['permissions']['allow'].append('mcp__graphstead__list_notes'),
+            'duplicated enablement': lambda settings: settings['enabledMcpjsonServers'].append('graphstead'),
+        }
+        for name, mutate in mutations.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                install_args = [
+                    '--client', 'claude', '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+                settings_path = home / '.claude' / 'settings.json'
+                settings = json.loads(settings_path.read_text(encoding='utf-8'))
+                mutate(settings)
+                settings_path.write_text(json.dumps(settings, indent=2) + '\n', encoding='utf-8')
+                before = self.snapshot_tree(home)
+                for args in (
+                    install_args,
+                    ['--client', 'claude', '--target-home', str(home), '--uninstall', '--apply', '--json'],
+                ):
+                    code, output, errors = self.run_installer(args)
+                    self.assertNotEqual(code, 0)
+                    self.assertFalse(json.loads(output)['ok'])
+                    self.assertEqual(self.snapshot_tree(home), before)
+
+    def test_strict_json_rejects_nonfinite_float_overflow_and_boolean_manifest_version(self):
+        cases = [
+            ('claude', '.claude.json', '{"mcpServers": {}, "theme": 1e400}'),
+            ('gemini', '.gemini/settings.json', '{"mcpServers": {}, "theme": 1e400}'),
+        ]
+        for client, relative, content in cases:
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                path = home / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding='utf-8')
+                before = self.snapshot_tree(home)
+                for extra in (['--apply'], ['--uninstall', '--apply']):
+                    code, output, errors = self.run_installer([
+                        '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                        '--json',
+                    ] + extra)
+                    self.assertNotEqual(code, 0)
+                    self.assertFalse(json.loads(output)['ok'])
+                    self.assertEqual(self.snapshot_tree(home), before)
+                    self.assertNotIn('Infinity', path.read_text(encoding='utf-8'))
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            manifest = home / '.graphstead' / 'manifest.json'
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('{"version": true, "clients": {}}', encoding='utf-8')
+            os.chmod(manifest, 0o600)
+            before = self.snapshot_tree(home)
+            for extra in (['--apply'], ['--uninstall', '--apply']):
+                code, output, errors = self.run_installer([
+                    '--client', 'claude', '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--json',
+                ] + extra)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(json.loads(output)['ok'])
+                self.assertEqual(self.snapshot_tree(home), before)
+
+    def test_explicit_null_or_nonobject_graphstead_entries_fail_closed(self):
+        for client, relative in (
+            ('claude', '.claude.json'),
+            ('gemini', '.gemini/settings.json'),
+        ):
+            for value in (None, [], 'manual'):
+                with self.subTest(client=client, value=value), tempfile.TemporaryDirectory() as directory:
+                    home = Path(directory)
+                    path = home / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(json.dumps({
+                        'mcpServers': {'graphstead': value},
+                        'theme': 'keep',
+                    }), encoding='utf-8')
+                    before = self.snapshot_tree(home)
+                    for extra in (['--apply'], ['--uninstall', '--apply']):
+                        code, output, errors = self.run_installer([
+                            '--client', client, '--target-home', str(home),
+                            '--base-url', self.BASE_URL, '--json',
+                        ] + extra)
+                        self.assertNotEqual(code, 0)
+                        self.assertFalse(json.loads(output)['ok'])
+                        self.assertEqual(self.snapshot_tree(home), before)
+
+    def test_preexisting_empty_json_files_and_containers_survive_install_and_uninstall(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            mcp_path = home / '.claude.json'
+            settings_path = home / '.claude' / 'settings.json'
+            settings_path.parent.mkdir(parents=True)
+            mcp_path.write_text(json.dumps({'mcpServers': {}}), encoding='utf-8')
+            settings_path.write_text(json.dumps({
+                'enabledMcpjsonServers': [],
+                'permissions': {'allow': []},
+            }), encoding='utf-8')
+            for extra in (['--apply'], ['--uninstall', '--apply']):
+                code, output, errors = self.run_installer([
+                    '--client', 'claude', '--target-home', str(home),
+                    '--base-url', self.BASE_URL, '--json',
+                ] + extra)
+                self.assertEqual(code, 0, errors)
+            self.assertEqual(json.loads(mcp_path.read_text(encoding='utf-8')), {'mcpServers': {}})
+            self.assertEqual(json.loads(settings_path.read_text(encoding='utf-8')), {
+                'enabledMcpjsonServers': [],
+                'permissions': {'allow': []},
+            })
+
+        for client, relative in (
+            ('claude', '.claude.json'),
+            ('gemini', '.gemini/settings.json'),
+        ):
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                path = home / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps({}), encoding='utf-8')
+                for extra in (['--apply'], ['--uninstall', '--apply']):
+                    code, output, errors = self.run_installer([
+                        '--client', client, '--target-home', str(home),
+                        '--base-url', self.BASE_URL, '--json',
+                    ] + extra)
+                    self.assertEqual(code, 0, errors)
+                self.assertTrue(path.exists())
+                self.assertEqual(json.loads(path.read_text(encoding='utf-8')), {})
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            settings_path = home / '.gemini' / 'settings.json'
+            settings_path.parent.mkdir(parents=True)
+            settings_path.write_text(json.dumps({'mcpServers': {}}), encoding='utf-8')
+            for extra in (['--apply'], ['--uninstall', '--apply']):
+                code, output, errors = self.run_installer([
+                    '--client', 'gemini', '--target-home', str(home),
+                    '--base-url', self.BASE_URL, '--json',
+                ] + extra)
+                self.assertEqual(code, 0, errors)
+            self.assertEqual(json.loads(settings_path.read_text(encoding='utf-8')), {'mcpServers': {}})
+
+    def test_codex_uninstall_keeps_separator_before_appended_user_content(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            config_path = home / '.codex' / 'config.toml'
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text('model="keep"', encoding='utf-8')
+            code, output, errors = self.run_installer([
+                '--client', 'codex', '--target-home', str(home), '--base-url', self.BASE_URL,
+                '--apply', '--json',
+            ])
+            self.assertEqual(code, 0, errors)
+            installed = config_path.read_text(encoding='utf-8')
+            config_path.write_text(
+                installed + '[mcp_servers.other]\nurl = "https://other.invalid"\n',
+                encoding='utf-8',
+            )
+            code, output, errors = self.run_installer([
+                '--client', 'codex', '--target-home', str(home), '--uninstall', '--apply', '--json',
+            ])
+            self.assertEqual(code, 0, errors)
+            text = config_path.read_text(encoding='utf-8')
+            self.assertNotIn('model="keep"[', text)
+            self.assertTrue(text.startswith('model="keep"\n[mcp_servers.other]\n'))
+            parsed = tomllib.loads(text)
+            self.assertEqual(parsed['model'], 'keep')
+            self.assertEqual(parsed['mcp_servers']['other']['url'], 'https://other.invalid')
+            self.assertNotIn('graphstead', parsed['mcp_servers'])
+
+    def test_rollback_restores_applied_changes_on_publish_and_delete_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            before = self.snapshot_tree(home)
+            real_replace = os.replace
+            calls = {'count': 0}
+
+            def flaky_replace(source, destination):
+                calls['count'] += 1
+                if calls['count'] == 3:
+                    raise PermissionError('synthetic publish failure')
+                return real_replace(source, destination)
+
+            with patch.object(self.installer.os, 'replace', side_effect=flaky_replace):
+                code, output, errors = self.run_installer([
+                    '--client', 'claude', '--target-home', str(home),
+                    '--base-url', self.BASE_URL, '--apply', '--json',
+                ])
+            self.assertNotEqual(code, 0)
+            self.assertFalse(json.loads(output)['ok'])
+            self.assertNotIn('Traceback', output + errors)
+            self.assertEqual(self.snapshot_tree(home), before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self.seed_unrelated(home, 'claude')
+            install_args = [
+                '--client', 'claude', '--target-home', str(home), '--base-url', self.BASE_URL,
+                '--apply', '--json',
+            ]
+            self.assertEqual(self.run_installer(install_args)[0], 0)
+            before = self.snapshot_tree(home)
+            real_unlink = os.unlink
+            calls = {'count': 0}
+
+            def flaky_unlink(path):
+                calls['count'] += 1
+                if calls['count'] == 2:
+                    raise PermissionError('synthetic delete failure')
+                return real_unlink(path)
+
+            uninstall_args = [
+                '--client', 'claude', '--target-home', str(home), '--uninstall', '--apply', '--json',
+            ]
+            with patch.object(self.installer.os, 'unlink', side_effect=flaky_unlink):
+                code, output, errors = self.run_installer(uninstall_args)
+            self.assertNotEqual(code, 0)
+            self.assertFalse(json.loads(output)['ok'])
+            self.assertNotIn('Traceback', output + errors)
+            self.assertEqual(self.snapshot_tree(home), before)
+            code, output, errors = self.run_installer(uninstall_args)
+            self.assertEqual(code, 0, errors)
+            self.assertTrue(json.loads(output)['ok'])
+
+    def test_root_alias_exception_is_narrow_and_documented(self):
+        self.assertFalse(self.installer._is_allowed_root_alias(Path('/not-an-os-alias')))
+        if sys.platform == 'darwin':
+            for alias in ('/etc', '/tmp', '/var'):
+                if os.path.islink(alias):
+                    self.assertTrue(self.installer._is_allowed_root_alias(Path(alias)), alias)
+        else:
+            self.assertFalse(self.installer._is_allowed_root_alias(Path('/var')))
+        readme = README.read_text(encoding='utf-8')
+        self.assertIn('sys.platform == "darwin"', readme)
+        self.assertIn('/private/var', readme)
+        self.assertIn('/private/tmp', readme)
+        self.assertIn('/private/etc', readme)
 
 
 if __name__ == '__main__':
