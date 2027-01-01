@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
+  MeetingAdoptionCommitResult,
   MeetingPreflight,
   VoiceAvailability,
   VoiceTranscript,
@@ -222,6 +223,10 @@ export function VoiceDictation({
   onNotify,
   principalId,
   meetingAccessDenied,
+  editorRevision,
+  editorDirty,
+  editorComposing,
+  onMeetingAdopted,
 }: {
   api: WikiClient;
   noteId: string | null;
@@ -236,6 +241,12 @@ export function VoiceDictation({
   onNotify: (msg: string) => void;
   principalId: string | null;
   meetingAccessDenied: boolean;
+  editorRevision: number | null;
+  editorDirty: boolean;
+  editorComposing: boolean;
+  onMeetingAdopted?: (
+    result: MeetingAdoptionCommitResult,
+  ) => Promise<"refreshed" | "reconcile" | "partial"> | void;
 }) {
   const { t } = useTranslation();
   const [audioMode, setAudioMode] = useState<"dictation" | "meeting">("dictation");
@@ -996,6 +1007,10 @@ export function VoiceDictation({
           preflightCode={meetingPreflightCode}
           principalId={principalId}
           accessDenied={meetingAccessDenied}
+          editorRevision={editorRevision}
+          editorDirty={editorDirty}
+          editorComposing={editorComposing}
+          onMeetingAdopted={onMeetingAdopted}
         />
       ) : null}
       {audioMode === "dictation" ? (

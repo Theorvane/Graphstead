@@ -995,12 +995,16 @@ export const en: TranslationResources = {
     adoptBlockedDraft: "Save or discard your current editor edits before adding the transcript.",
     adoptBlockedRevision:
       "This note changed since it was loaded. Reload before adding the transcript.",
+    adoptBlockedComposing:
+      "Finish composing text in this editor before adding the transcript to this note.",
     adoptBlockedEligibility:
       "Adding a transcript to a note is unavailable. The server cannot verify that the note will stay private when it is saved.",
     adoptBlockedPermission: "You do not have permission to add to this note.",
     adoptTooLarge: "The note would exceed the 256 KiB note size limit.",
     adoptUncertain:
-      "The adoption result could not be confirmed. Reload the note to check before trying again; no automatic retry was sent.",
+      "The adoption result could not be confirmed. Check this note for the transcript and reload it before trying again; no automatic retry was sent.",
+    adoptUncertainCreate:
+      "The adoption result could not be confirmed. Check the newly created child note before trying again; no automatic retry was sent.",
     adoptBlockedScope: "The page changed before adoption completed.",
     adoptFailed: "Could not add the transcript to the note.",
     adoptDescription:
@@ -1063,6 +1067,14 @@ export const en: TranslationResources = {
       "Adoption is blocked because collaborative notes cannot receive transcripts. Nothing was saved.",
     adoptPolicyChanged:
       "Access changed while preparing this transcript. Nothing was saved; refresh the note and start a fresh preview.",
+    adoptRecoveryRequired:
+      "This recording's transcript was cleared after access was lost, the recording was missing, or the draft expired. Start a fresh scoped recording or recovery before adding a transcript.",
+    adoptContradictoryPreview:
+      "This preview reports a public, shared, or collaborative audience that this private-only adoption path cannot save. Confirmation is disabled.",
+    adoptRefreshReconcile:
+      "The transcript was appended, but this editor changed before it could refresh. Reload this note before saving.",
+    adoptRefreshPartial:
+      "The transcript was appended, but the note could not be refreshed. Reload this note before saving.",
     adoptStale:
       "This preview is stale because the note, recording, audience, or policy changed. Start a fresh preview and confirm again before adding the transcript.",
     adoptExpired:
@@ -1072,6 +1084,7 @@ export const en: TranslationResources = {
       "The transcript was not saved because the commit failed. Nothing changed; start a fresh preview before retrying.",
     adoptUncertainHeading: "Adoption result uncertain",
     adoptUncertainRecheck: "I checked this note — show preview options again",
+    adoptUncertainRecheckCreate: "I checked the new note — show preview options again",
     adoptStorageFailed:
       "Temporary storage failed before the transcript could be saved. Nothing was saved.",
     adoptRequestInvalid: "The adoption request was invalid. Nothing was saved.",

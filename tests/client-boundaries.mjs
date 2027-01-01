@@ -173,6 +173,21 @@ test('meeting adoption responses fail closed on unreadable or inexact 2xx payloa
   }
 });
 
+test('meeting adoption rejects empty 204 and 205 receipts on both endpoints', async () => {
+  for (const status of [204, 205]) {
+    for (const path of ['/meetings/rec-1/adopt/preview', '/meetings/rec-1/adopt']) {
+      const client = createHttpClient({
+        getCsrf: () => 'csrf',
+        fetch: async () => new Response(null, {status}),
+      });
+      await assert.rejects(
+        client(path, {method: 'POST', body: {}}),
+        error => error instanceof ApiError && error.status === 502 && error.code === 'meeting_adoption_response_unreadable',
+      );
+    }
+  }
+});
+
 test('meeting adoption error statuses remain explicit and are not retried', async () => {
   for (const [status, detail] of [[403, 'adoption_access_denied'], [404, 'meetings_disabled'], [409, 'adoption_precondition_stale'], [410, 'meeting_draft_expired'], [500, 'meeting_commit_uncertain']]) {
     let calls = 0;

@@ -136,7 +136,6 @@ export function createHttpClient({
       }
       return payload as never;
     }
-    if (response.status === 204 || response.status === 205) return undefined;
     const method = (init.method || "GET").toUpperCase();
     const meetingAdoptionPreview =
       method === "POST" && /^\/meetings\/[^/]+\/adopt\/preview$/.test(path);
@@ -156,6 +155,7 @@ export function createHttpClient({
       }
       return payload as never;
     }
+    if (response.status === 204 || response.status === 205) return undefined;
     // Meeting mutations may have committed even
     // when a 2xx receipt is truncated. Let callers handle uncertainty.
     const meetingPath =
