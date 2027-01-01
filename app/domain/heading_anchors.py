@@ -307,10 +307,7 @@ _TINY_CONNECTIVES = frozenset({'and', 'the'})
 
 
 def _normalized_tokens(line: str):
-    return tuple(
-        match.group(0).lower()
-        for match in _TOKEN_PATTERN.finditer(line)
-    )
+    return tuple(token.lower() for token in _TOKEN_PATTERN.findall(line))
 
 
 def _direct_units(doc: ParsedDocument):
@@ -321,6 +318,7 @@ def _direct_units(doc: ParsedDocument):
     lowercased after dropping lightweight Markdown emphasis markers and keep
     all Unicode letters and digits.
     """
+    empty_bigrams = frozenset()
     lines_per_heading = []
     tokens_per_heading = []
     line_tokens_per_heading = []
@@ -343,17 +341,22 @@ def _direct_units(doc: ParsedDocument):
                     ordered_lines.append(decoded)
         tokens = set()
         line_tokens = {}
-        bigrams = set()
+        bigrams = None
         for line in ordered_lines:
             normalized = _normalized_tokens(line)
             line_tokens[line] = normalized
             tokens.update(normalized)
-            for position in range(len(normalized) - 1):
-                bigrams.add((normalized[position], normalized[position + 1]))
+            if len(normalized) >= 2:
+                if bigrams is None:
+                    bigrams = set()
+                for position in range(len(normalized) - 1):
+                    bigrams.add((normalized[position], normalized[position + 1]))
         lines_per_heading.append(ordered_lines)
         tokens_per_heading.append(tokens)
         line_tokens_per_heading.append(line_tokens)
-        bigrams_per_heading.append(bigrams)
+        bigrams_per_heading.append(
+            frozenset(bigrams) if bigrams is not None else empty_bigrams
+        )
     line_counts = {}
     for lines in lines_per_heading:
         for line in lines:
@@ -380,9 +383,13 @@ def _direct_units(doc: ParsedDocument):
             line: line_tokens_per_heading[index][line]
             for line in unique_lines
         }
-        unique_bigrams = frozenset(
-            bigram for bigram in bigrams_per_heading[index]
-            if bigram_counts[bigram] == 1
+        heading_bigrams = bigrams_per_heading[index]
+        unique_bigrams = (
+            frozenset(
+                bigram for bigram in heading_bigrams
+                if bigram_counts[bigram] == 1
+            )
+            if heading_bigrams else empty_bigrams
         )
         units.append((
             unique_lines,
@@ -727,8 +734,9 @@ def reconcile_lineage(
             new_line_owner[line] = new_index
         for token in tokens:
             new_token_owner[token] = new_index
-        for bigram in bigrams:
-            new_bigram_owner[bigram] = new_index
+        if bigrams:
+            for bigram in bigrams:
+                new_bigram_owner[bigram] = new_index
     token_matches = {}
     old_bigram_owner = {}
     for old_index in range(old_count):
@@ -737,8 +745,9 @@ def reconcile_lineage(
             new_index = new_token_owner.get(token)
             if new_index is not None:
                 token_matches[token] = (old_index, new_index)
-        for bigram in bigrams:
-            old_bigram_owner[bigram] = old_index
+        if bigrams:
+            for bigram in bigrams:
+                old_bigram_owner[bigram] = old_index
 
     # (a) Unique exact trimmed line transfer.
     for old_index in range(old_count):
@@ -764,7 +773,7 @@ def reconcile_lineage(
                 token for token in sequence
                 if token not in _TINY_CONNECTIVES
             ]
-            if not substantive:
+            if len(substantive) < 2:
                 continue
             owners = set()
             covered = True
@@ -786,7 +795,7 @@ def reconcile_lineage(
                 token for token in sequence
                 if token not in _TINY_CONNECTIVES
             ]
-            if not substantive:
+            if len(substantive) < 2:
                 continue
             owners = set()
             covered = True
@@ -857,12 +866,12 @@ def reconcile_lineage(
         return solution
 
     old_has_long = any(
-        len(sequence) >= 2
+        sum(token not in _TINY_CONNECTIVES for token in sequence) >= 2
         for _lines, _tokens, line_tokens, _bigrams in old_units
         for sequence in line_tokens.values()
     )
     new_has_long = any(
-        len(sequence) >= 2
+        sum(token not in _TINY_CONNECTIVES for token in sequence) >= 2
         for _lines, _tokens, line_tokens, _bigrams in new_units
         for sequence in line_tokens.values()
     )
