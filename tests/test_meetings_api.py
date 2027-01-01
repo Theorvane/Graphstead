@@ -28,6 +28,7 @@ import uuid
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import psycopg
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -35,6 +36,7 @@ from cryptography.fernet import Fernet
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from psycopg import errors as pg_errors
 from psycopg.errors import CheckViolation, ForeignKeyViolation
 
 from app import access, meetings_api, store, voice_api, workspace_api
@@ -3900,32 +3902,479 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 job_before,
             )
 
-        # Ambiguous commit outcome preserves the staged version for safe
-        # operator reconciliation and returns a fixed no-store 500.
+        # Uncertain and rollback-proof commit outcomes are covered by the real
+        # classifier tests below; this method covers known rollback cleanup.
+
+    def _run_commit_with_driver_failure(self, rid, commit_body, failure_kind):
+        original_upload = store.upload_note_object
+        original_commit = psycopg.Connection.commit
+        armed = [False]
+        fired = [False]
+
+        def upload_and_arm(*args, **kwargs):
+            result = original_upload(*args, **kwargs)
+            armed[0] = True
+            return result
+
+        def commit_hook(conn):
+            if armed[0] and not fired[0]:
+                fired[0] = True
+                if failure_kind == 'closed':
+                    conn.close()
+                    raise psycopg.OperationalError(
+                        'synthetic connection closed before commit ack',
+                    )
+                original_commit(conn)
+                if failure_kind == 'transaction_unknown':
+                    raise pg_errors.TransactionResolutionUnknown(
+                        'synthetic transaction resolution unknown',
+                    )
+                if failure_kind == 'statement_unknown':
+                    raise pg_errors.StatementCompletionUnknown(
+                        'synthetic statement completion unknown',
+                    )
+                raise AssertionError('unknown synthetic failure kind')
+            return original_commit(conn)
+
         log_spy = []
         with patch.object(
-            meetings_api, '_commit_transaction',
-            return_value=('ambiguous', RuntimeError('synthetic-ambiguous-sentinel')),
+            store, 'upload_note_object', side_effect=upload_and_arm,
+        ), patch.object(
+            psycopg.Connection, 'commit', commit_hook,
         ), patch.object(
             store, 'log_ambiguous_commit',
             side_effect=lambda operation: log_spy.append(operation),
         ):
-            ambiguous = self.adopt_commit(rid, commit_body)
-        self.assertEqual(ambiguous.status_code, 500, ambiguous.text)
-        self.assertEqual(ambiguous.json()['detail'], 'meeting_commit_uncertain')
-        self.assertEqual(ambiguous.headers.get('cache-control'), 'no-store')
-        self.assertNotIn(b'synthetic-ambiguous-sentinel', ambiguous.content)
-        self.assertEqual(log_spy, ['meeting_adoption_commit'])
+            response = self.adopt_commit(rid, commit_body)
+        return response, log_spy
+
+    def test_adoption_uncertain_commit_classifier_preserves_committed_versions(self):
+        self.enable_meetings()
+        self.patches.enter_context(patch.object(store, 's3', return_value=self.s3))
+        scenarios = (
+            ('create', 'transaction_unknown', 'Uncertain Classifier Create'),
+            ('append', 'transaction_unknown', None),
+            ('append', 'statement_unknown', None),
+        )
+        for index, (mode, failure_kind, title) in enumerate(scenarios):
+            with self.subTest(mode=mode, failure=failure_kind, index=index):
+                if mode == 'append':
+                    target = self.insert_note(
+                        restricted=True,
+                        title=f'Uncertain Append Target {index}',
+                        body='Base body',
+                    )
+                    request_body = {
+                        'mode': 'append',
+                        'target_note_id': target,
+                        'expected_note_revision': 1,
+                        'expected_recording_revision': 1,
+                    }
+                else:
+                    target = None
+                    request_body = {
+                        'mode': 'create',
+                        'title': title,
+                        'expected_recording_revision': 1,
+                    }
+                rid = self.ready_recording()
+                preview = self.adopt_preview(rid, request_body)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                commit_body = request_body | {
+                    'proposal_digest': preview.json()['proposal_digest'],
+                    'human_confirmed': True,
+                }
+                response, log_spy = self._run_commit_with_driver_failure(
+                    rid, commit_body, failure_kind,
+                )
+                self.assertEqual(response.status_code, 500, response.text)
+                self.assertEqual(
+                    response.json()['detail'], 'meeting_commit_uncertain',
+                )
+                self.assertEqual(
+                    response.headers.get('cache-control'), 'no-store',
+                )
+                self.assertEqual(log_spy, ['meeting_adoption_commit'])
+                with self.db() as c:
+                    if mode == 'create':
+                        note = c.execute(
+                            'SELECT * FROM notes WHERE title=%s', (title,),
+                        ).fetchone()
+                        self.assertIsNotNone(note)
+                        self.assertTrue(note['restricted'])
+                        self.assertEqual(int(note['rev']), 1)
+                        note_id = str(note['id'])
+                    else:
+                        note = c.execute(
+                            'SELECT * FROM notes WHERE id=%s', (target,),
+                        ).fetchone()
+                        self.assertEqual(int(note['rev']), 2)
+                        self.assertEqual(
+                            note['body'],
+                            'Base body\n\n' + preview.json()['markdown'],
+                        )
+                        note_id = target
+                    version = c.execute(
+                        'SELECT rev,object_key FROM versions WHERE note_id=%s',
+                        (note_id,),
+                    ).fetchone()
+                    self.assertIsNotNone(version)
+                    version_key = version['object_key']
+                self.assertIn(version_key, self.s3.objects)
+                self.assertIn(version_key, self.s3.versions)
+                self.assertIn(
+                    preview.json()['markdown'].encode('utf-8'),
+                    self.s3.objects[version_key],
+                )
+                self.assertEqual(
+                    int(self.recording_row(rid)['revision']), 2,
+                )
+
+    def test_adoption_immediate_trigger_and_closed_commit_contracts(self):
+        self.enable_meetings()
+        self.patches.enter_context(patch.object(store, 's3', return_value=self.s3))
+        for mode in ('append', 'create'):
+            with self.subTest(failure='immediate', mode=mode):
+                title = 'Immediate Trigger Create'
+                if mode == 'append':
+                    target = self.insert_note(
+                        restricted=True,
+                        title='Immediate Trigger Target',
+                        body='Base body',
+                    )
+                    request_body = {
+                        'mode': 'append',
+                        'target_note_id': target,
+                        'expected_note_revision': 1,
+                        'expected_recording_revision': 1,
+                    }
+                else:
+                    target = None
+                    request_body = {
+                        'mode': 'create',
+                        'title': title,
+                        'expected_recording_revision': 1,
+                    }
+                rid = self.ready_recording()
+                preview = self.adopt_preview(rid, request_body)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                commit_body = request_body | {
+                    'proposal_digest': preview.json()['proposal_digest'],
+                    'human_confirmed': True,
+                }
+                baseline_objects = set(self.s3.objects)
+                baseline_versions = {
+                    key: dict(history)
+                    for key, history in self.s3.versions.items()
+                }
+                with self.db() as c:
+                    c.execute(
+                        f'''CREATE FUNCTION {self.schema}.synthetic_immediate_fail_{mode}()
+                            RETURNS trigger LANGUAGE plpgsql AS $$
+                            BEGIN RAISE EXCEPTION 'synthetic-immediate-sentinel'; END $$'''
+                    )
+                    c.execute(
+                        f'''CREATE TRIGGER synthetic_immediate_fail_{mode}
+                            BEFORE UPDATE ON meeting_recordings
+                            FOR EACH ROW EXECUTE FUNCTION
+                            {self.schema}.synthetic_immediate_fail_{mode}()'''
+                    )
+                try:
+                    response = self.adopt_commit(rid, commit_body)
+                finally:
+                    with self.db() as c:
+                        c.execute(
+                            f'DROP TRIGGER synthetic_immediate_fail_{mode} ON meeting_recordings'
+                        )
+                        c.execute(
+                            f'DROP FUNCTION {self.schema}.synthetic_immediate_fail_{mode}()'
+                        )
+                self.assertEqual(response.status_code, 500, response.text)
+                self.assertEqual(
+                    response.json()['detail'], 'meeting_commit_failed',
+                )
+                self.assertEqual(
+                    response.headers.get('cache-control'), 'no-store',
+                )
+                self.assertNotIn(
+                    b'synthetic-immediate-sentinel', response.content,
+                )
+                self.assertEqual(set(self.s3.objects), baseline_objects)
+                self.assertEqual(
+                    {key: dict(h) for key, h in self.s3.versions.items()},
+                    baseline_versions,
+                )
+                if mode == 'append':
+                    note = self.note_row(target)
+                    self.assertEqual(note['body'], 'Base body')
+                    self.assertEqual(int(note['rev']), 1)
+                else:
+                    with self.db() as c:
+                        self.assertEqual(
+                            c.execute(
+                                'SELECT count(*) AS n FROM notes WHERE title=%s',
+                                (title,),
+                            ).fetchone()['n'],
+                            0,
+                        )
+                self.assertEqual(
+                    int(self.recording_row(rid)['revision']), 1,
+                )
+
+        for mode in ('append', 'create'):
+            with self.subTest(failure='closed', mode=mode):
+                title = 'Closed Commit Create'
+                if mode == 'append':
+                    target = self.insert_note(
+                        restricted=True,
+                        title='Closed Commit Target',
+                        body='Base body',
+                    )
+                    request_body = {
+                        'mode': 'append',
+                        'target_note_id': target,
+                        'expected_note_revision': 1,
+                        'expected_recording_revision': 1,
+                    }
+                else:
+                    target = None
+                    request_body = {
+                        'mode': 'create',
+                        'title': title,
+                        'expected_recording_revision': 1,
+                    }
+                rid = self.ready_recording()
+                preview = self.adopt_preview(rid, request_body)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                commit_body = request_body | {
+                    'proposal_digest': preview.json()['proposal_digest'],
+                    'human_confirmed': True,
+                }
+                baseline_objects = set(self.s3.objects)
+                baseline_versions = {
+                    key: dict(history)
+                    for key, history in self.s3.versions.items()
+                }
+                response, log_spy = self._run_commit_with_driver_failure(
+                    rid, commit_body, 'closed',
+                )
+                self.assertEqual(response.status_code, 500, response.text)
+                self.assertEqual(
+                    response.json()['detail'], 'meeting_commit_uncertain',
+                )
+                self.assertEqual(
+                    response.headers.get('cache-control'), 'no-store',
+                )
+                self.assertNotEqual(
+                    response.json()['detail'], 'Access changed; retry request',
+                )
+                self.assertEqual(log_spy, ['meeting_adoption_commit'])
+                staged_keys = set(self.s3.objects) - baseline_objects
+                self.assertEqual(len(staged_keys), 1)
+                staged_key = next(iter(staged_keys))
+                self.assertIn(staged_key, self.s3.versions)
+                self.assertIn(
+                    preview.json()['markdown'].encode('utf-8'),
+                    self.s3.objects[staged_key],
+                )
+                self.assertEqual(
+                    set(self.s3.versions) - set(baseline_versions),
+                    {staged_key},
+                )
+                if mode == 'append':
+                    note = self.note_row(target)
+                    self.assertEqual(note['body'], 'Base body')
+                    self.assertEqual(int(note['rev']), 1)
+                else:
+                    with self.db() as c:
+                        self.assertEqual(
+                            c.execute(
+                                'SELECT count(*) AS n FROM notes WHERE title=%s',
+                                (title,),
+                            ).fetchone()['n'],
+                            0,
+                        )
+                self.assertEqual(
+                    int(self.recording_row(rid)['revision']), 1,
+                )
+
+    def test_adoption_delete_failure_enqueues_cleanup_and_protects_committed(self):
+        self.enable_meetings()
+        self.patches.enter_context(patch.object(store, 's3', return_value=self.s3))
+        target = self.insert_note(
+            restricted=True, title='Cleanup Target', body='Cleanup base',
+        )
+        prior_key = f'notes/{target}/1-prior-committed.md'
+        self.s3.put_object(
+            Bucket='wiki', Key=prior_key, Body=b'prior committed body',
+        )
+        with self.db() as c:
+            c.execute(
+                '''INSERT INTO versions(note_id,rev,title,object_key,deleted)
+                   VALUES(%s,1,%s,%s,false)''',
+                (target, 'Cleanup Target', prior_key),
+            )
+        rid = self.ready_recording()
+        request_body = {
+            'mode': 'append',
+            'target_note_id': target,
+            'expected_note_revision': 1,
+            'expected_recording_revision': 1,
+        }
+        preview = self.adopt_preview(rid, request_body)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        commit_body = request_body | {
+            'proposal_digest': preview.json()['proposal_digest'],
+            'human_confirmed': True,
+        }
+        original_delete = self.s3.delete_object
+        failed = [False]
+
+        def delete_timeout_once(**kwargs):
+            if (
+                kwargs.get('Key', '').startswith(f'notes/{target}/2-')
+                and not failed[0]
+            ):
+                failed[0] = True
+                raise TimeoutError('synthetic delete timeout')
+            return original_delete(**kwargs)
+
+        with patch.object(
+            self.s3, 'delete_object', side_effect=delete_timeout_once,
+        ), patch.object(
+            store, 'commit_uploaded_note',
+            side_effect=RuntimeError('synthetic rejected save'),
+        ):
+            response = self.adopt_commit(rid, commit_body)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(
+            response.json()['detail'], 'meeting_revision_conflict',
+        )
+        self.assertEqual(self.note_row(target)['body'], 'Cleanup base')
+        self.assertEqual(int(self.note_row(target)['rev']), 1)
+        self.assertEqual(self.recording_row(rid)['revision'], 1)
         staged_keys = [
             key for key in self.s3.objects
             if key.startswith(f'notes/{target}/2-')
         ]
         self.assertEqual(len(staged_keys), 1)
-        self.assertIn(preview.json()['markdown'].encode('utf-8'), self.s3.objects[staged_keys[0]])
+        staged_key = staged_keys[0]
+        self.assertIn(staged_key, self.s3.versions)
+        ledger = self.ledger_rows(staged_key)
+        self.assertEqual(len(ledger), 1)
+        row = ledger[0]
+        self.assertEqual(row['reason'], 'orphan')
+        self.assertIsNone(row['deleted_at'])
+        self.assertNotIn(preview.json()['markdown'], json.dumps(dict(row), default=str))
         self.assertIn(prior_key, self.s3.objects)
-        self.assertEqual(self.note_row(target)['body'], 'Rollback base')
-        self.assertEqual(int(self.note_row(target)['rev']), 1)
-        self.assertEqual(int(self.recording_row(rid)['revision']), 1)
+        self.assertIn(prior_key, self.s3.versions)
+
+        with self.db() as c:
+            c.execute(
+                '''INSERT INTO meeting_cleanup_ledger(object_key,workspace_id,reason)
+                   VALUES(%s,%s,'orphan')''',
+                (prior_key, DEFAULT),
+            )
+        delete_calls = []
+        restored_delete = self.s3.delete_object
+
+        def record_delete(**kwargs):
+            delete_calls.append(dict(kwargs))
+            return restored_delete(**kwargs)
+
+        with patch.object(self.s3, 'delete_object', side_effect=record_delete):
+            result = meetings_api.sweep_meetings()
+        self.assertEqual(result['ledger_deleted'], 1)
+        self.assertEqual(result['ledger_failed'], 0)
+        self.assertNotIn(staged_key, self.s3.objects)
+        self.assertNotIn(staged_key, self.s3.versions)
+        self.assertIn(prior_key, self.s3.objects)
+        self.assertIn(prior_key, self.s3.versions)
+        staged_deletes = [
+            call for call in delete_calls if call.get('Key') == staged_key
+        ]
+        self.assertTrue(staged_deletes)
+        self.assertTrue(all(call.get('VersionId') for call in staged_deletes))
+        self.assertFalse(
+            any(call.get('Key') == prior_key for call in delete_calls),
+        )
+        self.assertIsNotNone(self.ledger_rows(staged_key)[0]['deleted_at'])
+        self.assertIsNotNone(self.ledger_rows(prior_key)[0]['deleted_at'])
+        self.assertNotIn(
+            preview.json()['markdown'].encode('utf-8'),
+            [body for history in self.s3.versions.values()
+             for body in history.values() if body is not None],
+        )
+
+    def test_adoption_planned_mcp_channels_normalizes_uuid_allowlists(self):
+        self.enable_meetings()
+        planned_id = str(uuid.uuid4())
+        other_id = str(uuid.uuid4())
+        token_id = str(uuid.uuid4())
+        with self.db() as c:
+            c.execute(
+                '''INSERT INTO mcp_tokens(
+                     id,label,token_hash,note_ids,scopes,expires,issuer_id,
+                     workspace_id,scope_type)
+                   VALUES(%s,'synthetic',%s,%s::uuid[],%s::text[],
+                          now()+interval '1 hour',%s,%s,'notes')''',
+                (
+                    token_id, secrets.token_hex(32), [planned_id],
+                    ['read'], OWNER, DEFAULT,
+                ),
+            )
+            row = c.execute(
+                'SELECT note_ids FROM mcp_tokens WHERE id=%s', (token_id,),
+            ).fetchone()
+            self.assertTrue(
+                any(isinstance(item, uuid.UUID) for item in row['note_ids']),
+            )
+            channels = meetings_api._planned_mcp_channels(
+                c, DEFAULT, {OWNER}, planned_id,
+            )
+            self.assertEqual(len(channels), 1)
+            self.assertEqual(channels[0]['scope_type'], 'notes')
+            self.assertEqual(channels[0]['note_allowlist'], [planned_id])
+            self.assertEqual(
+                meetings_api._planned_mcp_channels(
+                    c, DEFAULT, {OWNER}, other_id,
+                ),
+                [],
+            )
+
+        class FakeResult:
+            def __init__(self, rows):
+                self.rows = rows
+
+            def fetchall(self):
+                return self.rows
+
+        class FakeConnection:
+            def execute(self, sql, params=None):
+                return FakeResult([{
+                    'id': uuid.UUID(token_id),
+                    'workspace_id': DEFAULT,
+                    'issuer_id': uuid.UUID(OWNER),
+                    'scope_type': 'notes',
+                    'scopes': ['read'],
+                    'note_ids': [uuid.UUID(planned_id)],
+                    'expires': datetime.datetime.now(
+                        datetime.timezone.utc,
+                    ) + datetime.timedelta(hours=1),
+                }])
+
+        channels = meetings_api._planned_mcp_channels(
+            FakeConnection(), DEFAULT, {OWNER}, planned_id,
+        )
+        self.assertEqual(len(channels), 1)
+        self.assertEqual(channels[0]['note_allowlist'], [planned_id])
+        self.assertIsInstance(channels[0]['token_id'], str)
+        self.assertEqual(
+            meetings_api._planned_mcp_channels(
+                FakeConnection(), DEFAULT, {OWNER}, other_id,
+            ),
+            [],
+        )
 
     def test_validation_redaction_for_meeting_routes(self):
         _load_main()

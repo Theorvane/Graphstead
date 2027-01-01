@@ -26,10 +26,13 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+import psycopg
 from botocore.config import Config
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
+from psycopg import errors as pg_errors
+from psycopg.pq import TransactionStatus
 
 from . import store
 from .access import AccessScope, version
@@ -90,6 +93,9 @@ _SETTINGS_FIELDS = (
 ADOPTION_SCHEMA = 'meeting-adoption-v1'
 ADOPTION_AUDIENCE_SCHEMA = 'meeting-adoption-audience-v1'
 ADOPTION_MCP_SCOPES = frozenset({'read', 'search', 'links'})
+UNCERTAIN_COMMIT_SQLSTATES = frozenset({
+    '08007', '40003', '57P01', '57P02', '57P03',
+})
 MAX_NOTE_BYTES = 262144
 logger = logging.getLogger('graphstead.meetings')
 
@@ -913,18 +919,19 @@ def _planned_mcp_channels(c, wid, readers, new_note_id):
             covered = True
         else:
             raw_ids = row['note_ids']
-            if (
-                type(raw_ids) is not list
-                or any(type(item) is not str for item in raw_ids)
-            ):
+            if type(raw_ids) is not list:
                 continue
+            # Normal note-scoped issuance requires an existing readable note;
+            # psycopg returns uuid.UUID objects for uuid[], so normalize all
+            # elements before comparing with the planned root ID.
             try:
                 note_allowlist = sorted({
-                    str(uuid.UUID(str(item))) for item in raw_ids
+                    str(uuid.UUID(str(item).lower())) for item in raw_ids
                 })
             except (ValueError, TypeError, AttributeError):
                 continue
-            covered = bool(new_note_id and new_note_id in note_allowlist)
+            planned_canonical = str(uuid.UUID(str(new_note_id).lower()))
+            covered = bool(new_note_id and planned_canonical in note_allowlist)
         if not covered:
             continue
         channels.append({
@@ -1263,13 +1270,46 @@ def _exact_key_version_ids(client, key):
     return ids
 
 
-def _cleanup_staged_note_object(client, key, version_id):
+def _enqueue_note_cleanup(workspace_id, key):
+    # Reuse the existing durable meeting_cleanup_ledger queue without a schema
+    # change. Adoption keys are unique one-shot notes/<note>/<rev>-<uuid>.md
+    # objects; the sweeper lists every version under that exact key, verifies
+    # it is absent from committed versions, and retries exact VersionId deletes.
+    if (
+        not workspace_id or not key
+        or not key.startswith('notes/') or '..' in key
+    ):
+        return False
+    try:
+        with db() as c:
+            c.execute(
+                '''INSERT INTO meeting_cleanup_ledger(
+                     object_key,workspace_id,reason,reconcile_until)
+                   VALUES(%s,%s,'orphan',NULL)
+                   ON CONFLICT(object_key) DO UPDATE SET
+                     workspace_id=excluded.workspace_id,
+                     reason='orphan',
+                     deleted_at=NULL, cleanup_token=NULL,
+                     next_try=clock_timestamp(), attempts=0,
+                     reconcile_until=NULL''',
+                (key, str(workspace_id)),
+            )
+        return True
+    except Exception:
+        logger.warning(
+            'storage_cleanup_enqueue_failed operation=meeting_adoption_stage_cleanup',
+        )
+        return False
+
+
+def _cleanup_staged_note_object(client, key, version_id, workspace_id):
     if not key:
         return
     if client is None:
         logger.warning(
             'storage_cleanup_failed operation=meeting_adoption_stage_cleanup',
         )
+        _enqueue_note_cleanup(workspace_id, key)
         return
     try:
         if version_id:
@@ -1286,6 +1326,7 @@ def _cleanup_staged_note_object(client, key, version_id):
         logger.warning(
             'storage_cleanup_failed operation=meeting_adoption_stage_cleanup',
         )
+        _enqueue_note_cleanup(workspace_id, key)
         return
     try:
         ids = _exact_key_version_ids(client, key)
@@ -1296,21 +1337,122 @@ def _cleanup_staged_note_object(client, key, version_id):
         logger.warning(
             'storage_cleanup_failed operation=meeting_adoption_stage_cleanup',
         )
+        _enqueue_note_cleanup(workspace_id, key)
 
 
-def _commit_transaction(c):
+def _sqlstate_of(exc):
+    if not isinstance(exc, psycopg.Error):
+        return None
+    sqlstate = getattr(exc, 'sqlstate', None)
+    if type(sqlstate) is not str:
+        return None
+    sqlstate = sqlstate.strip().upper()
+    if len(sqlstate) != 5 or not sqlstate.isalnum():
+        return None
+    return sqlstate
+
+
+def _sqlstate_uncertain(exc):
+    sqlstate = _sqlstate_of(exc)
+    if sqlstate is None:
+        return True
+    if sqlstate in UNCERTAIN_COMMIT_SQLSTATES:
+        return True
+    if sqlstate.startswith('08') or sqlstate.startswith('57P'):
+        return True
+    try:
+        pg_errors.lookup(sqlstate)
+    except KeyError:
+        return True
+    return False
+
+
+def _probe_adoption_rolled_back(workspace_id, recording_id, expected_revision):
+    try:
+        with db() as c:
+            row = c.execute(
+                '''SELECT revision FROM meeting_recordings
+                   WHERE workspace_id=%s AND id=%s''',
+                (workspace_id, recording_id),
+            ).fetchone()
+        if not row:
+            return False
+        return int(row['revision']) == int(expected_revision)
+    except BaseException:
+        return False
+
+
+def _transaction_rolled_back_proven(c, exc, probe):
+    if not isinstance(exc, psycopg.Error) or _sqlstate_uncertain(exc):
+        return False
+    raw = getattr(c, 'connection', c)
+    if getattr(raw, 'closed', False):
+        return False
+    try:
+        raw.rollback()
+    except BaseException:
+        return False
+    try:
+        if raw.info.transaction_status != TransactionStatus.IDLE:
+            return False
+    except BaseException:
+        return False
+    try:
+        return bool(probe())
+    except BaseException:
+        return False
+
+
+def _classify_transaction_failure(c, exc, probe):
+    if _transaction_rolled_back_proven(c, exc, probe):
+        return 'rolled_back'
+    raw = getattr(c, 'connection', c)
+    try:
+        if not getattr(raw, 'closed', False):
+            raw.rollback()
+    except BaseException:
+        pass
+    return 'ambiguous'
+
+
+def _commit_transaction(c, probe):
     raw = getattr(c, 'connection', c)
     try:
         raw.commit()
     except BaseException as exc:
-        try:
-            raw.rollback()
-        except BaseException:
-            pass
-        if getattr(exc, 'sqlstate', None) is not None:
-            return 'rolled_back', exc
-        return 'ambiguous', exc
+        outcome = _classify_transaction_failure(c, exc, probe)
+        return outcome, exc
     return 'committed', None
+
+
+def _allow_fixed_failure_response(conn):
+    return None
+
+
+def _mark_fixed_failure_response(scope):
+    # Only fixed, redacted 500 commit-failure responses set this. It prevents
+    # the outer PolicyBoundary gate from replacing the required no-store 500
+    # outcome with a retryable 409 policy-version message after a failed
+    # commit; normal/non-ambiguous requests never register this callback.
+    if getattr(scope, 'state', None) is not None:
+        scope.state['agent_check'] = _allow_fixed_failure_response
+
+
+def _refresh_policy_version(c, scope):
+    if getattr(scope, 'state', None) is None:
+        return False
+    try:
+        scope.state['policy_version'] = version(c)
+        return True
+    except BaseException:
+        pass
+    try:
+        with db() as probe_c:
+            state_version = version(probe_c)
+        scope.state['policy_version'] = state_version
+        return True
+    except BaseException:
+        return False
 
 
 def _commit_meeting_adoption(scope, mid, parsed):
@@ -1323,6 +1465,9 @@ def _commit_meeting_adoption(scope, mid, parsed):
     uploaded_key = None
     staged_version = None
     commit_state = 'not_attempted'
+    probe = lambda: _probe_adoption_rolled_back(
+        wid, plan['recording_id'], plan['recording_revision'],
+    )
     try:
         try:
             staging_client = _VersionCapturingS3(store.s3_client())
@@ -1339,115 +1484,120 @@ def _commit_meeting_adoption(scope, mid, parsed):
                 uploaded_key = ledger[-1][1]
             _fail(502, 'meeting_storage_failed')
         with db() as c:
-            c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
-            live = _plan_adoption(
-                c, scope, mid, parsed, lock_recording=True,
-                new_note_id=plan['new_note_id'],
-            )
-            if (
-                live['proposal_digest'] != plan['proposal_digest']
-                or live['proposal_digest'] != parsed['proposal_digest']
-                or live['body'] != plan['body']
-                or live['markdown'] != plan['markdown']
-                or live['title'] != plan['title']
-                or live['target_note_id'] != plan['target_note_id']
-                or live['expected_note_revision'] != plan['expected_note_revision']
-                or live['new_note_id'] != plan['new_note_id']
-                or live['planned_note_revision'] != plan['planned_note_revision']
-                or live['rendered_sha256'] != plan['rendered_sha256']
-                or live['recording_revision'] != plan['recording_revision']
-            ):
-                _fail(409, 'adoption_precondition_stale')
-            if live['mode'] == 'create':
-                note_id = live['new_note_id']
-                try:
-                    store.commit_uploaded_note(
-                        live['title'], live['body'], uploaded_key,
-                        connection=c, scope=scope, new_note_id=note_id,
-                        acquire_lock=False, verify_scope=False, stamp_scope=False,
-                        has_external_connection=False,
-                    )
-                    c.execute(
-                        '''UPDATE notes SET restricted=true
-                           WHERE id=%s AND workspace_id=%s AND NOT deleted''',
-                        (note_id, wid),
-                    )
-                    # Restricted notes are invisible even to an editor creator
-                    # without a grant; grant only the acting creator, no others.
-                    c.execute(
-                        '''INSERT INTO note_grants(note_id,subject_kind,subject_id)
-                           VALUES(%s,'user',%s)''',
-                        (note_id, scope.principal.user_id),
-                    )
-                except RuntimeError:
+            try:
+                c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+                live = _plan_adoption(
+                    c, scope, mid, parsed, lock_recording=True,
+                    new_note_id=plan['new_note_id'],
+                )
+                if (
+                    live['proposal_digest'] != plan['proposal_digest']
+                    or live['proposal_digest'] != parsed['proposal_digest']
+                    or live['body'] != plan['body']
+                    or live['markdown'] != plan['markdown']
+                    or live['title'] != plan['title']
+                    or live['target_note_id'] != plan['target_note_id']
+                    or live['expected_note_revision'] != plan['expected_note_revision']
+                    or live['new_note_id'] != plan['new_note_id']
+                    or live['planned_note_revision'] != plan['planned_note_revision']
+                    or live['rendered_sha256'] != plan['rendered_sha256']
+                    or live['recording_revision'] != plan['recording_revision']
+                ):
                     _fail(409, 'adoption_precondition_stale')
-                except LookupError:
-                    _fail(403, 'adoption_access_denied')
-                except ValueError:
-                    _fail(413, 'meeting_too_large')
-                new_revision = 1
-            else:
-                note_id = live['target_note_id']
-                try:
-                    store.commit_uploaded_note(
-                        live['title'], live['body'], uploaded_key,
-                        connection=c, note_id=note_id,
-                        expected=parsed['expected_note_revision'],
-                        scope=scope, acquire_lock=False, verify_scope=False,
-                        stamp_scope=False, has_external_connection=False,
-                    )
-                except RuntimeError as exc:
-                    if str(exc) == 'collaboration_required':
-                        _fail(409, 'collaborative_target')
+                if live['mode'] == 'create':
+                    note_id = live['new_note_id']
+                    try:
+                        store.commit_uploaded_note(
+                            live['title'], live['body'], uploaded_key,
+                            connection=c, scope=scope, new_note_id=note_id,
+                            acquire_lock=False, verify_scope=False, stamp_scope=False,
+                            has_external_connection=False,
+                        )
+                        c.execute(
+                            '''UPDATE notes SET restricted=true
+                               WHERE id=%s AND workspace_id=%s AND NOT deleted''',
+                            (note_id, wid),
+                        )
+                        # Restricted notes are invisible even to an editor creator
+                        # without a grant; grant only the acting creator, no others.
+                        c.execute(
+                            '''INSERT INTO note_grants(note_id,subject_kind,subject_id)
+                               VALUES(%s,'user',%s)''',
+                            (note_id, scope.principal.user_id),
+                        )
+                    except RuntimeError:
+                        _fail(409, 'adoption_precondition_stale')
+                    except LookupError:
+                        _fail(403, 'adoption_access_denied')
+                    except ValueError:
+                        _fail(413, 'meeting_too_large')
+                    new_revision = 1
+                else:
+                    note_id = live['target_note_id']
+                    try:
+                        store.commit_uploaded_note(
+                            live['title'], live['body'], uploaded_key,
+                            connection=c, note_id=note_id,
+                            expected=parsed['expected_note_revision'],
+                            scope=scope, acquire_lock=False, verify_scope=False,
+                            stamp_scope=False, has_external_connection=False,
+                        )
+                    except RuntimeError as exc:
+                        if str(exc) == 'collaboration_required':
+                            _fail(409, 'collaborative_target')
+                        _fail(409, 'meeting_revision_conflict')
+                    except LookupError:
+                        _fail(403, 'adoption_access_denied')
+                    except ValueError:
+                        _fail(413, 'meeting_too_large')
+                    new_revision = parsed['expected_note_revision'] + 1
+                # Consume the reviewed recording revision so identical or
+                # concurrent replays cannot create or append twice without a
+                # fresh preview; no migration receipt table is introduced here.
+                updated = c.execute(
+                    '''UPDATE meeting_recordings SET revision=revision+1
+                       WHERE workspace_id=%s AND id=%s AND revision=%s
+                       RETURNING revision''',
+                    (wid, live['recording_id'], live['recording_revision']),
+                ).fetchone()
+                if not updated:
                     _fail(409, 'meeting_revision_conflict')
-                except LookupError:
-                    _fail(403, 'adoption_access_denied')
-                except ValueError:
-                    _fail(413, 'meeting_too_large')
-                new_revision = parsed['expected_note_revision'] + 1
-            # Consume the reviewed recording revision so identical or
-            # concurrent replays cannot create or append twice without a fresh
-            # preview; no migration receipt table is introduced here.
-            updated = c.execute(
-                '''UPDATE meeting_recordings SET revision=revision+1
-                   WHERE workspace_id=%s AND id=%s AND revision=%s
-                   RETURNING revision''',
-                (wid, live['recording_id'], live['recording_revision']),
-            ).fetchone()
-            if not updated:
-                _fail(409, 'meeting_revision_conflict')
-            scope.stamp(c)
-            outcome, _commit_error = _commit_transaction(c)
+                scope.stamp(c)
+            except HTTPException:
+                raise
+            except Exception as exc:
+                outcome = _classify_transaction_failure(c, exc, probe)
+                if outcome == 'rolled_back':
+                    commit_state = 'rolled_back'
+                    _refresh_policy_version(c, scope)
+                    _mark_fixed_failure_response(scope)
+                    _fail(500, 'meeting_commit_failed')
+                commit_state = 'ambiguous'
+                store.log_ambiguous_commit('meeting_adoption_commit')
+                _refresh_policy_version(c, scope)
+                _mark_fixed_failure_response(scope)
+                _fail(500, 'meeting_commit_uncertain')
+            outcome, _commit_error = _commit_transaction(c, probe)
             if outcome == 'committed':
                 commit_state = 'committed'
             elif outcome == 'rolled_back':
                 commit_state = 'rolled_back'
-                if getattr(scope, 'state', None) is not None:
-                    try:
-                        scope.state['policy_version'] = version(c)
-                    except Exception:
-                        pass
+                _refresh_policy_version(c, scope)
+                _mark_fixed_failure_response(scope)
                 _fail(500, 'meeting_commit_failed')
             else:
                 commit_state = 'ambiguous'
                 # Preserve the staged version for safe operator reconciliation
                 # because the database commit outcome is unknown.
                 store.log_ambiguous_commit('meeting_adoption_commit')
-                try:
-                    getattr(c, 'connection', c).rollback()
-                except BaseException:
-                    pass
-                if getattr(scope, 'state', None) is not None:
-                    try:
-                        scope.state['policy_version'] = version(c)
-                    except Exception:
-                        pass
+                _refresh_policy_version(c, scope)
+                _mark_fixed_failure_response(scope)
                 _fail(500, 'meeting_commit_uncertain')
             new_recording_revision = int(updated['revision'])
     except BaseException:
         if commit_state in ('not_attempted', 'rolled_back'):
             _cleanup_staged_note_object(
-                staging_client, uploaded_key, staged_version,
+                staging_client, uploaded_key, staged_version, wid,
             )
         raise
     return {
@@ -3772,7 +3922,31 @@ def delete_meeting_objects(limit=100):
                FOR UPDATE SKIP LOCKED LIMIT %s''',
             (limit,),
         ).fetchall()
+        note_keys = [
+            item['object_key'] for item in claimed_ledger
+            if item['object_key'].startswith('notes/')
+        ]
+        protected_note_keys = set()
+        for key in set(note_keys):
+            if (
+                '..' in key
+                or c.execute(
+                    'SELECT 1 FROM versions WHERE object_key=%s', (key,),
+                ).fetchone()
+            ):
+                protected_note_keys.add(key)
         for item in claimed_ledger:
+            if (
+                item['object_key'].startswith('notes/')
+                and item['object_key'] in protected_note_keys
+            ):
+                c.execute(
+                    '''UPDATE meeting_cleanup_ledger SET
+                         deleted_at=clock_timestamp(), cleanup_token=NULL
+                       WHERE id=%s AND deleted_at IS NULL''',
+                    (item['id'],),
+                )
+                continue
             token = uuid.uuid4()
             c.execute(
                 '''UPDATE meeting_cleanup_ledger SET
@@ -3805,16 +3979,43 @@ def delete_meeting_objects(limit=100):
                 if client is None:
                     raise RuntimeError('storage_unavailable')
                 key = item['object_key']
-                # Collect before mutating so deleting a page cursor cannot skip versions.
-                for version_id in list(_meeting_versions(client, key)):
-                    client.delete_object(Bucket='wiki', Key=key, VersionId=version_id)
-                outcomes.append((item, not any(_meeting_versions(client, key))))
+                if key.startswith('notes/'):
+                    with db() as check_c:
+                        if check_c.execute(
+                            'SELECT 1 FROM versions WHERE object_key=%s', (key,),
+                        ).fetchone():
+                            outcomes.append((item, 'protected'))
+                            continue
+                    versions = _exact_key_version_ids(client, key)
+                    if versions is None:
+                        raise _IntegrityError()
+                    for version_id in versions:
+                        client.delete_object(
+                            Bucket='wiki', Key=key, VersionId=version_id,
+                        )
+                    remaining = _exact_key_version_ids(client, key)
+                    if remaining is None or remaining:
+                        raise _IntegrityError()
+                    outcomes.append((item, True))
+                else:
+                    # Collect before mutating so deleting a page cursor cannot skip versions.
+                    for version_id in list(_meeting_versions(client, key)):
+                        client.delete_object(Bucket='wiki', Key=key, VersionId=version_id)
+                    outcomes.append((item, not any(_meeting_versions(client, key))))
             except Exception:
                 outcomes.append((item, False))
         with db() as c:
             c.execute("SET LOCAL lock_timeout='3s'")
             c.execute("SET LOCAL statement_timeout='30s'")
             for item, success in outcomes:
+                if success == 'protected':
+                    c.execute(
+                        '''UPDATE meeting_cleanup_ledger SET
+                             deleted_at=clock_timestamp()
+                           WHERE id=%s AND cleanup_token=%s AND deleted_at IS NULL''',
+                        (item['id'], item['token']),
+                    )
+                    continue
                 # An absent key may still have a PUT in flight. Only a verified
                 # empty listing started after the reconciliation window is final.
                 if success and item['recheck']:
