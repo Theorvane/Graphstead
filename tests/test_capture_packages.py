@@ -516,12 +516,17 @@ class CapturePackageInstallerTests(unittest.TestCase):
                 self.assertGreater(summary['changed'], 0)
 
                 paths = self.client_paths(home, client)
+                manifest_path = home / '.graphstead' / 'manifest.json'
                 self.assertTrue(paths['index'].exists())
                 self.assertEqual(paths['index'].read_bytes(), b'')
                 self.assertEqual(paths['skill'].read_bytes(), SKILL.read_bytes())
                 self.assertEqual(paths['guard'].read_bytes(), GUARD.read_bytes())
                 for key in ('index', 'skill', 'guard'):
                     self.assert_mode_600(paths[key])
+                self.assert_mode_600(manifest_path)
+                manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+                self.assertEqual(manifest['version'], 1)
+                self.assertIn(client, manifest['clients'])
                 self.assertEqual(stat.S_IMODE((home / '.graphstead').stat().st_mode), 0o700)
 
                 if client == 'claude':
@@ -795,14 +800,18 @@ class CapturePackageInstallerTests(unittest.TestCase):
             self.assertNotIn(forbidden, options)
 
         secret = 'sk-ant-' + 'api03-' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4'
-        errors = io.StringIO()
-        with self.assertRaises(SystemExit) as caught:
-            with contextlib.redirect_stderr(errors):
-                self.installer.main([
-                    '--client', 'claude', '--base-url', self.BASE_URL, '--token', secret,
-                ])
-        self.assertEqual(caught.exception.code, 2)
-        self.assertNotIn(secret, errors.getvalue())
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            errors = io.StringIO()
+            with self.assertRaises(SystemExit) as caught:
+                with contextlib.redirect_stderr(errors):
+                    self.installer.main([
+                        '--client', 'claude', '--target-home', str(home),
+                        '--base-url', self.BASE_URL, '--token', secret,
+                    ])
+            self.assertEqual(caught.exception.code, 2)
+            self.assertNotIn(secret, errors.getvalue())
+            self.assertEqual(list(home.iterdir()), [])
 
     def test_installed_allowlists_are_exact_five_read_only_tools(self):
         installer_text = INSTALLER.read_text(encoding='utf-8')
@@ -870,6 +879,7 @@ class CapturePackageInstallerTests(unittest.TestCase):
                 self.assertFalse(paths['skill'].exists())
                 self.assertFalse(paths['guard'].exists())
                 self.assertFalse(paths['skill'].parent.exists())
+                self.assertFalse((home / '.graphstead' / 'manifest.json').exists())
                 self.assertEqual(index.read_bytes(), index_content)
                 self.assert_mode_600(index)
 
@@ -961,6 +971,395 @@ class CapturePackageInstallerTests(unittest.TestCase):
                     ])
                     self.assertEqual(code, 0, errors)
                     self.assertTrue(json.loads(output)['ok'])
+
+
+    def test_manual_claude_and_gemini_entries_fail_closed_on_apply_and_uninstall(self):
+        manual_entry = {
+            'type': 'http',
+            'url': 'https://manual.invalid/mcp',
+            'headers': {'Authorization': 'Bearer ${MANUAL_TOKEN}'},
+        }
+        manual_gemini = {
+            'httpUrl': 'https://manual.invalid/mcp',
+            'headers': {'Authorization': 'Bearer ${MANUAL_TOKEN}'},
+            'includeTools': CAPTURE_ALLOWLIST,
+            'trust': False,
+            'timeout': 30000,
+        }
+        cases = [
+            ('claude', '.claude.json', json.dumps({
+                'mcpServers': {'graphstead': manual_entry},
+                'theme': 'dark',
+            })),
+            ('gemini', '.gemini/settings.json', json.dumps({
+                'mcpServers': {'graphstead': manual_gemini},
+                'theme': 'light',
+            })),
+            ('codex', '.codex/config.toml', (
+                '[mcp_servers.graphstead]\n'
+                'url = "https://manual.invalid/mcp"\n'
+                'bearer_token_env_var = "MANUAL_TOKEN"\n'
+                'enabled_tools = ["list_notes", "search", "read", "backlinks", "links"]\n'
+                'startup_timeout_sec = 10\n'
+                'tool_timeout_sec = 30\n'
+            )),
+        ]
+        for client, relative, content in cases:
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                path = home / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding='utf-8')
+                before = self.snapshot_tree(home)
+                for extra in (['--apply'], ['--uninstall', '--apply']):
+                    code, output, errors = self.run_installer([
+                        '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                        '--token-env', 'GRAPHSTEAD_TEST_TOKEN', '--json',
+                    ] + extra)
+                    self.assertNotEqual(code, 0)
+                    self.assertFalse(json.loads(output)['ok'])
+                    self.assertEqual(self.snapshot_tree(home), before)
+
+    def test_manual_skill_and_guard_files_fail_closed_without_manifest(self):
+        manual_files = [
+            ('skill', '---\nname: graphstead-work-capture\n---\nmanual skill\n'),
+            ('guard', '# Deterministic local pre-capture guard for Graphstead work capture.\nprint("manual")\n'),
+        ]
+        for key, content in manual_files:
+            with self.subTest(file=key), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                path = self.client_paths(home, 'claude')[key]
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding='utf-8')
+                before = self.snapshot_tree(home)
+                for extra in (['--apply'], ['--uninstall', '--apply']):
+                    code, output, errors = self.run_installer([
+                        '--client', 'claude', '--target-home', str(home), '--base-url', self.BASE_URL,
+                        '--json',
+                    ] + extra)
+                    self.assertNotEqual(code, 0)
+                    self.assertFalse(json.loads(output)['ok'])
+                    self.assertEqual(self.snapshot_tree(home), before)
+
+    def test_locally_edited_skill_and_guard_fail_closed_on_apply_and_uninstall(self):
+        for client in self.CLIENTS:
+            for key in ('skill', 'guard'):
+                with self.subTest(client=client, file=key), tempfile.TemporaryDirectory() as directory:
+                    home = Path(directory)
+                    install_args = [
+                        '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                        '--apply', '--json',
+                    ]
+                    code, output, errors = self.run_installer(install_args)
+                    self.assertEqual(code, 0, errors)
+                    path = self.client_paths(home, client)[key]
+                    path.write_text(path.read_text(encoding='utf-8') + '\n# local edit\n', encoding='utf-8')
+                    before = self.snapshot_tree(home)
+                    for extra in (install_args, [
+                        '--client', client, '--target-home', str(home), '--uninstall', '--apply', '--json',
+                    ]):
+                        code, output, errors = self.run_installer(extra)
+                        self.assertNotEqual(code, 0)
+                        self.assertFalse(json.loads(output)['ok'])
+                        self.assertEqual(self.snapshot_tree(home), before)
+
+    def test_codex_table_boundary_safety_rejects_trailing_keys_and_inner_tables(self):
+        for name, mutation in (
+            ('trailing key', lambda text: text + 'enabled = false\n'),
+            ('inner table', lambda text: text.replace(
+                self.installer.CODEX_BLOCK_END,
+                '[unrelated]\nkeep = true\n' + self.installer.CODEX_BLOCK_END,
+            )),
+        ):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                self.seed_unrelated(home, 'codex')
+                install_args = [
+                    '--client', 'codex', '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                code, output, errors = self.run_installer(install_args)
+                self.assertEqual(code, 0, errors)
+                config_path = home / '.codex' / 'config.toml'
+                config_path.write_text(mutation(config_path.read_text(encoding='utf-8')), encoding='utf-8')
+                before = self.snapshot_tree(home)
+                for args in (
+                    install_args,
+                    ['--client', 'codex', '--target-home', str(home), '--uninstall', '--apply', '--json'],
+                ):
+                    code, output, errors = self.run_installer(args)
+                    self.assertNotEqual(code, 0)
+                    self.assertFalse(json.loads(output)['ok'])
+                    self.assertEqual(self.snapshot_tree(home), before)
+
+    def test_claude_permissions_reject_conflicts_and_preserve_unowned_entries(self):
+        conflicting = [
+            {'permissions': {'allow': ['Bash(ls)', 'mcp__graphstead__list_collections']}},
+            {'permissions': {'allow': ['mcp__graphstead__list_notes']}},
+            {'enabledMcpjsonServers': ['graphstead']},
+        ]
+        for settings in conflicting:
+            with self.subTest(settings=settings), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                path = home / '.claude' / 'settings.json'
+                path.parent.mkdir(parents=True)
+                path.write_text(json.dumps(settings), encoding='utf-8')
+                before = self.snapshot_tree(home)
+                code, output, errors = self.run_installer([
+                    '--client', 'claude', '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ])
+                self.assertNotEqual(code, 0)
+                self.assertFalse(json.loads(output)['ok'])
+                self.assertEqual(self.snapshot_tree(home), before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            self.seed_unrelated(home, 'claude')
+            install_args = [
+                '--client', 'claude', '--target-home', str(home), '--base-url', self.BASE_URL,
+                '--apply', '--json',
+            ]
+            self.assertEqual(self.run_installer(install_args)[0], 0)
+            settings_path = home / '.claude' / 'settings.json'
+            settings = json.loads(settings_path.read_text(encoding='utf-8'))
+            settings['permissions']['allow'].append('mcp__graphstead__list_collections')
+            settings['permissions']['allow'].append('mcp__other__read')
+            settings_path.write_text(json.dumps(settings, indent=2) + '\n', encoding='utf-8')
+            code, output, errors = self.run_installer([
+                '--client', 'claude', '--target-home', str(home), '--uninstall', '--apply', '--json',
+            ])
+            self.assertEqual(code, 0, errors)
+            settings = json.loads(settings_path.read_text(encoding='utf-8'))
+            self.assertEqual(settings['enabledMcpjsonServers'], ['other'])
+            self.assertIn('Bash(ls)', settings['permissions']['allow'])
+            self.assertIn('mcp__graphstead__list_collections', settings['permissions']['allow'])
+            self.assertIn('mcp__other__read', settings['permissions']['allow'])
+            for owned in self.installer.OWNED_PERMISSIONS:
+                self.assertNotIn(owned, settings['permissions']['allow'])
+
+    def test_target_home_symlink_and_symlink_ancestor_rejected_before_planning(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            real_home = root / 'real-home'
+            real_home.mkdir()
+            linked_home = root / 'linked-home'
+            linked_home.symlink_to(real_home, target_is_directory=True)
+            before = self.snapshot_tree(real_home)
+            for extra in ([], ['--apply']):
+                code, output, errors = self.run_installer([
+                    '--client', 'claude', '--target-home', str(linked_home),
+                    '--base-url', self.BASE_URL, '--json',
+                ] + extra)
+                self.assertEqual(code, 3)
+                self.assertFalse(json.loads(output)['ok'])
+                self.assertEqual(self.snapshot_tree(real_home), before)
+
+            real_parent = root / 'real-parent'
+            child = real_parent / 'child'
+            child.mkdir(parents=True)
+            linked_parent = root / 'linked-parent'
+            linked_parent.symlink_to(real_parent, target_is_directory=True)
+            ancestor_home = linked_parent / 'child'
+            before_child = self.snapshot_tree(child)
+            for extra in ([], ['--apply']):
+                code, output, errors = self.run_installer([
+                    '--client', 'gemini', '--target-home', str(ancestor_home),
+                    '--base-url', self.BASE_URL, '--json',
+                ] + extra)
+                self.assertEqual(code, 3)
+                self.assertFalse(json.loads(output)['ok'])
+                self.assertEqual(self.snapshot_tree(child), before_child)
+
+    def test_existing_index_hardlink_and_permissive_mode_are_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            index = self.seed_index(home)
+            linked = home / 'index-hardlink.txt'
+            os.link(index, linked)
+            before = self.snapshot_tree(home)
+            for extra in ([], ['--apply'], ['--uninstall', '--apply']):
+                code, output, errors = self.run_installer([
+                    '--client', 'claude', '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--json',
+                ] + extra)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(json.loads(output)['ok'])
+                self.assertEqual(self.snapshot_tree(home), before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            index = self.seed_index(home)
+            os.chmod(index, 0o644)
+            before = self.snapshot_tree(home)
+            for extra in ([], ['--apply'], ['--uninstall', '--apply']):
+                code, output, errors = self.run_installer([
+                    '--client', 'claude', '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--json',
+                ] + extra)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(json.loads(output)['ok'])
+                self.assertEqual(self.snapshot_tree(home), before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            index = home / '.graphstead' / 'capture-keys.txt'
+            index.parent.mkdir(parents=True)
+            index.write_bytes(b'keep-existing\n')
+            os.chmod(index, 0o600)
+            with self.assertRaises(self.installer.InstallerError):
+                self.installer._create_empty_index_exclusive(home, index)
+            self.assertEqual(index.read_bytes(), b'keep-existing\n')
+
+    def test_strict_json_rejects_nonstandard_constants_and_duplicate_keys(self):
+        cases = [
+            ('claude', '.claude.json', '{"mcpServers": NaN}'),
+            ('claude', '.claude.json', '{"mcpServers": Infinity}'),
+            ('claude', '.claude.json', '{"mcpServers": -Infinity}'),
+            ('claude', '.claude/settings.json', '{"permissions": {"allow": [], "allow": []}}'),
+            ('gemini', '.gemini/settings.json', '{"mcpServers": {}, "theme": "a", "theme": "b"}'),
+        ]
+        for client, relative, content in cases:
+            with self.subTest(client=client, relative=relative, content=content), \
+                    tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                path = home / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding='utf-8')
+                before = self.snapshot_tree(home)
+                code, output, errors = self.run_installer([
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ])
+                self.assertNotEqual(code, 0)
+                self.assertFalse(json.loads(output)['ok'])
+                self.assertEqual(self.snapshot_tree(home), before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            manifest = home / '.graphstead' / 'manifest.json'
+            manifest.parent.mkdir(parents=True)
+            manifest.write_text('{"version": 1, "clients": {}, "clients": {}}', encoding='utf-8')
+            os.chmod(manifest, 0o600)
+            before = self.snapshot_tree(home)
+            code, output, errors = self.run_installer([
+                '--client', 'claude', '--target-home', str(home), '--base-url', self.BASE_URL,
+                '--apply', '--json',
+            ])
+            self.assertNotEqual(code, 0)
+            self.assertEqual(self.snapshot_tree(home), before)
+
+    def test_codex_roundtrip_preserves_comments_whitespace_and_classifies_layout_errors(self):
+        roundtrips = [
+            ('comment without newline', b'# user comment'),
+            ('whitespace only', b'  \n\t'),
+            ('empty existing file', b''),
+        ]
+        for name, original in roundtrips:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                config_path = home / '.codex' / 'config.toml'
+                config_path.parent.mkdir(parents=True)
+                config_path.write_bytes(original)
+                code, output, errors = self.run_installer([
+                    '--client', 'codex', '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ])
+                self.assertEqual(code, 0, errors)
+                code, output, errors = self.run_installer([
+                    '--client', 'codex', '--target-home', str(home), '--uninstall', '--apply', '--json',
+                ])
+                self.assertEqual(code, 0, errors)
+                self.assertTrue(config_path.exists())
+                self.assertEqual(config_path.read_bytes(), original)
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            config_path = home / '.codex' / 'config.toml'
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text('mcp_servers = { other = { command = "keep" } }\n', encoding='utf-8')
+            before = self.snapshot_tree(home)
+            code, output, errors = self.run_installer([
+                '--client', 'codex', '--target-home', str(home), '--base-url', self.BASE_URL,
+                '--apply', '--json',
+            ])
+            self.assertNotEqual(code, 0)
+            error = json.loads(output)['error']
+            self.assertIn('unsupported', error)
+            self.assertNotIn('malformed', error)
+            self.assertEqual(self.snapshot_tree(home), before)
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            config_path = home / '.codex' / 'config.toml'
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text('[mcp_servers.graphstead\n', encoding='utf-8')
+            before = self.snapshot_tree(home)
+            code, output, errors = self.run_installer([
+                '--client', 'codex', '--target-home', str(home), '--base-url', self.BASE_URL,
+                '--apply', '--json',
+            ])
+            self.assertNotEqual(code, 0)
+            error = json.loads(output)['error']
+            self.assertIn('malformed', error)
+            self.assertNotIn('unsupported', error)
+            self.assertEqual(self.snapshot_tree(home), before)
+
+    def test_url_validation_rejects_bracketed_dns_and_unicode_controls(self):
+        invalid = [
+            'https://[example.com]',
+            'https://[graphstead.invalid]:443',
+            'https://[not:ipv6]',
+            'https://[::1',
+            'https://graphstead.invalid/\u0085',
+            'https://graphstead.invalid/\u00a0',
+            'https://graphstead.invalid/\u2028',
+            'https://graphstead.invalid/\u200b',
+        ]
+        for url in invalid:
+            with self.subTest(url=url):
+                with self.assertRaises(self.installer.InstallerError):
+                    self.installer.validate_base_url(url, False)
+        self.assertEqual(
+            self.installer.validate_base_url('https://[2001:db8::1]/mcp', False),
+            'https://[2001:db8::1]/mcp',
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            code, output, errors = self.run_installer([
+                '--client', 'claude', '--target-home', str(home),
+                '--base-url', 'https://[example.com]/mcp', '--apply', '--json',
+            ])
+            self.assertNotEqual(code, 0)
+            self.assertEqual(list(home.iterdir()), [])
+
+    def test_manifest_preserves_other_clients_and_index_creation_is_exclusive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            for client in ('claude', 'gemini'):
+                code, output, errors = self.run_installer([
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ])
+                self.assertEqual(code, 0, errors)
+            index = self.client_paths(home, 'claude')['index']
+            os.chmod(index, 0o600)
+            index.write_text('b' * 64 + '\n', encoding='utf-8')
+            code, output, errors = self.run_installer([
+                '--client', 'claude', '--target-home', str(home), '--uninstall', '--apply', '--json',
+            ])
+            self.assertEqual(code, 0, errors)
+            manifest = json.loads((home / '.graphstead' / 'manifest.json').read_text(encoding='utf-8'))
+            self.assertNotIn('claude', manifest['clients'])
+            self.assertIn('gemini', manifest['clients'])
+            self.assertFalse((home / '.claude.json').exists())
+            self.assertFalse(self.client_paths(home, 'claude')['skill'].exists())
+            self.assertTrue(self.client_paths(home, 'gemini')['skill'].exists())
+            self.assertIn('graphstead', json.loads(
+                (home / '.gemini' / 'settings.json').read_text(encoding='utf-8'),
+            )['mcpServers'])
+            self.assertEqual(index.read_text(encoding='utf-8'), 'b' * 64 + '\n')
+            self.assert_mode_600(index)
 
 
 if __name__ == '__main__':

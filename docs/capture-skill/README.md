@@ -121,12 +121,22 @@ python scripts/install_capture_package.py --client claude --base-url <approved-e
 - Every client installs `SKILL.md` and `scripts/capture_guard.py` under
   `<client-home>/skills/graphstead-work-capture/` and creates the shared private
   index `.graphstead/capture-keys.txt` once as an empty mode-`0600` file only
-  when absent. An existing index is always preserved, never overwritten or
-  truncated.
-- Newly created private configuration, skill, guard, and index files use mode
-  `0600`; new directories use mode `0700`. Symlink targets, path traversal,
-  malformed existing JSON/TOML, and conflicting non-managed `graphstead` entries
-  fail closed with a non-zero exit and zero writes.
+  when absent. New index creation uses create-only publication; an existing
+  index must be single-link mode `0600` and is always preserved, never
+  overwritten or truncated.
+- Ownership evidence for managed config entries, allowlist entries, and exact
+  skill/guard hashes is recorded in the private mode-`0600`
+  `.graphstead/manifest.json` file. Manually created, ambiguous, or locally
+  modified Graphstead entries or files fail closed with zero writes instead of
+  being replaced or deleted, and uninstall removes only permissions and
+  enablement entries the installer itself added.
+- Newly created private configuration, manifest, skill, guard, and index files
+  use mode `0600`; new directories use mode `0700`. Symlink targets, symlink
+  target-home ancestors, path traversal, malformed existing JSON/TOML, and
+  conflicting non-managed `graphstead` entries fail closed with a non-zero exit
+  and zero writes. Codex managed block edits are verified against parsed
+  non-Graphstead settings before and after changes so unrelated tables and keys
+  are never altered or reassigned.
 - Repeat installs are idempotent, preserve unrelated user MCP servers and
   settings plus existing index entries, and keep exactly the five-tool read-only
   allowlist (`list_notes`, `search`, `read`, `backlinks`, `links`) with no write
