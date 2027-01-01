@@ -157,6 +157,25 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         self.assertEqual(response.headers.get('cache-control'), 'no-store')
         return response.json()
 
+    def headings_by_title(self, nid):
+        return {
+            heading['title']: heading['anchor_id']
+            for heading in self.get_headings(nid)['headings']
+        }
+
+    def assert_retired_ambiguous(self, nid, anchor_id):
+        response = self.http(
+            OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+        )
+        self.assertEqual(response.status_code, 410, response.text)
+        self.assertEqual(response.json()['state'], 'ambiguous')
+
+    def assert_live(self, nid, anchor_id):
+        response = self.http(
+            OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+        )
+        self.assertEqual(response.status_code, 200, response.text)
+
     def anchor_for(self, nid, title, occurrence=0, uid=OWNER):
         headings = self.get_headings(nid, uid)['headings']
         matches = [h['anchor_id'] for h in headings if h['title'] == title]
@@ -1784,25 +1803,6 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 ).status_code, 200)
 
     def test_round6_repeated_body_promotions_prose_split_duplicate_and_reversal_api(self):
-        def headings_by_title(nid):
-            return {
-                heading['title']: heading['anchor_id']
-                for heading in self.get_headings(nid)['headings']
-            }
-
-        def assert_retired_ambiguous(nid, anchor_id):
-            response = self.http(
-                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
-            )
-            self.assertEqual(response.status_code, 410, response.text)
-            self.assertEqual(response.json()['state'], 'ambiguous')
-
-        def assert_live(nid, anchor_id):
-            response = self.http(
-                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
-            )
-            self.assertEqual(response.status_code, 200, response.text)
-
         # P1.1: unrelated repeated body still exposes the split and merge.
         old_body = '# P\n## X\nalpha\n## Y\nbeta\n# Other\nbeta\n'
         split_body = (
@@ -1810,32 +1810,32 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
             '## Y\nbeta\n# Other\nbeta\n'
         )
         split_note = self.save_note(old_body)
-        split_before = headings_by_title(split_note)
+        split_before = self.headings_by_title(split_note)
         self.update_note(split_note, split_body)
-        split_after = headings_by_title(split_note)
+        split_after = self.headings_by_title(split_note)
         self.assertEqual(split_after['X'], split_before['X'])
         self.assertEqual(split_after['Other'], split_before['Other'])
         self.assertNotEqual(split_after['P'], split_before['P'])
         self.assertNotEqual(split_after['Q'], split_before['P'])
         self.assertNotEqual(split_after['Y'], split_before['Y'])
         self.assertNotEqual(split_after['Y'], split_before['P'])
-        assert_live(split_note, split_before['X'])
-        assert_live(split_note, split_before['Other'])
-        assert_retired_ambiguous(split_note, split_before['P'])
-        assert_retired_ambiguous(split_note, split_before['Y'])
+        self.assert_live(split_note, split_before['X'])
+        self.assert_live(split_note, split_before['Other'])
+        self.assert_retired_ambiguous(split_note, split_before['P'])
+        self.assert_retired_ambiguous(split_note, split_before['Y'])
 
         merge_note = self.save_note(split_body)
-        merge_before = headings_by_title(merge_note)
+        merge_before = self.headings_by_title(merge_note)
         self.update_note(merge_note, old_body)
-        merge_after = headings_by_title(merge_note)
+        merge_after = self.headings_by_title(merge_note)
         self.assertEqual(merge_after['X'], merge_before['X'])
         self.assertEqual(merge_after['Other'], merge_before['Other'])
         self.assertNotEqual(merge_after['P'], merge_before['P'])
         self.assertNotEqual(merge_after['Y'], merge_before['Y'])
-        assert_live(merge_note, merge_before['X'])
-        assert_live(merge_note, merge_before['Other'])
+        self.assert_live(merge_note, merge_before['X'])
+        self.assert_live(merge_note, merge_before['Other'])
         for key in ('P', 'Q', 'Y'):
-            assert_retired_ambiguous(merge_note, merge_before[key])
+            self.assert_retired_ambiguous(merge_note, merge_before[key])
 
         # P1.2: both promoted/demoted children retire P, preserving X, Y, Root.
         for wrappers in ([], ['Root'], ['Book', 'Root']):
@@ -1857,26 +1857,26 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     + f'{"#" * p_level} Y\nbeta\n'
                 )
                 promote_note = self.save_note(old_body)
-                promote_before = headings_by_title(promote_note)
+                promote_before = self.headings_by_title(promote_note)
                 self.update_note(promote_note, promoted_body)
-                promote_after = headings_by_title(promote_note)
+                promote_after = self.headings_by_title(promote_note)
                 for name in wrappers:
                     self.assertEqual(promote_after[name], promote_before[name])
                 self.assertEqual(promote_after['X'], promote_before['X'])
                 self.assertEqual(promote_after['Y'], promote_before['Y'])
                 self.assertNotEqual(promote_after['P'], promote_before['P'])
-                assert_retired_ambiguous(promote_note, promote_before['P'])
+                self.assert_retired_ambiguous(promote_note, promote_before['P'])
 
                 demote_note = self.save_note(promoted_body)
-                demote_before = headings_by_title(demote_note)
+                demote_before = self.headings_by_title(demote_note)
                 self.update_note(demote_note, old_body)
-                demote_after = headings_by_title(demote_note)
+                demote_after = self.headings_by_title(demote_note)
                 for name in wrappers:
                     self.assertEqual(demote_after[name], demote_before[name])
                 self.assertEqual(demote_after['X'], demote_before['X'])
                 self.assertEqual(demote_after['Y'], demote_before['Y'])
                 self.assertNotEqual(demote_after['P'], demote_before['P'])
-                assert_retired_ambiguous(demote_note, demote_before['P'])
+                self.assert_retired_ambiguous(demote_note, demote_before['P'])
 
         # P1.3: direct prose split into a child retires P in both directions.
         for wrappers in ([], ['Root']):
@@ -1893,19 +1893,19 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     + f'{"#" * child_level} New\nbeta\n'
                 )
                 prose_note = self.save_note(old_body)
-                prose_before = headings_by_title(prose_note)
+                prose_before = self.headings_by_title(prose_note)
                 self.update_note(prose_note, split_body)
-                prose_after = headings_by_title(prose_note)
+                prose_after = self.headings_by_title(prose_note)
                 for name in wrappers:
                     self.assertEqual(prose_after[name], prose_before[name])
                 self.assertNotEqual(prose_after['P'], prose_before['P'])
                 self.assertNotEqual(prose_after['New'], prose_before['P'])
-                assert_retired_ambiguous(prose_note, prose_before['P'])
+                self.assert_retired_ambiguous(prose_note, prose_before['P'])
 
                 prose_merge_note = self.save_note(split_body)
-                prose_merge_before = headings_by_title(prose_merge_note)
+                prose_merge_before = self.headings_by_title(prose_merge_note)
                 self.update_note(prose_merge_note, old_body)
-                prose_merge_after = headings_by_title(prose_merge_note)
+                prose_merge_after = self.headings_by_title(prose_merge_note)
                 for name in wrappers:
                     self.assertEqual(
                         prose_merge_after[name], prose_merge_before[name],
@@ -1917,7 +1917,7 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     prose_merge_after['P'], prose_merge_before['New'],
                 )
                 for key in ('P', 'New'):
-                    assert_retired_ambiguous(
+                    self.assert_retired_ambiguous(
                         prose_merge_note, prose_merge_before[key],
                     )
 
@@ -1943,7 +1943,7 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
             [heading['anchor_id'] for heading in dup_before],
         )
         for index in range(len(dup_before)):
-            assert_live(dup_note, dup_before[index]['anchor_id'])
+            self.assert_live(dup_note, dup_before[index]['anchor_id'])
 
         # A genuine duplicate-title tie in the same parent scope stays ambiguous.
         tie_old = (
@@ -1974,7 +1974,7 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         }
         self.assertEqual(old_notes & new_notes, set())
         for old_id in old_notes:
-            assert_retired_ambiguous(tie_note, old_id)
+            self.assert_retired_ambiguous(tie_note, old_id)
 
         # P3: no-prose edited-X reversal relies on X's parent-scoped range match.
         split_old = '# P\n## X\nalpha\n## Y\nbeta\n'
@@ -1982,48 +1982,29 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
             '# P\n## X\nalpha edited\n# Q\n## Y\nbeta\n'
         )
         edited_note = self.save_note(split_old)
-        edited_before = headings_by_title(edited_note)
+        edited_before = self.headings_by_title(edited_note)
         self.update_note(edited_note, split_new)
-        edited_after = headings_by_title(edited_note)
+        edited_after = self.headings_by_title(edited_note)
         self.assertEqual(edited_after['X'], edited_before['X'])
         self.assertEqual(edited_after['Y'], edited_before['Y'])
         self.assertNotEqual(edited_after['P'], edited_before['P'])
         self.assertNotEqual(edited_after['Q'], edited_before['P'])
-        assert_retired_ambiguous(edited_note, edited_before['P'])
+        self.assert_retired_ambiguous(edited_note, edited_before['P'])
 
         reversal_note = self.save_note(split_new)
-        reversal_before = headings_by_title(reversal_note)
+        reversal_before = self.headings_by_title(reversal_note)
         self.update_note(reversal_note, split_old)
-        reversal_after = headings_by_title(reversal_note)
+        reversal_after = self.headings_by_title(reversal_note)
         self.assertEqual(reversal_after['X'], reversal_before['X'])
         self.assertEqual(reversal_after['Y'], reversal_before['Y'])
         self.assertNotEqual(reversal_after['P'], reversal_before['P'])
         self.assertNotEqual(reversal_after['P'], reversal_before['Q'])
-        assert_live(reversal_note, reversal_before['X'])
-        assert_live(reversal_note, reversal_before['Y'])
+        self.assert_live(reversal_note, reversal_before['X'])
+        self.assert_live(reversal_note, reversal_before['Y'])
         for key in ('P', 'Q'):
-            assert_retired_ambiguous(reversal_note, reversal_before[key])
+            self.assert_retired_ambiguous(reversal_note, reversal_before[key])
 
     def test_round7_body_rotation_and_prose_child_merge_api(self):
-        def headings_by_title(nid):
-            return {
-                heading['title']: heading['anchor_id']
-                for heading in self.get_headings(nid)['headings']
-            }
-
-        def assert_retired_ambiguous(nid, anchor_id):
-            response = self.http(
-                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
-            )
-            self.assertEqual(response.status_code, 410, response.text)
-            self.assertEqual(response.json()['state'], 'ambiguous')
-
-        def assert_live(nid, anchor_id):
-            response = self.http(
-                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
-            )
-            self.assertEqual(response.status_code, 200, response.text)
-
         # P1.1: both three-way rotations conflict all three headings.
         for wrappers in ([], ['Root']):
             with self.subTest(rotation_wrappers=wrappers):
@@ -2051,15 +2032,15 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 for rotated_body in rotations:
                     with self.subTest(wrappers=wrappers, body=rotated_body):
                         note = self.save_note(old_body)
-                        before = headings_by_title(note)
+                        before = self.headings_by_title(note)
                         self.update_note(note, rotated_body)
-                        after = headings_by_title(note)
+                        after = self.headings_by_title(note)
                         for name in wrappers:
                             self.assertEqual(after[name], before[name])
-                            assert_live(note, before[name])
+                            self.assert_live(note, before[name])
                         for name in ('A', 'B', 'C'):
                             self.assertNotEqual(after[name], before[name])
-                            assert_retired_ambiguous(note, before[name])
+                            self.assert_retired_ambiguous(note, before[name])
 
         # P1.2: merging Q prose into P with retained child X retires both.
         for wrappers in ([], ['Root']):
@@ -2082,51 +2063,32 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     + f'{"#" * child_level} X\nalpha\n'
                 )
                 merge_note = self.save_note(split_body)
-                merge_before = headings_by_title(merge_note)
+                merge_before = self.headings_by_title(merge_note)
                 self.update_note(merge_note, merged_body)
-                merge_after = headings_by_title(merge_note)
+                merge_after = self.headings_by_title(merge_note)
                 for name in wrappers:
                     self.assertEqual(merge_after[name], merge_before[name])
-                    assert_live(merge_note, merge_before[name])
+                    self.assert_live(merge_note, merge_before[name])
                 self.assertEqual(merge_after['X'], merge_before['X'])
-                assert_live(merge_note, merge_before['X'])
+                self.assert_live(merge_note, merge_before['X'])
                 self.assertNotEqual(merge_after['P'], merge_before['P'])
                 for key in ('P', 'Q'):
-                    assert_retired_ambiguous(merge_note, merge_before[key])
+                    self.assert_retired_ambiguous(merge_note, merge_before[key])
 
                 split_note = self.save_note(merged_body)
-                split_before = headings_by_title(split_note)
+                split_before = self.headings_by_title(split_note)
                 self.update_note(split_note, split_body)
-                split_after = headings_by_title(split_note)
+                split_after = self.headings_by_title(split_note)
                 for name in wrappers:
                     self.assertEqual(split_after[name], split_before[name])
-                    assert_live(split_note, split_before[name])
+                    self.assert_live(split_note, split_before[name])
                 self.assertEqual(split_after['X'], split_before['X'])
-                assert_live(split_note, split_before['X'])
+                self.assert_live(split_note, split_before['X'])
                 self.assertNotEqual(split_after['P'], split_before['P'])
                 self.assertNotEqual(split_after['Q'], split_before['P'])
-                assert_retired_ambiguous(split_note, split_before['P'])
+                self.assert_retired_ambiguous(split_note, split_before['P'])
 
     def test_round7_container_promotion_and_interval_duplicates_api(self):
-        def headings_by_title(nid):
-            return {
-                heading['title']: heading['anchor_id']
-                for heading in self.get_headings(nid)['headings']
-            }
-
-        def assert_retired_ambiguous(nid, anchor_id):
-            response = self.http(
-                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
-            )
-            self.assertEqual(response.status_code, 410, response.text)
-            self.assertEqual(response.json()['state'], 'ambiguous')
-
-        def assert_live(nid, anchor_id):
-            response = self.http(
-                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
-            )
-            self.assertEqual(response.status_code, 200, response.text)
-
         # P2.1 Repro A: inserted/removed Group under Root preserves Root.
         for wrappers in (['Root'], ['Book', 'Root']):
             for root_prose in ('', 'rootbody\n'):
@@ -2155,9 +2117,9 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                         + f'{"#" * (child_level + 1)} B\nbar\n'
                     )
                     group_note = self.save_note(old_body)
-                    group_before = headings_by_title(group_note)
+                    group_before = self.headings_by_title(group_note)
                     self.update_note(group_note, grouped_body)
-                    group_after = headings_by_title(group_note)
+                    group_after = self.headings_by_title(group_note)
                     self.assertEqual(
                         group_after[root_name], group_before[root_name],
                     )
@@ -2165,14 +2127,14 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     self.assertEqual(group_after['B'], group_before['B'])
                     for name in wrappers:
                         self.assertEqual(group_after[name], group_before[name])
-                        assert_live(group_note, group_before[name])
-                    assert_live(group_note, group_before['A'])
-                    assert_live(group_note, group_before['B'])
+                        self.assert_live(group_note, group_before[name])
+                    self.assert_live(group_note, group_before['A'])
+                    self.assert_live(group_note, group_before['B'])
 
                     ungroup_note = self.save_note(grouped_body)
-                    ungroup_before = headings_by_title(ungroup_note)
+                    ungroup_before = self.headings_by_title(ungroup_note)
                     self.update_note(ungroup_note, old_body)
-                    ungroup_after = headings_by_title(ungroup_note)
+                    ungroup_after = self.headings_by_title(ungroup_note)
                     self.assertEqual(
                         ungroup_after[root_name], ungroup_before[root_name],
                     )
@@ -2181,7 +2143,7 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                         self.assertEqual(
                             ungroup_after[name], ungroup_before[name],
                         )
-                        assert_live(ungroup_note, ungroup_before[name])
+                        self.assert_live(ungroup_note, ungroup_before[name])
                     self.assertEqual(ungroup_after['A'], ungroup_before['A'])
                     self.assertEqual(ungroup_after['B'], ungroup_before['B'])
 
@@ -2199,9 +2161,9 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     + '### X\nalpha\n## Y\nbeta\n'
                 )
                 promoted_note = self.save_note(old_body)
-                promoted_before = headings_by_title(promoted_note)
+                promoted_before = self.headings_by_title(promoted_note)
                 self.update_note(promoted_note, promoted_body)
-                promoted_after = headings_by_title(promoted_note)
+                promoted_after = self.headings_by_title(promoted_note)
                 self.assertEqual(
                     promoted_after['Root'], promoted_before['Root'],
                 )
@@ -2214,13 +2176,13 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 self.assertNotEqual(
                     promoted_after['Renamed'], promoted_before['P'],
                 )
-                assert_live(promoted_note, promoted_before['Root'])
-                assert_retired_ambiguous(promoted_note, promoted_before['P'])
+                self.assert_live(promoted_note, promoted_before['Root'])
+                self.assert_retired_ambiguous(promoted_note, promoted_before['P'])
 
                 reversed_note = self.save_note(promoted_body)
-                reversed_before = headings_by_title(reversed_note)
+                reversed_before = self.headings_by_title(reversed_note)
                 self.update_note(reversed_note, old_body)
-                reversed_after = headings_by_title(reversed_note)
+                reversed_after = self.headings_by_title(reversed_note)
                 self.assertEqual(
                     reversed_after['Root'], reversed_before['Root'],
                 )
@@ -2233,8 +2195,8 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 self.assertNotEqual(
                     reversed_after['P'], reversed_before['Renamed'],
                 )
-                assert_live(reversed_note, reversed_before['Root'])
-                assert_retired_ambiguous(
+                self.assert_live(reversed_note, reversed_before['Root'])
+                self.assert_retired_ambiguous(
                     reversed_note, reversed_before['Renamed'],
                 )
 
@@ -2259,7 +2221,7 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     [heading['anchor_id'] for heading in interval_before],
                 )
                 for index in (0, 2, 4):
-                    assert_live(
+                    self.assert_live(
                         interval_note, interval_before[index]['anchor_id'],
                     )
 
@@ -2292,28 +2254,9 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         }
         self.assertEqual(old_notes & new_notes, set())
         for old_id in old_notes:
-            assert_retired_ambiguous(tie_note, old_id)
+            self.assert_retired_ambiguous(tie_note, old_id)
 
     def test_round8_enclosing_prose_edited_branch_and_common_token_api(self):
-        def headings_by_title(nid):
-            return {
-                heading['title']: heading['anchor_id']
-                for heading in self.get_headings(nid)['headings']
-            }
-
-        def assert_retired_ambiguous(nid, anchor_id):
-            response = self.http(
-                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
-            )
-            self.assertEqual(response.status_code, 410, response.text)
-            self.assertEqual(response.json()['state'], 'ambiguous')
-
-        def assert_live(nid, anchor_id):
-            response = self.http(
-                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
-            )
-            self.assertEqual(response.status_code, 200, response.text)
-
         # P1.1: enclosing P's own prose transfer into New still retires P/Q.
         for wrappers in ([], ['Root']):
             with self.subTest(enclosing_prose=wrappers):
@@ -2334,16 +2277,16 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     + f'{"#" * child_level} New\nalpha\nbeta\n'
                 )
                 note = self.save_note(old_body)
-                before = headings_by_title(note)
+                before = self.headings_by_title(note)
                 self.update_note(note, new_body)
-                after = headings_by_title(note)
+                after = self.headings_by_title(note)
                 for name in wrappers:
                     self.assertEqual(after[name], before[name])
-                    assert_live(note, before[name])
+                    self.assert_live(note, before[name])
                 self.assertNotEqual(after['P'], before['P'])
                 self.assertNotEqual(after['New'], before['P'])
                 for key in ('P', 'Q'):
-                    assert_retired_ambiguous(note, before[key])
+                    self.assert_retired_ambiguous(note, before[key])
 
         # P1.2: edited intermediate Y still attributes Z crossing P <-> Q.
         for wrappers in ([], ['Root']):
@@ -2371,52 +2314,148 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     + f'{"#" * grandchild_level} Z\nstable\n'
                 )
                 split_note = self.save_note(old_body)
-                split_before = headings_by_title(split_note)
+                split_before = self.headings_by_title(split_note)
                 self.update_note(split_note, edited_body)
-                split_after = headings_by_title(split_note)
+                split_after = self.headings_by_title(split_note)
                 for name in wrappers:
                     self.assertEqual(split_after[name], split_before[name])
-                    assert_live(split_note, split_before[name])
+                    self.assert_live(split_note, split_before[name])
                 self.assertEqual(split_after['X'], split_before['X'])
                 self.assertEqual(split_after['Z'], split_before['Z'])
                 self.assertNotEqual(split_after['P'], split_before['P'])
                 self.assertNotEqual(split_after['Q'], split_before['P'])
                 self.assertNotEqual(split_after['Y'], split_before['Y'])
-                assert_live(split_note, split_before['X'])
-                assert_live(split_note, split_before['Z'])
+                self.assert_live(split_note, split_before['X'])
+                self.assert_live(split_note, split_before['Z'])
                 for key in ('P', 'Y'):
-                    assert_retired_ambiguous(split_note, split_before[key])
+                    self.assert_retired_ambiguous(split_note, split_before[key])
 
                 merge_note = self.save_note(edited_body)
-                merge_before = headings_by_title(merge_note)
+                merge_before = self.headings_by_title(merge_note)
                 self.update_note(merge_note, old_body)
-                merge_after = headings_by_title(merge_note)
+                merge_after = self.headings_by_title(merge_note)
                 for name in wrappers:
                     self.assertEqual(merge_after[name], merge_before[name])
-                    assert_live(merge_note, merge_before[name])
+                    self.assert_live(merge_note, merge_before[name])
                 self.assertEqual(merge_after['X'], merge_before['X'])
                 self.assertEqual(merge_after['Z'], merge_before['Z'])
                 self.assertNotEqual(merge_after['P'], merge_before['P'])
                 self.assertNotEqual(merge_after['P'], merge_before['Q'])
                 self.assertNotEqual(merge_after['Y'], merge_before['Y'])
-                assert_live(merge_note, merge_before['X'])
-                assert_live(merge_note, merge_before['Z'])
+                self.assert_live(merge_note, merge_before['X'])
+                self.assert_live(merge_note, merge_before['Z'])
                 for key in ('P', 'Q', 'Y'):
-                    assert_retired_ambiguous(merge_note, merge_before[key])
+                    self.assert_retired_ambiguous(merge_note, merge_before[key])
 
         # P2: incidental common token does not create a prose merge.
         common_note = self.save_note(
             '# Plan\nthe cat sleeps\n# Next\nbirds fly\n'
         )
-        common_before = headings_by_title(common_note)
+        common_before = self.headings_by_title(common_note)
         self.update_note(
             common_note,
             '# Plan\nfish swim\n# Next\nthe sky clears\n',
         )
-        common_after = headings_by_title(common_note)
+        common_after = self.headings_by_title(common_note)
         self.assertEqual(common_after, common_before)
-        assert_live(common_note, common_before['Plan'])
-        assert_live(common_note, common_before['Next'])
+        self.assert_live(common_note, common_before['Plan'])
+        self.assert_live(common_note, common_before['Next'])
+
+    def test_round9_substantive_prose_and_promoted_grandchild_api(self):
+        # P1.1: substantive per-boundary prose evidence survives line edits.
+        for old_body, split_body_name in (
+            (
+                '# P\nred maple and blue cedar\n',
+                '# P\nred maple details\n# Q\nblue cedar notes\n',
+            ),
+            (
+                '# P\nAlpha and Beta\n',
+                '# P\nAlpha\n# Q\nBeta\n',
+            ),
+        ):
+            with self.subTest(substantive_split=old_body):
+                split_note = self.save_note(old_body)
+                split_before = self.headings_by_title(split_note)
+                self.update_note(split_note, split_body_name)
+                split_after = self.headings_by_title(split_note)
+                self.assertNotEqual(split_after['P'], split_before['P'])
+                self.assertNotEqual(split_after['Q'], split_before['P'])
+                self.assert_retired_ambiguous(split_note, split_before['P'])
+
+                merge_note = self.save_note(split_body_name)
+                merge_before = self.headings_by_title(merge_note)
+                self.update_note(merge_note, old_body)
+                merge_after = self.headings_by_title(merge_note)
+                self.assertNotEqual(merge_after['P'], merge_before['P'])
+                self.assertNotEqual(merge_after['P'], merge_before['Q'])
+                self.assert_retired_ambiguous(merge_note, merge_before['P'])
+                self.assert_retired_ambiguous(merge_note, merge_before['Q'])
+
+        # P2: incidental article with retained text does not transfer prose.
+        article_note = self.save_note(
+            '# Plan\nthe cat sleeps\n# Next\nbirds fly\n'
+        )
+        article_before = self.headings_by_title(article_note)
+        self.update_note(
+            article_note,
+            '# Plan\ncat sleeps\n# Next\nthe sky clears\n',
+        )
+        article_after = self.headings_by_title(article_note)
+        self.assertEqual(article_after, article_before)
+        self.assert_live(article_note, article_before['Plan'])
+        self.assert_live(article_note, article_before['Next'])
+
+        # P1.2: promoting Z past removed Y retires P both directions.
+        for wrappers in ([], ['Root']):
+            with self.subTest(promoted_grandchild=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                parent_level = len(wrappers) + 1
+                child_level = parent_level + 1
+                grandchild_level = child_level + 1
+                old_body = (
+                    prefix
+                    + f'{"#" * parent_level} P\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                    + f'{"#" * child_level} Y\nbeta\n'
+                    + f'{"#" * grandchild_level} Z\nstable\n'
+                )
+                promoted_body = (
+                    prefix
+                    + f'{"#" * parent_level} P\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                    + f'{"#" * parent_level} Z\nstable\n'
+                )
+                split_note = self.save_note(old_body)
+                split_before = self.headings_by_title(split_note)
+                self.update_note(split_note, promoted_body)
+                split_after = self.headings_by_title(split_note)
+                for name in wrappers:
+                    self.assertEqual(split_after[name], split_before[name])
+                    self.assert_live(split_note, split_before[name])
+                self.assertEqual(split_after['X'], split_before['X'])
+                self.assertEqual(split_after['Z'], split_before['Z'])
+                self.assertNotEqual(split_after['P'], split_before['P'])
+                self.assert_live(split_note, split_before['X'])
+                self.assert_live(split_note, split_before['Z'])
+                self.assert_retired_ambiguous(split_note, split_before['P'])
+                self.assert_retired_ambiguous(split_note, split_before['Y'])
+
+                merge_note = self.save_note(promoted_body)
+                merge_before = self.headings_by_title(merge_note)
+                self.update_note(merge_note, old_body)
+                merge_after = self.headings_by_title(merge_note)
+                for name in wrappers:
+                    self.assertEqual(merge_after[name], merge_before[name])
+                    self.assert_live(merge_note, merge_before[name])
+                self.assertEqual(merge_after['X'], merge_before['X'])
+                self.assertEqual(merge_after['Z'], merge_before['Z'])
+                self.assertNotEqual(merge_after['P'], merge_before['P'])
+                self.assert_live(merge_note, merge_before['X'])
+                self.assert_live(merge_note, merge_before['Z'])
+                self.assert_retired_ambiguous(merge_note, merge_before['P'])
 
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):

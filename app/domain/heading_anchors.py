@@ -301,6 +301,33 @@ def ancestor_plan(doc: ParsedDocument):
     return parents
 
 
+_FUNCTION_WORDS = frozenset({
+    'a', 'about', 'above', 'after', 'again', 'against', 'all', 'am', 'an',
+    'and', 'any', 'are', 'as', 'at', 'be', 'because', 'been', 'before',
+    'being', 'below', 'between', 'both', 'but', 'by', 'can', 'could',
+    'did', 'do', 'does', 'doing', 'down', 'during', 'each', 'few', 'for',
+    'from', 'further', 'had', 'has', 'have', 'having', 'he', 'her', 'here',
+    'hers', 'herself', 'him', 'himself', 'his', 'how', 'i', 'if', 'in',
+    'into', 'is', 'it', 'its', 'itself', 'just', 'me', 'more', 'most',
+    'my', 'myself', 'no', 'nor', 'not', 'now', 'of', 'off', 'on', 'once',
+    'only', 'or', 'other', 'our', 'ours', 'ourselves', 'out', 'over',
+    'own', 'same', 'she', 'should', 'so', 'some', 'such', 'than', 'that',
+    'the', 'their', 'theirs', 'them', 'themselves', 'then', 'there',
+    'these', 'they', 'this', 'those', 'through', 'to', 'too', 'under',
+    'until', 'up', 'us', 'very', 'was', 'we', 'were', 'what', 'when',
+    'where', 'which', 'while', 'who', 'whom', 'why', 'will', 'with',
+    'would', 'you', 'your', 'yours', 'yourself', 'yourselves',
+})
+
+
+def _is_substantive_token(token: str) -> bool:
+    if token in _FUNCTION_WORDS:
+        return False
+    if len(token) == 1 and token.isascii() and token.isalpha():
+        return False
+    return any(char.isalnum() for char in token)
+
+
 def _direct_units(doc: ParsedDocument):
     """Return distinguishing direct prose lines and word tokens per heading.
 
@@ -309,7 +336,6 @@ def _direct_units(doc: ParsedDocument):
     """
     lines_per_heading = []
     tokens_per_heading = []
-    line_tokens_per_heading = []
     for heading in doc.headings:
         next_start = (
             doc.headings[heading.index + 1].start
@@ -323,17 +349,14 @@ def _direct_units(doc: ParsedDocument):
             if line:
                 lines.add(line.decode('utf-8'))
         tokens = set()
-        line_tokens = {}
         for line in lines:
-            current = {
-                token for token in line.split()
-                if any(char.isalnum() or char == '_' for char in token)
-            }
-            line_tokens[line] = current
-            tokens.update(current)
+            for token in line.split():
+                if any(char.isalnum() or char == '_' for char in token):
+                    normalized = token.lower()
+                    if _is_substantive_token(normalized):
+                        tokens.add(normalized)
         lines_per_heading.append(lines)
         tokens_per_heading.append(tokens)
-        line_tokens_per_heading.append(line_tokens)
     line_counts = {}
     for lines in lines_per_heading:
         for line in lines:
@@ -342,25 +365,19 @@ def _direct_units(doc: ParsedDocument):
     for tokens in tokens_per_heading:
         for token in tokens:
             token_counts[token] = token_counts.get(token, 0) + 1
-    units = []
-    for index in range(len(doc.headings)):
-        unique_lines = frozenset(
-            line for line in lines_per_heading[index]
-            if line_counts[line] == 1
-        )
-        unique_tokens = frozenset(
-            token for token in tokens_per_heading[index]
-            if token_counts[token] == 1
-        )
-        unique_line_tokens = {
-            line: frozenset(
-                token for token in line_tokens_per_heading[index][line]
+    return [
+        (
+            frozenset(
+                line for line in lines_per_heading[index]
+                if line_counts[line] == 1
+            ),
+            frozenset(
+                token for token in tokens_per_heading[index]
                 if token_counts[token] == 1
-            )
-            for line in unique_lines
-        }
-        units.append((unique_lines, unique_tokens, unique_line_tokens))
-    return units
+            ),
+        )
+        for index in range(len(doc.headings))
+    ]
 
 
 def _has_ancestor(parents, node, ancestor):
@@ -688,53 +705,38 @@ def reconcile_lineage(
     # promoted/demoted children receive distinct boundary tokens per section.
     prose_dest = [set() for _ in range(old_count)]
     prose_src = [set() for _ in range(new_count)]
-    old_line_owner = {}
     new_line_owner = {}
     old_token_owner = {}
     new_token_owner = {}
-    old_all_tokens = set()
-    new_all_tokens = set()
     for old_index in range(old_count):
-        lines, tokens, _line_tokens = old_units[old_index]
-        for line in lines:
-            old_line_owner[line] = old_index
+        _lines, tokens = old_units[old_index]
         for token in tokens:
             old_token_owner[token] = old_index
-            old_all_tokens.add(token)
     for new_index in range(new_count):
-        lines, tokens, _line_tokens = new_units[new_index]
+        lines, tokens = new_units[new_index]
         for line in lines:
             new_line_owner[line] = new_index
         for token in tokens:
             new_token_owner[token] = new_index
-            new_all_tokens.add(token)
-
-    def add_prose_edge(old_index, new_index):
-        prose_dest[old_index].add(new_index)
-        prose_src[new_index].add(old_index)
-
     for old_index in range(old_count):
-        lines, _tokens, line_tokens = old_units[old_index]
+        lines, tokens = old_units[old_index]
         for line in lines:
             new_index = new_line_owner.get(line)
             if new_index is not None:
-                add_prose_edge(old_index, new_index)
-        for token_set in line_tokens.values():
-            if len(token_set) < 2 or not token_set <= new_all_tokens:
-                continue
-            for token in token_set:
-                new_index = new_token_owner.get(token)
-                if new_index is not None:
-                    add_prose_edge(old_index, new_index)
+                prose_dest[old_index].add(new_index)
+                prose_src[new_index].add(old_index)
+        for token in tokens:
+            new_index = new_token_owner.get(token)
+            if new_index is not None:
+                prose_dest[old_index].add(new_index)
+                prose_src[new_index].add(old_index)
     for new_index in range(new_count):
-        _lines, _tokens, line_tokens = new_units[new_index]
-        for token_set in line_tokens.values():
-            if len(token_set) < 2 or not token_set <= old_all_tokens:
-                continue
-            for token in token_set:
-                old_index = old_token_owner.get(token)
-                if old_index is not None:
-                    add_prose_edge(old_index, new_index)
+        _lines, tokens = new_units[new_index]
+        for token in tokens:
+            old_index = old_token_owner.get(token)
+            if old_index is not None:
+                prose_dest[old_index].add(new_index)
+                prose_src[new_index].add(old_index)
     child_edges = set(matches.items())
     for digest, old_group in old_section_groups.items():
         new_group = new_section_groups.get(digest)
@@ -758,49 +760,48 @@ def reconcile_lineage(
                 (old_parent, old_child, new_child)
             )
 
-    new_matched_old = {
-        new_index: old_index for old_index, new_index in matches.items()
-    }
+    new_to_old = {new_index: old_index for old_index, new_index in matches.items()}
 
-    def ancestor_chain(parents, node):
-        chain = []
-        current = parents.get(node)
-        while current is not None:
-            chain.append(current)
-            current = parents.get(current)
-        chain.reverse()
-        return chain
+    def nearest_matched_ancestor(node, parents, matched_map):
+        ancestor = parents.get(node)
+        while ancestor is not None:
+            if ancestor in matched_map:
+                return ancestor
+            ancestor = parents.get(ancestor)
+        return None
 
     # A proven descendant can cross between peer containers even when an
-    # intermediate heading was edited or lost its ID. Attribute such crossings
-    # to the first diverging ancestor containers on each side.
+    # intermediate heading was edited or lost its ID. Compare nearest matched
+    # ancestors, using DOC_ROOT=None when no matched ancestor exists.
     for old_child, new_child in child_edges:
+        old_anc = nearest_matched_ancestor(old_child, old_parents, matches)
+        new_anc = nearest_matched_ancestor(new_child, new_parents, new_to_old)
+        old_anc_mapped = matches.get(old_anc) if old_anc is not None else None
+        if old_anc_mapped == new_anc:
+            continue
         old_direct = old_parents.get(old_child)
         new_direct = new_parents.get(new_child)
-        if old_direct is None or new_direct is None:
+        if old_anc == old_direct and new_anc == new_direct:
             continue
-        if matches.get(old_direct) == new_direct:
-            continue
-        old_chain = ancestor_chain(old_parents, old_child)
-        new_chain = ancestor_chain(new_parents, new_child)
-        common = 0
-        limit = min(len(old_chain), len(new_chain))
-        while common < limit and (
-            matches.get(old_chain[common]) == new_chain[common]
-        ):
-            common += 1
-        if common >= len(old_chain) or common >= len(new_chain):
-            continue
-        old_container = old_chain[common]
-        new_container = new_chain[common]
-        if old_direct == old_container and new_direct == new_container:
-            continue
-        child_links.setdefault(old_container, []).append(
-            (old_child, new_child, new_container)
-        )
-        child_inputs.setdefault(new_container, []).append(
-            (old_container, old_child, new_child)
-        )
+        if old_anc is not None:
+            new_anc_inside_old = (
+                new_anc is not None
+                and old_anc_mapped is not None
+                and _has_ancestor(new_parents, new_anc, old_anc_mapped)
+            )
+            if not new_anc_inside_old:
+                child_links.setdefault(old_anc, []).append(
+                    (old_child, new_child, new_anc)
+                )
+        if new_anc is not None:
+            new_anc_encloses_old = (
+                old_anc_mapped is not None
+                and _has_ancestor(new_parents, old_anc_mapped, new_anc)
+            )
+            if not new_anc_encloses_old:
+                child_inputs.setdefault(new_anc, []).append(
+                    (old_anc, old_child, new_child)
+                )
 
     def matched_ancestor_destination(old_parent_index, destination):
         ancestor = old_parents.get(old_parent_index)
@@ -876,13 +877,11 @@ def reconcile_lineage(
             or _has_ancestor(new_parents, new_parent_index, matched_source)
         )
 
-    new_to_old = {new_index: old_index for old_index, new_index in matches.items()}
     merge_old = set()
     for new_parent_index in range(new_count):
         old_match = new_to_old.get(new_parent_index)
-        prose_owners = set(prose_src[new_parent_index])
         children = child_inputs.get(new_parent_index, [])
-        contributing = set(prose_owners)
+        contributing = set(prose_src[new_parent_index])
         fresh_child_source = False
         for old_source, _old_child, _new_child in children:
             if (
@@ -901,7 +900,9 @@ def reconcile_lineage(
             if old_match is None and old_source is not None:
                 fresh_child_source = True
         if old_match is not None:
-            trigger = len(contributing | {old_match}) >= 2
+            trigger = len(contributing) >= 2 or (
+                bool(contributing) and old_match not in contributing
+            )
         else:
             trigger = len(contributing) >= 2 or fresh_child_source
         if not trigger:

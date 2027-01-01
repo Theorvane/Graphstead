@@ -1380,6 +1380,138 @@ class HeadingLineageTests(unittest.TestCase):
         )
         self.assertEqual(decision.retired, ())
 
+    def test_substantive_per_boundary_prose_evidence_splits_and_merges(self):
+        cases = (
+            (
+                '# P\nred maple and blue cedar\n',
+                '# P\nred maple details\n# Q\nblue cedar notes\n',
+            ),
+            (
+                '# P\nAlpha and Beta\n',
+                '# P\nAlpha\n# Q\nBeta\n',
+            ),
+            (
+                '# P\n빨간 단풍\n',
+                '# P\n빨간 edited\n# Q\n단풍 notes\n',
+            ),
+            (
+                '# P\n가 나\n',
+                '# P\n가 x\n# Q\n나 y\n',
+            ),
+        )
+        for old_text, split_text in cases:
+            with self.subTest(old_text=old_text):
+                old_doc = parse_headings(old_text)
+                split_doc = parse_headings(split_text)
+                split = reconcile_lineage(
+                    old_doc, anchors_for(old_doc, ['p']), split_doc,
+                )
+                self.assertEqual(
+                    [m.anchor_id for m in split.new_headings], [None, None],
+                )
+                self.assertEqual(
+                    {(r.anchor_id, r.state, r.reason) for r in split.retired},
+                    {('p', 'ambiguous', 'split')},
+                )
+
+                merged = reconcile_lineage(
+                    split_doc,
+                    anchors_for(split_doc, ['p', 'q']),
+                    old_doc,
+                )
+                self.assertEqual(
+                    [m.anchor_id for m in merged.new_headings], [None],
+                )
+                self.assertEqual(
+                    {(r.anchor_id, r.state, r.reason) for r in merged.retired},
+                    {
+                        ('p', 'ambiguous', 'merge'),
+                        ('q', 'ambiguous', 'merge'),
+                    },
+                )
+
+    def test_isolated_article_with_retained_text_does_not_transfer_prose(self):
+        old_doc = parse_headings(
+            '# Plan\nthe cat sleeps\n# Next\nbirds fly\n'
+        )
+        new_doc = parse_headings(
+            '# Plan\ncat sleeps\n# Next\nthe sky clears\n'
+        )
+        decision = reconcile_lineage(
+            old_doc, anchors_for(old_doc, ['plan', 'next']), new_doc,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in decision.new_headings],
+            ['plan', 'next'],
+        )
+        self.assertEqual(decision.retired, ())
+
+    def test_promoted_grandchild_past_removed_heading_retires_parent(self):
+        for wrappers in ([], ['Root']):
+            with self.subTest(wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                parent_level = len(wrappers) + 1
+                child_level = parent_level + 1
+                grandchild_level = child_level + 1
+                old_doc = parse_headings(
+                    prefix
+                    + f'{"#" * parent_level} P\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                    + f'{"#" * child_level} Y\nbeta\n'
+                    + f'{"#" * grandchild_level} Z\nstable\n'
+                )
+                promoted_doc = parse_headings(
+                    prefix
+                    + f'{"#" * parent_level} P\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                    + f'{"#" * parent_level} Z\nstable\n'
+                )
+                ids = [f'id-{h.title}' for h in old_doc.headings]
+                split = reconcile_lineage(
+                    old_doc, anchors_for(old_doc, ids), promoted_doc,
+                )
+                split_by_title = {
+                    promoted_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in split.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(split_by_title[name], f'id-{name}')
+                self.assertEqual(split_by_title['X'], 'id-X')
+                self.assertEqual(split_by_title['Z'], 'id-Z')
+                self.assertIsNone(split_by_title['P'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state) for r in split.retired},
+                    {
+                        ('id-P', 'ambiguous'),
+                        ('id-Y', 'ambiguous'),
+                    },
+                )
+
+                promoted_ids = [
+                    f'id-{h.title}' for h in promoted_doc.headings
+                ]
+                merged = reconcile_lineage(
+                    promoted_doc,
+                    anchors_for(promoted_doc, promoted_ids),
+                    old_doc,
+                )
+                merged_by_title = {
+                    old_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in merged.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(merged_by_title[name], f'id-{name}')
+                self.assertEqual(merged_by_title['X'], 'id-X')
+                self.assertEqual(merged_by_title['Z'], 'id-Z')
+                self.assertIsNone(merged_by_title['P'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state) for r in merged.retired},
+                    {('id-P', 'ambiguous')},
+                )
+
     def test_shared_boilerplate_does_not_trigger_false_transfer(self):
         old = parse_headings('# A\ncommon\none\n# B\ncommon\ntwo\n')
         new = parse_headings('# A\ncommon\nedited\n# B\ncommon\ntwo\n')
