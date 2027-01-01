@@ -1,12 +1,16 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type {
+  MeetingAdoptionCommitResult,
   MeetingPreflight,
   VoiceAvailability,
   VoiceTranscript,
   WikiClient,
 } from "../contracts/wiki";
 import { MeetingRecording } from "./meeting-recording";
+
+type MeetingAdoptionRefreshOutcome =
+  "refreshed" | "reconcile" | "partial" | "loss-access" | "loss-missing" | "loss-expired";
 
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 const MAX_DURATION_MS = 120000;
@@ -222,6 +226,10 @@ export function VoiceDictation({
   onNotify,
   principalId,
   meetingAccessDenied,
+  editorRevision,
+  editorDirty,
+  editorComposing,
+  onMeetingAdopted,
 }: {
   api: WikiClient;
   noteId: string | null;
@@ -236,6 +244,12 @@ export function VoiceDictation({
   onNotify: (msg: string) => void;
   principalId: string | null;
   meetingAccessDenied: boolean;
+  editorRevision: number | null;
+  editorDirty: boolean;
+  editorComposing: boolean;
+  onMeetingAdopted?: (
+    result: MeetingAdoptionCommitResult,
+  ) => Promise<MeetingAdoptionRefreshOutcome> | MeetingAdoptionRefreshOutcome | void;
 }) {
   const { t } = useTranslation();
   const [audioMode, setAudioMode] = useState<"dictation" | "meeting">("dictation");
@@ -996,6 +1010,10 @@ export function VoiceDictation({
           preflightCode={meetingPreflightCode}
           principalId={principalId}
           accessDenied={meetingAccessDenied}
+          editorRevision={editorRevision}
+          editorDirty={editorDirty}
+          editorComposing={editorComposing}
+          onMeetingAdopted={onMeetingAdopted}
         />
       ) : null}
       {audioMode === "dictation" ? (

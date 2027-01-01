@@ -890,6 +890,156 @@ export interface MeetingAudioDeleteResult {
   audio_deleted: boolean;
   audio_present: boolean;
 }
+export type MeetingAdoptionMode = "append" | "create";
+export interface MeetingAdoptionAppendRequest {
+  mode: "append";
+  target_note_id: string;
+  expected_note_revision: number;
+  expected_recording_revision: number;
+}
+export interface MeetingAdoptionCreateRequest {
+  mode: "create";
+  title: string;
+  expected_recording_revision: number;
+}
+export type MeetingAdoptionPreviewRequest =
+  MeetingAdoptionAppendRequest | MeetingAdoptionCreateRequest;
+export type MeetingAdoptionCommitRequest =
+  | (MeetingAdoptionAppendRequest & { proposal_digest: string; human_confirmed: true })
+  | (MeetingAdoptionCreateRequest & { proposal_digest: string; human_confirmed: true });
+export interface MeetingAdoptionPreview {
+  mode: MeetingAdoptionMode;
+  workspace_id: string;
+  recording_id: string;
+  recording_revision: number;
+  target_note_id: string | null;
+  expected_note_revision: number | null;
+  title: string;
+  markdown: string;
+  rendered_sha256: string;
+  audience_digest: string;
+  proposal_digest: string;
+  target_readers: number;
+  public_read: boolean;
+  restricted: boolean;
+  has_share_links: boolean;
+  has_direct_shares: boolean;
+  has_grants: boolean;
+  collaborative: boolean;
+}
+export interface MeetingAdoptionCommitResult {
+  ok: true;
+  mode: MeetingAdoptionMode;
+  workspace_id: string;
+  recording_id: string;
+  recording_revision: number;
+  note_id: string;
+  revision: number;
+  title: string;
+  rendered_sha256: string;
+  proposal_digest: string;
+}
+const meetingAdoptionPreviewKeys = new Set([
+  "mode",
+  "workspace_id",
+  "recording_id",
+  "recording_revision",
+  "target_note_id",
+  "expected_note_revision",
+  "title",
+  "markdown",
+  "rendered_sha256",
+  "audience_digest",
+  "proposal_digest",
+  "target_readers",
+  "public_read",
+  "restricted",
+  "has_share_links",
+  "has_direct_shares",
+  "has_grants",
+  "collaborative",
+]);
+const meetingAdoptionCommitResultKeys = new Set([
+  "ok",
+  "mode",
+  "workspace_id",
+  "recording_id",
+  "recording_revision",
+  "note_id",
+  "revision",
+  "title",
+  "rendered_sha256",
+  "proposal_digest",
+]);
+function isMeetingAdoptionRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function isMeetingAdoptionSha256(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+function isMeetingAdoptionText(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+function isMeetingAdoptionPositiveInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+function isMeetingAdoptionNonNegativeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+export function isMeetingAdoptionPreview(value: unknown): value is MeetingAdoptionPreview {
+  if (!isMeetingAdoptionRecord(value)) return false;
+  const item = value;
+  if (
+    Object.keys(item).length !== meetingAdoptionPreviewKeys.size ||
+    Object.keys(item).some((key) => !meetingAdoptionPreviewKeys.has(key)) ||
+    (item.mode !== "append" && item.mode !== "create") ||
+    !isMeetingAdoptionText(item.workspace_id) ||
+    !isMeetingAdoptionText(item.recording_id) ||
+    !isMeetingAdoptionPositiveInt(item.recording_revision) ||
+    !isMeetingAdoptionText(item.title) ||
+    typeof item.markdown !== "string" ||
+    item.markdown.length === 0 ||
+    !isMeetingAdoptionSha256(item.rendered_sha256) ||
+    !isMeetingAdoptionSha256(item.audience_digest) ||
+    !isMeetingAdoptionSha256(item.proposal_digest) ||
+    !isMeetingAdoptionNonNegativeInt(item.target_readers) ||
+    typeof item.public_read !== "boolean" ||
+    typeof item.restricted !== "boolean" ||
+    typeof item.has_share_links !== "boolean" ||
+    typeof item.has_direct_shares !== "boolean" ||
+    typeof item.has_grants !== "boolean" ||
+    typeof item.collaborative !== "boolean"
+  ) {
+    return false;
+  }
+  if (item.mode === "append") {
+    return (
+      isMeetingAdoptionText(item.target_note_id) &&
+      isMeetingAdoptionPositiveInt(item.expected_note_revision)
+    );
+  }
+  return item.target_note_id === null && item.expected_note_revision === null;
+}
+export function isMeetingAdoptionCommitResult(
+  value: unknown,
+): value is MeetingAdoptionCommitResult {
+  if (!isMeetingAdoptionRecord(value)) return false;
+  const item = value;
+  return (
+    Object.keys(item).length === meetingAdoptionCommitResultKeys.size &&
+    Object.keys(item).every((key) => meetingAdoptionCommitResultKeys.has(key)) &&
+    item.ok === true &&
+    (item.mode === "append" || item.mode === "create") &&
+    isMeetingAdoptionText(item.workspace_id) &&
+    isMeetingAdoptionText(item.recording_id) &&
+    isMeetingAdoptionPositiveInt(item.recording_revision) &&
+    isMeetingAdoptionText(item.note_id) &&
+    isMeetingAdoptionPositiveInt(item.revision) &&
+    isMeetingAdoptionText(item.title) &&
+    isMeetingAdoptionSha256(item.rendered_sha256) &&
+    isMeetingAdoptionSha256(item.proposal_digest)
+  );
+}
 export interface AwarenessSettings {
   opt_out: boolean;
   deployment_enabled: boolean;
@@ -1133,6 +1283,14 @@ export interface WikiClient {
     path: `/meetings/${string}/audio`,
     options: ClientOptions & { method: "DELETE" },
   ): Promise<MeetingAudioDeleteResult>;
+  (
+    path: `/meetings/${string}/adopt/preview`,
+    options: ClientOptions & { method: "POST"; body: MeetingAdoptionPreviewRequest },
+  ): Promise<MeetingAdoptionPreview>;
+  (
+    path: `/meetings/${string}/adopt`,
+    options: ClientOptions & { method: "POST"; body: MeetingAdoptionCommitRequest },
+  ): Promise<MeetingAdoptionCommitResult>;
   (
     path: "/session" | "/login" | "/signup" | "/setup/bootstrap" | "/setup/owner",
     options?: ClientOptions,

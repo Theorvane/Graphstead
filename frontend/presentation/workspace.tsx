@@ -59,6 +59,7 @@ import type {
   Graph,
   InstalledPlugin,
   JevPolicy,
+  MeetingAdoptionCommitResult,
   Note,
   NotePermissions,
   NoteSummary,
@@ -146,6 +147,7 @@ import { SettingsSearch } from "./settings-search";
 import { EmbeddingSettingsSection } from "./embedding-settings";
 import { VoiceSettingsSection } from "./voice-settings";
 import { VoiceDictation } from "./voice-dictation";
+import { clearMeetingAdoptionUncertainty } from "./meeting-recording";
 import { AwarenessSettingsSection } from "./awareness-settings";
 import { AwarenessOverlay } from "./awareness-overlay";
 import { useAwareness, useAwarenessSettings } from "./use-awareness";
@@ -626,6 +628,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [notesRefreshBusy, setNotesRefreshBusy] = useState(false),
     [notesRefreshError, setNotesRefreshError] = useState<string | null>(null),
     [saving, setSaving] = useState(false),
+    [composing, setComposing] = useState(false),
     [view, setView] = useState("doc"),
     [graph, setGraph] = useState<Graph>({ nodes: [], edges: [] }),
     [backlinks, setBacklinks] = useState<Backlink[]>([]),
@@ -1148,6 +1151,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     resetAdoptionPicker();
   }, [csrf, user?.id, workspaceId, note?.id]);
   function clearContext() {
+    clearMeetingAdoptionUncertainty();
+    composingRef.current = false;
+    setComposing(false);
     clearDraftNonce();
     setPageCoverPickerOpen(false);
     setPageCoverResolved(null);
@@ -1662,6 +1668,96 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       partialRefresh = true;
     }
     return { partialRefresh, reconcile };
+  }
+  async function refreshAfterMeetingAdoption(
+    result: MeetingAdoptionCommitResult,
+  ): Promise<
+    "refreshed" | "reconcile" | "partial" | "loss-access" | "loss-missing" | "loss-expired"
+  > {
+    if (result.mode !== "append") return "refreshed";
+    const wsId = workspaceIdRef.current;
+    const epoch = contextEpoch.current;
+    const targetId = result.note_id;
+    const beforeNote = state.current.note;
+    if (!targetId || !beforeNote || beforeNote.id !== targetId) return "refreshed";
+    let flushed = state.current.raw;
+    try {
+      flushed = window.wikiFlushBlock?.() ?? state.current.raw;
+    } catch {
+      return "reconcile";
+    }
+    if (
+      state.current.dirty ||
+      conflictRef.current ||
+      composingRef.current ||
+      savingRef.current ||
+      flushed !== state.current.raw
+    ) {
+      return "reconcile";
+    }
+    const snapshotRaw = state.current.raw;
+    const snapshotTitle = beforeNote.title;
+    const snapshotRev = beforeNote.rev;
+    try {
+      const fresh = await api<Note>(`/notes/${encodeURIComponent(targetId)}`);
+      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return "partial";
+      const active = state.current;
+      if (!active.note || active.note.id !== targetId) return "reconcile";
+      let activeFlushed = active.raw;
+      try {
+        activeFlushed = window.wikiFlushBlock?.() ?? active.raw;
+      } catch {
+        activeFlushed = "\u0000";
+      }
+      const changedDuring =
+        active.raw !== snapshotRaw ||
+        active.dirty ||
+        active.note.title !== snapshotTitle ||
+        active.note.rev !== snapshotRev ||
+        conflictRef.current ||
+        composingRef.current ||
+        savingRef.current ||
+        activeFlushed !== active.raw;
+      if (
+        changedDuring ||
+        fresh.id !== targetId ||
+        fresh.rev !== result.revision ||
+        fresh.title !== result.title
+      ) {
+        return "reconcile";
+      }
+      setNote((currentNote) =>
+        currentNote && currentNote.id === fresh.id ? { ...currentNote, ...fresh } : currentNote,
+      );
+      setRawState(fresh.body);
+      setDirty(false);
+      setConflict(false);
+      history.current = emptyHistory();
+      setNotes((items) =>
+        items.map((item) =>
+          item.id === fresh.id
+            ? {
+                ...item,
+                title: fresh.title,
+                rev: fresh.rev,
+                indexed: fresh.indexed,
+                updated: fresh.updated,
+              }
+            : item,
+        ),
+      );
+      return "refreshed";
+    } catch (error) {
+      if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return "partial";
+      const status =
+        error && typeof error === "object" && "status" in error
+          ? Number((error as { status?: unknown }).status) || 0
+          : 0;
+      if (status === 403) return "loss-access";
+      if (status === 404) return "loss-missing";
+      if (status === 410) return "loss-expired";
+      return "partial";
+    }
   }
   async function confirmAdoption(request: AdoptionConfirmRequest) {
     if (adoptionConfirmInFlightRef.current) return;
@@ -3101,9 +3197,11 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   useEffect(() => {
     const start = () => {
       composingRef.current = true;
+      setComposing(true);
     };
     const end = () => {
       composingRef.current = false;
+      setComposing(false);
     };
     document.addEventListener("compositionstart", start, true);
     document.addEventListener("compositionend", end, true);
@@ -8061,6 +8159,10 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         onNotify={notify}
                         principalId={user?.id ?? null}
                         meetingAccessDenied={!canEditNote || voiceIsShared || conflict}
+                        editorRevision={note.rev}
+                        editorDirty={dirty || conflict}
+                        editorComposing={composing}
+                        onMeetingAdopted={refreshAfterMeetingAdoption}
                       />
                     )}
                     {mode === "source" ? (
