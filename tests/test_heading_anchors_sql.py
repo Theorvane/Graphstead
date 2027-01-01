@@ -170,6 +170,13 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         self.assertEqual(response.status_code, 410, response.text)
         self.assertEqual(response.json()['state'], 'ambiguous')
 
+    def assert_retired_deleted(self, nid, anchor_id):
+        response = self.http(
+            OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+        )
+        self.assertEqual(response.status_code, 410, response.text)
+        self.assertEqual(response.json()['state'], 'deleted')
+
     def assert_live(self, nid, anchor_id):
         response = self.http(
             OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
@@ -2361,8 +2368,10 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         self.assert_live(common_note, common_before['Plan'])
         self.assert_live(common_note, common_before['Next'])
 
-    def test_round9_substantive_prose_and_promoted_grandchild_api(self):
-        # P1.1: substantive per-boundary prose evidence survives line edits.
+    def test_round9_subline_boundary_and_promoted_grandchild_api(self):
+        # Owner decision item 2211 (e29617): sub-line free-text splits/merges
+        # are out of scope without exact whole-line or subtree transfer; the
+        # matched P stays live and reverse removal tombstones the fresh Q.
         for old_body, split_body_name in (
             (
                 '# P\nred maple and blue cedar\n',
@@ -2373,23 +2382,22 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 '# P\nAlpha\n# Q\nBeta\n',
             ),
         ):
-            with self.subTest(substantive_split=old_body):
+            with self.subTest(sub_line_boundary=old_body):
                 split_note = self.save_note(old_body)
                 split_before = self.headings_by_title(split_note)
                 self.update_note(split_note, split_body_name)
                 split_after = self.headings_by_title(split_note)
-                self.assertNotEqual(split_after['P'], split_before['P'])
+                self.assertEqual(split_after['P'], split_before['P'])
+                self.assert_live(split_note, split_before['P'])
                 self.assertNotEqual(split_after['Q'], split_before['P'])
-                self.assert_retired_ambiguous(split_note, split_before['P'])
 
                 merge_note = self.save_note(split_body_name)
                 merge_before = self.headings_by_title(merge_note)
                 self.update_note(merge_note, old_body)
                 merge_after = self.headings_by_title(merge_note)
-                self.assertNotEqual(merge_after['P'], merge_before['P'])
-                self.assertNotEqual(merge_after['P'], merge_before['Q'])
-                self.assert_retired_ambiguous(merge_note, merge_before['P'])
-                self.assert_retired_ambiguous(merge_note, merge_before['Q'])
+                self.assertEqual(merge_after['P'], merge_before['P'])
+                self.assert_live(merge_note, merge_before['P'])
+                self.assert_retired_deleted(merge_note, merge_before['Q'])
 
         # P2: incidental article with retained text does not transfer prose.
         article_note = self.save_note(
@@ -2457,29 +2465,69 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 self.assert_live(merge_note, merge_before['Z'])
                 self.assert_retired_ambiguous(merge_note, merge_before['P'])
 
-    def test_round10_structural_prose_and_trailing_leaf_api(self):
-        # P1.1: short-label and single-letter complete partitions split/merge.
+    def test_round10_subline_boundary_false_positives_and_trailing_leaf_api(self):
+        # Owner decision item 2211 (e29617): short-label/single-letter partial
+        # line edits are out of scope; matched P stays live across both updates.
         for old_body, split_body in (
             ('# P\nON OFF\n', '# P\nON\n# Q\nOFF\n'),
             ('# P\nX Y\n', '# P\nX\n# Q\nY\n'),
         ):
-            with self.subTest(short_partition=old_body):
+            with self.subTest(sub_line_boundary=old_body):
                 split_note = self.save_note(old_body)
                 split_before = self.headings_by_title(split_note)
                 self.update_note(split_note, split_body)
                 split_after = self.headings_by_title(split_note)
-                self.assertNotEqual(split_after['P'], split_before['P'])
+                self.assertEqual(split_after['P'], split_before['P'])
+                self.assert_live(split_note, split_before['P'])
                 self.assertNotEqual(split_after['Q'], split_before['P'])
-                self.assert_retired_ambiguous(split_note, split_before['P'])
 
                 merge_note = self.save_note(split_body)
                 merge_before = self.headings_by_title(merge_note)
                 self.update_note(merge_note, old_body)
                 merge_after = self.headings_by_title(merge_note)
-                self.assertNotEqual(merge_after['P'], merge_before['P'])
-                self.assertNotEqual(merge_after['P'], merge_before['Q'])
-                self.assert_retired_ambiguous(merge_note, merge_before['P'])
-                self.assert_retired_ambiguous(merge_note, merge_before['Q'])
+                self.assertEqual(merge_after['P'], merge_before['P'])
+                self.assert_live(merge_note, merge_before['P'])
+                self.assert_retired_deleted(merge_note, merge_before['Q'])
+
+        # Exact whole-line transfer is not hidden by an unchanged sibling that
+        # shares one line, while that sibling itself stays live.
+        sibling_note = self.save_note(
+            '# P\nPhase 1\nPhase 2\n# Other\nPhase 2\n'
+        )
+        sibling_before = self.headings_by_title(sibling_note)
+        self.update_note(
+            sibling_note,
+            '# P\nPhase 1\n# Q\nPhase 2\n# Other\nPhase 2\n',
+        )
+        sibling_after = self.headings_by_title(sibling_note)
+        self.assertEqual(sibling_after['Other'], sibling_before['Other'])
+        self.assert_live(sibling_note, sibling_before['Other'])
+        self.assertNotEqual(sibling_after['P'], sibling_before['P'])
+        self.assertNotEqual(sibling_after['Q'], sibling_before['P'])
+        self.assert_retired_ambiguous(sibling_note, sibling_before['P'])
+
+        sibling_merge = self.save_note(
+            '# P\nPhase 1\n# Q\nPhase 2\n# Other\nPhase 2\n'
+        )
+        sibling_merge_before = self.headings_by_title(sibling_merge)
+        self.update_note(
+            sibling_merge,
+            '# P\nPhase 1\nPhase 2\n# Other\nPhase 2\n',
+        )
+        sibling_merge_after = self.headings_by_title(sibling_merge)
+        self.assertEqual(
+            sibling_merge_after['Other'], sibling_merge_before['Other'],
+        )
+        self.assert_live(sibling_merge, sibling_merge_before['Other'])
+        self.assertNotEqual(
+            sibling_merge_after['P'], sibling_merge_before['P'],
+        )
+        self.assert_retired_ambiguous(
+            sibling_merge, sibling_merge_before['P'],
+        )
+        self.assert_retired_ambiguous(
+            sibling_merge, sibling_merge_before['Q'],
+        )
 
         # P2: incidental Korean or emphasized English word does not transfer.
         for old_body, new_body in (
@@ -2586,8 +2634,9 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                             merge_note, merge_before[key],
                         )
 
-    def test_round11_ordered_fragments_and_bigram_adjacency_api(self):
-        # P1: repeated-word ordered fragment partitions split/merge cleanly.
+    def test_round11_subline_boundary_and_false_positive_api(self):
+        # Owner decision item 2211 (e29617): repeated-word partial-line edits
+        # are not heuristically guessed into split/merge.
         for old_body, split_body in (
             (
                 '# P\nPhase 1 Phase 2\n',
@@ -2603,18 +2652,17 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 split_before = self.headings_by_title(split_note)
                 self.update_note(split_note, split_body)
                 split_after = self.headings_by_title(split_note)
-                self.assertNotEqual(split_after['P'], split_before['P'])
+                self.assertEqual(split_after['P'], split_before['P'])
+                self.assert_live(split_note, split_before['P'])
                 self.assertNotEqual(split_after['Q'], split_before['P'])
-                self.assert_retired_ambiguous(split_note, split_before['P'])
 
                 merge_note = self.save_note(split_body)
                 merge_before = self.headings_by_title(merge_note)
                 self.update_note(merge_note, old_body)
                 merge_after = self.headings_by_title(merge_note)
-                self.assertNotEqual(merge_after['P'], merge_before['P'])
-                self.assertNotEqual(merge_after['P'], merge_before['Q'])
-                self.assert_retired_ambiguous(merge_note, merge_before['P'])
-                self.assert_retired_ambiguous(merge_note, merge_before['Q'])
+                self.assertEqual(merge_after['P'], merge_before['P'])
+                self.assert_live(merge_note, merge_before['P'])
+                self.assert_retired_deleted(merge_note, merge_before['Q'])
 
         # P2: reversed prepositions / break and repeated intensifier stay live.
         transitions = (
@@ -2644,6 +2692,22 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     self.assertEqual(after, before)
                     self.assert_live(note, before['Plan'])
                     self.assert_live(note, before['Next'])
+
+        # Unchanged sibling sharing a whole line keeps Summary/First/Second live.
+        last_note = self.save_note(
+            '# Summary\nsummary body\n# First\ncat\n'
+            '# Second\nsecond body\n# Last\ncat\n'
+        )
+        last_before = self.headings_by_title(last_note)
+        self.update_note(
+            last_note,
+            '# Summary\nsummary body\n# First\ncat\n'
+            '# Second\nsecond body\n# Last\ndog\n',
+        )
+        last_after = self.headings_by_title(last_note)
+        self.assertEqual(last_after, last_before)
+        for key in ('Summary', 'First', 'Second', 'Last'):
+            self.assert_live(last_note, last_before[key])
 
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):

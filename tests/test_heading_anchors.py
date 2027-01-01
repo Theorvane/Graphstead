@@ -1380,7 +1380,12 @@ class HeadingLineageTests(unittest.TestCase):
         )
         self.assertEqual(decision.retired, ())
 
-    def test_substantive_per_boundary_prose_evidence_splits_and_merges(self):
+    def test_subline_free_text_split_is_out_of_scope_and_keeps_parent(self):
+        # Owner decision on Orca item 2211 (e29617): only deterministic
+        # whole-line and section/subtree moves are tracked. Breaking one edited
+        # prose line into new partial lines without an exact trimmed whole-line
+        # transfer must not guess a split/merge through token, connective,
+        # emphasis, bigram or fragment heuristics; the matched parent stays live.
         cases = (
             (
                 '# P\nred maple and blue cedar\n',
@@ -1423,12 +1428,13 @@ class HeadingLineageTests(unittest.TestCase):
                     old_doc, anchors_for(old_doc, ['p']), split_doc,
                 )
                 self.assertEqual(
-                    [m.anchor_id for m in split.new_headings], [None, None],
+                    [m.anchor_id for m in split.new_headings], ['p', None],
                 )
                 self.assertEqual(
-                    {(r.anchor_id, r.state, r.reason) for r in split.retired},
-                    {('p', 'ambiguous', 'split')},
+                    [m.match_reason for m in split.new_headings],
+                    ['unchanged', 'fresh'],
                 )
+                self.assertEqual(split.retired, ())
 
                 merged = reconcile_lineage(
                     split_doc,
@@ -1436,15 +1442,107 @@ class HeadingLineageTests(unittest.TestCase):
                     old_doc,
                 )
                 self.assertEqual(
-                    [m.anchor_id for m in merged.new_headings], [None],
+                    [m.anchor_id for m in merged.new_headings], ['p'],
                 )
                 self.assertEqual(
-                    {(r.anchor_id, r.state, r.reason) for r in merged.retired},
-                    {
-                        ('p', 'ambiguous', 'merge'),
-                        ('q', 'ambiguous', 'merge'),
-                    },
+                    [(r.anchor_id, r.state, r.reason) for r in merged.retired],
+                    [('q', 'deleted', 'deleted')],
                 )
+
+    def test_whole_line_boundary_false_positives_keep_anchors_live(self):
+        # Deterministic whole-line comparison keeps exact false-positive
+        # protections: shared connectives/stopwords, repeated words, Korean
+        # words, Markdown emphasis markers and partial overlaps never trigger
+        # transfer/split/merge when whole lines differ.
+        cases = (
+            (
+                '# Plan\nin the garden\n# Next\nbirds fly\n',
+                '# Plan\nfish swim\n# Next\nin the sky\n',
+            ),
+            (
+                '# Plan\nvery very sleepy\n# Next\nbirds fly\n',
+                '# Plan\nvery windy\n# Next\nbirds fly\n',
+            ),
+            (
+                '# Plan\n오늘 고양이가 잔다\n# Next\n새가 난다\n',
+                '# Plan\n물고기가 헤엄친다\n# Next\n오늘 하늘이 맑다\n',
+            ),
+            (
+                '# Plan\n**the** cat sleeps\n# Next\nbirds fly\n',
+                '# Plan\nfish swim\n# Next\n**the** sky clears\n',
+            ),
+            (
+                '# Plan\nthe cat sleeps\n# Next\nin the garden\n',
+                '# Plan\nfish swim\n# Next\nin spring the sky clears\n',
+            ),
+        )
+        for old_text, new_text in cases:
+            with self.subTest(old_text=old_text):
+                old_doc = parse_headings(old_text)
+                new_doc = parse_headings(new_text)
+                decision = reconcile_lineage(
+                    old_doc,
+                    anchors_for(old_doc, ['plan', 'next']),
+                    new_doc,
+                )
+                self.assertEqual(
+                    [m.anchor_id for m in decision.new_headings],
+                    ['plan', 'next'],
+                )
+                self.assertEqual(decision.retired, ())
+
+    def test_last_cat_to_dog_keeps_summary_first_second_live(self):
+        old_doc = parse_headings(
+            '# Summary\nsummary body\n# First\ncat\n'
+            '# Second\nsecond body\n# Last\ncat\n'
+        )
+        new_doc = parse_headings(
+            '# Summary\nsummary body\n# First\ncat\n'
+            '# Second\nsecond body\n# Last\ndog\n'
+        )
+        decision = reconcile_lineage(
+            old_doc,
+            anchors_for(old_doc, ['summary', 'first', 'second', 'last']),
+            new_doc,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in decision.new_headings],
+            ['summary', 'first', 'second', 'last'],
+        )
+        self.assertEqual(decision.retired, ())
+
+    def test_whole_line_split_not_hidden_by_unchanged_sibling_line(self):
+        old_doc = parse_headings(
+            '# P\nPhase 1\nPhase 2\n# Other\nPhase 2\n'
+        )
+        split_doc = parse_headings(
+            '# P\nPhase 1\n# Q\nPhase 2\n# Other\nPhase 2\n'
+        )
+        split = reconcile_lineage(
+            old_doc, anchors_for(old_doc, ['p', 'other']), split_doc,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in split.new_headings],
+            [None, None, 'other'],
+        )
+        self.assertEqual(
+            [(r.anchor_id, r.state, r.reason) for r in split.retired],
+            [('p', 'ambiguous', 'split')],
+        )
+
+        merged = reconcile_lineage(
+            split_doc,
+            anchors_for(split_doc, ['p', 'q', 'other']),
+            old_doc,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in merged.new_headings],
+            [None, 'other'],
+        )
+        self.assertEqual(
+            {(r.anchor_id, r.state, r.reason) for r in merged.retired},
+            {('p', 'ambiguous', 'merge'), ('q', 'ambiguous', 'merge')},
+        )
 
     def test_isolated_article_with_retained_text_does_not_transfer_prose(self):
         old_doc = parse_headings(
@@ -1670,7 +1768,7 @@ class HeadingLineageTests(unittest.TestCase):
                     )
                     self.assertEqual(decision.retired, ())
 
-    def test_distinct_word_split_scales_linearly(self):
+    def test_subline_word_split_boundary_and_whole_line_split_scale_linearly(self):
         import time
 
         word_count = 200
@@ -1686,13 +1784,35 @@ class HeadingLineageTests(unittest.TestCase):
         )
         elapsed = time.perf_counter() - started
         self.assertLess(elapsed, 0.10)
+        # Single-line token redistribution stays out of scope: P keeps its ID.
         self.assertEqual(
-            [(r.anchor_id, r.state, r.reason) for r in decision.retired],
+            [m.anchor_id for m in decision.new_headings],
+            ['p'] + [None] * (word_count - 1),
+        )
+        self.assertEqual(decision.retired, ())
+
+        # Exact whole-line transfers still scale linearly: old P's 200 distinct
+        # lines move to separate headings, so deterministic split retirement and
+        # fresh headings still resolve without quadratic searching.
+        lines = [f'Phase {index}' for index in range(word_count)]
+        whole_old = parse_headings('# P\n' + '\n'.join(lines) + '\n')
+        whole_parts = [f'# P\n{lines[0]}\n']
+        for index in range(1, word_count):
+            whole_parts.append(f'# Q{index}\n{lines[index]}\n')
+        whole_new = parse_headings(''.join(whole_parts))
+        started = time.perf_counter()
+        whole = reconcile_lineage(
+            whole_old, anchors_for(whole_old, ['p']), whole_new,
+        )
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.10)
+        self.assertEqual(
+            [(r.anchor_id, r.state, r.reason) for r in whole.retired],
             [('p', 'ambiguous', 'split')],
         )
-        self.assertEqual(len(decision.new_headings), word_count)
+        self.assertEqual(len(whole.new_headings), word_count)
         self.assertTrue(
-            all(match.anchor_id is None for match in decision.new_headings)
+            all(match.anchor_id is None for match in whole.new_headings)
         )
 
     def test_shared_boilerplate_does_not_trigger_false_transfer(self):
@@ -1753,14 +1873,28 @@ class HeadingLineageTests(unittest.TestCase):
             [(r.anchor_id, r.state, r.reason) for r in d_split.retired],
             [('split1', 'ambiguous', 'split')],
         )
-        # Single-line split uses token transfer evidence too.
+        # Owner decision item 2211 (e29617): a free-text single-line edit is
+        # not guessed into a split; only the exact whole-line split above is a
+        # deterministic split path. This partial-line edit keeps One live.
         word_old = parse_headings('# One\nAlpha Beta')
         word_new = parse_headings('# One\nAlpha\n# Two\nBeta')
         d_words = reconcile_lineage(
             word_old, anchors_for(word_old, ['w1']), word_new,
         )
-        self.assertEqual(d_words.retired[0].reason, 'split')
-        self.assertEqual([m.anchor_id for m in d_words.new_headings], [None, None])
+        self.assertEqual(
+            [m.anchor_id for m in d_words.new_headings], ['w1', None],
+        )
+        self.assertEqual(d_words.retired, ())
+        d_words_reverse = reconcile_lineage(
+            word_new, anchors_for(word_new, ['w1', 'w2']), word_old,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in d_words_reverse.new_headings], ['w1'],
+        )
+        self.assertEqual(
+            [(r.anchor_id, r.state, r.reason) for r in d_words_reverse.retired],
+            [('w2', 'deleted', 'deleted')],
+        )
 
         old_merge = parse_headings('# One\nAlpha\n# Two\nBeta')
         new_merge = parse_headings('# One\nAlpha\nBeta')
