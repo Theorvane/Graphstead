@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+import re
 
 PARSER_VERSION = 'heading-anchors-v1'
 
@@ -301,41 +302,28 @@ def ancestor_plan(doc: ParsedDocument):
     return parents
 
 
-_FUNCTION_WORDS = frozenset({
-    'a', 'about', 'above', 'after', 'again', 'against', 'all', 'am', 'an',
-    'and', 'any', 'are', 'as', 'at', 'be', 'because', 'been', 'before',
-    'being', 'below', 'between', 'both', 'but', 'by', 'can', 'could',
-    'did', 'do', 'does', 'doing', 'down', 'during', 'each', 'few', 'for',
-    'from', 'further', 'had', 'has', 'have', 'having', 'he', 'her', 'here',
-    'hers', 'herself', 'him', 'himself', 'his', 'how', 'i', 'if', 'in',
-    'into', 'is', 'it', 'its', 'itself', 'just', 'me', 'more', 'most',
-    'my', 'myself', 'no', 'nor', 'not', 'now', 'of', 'off', 'on', 'once',
-    'only', 'or', 'other', 'our', 'ours', 'ourselves', 'out', 'over',
-    'own', 'same', 'she', 'should', 'so', 'some', 'such', 'than', 'that',
-    'the', 'their', 'theirs', 'them', 'themselves', 'then', 'there',
-    'these', 'they', 'this', 'those', 'through', 'to', 'too', 'under',
-    'until', 'up', 'us', 'very', 'was', 'we', 'were', 'what', 'when',
-    'where', 'which', 'while', 'who', 'whom', 'why', 'will', 'with',
-    'would', 'you', 'your', 'yours', 'yourself', 'yourselves',
-})
+_TOKEN_PATTERN = re.compile(r'[^\W_]+(?:_[^\W_]+)*', re.UNICODE)
+_TINY_CONNECTIVES = frozenset({'and', 'the'})
 
 
-def _is_substantive_token(token: str) -> bool:
-    if token in _FUNCTION_WORDS:
-        return False
-    if len(token) == 1 and token.isascii() and token.isalpha():
-        return False
-    return any(char.isalnum() for char in token)
+def _normalized_tokens(line: str):
+    return tuple(
+        match.group(0).lower()
+        for match in _TOKEN_PATTERN.finditer(line)
+    )
 
 
 def _direct_units(doc: ParsedDocument):
-    """Return distinguishing direct prose lines and word tokens per heading.
+    """Return distinguishing direct prose lines, tokens and line token sequences.
 
     Repeated boilerplate shared by multiple headings is excluded so ownership
-    transfer detection only observes actual redistribution.
+    transfer detection only observes actual redistribution. Tokens are
+    lowercased after dropping lightweight Markdown emphasis markers and keep
+    all Unicode letters and digits.
     """
     lines_per_heading = []
     tokens_per_heading = []
+    line_tokens_per_heading = []
     for heading in doc.headings:
         next_start = (
             doc.headings[heading.index + 1].start
@@ -349,14 +337,14 @@ def _direct_units(doc: ParsedDocument):
             if line:
                 lines.add(line.decode('utf-8'))
         tokens = set()
+        line_tokens = {}
         for line in lines:
-            for token in line.split():
-                if any(char.isalnum() or char == '_' for char in token):
-                    normalized = token.lower()
-                    if _is_substantive_token(normalized):
-                        tokens.add(normalized)
+            normalized = _normalized_tokens(line)
+            line_tokens[line] = normalized
+            tokens.update(normalized)
         lines_per_heading.append(lines)
         tokens_per_heading.append(tokens)
+        line_tokens_per_heading.append(line_tokens)
     line_counts = {}
     for lines in lines_per_heading:
         for line in lines:
@@ -365,19 +353,22 @@ def _direct_units(doc: ParsedDocument):
     for tokens in tokens_per_heading:
         for token in tokens:
             token_counts[token] = token_counts.get(token, 0) + 1
-    return [
-        (
-            frozenset(
-                line for line in lines_per_heading[index]
-                if line_counts[line] == 1
-            ),
-            frozenset(
-                token for token in tokens_per_heading[index]
-                if token_counts[token] == 1
-            ),
+    units = []
+    for index in range(len(doc.headings)):
+        unique_lines = frozenset(
+            line for line in lines_per_heading[index]
+            if line_counts[line] == 1
         )
-        for index in range(len(doc.headings))
-    ]
+        unique_tokens = frozenset(
+            token for token in tokens_per_heading[index]
+            if token_counts[token] == 1
+        )
+        unique_line_tokens = {
+            line: line_tokens_per_heading[index][line]
+            for line in unique_lines
+        }
+        units.append((unique_lines, unique_tokens, unique_line_tokens))
+    return units
 
 
 def _has_ancestor(parents, node, ancestor):
@@ -706,35 +697,93 @@ def reconcile_lineage(
     prose_dest = [set() for _ in range(old_count)]
     prose_src = [set() for _ in range(new_count)]
     new_line_owner = {}
-    old_token_owner = {}
     new_token_owner = {}
-    for old_index in range(old_count):
-        _lines, tokens = old_units[old_index]
-        for token in tokens:
-            old_token_owner[token] = old_index
     for new_index in range(new_count):
-        lines, tokens = new_units[new_index]
+        lines, tokens, _line_tokens = new_units[new_index]
         for line in lines:
             new_line_owner[line] = new_index
         for token in tokens:
             new_token_owner[token] = new_index
+    token_matches = {}
     for old_index in range(old_count):
-        lines, tokens = old_units[old_index]
+        _lines, tokens, _line_tokens = old_units[old_index]
+        for token in tokens:
+            new_index = new_token_owner.get(token)
+            if new_index is not None:
+                token_matches[token] = (old_index, new_index)
+
+    # (a) Unique exact trimmed line transfer.
+    for old_index in range(old_count):
+        lines, _tokens, _line_tokens = old_units[old_index]
         for line in lines:
             new_index = new_line_owner.get(line)
             if new_index is not None:
                 prose_dest[old_index].add(new_index)
                 prose_src[new_index].add(old_index)
-        for token in tokens:
-            new_index = new_token_owner.get(token)
-            if new_index is not None:
+
+    # (c) Corroborated multi-token or consecutive-bigram phrase transfer.
+    for old_index in range(old_count):
+        _lines, _tokens, line_tokens = old_units[old_index]
+        for sequence in line_tokens.values():
+            shared_by_dest = {}
+            for token in sequence:
+                match = token_matches.get(token)
+                if match is None or match[0] != old_index:
+                    continue
+                shared_by_dest.setdefault(match[1], set()).add(token)
+            for new_index, shared in shared_by_dest.items():
+                has_bigram = any(
+                    sequence[position] in shared
+                    and sequence[position + 1] in shared
+                    for position in range(len(sequence) - 1)
+                )
+                if len(shared) >= 2 or has_bigram:
+                    prose_dest[old_index].add(new_index)
+                    prose_src[new_index].add(old_index)
+
+    # (b) Complete substantive-token line partition and symmetric union.
+    for old_index in range(old_count):
+        _lines, _tokens, line_tokens = old_units[old_index]
+        for sequence in line_tokens.values():
+            substantive = [
+                token for token in sequence
+                if token not in _TINY_CONNECTIVES
+            ]
+            if not substantive:
+                continue
+            owners = set()
+            covered = True
+            for token in substantive:
+                match = token_matches.get(token)
+                if match is None or match[0] != old_index:
+                    covered = False
+                    break
+                owners.add(match[1])
+            if not covered or len(owners) < 2:
+                continue
+            for new_index in owners:
                 prose_dest[old_index].add(new_index)
                 prose_src[new_index].add(old_index)
     for new_index in range(new_count):
-        _lines, tokens = new_units[new_index]
-        for token in tokens:
-            old_index = old_token_owner.get(token)
-            if old_index is not None:
+        _lines, _tokens, line_tokens = new_units[new_index]
+        for sequence in line_tokens.values():
+            substantive = [
+                token for token in sequence
+                if token not in _TINY_CONNECTIVES
+            ]
+            if not substantive:
+                continue
+            owners = set()
+            covered = True
+            for token in substantive:
+                match = token_matches.get(token)
+                if match is None or match[1] != new_index:
+                    covered = False
+                    break
+                owners.add(match[0])
+            if not covered or len(owners) < 2:
+                continue
+            for old_index in owners:
                 prose_dest[old_index].add(new_index)
                 prose_src[new_index].add(old_index)
     child_edges = set(matches.items())
@@ -762,27 +811,18 @@ def reconcile_lineage(
 
     new_to_old = {new_index: old_index for old_index, new_index in matches.items()}
 
-    def nearest_matched_ancestor(node, parents, matched_map):
-        ancestor = parents.get(node)
-        while ancestor is not None:
-            if ancestor in matched_map:
-                return ancestor
-            ancestor = parents.get(ancestor)
+    def nearest_matched(node, parents, matched_map, include_self=False):
+        current = node if include_self else parents.get(node)
+        while current is not None:
+            if current in matched_map:
+                return current
+            current = parents.get(current)
         return None
 
-    # A proven descendant can cross between peer containers even when an
-    # intermediate heading was edited or lost its ID. Compare nearest matched
-    # ancestors, using DOC_ROOT=None when no matched ancestor exists.
-    for old_child, new_child in child_edges:
-        old_anc = nearest_matched_ancestor(old_child, old_parents, matches)
-        new_anc = nearest_matched_ancestor(new_child, new_parents, new_to_old)
+    def record_crossing(old_child, new_child, old_anc, new_anc):
         old_anc_mapped = matches.get(old_anc) if old_anc is not None else None
         if old_anc_mapped == new_anc:
-            continue
-        old_direct = old_parents.get(old_child)
-        new_direct = new_parents.get(new_child)
-        if old_anc == old_direct and new_anc == new_direct:
-            continue
+            return
         if old_anc is not None:
             new_anc_inside_old = (
                 new_anc is not None
@@ -802,6 +842,31 @@ def reconcile_lineage(
                 child_inputs.setdefault(new_anc, []).append(
                     (old_anc, old_child, new_child)
                 )
+
+    # A proven descendant or direct prose transfer can cross between peer
+    # containers even when an intermediate heading was edited or lost its ID.
+    # Compare nearest matched ancestors using DOC_ROOT=None when none exists.
+    for old_child, new_child in child_edges:
+        old_anc = nearest_matched(old_child, old_parents, matches)
+        new_anc = nearest_matched(new_child, new_parents, new_to_old)
+        old_anc_mapped = matches.get(old_anc) if old_anc is not None else None
+        if old_anc_mapped == new_anc:
+            continue
+        old_direct = old_parents.get(old_child)
+        new_direct = new_parents.get(new_child)
+        if old_anc == old_direct and new_anc == new_direct:
+            continue
+        record_crossing(old_child, new_child, old_anc, new_anc)
+
+    for old_owner in range(old_count):
+        for new_owner in list(prose_dest[old_owner]):
+            old_anc = nearest_matched(
+                old_owner, old_parents, matches, include_self=True,
+            )
+            new_anc = nearest_matched(
+                new_owner, new_parents, new_to_old, include_self=True,
+            )
+            record_crossing(old_owner, new_owner, old_anc, new_anc)
 
     def matched_ancestor_destination(old_parent_index, destination):
         ancestor = old_parents.get(old_parent_index)

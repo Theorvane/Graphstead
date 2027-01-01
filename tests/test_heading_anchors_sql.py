@@ -2457,6 +2457,135 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 self.assert_live(merge_note, merge_before['Z'])
                 self.assert_retired_ambiguous(merge_note, merge_before['P'])
 
+    def test_round10_structural_prose_and_trailing_leaf_api(self):
+        # P1.1: short-label and single-letter complete partitions split/merge.
+        for old_body, split_body in (
+            ('# P\nON OFF\n', '# P\nON\n# Q\nOFF\n'),
+            ('# P\nX Y\n', '# P\nX\n# Q\nY\n'),
+        ):
+            with self.subTest(short_partition=old_body):
+                split_note = self.save_note(old_body)
+                split_before = self.headings_by_title(split_note)
+                self.update_note(split_note, split_body)
+                split_after = self.headings_by_title(split_note)
+                self.assertNotEqual(split_after['P'], split_before['P'])
+                self.assertNotEqual(split_after['Q'], split_before['P'])
+                self.assert_retired_ambiguous(split_note, split_before['P'])
+
+                merge_note = self.save_note(split_body)
+                merge_before = self.headings_by_title(merge_note)
+                self.update_note(merge_note, old_body)
+                merge_after = self.headings_by_title(merge_note)
+                self.assertNotEqual(merge_after['P'], merge_before['P'])
+                self.assertNotEqual(merge_after['P'], merge_before['Q'])
+                self.assert_retired_ambiguous(merge_note, merge_before['P'])
+                self.assert_retired_ambiguous(merge_note, merge_before['Q'])
+
+        # P2: incidental Korean or emphasized English word does not transfer.
+        for old_body, new_body in (
+            (
+                '# Plan\n오늘 고양이가 잔다\n# Next\n새가 난다\n',
+                '# Plan\n물고기가 헤엄친다\n# Next\n오늘 하늘이 맑다\n',
+            ),
+            (
+                '# Plan\n**the** cat sleeps\n# Next\nbirds fly\n',
+                '# Plan\nfish swim\n# Next\n**the** sky clears\n',
+            ),
+        ):
+            with self.subTest(incidental=old_body):
+                incidental_note = self.save_note(old_body)
+                incidental_before = self.headings_by_title(incidental_note)
+                self.update_note(incidental_note, new_body)
+                incidental_after = self.headings_by_title(incidental_note)
+                self.assertEqual(incidental_after, incidental_before)
+                self.assert_live(
+                    incidental_note, incidental_before['Plan'],
+                )
+                self.assert_live(
+                    incidental_note, incidental_before['Next'],
+                )
+
+        # P1.2: trailing blank or appended line on moved leaf retires parents.
+        for wrappers in ([], ['Root']):
+            prefix = ''
+            for index, name in enumerate(wrappers):
+                level = index + 1
+                prefix += f'{"#" * level} {name}\n{name}body\n'
+            parent_level = len(wrappers) + 1
+            child_level = parent_level + 1
+            old_body = (
+                prefix
+                + f'{"#" * parent_level} P\n'
+                + f'{"#" * child_level} X\nalpha\n'
+                + f'{"#" * child_level} Y\nbeta\n'
+            )
+            split_bodies = (
+                prefix
+                + f'{"#" * parent_level} P\n'
+                + f'{"#" * child_level} X\nalpha\n'
+                + f'{"#" * parent_level} Q\n'
+                + f'{"#" * child_level} Y\nbeta\n\n',
+                prefix
+                + f'{"#" * parent_level} P\n'
+                + f'{"#" * child_level} X\nalpha\n'
+                + f'{"#" * parent_level} Q\n'
+                + f'{"#" * child_level} Y\nbeta\nedited\n',
+            )
+            for split_body in split_bodies:
+                with self.subTest(wrappers=wrappers, split=split_body):
+                    split_note = self.save_note(old_body)
+                    split_before = self.headings_by_title(split_note)
+                    self.update_note(split_note, split_body)
+                    split_after = self.headings_by_title(split_note)
+                    for name in wrappers:
+                        self.assertEqual(
+                            split_after[name], split_before[name],
+                        )
+                        self.assert_live(split_note, split_before[name])
+                    self.assertEqual(
+                        split_after['X'], split_before['X'],
+                    )
+                    self.assertNotEqual(
+                        split_after['P'], split_before['P'],
+                    )
+                    self.assertNotEqual(
+                        split_after['Q'], split_before['P'],
+                    )
+                    self.assertNotEqual(
+                        split_after['Y'], split_before['Y'],
+                    )
+                    self.assert_live(split_note, split_before['X'])
+                    self.assert_retired_ambiguous(
+                        split_note, split_before['P'],
+                    )
+                    self.assert_retired_ambiguous(
+                        split_note, split_before['Y'],
+                    )
+
+                    merge_note = self.save_note(split_body)
+                    merge_before = self.headings_by_title(merge_note)
+                    self.update_note(merge_note, old_body)
+                    merge_after = self.headings_by_title(merge_note)
+                    for name in wrappers:
+                        self.assertEqual(
+                            merge_after[name], merge_before[name],
+                        )
+                        self.assert_live(merge_note, merge_before[name])
+                    self.assertEqual(
+                        merge_after['X'], merge_before['X'],
+                    )
+                    self.assertNotEqual(
+                        merge_after['P'], merge_before['P'],
+                    )
+                    self.assertNotEqual(
+                        merge_after['Y'], merge_before['Y'],
+                    )
+                    self.assert_live(merge_note, merge_before['X'])
+                    for key in ('P', 'Q', 'Y'):
+                        self.assert_retired_ambiguous(
+                            merge_note, merge_before[key],
+                        )
+
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):
         target = self.save_note('# Target One\nalpha\n# Target Two\nbeta\n')
