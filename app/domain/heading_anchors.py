@@ -472,9 +472,10 @@ def reconcile_lineage(
         )
 
     # Compute ALL candidate matches first: strong unchanged matches plus
-    # parent-scoped range-aligned edited matches. Raw heading line uniqueness
-    # and sibling crossing checks are evaluated only within each matched
-    # parent scope, never globally or across enclosing ancestors.
+    # parent-scoped range-aligned edited matches. Raw heading candidates are
+    # resolved against one immutable accepted snapshot before any match is
+    # discarded, and duplicate raw headings are paired only inside a proven
+    # matched-boundary interval (never by sibling ordinal or global title).
     conflict_old = set()
     conflict_new = set()
     accepted_map = dict(strong_candidates)
@@ -489,58 +490,125 @@ def reconcile_lineage(
             new_parents.get(heading.index), []
         ).append(heading.index)
 
+    def scope_raw_claims(old_parent, new_parent, snapshot):
+        old_siblings = old_children_by_parent.get(old_parent, [])
+        new_siblings = new_children_by_parent.get(new_parent, [])
+        if not old_siblings or not new_siblings:
+            return []
+        old_by_raw = {}
+        for index in old_siblings:
+            old_by_raw.setdefault(old_raw[index], []).append(index)
+        new_by_raw = {}
+        for index in new_siblings:
+            new_by_raw.setdefault(new_raw[index], []).append(index)
+        claims = set()
+        for raw, old_occurrences in old_by_raw.items():
+            new_occurrences = new_by_raw.get(raw, [])
+            if len(old_occurrences) == 1 and len(new_occurrences) == 1:
+                claims.add((old_occurrences[0], new_occurrences[0]))
+        anchors = []
+        for old_index, new_index in snapshot.items():
+            if (
+                old_parents.get(old_index) != old_parent
+                or new_parents.get(new_index) != new_parent
+            ):
+                continue
+            crossing = False
+            for other_old, other_new in snapshot.items():
+                if other_old == old_index:
+                    continue
+                if (
+                    old_parents.get(other_old) != old_parent
+                    or new_parents.get(other_new) != new_parent
+                ):
+                    continue
+                if (old_index - other_old) * (new_index - other_new) < 0:
+                    crossing = True
+                    break
+            if not crossing:
+                anchors.append((old_index, new_index))
+        anchors.sort()
+        for position in range(len(anchors) - 1):
+            left_old, left_new = anchors[position]
+            right_old, right_new = anchors[position + 1]
+            old_gap = [
+                index for index in old_siblings
+                if left_old < index < right_old
+            ]
+            new_gap = [
+                index for index in new_siblings
+                if left_new < index < right_new
+            ]
+            if not old_gap or not new_gap:
+                continue
+            old_gap_by_raw = {}
+            for index in old_gap:
+                old_gap_by_raw.setdefault(old_raw[index], []).append(index)
+            new_gap_by_raw = {}
+            for index in new_gap:
+                new_gap_by_raw.setdefault(new_raw[index], []).append(index)
+            for raw, old_occurrences in old_gap_by_raw.items():
+                new_occurrences = new_gap_by_raw.get(raw, [])
+                if (
+                    len(old_occurrences) == 1
+                    and len(new_occurrences) == 1
+                ):
+                    claims.add((old_occurrences[0], new_occurrences[0]))
+        return claims
+
     while True:
         progress = False
+        snapshot = dict(accepted_map)
+        snapshot_reverse = {
+            new_index: old_index
+            for old_index, new_index in snapshot.items()
+        }
         scopes = [(None, None)]
         for old_parent in old_children_by_parent:
             if old_parent is None:
                 continue
-            if old_parent in accepted_map:
-                scopes.append((old_parent, accepted_map[old_parent]))
+            if old_parent in snapshot:
+                scopes.append((old_parent, snapshot[old_parent]))
         scopes.sort(key=lambda pair: -1 if pair[0] is None else pair[0])
+        scope_claims = []
         for old_parent, new_parent in scopes:
             if old_parent is not None:
-                if accepted_map.get(old_parent) != new_parent:
+                if snapshot.get(old_parent) != new_parent:
                     continue
-            old_siblings = old_children_by_parent.get(old_parent, [])
-            new_siblings = new_children_by_parent.get(new_parent, [])
-            if not old_siblings or not new_siblings:
-                continue
-            old_by_raw = {}
-            for index in old_siblings:
-                old_by_raw.setdefault(old_raw[index], []).append(index)
-            new_by_raw = {}
-            for index in new_siblings:
-                new_by_raw.setdefault(new_raw[index], []).append(index)
-            new_to_old = {
-                new_index: old_index
-                for old_index, new_index in accepted_map.items()
-            }
-            candidates = []
-            for raw, old_occurrences in old_by_raw.items():
-                new_occurrences = new_by_raw.get(raw, [])
-                if len(old_occurrences) != 1 or len(new_occurrences) != 1:
-                    continue
-                old_index = old_occurrences[0]
-                new_index = new_occurrences[0]
-                if old_index in conflict_old or new_index in conflict_new:
-                    continue
-                accepted_new = accepted_map.get(old_index)
-                accepted_old = new_to_old.get(new_index)
+            claims = scope_raw_claims(old_parent, new_parent, snapshot)
+            scope_claims.append((old_parent, new_parent, claims))
+            for old_index, new_index in claims:
+                accepted_new = snapshot.get(old_index)
+                accepted_old = snapshot_reverse.get(new_index)
                 if accepted_new == new_index:
                     continue
                 if accepted_new is not None or accepted_old is not None:
+                    conflict_old.add(old_index)
+                    conflict_new.add(new_index)
                     if accepted_new is not None:
-                        conflict_old.add(old_index)
                         conflict_new.add(accepted_new)
-                        conflict_new.add(new_index)
-                        accepted_map.pop(old_index, None)
-                        progress = True
                     if accepted_old is not None:
                         conflict_old.add(accepted_old)
-                        conflict_new.add(new_index)
-                        accepted_map.pop(accepted_old, None)
-                        progress = True
+        removed = False
+        for old_index in list(accepted_map):
+            new_index = accepted_map[old_index]
+            if old_index in conflict_old or new_index in conflict_new:
+                del accepted_map[old_index]
+                removed = True
+        if removed:
+            progress = True
+            continue
+        for old_parent, new_parent, claims in scope_claims:
+            if old_parent is not None:
+                if accepted_map.get(old_parent) != new_parent:
+                    continue
+            candidates = []
+            for old_index, new_index in claims:
+                if old_index in conflict_old or new_index in conflict_new:
+                    continue
+                if old_index in accepted_map:
+                    continue
+                if new_index in snapshot_reverse:
                     continue
                 candidates.append((old_index, new_index))
             if not candidates:
@@ -627,6 +695,14 @@ def reconcile_lineage(
                 (old_parent, old_child, new_child)
             )
 
+    def matched_ancestor_destination(old_parent_index, destination):
+        ancestor = old_parents.get(old_parent_index)
+        while ancestor is not None:
+            if matches.get(ancestor) == destination:
+                return True
+            ancestor = old_parents.get(ancestor)
+        return False
+
     split_old = set()
     transfer_new = set()
     for old_parent_index in range(old_count):
@@ -643,8 +719,11 @@ def reconcile_lineage(
                 continue
             split_old.add(old_parent_index)
             for destination in destinations:
-                if destination is not None:
-                    transfer_new.add(destination)
+                if destination is None:
+                    continue
+                if matched_ancestor_destination(old_parent_index, destination):
+                    continue
+                transfer_new.add(destination)
             continue
         tokens = set(prose_receivers)
         has_child_out = False
@@ -679,14 +758,32 @@ def reconcile_lineage(
                 continue
             transfer_new.add(destination)
 
+    def enclosing_matched_container(old_source, new_parent_index):
+        if old_source is None:
+            return False
+        matched_source = matches.get(old_source)
+        if matched_source is None:
+            return False
+        return (
+            matched_source == new_parent_index
+            or _has_ancestor(new_parents, new_parent_index, matched_source)
+        )
+
     new_to_old = {new_index: old_index for old_index, new_index in matches.items()}
     merge_old = set()
     for new_parent_index in range(new_count):
         old_match = new_to_old.get(new_parent_index)
         prose_owners = set(prose_src[new_parent_index])
         children = child_inputs.get(new_parent_index, [])
-        owners = set(prose_owners)
-        alien_child = False
+        contributing = set()
+        for old_source in prose_owners:
+            if (
+                old_match is None
+                and enclosing_matched_container(old_source, new_parent_index)
+            ):
+                continue
+            contributing.add(old_source)
+        fresh_child_source = False
         for old_source, _old_child, _new_child in children:
             if (
                 old_match is not None
@@ -695,14 +792,23 @@ def reconcile_lineage(
                 and _has_ancestor(old_parents, old_source, old_match)
             ):
                 continue
-            owners.add(old_source)
-            if old_source != old_match:
-                alien_child = True
-        if len(prose_owners) < 2 and not alien_child:
+            if (
+                old_match is None
+                and enclosing_matched_container(old_source, new_parent_index)
+            ):
+                continue
+            contributing.add(old_source)
+            if old_match is None and old_source is not None:
+                fresh_child_source = True
+        if old_match is not None:
+            trigger = len(contributing | {old_match}) >= 2
+        else:
+            trigger = len(contributing) >= 2 or fresh_child_source
+        if not trigger:
             continue
         if old_match is not None:
             merge_old.add(old_match)
-        for old_source in owners:
+        for old_source in contributing:
             if old_source is None or old_source == old_match:
                 continue
             if old_match is not None and _has_ancestor(

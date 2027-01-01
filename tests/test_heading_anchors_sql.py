@@ -1979,7 +1979,7 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         # P3: no-prose edited-X reversal relies on X's parent-scoped range match.
         split_old = '# P\n## X\nalpha\n## Y\nbeta\n'
         split_new = (
-            '# P\n## X\nalpha edited\n# Q\nqbody\n## Y\nbeta\n'
+            '# P\n## X\nalpha edited\n# Q\n## Y\nbeta\n'
         )
         edited_note = self.save_note(split_old)
         edited_before = headings_by_title(edited_note)
@@ -2003,6 +2003,296 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         assert_live(reversal_note, reversal_before['Y'])
         for key in ('P', 'Q'):
             assert_retired_ambiguous(reversal_note, reversal_before[key])
+
+    def test_round7_body_rotation_and_prose_child_merge_api(self):
+        def headings_by_title(nid):
+            return {
+                heading['title']: heading['anchor_id']
+                for heading in self.get_headings(nid)['headings']
+            }
+
+        def assert_retired_ambiguous(nid, anchor_id):
+            response = self.http(
+                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+            )
+            self.assertEqual(response.status_code, 410, response.text)
+            self.assertEqual(response.json()['state'], 'ambiguous')
+
+        def assert_live(nid, anchor_id):
+            response = self.http(
+                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        # P1.1: both three-way rotations conflict all three headings.
+        for wrappers in ([], ['Root']):
+            with self.subTest(rotation_wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                level = len(wrappers) + 1
+                old_body = (
+                    prefix
+                    + f'{"#" * level} A\none\n'
+                    + f'{"#" * level} B\ntwo\n'
+                    + f'{"#" * level} C\nthree\n'
+                )
+                rotations = (
+                    prefix
+                    + f'{"#" * level} A\nthree\n'
+                    + f'{"#" * level} B\none\n'
+                    + f'{"#" * level} C\ntwo\n',
+                    prefix
+                    + f'{"#" * level} A\ntwo\n'
+                    + f'{"#" * level} B\nthree\n'
+                    + f'{"#" * level} C\none\n',
+                )
+                for rotated_body in rotations:
+                    with self.subTest(wrappers=wrappers, body=rotated_body):
+                        note = self.save_note(old_body)
+                        before = headings_by_title(note)
+                        self.update_note(note, rotated_body)
+                        after = headings_by_title(note)
+                        for name in wrappers:
+                            self.assertEqual(after[name], before[name])
+                            assert_live(note, before[name])
+                        for name in ('A', 'B', 'C'):
+                            self.assertNotEqual(after[name], before[name])
+                            assert_retired_ambiguous(note, before[name])
+
+        # P1.2: merging Q prose into P with retained child X retires both.
+        for wrappers in ([], ['Root']):
+            with self.subTest(merge_wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                parent_level = len(wrappers) + 1
+                child_level = parent_level + 1
+                split_body = (
+                    prefix
+                    + f'{"#" * parent_level} P\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                    + f'{"#" * parent_level} Q\nbeta\n'
+                )
+                merged_body = (
+                    prefix
+                    + f'{"#" * parent_level} P\nbeta\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                )
+                merge_note = self.save_note(split_body)
+                merge_before = headings_by_title(merge_note)
+                self.update_note(merge_note, merged_body)
+                merge_after = headings_by_title(merge_note)
+                for name in wrappers:
+                    self.assertEqual(merge_after[name], merge_before[name])
+                    assert_live(merge_note, merge_before[name])
+                self.assertEqual(merge_after['X'], merge_before['X'])
+                assert_live(merge_note, merge_before['X'])
+                self.assertNotEqual(merge_after['P'], merge_before['P'])
+                for key in ('P', 'Q'):
+                    assert_retired_ambiguous(merge_note, merge_before[key])
+
+                split_note = self.save_note(merged_body)
+                split_before = headings_by_title(split_note)
+                self.update_note(split_note, split_body)
+                split_after = headings_by_title(split_note)
+                for name in wrappers:
+                    self.assertEqual(split_after[name], split_before[name])
+                    assert_live(split_note, split_before[name])
+                self.assertEqual(split_after['X'], split_before['X'])
+                assert_live(split_note, split_before['X'])
+                self.assertNotEqual(split_after['P'], split_before['P'])
+                self.assertNotEqual(split_after['Q'], split_before['P'])
+                assert_retired_ambiguous(split_note, split_before['P'])
+
+    def test_round7_container_promotion_and_interval_duplicates_api(self):
+        def headings_by_title(nid):
+            return {
+                heading['title']: heading['anchor_id']
+                for heading in self.get_headings(nid)['headings']
+            }
+
+        def assert_retired_ambiguous(nid, anchor_id):
+            response = self.http(
+                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+            )
+            self.assertEqual(response.status_code, 410, response.text)
+            self.assertEqual(response.json()['state'], 'ambiguous')
+
+        def assert_live(nid, anchor_id):
+            response = self.http(
+                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        # P2.1 Repro A: inserted/removed Group under Root preserves Root.
+        for wrappers in (['Root'], ['Book', 'Root']):
+            for root_prose in ('', 'rootbody\n'):
+                with self.subTest(
+                    wrappers=wrappers, root_prose=bool(root_prose),
+                ):
+                    prefix = ''
+                    for index, name in enumerate(wrappers[:-1]):
+                        level = index + 1
+                        prefix += f'{"#" * level} {name}\n{name}body\n'
+                    root_level = len(wrappers)
+                    root_name = wrappers[-1]
+                    prefix += f'{"#" * root_level} {root_name}\n'
+                    if root_prose:
+                        prefix += root_prose
+                    child_level = root_level + 1
+                    old_body = (
+                        prefix
+                        + f'{"#" * child_level} A\nfoo\n'
+                        + f'{"#" * child_level} B\nbar\n'
+                    )
+                    grouped_body = (
+                        prefix
+                        + f'{"#" * child_level} Group\ngbody\n'
+                        + f'{"#" * (child_level + 1)} A\nfoo\n'
+                        + f'{"#" * (child_level + 1)} B\nbar\n'
+                    )
+                    group_note = self.save_note(old_body)
+                    group_before = headings_by_title(group_note)
+                    self.update_note(group_note, grouped_body)
+                    group_after = headings_by_title(group_note)
+                    self.assertEqual(
+                        group_after[root_name], group_before[root_name],
+                    )
+                    self.assertEqual(group_after['A'], group_before['A'])
+                    self.assertEqual(group_after['B'], group_before['B'])
+                    for name in wrappers:
+                        self.assertEqual(group_after[name], group_before[name])
+                        assert_live(group_note, group_before[name])
+                    assert_live(group_note, group_before['A'])
+                    assert_live(group_note, group_before['B'])
+
+                    ungroup_note = self.save_note(grouped_body)
+                    ungroup_before = headings_by_title(ungroup_note)
+                    self.update_note(ungroup_note, old_body)
+                    ungroup_after = headings_by_title(ungroup_note)
+                    self.assertEqual(
+                        ungroup_after[root_name], ungroup_before[root_name],
+                    )
+                    self.assertNotIn('Group', ungroup_after)
+                    for name in wrappers:
+                        self.assertEqual(
+                            ungroup_after[name], ungroup_before[name],
+                        )
+                        assert_live(ungroup_note, ungroup_before[name])
+                    self.assertEqual(ungroup_after['A'], ungroup_before['A'])
+                    self.assertEqual(ungroup_after['B'], ungroup_before['B'])
+
+        # P2.1 Repro B: renaming P during promotion preserves Root both ways.
+        for p_prose in ('', 'pbody\n'):
+            with self.subTest(rename_promotion=bool(p_prose)):
+                old_body = (
+                    '# Root\nrootbody\n## P\n'
+                    + p_prose
+                    + '### X\nalpha\n### Y\nbeta\n'
+                )
+                promoted_body = (
+                    '# Root\nrootbody\n## Renamed\n'
+                    + p_prose
+                    + '### X\nalpha\n## Y\nbeta\n'
+                )
+                promoted_note = self.save_note(old_body)
+                promoted_before = headings_by_title(promoted_note)
+                self.update_note(promoted_note, promoted_body)
+                promoted_after = headings_by_title(promoted_note)
+                self.assertEqual(
+                    promoted_after['Root'], promoted_before['Root'],
+                )
+                self.assertEqual(
+                    promoted_after['X'], promoted_before['X'],
+                )
+                self.assertEqual(
+                    promoted_after['Y'], promoted_before['Y'],
+                )
+                self.assertNotEqual(
+                    promoted_after['Renamed'], promoted_before['P'],
+                )
+                assert_live(promoted_note, promoted_before['Root'])
+                assert_retired_ambiguous(promoted_note, promoted_before['P'])
+
+                reversed_note = self.save_note(promoted_body)
+                reversed_before = headings_by_title(reversed_note)
+                self.update_note(reversed_note, old_body)
+                reversed_after = headings_by_title(reversed_note)
+                self.assertEqual(
+                    reversed_after['Root'], reversed_before['Root'],
+                )
+                self.assertEqual(
+                    reversed_after['X'], reversed_before['X'],
+                )
+                self.assertEqual(
+                    reversed_after['Y'], reversed_before['Y'],
+                )
+                self.assertNotEqual(
+                    reversed_after['P'], reversed_before['Renamed'],
+                )
+                assert_live(reversed_note, reversed_before['Root'])
+                assert_retired_ambiguous(
+                    reversed_note, reversed_before['Renamed'],
+                )
+
+        # P2.2: duplicate titles in distinct proven intervals keep their IDs.
+        dup_old = (
+            '# Root\n## A\nfirst\n## Notes\none\n## B\nsecond\n'
+            '## Notes\ntwo\n## C\nthird\n'
+        )
+        for edited_body in (
+            '# Root\n## A\nfirst\n## Notes\none edited\n## B\nsecond\n'
+            '## Notes\ntwo\n## C\nthird\n',
+            '# Root\n## A\nfirst\n## Notes\none edited\n## B\nsecond\n'
+            '## Notes\ntwo edited\n## C\nthird\n',
+        ):
+            with self.subTest(distinct_intervals=edited_body):
+                interval_note = self.save_note(dup_old)
+                interval_before = self.get_headings(interval_note)['headings']
+                self.update_note(interval_note, edited_body)
+                interval_after = self.get_headings(interval_note)['headings']
+                self.assertEqual(
+                    [heading['anchor_id'] for heading in interval_after],
+                    [heading['anchor_id'] for heading in interval_before],
+                )
+                for index in (0, 2, 4):
+                    assert_live(
+                        interval_note, interval_before[index]['anchor_id'],
+                    )
+
+        # Genuine same-interval duplicate tie stays ambiguous.
+        tie_old = (
+            '# Root\n## A\nfirst\n## Notes\none\n## Notes\ntwo\n'
+            '## B\nsecond\n'
+        )
+        tie_new = (
+            '# Root\n## A\nfirst\n## Notes\none edited\n'
+            '## Notes\ntwo edited\n## B\nsecond\n'
+        )
+        tie_note = self.save_note(tie_old)
+        tie_before = self.get_headings(tie_note)['headings']
+        self.update_note(tie_note, tie_new)
+        tie_after = self.get_headings(tie_note)['headings']
+        self.assertEqual(
+            [heading['title'] for heading in tie_after],
+            ['Root', 'A', 'Notes', 'Notes', 'B'],
+        )
+        for index in (0, 1, 4):
+            self.assertEqual(
+                tie_after[index]['anchor_id'], tie_before[index]['anchor_id'],
+            )
+        old_notes = {
+            tie_before[2]['anchor_id'], tie_before[3]['anchor_id'],
+        }
+        new_notes = {
+            tie_after[2]['anchor_id'], tie_after[3]['anchor_id'],
+        }
+        self.assertEqual(old_notes & new_notes, set())
+        for old_id in old_notes:
+            assert_retired_ambiguous(tie_note, old_id)
 
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):

@@ -912,7 +912,7 @@ class HeadingLineageTests(unittest.TestCase):
     def test_no_prose_edited_child_exact_reversal_uses_parent_scope_range(self):
         old_doc = parse_headings('# P\n## X\nalpha\n## Y\nbeta\n')
         split_doc = parse_headings(
-            '# P\n## X\nalpha edited\n# Q\nqbody\n## Y\nbeta\n'
+            '# P\n## X\nalpha edited\n# Q\n## Y\nbeta\n'
         )
         split = reconcile_lineage(
             old_doc, anchors_for(old_doc, ['p', 'x', 'y']), split_doc,
@@ -947,6 +947,306 @@ class HeadingLineageTests(unittest.TestCase):
             {
                 ('p', 'ambiguous', 'merge'),
                 ('q', 'ambiguous', 'merge'),
+            },
+        )
+
+    def test_three_way_body_rotation_conflicts_all_at_top_and_root(self):
+        for wrappers in ([], ['Root']):
+            with self.subTest(wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                level = len(wrappers) + 1
+                old_doc = parse_headings(
+                    prefix
+                    + f'{"#" * level} A\none\n'
+                    + f'{"#" * level} B\ntwo\n'
+                    + f'{"#" * level} C\nthree\n'
+                )
+                rotations = [
+                    prefix
+                    + f'{"#" * level} A\nthree\n'
+                    + f'{"#" * level} B\none\n'
+                    + f'{"#" * level} C\ntwo\n',
+                    prefix
+                    + f'{"#" * level} A\ntwo\n'
+                    + f'{"#" * level} B\nthree\n'
+                    + f'{"#" * level} C\none\n',
+                ]
+                ids = [f'id-{heading.title}' for heading in old_doc.headings]
+                for rotated_text in rotations:
+                    with self.subTest(wrappers=wrappers, rotation=rotated_text):
+                        rotated_doc = parse_headings(rotated_text)
+                        decision = reconcile_lineage(
+                            old_doc,
+                            anchors_for(old_doc, ids),
+                            rotated_doc,
+                        )
+                        by_title = {
+                            rotated_doc.headings[m.heading_index].title: m
+                            for m in decision.new_headings
+                        }
+                        for name in wrappers:
+                            self.assertEqual(
+                                by_title[name].anchor_id, f'id-{name}',
+                            )
+                        for name in ('A', 'B', 'C'):
+                            self.assertIsNone(by_title[name].anchor_id)
+                        self.assertEqual(
+                            {
+                                (r.anchor_id, r.state, r.reason)
+                                for r in decision.retired
+                            },
+                            {
+                                (f'id-{name}', 'ambiguous', 'conflict')
+                                for name in ('A', 'B', 'C')
+                            },
+                        )
+
+    def test_merge_prose_into_retained_child_parent_and_reverse_split(self):
+        for wrappers in ([], ['Root']):
+            with self.subTest(wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                parent_level = len(wrappers) + 1
+                child_level = parent_level + 1
+                split_doc = parse_headings(
+                    prefix
+                    + f'{"#" * parent_level} P\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                    + f'{"#" * parent_level} Q\nbeta\n'
+                )
+                merged_doc = parse_headings(
+                    prefix
+                    + f'{"#" * parent_level} P\nbeta\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                )
+                ids = [f'id-{h.title}' for h in split_doc.headings]
+                merged = reconcile_lineage(
+                    split_doc, anchors_for(split_doc, ids), merged_doc,
+                )
+                merged_by_title = {
+                    merged_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in merged.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(merged_by_title[name], f'id-{name}')
+                self.assertEqual(merged_by_title['X'], 'id-X')
+                self.assertIsNone(merged_by_title['P'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state, r.reason) for r in merged.retired},
+                    {
+                        ('id-P', 'ambiguous', 'merge'),
+                        ('id-Q', 'ambiguous', 'merge'),
+                    },
+                )
+
+                merged_ids = [f'id-{h.title}' for h in merged_doc.headings]
+                split = reconcile_lineage(
+                    merged_doc, anchors_for(merged_doc, merged_ids), split_doc,
+                )
+                split_by_title = {
+                    split_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in split.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(split_by_title[name], f'id-{name}')
+                self.assertEqual(split_by_title['X'], 'id-X')
+                self.assertIsNone(split_by_title['P'])
+                self.assertIsNone(split_by_title['Q'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state, r.reason) for r in split.retired},
+                    {('id-P', 'ambiguous', 'split')},
+                )
+
+    def test_inserted_container_and_renamed_promotion_keep_enclosing_root(self):
+        for wrappers in (['Root'], ['Book', 'Root']):
+            for root_prose in ('', 'rootbody\n'):
+                with self.subTest(
+                    wrappers=wrappers, root_prose=bool(root_prose),
+                ):
+                    prefix = ''
+                    for index, name in enumerate(wrappers[:-1]):
+                        level = index + 1
+                        prefix += f'{"#" * level} {name}\n{name}body\n'
+                    root_level = len(wrappers)
+                    root_name = wrappers[-1]
+                    prefix += f'{"#" * root_level} {root_name}\n'
+                    if root_prose:
+                        prefix += root_prose
+                    child_level = root_level + 1
+                    old_doc = parse_headings(
+                        prefix
+                        + f'{"#" * child_level} A\nfoo\n'
+                        + f'{"#" * child_level} B\nbar\n'
+                    )
+                    grouped_doc = parse_headings(
+                        prefix
+                        + f'{"#" * child_level} Group\ngbody\n'
+                        + f'{"#" * (child_level + 1)} A\nfoo\n'
+                        + f'{"#" * (child_level + 1)} B\nbar\n'
+                    )
+                    ids = [f'id-{h.title}' for h in old_doc.headings]
+                    grouped = reconcile_lineage(
+                        old_doc, anchors_for(old_doc, ids), grouped_doc,
+                    )
+                    grouped_by_title = {
+                        grouped_doc.headings[m.heading_index].title: m.anchor_id
+                        for m in grouped.new_headings
+                    }
+                    self.assertEqual(
+                        grouped_by_title[root_name], f'id-{root_name}',
+                    )
+                    self.assertEqual(grouped_by_title['A'], 'id-A')
+                    self.assertEqual(grouped_by_title['B'], 'id-B')
+                    self.assertIsNone(grouped_by_title['Group'])
+                    self.assertEqual(grouped.retired, ())
+
+                    grouped_ids = [
+                        f'id-{h.title}' for h in grouped_doc.headings
+                    ]
+                    ungrouped = reconcile_lineage(
+                        grouped_doc,
+                        anchors_for(grouped_doc, grouped_ids),
+                        old_doc,
+                    )
+                    ungrouped_by_title = {
+                        old_doc.headings[m.heading_index].title: m.anchor_id
+                        for m in ungrouped.new_headings
+                    }
+                    self.assertEqual(
+                        ungrouped_by_title[root_name], f'id-{root_name}',
+                    )
+                    self.assertEqual(ungrouped_by_title['A'], 'id-A')
+                    self.assertEqual(ungrouped_by_title['B'], 'id-B')
+                    self.assertNotIn(
+                        f'id-{root_name}',
+                        {r.anchor_id for r in ungrouped.retired},
+                    )
+
+        for p_prose in ('', 'pbody\n'):
+            with self.subTest(rename_promotion=bool(p_prose)):
+                old_doc = parse_headings(
+                    '# Root\nrootbody\n## P\n'
+                    + p_prose
+                    + '### X\nalpha\n### Y\nbeta\n'
+                )
+                promoted_doc = parse_headings(
+                    '# Root\nrootbody\n## Renamed\n'
+                    + p_prose
+                    + '### X\nalpha\n## Y\nbeta\n'
+                )
+                ids = [f'id-{h.title}' for h in old_doc.headings]
+                promoted = reconcile_lineage(
+                    old_doc, anchors_for(old_doc, ids), promoted_doc,
+                )
+                promoted_by_title = {
+                    promoted_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in promoted.new_headings
+                }
+                self.assertEqual(promoted_by_title['Root'], 'id-Root')
+                self.assertEqual(promoted_by_title['X'], 'id-X')
+                self.assertEqual(promoted_by_title['Y'], 'id-Y')
+                self.assertIsNone(promoted_by_title['Renamed'])
+                self.assertIn(
+                    ('id-P', 'ambiguous', 'split'),
+                    [
+                        (r.anchor_id, r.state, r.reason)
+                        for r in promoted.retired
+                    ],
+                )
+                self.assertNotIn(
+                    'id-Root', {r.anchor_id for r in promoted.retired},
+                )
+
+                promoted_ids = [
+                    f'id-{h.title}' for h in promoted_doc.headings
+                ]
+                reversed_decision = reconcile_lineage(
+                    promoted_doc,
+                    anchors_for(promoted_doc, promoted_ids),
+                    old_doc,
+                )
+                reversed_by_title = {
+                    old_doc.headings[m.heading_index].title: m.anchor_id
+                    for m in reversed_decision.new_headings
+                }
+                self.assertEqual(reversed_by_title['Root'], 'id-Root')
+                self.assertEqual(reversed_by_title['X'], 'id-X')
+                self.assertEqual(reversed_by_title['Y'], 'id-Y')
+                self.assertIsNone(reversed_by_title['P'])
+                self.assertIn(
+                    ('id-Renamed', 'ambiguous', 'merge'),
+                    [
+                        (r.anchor_id, r.state, r.reason)
+                        for r in reversed_decision.retired
+                    ],
+                )
+                self.assertNotIn(
+                    'id-Root',
+                    {r.anchor_id for r in reversed_decision.retired},
+                )
+
+    def test_duplicate_titles_in_distinct_intervals_and_same_interval_tie(self):
+        old_doc = parse_headings(
+            '# Root\n## A\nfirst\n## Notes\none\n## B\nsecond\n'
+            '## Notes\ntwo\n## C\nthird\n'
+        )
+        ids = ['root', 'a', 'note-first', 'b', 'note-second', 'c']
+        edited_first = parse_headings(
+            '# Root\n## A\nfirst\n## Notes\none edited\n## B\nsecond\n'
+            '## Notes\ntwo\n## C\nthird\n'
+        )
+        decision = reconcile_lineage(
+            old_doc, anchors_for(old_doc, ids), edited_first,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in decision.new_headings],
+            ids,
+        )
+        self.assertEqual(decision.retired, ())
+
+        edited_both = parse_headings(
+            '# Root\n## A\nfirst\n## Notes\none edited\n## B\nsecond\n'
+            '## Notes\ntwo edited\n## C\nthird\n'
+        )
+        both_decision = reconcile_lineage(
+            old_doc, anchors_for(old_doc, ids), edited_both,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in both_decision.new_headings],
+            ids,
+        )
+        self.assertEqual(both_decision.retired, ())
+
+        tie_old = parse_headings(
+            '# Root\n## A\nfirst\n## Notes\none\n## Notes\ntwo\n'
+            '## B\nsecond\n'
+        )
+        tie_new = parse_headings(
+            '# Root\n## A\nfirst\n## Notes\none edited\n'
+            '## Notes\ntwo edited\n## B\nsecond\n'
+        )
+        tie_decision = reconcile_lineage(
+            tie_old,
+            anchors_for(tie_old, ['root', 'a', 'tie-one', 'tie-two', 'b']),
+            tie_new,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in tie_decision.new_headings],
+            ['root', 'a', None, None, 'b'],
+        )
+        self.assertEqual(
+            {
+                (r.anchor_id, r.state, r.reason)
+                for r in tie_decision.retired
+            },
+            {
+                ('tie-one', 'ambiguous', 'duplicate'),
+                ('tie-two', 'ambiguous', 'duplicate'),
             },
         )
 
