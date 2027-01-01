@@ -1004,7 +1004,7 @@ export const en: TranslationResources = {
     adoptUncertain:
       "The adoption result could not be confirmed. Check this note for the transcript and reload it before trying again; no automatic retry was sent.",
     adoptUncertainCreate:
-      "The adoption result could not be confirmed. Check the newly created child note before trying again; no automatic retry was sent.",
+      "The adoption result could not be confirmed. Refresh the workspace and look for the new top-level restricted note by title before trying again; no automatic retry was sent.",
     adoptBlockedScope: "The page changed before adoption completed.",
     adoptFailed: "Could not add the transcript to the note.",
     adoptDescription:
@@ -1084,7 +1084,8 @@ export const en: TranslationResources = {
       "The transcript was not saved because the commit failed. Nothing changed; start a fresh preview before retrying.",
     adoptUncertainHeading: "Adoption result uncertain",
     adoptUncertainRecheck: "I checked this note — show preview options again",
-    adoptUncertainRecheckCreate: "I checked the new note — show preview options again",
+    adoptUncertainRecheckCreate:
+      "I refreshed the workspace and checked the new restricted note — show preview options again",
     adoptStorageFailed:
       "Temporary storage failed before the transcript could be saved. Nothing was saved.",
     adoptRequestInvalid: "The adoption request was invalid. Nothing was saved.",

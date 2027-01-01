@@ -71,7 +71,7 @@ export interface MeetingRecordingProps {
   editorComposing: boolean;
   onMeetingAdopted?: (
     result: MeetingAdoptionCommitResult,
-  ) => Promise<"refreshed" | "reconcile" | "partial"> | void;
+  ) => Promise<MeetingAdoptionRefreshOutcome> | MeetingAdoptionRefreshOutcome | void;
 }
 
 type LocalPhase =
@@ -242,8 +242,12 @@ function adoptionCommitResultMatches(
   return result.revision === 1;
 }
 
+type MeetingAdoptionRefreshOutcome =
+  "refreshed" | "reconcile" | "partial" | "loss-access" | "loss-missing" | "loss-expired";
+
 const ADOPTION_UNCERTAIN_PREFIX = "meeting-adoption-uncertain:";
 const ADOPTION_UNCERTAIN_VERSION = 1;
+let meetingAdoptionTeardownEpoch = 0;
 
 type AdoptionUncertainMarker = {
   mode: MeetingAdoptionMode;
@@ -317,6 +321,7 @@ function clearAdoptionUncertainMarker(workspaceId: string, noteId: string, recor
 }
 
 export function clearMeetingAdoptionUncertainty() {
+  meetingAdoptionTeardownEpoch += 1;
   try {
     const keys: string[] = [];
     for (let index = 0; index < sessionStorage.length; index += 1) {
@@ -695,6 +700,7 @@ export function MeetingRecording({
     dirty: editorDirty,
     composing: editorComposing,
   });
+  const mountTeardownEpochRef = useRef(meetingAdoptionTeardownEpoch);
   const generationRef = useRef(0);
   const phaseRef = useRef<LocalPhase>("idle");
   const streamRef = useRef<MediaStream | null>(null);
@@ -891,9 +897,13 @@ export function MeetingRecording({
     setAdoptionConfirmed(false);
   }
 
+  function canPersistAdoptionUncertainty() {
+    return meetingAdoptionTeardownEpoch === mountTeardownEpochRef.current;
+  }
+
   function markAdoptionUncertain(mode: MeetingAdoptionMode, code: string, persist = true) {
     const recordingId = statusRef.current?.id ?? meetingIdRef.current;
-    if (persist && workspaceId && noteId && recordingId) {
+    if (persist && workspaceId && noteId && recordingId && canPersistAdoptionUncertainty()) {
       writeAdoptionUncertainMarker(workspaceId, noteId, recordingId, mode, code);
     }
     adoptionPreviewRef.current = null;
@@ -910,7 +920,7 @@ export function MeetingRecording({
   }
 
   function restoreAdoptionUncertainty(recordingId: string) {
-    if (!workspaceId || !noteId) return;
+    if (!workspaceId || !noteId || !canPersistAdoptionUncertainty()) return;
     const marker = readAdoptionUncertainMarker(workspaceId, noteId, recordingId);
     if (!marker) return;
     adoptionDispatchedCommitRef.current = null;
@@ -938,7 +948,7 @@ export function MeetingRecording({
         adoptionCommitting ||
         dispatched,
     );
-    if (dispatched && workspaceId && noteId) {
+    if (dispatched && workspaceId && noteId && canPersistAdoptionUncertainty()) {
       writeAdoptionUncertainMarker(
         dispatched.workspaceId,
         dispatched.noteId,
@@ -974,7 +984,7 @@ export function MeetingRecording({
   function clearAdoptionSensitiveState(persistUncertain = true) {
     const dispatched = adoptionDispatchedCommitRef.current;
     if (dispatched) {
-      if (persistUncertain) {
+      if (persistUncertain && canPersistAdoptionUncertainty()) {
         writeAdoptionUncertainMarker(
           dispatched.workspaceId,
           dispatched.noteId,
@@ -1011,7 +1021,10 @@ export function MeetingRecording({
     adoptionTriggerRef.current = null;
   }
 
-  function clearMeetingAfterAdoptionLoss(loss: "access" | "missing" | "expired") {
+  function clearMeetingAfterAdoptionLoss(
+    loss: "access" | "missing" | "expired",
+    keepResult: MeetingAdoptionCommitResult | null = null,
+  ) {
     const oldId = statusRef.current?.id ?? meetingIdRef.current;
     if (workspaceId && noteId && oldId) {
       clearAdoptionUncertainMarker(workspaceId, noteId, oldId);
@@ -1032,7 +1045,7 @@ export function MeetingRecording({
     setAdoptionExpired(loss === "expired");
     setAdoptionUncertain(false);
     setAdoptionRefreshWarning("");
-    setAdoptionResult(null);
+    setAdoptionResult(keepResult);
     abortLocalActivity(true);
     statusRef.current = null;
     setStatus(null);
@@ -1047,6 +1060,7 @@ export function MeetingRecording({
     setLabelError("");
     setLabelSuccess("");
     consentBindingRef.current = "";
+    setConsentStep1(false);
     setConsentStep2(false);
     setRetryConsent(false);
     setDeleting(false);
@@ -2578,12 +2592,13 @@ export function MeetingRecording({
       };
     }
     if (status === 404) {
-      if (detail === "Note not found" || detail === "Note not found or outside permitted scope") {
+      if (detail.startsWith("Note not found")) {
         return {
           kind: "failed",
           code: "note_unavailable",
           messageKey: "meeting.noteUnavailable",
           clear: true,
+          loss: "missing",
         };
       }
       if (
@@ -2799,19 +2814,74 @@ export function MeetingRecording({
     return preview.target_note_id !== null || preview.expected_note_revision !== null;
   }
 
-  async function refreshRecordingForAdoption(gen: number) {
+  function supportingReadLoss(err: unknown): {
+    loss: "access" | "missing" | "expired";
+    code: string;
+    messageKey: string;
+  } | null {
+    const status = apiStatus(err);
+    const detail = apiDetail(err);
+    if (status === 403) {
+      return {
+        loss: "access",
+        code: detail === "adoption_access_denied" ? detail : "adoption_access_denied",
+        messageKey: "meeting.adoptAccessDenied",
+      };
+    }
+    if (status === 404) {
+      if (detail.startsWith("Note not found")) {
+        return {
+          loss: "missing",
+          code: "note_unavailable",
+          messageKey: "meeting.noteUnavailable",
+        };
+      }
+      return {
+        loss: "missing",
+        code: "meeting_not_found",
+        messageKey: "meeting.notFound",
+      };
+    }
+    if (status === 410) {
+      return {
+        loss: "expired",
+        code: detail === "meeting_draft_expired" ? detail : "meeting_expired",
+        messageKey: "meeting.adoptExpired",
+      };
+    }
+    return null;
+  }
+
+  async function refreshRecordingForAdoption(gen: number): Promise<"ok" | "lost"> {
     const id = meetingIdRef.current;
-    if (!id) return;
+    if (!id) return "ok";
     try {
       const raw = await api<MeetingStatus | null>(`/meetings/${encodeURIComponent(id)}`);
       if (gen !== generationRef.current || !mountedRef.current || meetingIdRef.current !== id) {
-        return;
+        return "ok";
       }
       const fresh = scopedStatus(raw, id);
-      if (!fresh) return;
+      if (!fresh) return "ok";
       capturedBytesRef.current = Math.max(capturedBytesRef.current, fresh.total_bytes);
       applyServerStatus(fresh, gen);
-    } catch {}
+      return "ok";
+    } catch (err) {
+      if (
+        gen !== generationRef.current ||
+        !mountedRef.current ||
+        meetingIdRef.current !== id ||
+        isAbortError(err)
+      ) {
+        return "ok";
+      }
+      const loss = supportingReadLoss(err);
+      if (!loss) return "ok";
+      clearAdoptionPreview();
+      clearMeetingAfterAdoptionLoss(loss.loss);
+      setAdoptionError(t(loss.messageKey as never));
+      setAdoptionErrorCode(loss.code);
+      return "lost";
+    }
   }
 
   async function previewAdoption(mode: MeetingAdoptionMode) {
@@ -3161,7 +3231,7 @@ export function MeetingRecording({
         return;
       }
       adoptionDispatchedCommitRef.current = null;
-      let refreshResult: "refreshed" | "reconcile" | "partial" = "refreshed";
+      let refreshResult: MeetingAdoptionRefreshOutcome = "refreshed";
       if (raw.mode === "append" && onMeetingAdopted) {
         try {
           refreshResult = (await onMeetingAdopted(raw)) ?? "refreshed";
@@ -3177,6 +3247,32 @@ export function MeetingRecording({
         ) {
           return;
         }
+      }
+      if (
+        refreshResult === "loss-access" ||
+        refreshResult === "loss-missing" ||
+        refreshResult === "loss-expired"
+      ) {
+        const loss = refreshResult.slice("loss-".length) as "access" | "missing" | "expired";
+        clearAdoptionPreview();
+        clearMeetingAfterAdoptionLoss(loss, raw);
+        setAdoptionError(
+          t(
+            (loss === "access"
+              ? "meeting.adoptAccessDenied"
+              : loss === "missing"
+                ? "meeting.notFound"
+                : "meeting.adoptExpired") as never,
+          ),
+        );
+        setAdoptionErrorCode(
+          loss === "access"
+            ? "adoption_access_denied"
+            : loss === "missing"
+              ? "meeting_not_found"
+              : "meeting_expired",
+        );
+        return;
       }
       const current = statusRef.current;
       if (current && current.id === raw.recording_id) {
@@ -3286,13 +3382,15 @@ export function MeetingRecording({
       generationRef.current++;
       const dispatched = adoptionDispatchedCommitRef.current;
       if (dispatched) {
-        writeAdoptionUncertainMarker(
-          dispatched.workspaceId,
-          dispatched.noteId,
-          dispatched.recordingId,
-          dispatched.mode,
-          "meeting_commit_uncertain",
-        );
+        if (canPersistAdoptionUncertainty()) {
+          writeAdoptionUncertainMarker(
+            dispatched.workspaceId,
+            dispatched.noteId,
+            dispatched.recordingId,
+            dispatched.mode,
+            "meeting_commit_uncertain",
+          );
+        }
         adoptionDispatchedCommitRef.current = null;
       }
       adoptionAbortRef.current?.abort();
@@ -3582,6 +3680,20 @@ export function MeetingRecording({
           <p className="meeting-status" role="status" data-meeting-adopt-status="true">
             {adoptionError || t("meeting.adoptRecoveryRequired")}
           </p>
+          {adoptionResult ? (
+            <p
+              className="meeting-success"
+              role="status"
+              data-meeting-adopt-result="true"
+              data-meeting-adopt-outcome={adoptionResult.mode}
+            >
+              {t(
+                adoptionResult.mode === "append"
+                  ? "meeting.adoptedAppend"
+                  : "meeting.adoptedCreate",
+              )}
+            </p>
+          ) : null}
           <p className="meeting-hint">{t("meeting.adoptRecoveryRequired")}</p>
           <div className="meeting-actions">
             <button type="button" className="btn line" data-meeting-adopt-append="true" disabled>

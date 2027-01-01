@@ -986,7 +986,7 @@ export const ko = {
     adoptUncertain:
       "전사 추가 결과를 확인할 수 없습니다. 다시 시도하기 전에 이 문서에서 전사를 확인하고 새로고침하세요. 자동 재시도는 하지 않았습니다.",
     adoptUncertainCreate:
-      "전사 추가 결과를 확인할 수 없습니다. 다시 시도하기 전에 새로 생성된 하위 문서를 확인하세요. 자동 재시도는 하지 않았습니다.",
+      "전사 추가 결과를 확인할 수 없습니다. 다시 시도하기 전에 워크스페이스를 새로고침하고 제목으로 새 최상위 제한 문서를 찾아 확인하세요. 자동 재시도는 하지 않았습니다.",
     adoptBlockedScope: "문서 추가가 끝나기 전에 페이지가 변경되었습니다.",
     adoptFailed: "전사를 문서에 추가하지 못했습니다.",
     adoptDescription:
@@ -1064,7 +1064,8 @@ export const ko = {
       "커밋에 실패해 전사를 저장하지 못했습니다. 변경된 내용은 없으며 다시 시도하기 전에 새 미리보기를 시작하세요.",
     adoptUncertainHeading: "채택 결과 불확실",
     adoptUncertainRecheck: "이 문서를 확인했습니다 — 미리보기 선택지를 다시 표시",
-    adoptUncertainRecheckCreate: "새 문서를 확인했습니다 — 미리보기 선택지를 다시 표시",
+    adoptUncertainRecheckCreate:
+      "워크스페이스를 새로고침하고 새 제한 문서를 확인했습니다 — 미리보기 선택지를 다시 표시",
     adoptStorageFailed:
       "전사를 저장하기 전에 임시 저장소가 실패했습니다. 아무것도 저장되지 않았습니다.",
     adoptRequestInvalid: "채택 요청이 올바르지 않습니다. 아무것도 저장되지 않았습니다.",

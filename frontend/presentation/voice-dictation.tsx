@@ -9,6 +9,9 @@ import type {
 } from "../contracts/wiki";
 import { MeetingRecording } from "./meeting-recording";
 
+type MeetingAdoptionRefreshOutcome =
+  "refreshed" | "reconcile" | "partial" | "loss-access" | "loss-missing" | "loss-expired";
+
 const MAX_AUDIO_BYTES = 4 * 1024 * 1024;
 const MAX_DURATION_MS = 120000;
 const AUDIO_TYPES = ["audio/webm", "audio/ogg", "audio/mp4", "audio/wav"];
@@ -246,7 +249,7 @@ export function VoiceDictation({
   editorComposing: boolean;
   onMeetingAdopted?: (
     result: MeetingAdoptionCommitResult,
-  ) => Promise<"refreshed" | "reconcile" | "partial"> | void;
+  ) => Promise<MeetingAdoptionRefreshOutcome> | MeetingAdoptionRefreshOutcome | void;
 }) {
   const { t } = useTranslation();
   const [audioMode, setAudioMode] = useState<"dictation" | "meeting">("dictation");

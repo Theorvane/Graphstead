@@ -1671,7 +1671,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }
   async function refreshAfterMeetingAdoption(
     result: MeetingAdoptionCommitResult,
-  ): Promise<"refreshed" | "reconcile" | "partial"> {
+  ): Promise<
+    "refreshed" | "reconcile" | "partial" | "loss-access" | "loss-missing" | "loss-expired"
+  > {
     if (result.mode !== "append") return "refreshed";
     const wsId = workspaceIdRef.current;
     const epoch = contextEpoch.current;
@@ -1745,8 +1747,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         ),
       );
       return "refreshed";
-    } catch {
+    } catch (error) {
       if (epoch !== contextEpoch.current || wsId !== workspaceIdRef.current) return "partial";
+      const status =
+        error && typeof error === "object" && "status" in error
+          ? Number((error as { status?: unknown }).status) || 0
+          : 0;
+      if (status === 403) return "loss-access";
+      if (status === 404) return "loss-missing";
+      if (status === 410) return "loss-expired";
       return "partial";
     }
   }
