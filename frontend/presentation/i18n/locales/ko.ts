@@ -969,11 +969,11 @@ export const ko = {
     labelsReload: "라벨 새로고침",
     transcriptEmpty: "전사된 발언이 없습니다.",
     adoptHeading: "문서에 전사 추가",
-    appendToNote: "문서에 덧붙이기",
-    createNewNote: "새 문서 만들기",
+    appendToNote: "현재 문서에 덧붙이기",
+    createNewNote: "제한된 새 문서 만들기",
     adopting: "전사 추가 중…",
     adoptedAppend: "전사를 이 문서에 덧붙였습니다.",
-    adoptedCreate: "전사를 새 문서로 추가했습니다.",
+    adoptedCreate: "전사를 제한된 새 문서로 추가했습니다.",
     adoptBlockedDraft: "전사를 추가하기 전에 현재 편집기 변경 사항을 저장하거나 취소하세요.",
     adoptBlockedRevision:
       "문서를 불러온 뒤 내용이 변경되었습니다. 전사를 추가하기 전에 새로고침하세요.",
@@ -985,6 +985,79 @@ export const ko = {
       "문서 추가 결과를 확인할 수 없습니다. 다시 시도하기 전에 문서를 새로고침해 확인하세요. 자동 재시도는 하지 않았습니다.",
     adoptBlockedScope: "문서 추가가 끝나기 전에 페이지가 변경되었습니다.",
     adoptFailed: "전사를 문서에 추가하지 못했습니다.",
+    adoptDescription:
+      "무엇을 저장하기 전에 전사 채택을 미리 확인합니다. 덧붙이기는 현재 문서에 전사를 추가하고, 새 문서 만들기는 나와 워크스페이스 소유자만 읽을 수 있는 제한된 새 문서를 만듭니다.",
+    adoptIntroStatus:
+      "미리보기를 불러오려면 덧붙이기 또는 새 문서 만들기를 선택하세요. 확인하기 전에는 저장되지 않습니다.",
+    adoptNewNoteTitleLabel: "새 제한 문서 제목",
+    adoptNewNoteTitleHint: "1~180자, 슬래시 또는 대괄호 없이 입력하세요.",
+    adoptPreviewHeading: "전사 채택 검토",
+    adoptPreviewPending: "채택 미리보기를 불러오는 중…",
+    adoptPreviewReadyStatus: "미리보기를 불러왔습니다. 대상과 접근 범위를 확인한 뒤 확인하세요.",
+    adoptPreviewCancel: "미리보기 취소",
+    adoptTargetAppend: "현재 문서 {{note}}(리비전 {{revision}})에 덧붙입니다.",
+    adoptTargetCreate: "“{{title}}” 제목의 제한된 새 문서를 만듭니다.",
+    adoptRecordingBinding: "녹음 {{recording}} · 리비전 {{revision}}.",
+    adoptAudienceHeading: "확인된 접근 범위",
+    adoptAudienceReaders:
+      "워크스페이스 소유자를 포함해 {{count}}명의 읽기 사용자가 대상 문서에 접근할 수 있습니다.",
+    adoptAudienceWorkspaceWarning:
+      "공유 설정에 따라 워크스페이스 소유자가 이 문서를 읽을 수 있습니다.",
+    adoptFlagRestricted: "제한된 문서",
+    adoptFlagPublicRead: "공개 링크 읽기 접근",
+    adoptFlagShareLinks: "공유 링크",
+    adoptFlagDirectShares: "직접 사용자 공유",
+    adoptFlagGrants: "명시적 권한 부여",
+    adoptFlagCollaborative: "공동 편집",
+    adoptYes: "예",
+    adoptNo: "아니요",
+    adoptWarningPublicRead: "경고: 공개 링크가 있는 사람은 누구나 이 문서를 읽을 수 있습니다.",
+    adoptWarningShareLinks: "경고: 공유 링크가 이 문서를 추가 읽기 사용자에게 노출할 수 있습니다.",
+    adoptWarningDirectShares:
+      "경고: 직접 사용자 공유가 이 문서를 추가 읽기 사용자에게 노출할 수 있습니다.",
+    adoptWarningGrants: "참고: 이 문서에 사용자 또는 그룹의 명시적 권한 부여가 적용되어 있습니다.",
+    adoptWarningNotRestricted:
+      "경고: 이 문서는 제한되어 있지 않아 워크스페이스 구성원이 읽을 수 있습니다.",
+    adoptWarningCollaborative: "경고: 공동 편집 문서에는 채택한 전사를 추가할 수 없습니다.",
+    adoptWarningBroad:
+      "대상 접근 범위가 넓거나 적용 중인 MCP 위임이 있어 채택이 안전하게 차단되며 아무것도 저장되지 않습니다.",
+    adoptMcpDelegationNote:
+      "적용 중인 MCP 위임(워크스페이스 또는 문서 범위)은 채택을 안전하게 차단합니다.",
+    adoptPreviewMarkdownHeading: "전사 미리보기(서버에서 Markdown을 이스케이프함)",
+    adoptRenderedLabel: "렌더링된 전사 SHA-256",
+    adoptDigestLabel: "제안 다이제스트",
+    adoptAudienceDigestLabel: "접근 범위 다이제스트",
+    adoptConfirmCheckbox:
+      "대상 연결, 접근 범위 공개, 제안 다이제스트 {{digest}}를 확인했으며 이 전사를 추가하는 데 동의합니다.",
+    adoptConfirmButton: "확인 및 전사 추가",
+    adoptPreviewFailed: "채택 미리보기를 불러오지 못했습니다. 아무것도 저장되지 않았습니다.",
+    adoptUnreadable: "채택 응답을 안전하게 읽을 수 없습니다. 추가 요청은 전송되지 않았습니다.",
+    adoptNetworkError: "네트워크 오류로 채택 요청이 중단되었습니다. 아무것도 전송되지 않았습니다.",
+    adoptSessionExpired:
+      "채택이 완료되기 전에 세션이 만료되었습니다. 다시 로그인하고 새 미리보기를 시작하세요.",
+    adoptDisabled404: "이 배포에서는 전사 채택이 비활성화되었거나 사용할 수 없습니다.",
+    adoptAccessDenied: "이 전사를 추가할 권한이 없습니다. 모든 채택 미리보기가 지워졌습니다.",
+    adoptConfirmationRequired: "전사를 추가하기 전에 명시적 확인이 필요합니다.",
+    adoptBlockedAudience:
+      "대상 접근 범위가 너무 넓거나 적용 중인 MCP 위임이 전사를 노출할 수 있어 채택이 안전하게 차단되었습니다. 아무것도 저장되지 않았습니다.",
+    adoptBlockedCollaboration:
+      "공동 편집 문서에는 전사를 추가할 수 없어 채택이 차단되었습니다. 아무것도 저장되지 않았습니다.",
+    adoptPolicyChanged:
+      "전사를 준비하는 동안 접근 권한이 변경되었습니다. 아무것도 저장되지 않았습니다. 문서를 새로고침하고 새 미리보기를 시작하세요.",
+    adoptStale:
+      "문서, 녹음, 접근 범위 또는 정책이 변경되어 미리보기가 오래되었습니다. 전사를 추가하기 전에 새 미리보기를 불러오고 다시 확인하세요.",
+    adoptExpired: "녹음 또는 전사 초안이 만료되었습니다. 초안을 삭제하거나 새로 녹음하세요.",
+    adoptNotReady: "전사가 아직 채택할 준비가 되지 않았습니다. 아무것도 저장되지 않았습니다.",
+    adoptCommitFailed:
+      "커밋에 실패해 전사를 저장하지 못했습니다. 변경된 내용은 없으며 다시 시도하기 전에 새 미리보기를 시작하세요.",
+    adoptUncertainHeading: "채택 결과 불확실",
+    adoptUncertainRecheck: "이 문서를 확인했습니다 — 미리보기 선택지를 다시 표시",
+    adoptStorageFailed:
+      "전사를 저장하기 전에 임시 저장소가 실패했습니다. 아무것도 저장되지 않았습니다.",
+    adoptRequestInvalid: "채택 요청이 올바르지 않습니다. 아무것도 저장되지 않았습니다.",
+    adoptConflict:
+      "변경된 녹음, 문서 또는 정책과 충돌하여 채택하지 못했습니다. 아무것도 저장되지 않았습니다. 새 미리보기를 시작하세요.",
+    adoptTitleInvalid: "슬래시나 대괄호 없이 1~180자의 제목을 입력하세요.",
     deleteNow: "지금 삭제",
     deleting: "삭제 중…",
     deleted: "임시 오디오와 녹음 초안을 삭제했습니다.",

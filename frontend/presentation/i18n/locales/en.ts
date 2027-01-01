@@ -987,11 +987,11 @@ export const en: TranslationResources = {
     labelsReload: "Reload labels",
     transcriptEmpty: "No speech was transcribed.",
     adoptHeading: "Add transcript to note",
-    appendToNote: "Append to note",
-    createNewNote: "Create new note",
+    appendToNote: "Append to current note",
+    createNewNote: "Create restricted note",
     adopting: "Adding transcript…",
     adoptedAppend: "Transcript appended to this note.",
-    adoptedCreate: "Transcript added as a new note.",
+    adoptedCreate: "Transcript added as a new restricted note.",
     adoptBlockedDraft: "Save or discard your current editor edits before adding the transcript.",
     adoptBlockedRevision:
       "This note changed since it was loaded. Reload before adding the transcript.",
@@ -1003,6 +1003,81 @@ export const en: TranslationResources = {
       "The adoption result could not be confirmed. Reload the note to check before trying again; no automatic retry was sent.",
     adoptBlockedScope: "The page changed before adoption completed.",
     adoptFailed: "Could not add the transcript to the note.",
+    adoptDescription:
+      "Preview a transcript adoption before anything is saved. Append adds the transcript to the current note; create makes a new restricted note readable only by you and workspace owners.",
+    adoptIntroStatus:
+      "Choose append or create to load a preview. Nothing is saved until you confirm.",
+    adoptNewNoteTitleLabel: "New restricted note title",
+    adoptNewNoteTitleHint: "1–180 characters, no slashes or brackets.",
+    adoptPreviewHeading: "Review transcript adoption",
+    adoptPreviewPending: "Loading adoption preview…",
+    adoptPreviewReadyStatus: "Preview loaded. Review the target and audience, then confirm.",
+    adoptPreviewCancel: "Cancel preview",
+    adoptTargetAppend: "Append to current note {{note}} at revision {{revision}}.",
+    adoptTargetCreate: "Create a new restricted note titled “{{title}}”.",
+    adoptRecordingBinding: "Recording {{recording}} at revision {{revision}}.",
+    adoptAudienceHeading: "Confirmed audience",
+    adoptAudienceReaders:
+      "{{count}} readers can access the target note, including workspace owners.",
+    adoptAudienceWorkspaceWarning:
+      "Workspace owners may be able to read this note depending on its sharing settings.",
+    adoptFlagRestricted: "Restricted note",
+    adoptFlagPublicRead: "Public link read access",
+    adoptFlagShareLinks: "Share links",
+    adoptFlagDirectShares: "Direct user shares",
+    adoptFlagGrants: "Explicit grants",
+    adoptFlagCollaborative: "Collaborative editing",
+    adoptYes: "Yes",
+    adoptNo: "No",
+    adoptWarningPublicRead: "Warning: anyone with a public link can read this note.",
+    adoptWarningShareLinks: "Warning: share links can expose this note to additional readers.",
+    adoptWarningDirectShares:
+      "Warning: direct user shares can expose this note to additional readers.",
+    adoptWarningGrants: "Note: explicit user or group grants apply to this note.",
+    adoptWarningNotRestricted:
+      "Warning: this note is not restricted; workspace members may be able to read it.",
+    adoptWarningCollaborative: "Warning: collaborative notes cannot receive adopted transcripts.",
+    adoptWarningBroad:
+      "This target has a broad audience or effective MCP delegation. Adoption fails closed and nothing will be saved.",
+    adoptMcpDelegationNote:
+      "Effective MCP delegations (workspace or note-scoped) block adoption fail-closed.",
+    adoptPreviewMarkdownHeading: "Transcript preview (Markdown is escaped on the server)",
+    adoptRenderedLabel: "Rendered transcript SHA-256",
+    adoptDigestLabel: "Proposal digest",
+    adoptAudienceDigestLabel: "Audience digest",
+    adoptConfirmCheckbox:
+      "I reviewed the target binding, audience disclosure, and proposal digest {{digest}}, and I confirm adding this transcript.",
+    adoptConfirmButton: "Confirm and add transcript",
+    adoptPreviewFailed: "Could not load the adoption preview. Nothing was saved.",
+    adoptUnreadable: "The adoption response could not be read safely. Nothing further was sent.",
+    adoptNetworkError: "A network error interrupted the adoption request. Nothing was sent.",
+    adoptSessionExpired:
+      "Your session expired before adoption completed. Sign in again and start a fresh preview.",
+    adoptDisabled404: "Transcript adoption is disabled or unavailable in this deployment.",
+    adoptAccessDenied:
+      "You do not have permission to add this transcript. Any adoption preview was cleared.",
+    adoptConfirmationRequired: "Explicit confirmation is required before adding the transcript.",
+    adoptBlockedAudience:
+      "Adoption is blocked fail-closed because the target audience is too broad or an effective MCP delegation would expose the transcript. Nothing was saved.",
+    adoptBlockedCollaboration:
+      "Adoption is blocked because collaborative notes cannot receive transcripts. Nothing was saved.",
+    adoptPolicyChanged:
+      "Access changed while preparing this transcript. Nothing was saved; refresh the note and start a fresh preview.",
+    adoptStale:
+      "This preview is stale because the note, recording, audience, or policy changed. Start a fresh preview and confirm again before adding the transcript.",
+    adoptExpired:
+      "This recording or transcript draft has expired. Delete the draft or start a new recording.",
+    adoptNotReady: "The transcript is not ready for adoption. Nothing was saved.",
+    adoptCommitFailed:
+      "The transcript was not saved because the commit failed. Nothing changed; start a fresh preview before retrying.",
+    adoptUncertainHeading: "Adoption result uncertain",
+    adoptUncertainRecheck: "I checked this note — show preview options again",
+    adoptStorageFailed:
+      "Temporary storage failed before the transcript could be saved. Nothing was saved.",
+    adoptRequestInvalid: "The adoption request was invalid. Nothing was saved.",
+    adoptConflict:
+      "The adoption conflicted with a changed recording, note, or policy. Nothing was saved; start a fresh preview.",
+    adoptTitleInvalid: "Enter a title of 1–180 characters without slashes or brackets.",
     deleteNow: "Delete now",
     deleting: "Deleting…",
     deleted: "Staged audio and recording draft deleted.",

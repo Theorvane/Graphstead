@@ -1,5 +1,11 @@
 import type { WikiClient, ClientOptions, SessionBindings } from "../../contracts/wiki";
-import { isSavedSearch, isSavedSearchDelete, isSavedSearchList } from "../../contracts/wiki.ts";
+import {
+  isMeetingAdoptionCommitResult,
+  isMeetingAdoptionPreview,
+  isSavedSearch,
+  isSavedSearchDelete,
+  isSavedSearchList,
+} from "../../contracts/wiki.ts";
 import { AgentRunStreamError, readAgentRun } from "./agent-run-stream.ts";
 
 export class ApiError extends Error {
@@ -14,6 +20,10 @@ export class ApiError extends Error {
 const savedSearchUnreadableCode = "saved_search_response_unreadable";
 function unreadableSavedSearch() {
   return new ApiError("Saved search response unreadable", 502, savedSearchUnreadableCode);
+}
+const meetingAdoptionUnreadableCode = "meeting_adoption_response_unreadable";
+function unreadableMeetingAdoption() {
+  return new ApiError("Meeting adoption response unreadable", 502, meetingAdoptionUnreadableCode);
 }
 function validSavedSearchPayload(path: string, method: string, payload: unknown) {
   const suffix = path.slice("/saved-searches".length);
@@ -127,6 +137,25 @@ export function createHttpClient({
       return payload as never;
     }
     if (response.status === 204 || response.status === 205) return undefined;
+    const method = (init.method || "GET").toUpperCase();
+    const meetingAdoptionPreview =
+      method === "POST" && /^\/meetings\/[^/]+\/adopt\/preview$/.test(path);
+    const meetingAdoptionCommit = method === "POST" && /^\/meetings\/[^/]+\/adopt$/.test(path);
+    if (meetingAdoptionPreview || meetingAdoptionCommit) {
+      let payload: unknown;
+      try {
+        payload = await response.json();
+      } catch {
+        throw unreadableMeetingAdoption();
+      }
+      if (meetingAdoptionPreview && !isMeetingAdoptionPreview(payload)) {
+        throw unreadableMeetingAdoption();
+      }
+      if (meetingAdoptionCommit && !isMeetingAdoptionCommitResult(payload)) {
+        throw unreadableMeetingAdoption();
+      }
+      return payload as never;
+    }
     // Meeting mutations may have committed even
     // when a 2xx receipt is truncated. Let callers handle uncertainty.
     const meetingPath =

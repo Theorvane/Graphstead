@@ -183,6 +183,15 @@ function createHarness(options = {}) {
     labelError: null,
     noteGate: null,
     nextNoteGetError: null,
+    mcpDelegation: Boolean(options.mcpDelegation),
+    adoptionAudienceSalt: "",
+    adoptionPreviewGate: null,
+    adoptionCommitGate: null,
+    adoptionPreviewError: null,
+    adoptionCommitError: null,
+    adoptionPreviewTruncated: false,
+    adoptionCommitTruncated: false,
+    adoptionPreviewOverride: options.adoptionPreviewOverride || null,
     recordings: new Map(),
     nextMeetingId: 1,
     nextNoteId: 100,
@@ -198,6 +207,8 @@ function createHarness(options = {}) {
       finalize: [],
       transcribe: [],
       labels: [],
+      adoptionPreview: [],
+      adoptionCommit: [],
       deleteAudio: [],
       deleteMeeting: [],
       noteGet: [],
@@ -262,6 +273,117 @@ function meetingStatus(rec) {
           }
         : null,
   };
+}
+
+function adoptionMarkdown(rec, lineEnding) {
+  const labels = rec.transcript?.speaker_labels || {};
+  const segments = rec.transcript?.segments || [];
+  return segments
+    .map((segment) => {
+      const total = Math.max(0, Math.floor(segment.start_ms / 1000));
+      const hours = String(Math.floor(total / 3600)).padStart(2, "0");
+      const minutes = String(Math.floor(total / 60) % 60).padStart(2, "0");
+      const seconds = String(total % 60).padStart(2, "0");
+      const label =
+        labels[segment.speaker_id] || `Speaker ${Number(segment.speaker_id) + 1}`;
+      return `\\[${hours}:${minutes}:${seconds}\\] **${label}** ${segment.text}`;
+    })
+    .join(lineEnding);
+}
+
+function adoptionPlan(h, rec, body, wid) {
+  const failure = (status, detail) => ({ error: { status, detail } });
+  if (!rec || rec.workspace_id !== wid) {
+    return failure(404, "Meeting not found or outside permitted scope");
+  }
+  if (!h.noteWrite.get(rec.note_id)) return failure(403, "adoption_access_denied");
+  if (rec.state !== "ready") return failure(409, "meeting_not_ready");
+  if (h.collaborative.has(rec.note_id)) return failure(409, "collaboration_required");
+  let target = null;
+  if (body.mode === "append") {
+    target = h.notes.get(body.target_note_id);
+    if (!target || !h.noteWrite.get(body.target_note_id)) {
+      return failure(403, "adoption_access_denied");
+    }
+    if (h.collaborative.has(body.target_note_id)) return failure(409, "collaborative_target");
+  }
+  if (body.expected_recording_revision !== rec.revision) {
+    return failure(409, "meeting_revision_conflict");
+  }
+  if (body.mode === "append" && body.expected_note_revision !== target.rev) {
+    return failure(409, "meeting_revision_conflict");
+  }
+  const noteLinks = h.noteLinks || [];
+  const workspaceLinks = h.workspaceLinks || [];
+  const shares = h.noteShares || [];
+  const hasShareLinks = noteLinks.length > 0 || workspaceLinks.length > 0;
+  const publicRead = [...noteLinks, ...workspaceLinks].some(
+    (link) => link.access_mode === "public_read",
+  );
+  const hasDirectShares = shares.length > 0;
+  const broad =
+    Boolean(h.mcpDelegation) || hasShareLinks || publicRead || hasDirectShares;
+  if (broad) return failure(409, "audience_too_broad");
+  const lineEnding =
+    body.mode === "append" && target.body.includes("\r\n") ? "\r\n" : "\n";
+  const markdown = adoptionMarkdown(rec, lineEnding);
+  const title = body.mode === "append" ? target.title : body.title.trim();
+  const targetReaders = 2 + shares.length;
+  const rendered_sha256 = sha256(markdown);
+  const audienceSnapshot = {
+    schema: "meeting-adoption-audience-v1",
+    workspace_id: wid,
+    mode: body.mode,
+    target_note_id: body.mode === "append" ? body.target_note_id : null,
+    restricted: true,
+    readers: targetReaders,
+    public_read: publicRead,
+    has_share_links: hasShareLinks,
+    has_direct_shares: hasDirectShares,
+    has_grants: true,
+    collaborative: false,
+    salt: h.adoptionAudienceSalt,
+  };
+  const audience_digest = sha256(JSON.stringify(audienceSnapshot));
+  const proposal_digest = sha256(
+    JSON.stringify({
+      schema: "meeting-adoption-v1",
+      workspace_id: wid,
+      recording_id: rec.id,
+      recording_revision: rec.revision,
+      mode: body.mode,
+      target_note_id: body.mode === "append" ? body.target_note_id : null,
+      expected_note_revision:
+        body.mode === "append" ? body.expected_note_revision : null,
+      title,
+      rendered_sha256,
+      audience_digest,
+      salt: h.adoptionAudienceSalt,
+    }),
+  );
+  const payload = {
+    mode: body.mode,
+    workspace_id: wid,
+    recording_id: rec.id,
+    recording_revision: rec.revision,
+    target_note_id: body.mode === "append" ? body.target_note_id : null,
+    expected_note_revision:
+      body.mode === "append" ? body.expected_note_revision : null,
+    title,
+    markdown,
+    rendered_sha256,
+    audience_digest,
+    proposal_digest,
+    target_readers: targetReaders,
+    public_read: publicRead,
+    restricted: true,
+    has_share_links: hasShareLinks,
+    has_direct_shares: hasDirectShares,
+    has_grants: true,
+    collaborative: false,
+    ...(h.adoptionPreviewOverride || {}),
+  };
+  return { payload, target };
 }
 
 function currentWorkspace(req, h) {
@@ -422,6 +544,9 @@ async function attachRoutes(page, h) {
       return json(200, { opt_out: false, deployment_enabled: false, scope: "editors_only" });
     }
     if (api === "/databases") return json(200, []);
+    if (api === "/collections" && method === "GET") {
+      return json(200, { collections: [], has_more: false, next_offset: null });
+    }
     if (api === "/status") {
       return json(200, {
         total: 2,
@@ -923,6 +1048,197 @@ print(_media_duration_ms("webm", iter([data]), len(data)))
       });
     }
 
+    const adoptPreviewMatch = api.match(/^\/meetings\/([^/]+)\/adopt\/preview$/);
+    if (adoptPreviewMatch && method === "POST") {
+      const id = decodeURIComponent(adoptPreviewMatch[1]);
+      const body = req.postDataJSON();
+      h.requests.adoptionPreview.push({ id, body, headers, wid });
+      if (h.adoptionPreviewGate) {
+        const gate = h.adoptionPreviewGate;
+        h.adoptionPreviewGate = null;
+        gate.arrived = true;
+        await gate.promise;
+      }
+      if (h.adoptionPreviewError) {
+        const failure = h.adoptionPreviewError;
+        h.adoptionPreviewError = null;
+        return json(failure.status, { detail: failure.detail });
+      }
+      if (h.preflightMode === "404") return json(404, { detail: "meetings_disabled" });
+      const rec = h.recordings.get(id);
+      if (!rec || rec.workspace_id !== wid) {
+        return json(404, { detail: "Meeting not found or outside permitted scope" });
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return json(400, { detail: "meeting_request_invalid" });
+      }
+      const allowed =
+        body.mode === "append"
+          ? ["mode", "target_note_id", "expected_note_revision", "expected_recording_revision"]
+          : body.mode === "create"
+            ? ["mode", "title", "expected_recording_revision"]
+            : null;
+      if (
+        !allowed ||
+        Object.keys(body).length !== allowed.length ||
+        Object.keys(body).some((key) => !allowed.includes(key)) ||
+        typeof body.expected_recording_revision !== "number" ||
+        !Number.isInteger(body.expected_recording_revision) ||
+        body.expected_recording_revision < 1 ||
+        (body.mode === "append" &&
+          (typeof body.target_note_id !== "string" ||
+            !body.target_note_id ||
+            typeof body.expected_note_revision !== "number" ||
+            !Number.isInteger(body.expected_note_revision) ||
+            body.expected_note_revision < 1)) ||
+        (body.mode === "create" &&
+          (typeof body.title !== "string" ||
+            !body.title.trim() ||
+            body.title.trim().length > 180 ||
+            body.title.trim().startsWith(".") ||
+            /[/\\]|\[\[|\]\]/.test(body.title)))
+      ) {
+        return json(400, { detail: "meeting_request_invalid" });
+      }
+      const plan = adoptionPlan(h, rec, body, wid);
+      if (plan.error) return json(plan.error.status, { detail: plan.error.detail });
+      if (h.adoptionPreviewTruncated) {
+        h.adoptionPreviewTruncated = false;
+        return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+      }
+      return json(200, plan.payload);
+    }
+
+    const adoptCommitMatch = api.match(/^\/meetings\/([^/]+)\/adopt$/);
+    if (adoptCommitMatch && method === "POST") {
+      const id = decodeURIComponent(adoptCommitMatch[1]);
+      const body = req.postDataJSON();
+      h.requests.adoptionCommit.push({ id, body, headers, wid });
+      if (h.adoptionCommitGate) {
+        const gate = h.adoptionCommitGate;
+        h.adoptionCommitGate = null;
+        gate.arrived = true;
+        await gate.promise;
+      }
+      if (h.adoptionCommitError) {
+        const failure = h.adoptionCommitError;
+        h.adoptionCommitError = null;
+        return json(failure.status, { detail: failure.detail });
+      }
+      if (h.preflightMode === "404") return json(404, { detail: "meetings_disabled" });
+      const rec = h.recordings.get(id);
+      if (!rec || rec.workspace_id !== wid) {
+        return json(404, { detail: "Meeting not found or outside permitted scope" });
+      }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return json(400, { detail: "meeting_request_invalid" });
+      }
+      const allowed =
+        body.mode === "append"
+          ? [
+              "mode",
+              "target_note_id",
+              "expected_note_revision",
+              "expected_recording_revision",
+              "proposal_digest",
+              "human_confirmed",
+            ]
+          : body.mode === "create"
+            ? [
+                "mode",
+                "title",
+                "expected_recording_revision",
+                "proposal_digest",
+                "human_confirmed",
+              ]
+            : null;
+      if (
+        !allowed ||
+        Object.keys(body).length !== allowed.length ||
+        Object.keys(body).some((key) => !allowed.includes(key)) ||
+        typeof body.proposal_digest !== "string" ||
+        !/^[0-9a-f]{64}$/.test(body.proposal_digest) ||
+        typeof body.expected_recording_revision !== "number" ||
+        !Number.isInteger(body.expected_recording_revision) ||
+        body.expected_recording_revision < 1 ||
+        (body.mode === "append" &&
+          (typeof body.target_note_id !== "string" ||
+            !body.target_note_id ||
+            typeof body.expected_note_revision !== "number" ||
+            !Number.isInteger(body.expected_note_revision) ||
+            body.expected_note_revision < 1)) ||
+        (body.mode === "create" &&
+          (typeof body.title !== "string" ||
+            !body.title.trim() ||
+            body.title.trim().length > 180 ||
+            body.title.trim().startsWith(".") ||
+            /[/\\]|\[\[|\]\]/.test(body.title)))
+      ) {
+        return json(400, { detail: "meeting_request_invalid" });
+      }
+      if (!("human_confirmed" in body) || body.human_confirmed === false) {
+        return json(403, { detail: "adoption_confirmation_required" });
+      }
+      if (body.human_confirmed !== true) {
+        return json(400, { detail: "meeting_request_invalid" });
+      }
+      const previewBody = { ...body };
+      delete previewBody.proposal_digest;
+      delete previewBody.human_confirmed;
+      const plan = adoptionPlan(h, rec, previewBody, wid);
+      if (plan.error) return json(plan.error.status, { detail: plan.error.detail });
+      if (plan.payload.proposal_digest !== body.proposal_digest) {
+        return json(409, { detail: "adoption_precondition_stale" });
+      }
+      const result = {
+        ok: true,
+        mode: plan.payload.mode,
+        workspace_id: wid,
+        recording_id: rec.id,
+        recording_revision: rec.revision + 1,
+        note_id: "",
+        revision: 1,
+        title: plan.payload.title,
+        rendered_sha256: plan.payload.rendered_sha256,
+        proposal_digest: plan.payload.proposal_digest,
+      };
+      rec.revision += 1;
+      if (plan.payload.mode === "append") {
+        const target = plan.target;
+        const lineEnding = target.body.includes("\r\n") ? "\r\n" : "\n";
+        const separator = target.body.endsWith(lineEnding + lineEnding)
+          ? ""
+          : target.body.endsWith(lineEnding)
+            ? lineEnding
+            : lineEnding + lineEnding;
+        target.body = target.body + separator + plan.payload.markdown;
+        target.rev += 1;
+        target.updated = new Date().toISOString();
+        result.note_id = target.id;
+        result.revision = target.rev;
+      } else {
+        const newId = `new-note-${h.nextNoteId++}`;
+        h.notes.set(newId, {
+          id: newId,
+          workspace_id: wid,
+          title: plan.payload.title,
+          body: plan.payload.markdown,
+          rev: 1,
+          indexed: 1,
+          updated: new Date().toISOString(),
+          parent_id: null,
+          restricted: true,
+        });
+        result.note_id = newId;
+        result.revision = 1;
+      }
+      if (h.adoptionCommitTruncated) {
+        h.adoptionCommitTruncated = false;
+        return route.fulfill({ status: 200, contentType: "application/json", body: "{" });
+      }
+      return json(200, result);
+    }
+
     const audioDeleteMatch = api.match(/^\/meetings\/([^/]+)\/audio$/);
     if (audioDeleteMatch && method === "DELETE") {
       const id = decodeURIComponent(audioDeleteMatch[1]);
@@ -1029,7 +1345,7 @@ print(_media_duration_ms("webm", iter([data]), len(data)))
     }
 
     const noteSubMatch = api.match(
-      /^\/notes\/([^/]+)\/(permissions|shares|share-links|versions|annotations)$/,
+      /^\/notes\/([^/]+)\/(permissions|shares|share-links|versions|annotations|properties)$/,
     );
     if (noteSubMatch && method === "GET") {
       const noteId = decodeURIComponent(noteSubMatch[1]);
@@ -1066,6 +1382,16 @@ print(_media_duration_ms("webm", iter([data]), len(data)))
           items: [],
           next_before_rev: null,
           collaborative: h.collaborative.has(noteId),
+        });
+      }
+      if (suffix === "properties") {
+        if (!note) return json(404, { detail: "Note not found" });
+        return json(200, {
+          note_id: noteId,
+          properties_rev: 0,
+          properties: {},
+          definitions: [],
+          collections: [],
         });
       }
       return json(200, {
@@ -1558,12 +1884,15 @@ async function runMainCombo(browser, { width, height, theme, lang }) {
     assert.equal(patch.body.labels["0"], lang === "ko" ? "민지" : "Minji");
     assert.equal(patch.body.labels["1"], "Speaker 2");
 
-    assert.equal(await sealedPanel.locator("[data-meeting-adopt-append]").isDisabled(), true);
-    assert.equal(await sealedPanel.locator("[data-meeting-adopt-create]").isDisabled(), true);
-    assert.equal(
-      normalizeText(await sealedPanel.locator("[data-meeting-adopt-status]").innerText()),
-      normalizeText(T.meeting.adoptBlockedEligibility),
+    assert.equal(await sealedPanel.locator("[data-meeting-adopt-append]").isDisabled(), false);
+    assert.equal(await sealedPanel.locator("[data-meeting-adopt-create]").isDisabled(), false);
+    assert.ok(
+      normalizeText(await sealedPanel.locator("[data-meeting-adopt-status]").innerText()).includes(
+        normalizeText(T.meeting.adoptIntroStatus),
+      ),
     );
+    assert.equal(h.requests.adoptionPreview.length, 0);
+    assert.equal(h.requests.adoptionCommit.length, 0);
     assert.equal(h.requests.notePut.length + h.requests.notePost.length, 0);
 
     const deleteAudioCount = h.requests.deleteAudio.length;
@@ -2666,8 +2995,10 @@ async function runLabelsConflictAndXss(browser) {
     assert.equal(h.requests.labels.length, 2);
     assert.equal(h.requests.labels[1].body.revision, firstRevision + 1);
     assert.equal(h.requests.labels[1].body.labels["0"], "Minji");
-    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), true);
+    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), false);
     assert.equal(h.requests.notePut.length, 0);
+    assert.equal(h.requests.adoptionPreview.length, 0);
+    assert.equal(h.requests.adoptionCommit.length, 0);
     assert.equal(await preview.locator("img, script, a").count(), 0);
     assert.equal(await page.evaluate(() => window.__xss), 0);
     assert.deepEqual(nonResourceErrors(errors), []);
@@ -2680,160 +3011,804 @@ async function runLabelsConflictAndXss(browser) {
   }
 }
 
-async function runAdoptionScenario(browser, config) {
-  const T = LOCALES.en;
-  const h = createHarness({ meetingReady: true, ...(config.harness || {}) });
+async function openAdoptionPage(browser, options = {}) {
+  const lang = options.lang || "en";
+  const T = LOCALES[lang];
+  const h = createHarness({ meetingReady: true, ...(options.harness || {}) });
   const { page, context, errors } = await openPage(browser, {
-    width: 1440,
-    height: 900,
-    theme: "light",
-    lang: "en",
+    width: options.width || 1440,
+    height: options.height || 900,
+    theme: options.theme || "light",
+    lang,
     harness: h,
   });
+  await openNoteUrl(page, h, NOTE_A);
+  const panel = await completeFlowToReady(page, h, T, { size: 512 });
+  return { T, h, page, context, errors, panel };
+}
+
+async function runAdoptionCase(browser, name, options, run) {
+  const opened = await openAdoptionPage(browser, options);
   try {
-    await openNoteUrl(page, h, NOTE_A);
-    const panel = await completeFlowToReady(page, h, T, { size: 512 });
-    if (config.setup) await config.setup({ page, h, panel, T });
-    const beforeNoteBody = h.notes.get(NOTE_A).body;
-    const beforePutCount = h.requests.notePut.length;
-    const beforePostCount = h.requests.notePost.length;
-    for (const mode of ["append", "create"]) {
-      const button = panel.locator(`[data-meeting-adopt-${mode}]`);
-      assert.equal(await button.isDisabled(), true);
-      await button.evaluate((node) => node.click());
-    }
-    assert.equal(
-      normalizeText(await panel.locator("[data-meeting-adopt-status]").innerText()),
-      normalizeText(T.meeting.adoptBlockedEligibility),
-    );
-    assert.equal(h.requests.notePut.length, beforePutCount);
-    assert.equal(h.requests.notePost.length, beforePostCount);
-    assert.equal(h.notes.get(NOTE_A).body, beforeNoteBody);
-    if (config.after) await config.after({ page, h, panel, T, beforePutCount, beforePostCount });
-    assert.deepEqual(nonResourceErrors(errors), []);
-    console.log("PASS", config.name);
+    await run(opened);
+    assert.deepEqual(nonResourceErrors(opened.errors), []);
+    console.log("PASS", name);
   } catch (error) {
-    console.error("FAIL", config.name, errors.slice(0, 5), error.stack);
+    console.error("FAIL", name, opened.errors.slice(0, 5), error.stack);
     throw error;
   } finally {
-    await context.close();
+    await opened.context.close();
   }
 }
 
-async function runAdoptionGuards(browser) {
-  const T = LOCALES.en;
-  await runAdoptionScenario(browser, {
-    name: "adopt-dirty",
-    setup: async ({ page, T }) => {
-      await toggleSource(page, T, true);
-      const area = page.locator("#m3-source");
-      const current = await area.inputValue();
-      await area.fill(`${current}\nLocal unsaved edit`);
+async function waitForAdoptionPreview(page, panel) {
+  await panel
+    .locator('.meeting-adopt-sheet[data-meeting-adopt-sheet-state="ready"]')
+    .waitFor();
+  const sheet = panel.locator(".meeting-adopt-sheet");
+  const digest = await sheet
+    .locator("[data-meeting-adopt-digest]")
+    .getAttribute("data-meeting-adopt-digest");
+  const audienceDigest = await sheet
+    .locator("[data-meeting-adopt-audience]")
+    .getAttribute("data-meeting-adopt-audience-digest");
+  assert.match(digest || "", /^[0-9a-f]{64}$/);
+  assert.match(audienceDigest || "", /^[0-9a-f]{64}$/);
+  return { sheet, digest, audienceDigest };
+}
+
+async function runAdoptionAppendSuccess(browser) {
+  await runAdoptionCase(browser, "adopt-append-success", {}, async ({ T, h, page, panel }) => {
+    const rec = [...h.recordings.values()][0];
+    const recordingRevision = rec.revision;
+    const note = h.notes.get(NOTE_A);
+    const noteRev = note.rev;
+    const beforeBody = note.body;
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const { sheet, digest, audienceDigest } = await waitForAdoptionPreview(page, panel);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    const previewReq = h.requests.adoptionPreview[0];
+    assert.deepEqual(Object.keys(previewReq.body).sort(), [
+      "expected_note_revision",
+      "expected_recording_revision",
+      "mode",
+      "target_note_id",
+    ]);
+    assert.deepEqual(previewReq.body, {
+      mode: "append",
+      target_note_id: NOTE_A,
+      expected_note_revision: noteRev,
+      expected_recording_revision: recordingRevision,
+    });
+    assert.equal(Object.hasOwn(previewReq.body, "title"), false);
+    assert.equal(previewReq.headers["x-csrf"], "synthetic-csrf");
+    assert.match(previewReq.headers["content-type"], /^application\/json/);
+    assert.equal(h.requests.adoptionCommit.length, 0);
+    const sheetText = normalizeText(await sheet.innerText());
+    assert.ok(sheetText.includes(digest));
+    assert.ok(sheetText.includes(audienceDigest));
+    assert.ok(
+      sheetText.includes(
+        normalizeText(
+          T.meeting.adoptTargetAppend
+            .replace("{{note}}", NOTE_A)
+            .replace("{{revision}}", String(noteRev)),
+        ),
+      ),
+    );
+    assert.ok(
+      sheetText.includes(
+        normalizeText(
+          T.meeting.adoptRecordingBinding
+            .replace("{{recording}}", rec.id)
+            .replace("{{revision}}", String(recordingRevision)),
+        ),
+      ),
+    );
+    assert.ok(sheetText.includes(normalizeText(T.meeting.adoptAudienceHeading)));
+    assert.ok(
+      sheetText.includes(
+        normalizeText(T.meeting.adoptAudienceReaders.replace("{{count}}", "2")),
+      ),
+    );
+    assert.ok(sheetText.includes(normalizeText(T.meeting.adoptAudienceWorkspaceWarning)));
+    assert.ok(sheetText.includes(normalizeText(T.meeting.adoptMcpDelegationNote)));
+    assert.ok(sheetText.includes(normalizeText(T.meeting.adoptWarningGrants)));
+    assert.ok(sheetText.includes("회의 시작하겠습니다."));
+    assert.equal(
+      await sheet.locator('[data-meeting-adopt-warning="has_grants"]').count(),
+      1,
+    );
+    const audience = sheet.locator("[data-meeting-adopt-audience]");
+    assert.equal(await audience.getAttribute("data-meeting-adopt-target-readers"), "2");
+    assert.equal(await audience.getAttribute("data-meeting-adopt-restricted"), "true");
+    assert.equal(await audience.getAttribute("data-meeting-adopt-public-read"), "false");
+    assert.equal(await audience.getAttribute("data-meeting-adopt-share-links"), "false");
+    assert.equal(await audience.getAttribute("data-meeting-adopt-direct-shares"), "false");
+    assert.equal(await audience.getAttribute("data-meeting-adopt-collaborative"), "false");
+    const checkbox = sheet.locator("[data-meeting-adopt-confirm-checkbox]");
+    const confirm = sheet.locator("[data-meeting-adopt-confirm]");
+    assert.equal(await checkbox.isChecked(), false);
+    assert.equal(await confirm.isDisabled(), true);
+    await checkbox.check();
+    assert.equal(await confirm.isDisabled(), false);
+    const commitPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/adopt") && res.request().method() === "POST",
+    );
+    await confirm.click();
+    assert.equal((await commitPromise).status(), 200);
+    await panel
+      .locator("[data-meeting-adopt-status]")
+      .filter({ hasText: T.meeting.adoptedAppend })
+      .waitFor();
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    const commitReq = h.requests.adoptionCommit[0];
+    assert.deepEqual(Object.keys(commitReq.body).sort(), [
+      "expected_note_revision",
+      "expected_recording_revision",
+      "human_confirmed",
+      "mode",
+      "proposal_digest",
+      "target_note_id",
+    ]);
+    assert.deepEqual(commitReq.body, {
+      mode: "append",
+      target_note_id: NOTE_A,
+      expected_note_revision: noteRev,
+      expected_recording_revision: recordingRevision,
+      proposal_digest: digest,
+      human_confirmed: true,
+    });
+    assert.equal(Object.hasOwn(commitReq.body, "title"), false);
+    assert.equal(commitReq.headers["x-csrf"], "synthetic-csrf");
+    assert.equal(await panel.locator(".meeting-adopt-sheet").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-confirm-checkbox]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), true);
+    assert.equal(await panel.locator("[data-meeting-adopt-create]").isDisabled(), true);
+    assert.equal(h.notes.get(NOTE_A).rev, noteRev + 1);
+    assert.ok(h.notes.get(NOTE_A).body.startsWith(beforeBody));
+    assert.ok(h.notes.get(NOTE_A).body.includes("회의 시작하겠습니다."));
+    assert.equal(h.requests.notePut.length + h.requests.notePost.length, 0);
+    await assertNoOverflow(page, "adopt-append-success");
+  });
+}
+
+async function runAdoptionCreateSuccess(browser) {
+  await runAdoptionCase(browser, "adopt-create-success", {}, async ({ T, h, page, panel }) => {
+    const rec = [...h.recordings.values()][0];
+    const recordingRevision = rec.revision;
+    const titleInput = panel.locator("[data-meeting-adopt-title]");
+    assert.equal(await titleInput.inputValue(), T.meeting.newNoteTitle);
+    await titleInput.fill("Bad/Title");
+    await panel.locator("[data-meeting-adopt-create]").click();
+    await panel.locator('[data-meeting-adopt-error="true"]').waitFor();
+    assert.ok(
+      normalizeText(await panel.locator('[data-meeting-adopt-error="true"]').innerText()).includes(
+        normalizeText(T.meeting.adoptTitleInvalid),
+      ),
+    );
+    assert.equal(h.requests.adoptionPreview.length, 0);
+    await titleInput.fill("Synthetic minutes");
+    await panel.locator("[data-meeting-adopt-create]").click();
+    const { sheet, digest, audienceDigest } = await waitForAdoptionPreview(page, panel);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    const previewReq = h.requests.adoptionPreview[0];
+    assert.deepEqual(Object.keys(previewReq.body).sort(), [
+      "expected_recording_revision",
+      "mode",
+      "title",
+    ]);
+    assert.deepEqual(previewReq.body, {
+      mode: "create",
+      title: "Synthetic minutes",
+      expected_recording_revision: recordingRevision,
+    });
+    assert.equal(Object.hasOwn(previewReq.body, "target_note_id"), false);
+    assert.equal(Object.hasOwn(previewReq.body, "expected_note_revision"), false);
+    assert.equal(previewReq.headers["x-csrf"], "synthetic-csrf");
+    const sheetText = normalizeText(await sheet.innerText());
+    assert.ok(sheetText.includes(digest));
+    assert.ok(sheetText.includes(audienceDigest));
+    assert.ok(
+      sheetText.includes(
+        normalizeText(T.meeting.adoptTargetCreate.replace("{{title}}", "Synthetic minutes")),
+      ),
+    );
+    assert.ok(sheetText.includes(normalizeText(T.meeting.adoptAudienceWorkspaceWarning)));
+    assert.ok(sheetText.includes(normalizeText(T.meeting.adoptMcpDelegationNote)));
+    assert.equal(await sheet.locator("[data-meeting-adopt-markdown]").getAttribute("data-meeting-adopt-markdown"), "true");
+    assert.ok(sheetText.includes("회의 시작하겠습니다."));
+    assert.equal(h.requests.adoptionCommit.length, 0);
+    const checkbox = sheet.locator("[data-meeting-adopt-confirm-checkbox]");
+    const confirm = sheet.locator("[data-meeting-adopt-confirm]");
+    assert.equal(await confirm.isDisabled(), true);
+    await checkbox.check();
+    assert.equal(await confirm.isDisabled(), false);
+    const commitPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/adopt") && res.request().method() === "POST",
+    );
+    await confirm.click();
+    assert.equal((await commitPromise).status(), 200);
+    await panel
+      .locator("[data-meeting-adopt-status]")
+      .filter({ hasText: T.meeting.adoptedCreate })
+      .waitFor();
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    const commitReq = h.requests.adoptionCommit[0];
+    assert.deepEqual(Object.keys(commitReq.body).sort(), [
+      "expected_recording_revision",
+      "human_confirmed",
+      "mode",
+      "proposal_digest",
+      "title",
+    ]);
+    assert.deepEqual(commitReq.body, {
+      mode: "create",
+      title: "Synthetic minutes",
+      expected_recording_revision: recordingRevision,
+      proposal_digest: digest,
+      human_confirmed: true,
+    });
+    assert.equal(Object.hasOwn(commitReq.body, "target_note_id"), false);
+    assert.equal(Object.hasOwn(commitReq.body, "expected_note_revision"), false);
+    assert.equal(commitReq.headers["x-csrf"], "synthetic-csrf");
+    assert.equal(await panel.locator(".meeting-adopt-sheet").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    const created = [...h.notes.values()].find((note) => note.title === "Synthetic minutes");
+    assert.ok(created);
+    assert.equal(created.rev, 1);
+    assert.equal(created.restricted, true);
+    assert.ok(created.body.includes("회의 시작하겠습니다."));
+    assert.equal(h.requests.notePut.length + h.requests.notePost.length, 0);
+    await assertNoOverflow(page, "adopt-create-success");
+  });
+}
+
+async function runAdoptionAudienceWarnings(browser) {
+  await runAdoptionCase(
+    browser,
+    "adopt-audience-warnings",
+    {
+      harness: {
+        adoptionPreviewOverride: {
+          public_read: true,
+          has_share_links: true,
+          has_direct_shares: true,
+          restricted: false,
+          target_readers: 6,
+        },
+      },
+    },
+    async ({ T, h, page, panel }) => {
+      await panel.locator("[data-meeting-adopt-append]").click();
+      const { sheet } = await waitForAdoptionPreview(page, panel);
+      const text = normalizeText(await sheet.innerText());
+      for (const warning of [
+        T.meeting.adoptWarningPublicRead,
+        T.meeting.adoptWarningShareLinks,
+        T.meeting.adoptWarningDirectShares,
+        T.meeting.adoptWarningGrants,
+        T.meeting.adoptWarningNotRestricted,
+        T.meeting.adoptWarningBroad,
+      ]) {
+        assert.ok(text.includes(normalizeText(warning)), `missing warning: ${warning}`);
+      }
+      for (const flag of [
+        "public_read",
+        "has_share_links",
+        "has_direct_shares",
+        "not_restricted",
+        "has_grants",
+      ]) {
+        assert.equal(
+          await sheet.locator(`[data-meeting-adopt-warning="${flag}"]`).count(),
+          1,
+          `warning flag ${flag}`,
+        );
+      }
+      assert.equal(
+        await sheet.locator('[data-meeting-adopt-broad-warning="true"]').count(),
+        1,
+      );
+      assert.equal(
+        await sheet.locator("[data-meeting-adopt-audience]").getAttribute("data-meeting-adopt-target-readers"),
+        "6",
+      );
+      assert.equal(
+        await sheet.locator("[data-meeting-adopt-audience]").getAttribute("data-meeting-adopt-public-read"),
+        "true",
+      );
+      assert.equal(await sheet.locator("[data-meeting-adopt-confirm-checkbox]").isChecked(), false);
+      assert.equal(await sheet.locator("[data-meeting-adopt-confirm]").isDisabled(), true);
+      assert.equal(h.requests.adoptionCommit.length, 0);
+      await assertNoOverflow(page, "adopt-audience-warnings");
+    },
+  );
+}
+
+async function runAdoptionFailClosed(browser) {
+  await runAdoptionCase(browser, "adopt-404-disabled", {}, async ({ T, h, page, panel }) => {
+    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), false);
+    assert.equal(await panel.locator("[data-meeting-adopt-create]").isDisabled(), false);
+    h.adoptionPreviewError = { status: 404, detail: "meetings_disabled" };
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const error = panel.locator('[data-meeting-adopt-error="true"]');
+    await error.waitFor();
+    assert.ok(normalizeText(await error.innerText()).includes(normalizeText(T.meeting.adoptDisabled404)));
+    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "meetings_disabled");
+    assert.equal(
+      await panel.locator(".meeting-adopt").getAttribute("data-meeting-adopt-unavailable"),
+      "true",
+    );
+    assert.equal(await panel.locator(".meeting-adopt-sheet").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), true);
+    assert.equal(await panel.locator("[data-meeting-adopt-create]").isDisabled(), true);
+    assert.equal(h.requests.adoptionCommit.length, 0);
+    assert.equal(h.requests.notePut.length + h.requests.notePost.length, 0);
+    await assertNoOverflow(page, "adopt-404-disabled");
+  });
+
+  await runAdoptionCase(
+    browser,
+    "adopt-mcp-delegation-fail-closed",
+    { harness: { mcpDelegation: true } },
+    async ({ T, h, page, panel }) => {
+      await panel.locator("[data-meeting-adopt-append]").click();
+      const error = panel.locator('[data-meeting-adopt-error="true"]');
+      await error.waitFor();
+      assert.ok(normalizeText(await error.innerText()).includes(normalizeText(T.meeting.adoptBlockedAudience)));
+      assert.equal(await error.getAttribute("data-meeting-adopt-code"), "audience_too_broad");
+      assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+      assert.equal(await panel.locator("[data-meeting-adopt-confirm]").count(), 0);
+      assert.equal(h.requests.adoptionCommit.length, 0);
+      assert.equal(
+        await panel.locator(".meeting-adopt").getAttribute("data-meeting-adopt-unavailable"),
+        "false",
+      );
+      const createPromise = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname.endsWith("/adopt/preview") &&
+          res.request().method() === "POST",
+      );
+      await panel.locator("[data-meeting-adopt-create]").click();
+      assert.equal((await createPromise).status(), 409);
       await page.waitForFunction(
-        () => document.querySelector("button.save")?.hasAttribute("data-dirty") === true,
+        (wanted) => document.querySelector('[data-meeting-adopt-error="true"]')?.textContent?.includes(wanted),
+        normalizeText(T.meeting.adoptBlockedAudience).slice(0, 24),
       );
+      assert.equal(h.requests.adoptionPreview.length, 2);
+      assert.equal(h.requests.adoptionCommit.length, 0);
+      assert.equal(h.requests.notePut.length + h.requests.notePost.length, 0);
     },
-    after: async ({ page }) => {
+  );
+
+  await runAdoptionCase(browser, "adopt-collaboration-fail-closed", {}, async ({ T, h, panel }) => {
+    h.collaborative.add(NOTE_A);
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const error = panel.locator('[data-meeting-adopt-error="true"]');
+    await error.waitFor();
+    assert.ok(
+      normalizeText(await error.innerText()).includes(
+        normalizeText(T.meeting.adoptBlockedCollaboration),
+      ),
+    );
+    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "collaboration_required");
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-confirm]").count(), 0);
+    assert.equal(h.requests.adoptionCommit.length, 0);
+    assert.equal(h.requests.notePut.length + h.requests.notePost.length, 0);
+  });
+
+  await runAdoptionCase(browser, "adopt-stale-audience", {}, async ({ T, h, page, panel }) => {
+    const rec = [...h.recordings.values()][0];
+    const recordingRevision = rec.revision;
+    const note = h.notes.get(NOTE_A);
+    const noteRev = note.rev;
+    const beforeBody = note.body;
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const first = await waitForAdoptionPreview(page, panel);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    h.adoptionAudienceSalt = "audience-drift-after-preview";
+    await first.sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    const stalePromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/adopt") && res.request().method() === "POST",
+    );
+    await first.sheet.locator("[data-meeting-adopt-confirm]").click();
+    assert.equal((await stalePromise).status(), 409);
+    const error = panel.locator('[data-meeting-adopt-error="true"]');
+    await error.filter({ hasText: T.meeting.adoptStale }).waitFor();
+    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "adoption_precondition_stale");
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-confirm-checkbox]").count(), 0);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    await page.waitForTimeout(200);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(h.notes.get(NOTE_A).rev, noteRev);
+    assert.equal(h.notes.get(NOTE_A).body, beforeBody);
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const second = await waitForAdoptionPreview(page, panel);
+    assert.notEqual(second.digest, first.digest);
+    assert.equal(h.requests.adoptionPreview.length, 2);
+    const checkbox = second.sheet.locator("[data-meeting-adopt-confirm-checkbox]");
+    assert.equal(await checkbox.isChecked(), false);
+    assert.equal(await second.sheet.locator("[data-meeting-adopt-confirm]").isDisabled(), true);
+    await checkbox.check();
+    const commitPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/adopt") && res.request().method() === "POST",
+    );
+    await second.sheet.locator("[data-meeting-adopt-confirm]").click();
+    assert.equal((await commitPromise).status(), 200);
+    await panel
+      .locator("[data-meeting-adopt-status]")
+      .filter({ hasText: T.meeting.adoptedAppend })
+      .waitFor();
+    assert.equal(h.requests.adoptionCommit.length, 2);
+    const freshReq = h.requests.adoptionCommit[1];
+    assert.equal(freshReq.body.mode, "append");
+    assert.equal(freshReq.body.target_note_id, NOTE_A);
+    assert.equal(freshReq.body.expected_note_revision, noteRev);
+    assert.equal(freshReq.body.expected_recording_revision, recordingRevision);
+    assert.equal(freshReq.body.proposal_digest, second.digest);
+    assert.equal(freshReq.body.human_confirmed, true);
+    assert.equal(Object.hasOwn(freshReq.body, "title"), false);
+    assert.equal(h.notes.get(NOTE_A).rev, noteRev + 1);
+    assert.ok(h.notes.get(NOTE_A).body.includes("회의 시작하겠습니다."));
+  });
+
+  await runAdoptionCase(browser, "adopt-stale-note-revision", {}, async ({ T, h, page, panel }) => {
+    const note = h.notes.get(NOTE_A);
+    const noteRev = note.rev;
+    const beforeBody = note.body;
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const first = await waitForAdoptionPreview(page, panel);
+    note.rev += 1;
+    await first.sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    const stalePromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/adopt") && res.request().method() === "POST",
+    );
+    await first.sheet.locator("[data-meeting-adopt-confirm]").click();
+    assert.equal((await stalePromise).status(), 409);
+    const error = panel.locator('[data-meeting-adopt-error="true"]');
+    await error.filter({ hasText: T.meeting.adoptStale }).waitFor();
+    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "meeting_revision_conflict");
+    assert.equal(h.notes.get(NOTE_A).body, beforeBody);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const second = await waitForAdoptionPreview(page, panel);
+    assert.equal(h.requests.adoptionPreview.length, 2);
+    assert.equal(h.requests.adoptionPreview[1].body.expected_note_revision, noteRev + 1);
+    await second.sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    const commitPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/adopt") && res.request().method() === "POST",
+    );
+    await second.sheet.locator("[data-meeting-adopt-confirm]").click();
+    assert.equal((await commitPromise).status(), 200);
+    await panel
+      .locator("[data-meeting-adopt-status]")
+      .filter({ hasText: T.meeting.adoptedAppend })
+      .waitFor();
+    assert.equal(h.requests.adoptionCommit.length, 2);
+    assert.equal(h.requests.adoptionCommit[1].body.expected_note_revision, noteRev + 1);
+    assert.equal(h.requests.adoptionCommit[1].body.proposal_digest, second.digest);
+    assert.equal(h.notes.get(NOTE_A).rev, noteRev + 2);
+  });
+
+  await runAdoptionCase(browser, "adopt-403-clears-preview", {}, async ({ T, h, page, panel }) => {
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const { sheet } = await waitForAdoptionPreview(page, panel);
+    assert.equal(await sheet.locator("[data-meeting-adopt-markdown]").count(), 1);
+    const note = h.notes.get(NOTE_A);
+    const noteRev = note.rev;
+    const beforeBody = note.body;
+    h.adoptionCommitError = { status: 403, detail: "adoption_access_denied" };
+    await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    await sheet.locator("[data-meeting-adopt-confirm]").click();
+    const error = panel.locator('[data-meeting-adopt-error="true"]');
+    await error.filter({ hasText: T.meeting.adoptAccessDenied }).waitFor();
+    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "adoption_access_denied");
+    assert.equal(await panel.locator(".meeting-adopt-sheet").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-confirm-checkbox]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-confirm]").count(), 0);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    await page.waitForTimeout(200);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(h.notes.get(NOTE_A).rev, noteRev);
+    assert.equal(h.notes.get(NOTE_A).body, beforeBody);
+  });
+
+  await runAdoptionCase(browser, "adopt-409-policy-changed", {}, async ({ T, h, page, panel }) => {
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const { sheet } = await waitForAdoptionPreview(page, panel);
+    h.adoptionCommitError = { status: 409, detail: "Access changed; retry request" };
+    await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    await sheet.locator("[data-meeting-adopt-confirm]").click();
+    const error = panel.locator('[data-meeting-adopt-error="true"]');
+    await error.filter({ hasText: T.meeting.adoptPolicyChanged }).waitFor();
+    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "access_changed");
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    await page.waitForTimeout(200);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+  });
+
+  await runAdoptionCase(browser, "adopt-409-precondition-stale-injected", {}, async ({ T, h, page, panel }) => {
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const { sheet } = await waitForAdoptionPreview(page, panel);
+    h.adoptionCommitError = { status: 409, detail: "adoption_precondition_stale" };
+    await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    await sheet.locator("[data-meeting-adopt-confirm]").click();
+    const error = panel.locator('[data-meeting-adopt-error="true"]');
+    await error.filter({ hasText: T.meeting.adoptStale }).waitFor();
+    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "adoption_precondition_stale");
+    assert.equal(await panel.locator("[data-meeting-adopt-confirm-checkbox]").count(), 0);
+  });
+
+  await runAdoptionCase(browser, "adopt-500-commit-failed", {}, async ({ T, h, page, panel }) => {
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const { sheet } = await waitForAdoptionPreview(page, panel);
+    h.adoptionCommitError = { status: 500, detail: "meeting_commit_failed" };
+    await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    await sheet.locator("[data-meeting-adopt-confirm]").click();
+    const error = panel.locator('[data-meeting-adopt-error="true"]');
+    await error.filter({ hasText: T.meeting.adoptCommitFailed }).waitFor();
+    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "meeting_commit_failed");
+    assert.equal(await panel.locator('[data-meeting-adopt-uncertain="true"]').count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    await page.waitForTimeout(250);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), false);
+    const previewPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/adopt/preview") &&
+        res.request().method() === "POST",
+    );
+    await panel.locator("[data-meeting-adopt-append]").click();
+    assert.equal((await previewPromise).status(), 200);
+    await waitForAdoptionPreview(page, panel);
+    assert.equal(h.requests.adoptionPreview.length, 2);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+  });
+
+  await runAdoptionCase(browser, "adopt-500-commit-uncertain", {}, async ({ T, h, page, panel }) => {
+    const note = h.notes.get(NOTE_A);
+    const noteRev = note.rev;
+    const recRev = [...h.recordings.values()][0].revision;
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const { sheet } = await waitForAdoptionPreview(page, panel);
+    h.adoptionCommitError = { status: 500, detail: "meeting_commit_uncertain" };
+    await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    await sheet.locator("[data-meeting-adopt-confirm]").click();
+    const uncertain = panel.locator('[data-meeting-adopt-uncertain="true"]');
+    await uncertain.waitFor();
+    const text = normalizeText(await uncertain.innerText());
+    assert.ok(text.includes(normalizeText(T.meeting.adoptUncertainHeading)));
+    assert.ok(text.includes(normalizeText(T.meeting.adoptUncertain)));
+    assert.equal(await uncertain.getAttribute("data-meeting-adopt-code"), "meeting_commit_uncertain");
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-confirm-checkbox]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-confirm]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), true);
+    assert.equal(await panel.locator("[data-meeting-adopt-create]").isDisabled(), true);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    await page.waitForTimeout(350);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    assert.equal(h.notes.get(NOTE_A).rev, noteRev);
+    await uncertain.locator("[data-meeting-adopt-recheck]").click();
+    await panel.locator("[data-meeting-adopt-append]").waitFor({ state: "visible" });
+    await page.waitForFunction(
+      () => !document.querySelector('[data-meeting-adopt-append]')?.disabled,
+    );
+    await page.waitForTimeout(100);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const second = await waitForAdoptionPreview(page, panel);
+    assert.equal(h.requests.adoptionPreview.length, 2);
+    await second.sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    const commitPromise = page.waitForResponse(
+      (res) =>
+        new URL(res.url()).pathname.endsWith("/adopt") && res.request().method() === "POST",
+    );
+    await second.sheet.locator("[data-meeting-adopt-confirm]").click();
+    assert.equal((await commitPromise).status(), 200);
+    await panel
+      .locator("[data-meeting-adopt-status]")
+      .filter({ hasText: T.meeting.adoptedAppend })
+      .waitFor();
+    assert.equal(h.requests.adoptionCommit.length, 2);
+    assert.equal(h.requests.adoptionCommit[1].body.expected_recording_revision, recRev);
+    assert.equal(h.requests.adoptionCommit[1].body.expected_note_revision, noteRev);
+    assert.equal(h.notes.get(NOTE_A).rev, noteRev + 1);
+  });
+
+  await runAdoptionCase(browser, "adopt-commit-truncated-uncertain", {}, async ({ T, h, page, panel }) => {
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const { sheet } = await waitForAdoptionPreview(page, panel);
+    h.adoptionCommitTruncated = true;
+    await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    await sheet.locator("[data-meeting-adopt-confirm]").click();
+    const uncertain = panel.locator('[data-meeting-adopt-uncertain="true"]');
+    await uncertain.waitFor();
+    assert.ok(
+      normalizeText(await uncertain.innerText()).includes(
+        normalizeText(T.meeting.adoptUncertain),
+      ),
+    );
+    assert.equal(await uncertain.getAttribute("data-meeting-adopt-code"), "meeting_commit_uncertain");
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    await page.waitForTimeout(350);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), true);
+  });
+
+  await runAdoptionCase(browser, "adopt-410-expired", {}, async ({ T, h, page, panel }) => {
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const { sheet } = await waitForAdoptionPreview(page, panel);
+    h.adoptionCommitError = { status: 410, detail: "meeting_draft_expired" };
+    await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    await sheet.locator("[data-meeting-adopt-confirm]").click();
+    const error = panel.locator('[data-meeting-adopt-error="true"]');
+    await error.filter({ hasText: T.meeting.adoptExpired }).waitFor();
+    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "meeting_draft_expired");
+    assert.equal(
+      await panel.locator(".meeting-adopt").getAttribute("data-meeting-adopt-expired"),
+      "true",
+    );
+    assert.equal(await panel.locator(".meeting-adopt-sheet").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(await panel.locator("[data-meeting-adopt-append]").isDisabled(), true);
+    assert.equal(await panel.locator("[data-meeting-adopt-create]").isDisabled(), true);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    await page.waitForTimeout(250);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+  });
+
+  await runAdoptionCase(browser, "adopt-late-preview-note-switch", {}, async ({ h, page, panel }) => {
+    const gate = makeGate();
+    h.adoptionPreviewGate = gate;
+    await panel.locator("[data-meeting-adopt-append]").click();
+    for (let i = 0; i < 200 && !gate.arrived; i++) await page.waitForTimeout(20);
+    assert.equal(gate.arrived, true);
+    assert.equal(h.requests.adoptionPreview.length, 1);
+    await triggerSidebarNote(page, 1440, "Synthetic page B");
+    await page.waitForFunction(
+      () => document.querySelector("#note-title")?.value === "Synthetic page B",
+    );
+    gate.release();
+    await page.waitForTimeout(350);
+    assert.equal(await page.locator("[data-meeting-adopt-sheet]").count(), 0);
+    assert.equal(await page.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(
+      normalizeText(await page.locator("body").innerText()).includes("회의 시작하겠습니다."),
+      false,
+    );
+    assert.equal(h.requests.adoptionCommit.length, 0);
+  });
+
+  await runAdoptionCase(browser, "adopt-late-commit-note-switch", {}, async ({ h, page, panel }) => {
+    await panel.locator("[data-meeting-adopt-append]").click();
+    const { sheet } = await waitForAdoptionPreview(page, panel);
+    await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+    const gate = makeGate();
+    h.adoptionCommitGate = gate;
+    await sheet.locator("[data-meeting-adopt-confirm]").click();
+    for (let i = 0; i < 200 && !gate.arrived; i++) await page.waitForTimeout(20);
+    assert.equal(gate.arrived, true);
+    await triggerSidebarNote(page, 1440, "Synthetic page B");
+    await page.waitForFunction(
+      () => document.querySelector("#note-title")?.value === "Synthetic page B",
+    );
+    gate.release();
+    await page.waitForTimeout(350);
+    assert.equal(await page.locator("[data-meeting-adopt-sheet]").count(), 0);
+    assert.equal(await page.locator("[data-meeting-adopt-markdown]").count(), 0);
+    assert.equal(h.requests.adoptionCommit.length, 1);
+    assert.equal(
+      normalizeText(await page.locator("body").innerText()).includes(
+        LOCALES.en.meeting.adoptedAppend,
+      ),
+      false,
+    );
+  });
+}
+
+async function runAdoptionResponsive(browser, config) {
+  const { width, height, theme, lang, mode } = config;
+  await runAdoptionCase(
+    browser,
+    `adopt-responsive-${width}-${theme}-${lang}-${mode}`,
+    { width, height, theme, lang },
+    async ({ T, h, page, panel }) => {
+      await assertNoOverflow(page, `${lang} adoption default ${width}`);
       assert.ok(
-        (await page.locator("#m3-source").inputValue()).includes("Local unsaved edit"),
-        "local work preserved",
+        normalizeText(await panel.locator("[data-meeting-adopt-status]").innerText()).includes(
+          normalizeText(T.meeting.adoptIntroStatus),
+        ),
       );
+      const rec = [...h.recordings.values()][0];
+      const recordingRevision = rec.revision;
+      const noteRev = h.notes.get(NOTE_A).rev;
+      const modeButton = panel.locator(`[data-meeting-adopt-${mode}]`);
+      await modeButton.click();
+      const first = await waitForAdoptionPreview(page, panel);
+      await assertNoOverflow(page, `${lang} adoption preview ${width}`);
+      assert.equal(await panel.locator("[data-meeting-adopt-audience]").count(), 1);
+      await page.keyboard.press("Escape");
+      await panel.locator(".meeting-adopt-sheet").waitFor({ state: "hidden" });
+      await page.waitForFunction(
+        (selector) => document.activeElement?.getAttribute(selector) === "true",
+        `data-meeting-adopt-${mode}`,
+      );
+      assert.equal(await panel.locator("[data-meeting-adopt-markdown]").count(), 0);
+      assert.equal(h.requests.adoptionCommit.length, 0);
+      await modeButton.click();
+      const second = await waitForAdoptionPreview(page, panel);
+      assert.equal(second.digest, first.digest);
+      await second.sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+      const commitPromise = page.waitForResponse(
+        (res) =>
+          new URL(res.url()).pathname.endsWith("/adopt") &&
+          res.request().method() === "POST",
+      );
+      await second.sheet.locator("[data-meeting-adopt-confirm]").click();
+      assert.equal((await commitPromise).status(), 200);
+      await panel
+        .locator("[data-meeting-adopt-status]")
+        .filter({
+          hasText: mode === "append" ? T.meeting.adoptedAppend : T.meeting.adoptedCreate,
+        })
+        .waitFor();
+      assert.equal(h.requests.adoptionCommit.length, 1);
+      const commitReq = h.requests.adoptionCommit[0];
+      assert.equal(commitReq.body.mode, mode);
+      assert.equal(commitReq.body.expected_recording_revision, recordingRevision);
+      assert.equal(commitReq.body.proposal_digest, second.digest);
+      assert.equal(commitReq.body.human_confirmed, true);
+      if (mode === "append") {
+        assert.equal(commitReq.body.expected_note_revision, noteRev);
+        assert.equal(commitReq.body.target_note_id, NOTE_A);
+        assert.equal(Object.hasOwn(commitReq.body, "title"), false);
+      } else {
+        assert.equal(commitReq.body.title, T.meeting.newNoteTitle);
+        assert.equal(Object.hasOwn(commitReq.body, "target_note_id"), false);
+        assert.equal(Object.hasOwn(commitReq.body, "expected_note_revision"), false);
+      }
+      await assertNoOverflow(page, `${lang} adoption committed ${width}`);
     },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-composing",
-    setup: async ({ page }) => {
-      await page.evaluate(() => {
-        document.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
-      });
-    },
-    after: async ({ page }) => {
-      await page.evaluate(() => {
-        document.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true }));
-      });
-    },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-revision-drift",
-    setup: async ({ h }) => {
-      h.notes.get(NOTE_A).rev += 1;
-    },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-public-note-link",
-    harness: {
-      noteLinks: [
-        {
-          id: "link-1",
-          token: "token12345678",
-          scope_type: "note",
-          workspace_id: WID,
-          note_id: NOTE_A,
-          access_mode: "public_read",
-          role: "viewer",
-          expires: null,
-          created: "2026-01-01T00:00:00Z",
-          url: "https://example.invalid/s/token12345678",
-        },
-      ],
-    },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-public-workspace-link",
-    harness: {
-      workspaceLinks: [
-        {
-          id: "link-2",
-          token: "token12345678",
-          scope_type: "workspace",
-          workspace_id: WID,
-          note_id: null,
-          access_mode: "public_read",
-          role: "viewer",
-          expires: null,
-          created: "2026-01-01T00:00:00Z",
-          url: "https://example.invalid/s/token12345678",
-        },
-      ],
-    },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-direct-share",
-    harness: {
-      noteShares: [{ id: "u-2", username: "other", display_name: "Other", role: "viewer" }],
-    },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-collaborative",
-    setup: async ({ h }) => {
-      h.collaborative.add(NOTE_A);
-    },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-permission",
-    setup: async ({ h }) => {
-      h.noteWrite.set(NOTE_A, false);
-    },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-collaboration-unavailable",
-    setup: async ({ page }) => {
-      await page.route("**/versions*", (route) => route.fulfill({ status: 503 }));
-    },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-collaboration-malformed",
-    setup: async ({ page }) => {
-      await page.route("**/versions*", (route) => route.fulfill({ json: { collaborative: null } }));
-    },
-  });
-  await runAdoptionScenario(browser, {
-    name: "adopt-existing-minute-title",
-    setup: async ({ h }) => {
-      h.notes.get(NOTE_B).title =
-        T.meeting.newNoteTitle + " " + new Date().toISOString().slice(0, 16);
-    },
-  });
+  );
+}
+
+async function runAdoptionGuards(browser) {
+  await runAdoptionAppendSuccess(browser);
+  await runAdoptionCreateSuccess(browser);
+  await runAdoptionAudienceWarnings(browser);
+  await runAdoptionFailClosed(browser);
+  for (const config of [
+    { width: 1440, height: 900, theme: "light", lang: "en", mode: "append" },
+    { width: 1440, height: 900, theme: "dark", lang: "ko", mode: "create" },
+    { width: 390, height: 844, theme: "light", lang: "ko", mode: "create" },
+    { width: 390, height: 844, theme: "dark", lang: "en", mode: "append" },
+  ]) {
+    await runAdoptionResponsive(browser, config);
+  }
 }
 
 async function runReceiptAndAccessGuards(browser) {
