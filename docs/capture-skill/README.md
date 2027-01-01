@@ -93,6 +93,82 @@ workspace/folder, stop and report; never create a replacement note.
    `GRAPHSTEAD_CAPTURE_WORKSPACE`, and `GRAPHSTEAD_CAPTURE_FOLDER` separately in
    private local configuration before capture can write anything.
 
+## Offline installer and validator (opt-in)
+
+`scripts/install_capture_package.py` is a standard-library-only, no-network
+installer that prepares one client package under `--target-home` (default: the
+current user home). Pass an approved endpoint with `--base-url`: HTTPS is
+required, HTTP is rejected unless `--allow-loopback-http` is explicitly set for
+a loopback host, and embedded credentials, query strings, and fragments are
+rejected. Configure the token as an environment variable name reference with
+`--token-env` (default `GRAPHSTEAD_MCP_TOKEN`); the installer has no raw-token
+argument and never writes secret values to disk.
+
+Dry-run is the default and makes zero filesystem writes. Review the planned
+file actions, then repeat with `--apply`:
+
+```sh
+python scripts/install_capture_package.py --client claude --base-url <approved-endpoint> --dry-run --json
+python scripts/install_capture_package.py --client claude --base-url <approved-endpoint> --apply --json
+```
+
+- `--client claude` merges `mcpServers.graphstead` into `.claude.json` and merges
+  `enabledMcpjsonServers` plus the five-tool `mcp__graphstead__*` allowlist into
+  `.claude/settings.json`.
+- `--client codex` merges a managed `[mcp_servers.graphstead]` block, preserving
+  unrelated content, into `.codex/config.toml`.
+- `--client gemini` merges `mcpServers.graphstead` into `.gemini/settings.json`.
+- Every client installs `SKILL.md` and `scripts/capture_guard.py` under
+  `<client-home>/skills/graphstead-work-capture/` and creates the shared private
+  index `.graphstead/capture-keys.txt` once as an empty mode-`0600` file only
+  when absent. New index creation uses create-only publication; an existing
+  index must be single-link mode `0600` and is always preserved, never
+  overwritten or truncated.
+- Ownership evidence for managed config entries, allowlist entries, pre-existing
+  file/container presence, and exact skill/guard hashes is recorded in the
+  private mode-`0600` `.graphstead/manifest.json` file. Manually created,
+  ambiguous, duplicated, locally revoked, or locally modified Graphstead
+  entries or files fail closed with zero writes instead of being replaced or
+  deleted. Uninstall removes only permissions and enablement entries the
+  installer itself added and preserves unrelated grants plus pre-existing files
+  and empty containers such as `{"mcpServers": {}}`.
+- Newly created private configuration, manifest, skill, guard, and index files
+  use mode `0600`; new directories use mode `0700`. Malformed existing JSON/TOML
+  and conflicting non-managed `graphstead` entries fail closed with a non-zero
+  exit and zero writes. Codex managed block edits are verified against parsed
+  non-Graphstead settings before and after changes so unrelated tables and keys
+  are never altered or reassigned, and separator newlines are preserved when
+  user content follows the block.
+- Apply stages and validates pending writes and directory writability before
+  publishing client changes. On any failure or interruption (including Ctrl-C /
+  `KeyboardInterrupt`, with `SIGINT` shielded during the commit and rollback
+  critical sections) it rolls back only that invocation's changes from validated
+  snapshots, removes its own staged files and directories, preserves pre-existing
+  user files and index bytes, and returns a structured non-zero error without a
+  traceback reporting either rollback complete or rollback incomplete with the
+  residual cleanup paths.
+- Target-home symlinks and symlink ancestors are rejected before planning,
+  including dry-run. On macOS (`sys.platform == "darwin"`) only the intended
+  root-level OS aliases `/etc` to `/private/etc`, `/tmp` to `/private/tmp`, and
+  `/var` to `/private/var` are accepted as symlink ancestors; every other
+  symlink target-home or ancestor is rejected.
+- Repeat installs are idempotent, preserve unrelated user MCP servers and
+  settings plus existing index entries, and keep exactly the five-tool read-only
+  allowlist (`list_notes`, `search`, `read`, `backlinks`, `links`) with no write
+  tools. The installer makes no network or socket calls.
+
+Uninstall is also dry-run by default; add `--apply` to remove only the
+Graphstead-owned MCP entry, allowlist entries, skill, and guard files:
+
+```sh
+python scripts/install_capture_package.py --client claude --uninstall --dry-run --json
+python scripts/install_capture_package.py --client claude --uninstall --apply --json
+```
+
+`--uninstall --apply` preserves unrelated user configuration and always
+preserves `.graphstead/capture-keys.txt`; delete that private index manually
+only if its duplicate history is no longer needed.
+
 ## Verify
 
 - The server discovery contract in `app/mcp_surface.py` lists six read-only tools:
